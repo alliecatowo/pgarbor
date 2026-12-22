@@ -37,7 +37,7 @@
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
+use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -95,6 +95,85 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             }
         }
         ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
+    }
+    Ok(())
+}
+
+/// An UPDATE moving a row between partitions deletes it from `source` and inserts it elsewhere, but
+/// to the keys referencing the statement's table `td` it is one UPDATE (PG `ExecDelete` skips their
+/// triggers). Take back the ON DELETE actions the delete queued since `start` for those keys, as
+/// `(constraint, old key)`. A key declared on `source` itself still sees a DELETE.
+pub(crate) fn take_moved_actions(ex: &mut Executor, td: Oid, source: Oid, start: usize) -> Vec<(Oid, Vec<Datum>)> {
+    let snap = ex.cx.se.env.snapshot().clone();
+    let mut top = snap.partition_ancestors(td);
+    top.push(td);
+    let mut taken = Vec::new();
+    for event in ex.cx.stmt.after.split_off(start) {
+        match event {
+            AfterEvent::FkAction { fk, table, old_key, new_key: None }
+                if table == source
+                    && snap.constraint(fk).and_then(|c| c.fk.as_ref()).is_some_and(|f| top.contains(&f.ref_table)) =>
+            {
+                taken.push((fk, old_key));
+            }
+            other => ex.cx.stmt.after.push(other),
+        }
+    }
+    taken
+}
+
+/// Once the moved row is stored in `dest`: queue the ON UPDATE actions of the keys taken by
+/// [`take_moved_actions`] that changed (PG `ExecCrossPartitionUpdateForeignKey`, which refuses a key
+/// declared between `source` and the statement's table).
+pub(crate) fn queue_moved_actions(
+    ex: &mut Executor,
+    td: &TableDesc,
+    source: &TableDesc,
+    dest: &TableDesc,
+    old: &[Datum],
+    new: &[Datum],
+    taken: Vec<(Oid, Vec<Datum>)>,
+) -> Result<()> {
+    let snap = ex.cx.se.env.snapshot().clone();
+    for ancestor in snap.partition_ancestors(source.oid) {
+        if ancestor == td.oid {
+            break;
+        }
+        let referenced = snap
+            .foreign_keys_referencing(ancestor)
+            .into_iter()
+            .any(|c| c.kind == ConstraintKind::ForeignKey && c.enforced);
+        if referenced {
+            let name = snap.relation(ancestor).map(|r| r.name.clone()).unwrap_or_default();
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+            )
+            .with_detail(format!(
+                "A foreign key points to ancestor \"{name}\" but not the root ancestor \"{}\".",
+                td.name
+            ))
+            .with_hint(format!("Consider defining the foreign key on table \"{}\".", td.name)));
+        }
+    }
+    for (fk, old_key) in taken {
+        let columns = |table: &TableDesc| {
+            let found = table.fks_in.iter().find(|f| f.oid == fk).map(|f| f.ref_cols.clone());
+            found.ok_or_else(|| PgError::internal("foreign key is missing from the referenced partition"))
+        };
+        let from = columns(source)?;
+        let new_key = key_vals(new, &columns(dest)?)?;
+        // The partitions may order their columns differently: compare in the source's layout.
+        let mut moved = old.to_vec();
+        for (a, v) in from.iter().zip(&new_key) {
+            set_col(&mut moved, *a, v.clone())?;
+        }
+        if cols_changed(&ex.cx.se.env, source, &from, old, &moved)? {
+            // On the declared table, whose names PostgreSQL reports for the update.
+            let declared = snap.constraint(fk).and_then(|c| c.fk.as_ref()).map(|f| f.ref_table);
+            let table = declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+            ex.cx.stmt.after.push(AfterEvent::FkAction { fk, table, old_key, new_key: Some(new_key) });
+        }
     }
     Ok(())
 }
@@ -474,13 +553,26 @@ fn referenced_row_exists(
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
-    let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
-        PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
-    })?;
-    let pos = index_order(idx, &fk.ref_cols)?;
-    let probe = reorder(old_key, &pos)?;
-    if index_maint::lookup_unique(ex, idx, &probe)?.is_some() {
-        return Ok(());
+    // A partitioned table's keys are in the indexes of its partitions.
+    let mut sides = vec![(Rc::clone(&ref_td), fk.clone())];
+    if ref_td.kind == RelKind::PartitionedTable {
+        let snap = ex.cx.se.env.snapshot().clone();
+        sides.clear();
+        for leaf in leaf_partitions(&snap, ref_td.oid)? {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(&snap, &mut on_leaf, leaf)?;
+            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf));
+        }
+    }
+    for (td, side) in sides {
+        let idx = td.index(side.ref_index).ok_or_else(|| {
+            PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, td.oid))
+        })?;
+        let pos = index_order(idx, &side.ref_cols)?;
+        let probe = reorder(old_key, &pos)?;
+        if index_maint::lookup_unique(ex, idx, &probe)?.is_some() {
+            return Ok(());
+        }
     }
     let fk_types = col_types(fk_td, &fk.cols)?;
     let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;

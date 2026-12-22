@@ -112,3 +112,48 @@ fn in_place_cascade_recomputes_generated_columns_of_the_partition() {
     execute(s, "UPDATE r SET k = 3");
     assert_eq!(rows(s, "SELECT k, g FROM r WHERE g = 30"), [[Datum::Int4(3), Datum::Int4(30)]]);
 }
+
+#[test]
+fn moving_a_referenced_row_is_an_update_to_its_foreign_keys() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE m(id int PRIMARY KEY, x int) PARTITION BY RANGE (id)");
+    execute(s, "CREATE TABLE mm PARTITION OF m FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)");
+    execute(s, "CREATE TABLE mm1 PARTITION OF mm FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE mm2 PARTITION OF mm FOR VALUES FROM (10) TO (20)");
+    execute(s, "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (100) TO (200)");
+    execute(s, "CREATE TABLE c(r int REFERENCES m ON UPDATE CASCADE ON DELETE CASCADE)");
+    execute(s, "INSERT INTO m VALUES (1, 0)");
+    execute(s, "INSERT INTO c VALUES (1)");
+    for (sql, key) in [("UPDATE m SET id = 102", 102), ("UPDATE m SET id = 2", 2), ("UPDATE mm SET id = 11", 11)] {
+        execute(s, sql);
+        assert_eq!(rows(s, "SELECT r FROM c"), [[Datum::Int4(key)]], "{sql}");
+    }
+    execute(s, "CREATE TABLE n(r int REFERENCES m)");
+    execute(s, "INSERT INTO n VALUES (11)");
+    fails(
+        s,
+        "UPDATE m SET id = 102",
+        "23503",
+        "update or delete on table \"m\" violates foreign key constraint \"n_r_fkey\" on table \"n\"",
+    );
+    execute(s, "DROP TABLE n");
+    // A key declared between the statement's table and the source partition refuses the move.
+    execute(s, "CREATE TABLE d(r int REFERENCES mm ON DELETE CASCADE)");
+    execute(s, "INSERT INTO d VALUES (11)");
+    fails(
+        s,
+        "UPDATE m SET id = 102",
+        "0A000",
+        "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+    );
+    assert_eq!(rows(s, "SELECT r FROM d"), [[Datum::Int4(11)]]);
+    // A key declared on the source partition itself sees the row leave.
+    execute(s, "DROP TABLE d");
+    execute(s, "CREATE TABLE leaf(r int REFERENCES mm2 ON UPDATE CASCADE ON DELETE CASCADE)");
+    execute(s, "INSERT INTO leaf VALUES (11)");
+    execute(s, "UPDATE mm SET id = 3");
+    assert!(rows(s, "SELECT r FROM leaf").is_empty());
+    assert_eq!(rows(s, "SELECT r FROM c"), [[Datum::Int4(3)]]);
+}
