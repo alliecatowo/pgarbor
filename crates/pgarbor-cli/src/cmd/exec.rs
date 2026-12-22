@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
-use pgarbor::{Session, SessionOptions};
+use pgarbor::{PgError, Session, SessionOptions, SqlState};
 
 use crate::cli::{ExecArgs};
 use crate::ctx::{CliError, CliResult, Ctx};
@@ -13,7 +13,7 @@ use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
 use crate::paths::{bind_branch, resolve_target};
 use crate::reports::{ErrorJson, ExecReport, ExecStatementJson};
-use crate::sql_script::{split_script, ItemKind};
+use crate::sql_script::{split_script, ItemKind, RestrictedMode};
 
 pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
     if args.command.is_some() && args.script.is_some() {
@@ -76,10 +76,26 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
     }
     let mut report = ExecReport { branch: branch.to_string(), statements: Vec::new(), ok: true };
     let mut failed = false;
+    let mut restricted = RestrictedMode::default();
     for item in items {
         match &item.kind {
             ItemKind::Meta if item.text.trim() == "\\." => continue,
-            ItemKind::Meta => ctx.info(&format!("ignoring psql meta-command {}", item.text.trim())),
+            ItemKind::Meta => match restricted.command(&item.text) {
+                Ok(true) => {}
+                Ok(false) => ctx.info(&format!("ignoring psql meta-command {}", item.text.trim())),
+                Err(message) => {
+                    failed = true;
+                    if ctx.json {
+                        let error = PgError::new(SqlState::SYNTAX_ERROR, message);
+                        report.statements.push(ExecStatementJson {
+                            index: report.statements.len() + 1,
+                            sql: item.text.clone(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            error: Some(ErrorJson::from(&error)),
+                        });
+                    } else { let _ = writeln!(ctx.err, "{message}"); }
+                    if !args.continue_on_error { break; }
+                }
+            },
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
                 let copy = crate::copy_io::install(session, item);
                 let output = session.simple_query_raw(&item.text);
