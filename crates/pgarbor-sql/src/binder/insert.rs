@@ -341,6 +341,7 @@ fn bind_values_source(
             attnum: entry.attnum,
             name: col.name.clone(),
             ty: entry.value_ty(col.ty),
+            pos: entry.pos,
             indirect: entry.indirect(),
             pos: entry.pos,
         });
