@@ -399,15 +399,15 @@ fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc,
 
 /// After DETACH PARTITION, a referencing row that lost its parent pointed into the departed
 /// partition: report it as PostgreSQL's removal check does. Other errors pass through.
-pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str) -> PgError {
+pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str, referencing: &str) -> PgError {
     if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION {
         return err;
     }
-    let referencing = err.table.clone().unwrap_or_default();
     let key = err.detail.as_deref().and_then(|d| d.rsplit_once(" is not present in table ")).map(|(k, _)| k);
     err.detail = key.map(|k| format!("{k} is still referenced from table \"{referencing}\"."));
     err.message = format!("removing partition \"{partition}\" violates foreign key constraint \"{name}\"");
     err.constraint = Some(name.to_string());
+    err.table = Some(referencing.to_string());
     err
 }
 
@@ -823,7 +823,8 @@ fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, at
 }
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
-/// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
+/// change as a statement of its own on the table that declares the key, as that table's owner
+/// (`ri_PerformCheck`): an update through a partitioned table can move a row to another partition.
 fn change_referencing(
     ex: &mut Executor,
     fk_td: &TableDesc,

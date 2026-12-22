@@ -125,7 +125,12 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
 
     // DefineView runs parse analysis of the query before anything else, so query errors win over
     // name and option errors.
-    let mut bq = bind_subselect(b, &cv.query, &[])?;
+    // A materialized view filled now runs this query, so it needs the generation expressions.
+    let populated_now = cv.materialized && b.view_trailer.as_ref().and_then(|t| t.with_data).unwrap_or(true);
+    let keep_before = std::mem::replace(&mut b.keep_virtual_columns, !populated_now);
+    let bound = bind_subselect(b, &cv.query, &[]);
+    b.keep_virtual_columns = keep_before;
+    let mut bq = bound?;
     // Parameters are not allowed in a view definition (`fixed_paramref_hook` with zero parameters).
     if b.params.max_referenced > 0 {
         return Err(diag::no_such_parameter(b.params.max_referenced, None));

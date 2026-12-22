@@ -1,8 +1,7 @@
 //! Foreign keys declared on, or referencing, partitioned tables are enforced through the
 //! partitions, with PostgreSQL 18.6's constraint and relation names.
 mod support;
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
+use pgarbor::{Database, Datum, Session};
 use support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
@@ -71,6 +70,65 @@ fn referenced_partitioned_table() {
             "update or delete on table \"q1\" violates foreign key constraint \"c_x_fkey_1\" on table \"c\"",
         );
     }
+}
+
+/// Partitions carry a `pg_constraint` row derived from the partitioned table's key, which cannot
+/// be altered or dropped by itself and becomes the partition's own key on DETACH.
+#[test]
+fn partitions_hold_derived_constraints() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
+    execute(s, "CREATE TABLE p(a int, CONSTRAINT fk FOREIGN KEY (a) REFERENCES r) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    fails(s, "ALTER TABLE c ALTER CONSTRAINT fk DEFERRABLE", "55000", "cannot alter constraint \"fk\" on relation \"c\"");
+    fails(s, "ALTER TABLE c DROP CONSTRAINT fk", "42P16", "cannot drop inherited constraint \"fk\" of relation \"c\"");
+    execute(s, "ALTER TABLE p DETACH PARTITION c");
+    fails(s, "INSERT INTO c VALUES (1)", "23503", "insert or update on table \"c\" violates foreign key constraint \"fk\"");
+    execute(s, "ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)");
+    execute(s, "ALTER TABLE p DROP CONSTRAINT fk");
+    execute(s, "INSERT INTO c VALUES (1)");
+}
+
+#[test]
+fn detaching_a_referenced_partition_checks_references() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    execute(s, "CREATE TABLE f(a int REFERENCES p)");
+    execute(s, "INSERT INTO p VALUES (1), (11)");
+    execute(s, "INSERT INTO f VALUES (1)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"f_a_fkey_1\"");
+    execute(s, "ALTER TABLE p DETACH PARTITION c2");
+}
+
+#[test]
+fn actions_cascade_between_partitioned_tables() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE q(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20)");
+    execute(
+        s,
+        "CREATE TABLE c(b int, x int REFERENCES q ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY RANGE (b)",
+    );
+    execute(s, "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10)");
+    execute(s, "INSERT INTO q VALUES (1), (2)");
+    execute(s, "INSERT INTO c VALUES (1, 1), (2, 2)");
+    let pair = |b, x| vec![Datum::Int4(b), Datum::Int4(x)];
+    // The referenced row moves from q1 to q2 and its referencing row follows the new key.
+    execute(s, "UPDATE q SET a = 15 WHERE a = 1");
+    assert_eq!(rows(s, "SELECT b, x FROM c ORDER BY b"), vec![pair(1, 15), pair(2, 2)]);
+    execute(s, "DELETE FROM q1");
+    assert_eq!(rows(s, "SELECT b, x FROM c ORDER BY b"), vec![pair(1, 15)]);
+    execute(s, "DELETE FROM q");
+    assert!(rows(s, "SELECT b, x FROM c").is_empty());
 }
 
 #[test]
@@ -211,21 +269,6 @@ fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
 }
 
 #[test]
-fn detaching_a_referenced_partition_checks_references() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    let s = &mut s;
-    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
-    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
-    execute(s, "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
-    execute(s, "CREATE TABLE f(a int REFERENCES p)");
-    execute(s, "INSERT INTO p VALUES (1), (11)");
-    execute(s, "INSERT INTO f VALUES (1)");
-    fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"f_a_fkey_1\"");
-    execute(s, "ALTER TABLE p DETACH PARTITION c2");
-}
-
-#[test]
 fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
@@ -259,6 +302,12 @@ fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
         INSERT INTO p VALUES (1, 2), (2, NULL)");
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
     execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
+    // The partition's copy of its parent's key.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int REFERENCES p) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("p_ref_fkey_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1");
 }
 
 #[test]
@@ -274,4 +323,41 @@ fn detach_looks_for_departed_keys_in_a_complete_index() {
         CREATE TABLE r(id int REFERENCES p (id));
         INSERT INTO p VALUES (1); INSERT INTO r VALUES (1)");
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", "removing partition \"c1\" violates foreign key constraint \"r_id_fkey_1\"");
+}
+
+#[test]
+fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY);
+        CREATE TABLE p(a int REFERENCES r, b int) PARTITION BY LIST (b);
+        CREATE TABLE c1(a int, b int, CONSTRAINT own FOREIGN KEY (a) REFERENCES r) PARTITION BY LIST (b);
+        CREATE TABLE c11 PARTITION OF c1 FOR VALUES IN (1);
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1)");
+    let row = |name: &str, table: &str| vec![Datum::text(name), Datum::text(table)];
+    assert_eq!(
+        rows(s, "SELECT conname::text, conrelid::regclass::text FROM pg_constraint
+            WHERE contype = 'f' ORDER BY 2"),
+        vec![row("own", "c1"), row("own", "c11"), row("p_a_fkey", "p")]
+    );
+}
+
+#[test]
+fn detach_follows_a_key_derived_through_an_intermediate_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(id int PRIMARY KEY, ref int REFERENCES r) PARTITION BY RANGE (id);
+        CREATE TABLE m PARTITION OF r FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+        CREATE TABLE l PARTITION OF m FOR VALUES FROM (0) TO (10);
+        INSERT INTO r VALUES (1, NULL), (2, 1)");
+    let detach = "ALTER TABLE m DETACH PARTITION l";
+    let err = s.simple_query(detach).expect_err(detach);
+    assert_eq!(
+        (err.sqlstate.code(), err.message.as_str(), err.detail.as_deref()),
+        ("23503", "removing partition \"l\" violates foreign key constraint \"r_ref_fkey_1_1\"",
+         Some("Key (ref)=(1) is still referenced from table \"r\"."))
+    );
+    execute(s, "UPDATE r SET ref = NULL; ALTER TABLE m DETACH PARTITION l");
 }

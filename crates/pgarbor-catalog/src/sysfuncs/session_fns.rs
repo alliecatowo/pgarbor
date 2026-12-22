@@ -30,6 +30,8 @@ use crate::session::{
 };
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
+use pgarbor_types::datetime::tz;
+use pgarbor_types::datum::Interval;
 use pgarbor_types::{Array, Datum};
 
 /// Scalar procs handled here.
@@ -211,15 +213,24 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
         "pg_available_extensions" => extension_records(ctx, false),
         "pg_available_extension_versions" => extension_records(ctx, true),
+        "pg_timezone_names" => {
+            let zones = tz::zones_at(timezone_clock(ctx.session)?)?;
+            Ok(zones.into_iter().map(|z| zone_record(Some(z.name), &z)).collect())
+        }
+        "pg_timezone_abbrevs_zone" => {
+            let abbrevs = tz::session_abbrevs_at(&ctx.io_config.time_zone, timezone_clock(ctx.session)?)?;
+            Ok(abbrevs.iter().map(|z| zone_record(None, z)).collect())
+        }
+        "pg_timezone_abbrevs_abbrevs" => {
+            let abbrevs = tz::default_abbrevs_at(timezone_clock(ctx.session)?)?;
+            Ok(abbrevs.iter().map(|z| zone_record(None, z)).collect())
+        }
         "pg_get_loaded_modules"
         | "pg_get_aios"
         | "pg_get_backend_memory_contexts"
         | "pg_get_shmem_allocations"
         | "pg_get_shmem_allocations_numa"
         | "pg_get_wait_events"
-        | "pg_timezone_abbrevs_abbrevs"
-        | "pg_timezone_abbrevs_zone"
-        | "pg_timezone_names"
         | "pg_get_replication_slots"
         | "pg_get_publication_tables"
         | "pg_get_multixact_members"
@@ -354,6 +365,22 @@ pub fn open_table_at(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<BranchRows>
     let session_role = ctx.env.session_user();
     let session_name = ctx.env.snapshot().role_name(session_role).unwrap_or("").to_string();
     ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name, session_role, session_role_name: &session_name })
+}
+
+/// The instant the time zone listings describe: the start of the transaction.
+pub(crate) fn timezone_clock(session: &dyn SessionInfo) -> Result<i64> {
+    session.transaction_timestamp().ok_or_else(|| PgError::internal("no transaction start time"))
+}
+
+fn zone_record(name: Option<&str>, z: &tz::ZoneListing) -> Datum {
+    let mut fields: Vec<Datum> = name.map(Datum::text).into_iter().collect();
+    fields.extend([Datum::text(&z.abbrev), utc_offset(z), Datum::Bool(z.is_dst)]);
+    Datum::Record(fields)
+}
+
+/// `utc_offset` of the time zone listings.
+pub(crate) fn utc_offset(z: &tz::ZoneListing) -> Datum {
+    Datum::Interval(Interval { months: 0, days: 0, micros: i64::from(z.secs_east) * 1_000_000 })
 }
 
 /// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.

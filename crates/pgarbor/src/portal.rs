@@ -31,7 +31,7 @@
 //!
 //! ## Implementation notes (API-12)
 //! * Only `BoundStatement::Query` with a bind-time plan streams through `PlanStream`. Every other statement
-//!   (DML, DDL, session statements) is re-parsed from the portal text and run once through `run_statement`,
+//!   (DML, DDL, session statements) runs once from the tree parsed at Parse through `run_statement`,
 //!   so it gets the full statement pipeline (activity, snapshot, catalog retry, COPY channel). Its
 //!   result is buffered and served in `max_rows` chunks; DML therefore completes on the first Execute.
 //! * Completion follows PG `PortalRunSelect` (`pquery.c`): the portal is at its end only when a fetch
@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse;
+use pgarbor_sql::RawStatement;
 use pgarbor_types::io;
 use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
@@ -77,6 +77,8 @@ pub struct Portal {
     pub name: String,
     pub stmt_name: String,
     pub text: String,
+    /// The tree parsed at Parse, for a statement run whole; `None` for an empty query or a streamed one.
+    pub raw: Option<RawStatement>,
     pub statement: Option<BoundStatement>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
@@ -303,10 +305,16 @@ impl Session {
         let ncols = ps.columns.as_ref().map_or(0, |c| c.len());
         column_formats(ncols, &result_formats)?;
         let plan = self.plan_for(&ps, &params.values)?;
+        // Parse's tree is kept: the lexing settings may differ by the time of Execute.
+        let raw = match (&plan, &ps.bound) {
+            (Some(_), Some(BoundStatement::Query(_))) => None,
+            _ => ps.raw.clone(),
+        };
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
             text: ps.text.clone(),
+            raw,
             statement: ps.bound.clone(),
             plan,
             params,
@@ -548,30 +556,20 @@ impl Session {
         }
     }
 
-    /// Run a non-streamed statement once through the statement pipeline and buffer its rows. The
-    /// statement is re-parsed from the portal text (a portal keeps its text, not the parse tree).
+    /// Run a non-streamed statement once through the statement pipeline and buffer its rows.
     fn run_once(
         &mut self,
         portal: &Portal,
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let mut parsed = parse(&portal.text)?;
-        if parsed.is_empty() {
+        let Some(raw) = portal.raw.as_ref() else {
             return Ok((
                 PortalState::Done { tag: String::new() },
                 portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
             ));
-        }
-        if parsed.len() != 1 {
-            return Err(PgError::internal(format!(
-                "portal \"{}\" holds {} statements, expected one",
-                portal.name,
-                parsed.len()
-            )));
-        }
-        let raw = parsed.swap_remove(0);
-        let out: StatementOutput = self.run_statement(&raw, &portal.params)?;
+        };
+        let out: StatementOutput = self.run_statement(raw, &portal.params)?;
         notices.extend(out.notices);
         let param_status = out.param_status;
         match out.result {
@@ -727,6 +725,8 @@ struct SqlCursor {
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
     statement: String,
     creation_ms: u64,
+    /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
+    place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
 }
 
 impl PortalStore {
@@ -752,7 +752,10 @@ impl PortalStore {
         self.map.clear();
         self.cursor_savepoints.clear();
         self.cursors.retain(|_, c| {
-            if committed && c.hold { c.depth = None; }
+            if committed && c.hold {
+                c.depth = None;
+                c.place.held.set(true);
+            }
             c.depth.is_none()
         });
     }
@@ -855,12 +858,22 @@ impl Session {
                 {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
-                let mut output = self.run_statement(query, &ParamValues::default())?;
+                self.cursor_positions = Some(Vec::new());
+                let run = self.run_statement(query, &ParamValues::default());
+                let positions = self.cursor_positions.take().unwrap_or_default();
+                let mut output = run?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
                 let shared = self.handle.shared().activity();
+                let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
+                    positions: pgarbor_exec::cursors::CursorPositions(positions),
+                    cur: std::cell::Cell::new(0),
+                    held: std::cell::Cell::new(false),
+                });
+                pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
+                    place,
                     columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
@@ -873,16 +886,19 @@ impl Session {
                 match self.portals.cursors.get_mut(name) {
                     Some(cursor) => {
                         if cursor.binary { result_formats = vec![FormatCode::Binary]; }
-                        cursor.read(*direction, *moving)?
+                        let read = cursor.read(*direction, *moving);
+                        cursor.place.cur.set(usize::try_from(cursor.position).unwrap_or(0));
+                        read?
                     }
                     None => self.read_procedural_cursor(name, *direction, *moving)?,
                 }
             }
             SimpleStatement::Close(Some(name)) => {
                 if self.portals.cursors.remove(name).is_none() {
-                    let closed = self.txn.as_ref().is_some_and(|t| {
-                        pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)
-                    });
+                    let closed = match self.txn.as_ref() {
+                        Some(t) => pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)?,
+                        None => false,
+                    };
                     if !closed {
                         return Err(missing(name));
                     }
@@ -911,6 +927,7 @@ mod sql_cursor_rows_tests {
         let mut store = PortalStore::default();
         for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
             store.cursors.insert(name.to_string(), SqlCursor {
+                place: Default::default(),
                 columns: Vec::new(),
                 rows: Vec::new(),
                 position: 0,

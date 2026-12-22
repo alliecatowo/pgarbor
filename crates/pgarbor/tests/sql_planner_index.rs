@@ -100,3 +100,31 @@ fn user_equality_any_is_a_filter_not_an_index_probe() {
     assert_eq!(rows(&mut s, "SELECT 2 OPERATOR(public.=) ANY(ARRAY[1,NULL]), 1 OPERATOR(public.=) ALL(ARRAY[1,NULL]), 2 OPERATOR(public.=) ALL(ARRAY[1,NULL]), NULL::int OPERATOR(public.=) ANY(ARRAY[]::int[]), NULL::int OPERATOR(public.=) ALL(ARRAY[]::int[])"),
         vec![vec![Datum::Bool(true), Datum::Bool(false), Datum::Null, Datum::Bool(false), Datum::Bool(true)]]);
 }
+
+/// PG 18.6 estimates 49168 rows below `x >= 950000` and 99777 below `x >= 900001` (10% of the table is in
+/// the index): a condition that the index predicate and the scan share counts once.
+#[test]
+fn partial_index_costing_counts_the_predicate_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(x int, y int);
+         INSERT INTO t SELECT g, g % 10 FROM generate_series(1, 20000) g;
+         CREATE INDEX t_x ON t(x) WHERE x >= 18001;
+         ANALYZE t;
+         SET enable_seqscan = off; SET enable_indexscan = off",
+    )
+    .expect("setup");
+    for (from, expected) in [(18001, 2000.0), (19001, 1000.0)] {
+        let lines = rows(&mut s, &format!("EXPLAIN SELECT * FROM t WHERE x >= {from}"));
+        let line = lines
+            .iter()
+            .find_map(|r| match &r[0] {
+                Datum::Text(l) if l.contains("Bitmap Index Scan on t_x") => Some(l.clone()),
+                _ => None,
+            })
+            .expect("a bitmap index scan");
+        let estimate: f64 = line.split("rows=").nth(1).and_then(|r| r.split(' ').next()).expect("rows").parse().expect("number");
+        assert!((estimate / expected - 1.0).abs() < 0.1, "x >= {from}: {line}");
+    }
+}

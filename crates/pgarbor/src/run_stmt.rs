@@ -150,6 +150,15 @@ impl Session {
         outcome
     }
 
+    /// The settings a client's query string is lexed under.
+    pub(crate) fn lexing(&self) -> pgarbor_sql::Lexing {
+        let on = |name| self.guc.show(name).map_or(true, |value| value != "off");
+        pgarbor_sql::Lexing {
+            standard_conforming_strings: on("standard_conforming_strings"),
+            escape_string_warning: on("escape_string_warning"),
+        }
+    }
+
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
         let min = self.guc.show("client_min_messages").unwrap_or_default();
@@ -283,7 +292,7 @@ impl Session {
         }
 
         // Step 5: session-level statements never reach the executor.
-        if let Some(mut result) = self.exec_session_statement(&statement)? {
+        if let Some(mut result) = self.exec_session_statement(&statement, Some(raw))? {
             if let (Some(tag), StatementResult::Command { tag: completion }) = (raw.session_completion_tag(), &mut result) {
                 *completion = tag.to_string();
             }
@@ -357,7 +366,15 @@ impl Session {
             _ => None,
         };
         // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
-        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
+        let ctas = match &mut statement {
+            BoundStatement::CreateTableAs(ctas) => Some(ctas),
+            BoundStatement::Explain(explain) => match explain.statement.as_mut() {
+                BoundStatement::CreateTableAs(ctas) => Some(ctas),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ctas) = ctas {
             if let Some(execute) = ctas.execute.take() {
                 let (exe, aliases) = *execute;
                 let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
@@ -394,13 +411,21 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
+        let for_cursor = self.cursor_positions.is_some();
+        let mut positions = Vec::new();
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
+            cx.stmt.for_cursor = for_cursor;
             cx.se.notices.borrow_mut().append(&mut earlier);
-            match channel.as_deref_mut() {
+            let result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
-            }
+            };
+            positions = std::mem::take(&mut cx.stmt.positions);
+            result
         });
+        if for_cursor {
+            self.cursor_positions = Some(positions);
+        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         notices.append(&mut earlier);

@@ -45,32 +45,8 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
 /// PostgreSQL `quote_ident`: leaves simple lowercase non-keywords bare; otherwise quotes and
 /// doubles embedded double quotes.
 pub fn quote_ident(s: &str) -> Result<String, CliError> {
-    const RESERVED: &[&str] = &[
-        "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both",
-        "case", "cast", "check", "collate", "column", "constraint", "create", "current_catalog",
-        "current_date", "current_role", "current_time", "current_timestamp", "current_user", "default",
-        "deferrable", "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for",
-        "foreign", "from", "grant", "group", "having", "in", "initially", "intersect", "into",
-        "lateral", "leading", "limit", "localtime", "localtimestamp", "not", "null", "offset", "on",
-        "only", "or", "order", "placing", "primary", "references", "returning", "select",
-        "session_user", "some", "symmetric", "system_user", "table", "then", "to", "trailing", "true",
-        "union", "unique", "user", "using", "variadic", "when", "where", "window", "with",
-    ];
-    let mut chars = s.chars();
-    let first_ok = chars.next().is_some_and(|c| c == '_' || c.is_ascii_lowercase());
-    let body_ok = s.chars().all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
-    if first_ok && body_ok && !RESERVED.contains(&s) {
-        Ok(s.to_owned())
-    } else {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for c in s.chars() {
-            out.push(c);
-            if c == '"' { out.push('"'); }
-        }
-        out.push('"');
-        Ok(out)
-    }
+    // The engine's keyword table, so dumps quote exactly what `quote_ident()` quotes.
+    Ok(pgarbor::quote_identifier(s)?)
 }
 
 /// PostgreSQL literal quoting under `standard_conforming_strings = on`.
@@ -99,7 +75,8 @@ mod tests {
     #[test]
     fn identifier_quoting() {
         for (input, expected) in [("simple_name", "simple_name"), ("select", "\"select\""),
-            ("Mixed", "\"Mixed\""), ("a\"b", "\"a\"\"b\"")] {
+            ("Mixed", "\"Mixed\""), ("a\"b", "\"a\"\"b\""),
+            ("join", "\"join\""), ("like", "\"like\""), ("left", "\"left\""), ("between", "\"between\""), ("name", "name")] {
             assert_eq!(quote_ident(input).expect("quote identifier"), expected);
         }
     }

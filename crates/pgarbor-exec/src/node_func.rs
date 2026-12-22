@@ -54,8 +54,9 @@ impl FunctionScanOp {
         for item in &self.funcs {
             let it: SrfIter = match &item.expr.kind {
                 ExprKind::FuncCall(call) => {
-                    let desc = (item.expr.ty.oid == pgarbor_types::oids::RECORD).then_some(item.columns.as_slice());
-                    open_srf_desc(ex, call, item.expr.ty, &[], desc)?
+                    let desc: Option<Vec<(String, pgarbor_types::TypeId)>> = (item.expr.ty.oid == pgarbor_types::oids::RECORD)
+                        .then(|| item.names.iter().cloned().zip(item.columns.iter().copied()).collect());
+                    open_srf_desc(ex, call, item.expr.ty, &[], desc.as_deref())?
                 }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
@@ -342,15 +343,29 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
     // A leaf: no children to build (and no node numbering beyond this node's own).
     let _ = node;
     let _ = b;
-    Ok(Box::new(FunctionScanOp {
+    // PG keeps the rows the functions returned and replays them on rescan unless a parameter the
+    // functions read changed, so volatile functions do not run again. The filter is evaluated above
+    // the kept rows, on every pass. Other functions give the same rows when re-run.
+    let volatile = n.funcs.iter().any(|f| pgarbor_plan::pushdown::is_volatile(&f.expr));
+    let param_free =
+        !n.funcs.iter().any(|f| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_))));
+    let scan: Box<dyn RowSource> = Box::new(FunctionScanOp {
         funcs: n.funcs.clone(),
         with_ordinality: n.with_ordinality,
-        filter: n.filter.clone(),
+        filter: if volatile { None } else { n.filter.clone() },
         iters: None,
         done: false,
         ordinal: 0,
         ticks: 0,
-    }))
+    });
+    if !volatile {
+        return Ok(scan);
+    }
+    let kept = crate::node_basic::materialize(scan, param_free);
+    Ok(match &n.filter {
+        Some(predicate) => crate::node_basic::filter(kept, predicate.clone()),
+        None => kept,
+    })
 }
 
 pub fn build_project_set(node: &PlanNode, n: &ProjectSetNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -462,7 +477,7 @@ mod tests {
     }
 
     fn item(expr: BoundExpr) -> FunctionItem {
-        FunctionItem { expr, columns: vec![TypeId::INT4] }
+        FunctionItem { expr, columns: vec![TypeId::INT4], names: vec!["x".to_string()] }
     }
 
     #[test]

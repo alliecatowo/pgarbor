@@ -9,9 +9,11 @@ use pgarbor::{Session, SessionOptions, TxnStatus};
 use pgarbor_common::PgError;
 
 use crate::cli::ShellArgs;
+use crate::line_edit;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::{open, paths, render, sql_script};
+use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
@@ -61,6 +63,8 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
                 status
             }
         })
+    } else if interactive && line_edit::terminal_supports_editing() {
+        edit_loop(ctx, session, &args.database, branch)
     } else if interactive {
         interactive_loop(ctx, session, &args.database, branch)
     } else {
@@ -95,9 +99,12 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli:
     let mut settings = ShellSettings::default();
     for item in items {
         match item.kind {
-            ItemKind::Statement => {
+            ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
                 let started = Instant::now();
+                let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
+                session.set_copy_channel(None);
+                if ctx.out.write_all(&copy.take()).is_err() { return Exit::FAILURE; }
                 for statement in &out.statements {
                     if let Err(e) = render::print_result(ctx, session, statement, fmt) {
                         e.render(ctx);
@@ -112,11 +119,6 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli:
                     failed = true;
                     if !continue_on_error { return Exit::FAILURE; }
                 }
-            }
-            ItemKind::CopyFromStdin { .. } => {
-                let e = PgError::unimplemented("CLI-08", "COPY FROM stdin is not supported in the shell yet");
-                let _ = render::print_error(ctx, &item.text, &e);
-                return Exit::UNSUPPORTED;
             }
             ItemKind::Meta => {
                 let branch = session.branch_name();
@@ -160,12 +162,104 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
     }
 }
 
+/// Interactive input through the line editor (terminals only): same splitting and execution as
+/// [`interactive_loop`], plus history, highlighting and completion.
+fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str) -> CliResult<Exit> {
+    let mut editor = line_edit::editor()?;
+    let history = line_edit::history_path();
+    if let Some(path) = &history {
+        // A missing history file is the normal first run.
+        let _ = editor.load_history(path);
+    }
+    let mut splitter = ScriptSplitter::new();
+    let mut settings = ShellSettings::default();
+    let mut names = line_edit::Names::default();
+    // Lines of the statement being typed, stored as one history entry like psql.
+    let mut entry = String::new();
+    let result = loop {
+        // Only look at the catalog outside a transaction block: a query inside one would take
+        // the transaction's snapshot before the user's first statement.
+        if session.txn_status() == TxnStatus::Idle && splitter.state() == SplitState::Empty {
+            names.refresh(session);
+        }
+        if let Some(helper) = editor.helper_mut() {
+            helper.update(names.clone(), splitter.state());
+        }
+        let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
+        let prompt = prompt(splitter.state(), database, branch, session.txn_status(), superuser);
+        let mut line: String = match editor.readline(prompt.as_str()) {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted) => {
+                splitter = ScriptSplitter::new();
+                entry.clear();
+                continue;
+            }
+            Err(ReadlineError::Eof) => {
+                // Leave the prompt line, as the plain loop does.
+                writeln!(ctx.err).map_err(CliError::from)?;
+                break match splitter.finish() {
+                Ok(items) => process_items(ctx, session, &mut settings, branch, items).map(|_| Exit::OK),
+                    Err(e) => { e.render(ctx); Ok(e.exit) }
+                };
+            }
+            Err(e) => break Err(CliError::usage(format!("could not read from terminal: {e}"))),
+        };
+        line.push('\n');
+        // A paste can return many lines at once, COPY data among them.
+        let mut stop = None;
+        for piece in line.split_inclusive('\n') {
+            let before = splitter.state();
+            let items = match splitter.push_line(piece) {
+                Ok(items) => items,
+                Err(e) => { e.render(ctx); stop = Some(Ok(e.exit)); break; }
+            };
+            if let Some(done) = history_entry(&mut entry, piece, &before, &splitter.state()) {
+                // Losing a history entry must not stop the session.
+                let _ = editor.add_history_entry(done);
+            }
+            match process_items(ctx, session, &mut settings, branch, items) {
+                Ok(true) => { stop = Some(Ok(Exit::OK)); break; }
+                Ok(false) => (),
+                Err(e) => { stop = Some(Err(e)); break; }
+            }
+        }
+        if let Some(result) = stop {
+            break result;
+        }
+    };
+    if let Some(path) = &history {
+        if let Err(e) = editor.save_history(path) {
+            writeln!(ctx.err, "could not save history to file \"{}\": {e}", path.display()).map_err(CliError::from)?;
+        }
+    }
+    result
+}
+
+/// Add an input line, which took the splitter from `before` to `after`, to the pending `entry`,
+/// and return the entry once its command is complete. As in psql, COPY data and its terminator
+/// stay out of history.
+fn history_entry(entry: &mut String, line: &str, before: &SplitState, after: &SplitState) -> Option<String> {
+    if *before == SplitState::InCopyData {
+        return None;
+    }
+    entry.push_str(line);
+    if !matches!(after, SplitState::Empty | SplitState::InCopyData) {
+        return None;
+    }
+    let done = std::mem::take(entry);
+    let done = done.strip_suffix('\n').unwrap_or(&done);
+    (!done.trim().is_empty()).then(|| done.to_string())
+}
+
 fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {
     for item in items {
         match item.kind {
-            ItemKind::Statement => {
+            ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
                 let start = Instant::now();
+                let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
+                session.set_copy_channel(None);
+                ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
                 for statement in &out.statements {
                     render::print_result(ctx, session, statement, crate::cli::FormatArg::Table)?;
                 }
@@ -173,10 +267,6 @@ fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
                     render::print_error(ctx, &item.text, &err)?;
                 }
                 if settings.timing { ctx.info(&format!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0)); }
-            }
-            ItemKind::CopyFromStdin { .. } => {
-                let err = PgError::unimplemented("CLI-08", "COPY FROM stdin is not supported in the shell yet");
-                render::print_error(ctx, &item.text, &err)?;
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
@@ -213,6 +303,19 @@ mod tests {
         assert_eq!(prompt(SplitState::InDollarQuote("tag".into()), "db", "b", TxnStatus::Idle, true), "db[b]...$# ");
         assert_eq!(prompt(SplitState::InBlockComment(1), "db", "b", TxnStatus::Idle, true), "db[b]...*# ");
         assert_eq!(prompt(SplitState::InParen(1), "db", "b", TxnStatus::Idle, true), "db[b]...(# ");
+    }
+
+    #[test]
+    fn history_keeps_commands_and_drops_copy_data() {
+        let mut splitter = ScriptSplitter::new();
+        let mut entry = String::new();
+        let mut history = Vec::new();
+        for line in ["copy t\n", "from stdin;\n", "secret\n", "\\.\n", "select\n", "1;\n"] {
+            let before = splitter.state();
+            splitter.push_line(line).expect("valid script");
+            history.extend(history_entry(&mut entry, line, &before, &splitter.state()));
+        }
+        assert_eq!(history, ["copy t\nfrom stdin;", "select\n1;"]);
     }
 
     #[test]

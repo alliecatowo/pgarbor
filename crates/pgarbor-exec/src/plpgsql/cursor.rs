@@ -1,6 +1,7 @@
 //! PL/pgSQL cursors: OPEN / FETCH / MOVE / CLOSE and FOR over a bound cursor (PG `exec_stmt_open`,
 //! `exec_stmt_fetch`, `exec_stmt_close`, `exec_stmt_forc`) over [`crate::cursors`] portals.
 use std::cell::Cell;
+use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::BoundStatement;
@@ -113,11 +114,13 @@ impl Interp {
                 let i = self.declare_var(cx, &n, ty, Datum::Null)?;
                 self.assign_var(cx, i, val, t)?;
             }
+            self.opening_cursor = true;
             self.run_sql(cx, &decl.query.text, decl.query.offset, &|stmt| {
                 observe(stmt);
                 Ok(())
             })
         })();
+        self.opening_cursor = false;
         self.pop_scope();
         {
             let mut scopes = self.scopes.borrow_mut();
@@ -128,6 +131,17 @@ impl Interp {
             }
         }
         Ok((r?, decl.scroll, decl.query.text.clone()))
+    }
+
+    /// Register the portal of a cursor whose query has just run.
+    fn open_portal(&mut self, cx: &mut ExecContext, name: &str, rows: SpiResult, scroll: Option<bool>, text: String) -> Result<()> {
+        let txn = cx.txn.txn_id();
+        let mut portal = Portal::new(name, rows.columns, rows.rows, txn);
+        portal.no_scroll = !matches!(scroll, Some(true)) && (matches!(scroll, Some(false)) || !scrollable_text(&text));
+        portal.scroll = matches!(scroll, Some(true));
+        portal.statement = text;
+        portal.positions = Rc::new(cursors::CursorPositions(std::mem::take(&mut cx.stmt.positions)));
+        cursors::open(pid(cx), txn, portal, true)
     }
 
     pub fn exec_open(&mut self, cx: &mut ExecContext, cursor: &str, scroll: Option<bool>, query: Option<&PlQuery>, args: Option<&PlSql>) -> Result<Flow> {
@@ -150,7 +164,10 @@ impl Interp {
                 if let PlQuery::Static(s) = q {
                     check_scroll_for_update(scroll, &s.text)?;
                 }
-                (self.open_query(cx, q)?, scroll, text)
+                self.opening_cursor = true;
+                let rows = self.open_query(cx, q);
+                self.opening_cursor = false;
+                (rows?, scroll, text)
             }
             None => {
                 let (r, s, t) = self.bound_cursor_rows(cx, idx, args, &|_| {})?;
@@ -158,11 +175,7 @@ impl Interp {
                 (r, s, t)
             }
         };
-        let mut portal = Portal::new(&name, rows.columns, rows.rows, txn);
-        portal.no_scroll = !matches!(scroll, Some(true)) && (matches!(scroll, Some(false)) || !scrollable_text(&text));
-        portal.scroll = matches!(scroll, Some(true));
-        portal.statement = text;
-        cursors::open(pid(cx), txn, portal, true)?;
+        self.open_portal(cx, &name, rows, scroll, text)?;
         self.vars.borrow_mut()[idx].value = Datum::Text(name);
         Ok(Flow::Normal)
     }
@@ -236,7 +249,7 @@ impl Interp {
     pub fn exec_close(&mut self, cx: &mut ExecContext, cursor: &str) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
         let name = self.portal_name(idx)?;
-        if !cursors::close(pid(cx), cx.txn.txn_id(), &name) {
+        if !cursors::close(pid(cx), cx.txn.txn_id(), &name)? {
             return Err(cursors::missing(&name));
         }
         Ok(Flow::Normal)
@@ -253,15 +266,41 @@ impl Interp {
             return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), format!("cursor \"{name}\" already in use")));
         }
         let writes = Cell::new(false);
-        let (rows, _, _) = self.bound_cursor_rows(cx, idx, args, &|stmt| writes.set(modifies(stmt)))?;
+        let (rows, scroll, text) = self.bound_cursor_rows(cx, idx, args, &|stmt| writes.set(modifies(stmt)))?;
+        let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
+        let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
+        self.open_portal(cx, &name, rows, scroll, text)?;
+        cursors::with_portal(pid(cx), txn, &name, |p| {
+            p.pinned = true;
+            Ok(())
+        })?;
+        // The cursor variable names the portal while the loop runs.
+        let unnamed = self.var_value(idx).is_null();
+        if unnamed {
+            self.vars.borrow_mut()[idx].value = Datum::Text(name.clone());
+        }
         // The loop variable is an implicitly declared record.
         self.push_scope(None);
         let r = (|| -> Result<Flow> {
             self.declare_var(cx, target, TypeId::of(oids::RECORD), Datum::Null)?;
             let t = PlTarget { name: vec![target.to_string()], subscripts: Vec::new(), text: target.to_string(), offset: 0 };
-            self.loop_over_portal(cx, label, &[t], rows, writes.get(), body)
+            // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
+            let mut next = |cx: &mut ExecContext| {
+                // The body may have ended the transaction, which moves the pinned portal to the new one.
+                let txn = cx.txn.txn_id();
+                let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
+                Ok(rows.pop())
+            };
+            cx.stmt.writable_loops += u32::from(writes.get());
+            let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);
+            cx.stmt.writable_loops -= u32::from(writes.get());
+            flow
         })();
         self.pop_scope();
+        cursors::close_pinned(pid(cx), &name);
+        if unnamed {
+            self.vars.borrow_mut()[idx].value = Datum::Null;
+        }
         r
     }
 }

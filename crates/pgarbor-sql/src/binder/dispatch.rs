@@ -219,8 +219,16 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
-        ExtraStatement::CreateTableAsExecute { create, execute } => {
-            super::ddl_table::bind_create_table_as_execute(b, create, execute)
+        ExtraStatement::CreateTableAsExecute { create, execute, explain } => {
+            let bound = super::ddl_table::bind_create_table_as_execute(b, create, execute)?;
+            let Some(explain) = explain else {
+                return Ok(bound);
+            };
+            let BoundStatement::Explain(mut wrapper) = utility::bind_explain(b, explain)? else {
+                return Err(PgError::internal("EXPLAIN did not bind as EXPLAIN"));
+            };
+            wrapper.statement = Box::new(bound);
+            Ok(BoundStatement::Explain(wrapper))
         }
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)

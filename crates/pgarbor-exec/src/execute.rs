@@ -29,8 +29,13 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 /// Run a planned statement to completion and shape the result: `Rows` for queries and DML with
 /// RETURNING (tag from the stream), `Command` for DML without RETURNING.
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
+    let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
     let mut stream = open_plan(plan, cx)?;
+    stream.positions = for_cursor.then(Vec::new);
     let rows = stream.fetch(cx, None)?;
+    if let Some(positions) = stream.positions.take() {
+        cx.stmt.positions = positions;
+    }
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {

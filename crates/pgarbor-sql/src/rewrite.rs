@@ -147,6 +147,7 @@ fn reprint(
         let sql = if rel.view.is_some() {
             let query = stored_query(&stored.sql)?;
             let _casts = names.enter_stored_casts(&stored.casts);
+            b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
             deparse_viewdef(new, &bound, &names, DeparseOptions::default())?
@@ -692,6 +693,28 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
+    bind_view_with(sql, old_names, env, deps, DeparseOptions::default())
+}
+
+/// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored
+/// query of view `rel` printed without redundant parentheses. `None` when `rel` is not a stored view.
+pub fn pretty_viewdef(env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+    let snap = env.snapshot();
+    let Some(relation) = snap.relation(rel) else { return Ok(None) };
+    let Some(view) = &relation.view else { return Ok(None) };
+    let names: Vec<Option<String>> =
+        relation.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
+    let opts = DeparseOptions { pretty_paren: true, wrap_column, ..DeparseOptions::default() };
+    bind_view_with(&view.query.sql, &names, env, &view.query.depends_on, opts).map(Some)
+}
+
+fn bind_view_with(
+    sql: &str,
+    old_names: &[Option<String>],
+    env: &CatalogEnv,
+    deps: &[ObjectAddress],
+    opts: DeparseOptions,
+) -> Result<String> {
     let names = stored_names(env, sql, deps);
     let query = stored_query(sql)?;
     let ctx = BindContext {
@@ -704,6 +727,8 @@ fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
+    // A definition names a virtual generated column; reading the view expands it.
+    b.keep_virtual_columns = true;
     let bq = bind_subselect(&mut b, &query, &[])?;
     let names: Vec<String> = if old_names.is_empty() {
         bq.output.iter().map(|c| c.name.clone()).collect()
@@ -717,7 +742,7 @@ fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[
             .map(|(old, col)| old.clone().unwrap_or_else(|| col.name.clone()))
             .collect()
     };
-    deparse_viewdef(env, &bq, &names, DeparseOptions::default())
+    deparse_viewdef(env, &bq, &names, opts)
 }
 
 // ---------------------------------------------------------------------------------------------

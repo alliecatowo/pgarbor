@@ -27,6 +27,7 @@
 //! Exit: 0 when the branch exists; 5 when the branch is gone. Output [`crate::reports::ResolveReport`].
 use std::path::{Component, Path, PathBuf};
 
+use crate::cmd::branch::hints::explain;
 use crate::cli::{BranchLinkArgs, BranchResolveArgs};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -43,7 +44,7 @@ pub fn link(ctx: &mut Ctx, args: &BranchLinkArgs) -> CliResult<Exit> {
         &BranchRef::name(args.branch.clone()),
         &args.handle,
         &HandleOptions { overwrite: args.overwrite, absolute_db_path: args.absolute },
-    ).map_err(CliError::from)?;
+    ).map_err(explain(&db))?;
     let report = LinkReport {
         handle_path: args.handle.display().to_string(),
         db_path: db.path().display().to_string(),

@@ -10,11 +10,15 @@
 //! * Session-level statements: `SET`/`RESET` go through the GUC table, `SHOW` returns one row;
 //!   transaction control is rejected (callers decide the error text first); others are 0A000.
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::branch_read::{BranchCatalogs, BranchCatalogsRef};
+use pgarbor_catalog::env::CatalogEnv;
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -51,24 +55,15 @@ pub fn transform_null_equals(cx: &ExecContext) -> bool {
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 /// The views it reads are locked ACCESS SHARE to the end of the transaction, as for top-level SQL.
 pub fn bind(cx: &mut ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
-    bind_with_null_equals(cx, raw, declared, hook, transform_null_equals(cx))
-}
-
-/// [`bind`] under a `transform_null_equals` remembered from an earlier analysis.
-pub(crate) fn bind_with_null_equals(
-    cx: &mut ExecContext,
-    raw: &RawStatement,
-    declared: &[TypeId],
-    hook: Option<Rc<dyn PlVarHook>>,
-    transform_null_equals: bool,
-) -> Result<BindOutput> {
-    let bound = analyze(cx, raw, declared, hook, transform_null_equals)?;
+    let transform = transform_null_equals(cx);
+    let bound = analyze(cx, raw, declared, hook, transform)?;
     lock_views(cx, &bound)?;
     Ok(bound)
 }
 
-/// The binding alone, for a caller that holds a borrow of the environment over it. It must call
-/// [`lock_views`] before it plans the statement.
+/// The binding alone, for a caller that holds a borrow of the environment over it or remembers the
+/// `transform_null_equals` of an earlier analysis. It must call [`lock_views`] before it plans the
+/// statement.
 pub(crate) fn analyze(
     cx: &ExecContext,
     raw: &RawStatement,
@@ -76,17 +71,57 @@ pub(crate) fn analyze(
     hook: Option<Rc<dyn PlVarHook>>,
     transform_null_equals: bool,
 ) -> Result<BindOutput> {
-    let ctx = BindContext {
-        env: &cx.se.env,
+    let ctx = bind_context(cx, &cx.se.env, declared, transform_null_equals);
+    match hook {
+        Some(h) => bind_with_hook(raw, &ctx, h),
+        None => pgarbor_sql::bind(raw, &ctx),
+    }
+}
+
+/// [`analyze`], also telling whether the statement read another branch's catalog, whose changes this
+/// session's snapshot does not show.
+pub(crate) fn analyze_tracking_branches(
+    cx: &ExecContext,
+    raw: &RawStatement,
+    declared: &[TypeId],
+    hook: Rc<dyn PlVarHook>,
+    transform_null_equals: bool,
+) -> Result<(BindOutput, bool)> {
+    let Some(catalogs) = cx.se.env.branch_catalogs() else {
+        return Ok((analyze(cx, raw, declared, Some(hook), transform_null_equals)?, false));
+    };
+    let used = Arc::new(TrackedCatalogs { inner: Arc::clone(catalogs), used: AtomicBool::new(false) });
+    let env = cx.se.env.clone().with_branch_catalogs(used.clone());
+    let out = bind_with_hook(raw, &bind_context(cx, &env, declared, transform_null_equals), hook)?;
+    Ok((out, used.used.load(Ordering::Relaxed)))
+}
+
+#[derive(Debug)]
+struct TrackedCatalogs {
+    inner: BranchCatalogsRef,
+    used: AtomicBool,
+}
+
+impl BranchCatalogs for TrackedCatalogs {
+    fn env(&self, branch: &str) -> Result<(BranchId, CatalogEnv)> {
+        self.used.store(true, Ordering::Relaxed);
+        self.inner.env(branch)
+    }
+}
+
+fn bind_context<'a>(
+    cx: &ExecContext,
+    env: &'a CatalogEnv,
+    declared: &[TypeId],
+    transform_null_equals: bool,
+) -> BindContext<'a> {
+    BindContext {
+        env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
         transform_null_equals,
-    };
-    match hook {
-        Some(h) => bind_with_hook(raw, &ctx, h),
-        None => pgarbor_sql::bind(raw, &ctx),
     }
 }
 
