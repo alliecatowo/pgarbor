@@ -107,7 +107,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
         AlterAction::RenameSchema { old, new } => {
-            run_plain(cx, |d| d.rename_schema(old, new))?;
+            run_plain(cx, |d| d.rename_schema(old, new, &rw))?;
         }
         AlterAction::SchemaOwner { name, new_owner } => {
             let new_owner = *new_owner;
