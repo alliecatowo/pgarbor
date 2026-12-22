@@ -4,7 +4,7 @@
 //! (`crate::resolve`, CAT-04). Cheap to clone (Arc'd parts). Fully implemented.
 use crate::search_path::{resolve_search_path, ResolvedSearchPath, SearchPath};
 use crate::snapshot::CatalogSnapshot;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, Result, Severity};
 use pgarbor_types::anon_record::RecordShapes;
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ pub struct CatalogEnv {
     row_security: bool,
     /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
     check_function_bodies: bool,
+    /// The `icu_validation_level` GUC; `None` = `disabled`.
+    icu_validation_level: Option<Severity>,
     /// Non-empty while re-binding stored text (`stored_names`).
     pub(crate) stored: crate::stored_names::NameFrames,
     /// Conversions recorded by the stored expressions being re-bound, innermost last.
@@ -115,6 +117,7 @@ impl CatalogEnv {
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
             check_function_bodies: true,
+            icu_validation_level: Some(Severity::Warning),
             stored: Default::default(),
             stored_casts: Default::default(),
             pending: Default::default(),
@@ -167,7 +170,17 @@ impl CatalogEnv {
     pub fn with_session(mut self, session_user: Oid, database: Oid) -> CatalogEnv {
         self.session_user = session_user;
         self.database = database;
+        self.collations = Default::default();
         self
+    }
+
+    /// Same env with the `icu_validation_level` setting (`None` = `disabled`).
+    pub fn with_icu_validation_level(mut self, level: Option<Severity>) -> CatalogEnv {
+        self.icu_validation_level = level;
+        self
+    }
+    pub fn icu_validation_level(&self) -> Option<Severity> {
+        self.icu_validation_level
     }
 
     /// Same env with the `check_function_bodies` setting.
@@ -260,6 +273,10 @@ impl CatalogEnv {
     }
     pub fn database(&self) -> Oid {
         self.database
+    }
+    /// Encoding of the session's database.
+    pub fn database_encoding(&self) -> i32 {
+        self.collations.database_text(|| self.read_database_text()).encoding
     }
     /// Unqualified-CREATE target, or 3F000 `no schema has been selected to create in`.
     pub fn creation_namespace(&self) -> Result<Oid> {

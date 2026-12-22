@@ -124,6 +124,7 @@ impl Session {
                 .with_session(self.session_user_oid, self.database_oid)
                 .with_row_security(guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+                .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
                 .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid))
                 .with_record_shapes(self.record_shapes.clone())
                 .with_reads_role_oids(self.reads_role_oids);
@@ -153,6 +154,7 @@ impl Session {
         let sp = guc_derive::search_path(&self.guc)?;
         let row_security = guc_derive::row_security(&self.guc)?;
         let check_bodies = guc_derive::check_function_bodies(&self.guc)?;
+        let icu_validation = guc_derive::icu_validation_level(&self.guc)?;
         let user = self.user_oid;
         let session_user = self.session_user_oid;
         let database = self.database_oid;
@@ -167,6 +169,7 @@ impl Session {
                 && old.database() == database
                 && old.row_security() == row_security
                 && old.check_function_bodies() == check_bodies
+                && old.icu_validation_level() == icu_validation
             {
                 let candidate = CatalogEnv::new(snap.clone(), &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?;
                 if candidate.search_path() == old.search_path()
@@ -187,7 +190,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_icu_validation_level(icu_validation).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }

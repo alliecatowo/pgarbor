@@ -75,6 +75,14 @@ pub trait TypeEnv {
     fn open_collation(&self, _oid: Oid) -> Result<Option<Arc<crate::text::collate::TextCollation>>> {
         Ok(None)
     }
+    /// Encoding and default collation of the session's database.
+    fn database_text(&self) -> crate::text::locale::DatabaseText {
+        crate::text::locale::DatabaseText::default()
+    }
+    /// How the user-defined collation `oid` classifies characters.
+    fn collation_ctype(&self, _oid: Oid) -> crate::text::locale::Ctype {
+        crate::text::locale::Ctype::Unicode
+    }
     /// Registry that names the column types of anonymous records (`anon_record`). A session's
     /// environments share their own.
     fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
@@ -314,7 +322,7 @@ pub struct FuncCtx<'a> {
     pub arg_types: &'a [TypeId],
     /// Resolved result type of this call (typmod included when known).
     pub result_type: TypeId,
-    /// Input collation OID (0 = none/default). v1 treats every collation as C/codepoint order.
+    /// Input collation OID (0 = none/default).
     pub collation: Oid,
 }
 
@@ -322,6 +330,18 @@ impl<'a> FuncCtx<'a> {
     /// The I/O context derived from this call context.
     pub fn io_ctx(&self) -> IoCtx<'a> {
         IoCtx { env: self.env, config: self.io, now: Some(self.session.transaction_timestamp()) }
+    }
+    /// How the input collation classifies and case-maps characters.
+    pub fn ctype(&self) -> crate::text::locale::Ctype {
+        use crate::text::{collate::TextOrder, locale};
+        match self.collation {
+            0 | crate::oids::DEFAULT_COLLATION => self.env.database_text().ctype,
+            c => match self.env.text_order() {
+                TextOrder::Icu(_) => locale::Ctype::UnicodeFull,
+                _ if c < pgarbor_common::FIRST_NORMAL_OID => locale::builtin_ctype(c).unwrap_or_default(),
+                _ => self.env.collation_ctype(c),
+            },
+        }
     }
     /// Same context with different argument / result types (used when one implementation calls another).
     pub fn with_types(&self, arg_types: &'a [TypeId], result_type: TypeId) -> FuncCtx<'a> {

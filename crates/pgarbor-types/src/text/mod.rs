@@ -15,4 +15,5 @@ mod unicode;
 mod unicode_data;
 pub mod io;
 pub mod like;
+pub mod locale;
 pub mod regex;

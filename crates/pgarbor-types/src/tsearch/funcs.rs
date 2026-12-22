@@ -473,7 +473,7 @@ fn ts_debug(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
 
 fn ts_lexize(args: &[Datum], ctx: &FuncCtx) -> TsResult<Datum> {
     let dictionary = build::dictionary_of(ctx, oid(&args[0])?)?;
-    Ok(build::lexize(&dictionary, text(&args[1])?).map_or(Datum::Null, text_array))
+    Ok(build::lexize(ctx, &dictionary, text(&args[1])?).map_or(Datum::Null, text_array))
 }
 
 // --- statistics and rewriting from a query ---------------------------------------------------

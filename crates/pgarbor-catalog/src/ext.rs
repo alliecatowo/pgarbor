@@ -1090,15 +1090,17 @@ impl CatalogEnv {
         self.snapshot().collation_info(oid)
     }
 
-    /// Collation usable with the database encoding (UTF8) named `name` in `ns`.
+    /// Collation usable with the database encoding named `name` in `ns`.
     pub fn collation_in_ns(&self, ns: Oid, name: &str) -> Option<Oid> {
-        let usable = |enc: i32| enc == -1 || enc == builtin::UTF8_ENCODING;
+        let encoding = self.database_encoding();
+        let icu = crate::ddl::locale::icu_supports_encoding(encoding);
+        let usable = |provider: u8, of: i32| if of == -1 { provider != b'i' || icu } else { of == encoding };
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.encoding)) {
+            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.provider, c.encoding)) {
                 return Some(c.oid);
             }
         }
-        self.snapshot().user_collations().find(|c| c.namespace == ns && c.name == name && usable(c.encoding)).map(|c| c.oid)
+        self.snapshot().user_collations().find(|c| c.namespace == ns && c.name == name && usable(c.provider, c.encoding)).map(|c| c.oid)
     }
 
     /// PG `CollationIsVisible`.

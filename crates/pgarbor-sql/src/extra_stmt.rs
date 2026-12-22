@@ -315,6 +315,24 @@ pub enum LargeObjectAction {
     OwnerTo(Ident),
 }
 
+/// One option of CREATE DATABASE as written (PG `createdb_opt_item`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseOption {
+    pub name: String,
+    pub value: DatabaseOptionValue,
+    /// 1-based character position of the option.
+    pub pos: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DatabaseOptionValue {
+    Default,
+    Integer(i64),
+    /// A string, a word or a number that is not an integer.
+    Text(String),
+}
+
+
 /// Statements parsed by `parser_extra`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -378,7 +396,7 @@ pub enum ExtraStatement {
     /// `ALTER DOMAIN name action`.
     AlterDomain { name: ObjectName, action: AlterDomainAction },
     /// `CREATE DATABASE name [WITH] option ...`; `None` values are `DEFAULT`.
-    CreateDatabase { name: Ident, options: Vec<(String, Option<String>)> },
+    CreateDatabase { name: Ident, options: Vec<DatabaseOption> },
     /// `ALTER DATABASE name action`.
     AlterDatabase { name: Ident, action: AlterDatabaseAction },
     /// `DROP OWNED BY role, ... [CASCADE|RESTRICT]`.

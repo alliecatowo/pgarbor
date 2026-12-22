@@ -4,6 +4,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use unicode_normalization::UnicodeNormalization;
 
 use super::collate::TextOrder;
+use super::locale::Ctype;
 use super::unicode_data::{ASSIGNED, CASEFOLD_EXCEPTIONS};
 use crate::context::FuncCtx;
 use crate::datum::Datum;
@@ -86,29 +87,17 @@ fn fold(c: char) -> char {
 pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     super::funcs::check_case_collation(ctx.collation, "lower")?;
     let s = text(args, 0)?;
-    Ok(Datum::Text(match ctx.env.text_order() {
-        TextOrder::Icu(c) => c.fold(s, fold),
-        _ => fold_str(s, ctx.collation),
+    Ok(Datum::Text(match (ctx.env.text_order(), ctx.ctype()) {
+        (TextOrder::Icu(c), _) => c.fold(s, fold),
+        (_, Ctype::Ascii) => s.to_ascii_lowercase(),
+        (_, Ctype::Unicode) => s.chars().map(fold).collect(),
+        (_, Ctype::UnicodeFull) => super::collate::full_fold(s, fold),
     }))
-}
-
-fn fold_str(s: &str, collation: u32) -> String {
-    if super::funcs::ascii_ctype(collation) {
-        s.to_ascii_lowercase()
-    } else {
-        s.chars().map(fold).collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn c_collation_folds_ascii_only() {
-        assert_eq!(fold_str("\u{3a3}A\u{c9}", 950), "\u{3a3}a\u{c9}");
-        assert_eq!(fold_str("\u{3a3}A", 0), "\u{3c3}a");
-    }
 
     #[test]
     fn normalizes_around_unassigned_code_points() {

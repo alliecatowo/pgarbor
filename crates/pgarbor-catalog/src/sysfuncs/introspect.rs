@@ -50,6 +50,7 @@ pub const NAMES: &[&str] = &[
     "pg_index_column_has_property",
     "_pg_index_position",
     "pg_collation_actual_version",
+    "pg_database_collation_actual_version",
     "pg_input_is_valid",
     "pg_input_error_info",
     "_pg_truetypid",
@@ -112,6 +113,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
         "_pg_index_position" => index_position(ctx, args),
         "pg_collation_actual_version" => collation_actual_version(ctx, args),
+        "pg_database_collation_actual_version" => database_collation_actual_version(ctx, args),
         "pg_input_is_valid" => input_is_valid(ctx, args),
         "pg_input_error_info" => input_error_info(ctx, args),
         "_pg_truetypid" => {
@@ -477,11 +479,24 @@ fn collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datu
     }
     match ctx.env.collation_info(oid) {
         Some(c) => {
-            let version = crate::ddl::ext_misc::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+            let version = crate::ddl::locale::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
             Ok(version.map_or(Datum::Null, Datum::Text))
         }
         None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
     }
+}
+
+/// `pg_database_collation_actual_version(oid)`: the same for the default collation of a database.
+fn database_collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Some(oid) = oid_arg(args, 0) else {
+        return Ok(Datum::Null);
+    };
+    let db = ctx.env.snapshot().database(oid).ok_or_else(|| {
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("database with OID {oid} does not exist"))
+    })?;
+    let version =
+        crate::ddl::locale::actual_collation_version(db.locale_provider, Some(&db.collate), db.locale.as_deref());
+    Ok(version.map_or(Datum::Null, Datum::Text))
 }
 
 // ---------------------------------------------------------------- input validation

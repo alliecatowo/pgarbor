@@ -665,7 +665,7 @@ pub(crate) fn simple_lower(c: char) -> char {
 
 /// Simple uppercase mapping. A character whose full mapping is multi-character keeps itself
 /// (`ß` stays `ß`), which is the simple mapping for it.
-fn simple_upper(c: char) -> char {
+pub(super) fn simple_upper(c: char) -> char {
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {
         (Some(u), None) => u,
@@ -674,7 +674,7 @@ fn simple_upper(c: char) -> char {
 }
 
 /// Simple titlecase mapping: the Latin digraphs differ from uppercase, the rest use uppercase.
-fn simple_title(c: char) -> char {
+pub(super) fn simple_title(c: char) -> char {
     match c as u32 {
         0x1C4..=0x1C6 => '\u{1C5}',
         0x1C7..=0x1C9 => '\u{1C8}',
@@ -682,11 +682,6 @@ fn simple_title(c: char) -> char {
         0x1F1..=0x1F3 => '\u{1F2}',
         _ => simple_upper(c),
     }
-}
-
-/// Whether the collation classifies and case-maps ASCII only: `C`, `POSIX` and `ucs_basic`.
-pub(super) fn ascii_ctype(collation: u32) -> bool {
-    matches!(collation, 950 | 951 | 962)
 }
 
 /// 42P22 when the case mapping has no determinable collation. `casefold` reports itself as
@@ -705,11 +700,7 @@ fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if let TextOrder::Icu(c) = ctx.env.text_order() {
         return c.lower(s).map(Datum::Text);
     }
-    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
-        s.to_ascii_lowercase()
-    } else {
-        s.chars().map(simple_lower).collect()
-    }))
+    Ok(Datum::Text(ctx.ctype().lower(s)))
 }
 
 fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -718,38 +709,18 @@ fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if let TextOrder::Icu(c) = ctx.env.text_order() {
         return c.upper(s).map(Datum::Text);
     }
-    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
-        s.to_ascii_uppercase()
-    } else {
-        s.chars().map(simple_upper).collect()
-    }))
+    Ok(Datum::Text(ctx.ctype().upper(s)))
 }
 
-/// Words are maximal runs of alphanumerics: the first character of each word is titlecased, the
-/// rest are lowercased, and everything else is copied unchanged.
 fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "initcap")?;
-    let ascii = ascii_ctype(ctx.collation);
     let s = text_arg(a, 0)?;
     // ICU titlecases at word boundaries, which are those below only in plain words.
     let plain = |c: char| c.is_ascii_alphanumeric() || c.is_ascii_whitespace();
     if matches!(ctx.env.text_order(), TextOrder::Icu(_)) && !s.chars().all(plain) {
         return Err(PgError::unimplemented("SQL-14", "initcap() with an ICU collation"));
     }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_alnum = false;
-    for c in s.chars() {
-        let alnum = if ascii { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() };
-        if !alnum {
-            out.push(c);
-        } else if prev_alnum {
-            out.push(if ascii { c.to_ascii_lowercase() } else { simple_lower(c) });
-        } else {
-            out.push(if ascii { c.to_ascii_uppercase() } else { simple_title(c) });
-        }
-        prev_alnum = alnum;
-    }
-    Ok(Datum::Text(out))
+    Ok(Datum::Text(ctx.ctype().initcap(s)))
 }
 
 fn ltrim(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

@@ -15,8 +15,8 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::system_funcs::{ENCODINGS, encoding_id};
 
 const LEASE: &str = "TYP-14";
-const SQL_ASCII: i32 = 0;
-const UTF8: i32 = 6;
+pub const SQL_ASCII: i32 = 0;
+pub const UTF8: i32 = 6;
 const MULE_INTERNAL: i32 = 7;
 
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
@@ -30,7 +30,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     Some(FuncImpl::Scalar(f))
 }
 
-fn name_of(encoding: i32) -> &'static str {
+/// PG `PG_VALID_BE_ENCODING`: an encoding a database can have. The others are for clients only.
+pub fn is_server_encoding(encoding: i32) -> bool {
+    const KOI8U: i32 = 34;
+    (SQL_ASCII..=KOI8U).contains(&encoding)
+}
+
+/// The canonical name (PG `pg_encoding_to_char`), empty for an unknown number.
+pub fn name_of(encoding: i32) -> &'static str {
     usize::try_from(encoding).ok().and_then(|i| ENCODINGS.get(i)).map_or("", |e| e.0)
 }
 

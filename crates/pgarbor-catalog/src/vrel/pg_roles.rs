@@ -240,8 +240,7 @@ impl VirtualRelation for PgDatabase {
                 _ => (PERSISTED_FROZEN_XID, PERSISTED_MIN_MXID),
             };
             let tablespace = builtin_row.map(|b| b.tablespace).unwrap_or(builtin::DEFAULT_TABLESPACE);
-            let coll_version = builtin_row.and_then(|b| b.coll_version);
-            let icu_rules = builtin_row.and_then(|b| b.icu_rules);
+            let coll_version = db.coll_version.as_deref().or(builtin_row.and_then(|b| b.coll_version));
 
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(db.oid))
@@ -259,7 +258,7 @@ impl VirtualRelation for PgDatabase {
                 .set("datcollate", d::text(&db.collate))
                 .set("datctype", d::text(&db.ctype))
                 .set("datlocale", d::opt_text(db.locale.as_deref()))
-                .set("daticurules", d::opt_text(icu_rules))
+                .set("daticurules", d::opt_text(db.icu_rules.as_deref()))
                 .set("datcollversion", d::opt_text(coll_version))
                 .set("datacl", d::acl_array(db.acl.as_ref()));
             rows.push(b.finish()?);

@@ -46,6 +46,7 @@ use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{FuncCtx, IoConfig, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{PlanContext, PlannerState};
@@ -266,17 +267,13 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if f.retset || f.variadic || f.volatility != Volatility::Immutable {
                 return Ok(None);
             }
-            // Folding runs without an input collation; a call that has one is left to execution.
-            if !matches!(f.input_collation, 0 | pgarbor_types::oids::DEFAULT_COLLATION) {
-                return Ok(None);
-            }
-            fold_call(ctx, f.func, &f.args, e.ty)
+            fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)
         }
         ExprKind::Op(o) => {
-            if o.op.volatility != Volatility::Immutable || o.op.collation != 0 {
+            if o.op.volatility != Volatility::Immutable {
                 return Ok(None);
             }
-            fold_call(ctx, o.op.proc, &o.args, e.ty)
+            fold_call(ctx, o.op.proc, o.op.collation, &o.args, e.ty)
         }
         ExprKind::DistinctFrom(d) => {
             if d.eq.volatility != Volatility::Immutable || d.eq.collation != 0 {
@@ -437,7 +434,17 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
 }
 
 /// Fold a call of immutable builtin `proc` whose arguments are all constants.
-fn fold_call(ctx: &PlanContext, proc: Oid, args: &[BoundExpr], result_ty: TypeId) -> Result<Option<Datum>> {
+fn fold_call(
+    ctx: &PlanContext,
+    proc: Oid,
+    collation: Oid,
+    args: &[BoundExpr],
+    result_ty: TypeId,
+) -> Result<Option<Datum>> {
+    // Whether the lack of a collation matters is known when the call runs.
+    if collation == pgarbor_types::oids::INDETERMINATE_COLLATION {
+        return Ok(None);
+    }
     let vals = match const_values(args) {
         Some(v) => v,
         None => return Ok(None),
@@ -447,7 +454,10 @@ fn fold_call(ctx: &PlanContext, proc: Oid, args: &[BoundExpr], result_ty: TypeId
         None => return Ok(None),
     };
     let types: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
-    invoke(ctx, &h, &vals, &types, result_ty).map(Some)
+    with_ctx(ctx, &types, result_ty, |fc| {
+        with_collation(fc.env, collation, |env| h.call(&vals, &FuncCtx { env, collation, ..*fc }))
+    })
+    .map(Some)
 }
 
 /// `x op ANY/ALL (array)` with constant operands (PG `ExecEvalScalarArrayOp` semantics).

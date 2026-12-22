@@ -54,7 +54,7 @@ pub fn lexize_token(
     word: &str,
 ) -> TsResult<Option<(u32, Vec<String>)>> {
     for &oid in config.mappings.get(&i32::from(kind)).into_iter().flatten() {
-        if let Some(lexemes) = lexize(&*dictionary_of(ctx, oid)?, word) {
+        if let Some(lexemes) = lexize(ctx, &*dictionary_of(ctx, oid)?, word) {
             return Ok(Some((oid, lexemes)));
         }
     }
@@ -62,8 +62,8 @@ pub fn lexize_token(
 }
 
 /// Offer `word` to a dictionary: `None` if it does not know it, an empty list for a stop word.
-pub fn lexize(dictionary: &Dictionary, word: &str) -> Option<Vec<String>> {
-    dictionary.lexize(word).map(|found| found.into_iter().map(|l| l.text).collect())
+pub fn lexize(ctx: &FuncCtx, dictionary: &Dictionary, word: &str) -> Option<Vec<String>> {
+    dictionary.lexize(ctx.env.database_text().ctype, word).map(|found| found.into_iter().map(|l| l.text).collect())
 }
 
 /// Whether a token is too long to index, with PostgreSQL's notice when it is.
