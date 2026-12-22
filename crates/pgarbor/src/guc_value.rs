@@ -516,6 +516,12 @@ pub fn parse_enum(def: &GucDef, text: &str) -> Result<&'static str> {
             return Ok(*label);
         }
     }
+    // The message levels accept `debug` as a hidden spelling of `debug2`.
+    if text.eq_ignore_ascii_case("debug") {
+        if let Some(label) = def.enumvals.iter().find(|l| **l == "debug2") {
+            return Ok(*label);
+        }
+    }
     // Boolean aliases for enums that have on/off labels.
     let has_on = def.enumvals.iter().any(|l| *l == "on");
     let has_off = def.enumvals.iter().any(|l| *l == "off");
@@ -781,5 +787,16 @@ mod tests {
         assert_eq!(parse_int(def("work_mem"), "0x40").unwrap(), 64);
         assert!(matches!(lex_value(def("work_mem"), "08"), Err(Some(_))));
         assert!(matches!(lex_value(def("work_mem"), ".5"), Ok(v) if v == 0.5));
+    }
+}
+
+#[cfg(test)]
+mod debug_alias_tests {
+    use super::*;
+
+    #[test]
+    fn debug_is_a_hidden_spelling_of_debug2() {
+        let def = crate::guc_table::GUC_DEFS.iter().find(|d| d.name == "client_min_messages");
+        assert_eq!(def.and_then(|d| parse_enum(d, "DEBUG").ok()), Some("debug2"));
     }
 }
