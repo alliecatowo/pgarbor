@@ -438,10 +438,15 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
         return Err(syntax_near(&opt.to_string(), None));
     };
     let name = fold_ident(key);
+    let raw = value.to_string();
     if name != "fillfactor" {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\"")));
+        // Other heap parameters (autovacuum_*, vacuum_*, parallel_workers, ...) are checked by the catalog.
+        // A quoted value ('off') is the same value as the bare word.
+        let text = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or(raw.as_str(), |t| t).replace("''", "'");
+        pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
+        return Ok(format!("{name}={text}"));
     }
-    let text = value.to_string();
+    let text = raw;
     let n: i64 = match text.trim().parse() {
         Ok(n) => n,
         Err(_) => {

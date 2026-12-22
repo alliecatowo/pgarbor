@@ -1877,6 +1877,34 @@ fn check_index_tablespace(b: &mut Binder, id: &Ident) -> Result<()> {
     }
 }
 
+/// `ExtraStatement::AlterIndexColumnOptions`: `ALTER INDEX [IF EXISTS] i ALTER COLUMN c SET (..)` /
+/// `RESET (..)`. PG checks the relation first, then refuses the subcommand for every index (SQLSTATE
+/// 42809, detail "This operation is not supported for indexes."); the column is not looked up.
+pub fn bind_alter_index_column_options(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    set: bool,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    match lookup_target(b, &qn)? {
+        Some((_, RelKind::Index)) | Some((_, RelKind::PartitionedIndex)) => {
+            let verb = if set { "SET" } else { "RESET" };
+            Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action ALTER COLUMN ... {verb} cannot be performed on relation \"{}\"", qn.name),
+            )
+            .with_detail("This operation is not supported for indexes."))
+        }
+        Some(_) => Err(errors::not_a(&qn.name, "index")),
+        None if if_exists => Ok(BoundStatement::Noop {
+            tag: "ALTER INDEX".to_string(),
+            notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+        }),
+        None => Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+    }
+}
+
 /// `ExtraStatement::AlterIndex`: `ALTER INDEX [IF EXISTS] i SET (..) | RESET (..) | SET TABLESPACE t`,
 /// comma-separated. PG applies the subcommands in order; the catalog takes one reset list and one set
 /// list and applies the resets first, so a RESET after a SET in the same statement is 0A000 here.
