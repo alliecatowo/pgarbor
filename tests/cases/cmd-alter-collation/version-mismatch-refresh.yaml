@@ -1,4 +1,4 @@
-# Quarantined: the documented version-mismatch flow needs the OS collation version to change, which an isolated database cannot do.
+# The setup edits pg_collation.collversion to stand in for an OS collation version change.
 id: cmd-alter-collation.version-mismatch-refresh
 title: "REFRESH VERSION clears a recorded collation version mismatch"
 family: cmd-alter-collation
@@ -8,8 +8,6 @@ required_capabilities: [create-collation, alter-collation, icu-provider, catalog
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/alter_collation.sgml#sql-altercollation-notes (version mismatch warning and mismatch query)"
-quarantine:
-  reason: "Simulates an OS collation version change by UPDATE of pg_collation.collversion. The oracle allows it, but PGArbor exposes no user catalog writes, and a single isolated database cannot change the real library version. Revisit when a catalog-write or fixture-injection capability exists."
 sessions: [a]
 setup: |
   CREATE COLLATION cmd_vm (provider = icu, locale = 'und-x-icu');

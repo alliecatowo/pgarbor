@@ -11,10 +11,10 @@ provenance:
   ref: "ref/alter_function.sgml#sql-alterfunction (Parameters: SUPPORT support_function)"
 sessions: [a]
 setup: |
-  CREATE FUNCTION srf2() RETURNS SETOF int LANGUAGE sql AS 'SELECT generate_series(1, 2)';
+  CREATE FUNCTION srf2(int4, int4) RETURNS SETOF int LANGUAGE sql AS 'SELECT generate_series($1, $2)';
 steps:
   - sql: |
-      ALTER FUNCTION srf2() SUPPORT nosuch_support_fn
+      ALTER FUNCTION srf2(int4, int4) SUPPORT nosuch_support_fn
     expect: error
     sqlstate: "42883"
   - sql: |
@@ -22,13 +22,13 @@ steps:
     expect: rows
     comment: no support function was set by the failed statement
   - sql: |
-      ALTER FUNCTION srf2() SUPPORT generate_series_int4_support
+      ALTER FUNCTION srf2(int4, int4) SUPPORT generate_series_int4_support
     expect: ok
     comment: superuser may set a built-in support function
   - sql: |
       SELECT prosupport::regproc AS support FROM pg_proc WHERE proname = 'srf2'
     expect: rows
   - sql: |
-      SELECT count(*) AS n FROM srf2()
+      SELECT count(*) AS n FROM srf2(1, 2)
     expect: rows
     comment: the support function does not change the result set
