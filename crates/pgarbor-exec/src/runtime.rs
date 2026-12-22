@@ -311,7 +311,7 @@ pub struct PlanStream {
     /// The statement's read view (`build::open_plan`), installed while this stream runs.
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
     /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
-    after: Vec<crate::after::AfterEvent>,
+    pub(crate) after: Vec<crate::after::AfterEvent>,
 }
 
 impl PlanStream {
