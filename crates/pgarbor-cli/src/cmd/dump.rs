@@ -269,7 +269,8 @@ fn called_names(sql: &str) -> Vec<String> {
 struct ColumnDdl {
     def: String,
     attnum: i32,
-    /// Relations the generation expression names that table creation has yet to make.
+    /// Relations that table creation has yet to make: the tables whose row types the column has,
+    /// and those the generation expression names.
     needs: Vec<String>,
     /// Columns of the same table the generation expression reads.
     reads: Vec<i32>,
@@ -282,7 +283,7 @@ struct TableDdl {
     columns: Vec<ColumnDdl>,
 }
 
-/// Emit table DDL so that everything a generated column uses exists before it. A table is created
+/// Emit table DDL so that everything a column uses exists before it. A table is created
 /// whole when possible, since only `CREATE TABLE` accepts a generated column that reads a later
 /// one. A table waiting on something that depends on its own existence is created up to such a
 /// column and completed with `ADD COLUMN`, which keeps the column order. Tables for which neither
@@ -425,6 +426,14 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             column_reads.entry(required(row,0)?.to_owned()).or_default().push(column.parse().map_err(|_|CliError::internal("invalid column number"))?);
         }
     }
+    // A table's row type, and the array of it, exist once the table does.
+    let row_types=text_rows(s,"SELECT t.oid, c.oid FROM pg_type t LEFT JOIN pg_type e ON e.oid=t.typelem JOIN pg_class c ON c.reltype=COALESCE(e.oid,t.oid) WHERE c.oid>=16384 AND c.relkind='r'")?
+        .iter().map(|r|Ok((required(r,0)?.to_owned(),required(r,1)?.to_owned()))).collect::<CliResult<std::collections::HashMap<_,_>>>()?;
+    for row in text_rows(s,"SELECT objid, refobjid FROM pg_depend WHERE classid=2604 AND refclassid=1247")? {
+        if let Some(table)=row_types.get(required(&row,1)?) {
+            relation_needs.entry(required(&row,0)?.to_owned()).or_default().push(table.clone());
+        }
+    }
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
@@ -433,7 +442,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         let schema=required(r,1)?.to_owned();let name=required(r,2)?.to_owned();
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
         let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
-        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum, a.atttypid FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
         let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
         for col in columns {
             let name=required(&col,0)?.to_owned();
@@ -468,10 +477,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             }
             if generated.is_none() {names.push(name);}
             let attnum=required(&col,7)?.parse().map_err(|_|CliError::internal("invalid column number"))?;
-            let (needs,reads)=match default_oid.filter(|_|generated.is_some()) {
+            let (mut needs,reads)=match default_oid.filter(|_|generated.is_some()) {
                 Some(oid)=>(needs.cloned().unwrap_or_default(),column_reads.get(oid).cloned().unwrap_or_default()),
                 None=>Default::default(),
             };
+            needs.extend(row_types.get(required(&col,8)?).cloned());
             ddl_columns.push(ColumnDdl {def,attnum,needs,reads,identity:identity_ddl.filter(|_|!args.data_only)});
         }
         let zero_columns=ddl_columns.is_empty();
@@ -513,7 +523,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
     for qualified in schedule_tables(&table_ddl,&mut text) {
-        blockers.push(format!("{qualified} (table): generated columns that cannot be declared after what they use"));
+        blockers.push(format!("{qualified} (table): columns that cannot be declared after what they use"));
     }
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();

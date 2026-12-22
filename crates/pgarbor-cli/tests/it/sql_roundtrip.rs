@@ -332,3 +332,30 @@ fn dump_creates_relations_before_defaults_and_generated_columns_that_name_them()
     assert_eq!(rows("INSERT INTO b DEFAULT VALUES RETURNING y::text,k::text,own::text"),json!([["a","a_pkey","b"]]));
     assert_eq!(rows("SELECT me::text,x FROM selfish"),json!([["selfish",1]]));
 }
+
+#[test]
+fn dump_creates_tables_before_columns_and_expressions_using_their_row_types() {
+    let c=Cli::new();c.init();
+    for sql in [
+        "CREATE TABLE a(x int); CREATE TABLE d(k int); CREATE TABLE z(n int)",
+        "ALTER TABLE a ADD COLUMN g z GENERATED ALWAYS AS (ROW(x)::z) STORED",
+        "ALTER TABLE a ADD COLUMN plain z",
+        "ALTER TABLE a ADD COLUMN many z[]",
+        "ALTER TABLE d ALTER COLUMN k SET DEFAULT length((NULL::z)::text)",
+        "INSERT INTO a(x, plain, many) VALUES (1, ROW(2), ARRAY[ROW(3)::z])",
+    ] {
+        json_ok(c.sql("main",sql));
+    }
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
+    let rows=|db,sql|json_ok(c.run(&["--json","exec",db,"-c",sql]))["statements"][0]["rows"].clone();
+    for sql in [
+        "SELECT x, g::text, plain::text, many::text FROM a",
+        "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'd'::regclass) AND attnum > 0 ORDER BY 1, attnum",
+        "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1",
+    ] {
+        assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
+    }
+}
