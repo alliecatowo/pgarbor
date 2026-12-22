@@ -104,3 +104,23 @@ fn compare_and_reset_against_the_fork_point() {
     ok(c.run(&["branch","release-fork","feature","--yes","--db",path(&c.db)]));
     assert!(!c.run(&["branch","reset","feature","--to-fork","--yes","--db",path(&c.db)]).status.success());
 }
+
+#[test]
+fn diff_reports_the_schema_changes_of_a_branch() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE f(id int)"));
+    ok(c.run(&["branch","create","feature","--from","main","--db",path(&c.db)]));
+    json_ok(c.sql("main","CREATE TABLE late(id int)"));
+    json_ok(c.sql("feature","ALTER TABLE f ADD COLUMN x int"));
+    let report=json_ok(c.run(&["--json","branch","diff","feature","--db",path(&c.db)]));
+    assert_eq!(report["schema"].as_array().unwrap().len(),2,"{report}");
+    assert_eq!(report["schema"][0]["name"],"public.f");
+    assert_eq!(report["schema"][1]["kind"],"added");
+    assert_eq!(report["schema"][1]["name"],"public.f.x");
+    let report=json_ok(c.run(&["--json","branch","diff","feature","--against","main","--db",path(&c.db)]));
+    assert_eq!(report["against"],"main");
+    assert!(report["schema"].as_array().unwrap().iter().any(|c| c["kind"]=="removed" && c["name"]=="public.late"),"{report}");
+    ok(c.run(&["branch","diff","feature","--db",path(&c.db)]));
+    code(&c.run(&["branch","diff","main","--db",path(&c.db)]),1);
+    code(&c.run(&["branch","diff","nope","--db",path(&c.db)]),5);
+}

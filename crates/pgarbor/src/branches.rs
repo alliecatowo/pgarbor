@@ -15,6 +15,7 @@
 //! | `create_snapshot(branch, label)` / `drop_snapshot` | `engine.create_snapshot` / `engine.branches().drop_snapshot` |
 //! | `set_default_branch(name)` | `branches().set_default` |
 //! | `compare_branches(a, b)` | `branches().compare(&a, &b, &CompareOptions::default())` (`CompareReport`) |
+//! | `diff_branch(name, base)` | `branches().diff_roots` + `pgarbor_catalog::diff::diff_schemas` (`BranchDiff`) |
 //! | `export_branch(name, dest, opts)` / `detach_branch` | `engine.export_branch / detach_branch` with `DetachOptions` (standalone file, fresh db uuid) |
 //! | `compact()` | `engine.compact(&CompactOptions::default())` |
 //! | `verify()` | `branches().verify(VerifyLevel::Full)` -> `DoctorReport` |
@@ -22,14 +23,16 @@
 //! ...), unchanged.
 use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
-    CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
+    CreateSource, DeleteOptions, DetachOptions, DiffBase, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
 };
-use pgarbor_common::{BranchId, PgError, Result};
+use pgarbor_catalog::diff::diff_schemas;
+use pgarbor_catalog::persist;
+use pgarbor_common::{BranchId, PgError, Result, SqlState};
 use pgarbor_core::BranchAdminOptions;
 use pgarbor_storage::CompactOptions;
 
 use crate::database::Database;
-use crate::types::BranchInfo;
+use crate::types::{BranchDiff, BranchInfo};
 
 /// Directory state read once per operation: every branch record (tombstones included) and the id of
 /// the default branch, if one is set and active. Used to build [`BranchInfo`] values.
@@ -208,6 +211,26 @@ impl Database {
             &BranchRef::name(b),
             &CompareOptions::default(),
         )
+    }
+
+    /// Schema changes leading from `base` to the head of branch `name`, in the "postgres" database.
+    /// Table rows and the object kinds `pgarbor_catalog::diff` does not cover are not compared.
+    pub fn diff_branch(&self, name: &str, base: &DiffBase) -> Result<BranchDiff> {
+        let roots = self.inner.engine.branches().diff_roots(&BranchRef::name(name), base)?;
+        let load = |root| {
+            let tree = roots.snapshot.tree(root)?;
+            if !persist::is_bootstrapped(&tree)? {
+                return Err(PgError::new(SqlState(*b"XX001"), "database is not initialized"));
+            }
+            self.inner.catalog_cache.snapshot(&tree)
+        };
+        let schema = diff_schemas(&load(roots.base_root)?, &load(roots.head_root)?)?;
+        Ok(BranchDiff {
+            branch: roots.branch,
+            base_seq: roots.base_seq.0,
+            head_seq: roots.head_seq.0,
+            schema,
+        })
     }
 
     /// Give up the retained fork point of branch `name` so that compaction can reclaim its pages.

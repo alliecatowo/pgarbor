@@ -1,5 +1,5 @@
 mod support;
-use pgarbor::{Database, OpenOptions, SessionOptions};
+use pgarbor::{render_diff, Database, DiffBase, OpenOptions, SessionOptions};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use support::*;
 
@@ -61,4 +61,33 @@ fn active_sql_session_blocks_destructive_branch_admin() {
     assert!(db.delete_branch("busy", false).unwrap().deleted);
     db.restore_branch("busy", None).unwrap();
     assert_eq!(rows(&mut session(&db, "busy"), "SELECT 1"), expected_ids(&[1]));
+}
+
+#[test]
+fn diff_branch_lists_the_schema_changes_since_the_fork() {
+    let db = Database::in_memory().unwrap();
+    let mut main = session(&db, "main");
+    seed(&mut main);
+    db.create_branch("feature", "main").unwrap();
+    assert!(db.diff_branch("feature", &DiffBase::ForkPoint).unwrap().schema.is_empty());
+    db.create_snapshot("feature", "start").unwrap();
+    execute(&mut main, "CREATE TABLE late(id int)");
+    let mut feature = session(&db, "feature");
+    execute(&mut feature, "ALTER TABLE t ADD COLUMN x int");
+    execute(&mut feature, "CREATE INDEX t_x_idx ON t (x)");
+    // An uncommitted change is not part of the branch head.
+    execute(&mut feature, "BEGIN");
+    execute(&mut feature, "CREATE TABLE pending(id int)");
+
+    let lines = |base: DiffBase| render_diff(&db.diff_branch("feature", &base).unwrap().schema);
+    let own = "~ table public.t: column x added\n+ column public.t.x\n+ index public.t_x_idx";
+    assert_eq!(lines(DiffBase::ForkPoint), own);
+    assert_eq!(lines(DiffBase::Snapshot("start".into())), own);
+    let against = lines(DiffBase::Branch(BranchRef::name("main")));
+    assert!(against.contains("- table public.late"), "{against}");
+
+    let error = db.diff_branch("main", &DiffBase::ForkPoint).unwrap_err();
+    assert_eq!(error.sqlstate.code(), "55000");
+    let error = db.diff_branch("feature", &DiffBase::Snapshot("none".into())).unwrap_err();
+    assert_eq!(error.sqlstate.code(), "42704");
 }
