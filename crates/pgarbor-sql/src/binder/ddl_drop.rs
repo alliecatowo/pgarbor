@@ -47,7 +47,7 @@ use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::names::format_type;
 use sqlparser::ast::{
     ArgMode, CascadeOption, CommentObject, DropBehavior, FunctionDesc, Ident, ObjectName, ObjectNamePart, ObjectType,
-    OperateFunctionArg, Statement, TruncateIdentityOption,
+    OperateFunctionArg, Spanned, Statement, TruncateIdentityOption,
 };
 
 use super::context::Binder;
@@ -272,6 +272,17 @@ fn truncate_target(env: &CatalogEnv, q: &QualName) -> Result<Oid> {
     Ok(oid)
 }
 
+/// Position of the `*` that follows a TRUNCATE target name (the parser keeps no span for it).
+fn truncate_star_pos(b: &Binder, name: &ObjectName) -> Option<u32> {
+    let src = b.src;
+    let bytes = src.text().as_bytes();
+    let mut i = src.byte_offset(name.span().end)?.min(bytes.len());
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'*')).then(|| src.pos_of_byte(i))
+}
+
 /// `Statement::Truncate`.
 pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let t = match stmt {
@@ -294,6 +305,10 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
     let snap = env.snapshot();
     for target in &t.table_names {
+        // PG's grammar takes `ONLY name` or `name [*]`, never both: the `*` is the syntax error.
+        if target.only && target.has_asterisk {
+            return Err(diag::syntax_error_near("*", truncate_star_pos(b, &target.name)));
+        }
         let q = name_of(b, &target.name)?;
         let oid = truncate_target(env, &q)?;
         if target.only {
