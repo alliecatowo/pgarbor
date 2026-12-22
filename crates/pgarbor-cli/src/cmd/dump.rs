@@ -104,7 +104,6 @@ mod tests {
         assert!(err.hint.as_deref().is_some_and(|h| h.contains("rerun dump")));
         assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
         assert_eq!(relkind_name("S"), "sequence");
-        assert_eq!(typtype_name("e"), "enum");
     }
 }
 

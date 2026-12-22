@@ -27,7 +27,6 @@
 //! stored references to them.
 //!
 //! Returns the number of rows written.
-use pgarbor_common::PgError;
 use std::io::Write;
 
 use pgarbor::{ColumnInfo, Datum, FormatCode, Session, StatementResult, TypeId};
