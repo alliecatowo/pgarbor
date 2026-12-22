@@ -289,12 +289,11 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
     })
 }
 
-/// 42P01 `relation "x" does not exist` with the statement position.
+/// 42P01 `relation "x" does not exist` for the ALTER / RENAME family. PG raises this from
+/// `RangeVarGetRelidExtended` (`AlterTableLookupRelation`), which sets no error position, unlike
+/// the parser's own relation lookup for DML and DDL targets.
 fn missing_relation(qn: &QualName) -> PgError {
-    diag::with_position(
-        errors::relation_does_not_exist(qn.schema_str(), &qn.name),
-        qn.pos,
-    )
+    errors::relation_does_not_exist(qn.schema_str(), &qn.name)
 }
 
 /// Syntax error at a token (generic message when the token is not known).
