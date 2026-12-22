@@ -501,13 +501,9 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Constraint(con))?;
         self.con_record_index_created(index);
         self.record_created(ObjectAddress::constraint(coid));
-        // While CREATE TABLE runs, the partition key is stored (and checked) later.
-        if !creating {
-            if rel.kind == RelKind::PartitionedTable {
-                self.propagate_index(index)?;
-            } else {
-                self.follow_up(FollowUp::BuildIndex { index, table });
-            }
+        // An index of a partitioned table has no storage; `add_constraint` spreads it to the partitions.
+        if !creating && rel.kind != RelKind::PartitionedTable {
+            self.follow_up(FollowUp::BuildIndex { index, table });
         }
         created.push(coid);
         Ok(created)
@@ -1018,7 +1014,42 @@ impl<'a> CatalogTxn<'a> {
         if matches!(spec.kind, ConstraintSpecKind::Exclusion { .. }) {
             reject_partitioned(&rel)?;
         }
-        self.con_add(table, spec, false)
+        let created = self.con_add(table, spec, false)?;
+        for index in self.con_backing_indexes(&created) {
+            self.propagate_index(index)?;
+        }
+        Ok(created)
+    }
+
+    /// ALTER TABLE ONLY `table` ADD PRIMARY KEY / UNIQUE on a partitioned table (indexcmds.c
+    /// `DefineIndex` without recursion): the partitions get no index, so the new one stays invalid
+    /// until each partition has a matching index attached.
+    pub(crate) fn add_index_constraint_only(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
+        let rel = self.con_check_target(table, "ADD CONSTRAINT")?;
+        let created = self.con_add(table, spec, false)?;
+        let has_partitions = !self.snapshot()?.inheritance_children(table).is_empty();
+        for index in self.con_backing_indexes(&created) {
+            if let Some(idx) = self.data.indexes.get(&index).cloned() {
+                self.check_partitioned_unique(&rel, &idx)?;
+            }
+            if has_partitions {
+                self.update_index(index, |i| {
+                    i.valid = false;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(created)
+    }
+
+    /// The indexes that back the primary key and unique constraints among `constraints`.
+    fn con_backing_indexes(&self, constraints: &[Oid]) -> Vec<Oid> {
+        constraints
+            .iter()
+            .filter_map(|c| self.data.constraints.get(c))
+            .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique))
+            .map(|c| c.index)
+            .collect()
     }
 
     /// Add (or find) the NOT NULL constraint of column `attnum` and set `Column::not_null`.

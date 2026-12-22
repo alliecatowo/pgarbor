@@ -377,6 +377,9 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
         let rel = self.rec_rel(table)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
+            self.not_null_for_only_primary_key(&rel, columns)?;
+        }
         match &spec.kind {
             ConstraintSpecKind::NotNull { column } => self.not_null_recursing(table, column, only, |ddl| {
                 ddl.add_constraint(table, spec).map(|_| ())
@@ -422,9 +425,6 @@ impl<'a> CatalogTxn<'a> {
                 for (column, had) in columns.iter().zip(had) {
                     let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
                     if let (false, Some(con)) = (had, self.rec_not_null(table, attnum)?) {
-                        if only {
-                            return Err(table_definition("constraint must be added to child tables too".into()));
-                        }
                         for &child in &children {
                             self.propagate_not_null(child, column, &con.name)?;
                         }
@@ -432,8 +432,44 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             }
+            ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } if only && partitioned => {
+                self.add_index_constraint_only(table, spec).map(|_| ())
+            }
             _ => self.add_constraint(table, spec).map(|_| ()),
         }
+    }
+
+    /// `ONLY` with a primary key (`ATPrepAddPrimaryKey`): a column that is not yet NOT NULL needs every
+    /// child to have the constraint already; the parent's then becomes one more source of theirs.
+    fn not_null_for_only_primary_key(&mut self, rel: &Relation, columns: &[String]) -> Result<()> {
+        let children = self.rec_children(rel.oid)?;
+        if children.is_empty() {
+            return Ok(());
+        }
+        self.require_owner(&ObjectAddress::relation(rel.oid))?;
+        for column in columns {
+            let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
+            if self.rec_not_null(rel.oid, attnum)?.is_some() {
+                continue;
+            }
+            for &child in &children {
+                let crel = self.rec_rel(child)?;
+                let found = match crel.column_by_name(column).map(|c| c.attnum) {
+                    Some(a) => self.rec_not_null(child, a)?.is_some(),
+                    None => false,
+                };
+                if !found {
+                    return Err(PgError::new(
+                        SqlState::INTERNAL_ERROR,
+                        format!("column \"{column}\" of table \"{}\" is not marked NOT NULL", crel.name),
+                    ));
+                }
+            }
+            self.not_null_recursing(rel.oid, column, false, |ddl| {
+                ddl.ensure_not_null(rel.oid, attnum, None, true).map(|_| ())
+            })?;
+        }
+        Ok(())
     }
 
     fn add_check_below(&mut self, children: &[Oid], con: &Constraint) -> Result<()> {
