@@ -133,6 +133,10 @@ impl GucAccess for NoGuc {
     }
 }
 
+/// What PostgreSQL compares to keep a plan across `search_path` changes (PG
+/// `SearchPathMatchesCurrentEnvironment`): the schemas searched for relations and the creation schema.
+pub type PlSearchPath = (Vec<Oid>, Option<Oid>);
+
 /// One static statement or expression of a PL/pgSQL function.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlStatementKey {
@@ -149,12 +153,12 @@ pub struct PlStatementKey {
 // CONTRACT
 pub trait EngineServices {
     /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement, `None`
-    /// if it has not under this `search_path` (amendment pgarbor-exec-plpgsql-analysis).
-    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &str) -> Option<bool> {
+    /// if it has not under this resolved search path (amendment pgarbor-exec-plpgsql-analysis).
+    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &PlSearchPath) -> Option<bool> {
         None
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
-    fn plpgsql_analyzed(&self, _key: PlStatementKey, _search_path: String, _transform_null_equals: bool) {}
+    fn plpgsql_analyzed(&self, _key: PlStatementKey, _search_path: PlSearchPath, _transform_null_equals: bool) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0

@@ -41,7 +41,7 @@ use std::rc::Rc;
 use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::context::PlStatementKey;
+use pgarbor_exec::context::{PlSearchPath, PlStatementKey};
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
@@ -93,7 +93,7 @@ pub struct PreparedStore {
     /// `ctx_build::refresh_env`, cleared by `ensure_current` after revalidation).
     pub(crate) invalidated: bool,
     /// PL/pgSQL statements analysed so far: the `search_path` and `transform_null_equals` then.
-    pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, (String, bool)>>,
+    pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, (PlSearchPath, bool)>>,
 }
 
 impl PreparedStore {

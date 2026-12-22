@@ -26,7 +26,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, B
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
-use pgarbor_exec::context::PlStatementKey;
+use pgarbor_exec::context::{PlSearchPath, PlStatementKey};
 use pgarbor_exec::EngineServices;
 use std::sync::Arc;
 
@@ -180,7 +180,7 @@ fn signal_denied_role(terminate: bool) -> PgError {
 }
 
 impl EngineServices for SessionServices<'_> {
-    fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &str) -> Option<bool> {
+    fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &PlSearchPath) -> Option<bool> {
         let mut seen = self.prepared.plpgsql.borrow_mut();
         match seen.get(key) {
             Some((path, setting)) if path == search_path => Some(*setting),
@@ -191,7 +191,7 @@ impl EngineServices for SessionServices<'_> {
             None => None,
         }
     }
-    fn plpgsql_analyzed(&self, key: PlStatementKey, search_path: String, transform_null_equals: bool) {
+    fn plpgsql_analyzed(&self, key: PlStatementKey, search_path: PlSearchPath, transform_null_equals: bool) {
         self.prepared.plpgsql.borrow_mut().insert(key, (search_path, transform_null_equals));
     }
     fn backend_pid(&self) -> i32 {
