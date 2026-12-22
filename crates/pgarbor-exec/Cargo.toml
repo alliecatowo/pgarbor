@@ -21,6 +21,7 @@ base64 = { workspace = true }
 pbkdf2 = { workspace = true }
 rand = { workspace = true }
 sqlparser = { workspace = true, features = ["visitor"] }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 

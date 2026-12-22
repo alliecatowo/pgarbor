@@ -27,6 +27,7 @@
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read, Seek, Write};
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -38,7 +39,8 @@ use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tuple, Datum, TypeId};
+use tempfile::SpooledTempFile;
 
 use crate::build::open_plan;
 use crate::context::ExecContext;
@@ -51,6 +53,9 @@ use crate::tabledesc::{self, TableDesc};
 
 /// Rows fetched from the query per batch (module docs).
 const FETCH_BATCH: usize = 1000;
+
+/// Encoded bytes a [`RowSpool`] keeps in memory (PG's default `work_mem`).
+const SPOOL_MEMORY: usize = 4 * 1024 * 1024;
 
 /// Interrupt poll interval in inserted rows (`ExecTxn::check_interrupts` contract: at least once per
 /// 1024 rows in every long loop).
@@ -208,8 +213,9 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
 
         // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
         // removed and the new rows written against the current one.
+        // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
         let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
-            let rows = query_rows(cx, &plan);
+            let rows = spool_query_rows(cx, &plan);
             cx.txn.exchange_pinned_snapshot();
             Some(rows?)
         } else {
@@ -228,10 +234,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
 
         let distinct = concurrently.then(HashSet::new);
         let (n, _) = match pinned_rows {
-            Some(rows) => {
-                let mut rows = Some(rows);
-                insert_batches(cx, &td, distinct, |_| Ok(rows.take().unwrap_or_default())).map(|n| (n, None))?
-            }
+            Some(mut rows) => insert_batches(cx, &td, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
             None => insert_query_rows(cx, &plan, &td, distinct)?,
         };
         // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
@@ -317,18 +320,67 @@ fn insert_query_rows(
     Ok((inserted, stream.actuals()))
 }
 
-/// Every output row of `plan`, collected.
-fn query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<Vec<Vec<Datum>>> {
+/// Every output row of `plan`, spooled.
+fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
     let mut stream = open_plan(plan, &mut *cx)?;
-    let mut rows = Vec::new();
+    let mut spool = RowSpool::new(SPOOL_MEMORY);
     loop {
         let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
         if batch.is_empty() {
-            return Ok(rows);
+            spool.rewind()?;
+            return Ok(spool);
         }
         cx.check_interrupts()?;
-        rows.extend(batch);
+        for row in &batch {
+            spool.push(row)?;
+        }
     }
+}
+
+/// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
+/// file past it. A record is a `u32` length and the row's storage encoding.
+struct RowSpool {
+    file: BufReader<SpooledTempFile>,
+    unread: u64,
+}
+
+impl RowSpool {
+    fn new(memory: usize) -> Self {
+        RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
+    }
+
+    fn push(&mut self, row: &[Datum]) -> Result<()> {
+        let bytes = tuple::encode_row(row)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
+        let file = self.file.get_mut();
+        file.write_all(&len.to_le_bytes()).and_then(|()| file.write_all(&bytes)).map_err(spool_error)?;
+        self.unread += 1;
+        Ok(())
+    }
+
+    /// End writing: reading starts at the first row.
+    fn rewind(&mut self) -> Result<()> {
+        self.file.rewind().map_err(spool_error)
+    }
+
+    /// The next `max` rows at most; empty after the last one.
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
+        while self.unread > 0 && rows.len() < max {
+            let mut len = [0; 4];
+            self.file.read_exact(&mut len).map_err(spool_error)?;
+            bytes.resize(u32::from_le_bytes(len) as usize, 0);
+            self.file.read_exact(&mut bytes).map_err(spool_error)?;
+            rows.push(tuple::decode_row(&bytes)?);
+            self.unread -= 1;
+        }
+        Ok(rows)
+    }
+}
+
+fn spool_error(e: std::io::Error) -> PgError {
+    PgError::io("could not use temporary file", &e)
 }
 
 /// Insert the rows `fetch` returns, batch by batch, until it returns an empty one.
@@ -430,6 +482,22 @@ mod tests {
 
     fn int(v: i32) -> Datum {
         Datum::Int4(v)
+    }
+
+    #[test]
+    fn row_spool_returns_rows_in_order_from_memory_and_from_disk() {
+        for memory in [1 << 20, 16] {
+            let mut spool = RowSpool::new(memory);
+            let rows: Vec<Vec<Datum>> = (0..5).map(|i| vec![int(i), Datum::Null]).collect();
+            for row in &rows {
+                spool.push(row).unwrap();
+            }
+            assert_eq!(spool.file.get_ref().is_rolled(), memory == 16);
+            spool.rewind().unwrap();
+            assert_eq!(spool.next_batch(3).unwrap(), rows[..3]);
+            assert_eq!(spool.next_batch(3).unwrap(), rows[3..]);
+            assert!(spool.next_batch(3).unwrap().is_empty());
+        }
     }
 
     #[test]

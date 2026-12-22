@@ -209,3 +209,25 @@ fn concurrent_refresh_tells_apart_values_that_print_alike() {
     ]);
     assert_eq!(one(&mut s, "SELECT x FROM mv").len(), 2);
 }
+
+#[test]
+fn refresh_larger_than_the_spool_memory_keeps_every_row_and_reads_the_old_contents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t SELECT generate_series(1, 6000)",
+    ]);
+    run(&mut s, &[
+        "CREATE FUNCTION count_old() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END $$",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a, repeat('x', 1000) AS pad, (SELECT count_old()) AS old FROM t",
+        "CREATE OR REPLACE FUNCTION count_old() RETURNS bigint LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN (SELECT count(*) FROM public.mv); END $$",
+        "REFRESH MATERIALIZED VIEW mv",
+    ]);
+    assert_rows(
+        &mut s,
+        "SELECT count(*), sum(a), sum(length(pad)), min(old), max(old) FROM mv",
+        "SELECT 6000::bigint, 18003000::bigint, 6000000::bigint, 6000::bigint, 6000::bigint",
+    );
+}
