@@ -117,13 +117,8 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
-        // Callers route first (`insert_routed`); a partitioned table stores no rows itself.
-        let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
-        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row.to_vec())?;
-        return match before_routed_insert(ex, &leaf, leaf_row)? {
-            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row),
-            None => Err(crate::ddl_objects::unsupported_trigger("skipping a routed row in COPY or CREATE TABLE AS")),
-        };
+        // Callers route first: the partition's triggers may skip the row.
+        return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
     constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
     crate::partition::check_direct_insert(ex, td, row)?;

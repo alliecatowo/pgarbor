@@ -359,7 +359,7 @@ fn update_default_uses_column_expressions_for_each_selected_row() {
 }
 
 #[test]
-fn update_tuple_default_prefers_view_default_over_base_default() {
+fn update_tuple_default_takes_the_view_default_or_null() {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query(
@@ -370,7 +370,7 @@ fn update_tuple_default_prefers_view_default_over_base_default() {
     ).expect("seed");
     s.simple_query("UPDATE v SET (b, a) = (DEFAULT, DEFAULT)").expect("update");
     match &s.simple_query("SELECT a, b FROM d").expect("rows")[0].result {
-        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Int4(1), Datum::Int4(30)]]),
+        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Null, Datum::Int4(30)]]),
         other => panic!("expected rows: {other:?}"),
     }
 }

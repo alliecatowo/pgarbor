@@ -50,6 +50,8 @@ pub struct EpqPolicy {
     /// Qualifications to re-check against the latest row version (expressions over a TABLE row,
     /// `InputRef(attnum-1)`); `None` = EPQ unsupported for this plan shape (joins): 40001.
     pub quals: Option<Vec<BoundExpr>>,
+    /// The writer is a MERGE, which names its change differently in 27000 errors.
+    pub merge: bool,
 }
 
 pub fn update_one(
@@ -66,6 +68,10 @@ pub fn update_one(
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
     let mode = if has_trigger || touches_key(td, &assigned) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
+
+    let change = if policy.merge { "updated or deleted" } else { "updated" };
+    // PG `GetTupleForTrigger` always says "updated".
+    rowstore::check_not_self_modified(ex, td.oid, rowid, if has_trigger { "updated" } else { change })?;
 
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
@@ -110,7 +116,7 @@ pub fn update_one(
         return Ok(None);
     };
     let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
-    let stored = store_update(ex, td, rowid, &old_row, new_row, modified, &updated)?;
+    let stored = store_update(ex, td, rowid, &old_row, new_row, modified, &updated, change)?;
     Ok(Some((old_row, stored)))
 }
 
@@ -183,9 +189,12 @@ pub fn apply_update(
     let with_generated: Option<Vec<i16>> = modified_cols.map(|cols| cols.iter().copied().chain(generated).collect());
     // A trigger may have changed any column.
     let hint = if has_trigger { None } else { with_generated.as_deref() };
-    store_update(ex, td, rowid, old_row, new_row, hint, updated).map(Some)
+    store_update(ex, td, rowid, old_row, new_row, hint, updated, "updated").map(Some)
 }
 
+/// Check and store the new row. `change` names the running command's change in the error for a row its
+/// BEFORE triggers or expressions already wrote ([`rowstore::check_not_self_modified`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_update(
     ex: &mut Executor,
     td: &TableDesc,
@@ -194,12 +203,14 @@ pub(crate) fn store_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
     updated: &[i16],
+    change: &str,
 ) -> Result<Vec<Datum>> {
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
         return Err(crate::partition::partition_constraint_error(ex, td, &new_row));
     }
     constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
+    rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     rowstore::write_row(ex, td, rowid, &new_row)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
