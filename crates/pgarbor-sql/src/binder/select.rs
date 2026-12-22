@@ -363,9 +363,9 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, locking })
         }
         SetExpr::Query(_) => Err(PgError::internal("binder: parenthesized query reached the plain query body")),
-        SetExpr::Insert(_) => Err(diag::syntax_error_near("INSERT", None)),
-        SetExpr::Update(_) => Err(diag::syntax_error_near("UPDATE", None)),
-        SetExpr::Delete(_) => Err(diag::syntax_error_near("DELETE", None)),
+        SetExpr::Insert(s) => Err(dml_in_query_body(b, s, "INSERT")),
+        SetExpr::Update(s) => Err(dml_in_query_body(b, s, "UPDATE")),
+        SetExpr::Delete(s) => Err(dml_in_query_body(b, s, "DELETE")),
         SetExpr::Merge(_) => Err(diag::syntax_error_near("MERGE", None)),
     }
 }
@@ -925,4 +925,16 @@ mod tests {
         assert!(check_lockable_relations(&range, &[1]).is_ok());
         assert!(check_lockable_relations(&range, &[2]).is_err());
     }
+}
+
+/// gram.y: a data-modifying statement is not a query body. The syntax error points at its leading keyword.
+fn dml_in_query_body(b: &Binder, stmt: &sqlparser::ast::Statement, keyword: &str) -> PgError {
+    use sqlparser::ast::Statement;
+    let span = match stmt {
+        Statement::Insert(i) => Some(i.insert_token.0.span),
+        Statement::Update(u) => Some(u.update_token.0.span),
+        Statement::Delete(d) => Some(d.delete_token.0.span),
+        _ => None,
+    };
+    diag::syntax_error_near(keyword, span.and_then(|sp| b.pos_span(sp)))
 }
