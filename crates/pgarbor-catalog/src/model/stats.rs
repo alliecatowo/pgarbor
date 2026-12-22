@@ -77,6 +77,15 @@ pub fn index_pages(method: IndexMethod, entries: u64, key_size: usize) -> i32 {
     i32::try_from(pages).unwrap_or(i32::MAX)
 }
 
+/// How much was written to a table: its size, for the planner, between two counts of its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowsWritten {
+    /// Rows inserted since the table was created.
+    pub rows: u64,
+    /// Row versions written, inserts among them, since the table got its storage.
+    pub versions: u64,
+}
+
 /// Everything ANALYZE and VACUUM recorded for one relation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RelationStats {
@@ -87,6 +96,13 @@ pub struct RelationStats {
     pub tuples: f32,
     #[serde(default)]
     pub all_visible: i32,
+    /// Rows with a lower row id were on all-visible pages when VACUUM last ran; 0 without a VACUUM since the
+    /// table got its storage.
+    #[serde(default)]
+    pub visible_below: u64,
+    /// What had been written when `pages` and `tuples` were counted.
+    #[serde(default)]
+    pub counted_at: Option<RowsWritten>,
     #[serde(default)]
     pub indexes: Vec<IndexStats>,
     #[serde(default)]
@@ -349,6 +365,8 @@ mod tests {
             pages: 3,
             tuples: 0.1,
             all_visible: 0,
+            visible_below: 0,
+            counted_at: None,
             indexes: vec![IndexStats { index: 16390, pages: 2, tuples: 7.0, columns: vec![] }],
             columns: vec![ColumnStats {
                 attnum: 1,

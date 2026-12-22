@@ -20,6 +20,7 @@
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
+use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader};
 use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -109,6 +110,10 @@ pub trait ExecTxn: KvWrite {
         let rowids = self.alloc_rowids(relid, n)?;
         Ok((rowids.clone(), rowids))
     }
+    /// What was written to `relid` so far (core `Txn::rows_written`); `None` if nobody counts.
+    fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
+        Ok(None)
+    }
     /// Slots for the new versions of `n` existing rows.
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// The table is about to be written again from empty: its slots start at 1.
@@ -156,6 +161,11 @@ pub trait ExecTxn: KvWrite {
     /// newer ones.
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         Ok(None)
+    }
+    /// The value of `key` counts as read although nobody fetched it (an index-only scan and its row):
+    /// writers of the key conflict with a serializable transaction.
+    fn note_read(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
     }
     /// `get` that does not see writes made after `view` was opened. For query scans only:
     /// constraint checks and row locks must keep reading the latest version.
@@ -437,6 +447,9 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
         self.txn_mut().alloc_rows(relid, n)
     }
+    fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
+        self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
+    }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)
     }
@@ -470,6 +483,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         TxnKv::open_pinned_view(self).map(Some)
+    }
+    fn note_read(&self, key: &[u8]) -> Result<()> {
+        TxnKv::note_read(self, key)
     }
     fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         TxnKv::get_in(self, view, key)

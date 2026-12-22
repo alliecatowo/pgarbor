@@ -810,7 +810,6 @@ mod tests {
     use pgarbor_sql::ir::{FuncCallExpr, NullTest as IrNullTest};
     use pgarbor_types::catalog_data::{operators_named, CastContext};
     use pgarbor_types::cast::plan_cast;
-    use std::collections::HashMap;
 
     fn int(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)
@@ -839,7 +838,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: params,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1110,7 +1109,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

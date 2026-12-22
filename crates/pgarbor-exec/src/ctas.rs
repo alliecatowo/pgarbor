@@ -26,7 +26,7 @@
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -198,7 +198,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
                 param_types: bound.param_types.clone(),
                 param_values: None,
                 options: PlanOptions::default(),
-                table_rows: HashMap::new(),
+                rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
                 notices: Default::default()
             };
             let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
@@ -452,7 +452,7 @@ mod tests {
                 param_types: bound.param_types.clone(),
                 param_values: None,
                 options: PlanOptions::default(),
-                table_rows: HashMap::new(),
+                rows_written: None,
                 notices: Default::default()
             };
             // Utility statements have no plan; `execute` takes `None` for them.
