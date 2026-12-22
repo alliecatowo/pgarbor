@@ -353,6 +353,7 @@ fn interpret_params(
     b: &mut Binder<'_>,
     written: &[(&RoutineParam, ArgMode)],
     is_procedure: bool,
+    sql_language: bool,
 ) -> Result<(Vec<Param>, Option<Oid>)> {
     let env = b.env;
     let mut out: Vec<Param> = Vec::with_capacity(written.len());
@@ -360,6 +361,15 @@ fn interpret_params(
     let (mut n_out, mut have_variadic, mut have_defaults) = (0usize, false, false);
     for &(p, mode) in written {
         let ty = param_type(b, &p.data_type, p.type_pos)?;
+        if pgarbor_types::TypeEnv::type_info(env, ty).is_some_and(|t| t.is_shell()) {
+            let name = type_name_text(&p.data_type);
+            if sql_language {
+                return Err(invalid_fn_def(format!("SQL function cannot accept shell type {name}")));
+            }
+            let mut n = PgError::notice(format!("argument type {name} is only a shell"));
+            n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+            b.notice(n);
+        }
         if p.setof {
             let what = if is_procedure { "procedures" } else { "functions" };
             return Err(def_error(format!("{what} cannot accept set arguments"), p.pos));
@@ -422,7 +432,12 @@ fn interpret_params(
 }
 
 /// `(result type, returns a set)`.
-fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) -> Result<(Oid, bool)> {
+fn result_type(
+    b: &mut Binder<'_>,
+    cr: &CreateRoutine,
+    required: Option<Oid>,
+    sql_language: bool,
+) -> Result<(Oid, bool)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
             // PG `compute_return_type`: a shell type is accepted with a notice.
@@ -434,6 +449,9 @@ fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) ->
                 .id
                 .oid;
             if pgarbor_types::TypeEnv::type_info(b.env, ret).is_some_and(|t| t.is_shell()) {
+                if sql_language {
+                    return Err(invalid_fn_def(format!("SQL function cannot return shell type {data_type}")));
+                }
                 let mut n = PgError::notice(format!("return type {data_type} is only a shell"));
                 n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
                 b.notice(n);
@@ -587,8 +605,9 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
-    let (params, required) = interpret_params(b, &written, cr.is_procedure)?;
-    let (ret, retset) = result_type(b, cr, required)?;
+    let sql_language = lang.engine() == LanguageEngine::Sql;
+    let (params, required) = interpret_params(b, &written, cr.is_procedure, sql_language)?;
+    let (ret, retset) = result_type(b, cr, required, sql_language)?;
 
     let mut function = Function {
         oid: 0,
