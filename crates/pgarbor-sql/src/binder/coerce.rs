@@ -69,6 +69,15 @@ pub fn try_coerce(
     if arg.is_unknown() {
         return coerce_unknown(b, arg, target, cctx, form);
     }
+    // PG `coerce_type`: a composite value (or a domain over one) already is a `record`; the node is
+    // returned as it is, keeping the descriptor that functions such as `record_eq` read.
+    if target.oid == oids::RECORD {
+        let env: &dyn TypeEnv = b.env;
+        let base = if is_domain(env, arg.ty().oid) { domain_base(env, arg.ty()) } else { arg.ty() };
+        if env.type_info(base.oid).is_some_and(|t| t.typtype == b'c') {
+            return Ok(Some(arg.expr.clone()));
+        }
+    }
     check_row_arity(b, arg, target)?;
     if arg.ty().oid == oids::RECORD {
         if let ExprKind::Row(row) = &arg.expr.kind {
