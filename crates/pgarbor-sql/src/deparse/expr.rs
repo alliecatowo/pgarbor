@@ -468,6 +468,15 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
 
 // ------------------------------------------------------------------ expressions
 
+/// `e`, with its own cast printed even if implicit (PG `get_rule_expr` with `showimplicit`).
+pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    match &e.kind {
+        ExprKind::Cast(c) => coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out),
+        ExprKind::CoerceToDomain(c) => coercion(ctx, &c.arg, e.ty, false, out),
+        _ => expr(ctx, e, out),
+    }
+}
+
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
@@ -855,6 +864,11 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push(')');
         }
+        SubLinkKind::JsonArray => {
+            out.push_str("JSON_ARRAY(");
+            push_query(ctx, &s.subquery, out)?;
+            out.push(')');
+        }
         SubLinkKind::Any | SubLinkKind::All => {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
@@ -1150,6 +1164,7 @@ mod tests {
                         sql_extract,
                         sql_normalize: false,
                         input_collation: 0,
+                        packed_arg: false,
                     })),
                     TypeId::FLOAT8,
                 )
@@ -1178,6 +1193,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract: false,
+                        packed_arg: false,
                         sql_normalize,
                         input_collation: 0,
                     })),
@@ -1207,6 +1223,7 @@ mod tests {
                     sql_extract: false,
                     sql_normalize: false,
                     input_collation: 0,
+                    packed_arg: false,
                 })),
                 TypeId::TEXT,
             );
@@ -1224,6 +1241,7 @@ mod tests {
                     sql_extract: false,
                     sql_normalize: false,
                     input_collation: 0,
+                    packed_arg: false,
                 })),
                 TypeId::new(1184, -1),
             );

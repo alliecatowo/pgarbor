@@ -18,6 +18,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
 use pgarbor_catalog::ext::LanguageEngine;
@@ -88,6 +89,9 @@ impl PlVarHook for SqlFunctionHook {
     }
     fn storing_definition(&self) -> bool {
         self.storing
+    }
+    fn defer_arbiter_inference(&self) -> bool {
+        true
     }
 }
 
@@ -333,6 +337,33 @@ fn def_error(msg: impl Into<String>, pos: Option<u32>) -> PgError {
     e
 }
 
+/// PG refuses a shell type in the signature of a SQL function (42P13), whether or not bodies are checked;
+/// every other language gets a notice.
+fn check_shell(b: &mut Binder<'_>, ty: Oid, dt: &DataType, lang: Oid, side: ShellSide, pos: Option<u32>) -> Result<()> {
+    if !pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell()) {
+        return Ok(());
+    }
+    let (verb, noun) = match side {
+        ShellSide::Argument => ("accept", "argument"),
+        ShellSide::Return => ("return", "return"),
+    };
+    let name = type_name_text(dt);
+    if lang == LANG_SQL {
+        return Err(def_error(format!("SQL function cannot {verb} shell type {name}"), pos));
+    }
+    let mut notice = PgError::notice(format!("{noun} type {name} is only a shell"));
+    notice.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+    notice.position = pos;
+    b.notice(notice);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ShellSide {
+    Argument,
+    Return,
+}
+
 /// The type of a parameter. PG prints an unknown parameter type unquoted, unlike a result type, and points at
 /// it.
 fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid> {
@@ -377,7 +408,7 @@ fn interpret_params(
     b: &mut Binder<'_>,
     written: &[(&RoutineParam, ArgMode)],
     is_procedure: bool,
-    sql_language: bool,
+    lang: Oid,
 ) -> Result<(Vec<Param>, Option<Oid>)> {
     let env = b.env;
     let mut out: Vec<Param> = Vec::with_capacity(written.len());
@@ -385,15 +416,7 @@ fn interpret_params(
     let (mut n_out, mut have_variadic, mut have_defaults) = (0usize, false, false);
     for &(p, mode) in written {
         let ty = param_type(b, &p.data_type, p.type_pos)?;
-        if pgarbor_types::TypeEnv::type_info(env, ty).is_some_and(|t| t.is_shell()) {
-            let name = type_name_text(&p.data_type);
-            if sql_language {
-                return Err(invalid_fn_def(format!("SQL function cannot accept shell type {name}")));
-            }
-            let mut n = PgError::notice(format!("argument type {name} is only a shell"));
-            n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
-            b.notice(n);
-        }
+        check_shell(b, ty, &p.data_type, lang, ShellSide::Argument, p.type_pos)?;
         if p.setof {
             let what = if is_procedure { "procedures" } else { "functions" };
             return Err(def_error(format!("{what} cannot accept set arguments"), p.pos));
@@ -456,15 +479,10 @@ fn interpret_params(
 }
 
 /// `(result type, returns a set)`.
-fn result_type(
-    b: &mut Binder<'_>,
-    cr: &CreateRoutine,
-    required: Option<Oid>,
-    sql_language: bool,
-) -> Result<(Oid, bool)> {
+fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>, lang: Oid) -> Result<(Oid, bool)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
-            // PG `compute_return_type`: a shell type is accepted with a notice.
+            // PG `compute_return_type`.
             let ret = lookup_data_type(b, data_type, None)
                 .map_err(|mut e| {
                     e.position = None;
@@ -472,14 +490,7 @@ fn result_type(
                 })?
                 .id
                 .oid;
-            if pgarbor_types::TypeEnv::type_info(b.env, ret).is_some_and(|t| t.is_shell()) {
-                if sql_language {
-                    return Err(invalid_fn_def(format!("SQL function cannot return shell type {data_type}")));
-                }
-                let mut n = PgError::notice(format!("return type {data_type} is only a shell"));
-                n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
-                b.notice(n);
-            }
+            check_shell(b, ret, data_type, lang, ShellSide::Return, None)?;
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",
@@ -507,13 +518,6 @@ fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
     }
 }
 
-/// PG `format_procedure` as the CREATE OR REPLACE hint prints it: argument types joined by `,`
-/// with no space (`add2(integer,integer)`), unlike the `, `-separated `signature_string` form.
-fn procedure_identity(env: &CatalogEnv, name: &str, in_types: &[Oid]) -> String {
-    let args: Vec<String> = in_types.iter().map(|t| pgarbor_types::names::display_name(env, *t)).collect();
-    format!("{name}({})", args.join(","))
-}
-
 /// PG `ProcedureCreate` checks for `CREATE OR REPLACE` of an existing routine with the same identity.
 fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()> {
     let name = &new.name;
@@ -527,7 +531,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if new.kind == FuncKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-    let hint = format!("Use DROP {drop_word} {} first.", procedure_identity(env, name, &new.in_arg_types()));
+    let hint = format!("Use DROP {drop_word} {} first.", pgarbor_catalog::ddl::function::format_signature(env, new.namespace, name, &new.in_arg_types(), false)?);
     let fail = |msg: String| Err(invalid_fn_def(msg).with_hint(hint.clone()));
     if old.ret != new.ret || old.retset != new.retset {
         return fail(if new.kind == FuncKind::Procedure {
@@ -536,14 +540,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
             "cannot change return type of existing function".to_string()
         });
     }
-    let outputs = |f: &Function| -> Vec<(String, Oid)> {
-        f.args
-            .iter()
-            .filter(|a| !matches!(a.mode, ArgMode::In | ArgMode::Variadic))
-            .map(|a| (a.name.clone(), a.type_oid))
-            .collect()
-    };
-    if new.ret == oids::RECORD && outputs(old) != outputs(new) {
+    if new.ret == oids::RECORD && output_row(&old.args) != output_row(&new.args) {
         let e = invalid_fn_def("cannot change return type of existing function")
             .with_detail("Row type defined by OUT parameters is different.");
         return Err(e.with_hint(hint));
@@ -637,9 +634,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
-    let sql_language = lang.engine() == LanguageEngine::Sql;
-    let (params, required) = interpret_params(b, &written, cr.is_procedure, sql_language)?;
-    let (ret, retset) = result_type(b, cr, required, sql_language)?;
+    let (params, required) = interpret_params(b, &written, cr.is_procedure, lang.oid)?;
+    let (ret, retset) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
         oid: 0,
@@ -767,7 +763,8 @@ impl Validator {
     }
 }
 
-/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`).
+/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`), chosen
+/// by the language's `lanvalidator` whatever handler runs the function.
 /// `analyzed` holds the statements of a SQL-standard body.
 fn validate(
     b: &mut Binder<'_>,
@@ -801,6 +798,17 @@ fn validate(
         return Err(PgError::unimplemented("SQL-37", "C language functions"));
     }
     let Some(source) = source else { return Ok(()) };
+    // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
+    let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
+    let refused = if shell(f.ret) {
+        Some(("return", f.ret))
+    } else {
+        f.args.iter().find(|a| shell(a.type_oid)).map(|a| ("accept", a.type_oid))
+    };
+    if let Some((verb, ty)) = refused {
+        let name = b.type_name(TypeId::of(ty));
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("PL/pgSQL functions cannot {verb} type {name}")));
+    }
     if f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
@@ -989,6 +997,7 @@ impl RoutineStmt {
             table_layout: None,
             schema_elements: Vec::new(),
             overriding: self.overriding,
+            cte_overriding: self.cte_overriding.clone(),
             byte_start: self.byte_start,
             byte_end: self.byte_start + self.text.len(),
             pos: source.pos_of_byte(self.byte_start),

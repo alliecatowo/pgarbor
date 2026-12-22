@@ -129,6 +129,26 @@ mod tests {
     use super::*;
     use pgarbor_common::MemKv;
     #[test]
+    fn persisted_enum_tags_are_variant_names_not_discriminants() -> Result<()> {
+        for (value, bytes) in [
+            (ObjClass::Statistic, &b"\x01\"Statistic\""[..]),
+            (ObjClass::EventTrigger, &b"\x01\"EventTrigger\""[..]),
+            (ObjClass::TsDictionary, &b"\x01\"TsDictionary\""[..]),
+        ] {
+            assert_eq!(encode(&value)?, bytes);
+            assert_eq!(decode::<ObjClass>(b"extension", bytes)?, value);
+        }
+        for (value, bytes) in [
+            (TriggerEvent::Update, &b"\x01\"Update\""[..]),
+            (TriggerEvent::Delete, &b"\x01\"Delete\""[..]),
+        ] {
+            assert_eq!(encode(&value)?, bytes);
+            assert_eq!(decode::<TriggerEvent>(b"trigger", bytes)?, value);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn store_and_load() {
         let mut kv = MemKv::default();
         let ns = Namespace { oid: 16384, name: "s".into(), owner: 10, acl: None };

@@ -562,6 +562,16 @@ impl<'a> CatalogTxn<'a> {
                             ),
                         ));
                     }
+                    // PG `MergeWithExistingConstraint`: the local definition may not opt out of enforcement.
+                    if k.enforced && !c.enforced {
+                        return Err(PgError::new(
+                            SqlState::INVALID_OBJECT_DEFINITION,
+                            format!(
+                                "constraint \"{}\" conflicts with NOT ENFORCED constraint on relation \"{}\"",
+                                k.name, rel.name
+                            ),
+                        ));
+                    }
                     self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", k.name)));
                     let n = k.inh_count;
                     self.update_constraint(c.oid, |c| {

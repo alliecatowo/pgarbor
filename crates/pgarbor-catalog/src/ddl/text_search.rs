@@ -205,7 +205,7 @@ impl CatalogEnv {
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_config(&self, name: &QName) -> Result<Option<TsConfig>> {
         if let Some(schema) = &name.schema {
-            let ns = self.namespace_oid(schema)?;
+            let ns = self.explicit_namespace_oid(schema)?;
             self.check_ts_schema_usage(ns)?;
             return Ok(self.ts_config_in_namespace(ns, &name.name));
         }
@@ -250,7 +250,7 @@ impl CatalogEnv {
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_dict(&self, name: &QName) -> Result<Option<TsDict>> {
         if let Some(schema) = &name.schema {
-            let ns = self.namespace_oid(schema)?;
+            let ns = self.explicit_namespace_oid(schema)?;
             self.check_ts_schema_usage(ns)?;
             return Ok(self.ts_dict_in_namespace(ns, &name.name));
         }
@@ -397,7 +397,7 @@ impl CatalogEnv {
 
     fn ts_builtin_namespace(&self, name: &QName) -> Result<bool> {
         if let Some(schema) = &name.schema {
-            let ns = self.namespace_oid(schema)?;
+            let ns = self.explicit_namespace_oid(schema)?;
             self.check_ts_schema_usage(ns)?;
             return Ok(ns == PG_CATALOG_NAMESPACE);
         }
@@ -525,7 +525,7 @@ impl CatalogTxn<'_> {
     pub fn create_ts_config(&mut self, name: &QName, defs: &[(String, TsOptionValue)]) -> Result<()> {
         let env = self.env()?;
         let ns = match &name.schema {
-            Some(schema) => env.namespace_oid(schema)?,
+            Some(schema) => env.explicit_namespace_oid(schema)?,
             None => env.creation_namespace()?,
         };
         self.require_schema_create(ns)?;
@@ -691,7 +691,7 @@ impl CatalogTxn<'_> {
     pub fn create_ts_dict(&mut self, name: &QName, defs: &[(String, Option<TsArg>)]) -> Result<()> {
         let env = self.env()?;
         let ns = match &name.schema {
-            Some(schema) => env.namespace_oid(schema)?,
+            Some(schema) => env.explicit_namespace_oid(schema)?,
             None => env.creation_namespace()?,
         };
         self.require_schema_create(ns)?;

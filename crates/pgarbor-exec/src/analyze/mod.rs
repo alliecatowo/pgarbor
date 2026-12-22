@@ -5,6 +5,8 @@ mod extended;
 pub(crate) mod sizes;
 
 use std::collections::HashSet;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
@@ -19,15 +21,15 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{Cleanup, HeapSpace, Survey, Vacuumed};
-use crate::index_method::brin;
+use crate::heap_space::{stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
+use crate::index_method::{self, brin};
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
-use crate::tabledesc::{self, TableDesc};
-use crate::{error, eval, index_key, perm, ExecResult};
+use crate::tabledesc::{self, IndexDesc, TableDesc};
+use crate::{error, eval, perm, ExecResult};
 
 /// One relation to process.
-struct Work {
+pub struct VacuumWork {
     relation: Oid,
     /// Column names (empty = all).
     columns: Vec<String>,
@@ -39,19 +41,14 @@ struct Work {
 
 pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecResult> {
     let tag = if v.vacuum { "VACUUM" } else { "ANALYZE" };
-    if !v.only_database_stats {
-        for work in work_list(cx, v)? {
-            match work.toast {
-                Some(toast) => vacuum_toast(cx, v, &work, toast)?,
-                None => process(cx, v, &work)?,
-            }
-        }
+    for work in vacuum_work_list(cx, v)? {
+        vacuum_relation(cx, v, &work)?;
     }
     Ok(ExecResult::command(tag))
 }
 
 /// VACUUM that names a TOAST table: its owner's vacuum without the main table.
-fn vacuum_toast(cx: &mut ExecContext, v: &BoundVacuum, work: &Work, toast: Oid) -> Result<()> {
+fn vacuum_toast(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork, toast: Oid) -> Result<()> {
     let name = cx.se.env.snapshot().relation(toast).map(|r| r.name.clone()).unwrap_or_default();
     if let Some(database) = &v.verbose {
         info(cx, format!("vacuuming \"{database}.pg_toast.{name}\""));
@@ -75,7 +72,10 @@ fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
 
 /// Expand the written targets to partitions and inheritance children and drop what cannot be
 /// processed, with PG's warnings.
-fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
+pub fn vacuum_work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<VacuumWork>> {
+    if v.only_database_stats {
+        return Ok(Vec::new());
+    }
     let verb = if v.vacuum { "vacuum" } else { "analyze" };
     let snap = cx.se.env.snapshot().clone();
     let explicit = !v.targets.is_empty();
@@ -101,12 +101,23 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
             return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, rel.oid));
         }
         if let Some(owner) = snap.toast_owner(rel.oid).filter(|_| v.vacuum) {
-            out.push(Work { relation: owner.oid, columns: Vec::new(), inherited: false, toast: Some(rel.oid) });
+            out.push(VacuumWork { relation: owner.oid, columns: Vec::new(), inherited: false, toast: Some(rel.oid) });
             continue;
         }
         if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
             warning(cx, SqlState::WARNING, format!("skipping \"{}\" --- cannot {verb} non-tables or special system tables", rel.name));
             continue;
+        }
+        // `expand_vacuum_rel` looks at a named table under a momentary lock: when it cannot get
+        // one, nothing derived from that name is processed. Members that can be locked here but
+        // not for the work itself are skipped one by one.
+        if explicit && v.skip_locked {
+            if !cx.txn.lock_relation(rel.oid, LockMode::AccessShare, WaitPolicy::SkipLocked)? {
+                let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);
+                warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
+                continue;
+            }
+            cx.txn.unlock_relation(rel.oid, LockMode::AccessShare)?;
         }
         check_columns(&rel.name, rel, &target.columns)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
@@ -128,7 +139,7 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
                 Err(e) => return Err(e),
             }
             let inherited = snap.inheritance_tree(oid).len() > 1;
-            out.push(Work { relation: oid, columns: target.columns.clone(), inherited, toast: None });
+            out.push(VacuumWork { relation: oid, columns: target.columns.clone(), inherited, toast: None });
         }
     }
     Ok(out)
@@ -153,7 +164,7 @@ fn check_columns(table: &str, rel: &Relation, columns: &[String]) -> Result<()> 
     Ok(())
 }
 
-/// The rows of one heap (or of an inheritance tree, in the parent's column layout).
+/// The sampled rows and physical totals of one heap or an inheritance tree.
 struct Rows {
     rows: Vec<Vec<Datum>>,
     total: usize,
@@ -163,52 +174,83 @@ struct Rows {
     space: Option<HeapSpace>,
 }
 
-/// Every `total / want`-th row, in physical order.
-fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
-    let total = rows.len();
-    if total <= want {
-        return rows;
-    }
-    let mut taken = 0;
-    rows.into_iter()
-        .enumerate()
-        .filter_map(|(i, row)| {
-            let take = taken < want && i * want >= taken * total;
-            taken += usize::from(take);
-            take.then_some(row)
-        })
-        .collect()
+/// Reservoir sampling keeps at most `want` rows, uniformly selected without replacement.
+struct Sampler {
+    want: usize,
+    total: usize,
+    rows: Vec<(usize, Vec<Datum>)>,
+    rng: StdRng,
 }
 
-fn read_rows(ex: &mut Executor, td: &TableDesc, rows: &mut Vec<Vec<Datum>>) -> Result<HeapSpace> {
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
+impl Sampler {
+    /// `seed` makes the choice repeatable: the same rows give the same statistics, and plans.
+    fn new(want: usize, seed: u64) -> Self {
+        Self { want, total: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
+    }
+
+    fn push(&mut self, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
+        let position = self.total;
+        self.total += 1;
+        if self.want == 0 {
+            return;
+        }
+        let selected = if position < self.want { position } else { self.rng.random_range(0..=position) };
+        if selected >= self.want {
+            return;
+        }
+        let row = if let Some(map) = map {
+            map.iter().map(|i| i.and_then(|i| row.get(i).cloned()).unwrap_or(Datum::Null)).collect()
+        } else {
+            row
+        };
+        if selected == self.rows.len() {
+            self.rows.push((position, row));
+        } else {
+            self.rows[selected] = (position, row);
+        }
+    }
+
+    /// The sampled rows and the number of all rows.
+    fn finish(mut self) -> (Vec<Vec<Datum>>, usize) {
+        // Correlation statistics need the sampled rows in physical order.
+        self.rows.sort_unstable_by_key(|(position, _)| *position);
+        (self.rows.into_iter().map(|(_, row)| row).collect(), self.total)
+    }
+}
+
+fn read_rows(ex: &mut Executor, td: &TableDesc, sampler: &mut Sampler, map: Option<&[Option<usize>]>) -> Result<HeapSpace> {
+    let columns = stored_columns(td);
     let mut survey = Survey::open(ex.cx, td)?;
     let mut cursor = HeapCursor::new(td.oid);
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        let (size, chunks) = stored_row(&ex.se().env, &types, &row)?;
+        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
         survey.row(ex.cx, rowid, size, chunks)?;
-        rows.push(row);
+        sampler.push(row, map);
     }
     survey.finish(ex.cx)
 }
 
 /// The rows of `td` alone.
-fn own_rows(ex: &mut Executor, td: &TableDesc) -> Result<Rows> {
-    let mut rows = Vec::new();
-    let space = read_rows(ex, td, &mut rows)?;
-    Ok(Rows { total: rows.len(), rows, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
+fn own_rows(ex: &mut Executor, td: &TableDesc, want: usize) -> Result<Rows> {
+    let mut sampler = Sampler::new(want, u64::from(td.oid));
+    let space = read_rows(ex, td, &mut sampler, None)?;
+    let (rows, total) = sampler.finish();
+    Ok(Rows { rows, total, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
 }
 
-/// The rows of `td` and all its descendants, columns matched by name.
-fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc) -> Result<Rows> {
-    let mut rows = Vec::new();
-    let mut pages = 0;
+/// Sample the rows of `td` and all its descendants, columns matched by name.
+fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc, want: usize) -> Result<Rows> {
+    let mut sampler = Sampler::new(want, u64::from(td.oid));
+    let mut pages = 0u32;
     let mut dead_rows = 0;
     for oid in snap.inheritance_tree(td.oid) {
         if snap.relation(oid).is_none_or(|r| !matches!(r.kind, RelKind::Table)) {
             continue;
+        }
+        if oid != td.oid && !ex.cx.txn.lock_relation(oid, LockMode::AccessShare, WaitPolicy::Block)? {
+            return Err(PgError::internal("could not acquire inherited relation lock"));
         }
         let child = tabledesc::build_table_desc(ex.se(), oid)?;
         let map: Vec<Option<usize>> = td
@@ -216,21 +258,21 @@ fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc) -> Resul
             .iter()
             .map(|c| child.cols.iter().position(|k| !c.dropped && !k.dropped && k.name == c.name))
             .collect();
-        let mut own = Vec::new();
-        let space = read_rows(ex, &child, &mut own)?;
-        pages += space.pages;
+        let space = read_rows(ex, &child, &mut sampler, Some(&map))?;
+        pages = pages.saturating_add(space.pages);
         dead_rows += space.dead_rows();
-        rows.extend(own.into_iter().map(|row| -> Vec<Datum> {
-            map.iter().map(|i| i.and_then(|i| row.get(i).cloned()).unwrap_or(Datum::Null)).collect()
-        }));
     }
-    Ok(Rows { total: rows.len(), rows, pages, dead_rows, space: None })
+    let (rows, total) = sampler.finish();
+    Ok(Rows { rows, total, pages, dead_rows, space: None })
+}
+
+fn default_statistics_target(cx: &ExecContext) -> usize {
+    cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100)
 }
 
 /// Which columns are analyzed, with their specifications.
 fn column_specs(cx: &ExecContext, td: &TableDesc, columns: &[String], inherited: bool) -> Result<Vec<ColumnSpec>> {
-    let default_target =
-        cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+    let default_target = default_statistics_target(cx);
     let rel = cx.se.env.snapshot().relation(td.oid).ok_or_else(|| error::relation_vanished(td.oid))?;
     Ok(rel
         .columns
@@ -260,6 +302,24 @@ fn slot(row: &[Datum], attnum: i16) -> Datum {
     usize::try_from(attnum - 1).ok().and_then(|i| row.get(i)).cloned().unwrap_or(Datum::Null)
 }
 
+fn effective_object_target(object: &StatisticExt, specs: &[ColumnSpec], default: usize) -> usize {
+    match object.target {
+        Some(t) if t >= 0 => usize::try_from(t).unwrap_or(0),
+        _ => object.keys.iter().filter_map(|k| specs.iter().find(|s| s.attnum == *k)).map(|s| s.target)
+            .max().unwrap_or(default),
+    }
+}
+
+fn sample_size(cx: &ExecContext, td: &TableDesc, specs: &[ColumnSpec], index_target: Option<usize>) -> usize {
+    let default = default_statistics_target(cx);
+    let snap = cx.se.env.snapshot();
+    specs.iter().map(|s| s.target)
+        .chain(snap.statistics_of(td.oid).filter(|_| !specs.is_empty()).map(|o| effective_object_target(o, specs, default)))
+        .chain(index_target)
+        .filter(|target| *target > 0)
+        .max().unwrap_or(0).saturating_mul(300)
+}
+
 /// Statistics of the columns and of the extended statistics objects over `data`.
 fn analyze_rows(
     cx: &mut ExecContext,
@@ -268,19 +328,15 @@ fn analyze_rows(
     data: Rows,
     inherited: bool,
 ) -> Result<(Vec<ColumnStats>, Vec<ExtendedStats>)> {
-    if data.total == 0 {
+    // PostgreSQL does not collect extended statistics when every selected column is disabled.
+    if data.total == 0 || specs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let snap = cx.se.env.snapshot().clone();
     let total = data.total as f64;
     let objects: Vec<StatisticExt> = snap.statistics_of(td.oid).cloned().collect();
-    let max_target = specs
-        .iter()
-        .map(|s| s.target)
-        .chain(objects.iter().filter_map(|o| o.target.and_then(|t| usize::try_from(t).ok())))
-        .max()
-        .unwrap_or(100);
-    let rows = sample(data.rows, max_target.saturating_mul(300));
+    let default = default_statistics_target(cx);
+    let rows = data.rows;
     let mut columns = Vec::with_capacity(specs.len());
     for spec in specs {
         let values: Vec<Datum> = rows.iter().map(|r| slot(r, spec.attnum)).collect();
@@ -301,11 +357,7 @@ fn analyze_rows(
             );
             continue;
         }
-        let target = match object.target {
-            Some(t) if t >= 0 => usize::try_from(t).unwrap_or(0),
-            _ => object.keys.iter().filter_map(|k| specs.iter().find(|s| s.attnum == *k)).map(|s| s.target).max()
-                .unwrap_or(max_target),
-        };
+        let target = effective_object_target(&object, specs, default);
         if target == 0 {
             continue;
         }
@@ -359,20 +411,80 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
         .collect()
 }
 
+/// Rows sampled where no statistics target asks for more (PG `default_statistics_target` 100).
+const SAMPLE_ROWS: usize = 30_000;
+
+/// What the estimates of an index are taken from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    /// ANALYZE: the sampled rows.
+    Sample,
+    /// VACUUM: the sampled rows for an index with an entry for every row, else what is stored of the
+    /// index. Expressions and predicates are not evaluated again.
+    Entries,
+    /// The index was just rebuilt: as [`Scope::Entries`], but the methods without one B-tree entry
+    /// for each row are measured by evaluating them.
+    Rebuilt,
+}
+
+impl Scope {
+    /// Whether an index is measured by the rows of its table, outside of ANALYZE.
+    fn reads_rows(self, idx: &IndexDesc) -> bool {
+        is_plain(idx) || (self == Scope::Rebuilt && index_method::handles(idx))
+    }
+
+    /// How many rows [`own_rows`] must keep for this scope, outside of ANALYZE.
+    fn want(self, td: &TableDesc) -> usize {
+        // Only all rows tell how many of them such a partial index holds.
+        if self == Scope::Rebuilt && td.indexes.iter().any(|i| index_method::handles(i) && i.predicate.is_some()) {
+            usize::MAX
+        } else if td.indexes.iter().any(|i| self.reads_rows(i)) {
+            SAMPLE_ROWS
+        } else {
+            0
+        }
+    }
+}
+
+/// An index over columns of all rows: nothing to evaluate, and an entry for every row.
+fn is_plain(idx: &IndexDesc) -> bool {
+    idx.predicate.is_none() && idx.keys.iter().all(|k| k.expr.is_none())
+}
+
 /// An index, its pages, and those the entries of the live rows need.
 type IndexSize = (Oid, u32, u32);
 
+/// The size of `idx` with `entries` entries of `key_size` bytes for the live rows of `own`.
+fn index_size(cx: &ExecContext, own: &Rows, idx: &IndexDesc, entries: usize, key_size: usize) -> Result<IndexSize> {
+    let needed = u32::try_from(index_pages(idx.method, entries as u64, key_size)).unwrap_or(0);
+    let pages = match &own.space {
+        Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
+        None => needed,
+    };
+    Ok((idx.oid, pages, needed))
+}
+
 /// `pg_class` estimates and expression statistics of every index of `td`, and its size.
 fn index_stats(
-    cx: &mut ExecContext,
-    td: &TableDesc,
-    own: &Rows,
-    target: Option<usize>,
+    cx: &mut ExecContext, td: &TableDesc, own: &Rows, target: Option<usize>, scope: Scope,
 ) -> Result<(Vec<IndexStats>, Vec<IndexSize>)> {
-    let rows = own.rows.as_slice();
+    let rows = &own.rows;
     let mut out = Vec::new();
     let mut sizes = Vec::new();
     for idx in &td.indexes {
+        let has_expr = idx.keys.iter().any(|k| k.expr.is_some());
+        // ANALYZE evaluates a partial index's predicate whether or not it collects expression
+        // statistics (PG `compute_index_stats`); without one it has nothing to count.
+        let from_rows = match scope {
+            Scope::Sample => idx.predicate.is_some() || !(rows.is_empty() || (target.is_none() && has_expr)),
+            Scope::Entries | Scope::Rebuilt => scope.reads_rows(idx) && (own.total == 0 || !rows.is_empty()),
+        };
+        if !from_rows {
+            let (stats, size) = stored_index_stats(cx, td.oid, own, idx)?;
+            out.push(stats);
+            sizes.push(size);
+            continue;
+        }
         let mut kept = Vec::new();
         match &idx.predicate {
             Some(p) => {
@@ -380,6 +492,14 @@ fn index_stats(
                 kept.extend(rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone()));
             }
             None => kept.extend_from_slice(rows),
+        }
+        let entries = (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize;
+        // No rows, or expression keys that are not to be evaluated: only the count is new.
+        if scope == Scope::Sample && (rows.is_empty() || (target.is_none() && has_expr)) {
+            let (stats, size) = stored_index_stats(cx, td.oid, own, idx)?;
+            out.push(IndexStats { tuples: entries as f32, ..stats });
+            sizes.push(size);
+            continue;
         }
         let mut columns = Vec::new();
         let mut key_size = 0;
@@ -397,7 +517,7 @@ fn index_stats(
             if let (Some(target), Some(_), false) = (target, &key.expr, kept.is_empty()) {
                 let attnum = i16::try_from(i + 1).map_err(|_| PgError::internal("too many index columns"))?;
                 let spec = expression_spec(cx, attnum, key.ty, false, target);
-                columns.push(column_stats(&cx.se.env, &spec, &values, kept.len() as f64)?);
+                columns.push(column_stats(&cx.se.env, &spec, &values, entries as f64)?);
             }
         }
         for attnum in idx.include.iter().filter_map(|k| k.column) {
@@ -408,16 +528,11 @@ fn index_stats(
             }
             key_size += widths / kept.len().max(1);
         }
-        let entries = kept.len();
-        let needed = index_pages(idx.method, entries as u64, key_size);
-        let pages = match &own.space {
-            Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
-            None => u32::try_from(needed).unwrap_or(0),
-        };
-        sizes.push((idx.oid, pages, u32::try_from(needed).unwrap_or(0)));
+        let size = index_size(cx, own, idx, entries, key_size)?;
+        sizes.push(size);
         out.push(IndexStats {
             index: idx.oid,
-            pages: i32::try_from(pages).unwrap_or(i32::MAX),
+            pages: i32::try_from(size.1).unwrap_or(i32::MAX),
             tuples: entries as f32,
             columns,
         });
@@ -425,7 +540,39 @@ fn index_stats(
     Ok((out, sizes))
 }
 
-fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
+/// The estimates of an index whose expressions or predicate are not evaluated again: from its stored
+/// entries, or the existing ones for an access method that does not store one entry for each row.
+fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc) -> Result<(IndexStats, IndexSize)> {
+    let (size, tuples) = if index_method::handles(idx) {
+        let snap = cx.se.env.snapshot();
+        let old = snap.relation_stats(table).and_then(|s| s.index(idx.oid));
+        let pages = u32::try_from(old.map_or_else(|| index_pages(idx.method, 0, 0), |s| s.pages)).unwrap_or(0);
+        let tuples = if idx.predicate.is_none() { own.total as f32 } else { old.map_or(0.0, |s| s.tuples) };
+        ((idx.oid, pages, pages), tuples)
+    } else {
+        let mut bytes = 0;
+        let mut entries = 0;
+        for entry in cx.txn.scan_prefix(&idx.oid.to_be_bytes())? {
+            let (key, _) = entry?;
+            bytes += key.len().saturating_sub(if idx.unique { 4 } else { 12 });
+            entries += 1;
+        }
+        (index_size(cx, own, idx, entries, bytes / entries.max(1))?, entries as f32)
+    };
+    let pages = i32::try_from(size.1).unwrap_or(i32::MAX);
+    Ok((IndexStats { index: idx.oid, pages, tuples, columns: Vec::new() }, size))
+}
+
+/// Process one item of [`vacuum_work_list`]. Its locks last as long as the transaction: outside a
+/// transaction block the session gives every item its own (PG `vacuum`, `use_own_xacts`).
+pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
+    match work.toast {
+        Some(toast) => vacuum_toast(cx, v, work, toast),
+        None => process(cx, v, work),
+    }
+}
+
+fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
     let oid = work.relation;
     let snap = cx.se.env.snapshot().clone();
     let Some(rel) = snap.relation(oid) else { return Ok(()) };
@@ -617,29 +764,44 @@ fn keep_uncounted(td: &TableDesc, old: &RelationStats, indexes: &mut Vec<IndexSt
 fn collect(
     cx: &mut ExecContext,
     v: &BoundVacuum,
-    work: &Work,
+    work: &VacuumWork,
     snap: &CatalogSnapshot,
     partitioned: bool,
 ) -> Result<Collected> {
     let oid = work.relation;
     let td = tabledesc::build_table_desc(&cx.se, oid)?;
+    let specs = if v.analyze { column_specs(cx, &td, &work.columns, false)? } else { Vec::new() };
+    let inherited_specs = if v.analyze && work.inherited { column_specs(cx, &td, &work.columns, true)? } else { Vec::new() };
+    // Expression statistics are collected only when the whole table is analyzed.
+    let expression_target = (v.analyze && work.columns.is_empty() && td.indexes.iter().any(|idx| idx.keys.iter().any(|key| key.expr.is_some())))
+        .then(|| default_statistics_target(cx)).filter(|target| *target > 0);
+    // Partial index predicates need a sample even with no column to analyze: PG never samples
+    // fewer than 100 rows.
+    let predicate_want = if td.indexes.iter().any(|idx| idx.predicate.is_some()) { 100 } else { 0 };
+    let scope = match (v.analyze, v.vacuum && v.full) {
+        (true, _) => Scope::Sample,
+        (false, true) => Scope::Rebuilt,
+        (false, false) => Scope::Entries,
+    };
+    let own_want = match scope {
+        Scope::Sample => sample_size(cx, &td, &specs, expression_target).max(predicate_want),
+        Scope::Entries | Scope::Rebuilt => scope.want(&td),
+    };
+    let tree_want = if v.analyze { sample_size(cx, &td, &inherited_specs, None) } else { 0 };
     let (own, tree) = {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
-        let own = if partitioned { None } else { Some(own_rows(&mut ex, &td)?) };
-        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td)?) } else { None };
+        let own = if partitioned { None } else { Some(own_rows(&mut ex, &td, own_want)?) };
+        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td, tree_want)?) } else { None };
         (own, tree)
     };
 
     let mut stats = snap.relation_stats(oid).map_or_else(|| RelationStats::new(oid), |s| (**s).clone());
-    let specs = if v.analyze { column_specs(cx, &td, &work.columns, false)? } else { Vec::new() };
     let mut dead_rows = 0;
     let mut change = SpaceChange::None;
     let mut toast = None;
     if let Some(mut own) = own {
-        // Expression statistics are collected only when the whole table is analyzed.
-        let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
-        let (mut indexes, index_sizes) = index_stats(cx, &td, &own, expression_target)?;
+        let (mut indexes, index_sizes) = index_stats(cx, &td, &own, expression_target, scope)?;
         dead_rows = own.dead_rows;
         if let Some(space) = own.space.take().filter(|_| v.vacuum) {
             if v.full && v.process_main {
@@ -672,14 +834,17 @@ fn collect(
         }
         stats.tuples = own.total as f32;
         stats.pages = i32::try_from(own.pages).unwrap_or(i32::MAX);
-        if v.vacuum && v.full && !v.analyze {
+        if scope == Scope::Rebuilt {
             sizes::as_rebuilt(&td, own.pages, &mut indexes);
         }
-        if expression_target.is_none() {
-            for index in &mut indexes {
-                if let Some(old) = stats.index(index.index) {
-                    index.columns.clone_from(&old.columns);
+        for index in &mut indexes {
+            if let Some(old) = stats.index(index.index) {
+                for column in &old.columns {
+                    if !index.columns.iter().any(|new| new.attnum == column.attnum) {
+                        index.columns.push(column.clone());
+                    }
                 }
+                index.columns.sort_by_key(|c| c.attnum);
             }
         }
         stats.indexes = indexes;
@@ -695,8 +860,7 @@ fn collect(
             stats.tuples = tree.total as f32;
             stats.pages = -1;
         }
-        let specs = column_specs(cx, &td, &work.columns, true)?;
-        let (columns, built) = analyze_rows(cx, &td, &specs, tree, true)?;
+        let (columns, built) = analyze_rows(cx, &td, &inherited_specs, tree, true)?;
         columns.into_iter().for_each(|c| stats.put_column(c));
         built.into_iter().for_each(|e| stats.put_extended(e));
     }
@@ -720,14 +884,30 @@ fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sample;
+    use super::Sampler;
     use pgarbor_types::Datum;
+
+    fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
+        let mut sampler = Sampler::new(want, 1);
+        for row in rows {
+            sampler.push(row, None);
+        }
+        sampler.finish().0
+    }
 
     #[test]
     fn sample_keeps_physical_order_and_size() {
         let rows: Vec<Vec<Datum>> = (0..10).map(|i| vec![Datum::Int4(i)]).collect();
         assert_eq!(sample(rows.clone(), 20).len(), 10);
         let picked = sample(rows, 4);
-        assert_eq!(picked, [0, 3, 5, 8].map(|i| vec![Datum::Int4(i)]).to_vec());
+        assert_eq!(picked.len(), 4);
+        assert!(picked.windows(2).all(|w| matches!((&w[0][0], &w[1][0]), (Datum::Int4(a), Datum::Int4(b)) if a < b)));
+        assert!(sample(vec![vec![Datum::Int4(1)]], 0).is_empty());
+        let rows: Vec<_> = (0..60_000).map(|i| vec![Datum::Int4(i % 2)]).collect();
+        let picked = sample(rows, 30_000);
+        assert!(picked.contains(&vec![Datum::Int4(0)]));
+        assert!(picked.contains(&vec![Datum::Int4(1)]));
+        let rows: Vec<_> = (0..1_000).map(|i| vec![Datum::Int4(i)]).collect();
+        assert_eq!(sample(rows.clone(), 100), sample(rows, 100), "the same rows give the same sample");
     }
 }

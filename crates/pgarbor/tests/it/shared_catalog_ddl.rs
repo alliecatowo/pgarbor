@@ -44,6 +44,7 @@ fn attach(db: &Database, database: Oid) -> SessionHandle {
             client_addr: None,
             client_port: None,
             cancel_key_len: 4,
+            internal: false,
         })
         .unwrap()
 }

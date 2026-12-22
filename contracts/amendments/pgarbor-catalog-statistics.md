@@ -16,7 +16,11 @@ Supersedes `pgarbor-catalog-07-statistics-fail-closed`.
 - Index, predicate and statistics expressions are evaluated as the table's owner, under
   `pg_catalog, pg_temp`, in a security-restricted operation.
 
-Limits: tables beyond the sample size are sampled at even intervals, not randomly; relpages is
-computed from the live rows. The `pg_mcv_list` bytes are PGArbor's own. Plain VACUUM always refreshes the
-index sizes, because dead rows are not known; PostgreSQL leaves a btree alone when there are none.
+Tables beyond the sample size give a uniform random sample of bounded memory. Its generator starts from
+the table's OID, so ANALYZE of the same rows gives the same statistics; PostgreSQL's vary from run to run.
+Even intervals would not do: they see one value of a column that alternates with the row number.
+
+Limits: a TOAST page is taken to hold four chunks, so a table of values shorter than a chunk shows more
+TOAST pages than PostgreSQL. The `pg_mcv_list` bytes are PGArbor's own. Dead rows count as described in
+[exec-heap-space](exec-heap-space.md).
 Btree deduplication and the page splits of GIN, GiST and SP-GiST are not simulated in index sizes.

@@ -18,7 +18,7 @@ use super::types;
 use crate::diag;
 use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn,
-    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp,
+    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp, SubLinkKind,
 };
 use crate::parser_sqljson::{IS_JSON_MARKER, SQLJSON_MARKER};
 
@@ -322,8 +322,11 @@ fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExp
         _ => false,
     };
     if nested {
-        let agg = bind_arg(b, call.expr(number(&call.spec, "agg"))?, ec)?;
-        return cast_ctor_result(b, agg.expr, explicit.unwrap_or(TypeId::of(oids::JSON)));
+        let mut expr = array.expr;
+        let ExprKind::SubLink(link) = &mut expr.kind else { return Err(broken()) };
+        link.kind = SubLinkKind::JsonArray;
+        expr.ty = TypeId::of(oids::JSON);
+        return cast_ctor_result(b, expr, explicit.unwrap_or(TypeId::of(oids::JSON)));
     }
     let returning = match explicit {
         Some(ty) => ty,

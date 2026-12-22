@@ -438,7 +438,7 @@ impl LockManager {
             return Ok(DeadlockOutcome::Granted);
         }
         let edges = deadlock::wait_for_edges(t)?;
-        match deadlock::find_cycle(&edges, sid)? {
+        match deadlock::find_cycle(&edges, deadlock::process_of(t, sid))? {
             None => Ok(DeadlockOutcome::Clear),
             Some(cycle) => {
                 let err = deadlock::deadlock_error(&cycle)?;
@@ -573,6 +573,17 @@ impl LockManager {
         let mut guard = self.lock();
         let t: &mut LockTable = &mut guard;
         release_matching(t, session, &|tag, g| g.scope == LockScope::Session && filter(tag))
+    }
+
+    /// Record that `caller`'s statement waits, outside any lock queue, for the internal session
+    /// `reader` to finish. Until [`Self::end_serving`], deadlock detection treats the two as one
+    /// process, so a cycle through such a wait is found by either one's lock wait.
+    pub fn serve(&self, reader: SessionId, caller: SessionId) {
+        self.lock().serving.insert(reader, caller);
+    }
+
+    pub fn end_serving(&self, reader: SessionId) {
+        self.lock().serving.remove(&reader);
     }
 
     /// Wake `session`'s waiter (if any) without granting, so it re-checks its interrupts promptly

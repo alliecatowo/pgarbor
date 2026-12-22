@@ -7,7 +7,7 @@ pub mod mapping;
 pub mod parser;
 pub mod serialize;
 pub mod xpath;
-pub use funcs::table;
+pub use funcs::{table, TableValue};
 
 use crate::context::{DateStyle, IoConfig, IoCtx};
 use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
@@ -262,6 +262,23 @@ pub fn map_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String
     out
 }
 
+/// PG `map_xml_name_to_sql_identifier`: each `_xHHHH_` becomes its character, the rest is copied.
+pub fn unmap_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        let escaped = rest
+            .strip_prefix("_x")
+            .and_then(|r| Some((r.get(..4)?, r.get(4..)?.strip_prefix('_')?)))
+            .filter(|(hex, _)| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|(hex, tail)| Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, tail)));
+        let (c, tail) = escaped.unwrap_or_else(|| (c, &rest[c.len_utf8()..]));
+        out.push(c);
+        rest = tail;
+    }
+    out
+}
+
 /// `xmlcomment(text)`.
 pub fn comment(text: &str) -> Result<String> {
     if text.contains("--") || text.ends_with('-') {
@@ -389,8 +406,10 @@ fn infinite(what: &str) -> PgError {
 /// ISO output in XML Schema form: `T` between date and time, a two-part zone offset.
 fn xsd_datetime(iso: &str, zoned: bool) -> String {
     let mut out = iso.to_string();
-    if out.as_bytes().get(10..12).is_some_and(|b| b[0] == b' ' && b[1].is_ascii_digit()) {
-        out.replace_range(10..11, "T");
+    if let Some(at) = out.find(' ') {
+        if out.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit) {
+            out.replace_range(at..at + 1, "T");
+        }
     }
     if zoned {
         let era = if out.ends_with(" BC") { out.split_off(out.len() - 3) } else { String::new() };

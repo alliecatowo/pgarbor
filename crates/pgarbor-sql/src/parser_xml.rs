@@ -1,22 +1,44 @@
 //! SQL/XML syntax sqlparser cannot read (gram.y `func_expr_common_subexpr`, `a_expr IS DOCUMENT_P`).
 //!
 //! Each construct becomes a call `"\0xml"('<spec>', args..)`, where `<spec>` is the construct name and
-//! its keywords and labels joined by [`SPEC_SEPARATOR`]; `binder::expr_xml` reads it back.
-//! `x IS [NOT] DOCUMENT` becomes `x IS DISTINCT FROM "\0isdocument <not>"`, `XMLSERIALIZE` a cast of the
+//! its keywords and labels written by [`encode_spec`]; `binder::expr_xml` reads it back.
+//! `x IS [NOT] DOCUMENT` becomes `x IS NULL IN ("\0isdocument <not>")`, `XMLSERIALIZE` a cast of the
 //! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
 //! function.
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use pgarbor_common::{PgError, Result};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
+use crate::strict_check::is_reserved;
 
 /// Function name standing for a rewritten XML construct.
 pub const XML_MARKER: &str = "\0xml";
 /// Prefix of the identifier standing for an `IS DOCUMENT` predicate.
 pub const IS_DOCUMENT_MARKER: &str = "\0isdocument";
 /// Separates the fields of a construct's spec string.
-pub const SPEC_SEPARATOR: char = '\u{1}';
+const LENGTH_END: char = ':';
+
+/// Writes the spec fields of a marker call, each prefixed with its byte length because a quoted
+/// name may hold any character.
+pub(crate) fn encode_spec<S: AsRef<str>>(fields: &[S]) -> String {
+    fields.iter().map(|f| format!("{}{LENGTH_END}{}", f.as_ref().len(), f.as_ref())).collect()
+}
+
+/// Reads [`encode_spec`] back; `None` for text it did not write.
+pub(crate) fn decode_spec(mut spec: &str) -> Option<Vec<&str>> {
+    let mut fields = Vec::new();
+    while !spec.is_empty() {
+        let (length, rest) = spec.split_once(LENGTH_END)?;
+        let length = length.parse().ok()?;
+        fields.push(rest.get(..length)?);
+        spec = rest.get(length..)?;
+    }
+    Some(fields)
+}
 
 const MAX_NESTING: u32 = 64;
 const NAMES: [&str; 9] =
@@ -28,8 +50,13 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
     if !toks.iter().any(relevant) {
         return Ok(None);
     }
+    // These take relation and column names only.
+    let first = toks.iter().find(|t| !matches!(t.token, Token::Whitespace(_))).and_then(word);
+    if matches!(first.as_deref(), Some("VACUUM" | "ANALYZE" | "ANALYSE")) {
+        return Ok(None);
+    }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src }.expand(&sig, 0).map(Some)
+    Rewriter { src, rewritten: RefCell::default() }.expand(&sig, 0).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -93,6 +120,187 @@ fn top_level(toks: &[TokenWithSpan], pred: impl Fn(&TokenWithSpan) -> bool) -> V
     found
 }
 
+/// The type name before a trailing `option` word of `XMLSERIALIZE`. `indent` and `no` can also name
+/// the type, so the word is an option only if a whole type name, not a dangling qualifier, precedes it.
+fn before_type_option<'t>(ty: &'t [TokenWithSpan], option: &str) -> Option<&'t [TokenWithSpan]> {
+    match ty {
+        [head @ .., last] if word(last).as_deref() == Some(option) => {
+            head.last().is_some_and(|t| t.token != Token::Period).then_some(head)
+        }
+        _ => None,
+    }
+}
+
+/// XMLTABLE is a table-function grammar construct only in a FROM item; a table name in DDL
+/// may use the same spelling. For comma-separated items, find the preceding FROM at this level.
+fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
+    while index > 0 && toks[index - 1].token == Token::LParen {
+        index -= 1;
+    }
+    let Some(prev) = index.checked_sub(1).and_then(|i| toks.get(i)) else { return false };
+    if matches!(word(prev).as_deref(), Some("FROM" | "JOIN" | "LATERAL")) {
+        return true;
+    }
+    if word(prev).as_deref() == Some("USING") {
+        return opens_using_sources(&toks[..index - 1]);
+    }
+    if prev.token != Token::Comma { return false; }
+    let mut depth = 0usize;
+    for t in toks[..index - 1].iter().rev() {
+        match t.token {
+            Token::RParen | Token::RBracket => depth += 1,
+            Token::LParen | Token::LBracket if depth == 0 => return false,
+            Token::LParen | Token::LBracket => depth -= 1,
+            _ if depth == 0 => match word(t).as_deref() {
+                Some("FROM" | "JOIN") => return true,
+                Some("SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "RETURNING" | "VALUES") => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a `USING` after `toks` starts the sources of `DELETE FROM` or `MERGE INTO`, rather than
+/// being that of a join or an expression.
+fn opens_using_sources(toks: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    for (k, t) in toks.iter().enumerate().rev() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return false,
+            Token::LParen => depth -= 1,
+            _ if depth == 0 => {
+                let next = toks.get(k + 1).and_then(word);
+                match (word(t).as_deref(), next.as_deref()) {
+                    (Some("DELETE"), Some("FROM")) | (Some("MERGE"), Some("INTO")) => return true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The XML keywords are `col_name_keyword`s, so a relation, type or alias may be spelled like one
+/// and be followed by a column list: is `name (..)` at `index` such a name and not a construct?
+fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
+    let at = |back: usize| index.checked_sub(back).and_then(|i| toks.get(i)).and_then(word);
+    // `[WITH] name (columns) AS [[NOT] MATERIALIZED] (query)`. Without the name's position and the
+    // parenthesis, `AS materialized` is the alias of a construct.
+    let cte = || {
+        let Some(close) = closing(toks, index + 1) else { return false };
+        let word_at = |k: usize| toks.get(k).and_then(word);
+        let mut k = close + 1;
+        if word_at(k).as_deref() != Some("AS") {
+            return false;
+        }
+        k += 1;
+        if word_at(k).as_deref() == Some("NOT") {
+            k += 1;
+        }
+        if word_at(k).as_deref() == Some("MATERIALIZED") {
+            k += 1;
+        }
+        toks.get(k).is_some_and(|t| t.token == Token::LParen) && in_with_list(toks, index)
+    };
+    // `FROM item name (columns)`, an alias without `AS`: the item is a relation or function name,
+    // or ends in a parenthesis.
+    let bare_alias = || {
+        // A function or relation name, which may be a keyword sqlparser knows (`UNNEST`, `CAST`).
+        let item_word = |k: usize| word(&toks[k]).filter(|w| !matches!(w.as_str(), "FROM" | "JOIN" | "LATERAL"));
+        // `function(..) WITH ORDINALITY name (columns)`: the item ends before `WITH`.
+        let ordinality = at(1).as_deref() == Some("ORDINALITY")
+            && at(2).as_deref() == Some("WITH")
+            && index.checked_sub(3).is_some_and(|k| toks[k].token == Token::RParen);
+        let Some(mut i) = index.checked_sub(if ordinality { 3 } else { 1 }) else { return false };
+        if toks[i].token == Token::RParen {
+            let mut depth = 0usize;
+            loop {
+                match toks[i].token {
+                    Token::RParen => depth += 1,
+                    Token::LParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                let Some(k) = i.checked_sub(1) else { return false };
+                i = k;
+            }
+            if let Some(k) = i.checked_sub(1) {
+                if matches!(toks[k].token, Token::Word(_)) && (toks[k].token.to_string().starts_with('"') || item_word(k).is_some()) {
+                    i = k;
+                }
+            }
+        } else if !matches!(&toks[i].token, Token::Word(w) if w.quote_style.is_some()) {
+            // A reserved word names an item only after a schema.
+            let qualified = i.checked_sub(1).is_some_and(|k| toks[k].token == Token::Period);
+            let named = item_word(i).is_some_and(|w| qualified || !is_reserved(&w.to_ascii_lowercase()));
+            if !named {
+                return false;
+            }
+        }
+        while i >= 2 && toks[i - 1].token == Token::Period {
+            i -= 2;
+        }
+        if i.checked_sub(1).and_then(|k| word(&toks[k])).as_deref() == Some("ONLY") {
+            i -= 1;
+        }
+        xmltable_from_position(toks, i)
+    };
+    // `CREATE [UNIQUE] INDEX .. ON [ONLY] relation (..)`; later `ON`s belong to expressions.
+    let indexed = || {
+        let back = if at(1).as_deref() == Some("ONLY") { 2 } else { 1 };
+        let Some(on) = index.checked_sub(back).filter(|_| at(back).as_deref() == Some("ON")) else { return false };
+        toks.first().and_then(word).as_deref() == Some("CREATE")
+            && toks[..on].iter().any(|t| word(t).as_deref() == Some("INDEX"))
+            && !toks[..on].iter().any(|t| word(t).as_deref() == Some("ON"))
+    };
+    match at(1).as_deref() {
+        Some("PREPARE" | "TABLE" | "INTO" | "REFERENCES" | "COPY" | "VIEW" | "TYPE" | "OF" | "AS") => true,
+        Some("EXISTS") => at(2).as_deref() == Some("NOT") && at(3).as_deref() == Some("IF"),
+        Some("ON" | "ONLY") => indexed(),
+        _ => cte() || bare_alias(),
+    }
+}
+
+/// Whether `toks[index]` is where a `WITH` list names a query: after `WITH [RECURSIVE]`, or after a
+/// comma of that list.
+fn in_with_list(toks: &[TokenWithSpan], index: usize) -> bool {
+    let Some(prev) = index.checked_sub(1).and_then(|i| toks.get(i)) else { return false };
+    if matches!(word(prev).as_deref(), Some("WITH" | "RECURSIVE")) {
+        return true;
+    }
+    if prev.token != Token::Comma {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (k, t) in toks[..index - 1].iter().enumerate().rev() {
+        match t.token {
+            Token::RParen | Token::RBracket => depth += 1,
+            Token::LParen | Token::LBracket if depth == 0 => return false,
+            Token::LParen | Token::LBracket => depth -= 1,
+            _ if depth == 0 => {
+                let next = |n: usize| toks.get(k + n).and_then(word);
+                match word(t).as_deref() {
+                    // `WITH ORDINALITY` and `WITH TIME ZONE` open no list.
+                    Some("WITH") => match (next(1).as_deref(), next(2).as_deref()) {
+                        (Some("ORDINALITY"), _) | (Some("TIME"), Some("ZONE")) => {}
+                        _ => return true,
+                    },
+                    Some("SELECT" | "FROM") => return false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -106,6 +314,10 @@ fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
 
 struct Rewriter<'a> {
     src: &'a SourceMap,
+    /// What each construct became, keyed by the address of its name in the statement's tokens.
+    /// Finding where an operand ends expands it before its clause does, so without this the work
+    /// would double at every level of nesting. Every expanded slice borrows from those tokens.
+    rewritten: RefCell<HashMap<*const TokenWithSpan, Result<Vec<TokenWithSpan>>>>,
 }
 
 /// A rewritten construct: the spec fields and the argument expressions.
@@ -131,26 +343,38 @@ impl Rewriter<'_> {
         let mut i = 0;
         while let Some(t) = toks.get(i) {
             let w = word(t);
-            if w.as_deref() == Some("IS") {
+            // After a qualification dot, `is` is a field name.
+            let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
+            if w.as_deref() == Some("IS") && !after_dot {
                 let negated = toks.get(i + 1).and_then(word).as_deref() == Some("NOT");
                 let at = i + 1 + usize::from(negated);
                 if let Some(document) = toks.get(at).filter(|d| word(d).as_deref() == Some("DOCUMENT")) {
-                    out.push(t.clone());
-                    out.push(keyword("DISTINCT", t));
-                    out.push(keyword("FROM", t));
+                    // Both halves are postfix, so what follows applies to the whole predicate.
                     let marker = format!("{IS_DOCUMENT_MARKER} {}", u8::from(negated));
+                    out.push(t.clone());
+                    out.push(keyword("NULL", t));
+                    out.push(keyword("IN", t));
+                    out.push(synth(Token::LParen, document));
                     out.push(quoted(&marker, document));
+                    out.push(synth(Token::RParen, document));
                     i = at + 1;
                     continue;
                 }
             }
-            let name = w.filter(|w| NAMES.contains(&w.as_str()));
-            let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
+            let name = w.filter(|w| NAMES.contains(&w.as_str()) && (w != "XMLTABLE" || xmltable_from_position(toks, i)));
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
-            if let (Some(name), false, true) = (name, after_dot, open) {
+            if let (Some(name), false, true) = (name, after_dot, open && !name_position(toks, i)) {
                 if let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
-                    self.construct(&name, t, &toks[close], body, depth, &mut out)?;
+                    let key = std::ptr::from_ref(t);
+                    let done = self.rewritten.borrow().get(&key).cloned();
+                    let rewritten = done.unwrap_or_else(|| {
+                        let mut call = Vec::new();
+                        let result = self.construct(&name, t, &toks[close], body, depth, &mut call).map(|()| call);
+                        self.rewritten.borrow_mut().insert(key, result.clone());
+                        result
+                    });
+                    out.extend(rewritten?);
                     i = close + 1;
                     continue;
                 }
@@ -217,16 +441,12 @@ impl Rewriter<'_> {
                 };
                 let mut ty = &rest[as_at + 1..];
                 let mut indent = false;
-                if let [head @ .., last] = ty {
-                    if word(last).as_deref() == Some("INDENT") {
+                                if let Some(head) = before_type_option(ty, "INDENT") {
+                    ty = head;
+                    indent = true;
+                    if let Some(head) = before_type_option(ty, "NO") {
                         ty = head;
-                        indent = true;
-                        if let [head @ .., no] = ty {
-                            if word(no).as_deref() == Some("NO") {
-                                ty = head;
-                                indent = false;
-                            }
-                        }
+                        indent = false;
                     }
                 }
                 if ty.is_empty() {
@@ -261,7 +481,7 @@ impl Rewriter<'_> {
     fn emit(&self, call: Call, head: &TokenWithSpan, close: &TokenWithSpan, out: &mut Vec<TokenWithSpan>) {
         out.push(quoted(XML_MARKER, head));
         out.push(synth(Token::LParen, head));
-        let spec = call.spec.join(&SPEC_SEPARATOR.to_string());
+        let spec = encode_spec(&call.spec);
         out.push(synth(Token::SingleQuotedString(spec), head));
         for arg in call.args {
             out.push(synth(Token::Comma, head));
@@ -275,6 +495,70 @@ impl Rewriter<'_> {
             return Err(self.syntax(close));
         }
         self.expand(toks, depth + 1)
+    }
+
+    /// An operand gram.y reads as `c_expr`: no operator may stand outside its own parentheses,
+    /// brackets or `CASE`.
+    fn operand(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> Result<Vec<TokenWithSpan>> {
+        let mut nesting = 0usize;
+        let mut after_dot = false;
+        for (i, t) in toks.iter().enumerate() {
+            let keyword = word(t);
+            let operator = match &t.token {
+                Token::LParen | Token::LBracket => {
+                    nesting += 1;
+                    false
+                }
+                Token::RParen | Token::RBracket => {
+                    nesting = nesting.saturating_sub(1);
+                    false
+                }
+                // A keyword after a dot is a field name.
+                Token::Word(_) if after_dot => false,
+                Token::Word(_) => match keyword.as_deref() {
+                    Some("CASE") => {
+                        nesting += 1;
+                        false
+                    }
+                    Some("END") => {
+                        nesting = nesting.saturating_sub(1);
+                        false
+                    }
+                    Some("NOT") => true,
+                    // Past the start these continue an expression; at the start they name it.
+                    Some(
+                        "AND" | "OR" | "IS" | "ISNULL" | "NOTNULL" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" | "BETWEEN"
+                        | "OVERLAPS" | "COLLATE" | "AT" | "OPERATOR",
+                    ) => i > 0,
+                    _ => false,
+                },
+                Token::Period | Token::Number(..) => false,
+                Token::Mul if after_dot => false,
+                // Every other constant and parameter starts with a letter, a quote or `$`.
+                other => !other.to_string().starts_with(|c: char| c.is_alphanumeric() || c == '\'' || c == '$'),
+            };
+            if operator && nesting == 0 {
+                return Err(self.syntax(t));
+            }
+            after_dot = t.token == Token::Period;
+        }
+        self.expr(toks, close, depth)
+    }
+
+    /// Does this prefix form one complete expression, ending before the next XMLTABLE option?
+    fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> bool {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let Ok(mut expanded) = self.expr(toks, close, depth) else { return false };
+        expanded.push(synth(Token::EOF, close));
+        let mut parser = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(expanded);
+        parser.parse_expr().is_ok() && parser.peek_token().token == Token::EOF
+    }
+
+    /// The position of the clause keyword `name`. A column may be spelled like it (`d.passing`), so
+    /// it is the first such word that follows a complete operand.
+    fn clause(name: &str, toks: &[TokenWithSpan], operand: &dyn Fn(&[TokenWithSpan]) -> bool) -> Option<usize> {
+        let found = top_level(toks, |t| word(t).as_deref() == Some(name));
+        found.iter().copied().find(|&k| operand(&toks[..k])).or_else(|| found.first().copied())
     }
 
     /// `a_expr [AS ColLabel]`; an absent label is recorded as empty.
@@ -351,16 +635,21 @@ impl Rewriter<'_> {
         if word(kw).as_deref() != Some("VERSION") {
             return Err(self.syntax(kw));
         }
-        let words = |toks: &[TokenWithSpan]| toks.iter().filter_map(word).collect::<Vec<_>>().join(" ");
-        if words(version) != "NO VALUE" {
+        let words = |toks: &[TokenWithSpan]| toks.iter().map(word).collect::<Option<Vec<_>>>().map(|w| w.join(" "));
+        if let [no, value, extra, ..] = version {
+            if word(no).as_deref() == Some("NO") && word(value).as_deref() == Some("VALUE") {
+                return Err(self.syntax(extra));
+            }
+        }
+        if words(version).as_deref() != Some("NO VALUE") {
             call.args.push(self.expr(version, close, depth)?);
         }
         let mode = match standalone {
             None => "omitted",
-            Some(s) => match words(s).as_str() {
-                "STANDALONE YES" => "yes",
-                "STANDALONE NO" => "no",
-                "STANDALONE NO VALUE" => "novalue",
+            Some(s) => match words(s).as_deref() {
+                Some("STANDALONE YES") => "yes",
+                Some("STANDALONE NO") => "no",
+                Some("STANDALONE NO VALUE") => "novalue",
                 _ => return Err(self.syntax(s.first().unwrap_or(close))),
             },
         };
@@ -372,10 +661,10 @@ impl Rewriter<'_> {
     /// namespaces and their names, then per column its name and option letters; the arguments are the
     /// namespace URIs, the row path, the document and per column a typed NULL, path and default.
     fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
-        let at = |name: &str, toks: &[TokenWithSpan]| {
-            top_level(toks, |t| word(t).as_deref() == Some(name)).first().copied()
+        let row_ends = |prefix: &[TokenWithSpan]| {
+            split_commas(prefix).last().is_some_and(|row| self.complete_expr(row, close, depth))
         };
-        let passing = at("PASSING", body).ok_or_else(|| self.syntax(close))?;
+        let passing = Self::clause("PASSING", body, &row_ends).ok_or_else(|| self.syntax(close))?;
         let head = split_commas(&body[..passing]);
         let (namespaces, row) = match head.as_slice() {
             [row] => (None, *row),
@@ -407,21 +696,24 @@ impl Rewriter<'_> {
         }
         call.spec.push(names.len().to_string());
         call.spec.append(&mut names);
-        call.args.push(self.expr(row, close, depth)?);
+        call.args.push(self.operand(row, close, depth)?);
         let rest = &body[passing + 1..];
-        let columns = at("COLUMNS", rest).ok_or_else(|| self.syntax(close))?;
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
                 && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
         };
-        let mut document = &rest[..columns];
-        if document.len() > 2 && mechanism(&document[..2]) {
-            document = &document[2..];
+        fn strip<'t>(mut document: &'t [TokenWithSpan], mechanism: &dyn Fn(&[TokenWithSpan]) -> bool) -> &'t [TokenWithSpan] {
+            if document.len() > 2 && mechanism(&document[..2]) {
+                document = &document[2..];
+            }
+            if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
+                document = &document[..document.len() - 2];
+            }
+            document
         }
-        if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
-            document = &document[..document.len() - 2];
-        }
-        call.args.push(self.expr(document, close, depth)?);
+        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(strip(prefix, &mechanism), close, depth);
+        let columns = Self::clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
+        call.args.push(self.operand(strip(&rest[..columns], &mechanism), close, depth)?);
         for column in split_commas(&rest[columns + 1..]) {
             self.table_column(column, close, depth, call)?;
         }
@@ -438,12 +730,31 @@ impl Rewriter<'_> {
             return Ok(());
         }
         let is_option = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("PATH" | "DEFAULT" | "NOT" | "NULL"));
-        // `DEFAULT NULL` and `NOT NULL`: the word after an option keyword is its operand.
-        let mut starts: Vec<usize> = Vec::new();
-        for k in top_level(rest, is_option) {
-            let operand = starts.last().is_some_and(|&s| s + 1 == k);
-            if !operand {
-                starts.push(k);
+        let mut candidates = top_level(rest, is_option);
+        // The grammar is `name type options`, so a leading `path`, which is not reserved, names the
+        // built-in type rather than the option. So does any word qualified by a preceding period.
+        candidates.retain(|&n| match n.checked_sub(1) {
+            Some(before) => rest[before].token != Token::Period,
+            None => word(&rest[n]).as_deref() != Some("PATH"),
+        });
+        // The type ends at the first option. Each expression option consumes a complete expression,
+        // including a NULL literal or a CASE expression, before the next option starts.
+        let mut starts = Vec::new();
+        let mut at = candidates.first().copied();
+        while let Some(start) = at {
+            starts.push(start);
+            let option = word(&rest[start]);
+            if matches!(option.as_deref(), Some("PATH" | "DEFAULT")) {
+                at = None;
+                for next in candidates.iter().copied().filter(|&n| n > start + 1) {
+                    if self.complete_expr(&rest[start + 1..next], close, depth) {
+                        at = Some(next);
+                        break;
+                    }
+                }
+            } else {
+                let after = if option.as_deref() == Some("NOT") { start + 2 } else { start + 1 };
+                at = candidates.iter().copied().find(|&n| n >= after);
             }
         }
         let type_end = starts.first().copied().unwrap_or(rest.len());
@@ -498,9 +809,8 @@ impl Rewriter<'_> {
         depth: u32,
         out: &mut Vec<TokenWithSpan>,
     ) -> Result<()> {
-        let Some(&passing) = top_level(body, |t| word(t).as_deref() == Some("PASSING")).first() else {
-            return Err(self.syntax(close));
-        };
+        let path = |prefix: &[TokenWithSpan]| self.complete_expr(prefix, close, depth);
+        let passing = Self::clause("PASSING", body, &path).ok_or_else(|| self.syntax(close))?;
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
                 && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
@@ -512,12 +822,32 @@ impl Rewriter<'_> {
         if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
             document = &document[..document.len() - 2];
         }
+        out.push(quoted("pg_catalog", head));
+        out.push(synth(Token::Period, head));
         out.push(quoted("xmlexists", head));
         out.push(synth(Token::LParen, head));
-        out.extend(self.expr(&body[..passing], close, depth)?);
+        out.extend(self.operand(&body[..passing], close, depth)?);
         out.push(synth(Token::Comma, head));
-        out.extend(self.expr(document, close, depth)?);
+        out.extend(self.operand(document, close, depth)?);
         out.push(synth(Token::RParen, close));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each level is the operand of two `XMLEXISTS`, so expanding an operand again after finding
+    /// `PASSING` would double the work per level and never finish here.
+    #[test]
+    fn nested_xmlexists_paths_expand_each_operand_once() {
+        let mut path = "'/r'".to_string();
+        for _ in 0..24 {
+            path = format!("(CASE WHEN XMLEXISTS({path} PASSING ('<r/>'::xml)) THEN '/r' ELSE '/x' END)");
+        }
+        let sql = format!("SELECT XMLEXISTS({path} PASSING BY REF ('<r/>'::xml) BY VALUE)");
+        // Parsing expressions this deep needs more than a test thread's stack in a debug build.
+        let parse = move || crate::parser::parse(&sql).map(|statements| statements.len());
+        let parsed = std::thread::Builder::new().stack_size(64 << 20).spawn(parse).expect("thread").join();
+        assert_eq!(parsed.expect("no panic").expect("valid SQL"), 1);
     }
 }

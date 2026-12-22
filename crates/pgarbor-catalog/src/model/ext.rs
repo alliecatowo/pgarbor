@@ -395,6 +395,9 @@ pub struct RoleSetting {
     pub role: Oid,
     pub database: Oid,
     pub config: Vec<String>,
+    /// As `Role::superuser_config`.
+    #[serde(default)]
+    pub superuser_config: Vec<String>,
 }
 
 impl ExtObject {

@@ -316,7 +316,7 @@ impl VirtualRelation for PgParameterAcl {
         let mut rows = Vec::new();
         for p in snap.data().parameter_acls.values().filter(|p| oid.is_none_or(|x| x == p.oid)) {
             let mut b = RowBuilder::new(schema);
-            b.set("oid", d::oid(p.oid)).set("parname", d::text(&p.name)).set("paracl", d::acl_array(Some(&p.acl), snap));
+            b.set("oid", d::oid(p.oid)).set("parname", d::text(&p.name)).set("paracl", d::acl_array(Some(&p.acl)));
             rows.push(b.finish()?);
         }
         Ok(rows)
@@ -345,7 +345,7 @@ impl VirtualRelation for PgDefaultAcl {
                 .set("defaclrole", d::oid(acl.role))
                 .set("defaclnamespace", d::oid(acl.namespace))
                 .set("defaclobjtype", d::char_(acl.objtype))
-                .set("defaclacl", d::acl_array(Some(&acl.acl), snap));
+                .set("defaclacl", d::acl_array(Some(&acl.acl)));
             rows.push(b.finish()?);
         }
         Ok(rows)

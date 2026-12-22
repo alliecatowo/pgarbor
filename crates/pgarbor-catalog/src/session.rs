@@ -179,7 +179,14 @@ pub struct BranchTable<'a> {
     /// The reading role, on the session's own branch.
     pub role: Oid,
     pub role_name: &'a str,
+    /// The session authorization identity on the session's own branch.
+    pub session_role: Oid,
+    pub session_role_name: &'a str,
 }
+
+/// The rows of one [`BranchTable`] read, fetched as they are pulled. Dropping it ends the read.
+// CONTRACT
+pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
@@ -214,7 +221,7 @@ pub trait SessionInfo {
         Ok(Vec::new())
     }
     /// The table's rows as records, with `read.branch`'s row visibility and privileges.
-    fn table_at(&self, read: BranchTable) -> Result<Vec<Datum>> {
+    fn table_at(&self, read: BranchTable) -> Result<BranchRows> {
         let _ = read;
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }

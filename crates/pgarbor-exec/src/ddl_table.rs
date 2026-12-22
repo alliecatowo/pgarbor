@@ -35,12 +35,17 @@
 //! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
+use pgarbor_catalog::ddl::ext_spec::StatisticsKey;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
-use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, StoredExpr};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_catalog::model::stats::StatisticExt;
 use pgarbor_plan::inherit::{attribute_map, map_columns};
+use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
+use pgarbor_sql::binder::{BindContext, BindSession, Binder};
+use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
 
 use crate::after::check_no_pending_events;
@@ -93,16 +98,46 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
-    crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
+    // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
+    let mut tables = vec![table];
+    if alter.keyword == AlterRelKeyword::Type {
+        tables.extend(cx.se.env.snapshot().typed_tables_of(table));
+    }
+    // A type change converts the rows of each table, so the binder gives the typed tables their own.
+    let mut commands: Vec<(Oid, &AlterTableCmd)> = Vec::new();
+    for cmd in &alter.commands {
+        match cmd {
+            AlterTableCmd::OnTypedTable { table, cmd } => commands.push((*table, cmd)),
+            AlterTableCmd::AlterColumnType { .. } => commands.push((table, cmd)),
+            _ => commands.extend(tables.iter().map(|&table| (table, cmd))),
+        }
+    }
+    for &table in &tables {
+        crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
+    }
     // Renaming changes nothing a pending event refers to.
     let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
     if !alter.commands.iter().all(renames) {
-        check_no_pending_events(cx, cx.se.env.snapshot(), table, "ALTER TABLE")?;
+        let snap = cx.se.env.snapshot();
+        for &table in &tables {
+            check_no_pending_events(cx, snap, table, "ALTER TABLE")?;
+            if !alter.only && alter.commands.iter().any(|cmd| matches!(cmd,
+                AlterTableCmd::AlterColumnType { .. } | AlterTableCmd::AddColumn { .. } |
+                AlterTableCmd::DropColumn { .. } | AlterTableCmd::SetDefault { .. } |
+                AlterTableCmd::SetNotNull { .. } | AlterTableCmd::DropNotNull { .. } |
+                AlterTableCmd::AddConstraint(_) | AlterTableCmd::DropConstraint { .. } |
+                AlterTableCmd::ValidateConstraint { .. } | AlterTableCmd::EnableTrigger { .. }
+            )) {
+                for child in snap.inheritance_tree(table).into_iter().skip(1) {
+                    check_no_pending_events(cx, snap, child, "ALTER TABLE")?;
+                }
+            }
+        }
     }
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
     let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
     let ((), outcome) = run_ddl(cx, |ddl| {
-        for cmd in &alter.commands {
+        for &(table, cmd) in &commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
@@ -121,10 +156,65 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         }
         Ok(())
     })?;
+    // After every sub-command, so that expressions see all the new types; before any row is read.
+    for &table in &tables {
+        redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
+    }
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
     }
     Ok(ExecResult::command(alter_tag(alter.keyword)))
+}
+
+/// Rebind the extended statistics over the columns whose type `commands` changed. A definition that
+/// no longer binds fails the ALTER TABLE.
+fn redefine_statistics<'c>(
+    cx: &mut ExecContext,
+    table: Oid,
+    commands: impl Iterator<Item = &'c AlterTableCmd>,
+) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let Some(rel) = snap.relation(table) else { return Ok(()) };
+    let attnums: Vec<i16> = commands
+        .filter_map(|c| match c {
+            AlterTableCmd::AlterColumnType { column, .. } => rel.column_by_name(column).map(|c| c.attnum),
+            _ => None,
+        })
+        .collect();
+    if attnums.is_empty() {
+        return Ok(());
+    }
+    let affected = |s: &&StatisticExt| {
+        attnums.iter().any(|a| {
+            let column = ObjectAddress::column(table, *a);
+            s.keys.contains(a) || s.exprs.iter().any(|e| e.depends_on.contains(&column))
+        })
+    };
+    let mut redefined = Vec::new();
+    for statistic in snap.statistics_of(table).filter(affected) {
+        let mut exprs = Vec::with_capacity(statistic.exprs.len());
+        for stored in &statistic.exprs {
+            let env = cx.se.stored_text_env();
+            let bctx = BindContext {
+                env: &env,
+                session: BindSession { database: cx.se.services.database_name() },
+                io_config: cx.se.io.clone(),
+                statement_timestamp: cx.se.statement_ts,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let src = SourceMap::new(&stored.sql);
+            match rebind_statistics_expression(&mut Binder::new(&bctx, &src), table, stored)? {
+                StatisticsKey::Expr { expr, ty, .. } => exprs.push((expr, ty)),
+                _ => return Err(PgError::internal("statistics expression bound to a column")),
+            }
+        }
+        redefined.push((statistic.oid, exprs));
+    }
+    if redefined.is_empty() {
+        return Ok(());
+    }
+    run_ddl(cx, |ddl| redefined.into_iter().try_for_each(|(oid, exprs)| ddl.redefine_statistic(oid, exprs))).map(|_| ())
 }
 
 fn invalid_table_definition(msg: String) -> PgError {
@@ -415,6 +505,7 @@ fn apply_command(
         AlterTableCmd::DetachPartition { partition } => {
             ddl.detach_partition(table, *partition)?;
         }
+        AlterTableCmd::OnTypedTable { table, cmd } => apply_command(ddl, *table, cmd, only, rewrites)?,
         AlterTableCmd::ClusterOn { index } => {
             // cluster.c `mark_index_clustered`: the chosen index gets the flag, its siblings lose it.
             let changes: Vec<(Oid, bool)> = ddl
@@ -508,6 +599,40 @@ mod tests {
         let snap = cx.se.env.snapshot();
         let column = snap.relation(child).and_then(|r| r.column_by_name("b")).expect("child column");
         assert_eq!((column.inh_count, column.is_local, column.not_null), (1, false, true));
+    }
+
+    #[test]
+    fn alter_table_locks_a_shared_descendant_once() {
+        let (mut txn, env) = setup();
+        let rng = Cell::new(1u128);
+        let guc = NoGuc;
+        let services = NoServices;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let create = |cx: &mut ExecContext, name: &str, inherits: Vec<Oid>| {
+            let mut spec = table_spec(&cx.se.env, name, Vec::new(), false);
+            spec.inherits = inherits;
+            exec_create_table(cx, &spec).expect("create table");
+            table_oid(&cx.se.env, name)
+        };
+        let root = create(&mut cx, "root", Vec::new());
+        // Stacked diamonds: two children of the previous table and one child of both.
+        let mut top = root;
+        for i in 0..3 {
+            let left = create(&mut cx, &format!("l{i}"), vec![top]);
+            let right = create(&mut cx, &format!("r{i}"), vec![top]);
+            top = create(&mut cx, &format!("j{i}"), vec![left, right]);
+        }
+
+        // A fresh context, so that only the ALTER's locks are counted.
+        let env = cx.se.env.clone();
+        txn.relation_locks = 0;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let add = AlterTableCmd::AddColumn { spec: ColumnSpec::new("b", TypeId::INT4), if_not_exists: false };
+        exec_alter_table(&mut cx, &alter(root, vec![add])).expect("recursive ALTER");
+        assert_eq!(txn.relation_locks, 10, "one lock per table");
     }
 
     #[test]

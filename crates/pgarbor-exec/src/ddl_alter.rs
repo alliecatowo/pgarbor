@@ -241,7 +241,12 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                 }
             };
             let (guc, value) = stored_setting(cx, change, has_settings)?;
-            run_plain(cx, |d| d.alter_role_setting(role, database, guc.as_deref(), value.as_deref()))?;
+            let settings = cx.se.guc;
+            run_plain(cx, |d| {
+                d.alter_role_setting(role, database, guc.as_deref(), value.as_deref(), |setting| {
+                    settings.check_reset(setting).is_ok()
+                })
+            })?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
             run_plain(cx, |d| d.rename_database(name, new_name))?;
@@ -253,16 +258,19 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::DatabaseConfig { name, change } => {
             run_plain(cx, |d| d.database_config_target(name, "ALTER DATABASE SET").map(drop))?;
             let has_settings = cx.se.env.snapshot().database_by_name(name).is_some_and(|d| !d.config.is_empty());
+            let settings = cx.se.guc;
             match stored_setting(cx, change, has_settings)? {
                 (Some(guc), value) => run_plain(cx, |d| d.set_database_config(name, &guc, value.as_deref()))?,
-                (None, _) => run_plain(cx, |d| d.reset_database_config_all(name))?,
+                (None, _) => {
+                    run_plain(cx, |d| d.reset_database_config_all(name, |setting| settings.check_reset(setting).is_ok()))?
+                }
             }
         }
         AlterAction::DatabaseRefreshCollation { name } => {
             run_plain(cx, |d| d.refresh_database_collation(name))?;
         }
-        AlterAction::DatabaseTablespace { name, .. } => {
-            run_plain(cx, |d| d.alter_database_tablespace(name))?;
+        AlterAction::DatabaseTablespace { name, tablespace } => {
+            run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
         }
         AlterAction::DatabaseOptions { name, allow_conn, conn_limit, is_template } => {
             let (allow_conn, conn_limit, is_template) = (*allow_conn, *conn_limit, *is_template);
@@ -280,7 +288,11 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
 /// `AlterSetting` checks the name of a `RESET` only when there are settings to remove it from.
 fn stored_setting(cx: &ExecContext, change: &ConfigChange, has_settings: bool) -> Result<(Option<String>, Option<String>)> {
     let name = match change {
-        ConfigChange::ResetAll => return Ok((None, None)),
+        ConfigChange::ResetAll => {
+            // Anyone but a superuser removes only the settings this role may set.
+            cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
+            return Ok((None, None));
+        }
         ConfigChange::Reset { name } => {
             if has_settings {
                 cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);

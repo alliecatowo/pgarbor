@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
@@ -97,8 +97,9 @@ pub trait GucAccess {
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
-    /// Validation of removing a stored `ALTER ... RESET` entry: unknown name 42704, a parameter the
-    /// current user may not set 42501 / 55P02. Nothing is assigned.
+    /// Validation of removing a stored `ALTER ... RESET` entry (PG `validate_option_array_item` without
+    /// a value): unknown name 42704, a parameter the current user may not set, or a custom one for an
+    /// ordinary role, 42501 / 55P02. Nothing is assigned.
     fn check_reset(&self, name: &str) -> Result<()>;
     /// Whether privileges can be granted on `name` (guc.c `check_GUC_name_for_parameter_acl`): a parameter that
     /// exists or a valid custom name; else 42704, or 42602 for a malformed custom name.
@@ -200,6 +201,35 @@ impl GucAccess for NoGuc {
     }
 }
 
+/// What PostgreSQL compares to keep a plan across `search_path` changes (PG
+/// `SearchPathMatchesCurrentEnvironment`): the schemas searched for relations and the creation schema.
+pub type PlSearchPath = (Vec<Oid>, Option<Oid>);
+
+/// One static statement or expression of a PL/pgSQL function, as one specialization of it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PlStatementKey {
+    pub function: Oid,
+    /// Hash of the body: a replaced body is analysed anew.
+    pub body: u64,
+    /// Resolved input types: a polymorphic function is analysed for each.
+    pub arg_types: Vec<TypeId>,
+    /// The trigger calling a trigger function, else 0: it is analysed for each.
+    pub trigger: Oid,
+    pub site: usize,
+    pub text: String,
+}
+
+/// What a session remembers of a statement's first analysis.
+#[derive(Debug)]
+pub struct PlAnalysis {
+    pub search_path: PlSearchPath,
+    pub transform_null_equals: bool,
+    /// The catalog it was last found valid against.
+    pub snapshot: pgarbor_catalog::CatalogSnapshot,
+    /// What a catalog change must touch to have the statement analysed anew.
+    pub deps: pgarbor_catalog::invalidation::PlanDeps,
+}
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
@@ -214,6 +244,14 @@ pub trait EngineServices {
     fn compiled_signature(&self, _version: u64, current: String) -> String {
         current
     }
+    /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement, `None`
+    /// if it has not under this resolved search path, or a catalog change has invalidated that
+    /// analysis since (amendment pgarbor-exec-plpgsql-analysis).
+    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &PlSearchPath, _snapshot: &pgarbor_catalog::CatalogSnapshot) -> Option<bool> {
+        None
+    }
+    /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
+    fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
@@ -238,7 +276,7 @@ pub trait EngineServices {
         Ok(Vec::new())
     }
     /// `pgarbor_table_at`; `settings` are the session's values the read should inherit.
-    fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
+    fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<BranchRows> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }
     fn branch_admin(&self, _op: BranchOp, _role: &str) -> Result<()> {
@@ -425,6 +463,9 @@ pub struct StmtState {
     /// The column definition list of the `record` function in FROM that is being called, for the
     /// function to shape its result by. Taken by the function when it starts.
     pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
+    /// AFTER STATEMENT calls queued since the last event fired, by table and event: they replace the
+    /// ones still waiting (PG `cancel_prior_stmt_triggers`). Each query level has its own.
+    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,

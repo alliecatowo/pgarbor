@@ -53,6 +53,7 @@
 //! across the newline; `refresh materialized view v` -> `Parsed::Extra`; `show tables` handled as
 //! `Parsed::Ast(ShowVariable)` or rejected per `classify` (document which); `create function f() ...
 //! begin atomic select 1; select 2; end` -> 1 statement.
+use std::ops::Range;
 use std::sync::Arc;
 
 use pgarbor_common::{PgError, Result};
@@ -110,6 +111,8 @@ pub struct RawStatement {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// The same clause of the `INSERT`s that are CTE bodies, by the position of their keyword.
+    pub cte_overriding: CteOverriding,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry.
     pub table_layout: Option<TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
@@ -384,22 +387,6 @@ fn stage_tokens(
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
-    if let Some(copy) = copy_stmt::parse(src, tokens, start, end)? {
-        return Ok(Staged {
-            parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
-            identity_groups: Vec::new(),
-            fk_set_groups: Vec::new(),
-            view_trailer: None,
-            overriding: None,
-            table_layout: None,
-            schema_elements: Vec::new(),
-            text: src.slice(byte_start, byte_end).to_string(),
-            byte_start,
-            byte_end,
-            pos,
-            first_text: src.slice(byte_start, first_end).to_string(),
-        });
-    }
 
     // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
     // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
@@ -414,6 +401,24 @@ fn stage_tokens(
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escapes(toks, src)?;
     lexical_problem(&toks, src)?;
+    if let Some(copy) = copy_stmt::parse(src, &toks, 0, toks.len() - 1)? {
+        return Ok(Staged {
+            parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
+            identity_groups: Vec::new(),
+            fk_set_groups: Vec::new(),
+            view_trailer: None,
+            overriding: None,
+            cte_overriding: Vec::new(),
+            table_layout: None,
+            schema_elements: Vec::new(),
+            text: src.slice(byte_start, byte_end).to_string(),
+            byte_start,
+            byte_end,
+            pos,
+            first_text: src.slice(byte_start, first_end).to_string(),
+        });
+    }
+
     let toks = deallocate_prepare_name(toks);
     let toks = merge_operator_names(toks, src)?;
     let toks = spell_operator_runs(toks, src)?;
@@ -433,6 +438,7 @@ fn stage_tokens(
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
     let mut overriding = None;
+    let mut cte_overriding = Vec::new();
     let mut table_layout = None;
     let parsed = if parser_extra::routine::is_create_routine(&toks) {
         Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
@@ -443,6 +449,8 @@ fn stage_tokens(
     } else {
         let (toks, ov) = extract_insert_overriding(toks, src)?;
         overriding = ov;
+        let (toks, cte_ov) = extract_cte_overriding(toks, src)?;
+        cte_overriding = cte_ov;
         policy_as_option(&toks, src)?;
         let (toks, merge_ov) = merge_insert_forms(toks);
         if merge_ov.is_some() {
@@ -504,6 +512,7 @@ fn stage_tokens(
         fk_set_groups,
         view_trailer,
         overriding,
+        cte_overriding,
         table_layout,
         schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
@@ -542,7 +551,7 @@ fn stage_create_schema(
         let (s, e) = (start + s, start + e);
         schema_elements::check_element(&tokens[s..e], src)?;
         let element = stage_statement(src, tokens, s, e)?;
-        schema_elements::reject_table_as(&element.parsed, &tokens[s..e], src)?;
+        schema_elements::check_parsed_element(&element.parsed, &tokens[s..e], src)?;
         staged.schema_elements.push(element);
     }
     if header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS") {
@@ -569,6 +578,7 @@ pub(crate) struct Staged {
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    pub(crate) cte_overriding: CteOverriding,
     table_layout: Option<TableLayout>,
     schema_elements: Vec<Staged>,
     pub(crate) text: String,
@@ -587,6 +597,7 @@ impl Staged {
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
             overriding: self.overriding,
+            cte_overriding: self.cte_overriding,
             table_layout: self.table_layout,
             schema_elements: self
                 .schema_elements
@@ -988,11 +999,19 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     if word(0).as_deref() != Some("CREATE") {
         return toks;
     }
+    let mut table_kw = 1;
+    while matches!(word(table_kw).as_deref(), Some("TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED")) {
+        table_kw += 1;
+    }
+    if word(table_kw).as_deref() != Some("TABLE") {
+        return toks;
+    }
     // (sig index of WITH/WITHOUT, value of oids)
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut depth = 0usize;
     for k in 0..sig.len() {
         match &toks[sig[k]].token {
+            _ if depth == 0 && word(k).as_deref() == Some("AS") => break,
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             _ if depth == 0 && word(k + 1).as_deref() == Some("OIDS") => match word(k).as_deref() {
@@ -2022,13 +2041,15 @@ fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let mut opens = Vec::new();
     let mut closes = Vec::new();
-    for w in significant.windows(3) {
-        let (before, open, first) = (w[0], w[1], w[2]);
+    for w in significant.windows(4) {
+        let (before, open, first, row) = (w[0], w[1], w[2], w[3]);
         let expression_position = matches!(
             toks[before].token,
             Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::Plus | Token::Minus
         ) || ["SELECT", "LIMIT", "OFFSET", "WHERE", "THEN", "ELSE"].iter().any(|k| word(before, k));
-        if !expression_position || !matches!(toks[open].token, Token::LParen) || !word(first, "VALUES") {
+        // Without a row, `values` is a column name.
+        let values = word(first, "VALUES") && matches!(toks[row].token, Token::LParen);
+        if !expression_position || !matches!(toks[open].token, Token::LParen) || !values {
             continue;
         }
         let mut depth = 0usize;
@@ -2242,6 +2263,22 @@ fn deallocate_prepare_name(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// change the escape character. sqlparser tokenizes only the string form, so the identifier arrives as `U`,
 /// `&`, and a quoted word. The run becomes one quoted word, or one plain string, holding the decoded text.
 fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    // These two SET forms parse a role name as an identifier, even when the SQL spelling is a
+    // string constant. Decode its Unicode escapes here so the identifier parser receives a string.
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).take(5).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let role_name = if word(0).as_deref() == Some("SET") {
+        let scoped = word(1).as_deref() == Some("LOCAL")
+            || (word(1).as_deref() == Some("SESSION") && word(2).as_deref() != Some("AUTHORIZATION"));
+        let k = 1 + usize::from(scoped);
+        match (word(k).as_deref(), word(k + 1).as_deref()) {
+            (Some("ROLE"), _) => sig.get(k + 1).copied(),
+            (Some("SESSION"), Some("AUTHORIZATION")) => sig.get(k + 2).copied(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -2283,8 +2320,8 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
                     return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
                 }
             }
-        } else if is_string {
-            // The default escape character: the binder decodes the literal.
+        } else if is_string && role_name != Some(i) {
+            // The default escape character: the binder decodes an expression literal.
             out.push(toks[i].clone());
             i += 1;
             continue;
@@ -3998,6 +4035,56 @@ pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
 
+/// Whether the `ON <word>` whose word is at `conflict` opens INSERT's `ON CONFLICT` clause, not a join
+/// condition that starts with a function or column named `conflict`: the clause reads `DO`,
+/// `(..) DO` or `(..) WHERE predicate DO`.
+fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
+    let word = |i: usize| bare_word(&toks[i].token);
+    if word(conflict).as_deref() != Some("CONFLICT") {
+        return false;
+    }
+    let Some(open) = next_significant(toks, conflict + 1) else { return false };
+    if !matches!(toks[open].token, Token::LParen) {
+        // `ON CONFLICT DO ..` or `ON CONFLICT ON CONSTRAINT name DO ..`.
+        return matches!(word(open).as_deref(), Some("DO" | "ON"));
+    }
+    let mut depth = 0usize;
+    let close = (open..toks.len()).find(|&i| {
+        match toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    let Some(after) = close.and_then(|c| next_significant(toks, c + 1)) else { return false };
+    match word(after).as_deref() {
+        Some("DO") => true,
+        // A join condition may be followed by WHERE too: the clause's own predicate ends in DO.
+        Some("WHERE") => {
+            let mut depth = 0usize;
+            for i in after + 1..toks.len() {
+                match toks[i].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => return false,
+                    Token::RParen => depth -= 1,
+                    Token::SemiColon => return false,
+                    _ if depth > 0 => {}
+                    _ => match word(i).as_deref() {
+                        Some("DO") => return true,
+                        Some("ON") if next_significant(toks, i + 1).is_some_and(|n| word(n).as_deref() == Some("CONFLICT")) => {
+                            return false
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
 /// (elem, ..)` inference list (PG `index_elem` with an expression, `gram.y`). sqlparser 0.63's
 /// `ConflictTarget::Columns` takes identifiers only, so [`mark_conflict_expressions`] replaces such an
@@ -4025,7 +4112,7 @@ fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(do_kw) = next_significant(toks, conflict + 1) else { continue };
@@ -4053,6 +4140,39 @@ fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Marks the opening of a nonempty inference list. sqlparser has no span for ConflictTarget.
+pub const CONFLICT_TARGET_MARKER: &str = "\0pgarbor conflict target\0";
+
+fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut sites = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if !is_conflict_clause(toks, conflict) {
+            continue;
+        }
+        let Some(open) = next_significant(toks, conflict + 1) else { continue };
+        if matches!(toks[open].token, Token::LParen)
+            && next_significant(toks, open + 1).is_some_and(|first| !matches!(toks[first].token, Token::RParen | Token::EOF))
+        {
+            sites.push(open);
+        }
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * sites.len());
+    let mut at = 0;
+    for open in sites {
+        let span = toks[open].span;
+        out.extend_from_slice(&toks[at..=open]);
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_TARGET_MARKER, Some('"')), span));
+        out.push(TokenWithSpan::new(Token::Comma, span));
+        at = open + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
 /// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
@@ -4069,7 +4189,7 @@ fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
@@ -4163,7 +4283,7 @@ fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<To
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
@@ -4682,6 +4802,45 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
     (out, overriding)
 }
 
+/// `OVERRIDING` clauses of data-modifying CTEs, keyed by where their `INSERT` keyword starts.
+pub(crate) type CteOverriding = Vec<(sqlparser::tokenizer::Location, crate::ir::stmt::Overriding)>;
+
+/// [`extract_insert_overriding`] for every `AS [[NOT] MATERIALIZED] (INSERT ...)`.
+fn extract_cte_overriding(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWithSpan>, CteOverriding)> {
+    let mut found = Vec::new();
+    let mut clauses: Vec<Range<usize>> = Vec::new();
+    let mut at = next_significant(&toks, 0);
+    let mut previous = None;
+    while let Some(i) = at {
+        if matches!(toks[i].token, Token::LParen) && matches!(previous.as_deref(), Some("AS" | "MATERIALIZED")) {
+            if let Some(body) = next_significant(&toks, i + 1) {
+                if let Some((clause, overriding)) = find_insert_overriding(&toks[body..], src)? {
+                    found.push((toks[body].span.start, overriding));
+                    clauses.push(body + clause.start..body + clause.end);
+                }
+            }
+        }
+        previous = bare_word(&toks[i].token);
+        at = next_significant(&toks, i + 1);
+    }
+    Ok((remove_ranges(toks, &clauses), found))
+}
+
+/// `toks` without the tokens in `ranges`, which are ascending and disjoint.
+fn remove_ranges(mut toks: Vec<TokenWithSpan>, ranges: &[Range<usize>]) -> Vec<TokenWithSpan> {
+    if !ranges.is_empty() {
+        let mut ranges = ranges.iter().peekable();
+        let mut i = 0;
+        toks.retain(|_| {
+            while ranges.next_if(|r| r.end <= i).is_some() {}
+            let keep = !ranges.peek().is_some_and(|r| r.contains(&i));
+            i += 1;
+            keep
+        });
+    }
+    toks
+}
+
 /// gram.y `insert_rest`: `INSERT INTO t [AS a] [(cols)] OVERRIDING {SYSTEM|USER} VALUE <select>`. sqlparser 0.63
 /// has no such clause, so the three tokens are removed here and returned as an [`Overriding`](crate::ir::stmt::Overriding)
 /// for the binder. `DEFAULT VALUES` takes no OVERRIDING clause (syntax error at `DEFAULT`). A chunk that is not an
@@ -4690,41 +4849,52 @@ fn extract_insert_overriding(
     toks: Vec<TokenWithSpan>,
     src: &SourceMap,
 ) -> Result<(Vec<TokenWithSpan>, Option<crate::ir::stmt::Overriding>)> {
-    let Some(head) = next_significant(&toks, 0) else { return Ok((toks, None)) };
+    Ok(match find_insert_overriding(&toks, src)? {
+        Some((clause, kind)) => (remove_ranges(toks, &[clause]), Some(kind)),
+        None => (toks, None),
+    })
+}
+
+/// Where the clause of the `INSERT` that starts `toks` is, and what it says.
+fn find_insert_overriding(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> Result<Option<(Range<usize>, crate::ir::stmt::Overriding)>> {
+    let Some(head) = next_significant(toks, 0) else { return Ok(None) };
     if bare_word(&toks[head].token).as_deref() != Some("INSERT") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    let Some(into) = next_significant(&toks, head + 1) else { return Ok((toks, None)) };
+    let Some(into) = next_significant(toks, head + 1) else { return Ok(None) };
     if bare_word(&toks[into].token).as_deref() != Some("INTO") {
-        return Ok((toks, None));
+        return Ok(None);
     }
     // Target name: word (. word)*
-    let mut k = next_significant(&toks, into + 1);
+    let mut k = next_significant(toks, into + 1);
     while let Some(i) = k {
         if !matches!(toks[i].token, Token::Word(_)) {
-            return Ok((toks, None));
+            return Ok(None);
         }
-        k = next_significant(&toks, i + 1);
+        k = next_significant(toks, i + 1);
         match k {
-            Some(d) if matches!(toks[d].token, Token::Period) => k = next_significant(&toks, d + 1),
+            Some(d) if matches!(toks[d].token, Token::Period) => k = next_significant(toks, d + 1),
             _ => break,
         }
     }
     // Optional `AS alias`.
     if let Some(i) = k {
         if bare_word(&toks[i].token).as_deref() == Some("AS") {
-            k = next_significant(&toks, i + 1).and_then(|a| next_significant(&toks, a + 1));
+            k = next_significant(toks, i + 1).and_then(|a| next_significant(toks, a + 1));
         }
     }
     // Optional column list.
     if let Some(i) = k {
         if matches!(toks[i].token, Token::LParen) {
-            let first = next_significant(&toks, i + 1);
+            let first = next_significant(toks, i + 1);
             let query_start = first.is_some_and(|f| {
                 matches!(bare_word(&toks[f].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
             });
             if query_start {
-                return Ok((toks, None));
+                return Ok(None);
             }
             let mut depth = 0usize;
             let mut j = i;
@@ -4743,31 +4913,29 @@ fn extract_insert_overriding(
                 }
                 j += 1;
             }
-            k = close.and_then(|c| next_significant(&toks, c + 1));
+            k = close.and_then(|c| next_significant(toks, c + 1));
         }
     }
-    let Some(ov) = k else { return Ok((toks, None)) };
+    let Some(ov) = k else { return Ok(None) };
     if bare_word(&toks[ov].token).as_deref() != Some("OVERRIDING") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    let kind_at = next_significant(&toks, ov + 1);
+    let kind_at = next_significant(toks, ov + 1);
     let kind = match kind_at.and_then(|i| bare_word(&toks[i].token)).as_deref() {
         Some("SYSTEM") => crate::ir::stmt::Overriding::System,
         Some("USER") => crate::ir::stmt::Overriding::User,
-        _ => return Ok((toks, None)),
+        _ => return Ok(None),
     };
-    let Some(value_at) = kind_at.and_then(|i| next_significant(&toks, i + 1)) else { return Ok((toks, None)) };
+    let Some(value_at) = kind_at.and_then(|i| next_significant(toks, i + 1)) else { return Ok(None) };
     if bare_word(&toks[value_at].token).as_deref() != Some("VALUE") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    if let Some(after) = next_significant(&toks, value_at + 1) {
+    if let Some(after) = next_significant(toks, value_at + 1) {
         if bare_word(&toks[after].token).as_deref() == Some("DEFAULT") {
             return Err(syntax_error::token_problem(&toks[after], src));
         }
     }
-    let out: Vec<TokenWithSpan> =
-        toks[..ov].iter().chain(&toks[value_at + 1..]).cloned().collect();
-    Ok((out, Some(kind)))
+    Ok(Some((ov..value_at + 1, kind)))
 }
 
 /// A leading `TABLE name` accepts no FROM-clause continuation (gram.y `TABLE relation_expr`): `WHERE`, `GROUP BY`,
@@ -4906,7 +5074,11 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             Token::LParen => {
                 let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
                 let wrap = (quantified || prev_opens_expression)
-                    && next_significant(toks, i + 1).is_some_and(|j| bare_word(&toks[j].token).as_deref() == Some("VALUES"));
+                    && next_significant(toks, i + 1).is_some_and(|j| {
+                        // VALUES is also a column name, `(values)`: a list opens with its first row.
+                        bare_word(&toks[j].token).as_deref() == Some("VALUES")
+                            && next_significant(toks, j + 1).is_some_and(|k| matches!(toks[k].token, Token::LParen))
+                    });
                 out.push(t.clone());
                 if wrap {
                     out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
@@ -5013,8 +5185,8 @@ fn opens_expression(tok: &Token) -> bool {
     }
 }
 
-/// Prefix of the marker identifier; the rest of it is the operator's name.
-pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator ";
+/// Prefix of the marker identifier; the rest of it is the operator's name, schema-qualified as written.
+pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator\0";
 
 /// Whether `tok` is an operator that sqlparser's `op ANY (array)` parser rejects (`?`, `@>`, `&&`, `*`, ...).
 /// It takes only the comparison, regular-expression and LIKE operators.
@@ -5031,46 +5203,82 @@ fn needs_quantified_marker(tok: &Token) -> bool {
         )
 }
 
-/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects all other operators.
+/// Read the operator syntax in `OPERATOR([schema.]op)`, including a quoted schema identifier.
+/// Returns the name used by the binder and the index of the closing parenthesis.
+fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usize) -> Option<(String, usize)> {
+    let open = next_significant(toks, i + 1)?;
+    if !matches!(toks[open].token, Token::LParen) {
+        return None;
+    }
+    let first = next_significant(toks, open + 1)?;
+    let next = next_significant(toks, first + 1)?;
+    let (schema, op, close) = if matches!(toks[next].token, Token::Period) {
+        let schema = ident_text(&toks[first].token)?;
+        let op = next_significant(toks, next + 1)?;
+        (Some(schema), op, next_significant(toks, op + 1)?)
+    } else {
+        (None, first, next)
+    };
+    if !matches!(toks[close].token, Token::RParen) || !operator_symbol(&toks[op], src) {
+        return None;
+    }
+    let name = toks[op].token.to_string();
+    Some((schema.map_or_else(|| name.clone(), |schema| format!("{schema}.{name}")), close))
+}
+
+/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
 /// the scalar-array binder in a marked tuple.
-fn mark_quantified_operator(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren = None;
+    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
-        match t.token {
-            ref op if needs_quantified_marker(op) => {
-                if let Some(paren) = next_significant(toks, i + 1)
-                    .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
-                    .and_then(|j| next_significant(toks, j + 1))
-                    .filter(|&j| matches!(toks[j].token, Token::LParen))
-                {
-                    let mut rhs = next_significant(toks, paren + 1);
-                    while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
-                        rhs = next_significant(toks, j + 1);
-                    }
-                    // A quantified sub-query keeps its shape: the binder reads the operator back from the source.
-                    if rhs.is_some_and(|j| {
-                        matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                    }) {
-                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                        continue;
-                    }
-                    if rhs.is_some_and(|j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
-                        marked_paren = Some((paren, t.span, op.to_string()));
-                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                        continue;
-                    }
+        if skip_through.is_some_and(|end| i <= end) {
+            continue;
+        }
+        let qualified = bare_word(&t.token).as_deref() == Some("OPERATOR");
+        let candidate = if qualified {
+            quantified_qualified_operator(toks, src, i)
+        } else {
+            needs_quantified_marker(&t.token).then(|| (t.token.to_string(), i))
+        };
+        if let Some((name, end)) = candidate {
+            if let Some(paren) = next_significant(toks, end + 1)
+                .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
+                .and_then(|j| next_significant(toks, j + 1))
+                .filter(|&j| matches!(toks[j].token, Token::LParen))
+            {
+                let mut rhs = next_significant(toks, paren + 1);
+                while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
+                    rhs = next_significant(toks, j + 1);
+                }
+                let subquery = rhs.is_some_and(|j| {
+                    matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+                });
+                // A quantified sub-query keeps its shape: the binder reads the operator back from the
+                // source, which only works for a bare symbol.
+                if subquery && !qualified {
+                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                    continue;
+                }
+                if !subquery && rhs.is_some_and(|j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
+                    marked_paren = Some((paren, t.span, name));
+                    skip_through = Some(end);
+                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                    continue;
                 }
             }
+        }
+        match t.token {
             Token::LParen => {
                 let marker = marked_paren.take_if(|(paren, _, _)| *paren == i);
                 open.push(marker.is_some());
-                if let Some((_, span, op)) = marker {
+                if let Some((_, span, name)) = marker {
                     out.push(t.clone());
                     out.push(TokenWithSpan::new(Token::LParen, t.span));
-                    out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{op}"), span));
+                    out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
                     out.push(TokenWithSpan::new(Token::Comma, t.span));
                     continue;
                 }
@@ -6347,11 +6555,34 @@ fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
     if word(0).as_deref() != Some("CREATE") {
         return Ok(());
     }
-    let Some(index_at) = (1..sig.len().min(4)).find(|&k| word(k).as_deref() == Some("INDEX")) else { return Ok(()) };
-    let Some(inc) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1))
-    else {
+    // `INDEX` is unreserved, so it counts only here: elsewhere it can name the object being created.
+    let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
+    if word(index_at).as_deref() != Some("INDEX") {
         return Ok(());
-    };
+    }
+    // The key group comes before the INCLUDE clause. Skip it (and every other
+    // parenthesized group) so calls named include inside expressions do not match.
+    let mut k = index_at + 1;
+    let mut inc = None;
+    let mut seen_keys = false;
+    while k < sig.len() {
+        if seen_keys && word(k).as_deref() == Some("WHERE") {
+            break;
+        }
+        if seen_keys && word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1) {
+            inc = Some(k);
+            break;
+        }
+        if is_lparen(k) {
+            seen_keys = true;
+            let next = after_group(toks, &sig, k);
+            if next == k { break; }
+            k = next;
+        } else {
+            k += 1;
+        }
+    }
+    let Some(inc) = inc else { return Ok(()) };
     let end = after_group(toks, &sig, inc + 1).saturating_sub(1);
     if (inc + 2..end).any(is_lparen) {
         return Err(expression_in_include());
@@ -6765,6 +6996,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
+    let toks = mark_conflict_target_positions(&toks);
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
@@ -6843,7 +7075,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_parenthesized_set_operand(&toks);
-    let toks = mark_quantified_operator(&toks);
+    let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
@@ -6961,7 +7193,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let tokens = tokenize_batch(sql, &src).map_err(|_| fail())?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_operator(&tokens);
+    let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
@@ -7327,6 +7559,10 @@ mod tests {
 
     #[test]
     fn insert_overriding_clause_is_extracted() {
+        let cte = parse("WITH a AS (INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)), \
+            b AS MATERIALIZED (INSERT INTO t (x) OVERRIDING USER VALUE VALUES (1)) SELECT 1").unwrap();
+        let kinds: Vec<_> = cte[0].cte_overriding.iter().map(|(_, k)| *k).collect();
+        assert_eq!(kinds, [Overriding::System, Overriding::User]);
         use crate::ir::stmt::Overriding;
         let sys = parse("INSERT INTO t (a) OVERRIDING SYSTEM VALUE VALUES (1)").unwrap();
         assert_eq!(sys[0].overriding, Some(Overriding::System));
@@ -7378,6 +7614,19 @@ mod tests {
     fn values_in_expression_parens_parse_as_subqueries() {
         let stmts = parse("SELECT (VALUES (7)) AS v, 1 + (VALUES (10)) AS w, 2 IN (VALUES (1), (2))").expect("parse");
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn parenthesized_column_named_values_is_not_a_subquery() {
+        // VALUES is a col_name_keyword: it starts a list only when a row's `(` follows it.
+        for sql in [
+            "SELECT (values) FROM t",
+            "SELECT (values)[1], 1 + (values /* c */) FROM t",
+            "SELECT 1 = ANY (values), 1 = ALL (values), 1 = SOME (values) FROM t",
+            "SELECT 1 FROM t WHERE (values) IS NULL",
+        ] {
+            assert_eq!(parse(sql).expect(sql).len(), 1, "{sql}");
+        }
     }
 
     #[test]
@@ -7611,10 +7860,21 @@ mod tests {
 
 
     #[test]
+    fn sql_json_table_alias_is_not_mistaken_for_a_cte() {
+        let sql = r#"SELECT * FROM JSON_VALUE('{"n":7}', '$.n' RETURNING int) AS materialized(n)"#;
+        assert!(parse(sql).is_ok(), "{sql}");
+    }
+
+    #[test]
     fn a_cte_may_be_named_like_a_json_function() {
         for name in ["json_value", "json_query", "json_table", "json", "json_object"] {
-            let sql = format!("WITH {name}(a) AS (SELECT 1) SELECT a FROM {name}");
-            assert!(parse(&sql).is_ok(), "{sql}");
+            for sql in [
+                format!("WITH {name}(a) AS (SELECT 1) SELECT a FROM {name}"),
+                format!("WITH RECURSIVE {name}(a) AS MATERIALIZED (SELECT 1) SELECT a FROM {name}"),
+                format!("WITH first AS (SELECT 1), {name}(a) AS NOT MATERIALIZED (SELECT 1) SELECT a FROM {name}"),
+            ] {
+                assert!(parse(&sql).is_ok(), "{sql}");
+            }
         }
     }
 
@@ -7695,10 +7955,15 @@ mod tests {
 
     #[test]
     fn index_include_rejects_expressions_but_not_names() {
+        assert!(parse("CREATE INDEX i ON t (include(lower(a)))").is_ok());
+        assert!(parse("CREATE INDEX i ON t (a) WHERE include(lower(a))").is_ok());
         let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (lower)").is_ok());
+        assert!(parse_one("CREATE UNIQUE INDEX i ON t (x) INCLUDE (lower(y))").is_err());
+        // `index` is an unreserved word, so it can name a table; this is not an index statement.
+        assert!(parse_one("CREATE TABLE index AS SELECT (1) AS a, include(abs(2)) AS b").is_ok());
     }
 
     #[test]

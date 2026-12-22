@@ -273,7 +273,7 @@ fn opclass_items(b: &mut Binder, items: &[OpClassItem]) -> Result<Vec<OpClassIte
     Ok(out)
 }
 
-/// ALTER EXTENSION ADD|DROP targets the binder resolves to an address: TYPE / DOMAIN (the type's
+/// ALTER EXTENSION ADD|DROP targets the binder resolves to an address: TYPE (the type's
 /// `pg_type` row), and relations, routines and schemas through the COMMENT ON lookups.
 fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarbor_catalog::model::ObjectAddress>> {
     if let ObjectRef::Type { ty, .. } = o {
@@ -353,8 +353,19 @@ fn comment_foreign_table(b: &mut Binder, name: &ObjectName) -> Result<PgError> {
     })
 }
 
+fn alter_extension_member_ref(b: &mut Binder, o: &ObjectRef) -> Result<ExtObjRef> {
+    if let Some(r) = ext_obj_ref(b, o)? {
+        return Ok(r);
+    }
+    match extension_member_object(b, o)? {
+        Some(addr) => Ok(ExtObjRef::Address(addr)),
+        None => Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
+    }
+}
+
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     Ok(Some(match o {
+        ObjectRef::Type { keyword, ty } if keyword == "DOMAIN" => ExtObjRef::Domain(tn(b, ty)?),
         ObjectRef::Operator(sig) => ExtObjRef::Operator(oper_ref(b, sig)?),
         ObjectRef::Aggregate(sig) => ExtObjRef::Aggregate(agg_ref(b, sig)?),
         ObjectRef::OpClass { name, method } => ExtObjRef::OpClass { name: qname(b, name)?, method: b.ident(method) },
@@ -430,6 +441,18 @@ fn statistics_expression(b: &mut Binder, relation: Oid, e: &Expr) -> Result<Stat
     let names = |a: i16| env.snapshot().relation(relation).and_then(|r| r.column(a)).map(|c| c.name.clone());
     let expr = stored::store_expr(b, &bound, Some(relation), &names)?;
     Ok(StatisticsKey::Expr { expr, ty: bound.ty, columns })
+}
+
+/// Bind the text of a stored statistics expression again, as CREATE STATISTICS would against the
+/// relation as it is now (PG `ATPostAlterTypeCleanup` recreates the object from its definition).
+pub fn rebind_statistics_expression(b: &mut Binder, relation: Oid, stored: &pgarbor_catalog::StoredExpr) -> Result<StatisticsKey> {
+    let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
+    let _casts = b.env.enter_stored_casts(&stored.casts);
+    let ast = crate::parser::parse_expr_text(&stored.sql)?;
+    statistics_expression(b, relation, &ast).map_err(|mut e| {
+        e.position = None;
+        e
+    })
 }
 
 fn ts_args(b: &mut Binder, defs: &[DefElem]) -> Vec<(String, Option<TsArg>)> {
@@ -573,7 +596,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 AlterAct::Owner(r) => AlterAction::FunctionOwner { func, new_owner: role(b, r)? },
                 AlterAct::SetSchema(s) => {
                     let s = b.ident(s);
-                    let ns = b.env.namespace_oid(&s)?;
+                    let ns = b.env.explicit_namespace_oid(&s)?;
                     AlterAction::SetFunctionSchema { func, new_schema: ns }
                 }
             };
@@ -604,7 +627,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 if skip {
                     continue;
                 }
-                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
+                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, special_role: false, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
             }
             for n in notices {
                 b.notice(n);
@@ -732,9 +755,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::DropConversions { if_exists: *if_exists, names: v, cascade: *cascade }))
         }
         ExtStmt::Foreign(stmt) => Ok(ext(ExtDdl::Foreign(foreign(b, stmt)?))),
-        ExtStmt::DropAccessMethod { if_exists, name, cascade } => {
-            let name = b.ident(name);
-            Ok(ext(ExtDdl::DropAccessMethod { if_exists: *if_exists, name, cascade: *cascade }))
+        ExtStmt::DropAccessMethod { if_exists, names, cascade } => {
+            let names = names.iter().map(|name| b.ident(name)).collect();
+            Ok(ext(ExtDdl::DropAccessMethod { if_exists: *if_exists, names, cascade: *cascade }))
         }
         ExtStmt::CreateAccessMethod { name, index, handler } => {
             let name = b.ident(name);
@@ -805,15 +828,10 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
         ExtStmt::AlterExtensionMember { name, add, object } => {
-            // PG resolves the member with `get_object_address`, which has no parse state: its lookup
-            // errors carry no position.
-            let object = match ext_obj_ref(b, object).map_err(unpositioned)? {
-                Some(o) => o,
-                None => match extension_member_object(b, object).map_err(unpositioned)? {
-                    Some(addr) => ExtObjRef::Address(addr),
-                    None => return Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
-                },
-            };
+            // The member is looked up only after the extension and its ownership are checked, so a
+            // failed lookup travels to the catalog, which reports it at that point. PG resolves the member
+            // with `get_object_address`, which has no parse state: its errors carry no position.
+            let object = alter_extension_member_ref(b, object).unwrap_or_else(|e| ExtObjRef::Unresolved(Box::new(unpositioned(e))));
             Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
         ExtStmt::DependsOnExtension { object, no, extension } => {

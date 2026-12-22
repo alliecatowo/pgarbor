@@ -82,6 +82,9 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
     let mut out = Vec::new();
     for c in src.rel.visible_columns() {
         let mut spec = ColumnSpec::new(c.name.clone(), c.type_id);
+        if c.not_null {
+            spec.not_null = Some(None);
+        }
         spec.collation = (c.collation != 0).then_some(c.collation);
         spec.ndims = c.ndims;
         if o.storage {

@@ -31,9 +31,9 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, max_align, stored_row, typical_width, HeapLayout, LINE_POINTER, PAGE_HEADER, PAGE_SIZE,
+    btree_pages, max_align, stored_row, typical_width, HeapLayout, StoredColumn, LINE_POINTER, PAGE_HEADER, PAGE_SIZE,
 };
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
 use crate::runtime::Executor;
@@ -256,8 +256,7 @@ pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datu
     // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
     let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
     let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
-    let types = column_types(td);
-    let (size, _) = stored_row(&ex.se().env, &types, new)?;
+    let (size, _) = stored_row(&ex.se().env, &stored_columns(td), new)?;
     add_version(ex, td, rowid, old, entry, size, changed.contains(&true))
 }
 
@@ -273,8 +272,8 @@ fn index_changed(idx: &IndexDesc, changed: &[bool]) -> bool {
         })
 }
 
-fn column_types(td: &TableDesc) -> Vec<TypeId> {
-    td.cols.iter().map(|c| c.ty).collect()
+pub(crate) fn stored_columns(td: &TableDesc) -> Vec<StoredColumn> {
+    td.cols.iter().map(StoredColumn::from).collect()
 }
 
 /// `new_size`: bytes of the version that replaces `old` (0 = none). `new_values`: its TOAST values differ.
@@ -287,7 +286,7 @@ fn add_version(
     new_size: usize,
     new_values: bool,
 ) -> Result<()> {
-    let (size, chunks) = stored_row(&ex.se().env, &column_types(td), old)?;
+    let (size, chunks) = stored_row(&ex.se().env, &stored_columns(td), old)?;
     let key = dead_key(td.oid, rowid);
     let xid = ex.txn().txn_id();
     let mut dead = match ex.txn().get(&key)? {

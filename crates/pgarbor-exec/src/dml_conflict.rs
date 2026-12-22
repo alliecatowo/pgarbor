@@ -2,7 +2,7 @@
 //! `ExecCheckIndexConstraints`), `execIndexing.c` (`ExecCheckIndexConstraints`). Spec: plan.rs
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
-//! ## `insert_or_resolve(ex, td, root, conflict, full_row, generated, state)`
+//! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
 //! 1. `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`. It locks the arbiter probe keys.
 //! 2. No conflict: `dml_insert::insert_row`; a 23505 from it propagates (no retry: the partial write of
@@ -17,8 +17,9 @@
 //!      = the row proposed for insertion (`full_row`);
 //!    * `where_` (if any) FALSE/NULL -> `Skipped` (row neither inserted nor updated, locks kept);
 //!    * new row = existing row with `assignments` (`(attnum, expr)` evaluated over the evaluation row)
-//!      applied, then stored generated columns recomputed (`dml_update::recompute_generated`);
-//!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
+//!      applied;
+//!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (BEFORE UPDATE
+//!      triggers, then stored generated columns, constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result};
@@ -62,7 +63,6 @@ pub fn insert_or_resolve(
     root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
-    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
@@ -72,7 +72,7 @@ pub fn insert_or_resolve(
     // so it propagates and the statement aborts. Retrying would find the entries this attempt already
     // wrote to the heap and to the other indexes, and would turn them into phantom rows.
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-        return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
+        return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
     }
     let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
     state.touched.insert((td.oid, rowid));
@@ -88,7 +88,6 @@ fn resolve_conflict(
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
-    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let (assignments, where_) = match &conflict.action {
@@ -130,13 +129,10 @@ fn resolve_conflict(
         let slot = slot_index(root.ncols(), *attnum)?;
         new_row[slot] = value;
     }
-    let mut new_row = partition::convert_row(root, td, &new_row);
-    // Stored generated columns are recomputed over the new row (PG `ExecOnConflictUpdate`), by `td`'s
-    // own expressions and in its layout.
-    dml_update::recompute_generated(ex, generated, &mut new_row)?;
-    // Only the SET targets: `apply_update` adds the generated columns they change.
-    let modified: Vec<i16> = assignments
-        .iter()
+    // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
+    // leaf, once, after its BEFORE UPDATE triggers.
+    let new_row = partition::convert_row(root, td, &new_row);
+    let modified: Vec<i16> = assignments.iter()
         .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
         .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
         .collect();

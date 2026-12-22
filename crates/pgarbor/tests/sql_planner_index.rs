@@ -67,3 +67,36 @@ fn btree_serves_partial_expression_and_array_conditions() {
     assert!(rows(&mut s, "EXECUTE p(NULL)").is_empty());
     assert!(rows(&mut s, "EXECUTE p('{}')").is_empty());
 }
+
+#[test]
+fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE FUNCTION reversed(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 < $2';
+         CREATE OPERATOR public.> (FUNCTION = reversed, LEFTARG = int, RIGHTARG = int);
+         CREATE TABLE t(id int, x int);
+         INSERT INTO t VALUES (1, -1), (1, 9);
+         CREATE INDEX t_part ON t(id) WHERE x > 0;
+         SET enable_seqscan = off; SET enable_bitmapscan = off",
+    ).expect("setup");
+    let query = "SELECT x FROM t WHERE id = 1 AND x OPERATOR(public.>) 0";
+    assert_eq!(ints(&mut s, query), [-1]);
+}
+
+#[test]
+fn user_equality_any_is_a_filter_not_an_index_probe() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE FUNCTION not_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 <> $2'; CREATE OPERATOR public.= (FUNCTION=not_equal,LEFTARG=int,RIGHTARG=int); CREATE TABLE t(a int PRIMARY KEY); INSERT INTO t VALUES (1),(2); SET search_path=public,pg_catalog; SET enable_seqscan=off; SET enable_bitmapscan=off").expect("setup");
+    s.simple_query("PREPARE p(int[]) AS SELECT a FROM t WHERE a = ANY ($1)").expect("prepare");
+    assert_eq!(ints(&mut s, "EXECUTE p(ARRAY[1])"), [2]);
+    s.simple_query("PREPARE qualified(int[]) AS SELECT a FROM t WHERE a OPERATOR(public.=) ANY ($1)").expect("qualified prepare");
+    assert_eq!(ints(&mut s, "EXECUTE qualified(ARRAY[1])"), [2]);
+    assert_eq!(ints(&mut s, "SELECT a FROM t WHERE a OPERATOR(pg_catalog.=) ANY(ARRAY[1])"), [1]);
+    s.simple_query("CREATE FUNCTION null_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE AS 'SELECT $1 IS NOT DISTINCT FROM $2'; CREATE OPERATOR public.=== (FUNCTION=null_equal,LEFTARG=int,RIGHTARG=int)").expect("non-strict operator");
+    assert_eq!(rows(&mut s, "SELECT NULL::int === SOME(ARRAY[1,NULL]), NULL::int OPERATOR(public.===) ALL(ARRAY[NULL::int]), 2 === ALL(ARRAY[2,NULL])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(false)]]);
+    assert_eq!(rows(&mut s, "SELECT 2 OPERATOR(public.=) ANY(ARRAY[1,NULL]), 1 OPERATOR(public.=) ALL(ARRAY[1,NULL]), 2 OPERATOR(public.=) ALL(ARRAY[1,NULL]), NULL::int OPERATOR(public.=) ANY(ARRAY[]::int[]), NULL::int OPERATOR(public.=) ALL(ARRAY[]::int[])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(false), Datum::Null, Datum::Bool(false), Datum::Bool(true)]]);
+}

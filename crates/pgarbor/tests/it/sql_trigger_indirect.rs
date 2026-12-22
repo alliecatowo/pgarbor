@@ -1,10 +1,8 @@
 //! BEFORE ROW triggers on indirect writes: upsert, foreign-key actions, partition routing and
 //! tables with stored generated columns.
 
-mod support;
-
 use pgarbor::{Database, Session};
-use support::{execute, rows, session};
+use crate::support::{execute, rows, session};
 
 fn count(s: &mut Session, filter: &str) -> usize {
     rows(s, &format!("SELECT 1 FROM {filter}")).len()

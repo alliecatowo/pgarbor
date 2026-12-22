@@ -9,16 +9,17 @@
 //! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
 //! materialized.
 use pgarbor_catalog::errors::database_does_not_exist;
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{GeneratedKind, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::physical::{needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, PAGE_SIZE};
+use pgarbor_types::physical::{needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::eval;
 use crate::exec_session::ExecSessionInfo;
-use crate::heap_space::Survey;
+use crate::context::SessionEnv;
+use crate::heap_space::{stored_columns, Survey};
 use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
 use crate::tabledesc::{self, TableDesc};
@@ -121,16 +122,23 @@ fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
     Ok(table_pages(ex, owner)?.toast)
 }
 
+/// Whether the table has a TOAST table. One made before those were recorded, or a temporary one, still
+/// has its space.
+pub(crate) fn has_toast_table(se: &SessionEnv, td: &TableDesc) -> Result<bool> {
+    if se.env.snapshot().relation(td.oid).is_some_and(|r| r.toast.is_some()) {
+        return Ok(true);
+    }
+    let live = td.live_cols().filter(|c| c.generated != Some(GeneratedKind::Virtual));
+    needs_toast_table(&se.env, &live.map(StoredColumn::from).collect::<Vec<_>>())
+}
+
 fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
         return catalog_pages(ex, oid);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let live: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
-    // A table made before TOAST tables were recorded, or a temporary one, still has its space.
-    let recorded = ex.se().env.snapshot().relation(oid).is_some_and(|r| r.toast.is_some());
-    let has_toast = recorded || needs_toast_table(&ex.se().env, &live)?;
+    let columns = stored_columns(&td);
+    let has_toast = has_toast_table(ex.se(), &td)?;
     let mut survey = Survey::open(ex.cx, &td)?;
     // Entries and total key bytes of each index.
     let mut keys = vec![(0u64, 0u64); td.indexes.len()];
@@ -138,7 +146,7 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;
-        let (size, chunks) = stored_row(&ex.se().env, &types, &row)?;
+        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
         survey.row(ex.cx, rowid, size, chunks)?;
         for (i, total) in keys.iter_mut().enumerate() {
             if let Some(size) = entry_size(ex, &td, i, &row)? {
@@ -188,7 +196,7 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
         return Ok(Pages::default());
     };
     let types: Vec<TypeId> = rel.columns.iter().map(|c| TypeId::of(c.type_oid)).collect();
-    let rows = match crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::latest(&*ex.cx.txn), ex.cx.se.env.snapshot(), oid)? {
+    let rows = match crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::latest(&*ex.cx.txn), oid)? {
         Some(rows) => rows,
         None => {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);

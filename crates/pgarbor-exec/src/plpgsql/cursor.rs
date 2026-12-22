@@ -87,7 +87,9 @@ impl Interp {
         let mut evaluated = Vec::new();
         for (k, v) in values.into_iter().enumerate() {
             let text = v.unwrap_or_default();
-            let (val, t) = self.eval_expr(cx, &PlSql { text, offset: 0 }, None)?;
+            // Each argument of each OPEN is its own statement.
+            let offset = args.map_or(0, |a| a.offset) + k;
+            let (val, t) = self.eval_expr(cx, &PlSql { text, offset }, None)?;
             evaluated.push((decl.args[k].0.clone(), decl.args[k].1, val, t));
         }
         // PG resolves the query when the cursor is declared: later declarations stay invisible.
@@ -110,7 +112,7 @@ impl Interp {
                 self.assign_var(cx, i, val, t)?;
             }
             self.opening_cursor = true;
-            self.run_sql(cx, &decl.query.text, &|_| Ok(()))
+            self.run_sql(cx, &decl.query.text, decl.query.offset, &|_| Ok(()))
         })();
         self.opening_cursor = false;
         self.pop_scope();

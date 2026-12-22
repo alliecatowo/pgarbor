@@ -16,7 +16,9 @@ use std::sync::Arc;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::branch_read::{BranchCatalogs, BranchCatalogsRef};
 use pgarbor_catalog::env::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -45,29 +47,52 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
     pgarbor_sql::parse(text)
 }
 
+/// The session's `transform_null_equals`.
+pub fn transform_null_equals(cx: &ExecContext) -> bool {
+    cx.se.guc.get("transform_null_equals").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"))
+}
+
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
-pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
-    let ctx = bind_context(cx, &cx.se.env, declared);
+/// The views it reads are locked ACCESS SHARE to the end of the transaction, as for top-level SQL.
+pub fn bind(cx: &mut ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
+    let transform = transform_null_equals(cx);
+    let bound = analyze(cx, raw, declared, hook, transform)?;
+    lock_views(cx, &bound)?;
+    Ok(bound)
+}
+
+/// The binding alone, for a caller that holds a borrow of the environment over it or remembers the
+/// `transform_null_equals` of an earlier analysis. It must call [`lock_views`] before it plans the
+/// statement.
+pub(crate) fn analyze(
+    cx: &ExecContext,
+    raw: &RawStatement,
+    declared: &[TypeId],
+    hook: Option<Rc<dyn PlVarHook>>,
+    transform_null_equals: bool,
+) -> Result<BindOutput> {
+    let ctx = bind_context(cx, &cx.se.env, declared, transform_null_equals);
     match hook {
         Some(h) => bind_with_hook(raw, &ctx, h),
         None => pgarbor_sql::bind(raw, &ctx),
     }
 }
 
-/// [`bind`], also telling whether the statement read another branch's catalog, whose changes this
+/// [`analyze`], also telling whether the statement read another branch's catalog, whose changes this
 /// session's snapshot does not show.
-pub fn bind_tracking_branches(
+pub(crate) fn analyze_tracking_branches(
     cx: &ExecContext,
     raw: &RawStatement,
     declared: &[TypeId],
     hook: Rc<dyn PlVarHook>,
+    transform_null_equals: bool,
 ) -> Result<(BindOutput, bool)> {
     let Some(catalogs) = cx.se.env.branch_catalogs() else {
-        return Ok((bind(cx, raw, declared, Some(hook))?, false));
+        return Ok((analyze(cx, raw, declared, Some(hook), transform_null_equals)?, false));
     };
     let used = Arc::new(TrackedCatalogs { inner: Arc::clone(catalogs), used: AtomicBool::new(false) });
     let env = cx.se.env.clone().with_branch_catalogs(used.clone());
-    let out = bind_with_hook(raw, &bind_context(cx, &env, declared), hook)?;
+    let out = bind_with_hook(raw, &bind_context(cx, &env, declared, transform_null_equals), hook)?;
     Ok((out, used.used.load(Ordering::Relaxed)))
 }
 
@@ -78,21 +103,35 @@ struct TrackedCatalogs {
 }
 
 impl BranchCatalogs for TrackedCatalogs {
-    fn env(&self, branch: &str) -> Result<CatalogEnv> {
+    fn env(&self, branch: &str) -> Result<(BranchId, CatalogEnv)> {
         self.used.store(true, Ordering::Relaxed);
         self.inner.env(branch)
     }
 }
 
-fn bind_context<'a>(cx: &ExecContext, env: &'a CatalogEnv, declared: &[TypeId]) -> BindContext<'a> {
+fn bind_context<'a>(
+    cx: &ExecContext,
+    env: &'a CatalogEnv,
+    declared: &[TypeId],
+    transform_null_equals: bool,
+) -> BindContext<'a> {
     BindContext {
         env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
-        transform_null_equals: false,
+        transform_null_equals,
     }
+}
+
+/// ACCESS SHARE on the views the statement reads, held to the end of the transaction. The plan scans
+/// only the relations under a view, so nothing else makes DROP and ALTER of the view wait.
+pub(crate) fn lock_views(cx: &mut ExecContext, bound: &BindOutput) -> Result<()> {
+    for &view in &bound.views {
+        cx.txn.lock_relation(view, LockMode::AccessShare, WaitPolicy::Block)?;
+    }
+    Ok(())
 }
 
 /// Planner options from the session GUCs (`enable_*`).
@@ -115,6 +154,16 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
 
 /// Plan `stmt` when it reads data (plannable statements and `COPY (query) TO`).
 pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> Result<Option<pgarbor_plan::Plan>> {
+    plan_custom(cx, stmt, param_types, None)
+}
+
+/// `plan`, folding the parameters as constants when their values are given (PG's custom plan).
+pub fn plan_custom(
+    cx: &ExecContext,
+    stmt: &BoundStatement,
+    param_types: &[TypeId],
+    param_values: Option<&[Datum]>,
+) -> Result<Option<pgarbor_plan::Plan>> {
     let copy_query: Option<&BoundStatement> = match stmt {
         BoundStatement::Copy(copy) => match &copy.target {
             CopyTarget::Query(q) => Some(q),
@@ -131,7 +180,7 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
     let ctx = PlanContext {
         env: &env,
         param_types: param_types.to_vec(),
-        param_values: None,
+        param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
         table_rows: Default::default(),
         notices: Default::default()
@@ -203,18 +252,53 @@ pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Da
 
 /// Run the single query a function takes as text, returning column types and rows.
 pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec<Datum>>)> {
+    let mut cursor = open_query(cx, text)?;
+    let rows = cursor.fetch(cx, None)?;
+    Ok((cursor.types(), rows))
+}
+
+/// The single query a function takes as text, run only as far as its rows are fetched.
+pub struct QueryCursor(crate::runtime::PlanStream);
+
+impl QueryCursor {
+    /// Result column types.
+    pub fn types(&self) -> Vec<Oid> {
+        self.0.desc.iter().map(|c| c.type_id.oid).collect()
+    }
+
+    /// The next `max_rows` rows (`None` = all); empty once the query is finished.
+    pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
+        // The query takes no parameters, whatever the calling statement has.
+        let saved_params = std::mem::take(&mut cx.se.params);
+        let saved_types = std::mem::take(&mut cx.se.param_types);
+        let rows = self.0.fetch(cx, max_rows);
+        cx.se.params = saved_params;
+        cx.se.param_types = saved_types;
+        rows
+    }
+}
+
+pub fn open_query(cx: &mut ExecContext, text: &str) -> Result<QueryCursor> {
     let stmts = parse(text)?;
     let [raw] = stmts.as_slice() else {
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
     };
     let bound = bind(cx, raw, &[], None)?;
-    if !matches!(bound.statement, BoundStatement::Query(_)) {
+    let BoundStatement::Query(query) = &bound.statement else {
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open non-SELECT query as cursor"));
+    };
+    if let Some(command) = pgarbor_plan::cte::read_only_violation(query) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED,
+            format!("{command} is not allowed in a non-volatile function"))
+            .with_context_line(format!("SQL statement \"{text}\"")));
     }
     let types = merged_types(&[], &bound.param_types);
-    let plan = plan(cx, &bound.statement, &types)?;
-    let result = execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?;
-    Ok((result.columns.iter().map(|c| c.type_id.oid).collect(), result.rows))
+    for notice in bound.notices {
+        cx.notice(notice);
+    }
+    let plan = plan(cx, &bound.statement, &types)?
+        .ok_or_else(|| PgError::internal("query without a plan"))?;
+    Ok(QueryCursor(crate::build::open_plan(&plan, cx)?))
 }
 
 /// Declared types extended by the binder's final parameter types.

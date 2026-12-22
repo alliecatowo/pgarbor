@@ -374,6 +374,11 @@ fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> 
     }
 }
 
+/// Apply and validate heap reloptions for tables and materialized views.
+pub(super) fn merge_heap_options(existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
+    merge_options(HEAP_OPTIONS, existing, set, reset)
+}
+
 /// Apply `set` (validated, deduplicated) and `reset` to a stored `name=value` list, PG
 /// `transformRelOptions`: replaced options move to the end, reset names disappear.
 fn merge_options(defs: &[OptDef], existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
@@ -967,7 +972,8 @@ impl<'a> CatalogTxn<'a> {
                 self.update_relation(table, |r| {
                     r.columns[idx].storage = new_storage;
                     Ok(())
-                })
+                })?;
+                self.ensure_toast(table)
             }
             ColumnAttribute::Compression(c) => {
                 let idx = find_column(&rel, column)?;
@@ -1450,7 +1456,7 @@ impl<'a> CatalogTxn<'a> {
             _ => {}
         }
         let cur = self.alter_target(rel, &[RelKind::Table, RelKind::PartitionedTable, RelKind::MatView], "SET")?;
-        let merged = merge_options(HEAP_OPTIONS, &cur.options, set, reset)?;
+        let merged = merge_heap_options(&cur.options, set, reset)?;
         if merged == cur.options {
             return Ok(());
         }

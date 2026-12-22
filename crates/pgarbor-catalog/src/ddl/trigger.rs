@@ -240,7 +240,14 @@ impl<'a> CatalogTxn<'a> {
         let rel = self.trigger_relation(relation)?;
         let snap = self.snapshot()?;
         if *which == TriggerSelector::All {
-            self.set_foreign_key_triggers(relation, mode)?;
+            // Each partition has its own referential-integrity triggers (PG `EnableDisableTrigger`).
+            let partitions = match rel.kind {
+                RelKind::PartitionedTable if recurse => snap.inheritance_tree(relation),
+                _ => vec![relation],
+            };
+            for partition in partitions {
+                self.set_foreign_key_triggers(partition, mode)?;
+            }
         }
         let chosen: Vec<Trigger> = snap
             .triggers_of(relation)
@@ -272,14 +279,19 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// Switch the referential-integrity triggers on `relation` itself, those of keys declared on or
+    /// referencing a partitioned table above it included.
     fn set_foreign_key_triggers(&mut self, relation: Oid, mode: TriggerEnabled) -> Result<()> {
         let snap = self.snapshot()?;
-        let checks = snap.constraints_of(relation).into_iter().filter(|c| c.kind == ConstraintKind::ForeignKey);
-        let mut touched: Vec<Oid> = checks.chain(snap.foreign_keys_referencing(relation)).map(|c| c.oid).collect();
+        let mut tables = vec![relation];
+        tables.extend(snap.partition_ancestors(relation));
+        let checks = tables.iter().flat_map(|t| snap.constraints_of(*t)).filter(|c| c.kind == ConstraintKind::ForeignKey);
+        let actions = tables.iter().flat_map(|t| snap.foreign_keys_referencing(*t));
+        let mut touched: Vec<Oid> = checks.chain(actions).map(|c| c.oid).collect();
         touched.dedup();
         let user = self.current_user();
         if let (Some(first), false) = (touched.first(), self.is_superuser(user)?) {
-            let own = snap.constraint(*first).is_some_and(|c| c.table == relation);
+            let own = snap.constraint(*first).is_some_and(|c| tables.contains(&c.table));
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
                 format!(
@@ -290,13 +302,17 @@ impl<'a> CatalogTxn<'a> {
         }
         for oid in touched {
             self.update_constraint(oid, |c| {
-                let own = c.table == relation;
+                let table = c.table;
                 if let Some(fk) = c.fk.as_mut() {
-                    if own {
+                    if table == relation {
                         fk.check_triggers = mode;
+                    } else if tables.contains(&table) {
+                        fk.partition_check_triggers.insert(relation, mode);
                     }
                     if fk.ref_table == relation {
                         fk.action_triggers = mode;
+                    } else if tables.contains(&fk.ref_table) {
+                        fk.partition_action_triggers.insert(relation, mode);
                     }
                 }
                 Ok(())

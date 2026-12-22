@@ -273,7 +273,11 @@ pub struct CopyStmt {
 pub enum CopySourceAst {
     Table { name: ObjectName, columns: Vec<Ident> },
     /// `COPY (query) TO`; the statement may be a query, INSERT, UPDATE, DELETE or MERGE.
-    Query { statement: Box<sqlparser::ast::Statement>, overriding: Option<crate::ir::stmt::Overriding> },
+    Query {
+        statement: Box<sqlparser::ast::Statement>,
+        overriding: Option<crate::ir::stmt::Overriding>,
+        cte_overriding: crate::parser::CteOverriding,
+    },
 }
 
 /// The other side of COPY. The direction decides which of STDIN and STDOUT the pipe is.
@@ -607,6 +611,8 @@ pub struct RoutineStmt {
     pub is_return: bool,
     pub parsed: Parsed,
     pub overriding: Option<Overriding>,
+    /// The clause of the `INSERT`s that are CTE bodies.
+    pub(crate) cte_overriding: crate::parser::CteOverriding,
     /// Source text, and where it starts in the submitted string (bytes).
     pub text: String,
     pub byte_start: usize,

@@ -7,16 +7,16 @@
 //! from the values themselves: varlena headers and alignment, the heap tuple header with its null
 //! bitmap, and line pointers on 8 kB pages.
 //!
-//! Limit: values are counted uncompressed. PostgreSQL compresses a value only when its row would
-//! exceed about 2 kB, so rows below that size are exact; for longer ones the widest values are counted
-//! as moved out of line, as PostgreSQL does when compression does not help.
+//! Rows above the TOAST target use the default PGLZ compression size for text, bytea and json
+//! byte payloads before externalization. For other varlena types the physical payload is modeled
+//! only by its uncompressed size; column-specific compression/storage choices are not modeled.
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
 use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
-use crate::range::{range_info, range_of_multirange, Range};
+use crate::range::Range;
 use crate::tsearch::query::Node;
 use pgarbor_common::{Oid, PgError, Result};
 
@@ -30,6 +30,8 @@ pub const LINE_POINTER: usize = 4;
 pub const TUPLE_HEADER: usize = 23;
 /// `TOAST_TUPLE_THRESHOLD` = `TOAST_TUPLE_TARGET`.
 const TOAST_THRESHOLD: usize = 2032;
+/// `TOAST_TUPLE_TARGET_MAIN` (one tuple per page).
+const TOAST_TARGET_MAIN: usize = PAGE_SIZE - max_align(PAGE_HEADER + LINE_POINTER);
 /// `TOAST_POINTER_SIZE`.
 const TOAST_POINTER: usize = 18;
 /// `VARHDRSZ`: a full varlena length word.
@@ -108,24 +110,27 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             };
             tuple_size_untoasted(env, types, fields)? - 4
         }
-        // `inet_struct`: family, mask bits and the address.
-        Datum::Inet(i) => 2 + if i.v6 { 16 } else { 4 },
-        // `RangeType`: the range type OID, the finite bounds and a flags byte.
+        // RangeType: length word, range type, the finite bounds, one flag byte.
         Datum::Range(r) => {
-            let elem = shape(env, range_info(env, r.type_oid)?.subtype)?;
-            range_bounds_end(env, r, &elem, 8)? + 1 - 4
+            let sub = range_subtype(env, r.type_oid)?;
+            bounds_end(env, sub, r, RANGE_HEADER)? + 1 - 4
         }
-        // `MultirangeType`: type OID, range count, item offsets, one flags byte per range, then the bounds.
+        // MultirangeType: length word, type and count, then an offset for every range but the
+        // first and a flag byte for each, then each range's bounds aligned to the subtype.
         Datum::Multirange(m) => {
-            let range = range_of_multirange(env, m.type_oid)?;
-            let elem = shape(env, range_info(env, range)?.subtype)?;
+            let range = env.range_of_multirange(m.type_oid)
+                .ok_or_else(|| PgError::internal(format!("cache lookup failed for multirange type {}", m.type_oid)))?;
+            let sub = range_subtype(env, range)?;
+            let align = shape(env, sub)?.align;
             let n = m.ranges.len();
-            let mut at = align_up(12 + 4 * n.saturating_sub(1) + n, elem.align);
+            let mut size = align_up(12 + 4 * n.saturating_sub(1) + n, align);
             for r in &m.ranges {
-                at = range_bounds_end(env, r, &elem, at)?;
+                size += align_up(bounds_end(env, sub, r, RANGE_HEADER)? - RANGE_HEADER, align);
             }
-            at - 4
+            size - 4
         }
+        // inet_struct: family, prefix length and the address bytes.
+        Datum::Inet(a) => 2 + if a.v6 { 16 } else { 4 },
         // Entry count and a 4-byte entry per lexeme; positions are a 2-byte aligned count and array.
         Datum::TsVector(v) => {
             let data = v.lexemes().iter().fold(0, |at, l| match l.positions.len() {
@@ -145,15 +150,22 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
     })
 }
 
-/// End offset after writing the finite bounds of `r` from offset `at` (`range_serialize`).
-fn range_bounds_end(env: &dyn TypeEnv, r: &Range, elem: &Shape, mut at: usize) -> Result<usize> {
+/// `sizeof(RangeType)`: the length word and the range type OID.
+const RANGE_HEADER: usize = 8;
+
+fn range_subtype(env: &dyn TypeEnv, range: Oid) -> Result<Oid> {
+    env.range_info(range).map(|i| i.subtype).ok_or_else(|| PgError::internal(format!("cache lookup failed for range type {range}")))
+}
+
+/// End offset after writing the finite bounds of `r` at offset `at` (`range_serialize`): a short
+/// varlena is not aligned.
+fn bounds_end(env: &dyn TypeEnv, sub: Oid, r: &Range, mut at: usize) -> Result<usize> {
+    let s = shape(env, sub)?;
     let Some((lower, upper)) = &r.bounds else { return Ok(at) };
-    let subtype = range_info(env, r.type_oid)?.subtype;
-    for value in [lower, upper].into_iter().filter_map(|b| b.value.as_ref()) {
-        let size = stored_size(env, subtype, value)?;
-        // A varlena with a 1-byte header is not aligned.
-        let packed = elem.len == -1 && size <= MAX_SHORT + 1 && elem.storage != b'p';
-        at = (if packed { at } else { align_up(at, elem.align) }) + size;
+    for value in [&lower.value, &upper.value].into_iter().flatten() {
+        let size = stored_size(env, sub, value)?;
+        let packed = s.len == -1 && size <= MAX_SHORT + 1 && s.storage != b'p';
+        at = (if packed { at } else { align_up(at, s.align) }) + size;
     }
     Ok(at)
 }
@@ -229,49 +241,181 @@ fn header_size(row: &[Datum]) -> usize {
     max_align(TUPLE_HEADER + bitmap)
 }
 
+/// A column as rows are stored: its type and `attstorage`, `None` for the `typstorage` of the type.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredColumn {
+    pub ty: TypeId,
+    pub storage: Option<u8>,
+}
+
+impl From<TypeId> for StoredColumn {
+    fn from(ty: TypeId) -> StoredColumn {
+        StoredColumn { ty, storage: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeasuredAttr {
+    shape: Shape,
+    size: usize,
+    packed: bool,
+}
+
+impl MeasuredAttr {
+    /// Leave a pointer in the row; returns the chunks the value takes in the TOAST table.
+    fn move_out(&mut self) -> u64 {
+        /// `TOAST_MAX_CHUNK_SIZE`.
+        const CHUNK: usize = 1996;
+        let chunks = self.size.saturating_sub(VARHDRSZ).div_ceil(CHUNK);
+        self.size = TOAST_POINTER;
+        self.packed = true;
+        chunks as u64
+    }
+}
+
 /// `heap_compute_data_size` over already measured attributes.
-fn data_size(attrs: &[Option<(Shape, usize)>]) -> usize {
-    attrs.iter().flatten().fold(0, |at, (s, size)| {
-        // A varlena with a 1-byte header (or an out-of-line pointer) is not aligned.
-        let packed = s.len == -1 && (*size <= MAX_SHORT + 1 && s.storage != b'p');
-        (if packed { at } else { align_up(at, s.align) }) + size
+fn data_size(attrs: &[Option<MeasuredAttr>]) -> usize {
+    attrs.iter().flatten().fold(0, |at, a| {
+        // A varlena with a 1-byte header or an out-of-line pointer is not aligned. Compressed
+        // inline values still have a four-byte aligned header, even when very small.
+        (if a.packed { at } else { align_up(at, a.shape.align) }) + a.size
     })
 }
 
-fn measure(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<Vec<Option<(Shape, usize)>>> {
-    types
-        .iter()
-        .zip(row)
-        .map(|(ty, d)| match d {
-            Datum::Null => Ok(None),
-            d => Ok(Some((shape(env, ty.oid)?, stored_size(env, ty.oid, d)?))),
-        })
-        .collect()
+fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<Vec<Option<MeasuredAttr>>> {
+    columns.iter().zip(row).map(|(column, d)| match d {
+        Datum::Null => Ok(None),
+        d => {
+            let StoredColumn { ty, storage } = (*column).into();
+            let mut shape = shape(env, ty.oid)?;
+            let size = stored_size(env, ty.oid, d)?;
+            // The header follows the type: a query forms the row before it knows the column.
+            let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
+            shape.storage = storage.unwrap_or(shape.storage);
+            Ok(Some(MeasuredAttr { shape, size, packed }))
+        }
+    }).collect()
 }
 
-fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
-    Ok(header_size(row) + data_size(&measure(env, types, row)?))
+/// The compressed inline datum size using PostgreSQL's default PGLZ tokenization, without
+/// constructing output bytes. See PostgreSQL 18.6 `src/common/pg_lzcompress.c` for the format,
+/// match heuristics and 25% compression-rate cutoff.
+fn pglz_size(data: &[u8]) -> Option<usize> {
+    if data.len() < 32 { return None; }
+    let hash_count = match data.len() {
+        0..=127 => 512,
+        128..=255 => 1024,
+        256..=511 => 2048,
+        512..=1023 => 4096,
+        _ => 8192,
+    };
+    let hash = |p: usize| {
+        let n = usize::from(data[p]);
+        let n = if data.len() - p >= 4 {
+            (n << 6) ^ (usize::from(data[p + 1]) << 4) ^ (usize::from(data[p + 2]) << 2) ^ usize::from(data[p + 3])
+        } else { n };
+        n & (hash_count - 1)
+    };
+    // A circular history of the most recent 4096 input positions. Older links can be ignored once
+    // their offset no longer fits in the tag; that avoids retaining history proportional to input.
+    let mut heads = vec![None; hash_count];
+    let mut prev = vec![None; 4096];
+    let mut at = 0;
+    let mut output = 0;
+    let mut tokens = 0;
+    let mut found_match = false;
+    let max_output = data.len().saturating_mul(3) / 4;
+    while at < data.len() {
+        if output >= max_output || (!found_match && output >= 1024) { return None; }
+        let mut candidate: Option<usize> = heads[hash(at)];
+        let mut best = 0;
+        let mut good_match = 128;
+        while let Some(p) = candidate {
+            if at - p >= 4095 { break; }
+            let matched = data[at..].iter().zip(&data[p..]).take(273).take_while(|(a, b)| a == b).count();
+            best = best.max(matched);
+            candidate = prev[p % 4096];
+            if best >= good_match { break; }
+            good_match -= good_match / 10;
+        }
+        if tokens % 8 == 0 { output += 1; }
+        tokens += 1;
+        let length = if best >= 3 {
+            found_match = true;
+            output += if best >= 18 { 3 } else { 2 };
+            best
+        } else {
+            output += 1;
+            1
+        };
+        for p in at..at + length {
+            let h = hash(p);
+            prev[p % 4096] = heads[h];
+            heads[h] = Some(p);
+        }
+        at += length;
+    }
+    // Four-byte compressed varlena header and four-byte compression-info word.
+    (output < max_output).then_some(output + 8)
+}
+
+/// `toast_tuple_try_compression` over the widest attributes of one storage class while the tuple is
+/// over the TOAST target. The EXTENDED pass also visits EXTERNAL attributes, which cannot shrink, and
+/// moves a value that alone exceeds the data budget out of line before choosing another. Returns the
+/// TOAST chunks of the values moved out.
+fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, main: bool) -> u64 {
+    let mut chunks = 0;
+    let mut attempted = vec![false; attrs.len()];
+    while header + data_size(attrs) > TOAST_THRESHOLD {
+        let widest = attrs.iter().enumerate().rev().filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
+            .filter(|(i, a)| !attempted[*i] && a.shape.len == -1 && a.size > max_align(TOAST_POINTER)
+                && if main { a.shape.storage == b'm' } else { matches!(a.shape.storage, b'x' | b'e') })
+            .max_by_key(|(_, a)| a.size).map(|(i, _)| i);
+        let Some(i) = widest else { break };
+        attempted[i] = true;
+        let Some(attr) = attrs[i].as_mut() else { continue };
+        let bytes = match row.get(i) {
+            Some(Datum::Text(s) | Datum::Json(s)) => Some(s.as_bytes()),
+            Some(Datum::Bytea(b)) => Some(b.as_slice()),
+            _ => None,
+        };
+        if let Some(compressed) = bytes.filter(|_| attr.shape.storage != b'e').and_then(pglz_size) {
+            if compressed < attr.size {
+                attr.size = compressed;
+                attr.packed = false;
+            }
+        }
+        if !main && attr.size > TOAST_THRESHOLD.saturating_sub(header) {
+            chunks += attr.move_out();
+        }
+    }
+    chunks
+}
+
+fn tuple_size_untoasted(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
+    Ok(header_size(row) + data_size(&measure(env, columns, row)?))
 }
 
 /// Whether a table of these columns gets a TOAST table: a row could exceed the TOAST threshold and has
 /// a column that can be stored out of line.
-pub fn needs_toast_table(env: &dyn TypeEnv, types: &[TypeId]) -> Result<bool> {
+pub fn needs_toast_table(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>]) -> Result<bool> {
     let mut length = 0;
     let (mut toastable, mut unbounded) = (false, false);
-    for ty in types {
+    for column in columns {
+        let StoredColumn { ty, storage } = (*column).into();
         let s = shape(env, ty.oid)?;
         length = align_up(length, s.align);
         if let Ok(fixed) = usize::try_from(s.len) {
             length += fixed;
             continue;
         }
-        match max_varlena_size(*ty) {
+        match max_varlena_size(ty) {
             Some(max) => length += max,
             None => unbounded = true,
         }
-        toastable |= s.len == -1 && s.storage != b'p';
+        toastable |= s.len == -1 && storage.unwrap_or(s.storage) != b'p';
     }
-    Ok(toastable && (unbounded || max_align(TUPLE_HEADER + types.len().div_ceil(8)) + max_align(length) > TOAST_THRESHOLD))
+    Ok(toastable && (unbounded || max_align(TUPLE_HEADER + columns.len().div_ceil(8)) + max_align(length) > TOAST_THRESHOLD))
 }
 
 /// Widest value a type modifier allows, in the UTF-8 database encoding; `None` without a limit.
@@ -312,11 +456,6 @@ pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>)
     u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
 }
 
-/// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
-pub fn toast_chunks(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<u64> {
-    toast(env, types, row).map(|(_, chunks)| chunks)
-}
-
 /// Pages of a TOAST table and its index holding `chunks` chunks (four to a page).
 pub fn toast_pages(chunks: u64) -> u32 {
     let heap = u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
@@ -325,34 +464,39 @@ pub fn toast_pages(chunks: u64) -> u32 {
 
 /// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
-pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
-    toast(env, types, row).map(|(size, _)| size)
+pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
+    toast(env, columns, row).map(|(size, _)| size)
 }
 
-/// [`tuple_size`] and [`toast_chunks`] of one row.
-pub fn stored_row(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
-    toast(env, types, row)
+/// [`tuple_size`] of one row, and the TOAST chunks of the values moved out of it.
+pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, u64)> {
+    toast(env, columns, row)
 }
 
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
-fn toast(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
-    /// `TOAST_MAX_CHUNK_SIZE`.
-    const CHUNK: usize = 1996;
+fn toast(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<(usize, u64)> {
     let mut chunks = 0;
-    let mut attrs = measure(env, types, row)?;
+    let mut attrs = measure(env, columns, row)?;
     let header = header_size(row);
-    while header + data_size(&attrs) > TOAST_THRESHOLD {
-        let widest = attrs
-            .iter_mut()
-            .flatten()
-            .filter(|(s, size)| s.len == -1 && s.storage != b'p' && *size > max_align(TOAST_POINTER))
-            .max_by_key(|(_, size)| *size);
-        match widest {
-            Some((_, size)) => {
-                chunks += size.saturating_sub(VARHDRSZ).div_ceil(CHUNK) as u64;
-                *size = TOAST_POINTER;
+    for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
+        // EXTENDED compression precedes externalization at the normal target; MAIN compression
+        // is tried only after EXTENDED/EXTERNAL storage has done what it can.
+        chunks += compress_attrs(&mut attrs, row, header, main);
+        while header + data_size(&attrs) > target {
+            let widest = attrs
+                .iter_mut()
+                .flatten()
+                // max_by_key keeps the last equal candidate; reverse to keep the first attribute.
+                .rev()
+                .filter(|a| {
+                    a.shape.len == -1 && (if main { a.shape.storage == b'm' } else { matches!(a.shape.storage, b'x' | b'e') })
+                        && a.size > max_align(TOAST_POINTER)
+                })
+                .max_by_key(|a| a.size);
+            match widest {
+                Some(a) => chunks += a.move_out(),
+                None => break,
             }
-            None => break,
         }
     }
     Ok((header + data_size(&attrs), chunks))
@@ -455,10 +599,64 @@ mod tests {
         assert_eq!(size(1562, "101010101010"), 7);
         assert_eq!(size(16, "t"), 1);
         assert_eq!(size(1186, "1 day"), 16);
+        // path and polygon.
+        assert_eq!(size(602, "[(0,0),(1,1)]"), 45);
+        assert_eq!(size(604, "((0,0),(1,1),(2,0))"), 85);
+        // int4range, numrange, int8range.
+        for (ty, text, want) in [
+            (3904, "[1,5)", 14), (3904, "empty", 6), (3904, "(,3)", 10),
+            (3906, "[1.5,2.25]", 20), (3906, "(1,]", 11), (3926, "(,5)", 14),
+        ] {
+            assert_eq!(size(ty, text), want, "range {text}");
+        }
+        // int4multirange, nummultirange, int8multirange.
+        for (ty, text, want) in [
+            (4451, "{[1,5),[7,9)}", 33), (4451, "{}", 9), (4532, "{[1,2],[3.5,4]}", 41),
+            (4536, "{}", 13), (4536, "{[1,2),[4,6),[8,9)}", 69),
+        ] {
+            assert_eq!(size(ty, text), want, "multirange {text}");
+        }
         assert_eq!(size(869, "1.2.3.4"), 7);
         assert_eq!(size(869, "::1"), 19);
-        assert_eq!(size(3904, "[1,5)"), 14);
-        assert_eq!(size(3904, "empty"), 6);
+    }
+
+    fn incompressible_text(len: usize) -> String {
+        let mut seed = 0x12345678u32;
+        (0..len).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            char::from(33 + (seed % 94) as u8)
+        }).collect()
+    }
+
+    #[test]
+    fn equal_toast_candidates_keep_attribute_order() {
+        let env = builtin_env();
+        let text = Datum::text(incompressible_text(1097));
+        let types = [TypeId::TEXT, TypeId::BOOL, TypeId::TEXT];
+        assert_eq!(tuple_size(env, &types, &[text.clone(), Datum::Bool(true), text]).expect("tuple"), 1145);
+    }
+
+    #[test]
+    fn main_storage_stays_inline_until_the_larger_toast_target() {
+        let env = builtin_env();
+        let cfg = IoConfig::default();
+        let ty = TypeId::of(1700);
+        let numeric = io::input(&IoCtx::new(env, &cfg), ty, &"12345679".repeat(750)).expect("numeric");
+        let inline = stored_size(env, ty.oid, &numeric).expect("size");
+        assert!(inline > TOAST_THRESHOLD);
+        assert!(inline < TOAST_TARGET_MAIN);
+        assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 24 + inline);
+        let text = Datum::Text(incompressible_text(5000));
+        assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 24 + inline + TOAST_POINTER);
+    }
+
+    /// PostgreSQL 18.6 `lp_len`: a value too wide on its own leaves the row before another is tried.
+    #[test]
+    fn a_value_moved_out_of_line_spares_narrower_ones_from_compression() {
+        let row = [Datum::Text(incompressible_text(5000)), Datum::Text("x".repeat(1000))];
+        assert_eq!(tuple_size(builtin_env(), &[TypeId::TEXT, TypeId::TEXT], &row).expect("size"), 1048);
     }
 
     #[test]
@@ -476,9 +674,11 @@ mod tests {
         // A NULL adds the bitmap; bigint after int is aligned.
         assert_eq!(tuple_size(env, &types, &[Datum::Null, Datum::Int4(2)]).expect("size"), 28);
         assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::INT8], &[Datum::Int4(1), Datum::Int8(2)]).expect("size"), 40);
-        // A long value moves out of line.
+        // Pinned PostgreSQL: repeat('x', 5000) compresses to 69 bytes and stays inline.
         let long = [Datum::Int4(1), Datum::Text("x".repeat(5000))];
-        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &long).expect("size"), 24 + 4 + 18);
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &long).expect("size"), 97);
+        let incompressible = [Datum::Int4(1), Datum::Text(incompressible_text(5000))];
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &incompressible).expect("size"), 24 + 4 + 18);
         assert_eq!(btree_pages(0, 8), 1);
         assert_eq!(btree_pages(50, 8), 2);
     }

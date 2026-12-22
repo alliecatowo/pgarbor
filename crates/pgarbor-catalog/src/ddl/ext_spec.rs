@@ -122,6 +122,9 @@ pub struct OpFamilyDropSpec {
 /// extensibility kinds; the binder resolves every other kind to an `ObjectAddress`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtObjRef {
+    /// A designator whose lookup failed in the binder. Resolving it returns that error, after the
+    /// checks that come before the lookup.
+    Unresolved(Box<pgarbor_common::PgError>),
     Operator(OperRef),
     Aggregate(AggRef),
     OpClass { name: QName, method: String },
@@ -134,6 +137,8 @@ pub enum ExtObjRef {
     Statistic(QName),
     Language(String),
     Transform { for_type: TypeName, language: String },
+    /// `DOMAIN name`: resolved by the catalog, which rejects every other kind of type (42809).
+    Domain(TypeName),
     /// TABLE, VIEW, SEQUENCE, ...: `relkind` is the one the keyword names.
     Relation { keyword: String, name: QName },
     /// TYPE or DOMAIN.
@@ -233,7 +238,7 @@ pub enum ExtDdl {
     /// CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler (`index` for TYPE INDEX).
     CreateAccessMethod { name: String, index: bool, handler: QName },
     /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT].
-    DropAccessMethod { if_exists: bool, name: String, cascade: bool },
+    DropAccessMethod { if_exists: bool, names: Vec<String>, cascade: bool },
     /// FOREIGN DATA WRAPPER, SERVER and USER MAPPING statements.
     Foreign(crate::ddl::foreign::ForeignDdl),
     CreateLanguage {

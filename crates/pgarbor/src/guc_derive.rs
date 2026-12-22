@@ -131,7 +131,7 @@ fn def_of(name: &str) -> Result<&'static GucDef> {
 }
 
 /// Integer parameter in its base unit (`guc_value::parse_int` accepts the stored form with its unit).
-fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
+pub(crate) fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
     let def = def_of(name)?;
     let text = g.show(name)?;
     guc_value::parse_int(def, &text)

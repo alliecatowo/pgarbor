@@ -9,9 +9,9 @@ use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgum
 use super::coerce;
 use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr::bind_arg;
+use super::expr::{bare_value_function, bind_arg};
 use crate::ir::{BoundExpr, ExprKind, RangeColumn, XmlColumn, XmlExpr, XmlOp};
-use crate::parser_xml::{IS_DOCUMENT_MARKER, SPEC_SEPARATOR, XML_MARKER};
+use crate::parser_xml::{decode_spec, IS_DOCUMENT_MARKER, XML_MARKER};
 
 fn broken() -> PgError {
     PgError::internal("malformed XML construct")
@@ -34,13 +34,13 @@ fn call(f: &Function) -> Option<(Vec<&str>, Vec<&Expr>)> {
     }
     let Expr::Value(spec) = args.remove(0) else { return None };
     let Value::SingleQuotedString(spec) = &spec.value else { return None };
-    Some((spec.split(SPEC_SEPARATOR).collect(), args))
+    Some((decode_spec(spec)?, args))
 }
 
 /// Whether the marker call with these arguments is `XMLTABLE`.
 pub(super) fn is_table(args: &[FunctionArg]) -> bool {
     let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(spec)))) = args.first() else { return false };
-    matches!(&spec.value, Value::SingleQuotedString(s) if s.split(SPEC_SEPARATOR).next() == Some("xmltable"))
+    matches!(&spec.value, Value::SingleQuotedString(s) if decode_spec(s).is_some_and(|f| f.first() == Some(&"xmltable")))
 }
 
 /// PG `FigureColname`: the construct's name.
@@ -65,8 +65,13 @@ fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
     if !label.is_empty() {
         return Ok(map_name(label, false, false));
     }
+    // PostgreSQL's raw grammar drops parentheses, so `(v)` is still a column reference.
+    let mut e = e;
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
     let column = match e {
-        Expr::Identifier(id) => Some(id),
+        Expr::Identifier(id) => Some(id).filter(|id| bare_value_function(id).is_none()),
         Expr::CompoundIdentifier(ids) => ids.last(),
         _ => None,
     };
@@ -125,7 +130,9 @@ pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec
         }
         if has_default {
             let value = bind_arg(b, args.next().ok_or_else(broken)?, ec)?;
-            bound.push(coerce::coerce_to_specific(b, &value, ty, "XMLTABLE")?);
+            // PG `coerce_to_specific_type_typmod`: a value already of the column's type keeps its own
+            // typmod; only one of another type is coerced, to the column's typmod too.
+            bound.push(if value.ty().oid == ty.oid { value.expr } else { coerce::coerce_to_specific(b, &value, ty, "XMLTABLE")? });
         }
         let not_null = letters.contains('n');
         columns.push(XmlColumn { name: name.to_string(), ty, ordinality, not_null, has_path, has_default });
@@ -149,6 +156,9 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
         }
         "xmlelement" => {
             let count: usize = field(2)?.parse().map_err(|_| broken())?;
+            if count > args.len() || count > spec.len().saturating_sub(3) {
+                return Err(broken());
+            }
             let mut attributes: Vec<String> = Vec::with_capacity(count);
             for (i, a) in args.iter().enumerate() {
                 let (value, pos) = any(b, a, ec)?;
@@ -216,12 +226,38 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
     Ok(BoundExpr::new(ExprKind::Xml(Box::new(XmlExpr { op, args: bound })), ty))
 }
 
-/// `left IS [NOT] DOCUMENT`, which the parser writes as `IS DISTINCT FROM` a marker.
-pub(super) fn bind_is_document(b: &mut Binder, left: &Expr, right: &Expr, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    let Expr::Identifier(id) = right else { return Ok(None) };
+/// `x IS [NOT] DOCUMENT`, which the parser writes as `x IS NULL IN (marker)`.
+pub(super) fn bind_is_document(b: &mut Binder, tested: &Expr, list: &[Expr], ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    let (Expr::IsNull(left), [Expr::Identifier(id)]) = (tested, list) else { return Ok(None) };
     let Some(rest) = id.value.strip_prefix(IS_DOCUMENT_MARKER) else { return Ok(None) };
     let negated = rest.trim() == "1";
     let value = typed(b, left, oids::XML, "IS DOCUMENT", ec)?;
     let node = XmlExpr { op: XmlOp::IsDocument { negated }, args: vec![value] };
     Ok(Some(BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::BOOL)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binder::context::{BindContext, BindSession};
+    use crate::source::SourceMap;
+    use sqlparser::ast::{Ident, ObjectName};
+
+    #[test]
+    fn oversized_element_attribute_count_is_refused_before_allocation() -> Result<()> {
+        let (_, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env, session: BindSession { database: "postgres".into() }, io_config: Default::default(),
+            statement_timestamp: 0, declared_params: Vec::new(), transform_null_equals: false,
+        };
+        let source = SourceMap::new("");
+        let mut binder = Binder::new(&ctx, &source);
+        let spec = crate::parser_xml::encode_spec(&["xmlelement", "r", &usize::MAX.to_string()]);
+        let expr = crate::parse_expr_text(&format!("marker('{spec}')"))?;
+        let Expr::Function(mut f) = expr else { panic!("function expression") };
+        f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', XML_MARKER))]);
+        let error = bind_call(&mut binder, &f, ExprCtx::check()).expect_err("oversized marker");
+        assert_eq!(error.message, "malformed XML construct");
+        Ok(())
+    }
 }

@@ -38,10 +38,8 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
+use pgarbor_types::physical::StoredColumn;
 use pgarbor_types::{Datum, TypeId};
-
-/// The system column number of `tableoid`.
-const TABLEOID_ATTNUM: i16 = -6;
 
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;
@@ -59,6 +57,14 @@ pub struct ColDesc {
     pub identity: Option<IdentityKind>,
     /// Value to use when a stored row has no slot for this column (module docs); `None` = NULL.
     pub missing: Option<Datum>,
+    /// `attstorage`, `None` for that of the type.
+    pub storage: Option<u8>,
+}
+
+impl From<&ColDesc> for StoredColumn {
+    fn from(c: &ColDesc) -> StoredColumn {
+        StoredColumn { ty: c.ty, storage: c.storage }
+    }
 }
 
 /// One key column of an index.
@@ -177,8 +183,7 @@ pub struct TableDesc {
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
     pub virtual_not_null: Vec<(usize, BoundExpr)>,
-    /// STORED generated columns as (attnum, generation expression over the full row), in attnum
-    /// order, for rows the planner did not compute them for.
+    /// Stored generation expressions of this storage relation, indexed by attribute number.
     pub stored_generated: Vec<(i16, BoundExpr)>,
     /// FKs where this table is the referencing side.
     pub fks_out: Vec<FkDesc>,
@@ -288,14 +293,22 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
-    let mut stored_generated: Vec<(i16, BoundExpr)> = Vec::new();
+    let mut stored_generated = Vec::new();
     for c in &rel.columns {
         if c.dropped || c.generated != Some(GeneratedKind::Stored) {
             continue;
         }
         if let Some(d) = c.default.as_ref() {
             let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
-            let g = resolve_own_tableoid(expand_virtual_columns(se, snap, oid, g)?, oid)?;
+            let g = expand_virtual_columns(se, snap, oid, g)?;
+            let g = g.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+                if matches!(&node.kind, ExprKind::Column(c)
+                    if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -6)
+                {
+                    return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(oid)), node.ty));
+                }
+                Ok(node)
+            })?;
             stored_generated.push((c.attnum, columns_to_input_refs(g)?));
         }
     }
@@ -360,14 +373,20 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
                 fk.name = format!("{}_{n}", fk.name);
                 move_referenced_side(snap, &mut fk, oid)?;
             }
-            if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
-                for leaf in leaf_partitions(snap, c.table)? {
-                    let mut per_leaf = fk.clone();
-                    move_referencing_side(snap, &mut per_leaf, c.table, leaf)?;
-                    out.push(per_leaf);
-                }
+            let leaves = if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                leaf_partitions(snap, c.table)?
             } else {
+                Vec::new()
+            };
+            // With no partition to store rows, the declared entry still runs the action's statement.
+            if leaves.is_empty() {
                 out.push(fk);
+                continue;
+            }
+            for leaf in leaves {
+                let mut per_leaf = fk.clone();
+                move_referencing_side(snap, &mut per_leaf, c.table, leaf)?;
+                out.push(per_leaf);
             }
         }
     }
@@ -477,6 +496,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         generated: c.generated,
         identity: c.identity.map(|i| i.kind),
         missing,
+        storage: c.storage,
     })
 }
 
@@ -723,18 +743,6 @@ fn bind_stored_text_as(
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
         }
     }
-}
-
-/// `tableoid` in an expression over the rows of relation `oid` itself is that constant.
-fn resolve_own_tableoid(expr: BoundExpr, oid: Oid) -> Result<BoundExpr> {
-    expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        match &node.kind {
-            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM => {
-                Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(oid)), node.ty))
-            }
-            _ => Ok(node),
-        }
-    })
 }
 
 /// Rewrite bind-time `Column{levels_up: 0, rt_index: 1, attnum}` into `InputRef(attnum - 1)` (uses

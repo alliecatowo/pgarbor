@@ -168,6 +168,8 @@ pub struct FuncCallExpr {
     /// default; `INDETERMINATE_COLLATION` = conflicting implicit collations), for others as in
     /// [`BoundExpr::collation`].
     pub input_collation: Oid,
+    /// For pg_column_size, the argument originates from a physically stored table column.
+    pub packed_arg: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.
@@ -544,6 +546,8 @@ pub struct SubscriptAssignExpr {
     pub container: BoundExpr,
     pub subscripts: Vec<SubscriptItem>,
     pub is_slice: bool,
+    /// The value is another assignment whose container is the old selected element.
+    pub nested: bool,
     pub value: BoundExpr,
 }
 
@@ -555,6 +559,8 @@ pub struct FieldAssignExpr {
     pub container: BoundExpr,
     pub field: i16,
     pub field_name: String,
+    /// The value is another assignment whose container is the old selected field.
+    pub nested: bool,
     pub value: BoundExpr,
 }
 
@@ -612,6 +618,8 @@ pub enum SubLinkKind {
     Scalar,
     /// `ARRAY(select single_column)`.
     Array,
+    /// A JSON_ARRAY query over structured values, aggregated without making an SQL array.
+    JsonArray,
     /// `(select a, b)` used as a row (`(x,y) = (select a,b)`); PG `ROWCOMPARE_SUBLINK`/`MULTIEXPR`.
     Row,
 }
@@ -886,5 +894,24 @@ impl BoundExpr {
     /// The type of this node.
     pub fn type_id(&self) -> TypeId {
         self.ty
+    }
+
+    /// An explicit collation inherited by a string result. CASE obtains its result collation
+    /// from the THEN and ELSE expressions; the operand and WHEN tests have separate collations.
+    pub fn explicit_result_collation(&self) -> Option<Oid> {
+        if let ExprKind::Collate(c) = &self.kind {
+            return Some(c.collation);
+        }
+        if ![pgarbor_types::oids::TEXT, pgarbor_types::oids::VARCHAR, pgarbor_types::oids::BPCHAR,
+            pgarbor_types::oids::NAME].contains(&self.ty.oid) {
+            return None;
+        }
+        if let ExprKind::Case(c) = &self.kind {
+            return c.arms.iter().find_map(|arm| arm.result.explicit_result_collation())
+                .or_else(|| c.default.as_deref().and_then(Self::explicit_result_collation));
+        }
+        let mut found = None;
+        self.for_each_child(&mut |child| found = found.or_else(|| child.explicit_result_collation()));
+        found
     }
 }

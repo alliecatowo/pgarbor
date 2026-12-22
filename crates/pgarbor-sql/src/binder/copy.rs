@@ -21,7 +21,7 @@ use super::select::{self, QueryCtx};
 use super::target_table::{self, DmlKind};
 use crate::diag::{self, ExprClause};
 use crate::extra_stmt::{CopyArg, CopyOptionAst, CopySourceAst, CopyStmt, CopyTargetAst};
-use crate::ir::stmt::{CopyLogVerbosity, Overriding};
+use crate::ir::stmt::{CopyLogVerbosity, Overriding, RulePrivilege};
 use crate::ir::{
     BoundCopy, BoundExpr, BoundQuery, BoundStatement, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget,
     TargetTable,
@@ -79,6 +79,7 @@ enum CopyRelation<'a> {
 
 /// Bind COPY.
 pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
+    let mut requires = Vec::new();
     let (target, resolved, forces, where_) = match &stmt.source {
         CopySourceAst::Table { name, columns } => {
             b.scopes.push(super::scope::QueryScope::new(super::scope::ScopeKind::TableExpr));
@@ -86,11 +87,13 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
             b.scopes.pop();
             result?
         }
-        CopySourceAst::Query { statement, overriding } => {
+        CopySourceAst::Query { statement, overriding, cte_overriding } => {
+            b.cte_overriding = cte_overriding.clone();
             // `DoCopy` reads the options only after the relation checks; a query has none, and
             // `BeginCopyTo` reads them before it analyzes the query.
             let resolved = resolve_options(&stmt.options, false)?;
-            let bound = bind_copy_query(b, statement, *overriding)?;
+            let (bound, rule_requires) = bind_copy_query(b, statement, *overriding)?;
+            requires = rule_requires;
             let output = bound
                 .result_columns()
                 .ok_or_else(|| not_supported("COPY query must have a RETURNING clause"))?;
@@ -133,6 +136,7 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
         endpoint: copy_endpoint(&stmt.target, stmt.is_from),
         options,
         where_,
+        requires,
     })))
 }
 
@@ -228,7 +232,7 @@ fn bind_where(b: &mut Binder, e: &Expr, table: &TargetTable) -> Result<BoundExpr
 }
 
 /// The statement inside `COPY (...) TO`.
-fn bind_copy_query(b: &mut Binder, stmt: &Statement, overriding: Option<Overriding>) -> Result<BoundStatement> {
+fn bind_copy_query(b: &mut Binder, stmt: &Statement, overriding: Option<Overriding>) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
     if let Statement::Query(q) = stmt {
         if super::select::leftmost_select_into(&q.body).is_some() {
             return Err(not_supported("COPY (SELECT INTO) is not supported"));

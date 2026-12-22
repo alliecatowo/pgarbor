@@ -78,3 +78,14 @@ fn user_languages_and_transforms() {
     execute(&mut s, "DROP TRANSFORM FOR t LANGUAGE sql");
     assert!(rows(&mut s, "SELECT 1 FROM pg_transform").is_empty());
 }
+
+#[test]
+fn internal_set_aliases_keep_polymorphic_signatures_and_stream_rows() {
+    let (_db, mut s) = open();
+    execute(&mut s, "CREATE FUNCTION my_unnest(anyarray) RETURNS SETOF anyelement LANGUAGE internal STRICT AS 'array_unnest'");
+    assert_eq!(rows(&mut s, "SELECT * FROM my_unnest(ARRAY[1,2])"), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
+    assert!(rows(&mut s, "SELECT * FROM my_unnest(NULL::int[])").is_empty());
+    execute(&mut s, "CREATE FUNCTION my_series(int, int) RETURNS SETOF int LANGUAGE internal STRICT AS 'generate_series_int4'");
+    assert_eq!(rows(&mut s, "SELECT * FROM my_series(1, 1000000000) LIMIT 1"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT my_series(1, 1000000000) LIMIT 1"), vec![vec![Datum::Int4(1)]]);
+}

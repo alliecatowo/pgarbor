@@ -101,3 +101,36 @@ fn conflict_updates_views_and_clause_boundaries() {
     );
     assert_eq!(changed, vec![vec![Datum::Text("(7,1)".into())]]);
 }
+
+#[test]
+fn nested_insert_assignments_evaluate_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE review_nested AS (x int, y int[])");
+    execute(&mut s, "CREATE TABLE review_nested_table(c review_nested, a review_nested[])");
+    execute(&mut s, "CREATE SEQUENCE review_seq");
+    execute(&mut s, "INSERT INTO review_nested_table (c.x, c.y[1], a[1].x, a[1].y[1]) VALUES (nextval('review_seq')::int, 5, nextval('review_seq')::int, 6)");
+    assert_eq!(rows(&mut s, "SELECT (c).x,(c).y[1],(a[1]).x,(a[1]).y[1],currval('review_seq') FROM review_nested_table"),
+        vec![vec![Datum::Int4(1), Datum::Int4(5), Datum::Int4(2), Datum::Int4(6), Datum::Int8(2)]]);
+}
+
+/// Expected rows are PostgreSQL 18.6's.
+#[test]
+fn multi_row_insert_evaluates_cells_in_list_order() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE s");
+    execute(&mut s, "CREATE TABLE t(a int[], b int DEFAULT nextval('s'), g int GENERATED ALWAYS AS (b*10) STORED, i int GENERATED ALWAYS AS IDENTITY, c int)");
+    execute(&mut s, "INSERT INTO t(a[1],b,a[2]) VALUES (nextval('s'),nextval('s'),nextval('s')),(nextval('s'),nextval('s'),nextval('s'))");
+    execute(&mut s, "INSERT INTO t(a[1],b,g,i,a[2]) VALUES (nextval('s'),DEFAULT,DEFAULT,DEFAULT,nextval('s')),(nextval('s'),(SELECT 0),DEFAULT,DEFAULT,nextval('s'))");
+    execute(&mut s, "INSERT INTO t(a[1],b,i,a[2]) OVERRIDING USER VALUE VALUES (nextval('s'),nextval('s'),99,nextval('s')),(nextval('s'),nextval('s'),99,nextval('s'))");
+    execute(&mut s, "INSERT INTO t(a[1],b,a[2]) VALUES ((SELECT 100),1,(SELECT 101)),(2,(SELECT max(x) FROM (VALUES (100)) w(x)),3)");
+    let row = |a: &str, b: i32, g: i32, i: i32| vec![Datum::Text(a.into()), Datum::Int4(b), Datum::Int4(g), Datum::Int4(i)];
+    assert_eq!(rows(&mut s, "SELECT a::text,b,g,i FROM t ORDER BY i"), vec![
+        row("{1,3}", 2, 20, 1), row("{4,6}", 5, 50, 2), row("{7,9}", 8, 80, 3), row("{10,11}", 0, 0, 4),
+        row("{12,14}", 13, 130, 5), row("{15,17}", 16, 160, 6), row("{100,101}", 1, 10, 7), row("{2,3}", 100, 1000, 8),
+    ]);
+    execute(&mut s, "CREATE VIEW vw AS SELECT a,b FROM t");
+    assert_eq!(rows(&mut s, "INSERT INTO vw(a[1],b,a[2]) VALUES (1,DEFAULT,2),(3,DEFAULT,4) RETURNING a::text, b"),
+        vec![vec![Datum::Text("{1,2}".into()), Datum::Int4(18)], vec![Datum::Text("{3,4}".into()), Datum::Int4(19)]]);
+}

@@ -226,6 +226,11 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate)
+}
+
+/// Store a row using the mode selected by the current UPDATE.
+pub(crate) fn write_row_locked(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum], mode: LockMode) -> Result<()> {
     let tuple = encode_row(td, row)?;
     let Some(old) = current_version(ex, td.oid, rowid)? else {
         return rewrite_row(ex, td, rowid, row);
@@ -234,12 +239,17 @@ pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -
     let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
     let xmin = ex.txn().write_xid();
     let key = row_key(td.oid, rowid);
+    // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
+    let put = |ex: &mut Executor, value: &[u8]| match mode {
+        LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
+        _ => ex.txn().put(&key, value),
+    };
     let mut header = RowHeader { xmin, cid, xmax: 0, slot };
-    ex.txn().put(&key, &stored(&header, rowid, &tuple))?;
+    put(ex, &stored(&header, rowid, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
     header.xmax = ex.txn().end_version(td.oid, &old, cid);
     if header.xmax != 0 {
-        ex.txn().put(&key, &stored(&header, rowid, &tuple))?;
+        put(ex, &stored(&header, rowid, &tuple))?;
     }
     ex.rt.versions.ended(td.oid, old);
     ex.rt.versions.wrote(td.oid, rowid, header);
@@ -583,6 +593,7 @@ mod tests {
             generated: None,
             identity: None,
             missing,
+            storage: None,
         }
     }
 

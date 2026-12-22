@@ -497,7 +497,12 @@ fn build_indexdef(
             if let Some(op) = exclusion_ops.and_then(|ops| ops.get(keyno)) {
                 let info = env.operator_info(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
                 buf.push_str(" WITH ");
-                if env.operator_is_visible(*op) {
+                // Resolve against the actual key type: even a concrete overload of a polymorphic
+                // builtin can shadow the stored operator at replay.
+                let visible = env.operator_candidates(None, &info.name).and_then(|cands| {
+                    pgarbor_types::ops::resolve_operator(env, &info.name, Some(keycoltype), keycoltype, &cands)
+                }).is_ok_and(|resolved| resolved.oid == *op);
+                if visible {
                     buf.push_str(&info.name);
                 } else {
                     let ns = quote_identifier(&namespace_name(env, info.namespace)?)?;
@@ -714,7 +719,13 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
     if let Some(w) = &t.when {
         buf.push_str(&format!("WHEN ({}) ", w.sql));
     }
-    buf.push_str(&format!("EXECUTE FUNCTION {}(", function_name(env, t.function)?));
+    buf.push_str(&trigger_action_statement(env, t)?);
+    Ok(Some(buf))
+}
+
+/// The execution clause of a trigger definition, also exposed by information_schema.triggers.
+pub(crate) fn trigger_action_statement(env: &CatalogEnv, t: &crate::model::object::Trigger) -> Result<String> {
+    let mut buf = format!("EXECUTE FUNCTION {}(", function_name(env, t.function)?);
     for (i, a) in t.args.iter().enumerate() {
         if i > 0 {
             buf.push_str(", ");
@@ -722,7 +733,7 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
         simple_quote_literal(&mut buf, a);
     }
     buf.push(')');
-    Ok(Some(buf))
+    Ok(buf)
 }
 
 /// `pg_get_viewdef(oid)`.
@@ -1376,7 +1387,7 @@ mod tests {
         // Table `zz_cat.t` is outside the search path, so its name is qualified; trigger function `public.f`.
         data.insert(CatalogObject::Relation(relation_fixture(50010, "t", 50000)));
         data.insert(CatalogObject::Function(trigger_fn_fixture(50020)));
-        data.insert(CatalogObject::Trigger(Trigger {
+        let trigger = Trigger {
             oid: 50030,
             relation: 50010,
             function: 50020,
@@ -1395,6 +1406,15 @@ mod tests {
             parent: 0,
             deferrable: false,
             initially_deferred: false,
+        };
+        data.insert(CatalogObject::Trigger(trigger.clone()));
+        data.insert(CatalogObject::Relation(relation_fixture(50011, "visible", 2200)));
+        data.insert(CatalogObject::Trigger(Trigger {
+            oid: 50031,
+            relation: 50011,
+            name: "tg".into(),
+            events: vec![TriggerEvent::Insert],
+            ..trigger
         }));
         let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
         let env = CatalogEnv::with_default_path(snap);
@@ -1402,6 +1422,11 @@ mod tests {
             triggerdef(&env, 50030, false).unwrap().as_deref(),
             Some("CREATE TRIGGER \"Tg 2\" BEFORE INSERT OR UPDATE ON zz_cat.t FOR EACH ROW EXECUTE FUNCTION f()")
         );
+        assert_eq!(triggerdef(&env, 50030, true).unwrap(), triggerdef(&env, 50030, false).unwrap());
+        assert_eq!(triggerdef(&env, 50031, true).unwrap().as_deref(),
+            Some("CREATE TRIGGER tg BEFORE INSERT ON visible FOR EACH ROW EXECUTE FUNCTION f()"));
+        assert_eq!(triggerdef(&env, 50031, false).unwrap().as_deref(),
+            Some("CREATE TRIGGER tg BEFORE INSERT ON public.visible FOR EACH ROW EXECUTE FUNCTION f()"));
         assert_eq!(triggerdef(&env, 99999999, false).unwrap(), None);
     }
 

@@ -135,6 +135,11 @@ pub trait ExecTxn: KvWrite {
     /// id just returned by [`ExecTxn::alloc_rowids`], or a brand-new index entry of such a row's
     /// non-unique index): no key lock, no outcome check (core `TxnKv::put_fresh`).
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    /// Write an existing heap row with an explicitly selected NO KEY UPDATE mode.
+    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put(key, value)
+    }
+
     /// Delete a key when the caller does not need to know whether it existed. Adapters may avoid
     /// reading/materializing the old value while preserving the write protocol.
     fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
@@ -208,10 +213,38 @@ pub trait ExecTxn: KvWrite {
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
     /// subject to lock_timeout / deadlock detection / cancel.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;    /// Show `value` to other transactions under `key` until this one ends
+    /// (`pgarbor_core::Txn::announce`). A single-session implementation has nobody to tell.
+    fn announce(&mut self, _key: &[u8], _item: u64, _value: Vec<u8>) {}
+    /// What other unfinished transactions announced under `key`.
+    fn announced_by_others(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
+    }
+    /// This transaction and its current subtransaction, to name a lock that stands for what the
+    /// subtransaction did. A single-session implementation has nobody to tell apart.
+    fn writer_id(&self) -> (u64, u32) {
+        (0, 0)
+    }
+    /// Whether this transaction already holds a lock on `key`. A single-session implementation
+    /// keeps no locks to give up.
+    fn holds_key(&self, _key: &[u8]) -> bool {
+        false
+    }
+    /// Release a lock that protects nothing read or written yet.
+    fn release_key(&mut self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
+    /// when `policy` does not block and there is such a writer.
+    fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
+        Ok(true)
+    }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// Release one successful `lock_relation` of this statement before the transaction ends
+    /// (PG `UnlockRelationOid`).
+    fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
     /// Take the per-branch catalog write lock (`pgarbor_catalog::ddl_lock_key()`), protocol step 1 of
     /// the catalog contract. If another transaction committed catalog changes after this statement's
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
@@ -328,6 +361,10 @@ fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8]) -> Result<()> {
 }
 
 impl ExecTxn for TxnKv<'_> {
+    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        TxnKv::put_no_key_update(self, key, value)
+    }
+
     fn txn_id(&self) -> u64 {
         self.txn().id().0
     }
@@ -474,6 +511,30 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().end_latest_read(prior)
     }
 
+    fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
+        self.txn_mut().announce(key, item, value)
+    }
+
+    fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().announced_by_others(key)
+    }
+
+    fn writer_id(&self) -> (u64, u32) {
+        (self.txn().id().0, self.txn().current_subxact().0)
+    }
+
+    fn holds_key(&self, key: &[u8]) -> bool {
+        self.txn().holds_key(key)
+    }
+
+    fn release_key(&mut self, key: &[u8]) -> Result<()> {
+        self.txn_mut().release_key(key)
+    }
+
+    fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
+        self.txn_mut().wait_for_key(key, policy)
+    }
+
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
         self.txn().check_not_failed()?;
         let outcome = self.txn_mut().lock_key(key, mode, policy)?;
@@ -498,6 +559,10 @@ impl ExecTxn for TxnKv<'_> {
                 }
             }
         }
+    }
+
+    fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        self.txn_mut().unlock_relation(relid, mode)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {

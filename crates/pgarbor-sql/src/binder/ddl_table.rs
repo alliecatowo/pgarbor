@@ -65,7 +65,7 @@ use pgarbor_types::{oids, TypeEnv, TypeId};
 use sqlparser::ast::{Statement, 
     ArrayElemTypeDef, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType, Expr,
     GeneratedAs, GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr,
-    SequenceOptions as AstSequenceOption, SqlOption, TableConstraint,
+    SequenceOptions as AstSequenceOption, SqlOption, TableConstraint, UnaryOperator,
 };
 
 use super::inline_volatility::inlined_volatility;
@@ -359,6 +359,14 @@ fn bind_column_options_entry(
     }
     let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
     let parent = hierarchy.partition_parent.ok_or_else(|| PgError::internal("PARTITION OF without a parent"))?;
+    // PG `MergeAttributes` looks for repeated names among all written entries before anything else.
+    let mut names = std::collections::HashSet::new();
+    for written in &ct.columns {
+        let written = b.ident(&written.name);
+        if !names.insert(written.clone()) {
+            return Err(errors::column_specified_more_than_once(&written));
+        }
+    }
     let ty = ddl_partition::partition_column_type(parent, &name)?;
     list.written.push(list.columns.len());
     list.columns.push(ColumnSpec::new(name, ty));
@@ -753,6 +761,13 @@ fn bind_column_exprs(
             generated.extend(columns.get(*i).map(|c| c.name.clone()));
         }
     }
+    for &(column, like) in like_of {
+        if let (Some(column), Some(source)) = (columns.get(column), likes.get(like)) {
+            if source.options.generated && source.rel.column_by_name(&column.name).is_some_and(|c| c.generated.is_some()) {
+                generated.push(column.name.clone());
+            }
+        }
+    }
     for (i, column) in columns.iter_mut().enumerate() {
         if let Some((_, like)) = like_of.iter().find(|(c, _)| *c == i) {
             if let Some(source) = likes.get(*like) {
@@ -1027,16 +1042,16 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         Persistence::Permanent
     };
     let (namespace, persistence) = ctas_creation_target(b, &qn, persistence)?;
-    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
-    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
-        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
-    }
     let inner = query_without_into(q);
     let bq = select::bind_query(
         b,
         &inner,
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
+    // PG checks the target after analyzing the query and before planning it or defining columns.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let columns = ctas_columns(&bq, &[])?;
     let table = CreateTableSpec {
         namespace,
@@ -1132,53 +1147,50 @@ fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
     }
 }
 
-/// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
-/// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
+/// A heap storage parameter (reloptions.c). Bare names supply `true`, and the same validation
+/// applies to both explicit and implicit values.
 pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
-    let SqlOption::KeyValue { key, value } = opt else {
-        return Err(syntax_near(&opt.to_string(), None));
+    let (key, raw) = match opt {
+        SqlOption::KeyValue { key, value } => (key, value.to_string()),
+        SqlOption::Ident(key) => (key, "true".to_string()),
+        _ => return Err(syntax_near(&opt.to_string(), None)),
     };
     let name = fold_ident(key);
     if name == "oids" {
         // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
-        // rejected. The value is a Boolean (defGetBoolean: 42601 `oids requires a Boolean value`).
-        let text = value.to_string();
-        let on = match text.trim().to_ascii_lowercase().as_str() {
-            "true" | "t" | "on" | "yes" | "y" | "1" => true,
-            "false" | "f" | "off" | "no" | "n" | "0" => false,
-            _ => return Err(diag::syntax("\"oids\" requires a Boolean value", None)),
+        // rejected. The value is a Boolean (defGetBoolean: a word or string `true`, `false`, `on` or
+        // `off`, or the integer 0 or 1; else 42601 `oids requires a Boolean value`).
+        let text = match opt {
+            SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string(),
+            SqlOption::KeyValue { value: Expr::Identifier(word), .. } => Some(word.value.clone()),
+            _ => None,
+        };
+        let on = match text.as_deref().unwrap_or(&raw).to_ascii_lowercase().as_str() {
+            "true" | "on" => true,
+            "false" | "off" => false,
+            // A quoted number keeps its quotes in `raw`, so only an integer parses.
+            _ => match raw.parse::<i64>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => return Err(diag::syntax("oids requires a Boolean value", None)),
+            },
         };
         if on {
             return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
         }
         return Ok(None);
     }
-    let raw = value.to_string();
-    if name != "fillfactor" {
-        // Other heap parameters (autovacuum_*, vacuum_*, parallel_workers, ...) are checked by the catalog.
-        // A quoted value ('off') is the same value as the bare word.
-        let text = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or(raw.as_str(), |t| t).replace("''", "'");
-        pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
-        return Ok(Some(format!("{name}={text}")));
-    }
-    let text = raw;
-    let n: i64 = match text.trim().parse() {
-        Ok(n) => n,
-        Err(_) => {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("invalid value for integer option \"fillfactor\": {text}"),
-            ))
-        }
+    // `defGetString` (define.c): the option is the text of the value, not its SQL spelling, so
+    // '70', E'70', $$70$$ and "70" are all 70. A leading `+` is dropped by the grammar (NumericOnly).
+    let text = match opt {
+        SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string().unwrap_or(raw),
+        SqlOption::KeyValue { value: Expr::Identifier(word), .. } => fold_ident(word),
+        SqlOption::KeyValue { value: Expr::UnaryOp { op: UnaryOperator::Plus, expr }, .. } => expr.to_string(),
+        _ => raw,
     };
-    if !(10..=100).contains(&n) {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            format!("value {n} out of bounds for option \"fillfactor\""),
-        )
-        .with_detail("Valid values are between \"10\" and \"100\"."));
-    }
-    Ok(Some(format!("fillfactor={n}")))
+    // Names, types and ranges are checked by the catalog; the text is stored as written.
+    pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
+    Ok(Some(format!("{name}={text}")))
 }
 
 // ---------------------------------------------------------------------------------------------

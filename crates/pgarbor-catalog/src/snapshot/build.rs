@@ -154,6 +154,7 @@ impl CatalogSnapshot {
                     password: None,
                     valid_until: None,
                     config: Vec::new(),
+                    superuser_config: Vec::new(),
                 },
             );
         }
@@ -183,6 +184,7 @@ impl CatalogSnapshot {
                     locale: d.locale.map(|s| s.to_string()),
                     acl,
                     config: Vec::new(),
+                    superuser_config: Vec::new(),
                 },
             );
         }

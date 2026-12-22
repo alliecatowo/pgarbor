@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::config::ConfigDef;
-use super::query::{Node, Op, Operand, TsQuery, MAX_NODES};
+use super::query::{Fold, Node, Op, Operand, TsQuery, MAX_NODES};
 use super::vector::{clamp_position, Lexeme, TsVector, MAX_LEXEME};
 use super::{notice, too_long, TsResult};
 use crate::context::FuncCtx;
@@ -167,51 +167,74 @@ impl Draft {
     }
 
     /// Drop placeholders. Returns the tree and the phrase distance removed at its two edges.
+    /// Like [`Node::try_fold`], this does not recurse: a chain of operators is a deep tree.
     fn clean(self) -> (Option<Node>, u32, u32) {
-        match self {
-            Draft::Val(v) => (Some(Node::Val(v)), 0, 0),
-            Draft::Stop => (None, 0, 0),
-            Draft::Not(inner) => {
-                let (inner, l, r) = inner.clean();
-                (inner.map(Node::negate), l, r)
-            }
-            Draft::Join(op, a, b) => {
-                let (distance, phrase) = match op {
-                    Op::Phrase(d) => (u32::from(d), true),
-                    _ => (0, false),
-                };
-                let (a, a_left, a_right) = a.clean();
-                let (b, b_left, b_right) = b.clean();
-                match (a, b) {
-                    (None, None) => {
-                        let d = if phrase { a_left + distance + b_left } else { a_left.max(b_left) };
-                        (None, d, d)
-                    }
-                    (None, b) => {
-                        if phrase {
-                            (b, a_left + distance + b_left, b_right)
-                        } else {
-                            (b, b_left, b_right)
-                        }
-                    }
-                    (a, None) => {
-                        if phrase {
-                            (a, a_left, a_right + distance + b_right)
-                        } else {
-                            (a, a_left, a_right)
-                        }
-                    }
-                    (Some(a), Some(b)) => match op {
-                        Op::Phrase(d) => {
-                            let total = u32::from(d) + a_right + b_left;
-                            let total = total.min(super::query::MAX_DISTANCE as u32) as u16;
-                            (Some(Node::phrase(a, b, total)), a_left, b_right)
-                        }
-                        Op::Or => (Some(Node::or(a, b)), 0, 0),
-                        _ => (Some(Node::and(a, b)), 0, 0),
-                    },
+        enum Work {
+            Visit(Draft),
+            Not,
+            Join(Op),
+        }
+        let mut work = vec![Work::Visit(self)];
+        let mut done: Vec<(Option<Node>, u32, u32)> = Vec::new();
+        while let Some(next) = work.pop() {
+            match next {
+                Work::Visit(Draft::Val(v)) => done.push((Some(Node::Val(v)), 0, 0)),
+                Work::Visit(Draft::Stop) => done.push((None, 0, 0)),
+                Work::Visit(Draft::Not(inner)) => work.extend([Work::Not, Work::Visit(*inner)]),
+                Work::Visit(Draft::Join(op, a, b)) => {
+                    work.extend([Work::Join(op), Work::Visit(*b), Work::Visit(*a)]);
+                }
+                Work::Not => {
+                    let (inner, l, r) = done.pop().unwrap_or_default();
+                    done.push((inner.map(Node::negate), l, r));
+                }
+                Work::Join(op) => {
+                    let b = done.pop().unwrap_or_default();
+                    let a = done.pop().unwrap_or_default();
+                    done.push(Draft::clean_join(op, a, b));
                 }
             }
+        }
+        done.pop().unwrap_or_default()
+    }
+
+    fn clean_join(
+        op: Op,
+        (a, a_left, a_right): (Option<Node>, u32, u32),
+        (b, b_left, b_right): (Option<Node>, u32, u32),
+    ) -> (Option<Node>, u32, u32) {
+        let (distance, phrase) = match op {
+            Op::Phrase(d) => (u32::from(d), true),
+            _ => (0, false),
+        };
+        match (a, b) {
+            (None, None) => {
+                let d = if phrase { a_left + distance + b_left } else { a_left.max(b_left) };
+                (None, d, d)
+            }
+            (None, b) => {
+                if phrase {
+                    (b, a_left + distance + b_left, b_right)
+                } else {
+                    (b, b_left, b_right)
+                }
+            }
+            (a, None) => {
+                if phrase {
+                    (a, a_left, a_right + distance + b_right)
+                } else {
+                    (a, a_left, a_right)
+                }
+            }
+            (Some(a), Some(b)) => match op {
+                Op::Phrase(d) => {
+                    let total = u32::from(d) + a_right + b_left;
+                    let total = total.min(super::query::MAX_DISTANCE as u32) as u16;
+                    (Some(Node::phrase(a, b, total)), a_left, b_right)
+                }
+                Op::Or => (Some(Node::or(a, b)), 0, 0),
+                _ => (Some(Node::and(a, b)), 0, 0),
+            },
         }
     }
 }
@@ -231,6 +254,8 @@ impl Morph<'_, '_> {
     pub fn operand(&mut self, operand: &Operand, join: Op) -> TsResult<Draft> {
         let mut found = Vec::new();
         words(self.ctx, self.analyzer, &operand.word, &mut 0, &mut found)?;
+        // Words past the largest position all share it (PG `LIMITPOS`), like the lexemes of one word.
+        let found: Vec<(tslex::Lexeme, u16)> = found.into_iter().map(|(l, p)| (l, clamp_position(p))).collect();
         self.total += found.len();
         if self.total > MAX_NODES / 2 {
             return Err(too_long("tsquery is too large".into()));
@@ -275,12 +300,12 @@ impl Morph<'_, '_> {
 
     /// Normalize every operand of a parsed query (`to_tsquery`).
     pub fn tree(&mut self, node: &Node) -> TsResult<Draft> {
-        Ok(match node {
-            Node::Val(v) => self.operand(v, Op::Phrase(1))?,
-            Node::Not(a) => Draft::Not(Box::new(self.tree(a)?)),
-            Node::And(a, b) => Draft::join(Op::And, self.tree(a)?, self.tree(b)?),
-            Node::Or(a, b) => Draft::join(Op::Or, self.tree(a)?, self.tree(b)?),
-            Node::Phrase(a, b, d) => Draft::join(Op::Phrase(*d), self.tree(a)?, self.tree(b)?),
+        node.try_fold(|step| {
+            Ok(match step {
+                Fold::Val(v) => self.operand(v, Op::Phrase(1))?,
+                Fold::Not(a) => Draft::Not(Box::new(a)),
+                Fold::Join(op, a, b) => Draft::join(op, a, b),
+            })
         })
     }
 }

@@ -182,7 +182,7 @@ impl Header<'_> {
             Some(PgError::unimplemented("SQL-01", "modifying cursor query"))
         } else if modifying_query(ast) {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
-            Some(PgError::syntax("SELECT ... INTO is not allowed here", self.into_target_position(start)))
+            Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
         } else {
             match lock {
                 Some(lock) if hold || insensitive || scroll == Some(true) => {
@@ -195,26 +195,6 @@ impl Header<'_> {
         let scroll = scroll.or(lock.map(|_| false));
         self.indices.clear();
         Ok(StagedSimple::Declare { name, query, hold, scroll, binary, unsupported })
-    }
-
-    /// Position of the first `INTO` target name at or after `start` (skipping `TEMP`, `UNLOGGED` and
-    /// `TABLE`), where PG reports `SELECT ... INTO is not allowed here`.
-    fn into_target_position(&self, start: usize) -> Option<u32> {
-        let mut i = start;
-        while i < self.end {
-            if bare_word(&self.tokens[i].token).as_deref() == Some("INTO") {
-                let mut j = i + 1;
-                while j < self.end
-                    && (matches!(self.tokens[j].token, Token::Whitespace(_))
-                        || matches!(bare_word(&self.tokens[j].token).as_deref(), Some("TEMP" | "TEMPORARY" | "UNLOGGED" | "TABLE")))
-                {
-                    j += 1;
-                }
-                return self.tokens.get(j).and_then(|t| self.src.char_pos(t.span.start));
-            }
-            i += 1;
-        }
-        None
     }
 
     /// Strength of the first row-locking clause at any query level.
@@ -237,6 +217,21 @@ fn modifying_query(query: &sqlparser::ast::Query) -> bool {
         || query.with.as_ref().is_some_and(|with| {
             with.cte_tables.iter().any(|cte| modifying_query(&cte.query))
         })
+}
+
+/// The actual SELECT INTO target, including in a set-operation operand or CTE.
+fn into_target(query: &sqlparser::ast::Query) -> Option<&sqlparser::ast::Expr> {
+    fn in_body(body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Expr> {
+        use sqlparser::ast::SetExpr;
+        match body {
+            SetExpr::Select(s) => s.into.as_ref()?.targets.first(),
+            SetExpr::Query(q) => into_target(q),
+            SetExpr::SetOperation { left, right, .. } => in_body(left).or_else(|| in_body(right)),
+            _ => None,
+        }
+    }
+    query.with.as_ref().and_then(|w| w.cte_tables.iter().find_map(|c| into_target(&c.query)))
+        .or_else(|| in_body(&query.body))
 }
 
 /// True when the query (or a WITH member) runs INSERT/UPDATE/DELETE/MERGE.

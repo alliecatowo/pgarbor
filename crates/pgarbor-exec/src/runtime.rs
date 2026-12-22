@@ -419,6 +419,7 @@ impl PlanStream {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
+        let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
         // Taken before the fetch drops the finished stream's view.
         let view = self.view.clone();
         let mut out = self.fetch_from_view(cx, max_rows);
@@ -431,6 +432,7 @@ impl PlanStream {
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
         self.changes = std::mem::replace(&mut cx.stmt.changes, outer_changes);
+        cx.stmt.requeued_after = outer_requeued;
         out
     }
 

@@ -80,6 +80,26 @@ fn a_unique_index_refuses_keys_the_function_calls_equal() {
     assert_eq!(column(&mut s, "SELECT count(*)::text FROM t"), "6");
 }
 
+/// The probe of such an index comes after that of an exclusion constraint, whose locks it must not wait
+/// under. Results from PostgreSQL 18.6.
+#[test]
+fn on_conflict_arbitrates_beside_an_exclusion_constraint() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, ABS_CLASS);
+    run(&mut s, "CREATE TABLE both_kinds (id int4, span int4range, EXCLUDE USING gist (span WITH &&));
+        CREATE UNIQUE INDEX both_abs ON both_kinds (id abs_ops);
+        INSERT INTO both_kinds VALUES (5, '[1,10)');
+        INSERT INTO both_kinds VALUES (-5, '[20,30)') ON CONFLICT DO NOTHING;
+        INSERT INTO both_kinds VALUES (6, '[5,6)') ON CONFLICT DO NOTHING;
+        INSERT INTO both_kinds VALUES (-7, '[40,50)') ON CONFLICT DO NOTHING;
+        INSERT INTO both_kinds VALUES (-5, '[60,70)') ON CONFLICT (id) DO UPDATE SET id = 8");
+    let other = "INSERT INTO both_kinds VALUES (-8, '[70,80)') ON CONFLICT ON CONSTRAINT both_kinds_span_excl DO NOTHING";
+    let (_, message) = failure(&mut s, other);
+    assert_eq!(message, "duplicate key value violates unique constraint \"both_abs\"");
+    assert_eq!(column(&mut s, "SELECT string_agg(id || ' ' || span, ', ' ORDER BY id) FROM both_kinds"), "-7 [40,50), 8 [1,10)");
+}
+
 #[test]
 fn a_hash_class_hashes_with_its_function() {
     let db = Database::in_memory().expect("database");

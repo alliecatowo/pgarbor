@@ -197,12 +197,10 @@ pub fn call_function(
         }
         let name = if a.name.is_empty() { format!("${}", pos + 1) } else { a.name.clone() };
         let idx = interp.declare_var(cx, &name, ty, value)?;
-        if is_in {
-            // `$n` aliases the n-th input parameter.
-            interp.param_slots.push(idx);
-            if !a.name.is_empty() {
-                interp.add_alias(&format!("${in_idx}"), idx);
-            }
+        // `$n` names the n-th parameter, OUT parameters included.
+        interp.param_slots.push(idx);
+        if !a.name.is_empty() {
+            interp.add_alias(&format!("${}", pos + 1), idx);
         }
         if matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table) {
             out_vars.push(idx);
@@ -314,7 +312,6 @@ pub fn call_procedure(
     interp.is_procedure = true;
     interp.ret_type = TypeId::of(oids::VOID);
     interp.atomic = !nonatomic;
-    let mut in_idx = 0usize;
     let mut out_vars = Vec::new();
     interp.push_scope(Some(f.name.clone()));
     for (pos, a) in f.args.iter().enumerate() {
@@ -327,12 +324,9 @@ pub fn call_procedure(
         };
         let name = if a.name.is_empty() { format!("${}", pos + 1) } else { a.name.clone() };
         let idx = interp.declare_var(cx, &name, ty, if is_in { value } else { Datum::Null })?;
-        if is_in {
-            in_idx += 1;
-            interp.param_slots.push(idx);
-            if !a.name.is_empty() {
-                interp.add_alias(&format!("${in_idx}"), idx);
-            }
+        interp.param_slots.push(idx);
+        if !a.name.is_empty() {
+            interp.add_alias(&format!("${}", pos + 1), idx);
         }
         if matches!(a.mode, ArgMode::Out | ArgMode::InOut) {
             out_vars.push(idx);
@@ -384,6 +378,7 @@ fn run_trigger_function(
     interp.transition_tables = Rc::new(tables);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::TRIGGER);
+    interp.trigger_oid = trigger.oid;
     interp.push_scope(Some(f.name.clone()));
     for (name, image) in [("old", old), ("new", new)] {
         let value = match image {

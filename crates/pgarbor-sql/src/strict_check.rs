@@ -82,7 +82,9 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     // gram.y `into_clause` / `insert_target`: the relation name after `INTO [TEMP] [TABLE]` is a
     // qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
     for i in 0..sig.len() {
-        if word(i) != "INTO" {
+        // After AS or a period, `into` is a label.
+        let label = i > 0 && (word(i - 1) == "AS" || matches!(sig[i - 1].token, Token::Period));
+        if word(i) != "INTO" || label {
             continue;
         }
         let mut k = i + 1;
@@ -243,7 +245,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                     let name = word(value).to_ascii_lowercase();
                     (default_ok && name == "default") || !is_reserved(&name)
                 }
-                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)) => true,
+                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_) | Token::UnicodeStringLiteral(_)) => true,
                 Some(_) => false,
                 None => true,
             };
@@ -267,7 +269,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// `binfail`) reads a numeric literal that runs straight into identifier characters as one bad token,
 /// and rejects a bare `0x` / `0o` / `0b` prefix. sqlparser splits `123abc` into a number and a word,
 /// so this runs on the raw token stream (whitespace and comments are tokens, so "directly followed by"
-/// means the next token). The longest scanner match wins: a junk match always covers the whole
+/// means the next token with an adjacent source span, including staged routine bodies). The longest scanner match wins: a junk match always covers the whole
 /// identifier run, so it beats `hexfail` / `octfail` / `binfail` except when the run is exactly the
 /// prefix (`0b`, `0b_`, `0o`, `0x`), where the earlier prefix rule wins.
 fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
@@ -356,9 +358,14 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     if !expr_statement {
         return Ok(());
     }
+    // For each open `(`, whether it follows a word other than the statement's leading keyword, so it
+    // may start a type modifier or a call's argument list. A stack keeps the whole check linear.
+    let mut named = Vec::new();
     for (i, pair) in sig.windows(2).enumerate() {
-        if pair[0].token == Token::RParen && closes_named_call(&sig[..=i]) {
-            continue;
+        match pair[0].token {
+            Token::LParen => named.push(i > 1 && matches!(sig[i - 1].token, Token::Word(_))),
+            Token::RParen if named.pop() == Some(true) => continue,
+            _ => {}
         }
         // Empty brackets (`int4[] 'x'`) already fail at the `]`, which the parser reports.
         if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
@@ -374,25 +381,6 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether the `)` ending `sig` closes a parenthesis opened right after a word other than the
-/// statement's leading keyword, so it may be a type modifier or a call's argument list.
-fn closes_named_call(sig: &[&TokenWithSpan]) -> bool {
-    let mut depth = 0usize;
-    for (i, t) in sig.iter().enumerate().rev() {
-        match t.token {
-            Token::RParen => depth += 1,
-            Token::LParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i > 1 && matches!(sig[i - 1].token, Token::Word(_));
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Identifier start characters of PostgreSQL's scanner (`ident_start`).
@@ -472,6 +460,8 @@ fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::Tokenizer;
 
     /// PG 18 `ProcessCopyOptions` and `transformCopyStmt` errors that sqlparser cannot report itself.
     /// PG error text and position for input that must be rejected.
@@ -479,6 +469,19 @@ mod tests {
         let e = parse(sql).expect_err(sql);
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message.clone(), e.position)
+    }
+
+    #[test]
+    fn string_after_a_parenthesis_depends_on_what_opened_it() {
+        for sql in ["SELECT ((1)) 'a'", "SELECT f((1) 'a')", "SELECT (f(1)) 'a'"] {
+            assert_eq!(reject(sql).0, "syntax error at or near \"'a'\"", "{sql}");
+        }
+        assert!(parse("SELECT varchar((3)) 'a'").is_ok());
+        // Linear in the nesting depth: no rescan of the prefix at every `)`.
+        let deep = format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000));
+        let src = crate::source::SourceMap::new(&deep);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &deep).tokenize_with_location().expect("tokens");
+        assert!(super::string_after_operand(&tokens, &src).is_ok());
     }
 
     #[test]
@@ -508,6 +511,7 @@ mod tests {
     #[test]
     fn reserved_keyword_channel_is_syntax_error() {
         assert_eq!(reject("SELECT 1 AS x INTO UNION SELECT 2"), ("syntax error at or near \"UNION\"".into(), Some(20)));
+        assert!(crate::parser::parse("SELECT 1 AS into INTO t").is_ok());
         assert_eq!(reject("CREATE TEMP MATERIALIZED VIEW m AS SELECT 1"), ("syntax error at or near \"MATERIALIZED\"".into(), Some(13)));
         assert_eq!(reject("LISTEN select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("NOTIFY select"), ("syntax error at or near \"select\"".into(), Some(8)));

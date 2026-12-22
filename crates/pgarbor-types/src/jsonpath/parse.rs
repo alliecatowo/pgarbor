@@ -5,7 +5,7 @@ use crate::numeric::io::parse_numeric;
 use pgarbor_common::{PgError, Result, SqlState};
 
 const MAX_DEPTH: u32 = 128;
-/// Most binary operators in one path, which bounds the height of the tree (PostgreSQL accepts a
+/// Most binary operators in one left-deep chain, which bounds its height (PostgreSQL accepts a
 /// flat chain of 10000 and reports a stack overflow at 30000).
 const MAX_OPERATORS: u32 = 16_000;
 
@@ -23,7 +23,7 @@ pub fn parse(src: &str) -> Result<JsonPath> {
             format!("invalid input syntax for type jsonpath: \"{src}\""),
         ));
     }
-    let mut p = Parser { toks: lex(src)?, pos: 0, depth: 0, operators: 0 };
+    let mut p = Parser { toks: lex(src)?, pos: 0, depth: 0 };
     let strict = if p.eat_word("strict") {
         true
     } else {
@@ -78,11 +78,27 @@ fn check(node: &Node, in_filter: bool, in_subscript: bool) -> Result<()> {
     }
 }
 
+fn left_chain_depth(mut node: &Node) -> u32 {
+    let mut depth = 0;
+    while let Some((left, _)) = node.operands() {
+        depth += 1;
+        node = left;
+    }
+    depth
+}
+
+fn push_operator(operators: &mut u32) -> Result<()> {
+    *operators += 1;
+    if *operators > MAX_OPERATORS {
+        return Err(depth_error());
+    }
+    Ok(())
+}
+
 struct Parser {
     toks: Vec<Lexed>,
     pos: usize,
     depth: u32,
-    operators: u32,
 }
 
 impl Parser {
@@ -141,8 +157,9 @@ impl Parser {
 
     fn or(&mut self) -> Result<Node> {
         let mut left = self.and()?;
+        let mut operators = left_chain_depth(&left);
         while matches!(self.peek(), Tok::Punct("||")) {
-            self.operator()?;
+            push_operator(&mut operators)?;
             left = self.predicate(left)?;
             self.pos += 1;
             let right = self.and()?;
@@ -153,8 +170,9 @@ impl Parser {
 
     fn and(&mut self) -> Result<Node> {
         let mut left = self.comparison()?;
+        let mut operators = left_chain_depth(&left);
         while matches!(self.peek(), Tok::Punct("&&")) {
-            self.operator()?;
+            push_operator(&mut operators)?;
             left = self.predicate(left)?;
             self.pos += 1;
             let right = self.comparison()?;
@@ -219,13 +237,14 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Node> {
         let mut left = self.multiplicative()?;
+        let mut operators = left_chain_depth(&left);
         loop {
             let op = match self.peek() {
                 Tok::Punct("+") => Arith::Add,
                 Tok::Punct("-") => Arith::Sub,
                 _ => return Ok(left),
             };
-            self.operator()?;
+            push_operator(&mut operators)?;
             left = self.value(left)?;
             self.pos += 1;
             let right = self.multiplicative()?;
@@ -235,6 +254,7 @@ impl Parser {
 
     fn multiplicative(&mut self) -> Result<Node> {
         let mut left = self.unary()?;
+        let mut operators = left_chain_depth(&left);
         loop {
             let op = match self.peek() {
                 Tok::Punct("*") => Arith::Mul,
@@ -242,7 +262,7 @@ impl Parser {
                 Tok::Punct("%") => Arith::Mod,
                 _ => return Ok(left),
             };
-            self.operator()?;
+            push_operator(&mut operators)?;
             left = self.value(left)?;
             self.pos += 1;
             let right = self.unary()?;
@@ -273,14 +293,6 @@ impl Parser {
     fn enter(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(depth_error());
-        }
-        Ok(())
-    }
-
-    fn operator(&mut self) -> Result<()> {
-        self.operators += 1;
-        if self.operators > MAX_OPERATORS {
             return Err(depth_error());
         }
         Ok(())

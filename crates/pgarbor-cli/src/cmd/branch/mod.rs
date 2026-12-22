@@ -38,7 +38,6 @@ fn served_next_step(mut error: CliError, cmd: &BranchCommand) -> CliError {
             | BranchCommand::Resolve(_)
             | BranchCommand::Reset(_)
             | BranchCommand::Compare(_)
-            | BranchCommand::Diff(_)
             | BranchCommand::Apply(_)
             | BranchCommand::ReleaseFork(_)
             | BranchCommand::Detach(_)

@@ -294,7 +294,7 @@ fn builtin_row(schema: &'static SystemRel, snapshot: &CatalogSnapshot, t: &Built
         default_expr: None,
         default: None,
         defined: true,
-        acl: d::acl_array(snapshot.unstored_type_acl(t.oid), snapshot),
+        acl: d::acl_array(snapshot.unstored_type_acl(t.oid)),
     }
     .into_row(schema)
 }
@@ -324,7 +324,7 @@ fn user_row(
             (r.owner, None)
         }
     };
-    let mut acl = d::acl_array(snapshot.unstored_type_acl(oid), snapshot);
+    let mut acl = d::acl_array(snapshot.unstored_type_acl(oid));
     let mut notnull = false;
     let mut default: Option<&str> = None;
     let mut subscript = 0;
@@ -334,7 +334,7 @@ fn user_row(
         analyze = regproc_oid("array_typanalyze");
     }
     if let Some(obj) = own {
-        acl = d::acl_array(obj.acl.as_ref(), snapshot);
+        acl = d::acl_array(obj.acl.as_ref());
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());

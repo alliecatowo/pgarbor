@@ -458,6 +458,9 @@ fn reg_output(env: &dyn TypeEnv, kind: RegKind, oid: Oid) -> Result<String> {
             _ => "-".to_string(),
         });
     }
+    if env.reg_as_oid() {
+        return Ok(oid.to_string());
+    }
     if let Some(name) = env.reg_name(kind, oid) {
         return Ok(name);
     }

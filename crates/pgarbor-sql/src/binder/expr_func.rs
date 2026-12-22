@@ -317,8 +317,10 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     let resolved = match resolve_with(b, &cands, &name, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
-            if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
-                return Ok(field);
+            if schema.is_none() && !variadic_kw {
+                if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
+                    return Ok(field);
+                }
             }
             return Err(misplaced_order_by(e, f));
         }
@@ -489,6 +491,7 @@ pub fn build_call(
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
+                packed_arg: false,
             })),
             resolved.ret,
         ));
@@ -579,6 +582,16 @@ pub fn build_call(
         870 | 871 | 872 | 6412 => super::order::call_input_collation(b, &out),
         _ => 0,
     };
+    let packed_arg = if resolved.oid == 1269 {
+        use pgarbor_catalog::model::{GeneratedKind, RelKind};
+        match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
+            Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                    && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
+            }),
+            None => false,
+        }
+    } else { false };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
@@ -592,6 +605,7 @@ pub fn build_call(
             sql_extract: false,
             sql_normalize: false,
             input_collation,
+            packed_arg,
         })),
         resolved.ret,
     ))
@@ -858,8 +872,8 @@ fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Expr>> {
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
 pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
-    if q.schema.is_none() {
-        if let Some(row) = scope::whole_row(b, &q.name, q.pos)? {
+    if q.catalog.is_none() {
+        if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
     }
@@ -1255,6 +1269,11 @@ fn complex_projection(
     }
     if !f.within_group.is_empty() {
         return Ok(None);
+    }
+    if let FunctionArguments::List(list) = &f.args {
+        if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
+            return Ok(None);
+        }
     }
     let composite = matches!(arg.expr.kind, crate::ir::ExprKind::Row(_)) || {
         let base = registry::base_type(b.env, arg.expr.ty.oid);

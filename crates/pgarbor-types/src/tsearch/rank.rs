@@ -2,6 +2,7 @@
 use super::matching::{evaluate, Source, Tri};
 use super::query::{Node, Operand, TsQuery};
 use super::vector::{entry, pos_of, weight_of, Lexeme, TsVector, MAX_POSITION};
+use std::collections::HashMap;
 
 /// Default weights of the labels D, C, B and A.
 pub const DEFAULT_WEIGHTS: [f32; 4] = [0.1, 0.2, 0.4, 1.0];
@@ -163,7 +164,7 @@ fn occurrences<'a>(t: &'a TsVector, operands: &[&Operand]) -> Vec<Entry<'a>> {
 
 /// The operand positions collected while looking for a cover.
 struct Seen<'q> {
-    operands: &'q [&'q Operand],
+    operands: &'q HashMap<&'q Operand, usize>,
     positions: Vec<Option<Vec<i32>>>,
 }
 
@@ -186,7 +187,7 @@ impl Seen<'_> {
 
 impl Source for Seen<'_> {
     fn lookup(&self, operand: &Operand, positions: Option<&mut Vec<i32>>) -> Tri {
-        let index = self.operands.iter().position(|o| std::ptr::eq(*o, operand));
+        let index = self.operands.get(operand).copied();
         match index.and_then(|i| self.positions[i].as_ref()) {
             Some(found) => {
                 if let Some(out) = positions {
@@ -226,10 +227,19 @@ fn cover(doc: &[Entry], root: &Node, seen: &mut Seen, from: &mut usize) -> Optio
 /// Cover density ranking. `weights` must not exceed 1.
 pub fn rank_cd(weights: &[f32; 4], t: &TsVector, q: &TsQuery, method: i32) -> f32 {
     let Some(root) = &q.root else { return 0.0 };
-    let operands = q.operands();
+    // Identical predicates share one occurrence list, regardless of the number of nodes that use it.
+    let mut indexes = HashMap::new();
+    let mut operands = Vec::new();
+    for operand in q.operands() {
+        indexes.entry(operand).or_insert_with(|| {
+            let index = operands.len();
+            operands.push(operand);
+            index
+        });
+    }
     let inverse = weights.map(|w| 1.0 / f64::from(w));
     let doc = occurrences(t, &operands);
-    let mut seen = Seen { operands: &operands, positions: vec![None; operands.len()] };
+    let mut seen = Seen { operands: &indexes, positions: vec![None; operands.len()] };
     let (mut total, mut previous, mut distances, mut extents) = (0.0f64, 0.0f64, 0.0f64, 0u32);
     let mut from = 0;
     // The search does not look at more spans than a document can have.

@@ -227,6 +227,8 @@ pub struct Binder<'a> {
     pub keep_virtual_columns: bool,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
+    /// Relations named in FROM without `ONLY`: their inheritance children are read too.
+    pub inherited: Vec<Oid>,
     /// The views a DML statement was retargeted through, outermost first, when rules on them or on the
     /// view it stopped at still have to fire (`rule_rewrite::bind_levels`).
     pub ruled_views: Vec<Oid>,
@@ -254,6 +256,8 @@ pub struct Binder<'a> {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of the top-level INSERT (`parser::extract_insert_overriding`), taken by
     /// `insert::bind_insert_in_scope`.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// The clause of the `INSERT`s that are CTE bodies (`parser::extract_cte_overriding`).
+    pub cte_overriding: crate::parser::CteOverriding,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry (`table_layout`).
     pub table_layout: Option<crate::table_layout::TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` (`schema_elements`), taken by `ddl_objects::bind_create_schema`.
@@ -285,6 +289,7 @@ impl<'a> Binder<'a> {
             storing_definition: false,
             keep_virtual_columns: false,
             views: Vec::new(),
+            inherited: Vec::new(),
             ruled_views: Vec::new(),
             plain_view: None,
             merge_target: false,
@@ -295,6 +300,7 @@ impl<'a> Binder<'a> {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
         }

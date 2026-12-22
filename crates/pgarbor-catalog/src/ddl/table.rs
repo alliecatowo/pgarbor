@@ -78,6 +78,7 @@ use crate::model::*;
 use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::physical::{needs_toast_table, StoredColumn};
 use pgarbor_types::{TypeEnv, TypeId};
 use std::collections::HashSet;
 
@@ -519,13 +520,13 @@ impl<'a> CatalogTxn<'a> {
         if !stores || rel.toast.is_some() {
             return Ok(());
         }
-        let types: Vec<TypeId> = rel
+        let columns: Vec<StoredColumn> = rel
             .columns
             .iter()
             .filter(|c| !c.dropped && c.generated != Some(GeneratedKind::Virtual))
-            .map(|c| c.type_id)
+            .map(|c| StoredColumn { ty: c.type_id, storage: c.storage })
             .collect();
-        if !pgarbor_types::physical::needs_toast_table(&self.env()?, &types)? {
+        if !needs_toast_table(&self.env()?, &columns)? {
             return Ok(());
         }
         let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()? };

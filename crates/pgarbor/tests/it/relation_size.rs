@@ -184,7 +184,8 @@ fn a_rolled_back_delete_leaves_nothing_dead() {
 fn toast_pages_follow_vacuum() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    // A value that compresses would stay in its row.
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text STORAGE EXTERNAL)");
     let toast = |s: &mut Session| {
         let got = sizes(s, "sized");
         (got[1] - got[0]) / PAGE
@@ -197,4 +198,45 @@ fn toast_pages_follow_vacuum() {
     assert_eq!(toast(&mut s), full);
     execute(&mut s, "VACUUM sized");
     assert!(toast(&mut s) < full);
+}
+
+fn text(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql).into_iter().map(|r| match &r[0] {
+        Datum::Text(t) => t.to_string(),
+        other => panic!("{sql}: {other:?}"),
+    }).collect()
+}
+
+/// The storage of each column decides which values leave the row. Page counts from PostgreSQL 18.6.
+#[test]
+fn toast_pages_follow_the_storage_of_each_column() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let hashes = |n: u32| format!("(SELECT string_agg(md5(g::text || h), '') FROM generate_series(1, {n}) h)");
+    for (columns, values, want) in [
+        ("a text", "repeat('x', 5000)".to_string(), [1, 0]),
+        ("a text STORAGE EXTERNAL", "repeat('x', 3000)".to_string(), [1, 20]),
+        ("a text STORAGE EXTERNAL, b text STORAGE MAIN", format!("repeat('x', 3000), {}", hashes(40)), [7, 20]),
+        ("a text STORAGE MAIN", hashes(100), [20, 0]),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE stored (id int4, {columns})"));
+        execute(&mut s, &format!("INSERT INTO stored SELECT g, {values} FROM generate_series(1, 40) g"));
+        let sql = "SELECT pg_relation_size(oid) || ' ' || pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'stored'";
+        assert_eq!(text(&mut s, sql), [format!("{} {}", want[0] * PAGE, want[1] * PAGE)], "{columns}");
+        execute(&mut s, "DROP TABLE stored");
+    }
+}
+
+/// A table has a TOAST table once a column can be stored out of line, and keeps it.
+#[test]
+fn a_plain_column_needs_no_toast_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let toast = "SELECT (reltoastrelid <> 0)::text FROM pg_class WHERE relname = 'p'";
+    execute(&mut s, "CREATE TABLE p (id int4, t text STORAGE PLAIN)");
+    assert_eq!(text(&mut s, toast), ["false"]);
+    for storage in ["EXTENDED", "PLAIN"] {
+        execute(&mut s, &format!("ALTER TABLE p ALTER t SET STORAGE {storage}"));
+        assert_eq!(text(&mut s, toast), ["true"], "after {storage}");
+    }
 }

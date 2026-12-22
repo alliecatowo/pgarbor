@@ -25,6 +25,7 @@
 //!      `session_utility::*`; `Prepare/Execute/Deallocate` -> `prepared::*`;
 //!    * `Lock` additionally requires a transaction block (`require_transaction_block("LOCK TABLE")`);
 //!      `Maintenance` of `Vacuum` inside a block: 25001 `VACUUM cannot run inside a transaction block`;
+//!      outside a block `Vacuum` runs in `vacuum_in_own_transactions`, one transaction per relation;
 //!      `CreateDatabase`/`DropDatabase`: 25001 `CREATE DATABASE cannot run inside a transaction block`
 //!      (then the executor's 0A000);
 //!    * `Explain` whose inner statement is `Execute`: substitute the prepared statement's bound inner
@@ -56,11 +57,11 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::{execute_with_channel, ExecResult};
+use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -182,14 +183,20 @@ impl Session {
             return Ok(());
         }
         let txn = self.live_txn()?;
+        let mut waited = false;
         for &view in views {
             let mode = LockMode::AccessShare;
             if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
                 txn.lock_relation(view, mode, WaitPolicy::Block)?;
-                if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(None)? {
-                    return Err(pgarbor_exec::error::catalog_retry());
-                }
+                waited = true;
             }
+        }
+        // A catalog change can commit before even the nonblocking grant, so
+        // validate the binding after every lock has been acquired.
+        let catalog_keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        let keys = if waited { None } else { Some(&catalog_keys[..]) };
+        if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(keys)? {
+            return Err(pgarbor_exec::error::catalog_retry());
         }
         Ok(())
     }
@@ -353,6 +360,13 @@ impl Session {
             _ => {}
         }
 
+        // Outside a transaction block VACUUM and ANALYZE commit between relations.
+        if let BoundStatement::Vacuum(v) = &statement {
+            if self.block == BlockState::Started {
+                return self.vacuum_in_own_transactions(v, notices);
+            }
+        }
+
         let mut statement = statement;
         let mut values = params.values.clone();
         let mut types = param_types;
@@ -444,6 +458,51 @@ impl Session {
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
+    }
+
+    /// VACUUM / ANALYZE that is not part of a transaction block: with several relations, the
+    /// listing transaction is committed and each relation gets its own, so one relation's locks
+    /// are released before the next is waited for. An error keeps the work already committed.
+    fn vacuum_in_own_transactions(&mut self, v: &BoundVacuum, notices: &mut Vec<PgError>) -> Result<StatementResult> {
+        let command = if v.vacuum { "VACUUM" } else { "ANALYZE" };
+        let limits = self.live_txn()?.limits();
+        let env = self.refresh_env()?;
+        let (work, side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_work_list(cx, v))?;
+        notices.extend(side.notices);
+        let own_transactions = work.len() > 1;
+        if own_transactions {
+            self.end_transaction(true)?;
+        }
+        for item in &work {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                if own_transactions {
+                    self.ensure_txn()?;
+                    let txn = self.live_txn()?;
+                    txn.set_limits(limits);
+                    txn.begin_statement()?;
+                }
+                let env = self.refresh_env()?;
+                match self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_relation(cx, v, item)) {
+                    Ok(((), side)) => {
+                        notices.extend(side.notices);
+                        break;
+                    }
+                    // Only this relation is redone: the ones before it are committed.
+                    Err(e) if own_transactions && attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                        self.end_transaction(false)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if own_transactions {
+                self.end_transaction(true)?;
+            }
+        }
+        // The caller ends the statement's transaction as it does for any other.
+        self.ensure_txn()?;
+        Ok(StatementResult::Command { tag: command.to_string() })
     }
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
@@ -657,6 +716,66 @@ fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use pgarbor_common::SqlState;
+
+    #[test]
+    fn views_read_inside_functions_stay_locked() -> Result<()> {
+        use pgarbor_types::Datum;
+
+        let db = crate::database::Database::in_memory()?;
+        let mut session = db.session("main", crate::types::SessionOptions::default())?;
+        session.simple_query(
+            "CREATE TABLE t(a int);
+             CREATE VIEW v_static AS SELECT a FROM t;
+             CREATE VIEW v_expr AS SELECT a FROM t;
+             CREATE VIEW v_loop AS SELECT a FROM t;
+             CREATE VIEW v_inner AS SELECT a FROM t;
+             CREATE VIEW v_dynamic AS SELECT a FROM v_inner;
+             CREATE VIEW v_sql AS SELECT a FROM t;
+             CREATE VIEW v_text AS SELECT a::text::tsvector FROM t;
+             CREATE FUNCTION read_plpgsql() RETURNS void LANGUAGE plpgsql AS $$
+             DECLARE n bigint; r record;
+             BEGIN
+                 PERFORM * FROM v_static;
+                 n := (SELECT count(*) FROM v_expr);
+                 FOR r IN SELECT * FROM v_loop LOOP END LOOP;
+                 EXECUTE 'SELECT * FROM v_dynamic';
+             END $$;
+             CREATE FUNCTION read_sql() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM v_sql';",
+        )?;
+        session.simple_query("BEGIN")?;
+        session.simple_query("SELECT read_plpgsql(), read_sql()")?;
+        session.simple_query("SELECT * FROM ts_stat('SELECT * FROM v_text')")?;
+        let locked = session.query(
+            "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+             WHERE c.relkind = 'v' AND c.relname LIKE 'v\\_%' AND l.mode = 'AccessShareLock' ORDER BY 1",
+            &[],
+        )?;
+        let expected = ["v_dynamic", "v_expr", "v_inner", "v_loop", "v_sql", "v_static", "v_text"];
+        assert_eq!(locked.rows(), expected.map(|v| vec![Datum::Text(v.into())]));
+        session.simple_query("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
+    fn view_locks_reject_stale_binding_even_without_waiting() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut reader = db.session("main", crate::types::SessionOptions::default())?;
+        let mut writer = db.session("main", crate::types::SessionOptions::default())?;
+        writer.simple_query("CREATE VIEW v AS SELECT 1")?;
+
+        // Model the interleaving between binding and acquiring the view lock.
+        reader.ensure_txn()?;
+        reader.live_txn()?.begin_statement()?;
+        reader.refresh_env()?;
+        let statement = pgarbor_sql::parse_one("SELECT * FROM v")?;
+        let bound = reader.bind_statement(&statement, &[])?;
+        assert!(!bound.views.is_empty());
+        writer.simple_query("DROP VIEW v")?;
+        let error = reader.lock_views(&bound.views).expect_err("stale catalog");
+        assert!(is_catalog_retry(&error));
+        reader.simple_query("ROLLBACK")?;
+        Ok(())
+    }
 
     #[test]
     fn catalog_aggregate_overloads_and_transactional_drop() -> Result<()> {

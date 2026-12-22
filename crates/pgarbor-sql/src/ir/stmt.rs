@@ -189,7 +189,7 @@ pub enum ArbiterSpec {
     /// No target.
     Any,
     /// `ON CONSTRAINT name`.
-    Constraint(String),
+    Constraint { name: String, oid: Oid },
     /// `(elements) [WHERE predicate]`, over the target's columns, in written order.
     Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr> },
 }
@@ -235,12 +235,17 @@ pub struct BoundInsert {
     /// attnum order; for `DefaultValues` empty).
     pub columns: Vec<i16>,
     pub source: InsertSource,
+    /// Whether the binder wrapped the query source in a column-coercion projection.
+    pub source_coercion: bool,
     pub overriding: Option<Overriding>,
     pub on_conflict: Option<BoundOnConflict>,
     pub returning: Vec<TargetEntry>,
     /// Range entries of the `old` and `new` rows; 0 unless `returning` reads one of them. Never scanned.
     pub old_rt: u32,
     pub new_rt: u32,
+    /// The column list as written, kept only when an entry has a subscript or field selector:
+    /// `source` holds one folded value per column, which the deparser cannot print back.
+    pub written: Option<Box<WrittenInsert>>,
 }
 
 /// A rule command (`binder::rule_ddl`), executed by the catalog writer.
@@ -446,6 +451,9 @@ pub enum AlterTableCmd {
         inheritor_defaults: Vec<(Oid, StoredExpr)>,
         needs_rewrite: bool,
     },
+    /// `cmd` on `table`, a typed table that follows its composite type through ALTER ATTRIBUTE ... TYPE
+    /// ... CASCADE. The other attribute changes need no command of their own.
+    OnTypedTable { table: Oid, cmd: Box<AlterTableCmd> },
     /// `set_column_default(table, column, expr)` (`None` = DROP DEFAULT).
     SetDefault { column: String, expr: Option<StoredExpr> },
     /// `set_not_null`.
@@ -887,6 +895,8 @@ pub enum CopyTarget {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCopy {
+    /// Original DML privileges preserved when a COPY query is rewritten by rules.
+    pub requires: Vec<RulePrivilege>,
     pub direction: CopyDirection,
     pub target: CopyTarget,
     pub endpoint: CopyEndpoint,
@@ -1013,9 +1023,9 @@ pub enum LockMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundLock {
     pub tables: Vec<Oid>,
-    /// Inheritance descendants of the named tables not written `ONLY`: locked like their parent,
-    /// without a privilege check of their own.
-    pub descendants: Vec<Oid>,
+    /// The named tables not written `ONLY`, and the tables the named views read with their children:
+    /// their inheritance descendants are locked like them, without a privilege check of their own.
+    pub recursive: Vec<Oid>,
     pub mode: LockMode,
     pub nowait: bool,
 }
@@ -1430,4 +1440,29 @@ fn drop_kind_word(k: DropKind) -> &'static str {
         DropKind::Aggregate => "AGGREGATE",
         DropKind::Role => "ROLE",
     }
+}
+
+/// The unfolded form of an INSERT with indirected column targets.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenInsert {
+    /// One per column-list entry, in written order.
+    pub targets: Vec<WrittenTarget>,
+    /// One value per target in each `VALUES` row; empty for a query source, whose outputs already
+    /// follow `targets`.
+    pub rows: Vec<Vec<BoundExpr>>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenTarget {
+    pub attnum: i16,
+    pub path: Vec<TargetStep>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetStep {
+    Field(String),
+    Subscript { items: Vec<crate::ir::SubscriptItem>, is_slice: bool },
 }

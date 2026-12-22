@@ -193,7 +193,7 @@ impl VirtualRelation for ForeignView {
                             ("fdwowner", d::oid(w.owner)),
                             ("fdwhandler", d::oid(w.handler)),
                             ("fdwvalidator", d::oid(w.validator)),
-                            ("fdwacl", d::acl_array(w.acl.as_ref(), snap)),
+                            ("fdwacl", d::acl_array(w.acl.as_ref())),
                             ("fdwoptions", options_datum(&w.options)),
                         ])
                     })
@@ -211,7 +211,7 @@ impl VirtualRelation for ForeignView {
                             ("srvfdw", d::oid(s.wrapper)),
                             ("srvtype", d::opt_text(s.server_type.as_deref())),
                             ("srvversion", d::opt_text(s.version.as_deref())),
-                            ("srvacl", d::acl_array(s.acl.as_ref(), snap)),
+                            ("srvacl", d::acl_array(s.acl.as_ref())),
                             ("srvoptions", options_datum(&s.options)),
                         ])
                     })

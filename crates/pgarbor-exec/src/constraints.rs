@@ -205,6 +205,7 @@ mod tests {
             generated: None,
             identity: None,
             missing: None,
+            storage: None,
         }
     }
 

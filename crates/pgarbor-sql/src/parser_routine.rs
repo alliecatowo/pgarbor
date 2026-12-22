@@ -493,6 +493,9 @@ pub fn routine_body(raw: &[TokenWithSpan], src: &SourceMap) -> Result<RoutineBod
     if is_word(first, "RETURN") {
         return Ok(RoutineBody::Return(return_stmt(&toks, None, src)?));
     }
+    if !is_word(first, "BEGIN") {
+        return Err(fail_at_token(first, src));
+    }
     match toks.get(1) {
         Some(t) if is_word(t, "ATOMIC") => {}
         Some(t) => return Err(fail_at_token(t, src)),
@@ -548,7 +551,7 @@ fn at_next(e: PgError, next: Option<&TokenWithSpan>, src: &SourceMap) -> PgError
 
 fn body_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &SourceMap) -> Result<RoutineStmt> {
     let staged = stage_statement(src, stmt, 0, stmt.len()).map_err(|e| at_next(e, next, src))?;
-    Ok(RoutineStmt { is_return: false, parsed: staged.parsed, overriding: staged.overriding, text: staged.text, byte_start: staged.byte_start })
+    Ok(RoutineStmt { is_return: false, parsed: staged.parsed, overriding: staged.overriding, cte_overriding: staged.cte_overriding, text: staged.text, byte_start: staged.byte_start })
 }
 
 /// `RETURN a_expr`: parsed as `SELECT a_expr`, then checked to be nothing more than that.
@@ -570,6 +573,7 @@ fn return_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &Sourc
         is_return: true,
         parsed: Parsed::Ast(Box::new(Statement::Query(query))),
         overriding: None,
+        cte_overriding: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
     })

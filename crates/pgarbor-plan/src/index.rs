@@ -121,13 +121,18 @@ impl Cmp {
     }
 }
 
-/// One conjunct that can be used as an index condition on a column of the scanned relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyIdentity {
+    Column(i16),
+    Expression(usize),
+}
+
+/// One conjunct that can be used as an index condition on a key of the scanned relation.
 #[derive(Clone, Debug)]
 struct QualInfo {
     /// Position of the conjunct in the quals it was taken from.
     pos: usize,
-    /// Attribute number of the key column.
-    attnum: i16,
+    key: KeyIdentity,
     /// Type of the key column.
     key_ty: TypeId,
     /// What the builtin operator classes take the operator for; `None` for any other operator, which
@@ -329,9 +334,8 @@ fn family(oid: Oid) -> Option<Family> {
     }
 }
 
-/// Recognizes a key of the index being matched: `(key id, type)`. A column key's id is its attribute
-/// number; expression key `i` has the id `-(i + 1)`.
-type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(i16, TypeId)> + 'a;
+/// Recognizes a key of the index being matched by column or expression position.
+type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(KeyIdentity, TypeId)> + 'a;
 
 /// `(attnum, type)` when `e` is a plain attribute of this scan (level 0, range-table index `rt`).
 fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
@@ -392,16 +396,16 @@ fn classify(
             let cmp = Cmp::from_op(&o.op.name).filter(|_| op < FIRST_NORMAL_OID);
             let l = &o.args[0];
             let r = &o.args[1];
-            if let Some((attnum, key_ty)) = key_of(l) {
+            if let Some((key, key_ty)) = key_of(l) {
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let icu_collation = if pattern_op { 0 } else { o.op.collation };
                 let collation = explicit_collation(l).or(explicit_collation(r));
-                return Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: false, value: r.clone(), pattern_op, collation, icu_collation });
+                return Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value: r.clone(), pattern_op, collation, icu_collation });
             }
-            if let Some((attnum, key_ty)) = key_of(r) {
+            if let Some((key, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
@@ -409,12 +413,12 @@ fn classify(
                 let icu_collation = if pattern_op { 0 } else { o.op.collation };
                 let collation = explicit_collation(r).or(explicit_collation(l));
                 let cmp = cmp.map(Cmp::commute);
-                return Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: true, value: l.clone(), pattern_op, collation, icu_collation });
+                return Some(QualInfo { pos, key, key_ty, cmp, op, commuted: true, value: l.clone(), pattern_op, collation, icu_collation });
             }
             None
         }
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
-            let (attnum, key_ty) = key_of(&s.left)?;
+            let (key, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
                 ExprKind::Array(arr) => arr.elem_type,
@@ -429,13 +433,13 @@ fn classify(
             let value = s.right.clone();
             let (cmp, op) = (Some(Cmp::AnyEq), s.op.op);
             let icu_collation = s.op.collation;
-            Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation })
+            Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation })
         }
         ExprKind::NullTest(t) if t.is_null && !t.row_semantics => {
-            let (attnum, key_ty) = key_of(&t.arg)?;
+            let (key, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
             let cmp = Some(Cmp::IsNull);
-            Some(QualInfo { pos, attnum, key_ty, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0 })
+            Some(QualInfo { pos, key, key_ty, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0 })
         }
         _ => None,
     }
@@ -443,7 +447,7 @@ fn classify(
 
 /// All classifiable conjuncts of `quals`, keeping their positions.
 fn collect_infos(env: &CatalogEnv, quals: &[BoundExpr], rt: u32, allow_other_rels: bool) -> Vec<QualInfo> {
-    let column = |e: &BoundExpr| scan_column(e, rt);
+    let column = |e: &BoundExpr| scan_column(e, rt).map(|(attnum, ty)| (KeyIdentity::Column(attnum), ty));
     quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &column)).collect()
 }
 
@@ -577,7 +581,7 @@ fn build_match(
     allow_other_rels: bool,
 ) -> Option<IndexMatch> {
     let keys = &idx.key_columns()[..usable.exprs.len()];
-    let ids: Vec<i16> = keys.iter().zip(1i16..).map(|(k, n)| k.column.unwrap_or(-n)).collect();
+    let ids: Vec<KeyIdentity> = keys.iter().enumerate().map(|(i, k)| k.column.map_or(KeyIdentity::Expression(i), KeyIdentity::Column)).collect();
     let mut infos = column_infos.to_vec();
     for (expr, id) in usable.exprs.iter().zip(&ids) {
         let Some(expr) = expr else { continue };
@@ -587,26 +591,27 @@ fn build_match(
         };
         infos.extend(quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)));
     }
-    let column_collation = |attnum: i16| {
+    let column_collation = |key: KeyIdentity| {
+        let KeyIdentity::Column(attnum) = key else { return None };
         let rel = env.snapshot().relation(idx.table)?;
         rel.columns.get(usize::try_from(attnum - 1).ok()?).map(|c| c.collation)
     };
     let infos: Vec<(Cmp, QualInfo)> = infos
         .into_iter()
         .filter_map(|q| {
-            let k = ids.iter().position(|id| *id == q.attnum)?;
-            key_cmp(env, &q, &keys[k], column_collation(q.attnum)).map(|cmp| (cmp, q))
+            let k = ids.iter().position(|id| *id == q.key)?;
+            key_cmp(env, &q, &keys[k], column_collation(q.key)).map(|cmp| (cmp, q))
         })
         .collect();
     let prefix_of = |k: usize| {
-        let attnum = ids[k];
+        let identity = ids[k];
         match &usable.exprs[k] {
             Some(expr) => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
                 let inner = strip_collate(e);
-                (inner == strip_collate(expr)).then_some((attnum, inner.ty))
+                (inner == strip_collate(expr)).then_some((identity, inner.ty))
             }),
             None => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
-                scan_column(e, rt).filter(|(a, _)| *a == attnum)
+                scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == identity)
             }),
         }
     };
@@ -615,10 +620,10 @@ fn build_match(
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for (k, &attnum) in ids.iter().enumerate() {
+    for (k, (&identity, key)) in ids.iter().zip(keys).enumerate() {
         let mut hit: Option<(usize, KeyEq)> = None;
         for (cmp, q) in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match cmp {
@@ -633,8 +638,11 @@ fn build_match(
                     break;
                 }
                 Cmp::AnyEq => {
-                    hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
-                    break;
+                    let family = env.opclass_info(key.opclass)?.family;
+                    if env.family_operators(family).iter().any(|m| m.operator == q.op && m.strategy == 3 && m.purpose == b's') {
+                        hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -657,9 +665,9 @@ fn build_match(
 
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
-    if let Some(&attnum) = ids.get(eq.len()) {
+    if let Some(&identity) = ids.get(eq.len()) {
         for (cmp, q) in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match cmp {
@@ -899,7 +907,10 @@ fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i1
     collect_infos(env, quals, rt, false)
         .into_iter()
         .filter(|q| q.cmp == Some(Cmp::Eq) && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
-        .map(|q| (q.attnum, q.value))
+        .filter_map(|q| match q.key {
+            KeyIdentity::Column(attnum) => Some((attnum, q.value)),
+            KeyIdentity::Expression(_) => None,
+        })
         .collect()
 }
 
@@ -1436,14 +1447,23 @@ mod tests {
         BoundExpr::column(0, 1, attnum, ty)
     }
 
+    #[test]
+    fn expression_key_identity_is_distinct_from_system_attributes() {
+        assert_ne!(KeyIdentity::Expression(0), KeyIdentity::Column(-1));
+        assert!(scan_column(&col(-1, TypeId::of(oids::TID)), 1).is_none());
+    }
+
     fn int4(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)
     }
 
     fn op(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let operator = pgarbor_types::catalog_data::operators_named(name)
+            .find(|o| o.left == l.ty.oid && o.right == r.ty.oid)
+            .expect("builtin comparison in test fixture");
         BoundExpr::new(
             ExprKind::Op(Box::new(OpExpr {
-                op: OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 },
+                op: OpRef { op: operator.oid, proc: operator.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 },
                 args: vec![l, r],
             })),
             TypeId::BOOL,

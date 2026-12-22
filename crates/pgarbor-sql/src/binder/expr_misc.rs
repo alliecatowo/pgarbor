@@ -364,15 +364,11 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     let ident_root = match &**root {
         Expr::Identifier(id) => Some((id, root_pos)),
         Expr::Nested(inner) => match (&**inner, rest.first()) {
-            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => {
+            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_))))
+                if super::expr::is_column_identifier(id) && !super::plhook::hook_active(b.src) => {
                 let pos = b.pos(&**inner);
                 let name = b.ident(id);
-                // A routine parameter or variable of that name is an ordinary value to select from.
-                let is_column = super::scope::names_column(b, &name, pos)?;
-                let is_variable = !super::scope::names_relation(b, &name, pos)?
-                    && super::plhook::resolve_with_hook(b.src, &[], &name, pos, || Ok(None))?
-                        .is_some_and(|v| v.ty.oid != oids::RECORD);
-                (!is_column && !is_variable).then_some((id, pos))
+                (!super::scope::names_column(b, &name, pos)?).then_some((id, pos))
             }
             _ => None,
         },
@@ -462,7 +458,7 @@ fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
 }
 
 /// The composite column that selecting field `field` of a `type_oid` value reads.
-pub(crate) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
+pub(super) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
     let base = registry::base_type(env, type_oid);
     let relid = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID)?;
     Some(ObjectAddress::column(relid, field))
@@ -544,6 +540,7 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         sql_extract: false,
         sql_normalize: false,
         input_collation: 0,
+        packed_arg: false,
     }
 }
 
@@ -849,20 +846,26 @@ pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     }
 }
 
-/// `jsonb[...]` read (PG `jsonbsubs.c`): each position is read with the `->` operator, so the result is
+/// `jsonb[...]` read (PG `jsonbsubs.c`): the positions form one JSONB path, so the result is
 /// always jsonb and a lookup of the wrong kind or out of range is NULL. Slices are rejected. An unknown-typed
-/// subscript is text; any other subscript must coerce implicitly to integer, else implicitly to text.
+/// subscript is text; any other subscript must coerce implicitly to exactly one of integer or text.
 fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
-    let mut acc = cur;
+    let pos = cur.pos;
+    let mut items = Vec::with_capacity(chain.len());
     for access in chain {
         let AccessExpr::Subscript(sub) = access else {
             return Err(PgError::internal("bind_subscripts: non-subscript access in a subscript run"));
         };
         let (key_expr, key_pos) = bind_jsonb_key(b, sub, ec)?;
-        let expr = make_op(b, "->", Some(acc), BoundArg::new(key_expr, key_pos), key_pos)?;
-        acc = BoundArg::new(expr, key_pos);
+        // A textual key is read according to each actual container: a key in an object or an
+        // integer index in an array.
+        let key = coerce::coerce_strict(b, &BoundArg::new(key_expr, key_pos), TypeId::TEXT, CastContext::Explicit, CoercionForm::Implicit)?;
+        items.push(SubscriptItem { lower: Some(key), upper: None });
     }
-    Ok(acc)
+    let jsonb = TypeId::of(oids::JSONB);
+    let array = coerce::coerce_strict(b, &cur, jsonb, CastContext::Implicit, CoercionForm::Implicit)?;
+    let node = SubscriptExpr { array, subscripts: items, is_slice: false };
+    Ok(BoundArg::new(BoundExpr::new(ExprKind::Subscript(Box::new(node)), jsonb), pos))
 }
 
 /// One jsonb subscript as an integer or text expression, with its position.
@@ -885,16 +888,17 @@ fn bind_jsonb_key(b: &mut Binder, sub: &Subscript, ec: ExprCtx) -> Result<(Bound
     } else {
         coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
     };
-    if let Some(expr) = as_int {
-        return Ok((expr, key_pos));
-    }
-    match coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)? {
-        Some(expr) => Ok((expr, key_pos)),
-        None => {
+    let as_text = coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)?;
+    match (as_int, as_text) {
+        (Some(expr), None) | (None, Some(expr)) => Ok((expr, key_pos)),
+        (as_int, as_text) => {
             let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
-            let err = PgError::new(SqlState::DATATYPE_MISMATCH, msg)
-                .with_hint("jsonb subscript must be coercible to either integer or text.");
-            Err(diag::with_position(err, key_pos))
+            let hint = if as_int.is_some() && as_text.is_some() {
+                "jsonb subscript must be coercible to only one type, integer or text."
+            } else {
+                "jsonb subscript must be coercible to either integer or text."
+            };
+            Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_hint(hint), key_pos))
         }
     }
 }

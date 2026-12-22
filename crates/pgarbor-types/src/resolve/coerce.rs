@@ -105,9 +105,19 @@ pub fn can_coerce_type(env: &dyn TypeEnv, inputs: &[Oid], targets: &[Oid], ctx: 
 /// PG `select_common_type` (see module docs).
 // CONTRACT
 pub fn select_common_type(env: &dyn TypeEnv, types: &[Oid], context: &str) -> Result<Oid> {
+    select_common_type_at(env, types, context).map_err(|(_, e)| e)
+}
+
+/// [`select_common_type`], also naming the input the left-to-right scan gave up at, which is where
+/// PostgreSQL points the error cursor.
+pub fn select_common_type_at(
+    env: &dyn TypeEnv,
+    types: &[Oid],
+    context: &str,
+) -> std::result::Result<Oid, (usize, PgError)> {
     let first = match types.first() {
         Some(&t) => t,
-        None => return Err(PgError::internal("select_common_type called with no input types")),
+        None => return Err((0, PgError::internal("select_common_type called with no input types"))),
     };
     // All valid and identical: keep that type (the only way a domain survives).
     if first != oids::UNKNOWN && types.iter().all(|&t| t == first) {
@@ -115,7 +125,7 @@ pub fn select_common_type(env: &dyn TypeEnv, types: &[Oid], context: &str) -> Re
     }
     let mut ptype = base_type(env, first);
     let (mut pcategory, mut pispreferred) = category_preferred(env, ptype);
-    for &raw in &types[1..] {
+    for (i, &raw) in types.iter().enumerate().skip(1) {
         let ntype = base_type(env, raw);
         if ntype == oids::UNKNOWN || ntype == ptype {
             continue;
@@ -126,7 +136,7 @@ pub fn select_common_type(env: &dyn TypeEnv, types: &[Oid], context: &str) -> Re
             pcategory = ncategory;
             pispreferred = nispreferred;
         } else if ncategory != pcategory {
-            return Err(PgError::new(
+            let error = PgError::new(
                 SqlState::DATATYPE_MISMATCH,
                 format!(
                     "{} types {} and {} cannot be matched",
@@ -134,10 +144,11 @@ pub fn select_common_type(env: &dyn TypeEnv, types: &[Oid], context: &str) -> Re
                     display_name(env, ptype),
                     display_name(env, ntype)
                 ),
-            ));
+            );
+            return Err((i, error));
         } else if !pispreferred
-            && can_coerce_type(env, &[ptype], &[ntype], CastContext::Implicit)?
-            && !can_coerce_type(env, &[ntype], &[ptype], CastContext::Implicit)?
+            && can_coerce_type(env, &[ptype], &[ntype], CastContext::Implicit).map_err(|e| (i, e))?
+            && !can_coerce_type(env, &[ntype], &[ptype], CastContext::Implicit).map_err(|e| (i, e))?
         {
             ptype = ntype;
             pcategory = ncategory;
@@ -207,6 +218,15 @@ mod tests {
         assert_eq!(sct(&[oids::INT4, oids::FLOAT4], "COALESCE").unwrap(), oids::FLOAT4);
         assert_eq!(sct(&[oids::INT4, oids::INT8], "CASE").unwrap(), oids::INT8);
         assert_eq!(sct(&[oids::INT4, oids::NUMERIC], "ARRAY").unwrap(), oids::NUMERIC);
+    }
+
+    #[test]
+    fn mismatch_names_the_first_input_that_cannot_match() {
+        let mut types = vec![oids::INT4, oids::UNKNOWN, oids::INT8];
+        types.extend([oids::BOOL, oids::TEXT]);
+        let (at, e) = select_common_type_at(builtin_env(), &types, "COALESCE").unwrap_err();
+        assert_eq!(at, 3);
+        assert_eq!(e.message, "COALESCE types bigint and boolean cannot be matched");
     }
 
     #[test]

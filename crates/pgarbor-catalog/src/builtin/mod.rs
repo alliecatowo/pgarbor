@@ -59,10 +59,6 @@ pub const PLPGSQL_VALIDATOR: Oid = 13646;
 pub const PLPGSQL_HANDLERS: [Oid; 3] = [PLPGSQL_CALL_HANDLER, PLPGSQL_INLINE_HANDLER, PLPGSQL_VALIDATOR];
 /// The preinstalled extension `plpgsql`.
 pub const EXTENSION_PLPGSQL: Oid = 13643;
-/// `fmgr_internal_validator(oid)`, `fmgr_c_validator(oid)`, `fmgr_sql_validator(oid)`.
-pub const INTERNAL_VALIDATOR: Oid = 2246;
-pub const C_VALIDATOR: Oid = 2247;
-pub const SQL_VALIDATOR: Oid = 2248;
 /// PG `FirstUnpinnedObjectId`: initdb creates later objects like any user object.
 pub const FIRST_UNPINNED_OID: Oid = 12000;
 /// Collations.

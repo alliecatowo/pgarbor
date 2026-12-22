@@ -369,11 +369,13 @@ pub fn enforce_generic_type_consistency(
         let code = SqlState::from_code("42P13").unwrap_or(SqlState::INDETERMINATE_DATATYPE);
         return Err(PgError::new(code, "cannot determine result data type").with_detail(detail));
     }
-    if is_polymorphic(ret) {
-        if let Some(p) = declared.iter().position(|d| *d == ret) {
-            if actual.get(p) == Some(&ret) {
-                return Ok((out, ret));
-            }
+    if is_polymorphic(ret) && declared.iter().zip(actual).any(|(&d, &a)| d == ret && a == ret) {
+        let concrete_family_input = declared.iter().zip(actual).any(|(&d, &a)| {
+            is_polymorphic(d) && is_compatible_family(d) == is_compatible_family(ret)
+                && !is_polymorphic(a) && a != oids::UNKNOWN
+        });
+        if !concrete_family_input {
+            return Ok((out, ret));
         }
     }
     Ok((out, substitute(env, &r, ret)?))
@@ -444,6 +446,16 @@ mod tests {
         let (args, ret) = enforce_generic_type_consistency(env, &d, &d, oids::ANYARRAY).unwrap();
         assert_eq!(args, vec![oids::ANYARRAY, oids::ANYELEMENT]);
         assert_eq!(ret, oids::ANYARRAY);
+    }
+
+    #[test]
+    fn concrete_input_resolves_result_despite_passthrough_pseudo_input() {
+        let env = builtin_env();
+        let d = [oids::ANYELEMENT, oids::ANYELEMENT];
+        let a = [oids::ANYELEMENT, oids::INT4];
+        let (args, ret) = enforce_generic_type_consistency(env, &a, &d, oids::ANYELEMENT).unwrap();
+        assert_eq!(args, vec![oids::ANYELEMENT, oids::INT4]);
+        assert_eq!(ret, oids::INT4);
     }
 
     #[test]

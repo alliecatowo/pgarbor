@@ -95,6 +95,7 @@ pub struct Engine {
     pub(crate) options: EngineOptions,
     pub(crate) path: PathBuf,
     pub(crate) locks: LockManager,
+    pub(crate) announcements: crate::announce::Announcements,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
     pub(crate) alloc: IdAllocator,
@@ -122,6 +123,7 @@ impl Engine {
             options,
             path,
             locks: LockManager::new(),
+            announcements: Default::default(),
             sessions: SessionRegistry::new(),
             sequences: SequenceStore::new(),
             alloc: IdAllocator::new(),
@@ -545,6 +547,7 @@ mod tests {
             client_addr: None,
             client_port: None,
             cancel_key_len: 4,
+            internal: false,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

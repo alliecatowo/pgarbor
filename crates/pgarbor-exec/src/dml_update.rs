@@ -18,8 +18,8 @@
 //!      with `latest` as the old image (assignments are re-evaluated against it).
 //! 2. [`build_new_row`]: evaluate the assignments over the input row; apply to a copy of the old image;
 //!    `SetToDefault{attnum}` that survives in an assignment expression is replaced by the evaluated
-//!    column default (`ModifyTarget.meta.columns[attnum-1].default`, NULL if none); then
-//!    [`recompute_generated`] for `spec.generated`.
+//!    column default (`ModifyTarget.meta.columns[attnum-1].default`, NULL if none). Stored
+//!    generated columns are computed once, after the BEFORE ROW triggers.
 //! 3. If the new row is identical to the old row (all slots `not_distinct`) the row is STILL counted and
 //!    written (PG writes a new tuple version); skipping index maintenance is allowed.
 //! 4. [`apply_update`]: `constraints::enforce` -> `rowstore::write_row` (same rowid) ->
@@ -27,7 +27,7 @@
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
 use pgarbor_sql::ir::WcoKind;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{ModifyTarget, UpdateSpec};
@@ -155,17 +155,11 @@ pub fn update_locked(
     old_row: Vec<Datum>,
     change: &str,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
-    let assigned = assigned_attnums(spec);
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
-    let updated = trigger_columns(ex.cx, td.oid, spec);
-    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(&old_row), new_row, &updated)? else {
-        return Ok(None);
-    };
-    let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
-    let stored = store_update(ex, td, rowid, &old_row, new_row, modified, &updated, change)?;
-    Ok(Some((old_row, stored)))
+    let mode = update_lock_mode(ex, td, spec);
+    let assigned = trigger_columns(spec);
+    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, mode)?;
+    Ok(stored.map(|stored| (old_row, stored)))
 }
 
 pub fn build_new_row(
@@ -194,7 +188,6 @@ pub fn build_new_row(
         let value = assignment_value(ex, target, expr, input)?;
         row[idx] = value;
     }
-    recompute_generated(ex, &spec.generated, &mut row)?;
     Ok(row)
 }
 
@@ -208,9 +201,9 @@ pub fn recompute_generated(ex: &mut Executor, generated: &[(i16, BoundExpr)], ro
     Ok(())
 }
 
-/// Low-level in-place update used by ON CONFLICT DO UPDATE and foreign-key actions (`None`: a BEFORE
-/// trigger skipped the row) (module
-/// docs step 4). `modified_cols`: assigned attnums when known (index maintenance hint).
+/// Low-level in-place update used by ON CONFLICT DO UPDATE (`None`: a BEFORE trigger skipped the row)
+/// (module docs step 4). `new_row` needs no stored generated columns. `modified_cols`: the assigned
+/// attnums when known.
 ///
 /// Row counting is NOT done here: the ModifyTable driver counts top-level rows only (PG does not count
 /// cascaded or conflict-action changes in the command's row count for FK actions).
@@ -222,26 +215,43 @@ pub fn apply_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
 ) -> Result<Option<Vec<Datum>>> {
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
-    let updated = updated_columns(modified_cols.unwrap_or_default(), &td.stored_generated, has_trigger);
-    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, &updated)? else {
-        return Ok(None);
-    };
-    let mut new_row = new_row;
-    // A foreign-key action changes columns that generated ones may be computed from.
-    if !has_trigger {
-        crate::triggers::recompute_stored(ex.cx, td, &mut new_row)?;
-    }
-    let generated = td.cols.iter().filter(|c| c.generated.is_some()).map(|c| c.attnum);
-    let with_generated: Option<Vec<i16>> = modified_cols.map(|cols| cols.iter().copied().chain(generated).collect());
-    // A trigger may have changed any column.
-    let hint = if has_trigger { None } else { with_generated.as_deref() };
-    store_update(ex, td, rowid, old_row, new_row, hint, &updated, "updated").map(Some)
+    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", LockMode::ForUpdate)
 }
 
-/// Check and store the new row. `change` names the running command's change in the error for a row its
-/// BEFORE triggers or expressions already wrote ([`rowstore::check_not_self_modified`]).
+/// BEFORE ROW triggers, stored generated columns (computed once, over what the triggers left: PG
+/// `ExecUpdatePrepareSlot`), then [`store_update`].
+#[allow(clippy::too_many_arguments)]
+fn update_in_place(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    old_row: &[Datum],
+    new_row: Vec<Datum>,
+    assigned: Option<&[i16]>,
+    change: &str,
+    mode: LockMode,
+) -> Result<Option<Vec<Datum>>> {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let updated = assigned.unwrap_or_default();
+    let new_row = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated)?;
+    let Some(new_row) = new_row else { return Ok(None) };
+    let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
+    store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change, mode).map(Some)
+}
+
+/// The columns an UPDATE assigning `assigned` may have changed, for index maintenance: those and the
+/// stored generated ones. `None`: any, because a BEFORE trigger may have changed them.
+pub(crate) fn written_columns(cx: &ExecContext, td: &TableDesc, assigned: &[i16]) -> Option<Vec<i16>> {
+    if crate::triggers::has_row_before(cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
+        return None;
+    }
+    Some(assigned.iter().copied().chain(td.stored_generated.iter().map(|(attnum, _)| *attnum)).collect())
+}
+
+/// Check and store the new row. `modified_cols`: see [`written_columns`]. `updated`: the assigned
+/// columns; matching `UPDATE OF` triggers adds the generated ones itself. `change` names the running
+/// command's change in the error for a row its BEFORE triggers or expressions already wrote
+/// ([`rowstore::check_not_self_modified`]). `mode`: the lock the update takes on the row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_update(
     ex: &mut Executor,
@@ -252,6 +262,7 @@ pub(crate) fn store_update(
     modified_cols: Option<&[i16]>,
     updated: &[i16],
     change: &str,
+    mode: LockMode,
 ) -> Result<Vec<Datum>> {
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
@@ -259,7 +270,7 @@ pub(crate) fn store_update(
     }
     constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
-    rowstore::write_row(ex, td, rowid, &new_row)?;
+    rowstore::write_row_locked(ex, td, rowid, &new_row, mode)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &new_row)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
@@ -271,29 +282,10 @@ fn serialization_failure() -> PgError {
     PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
 }
 
-/// The columns `UPDATE OF` triggers are matched against: the assigned ones plus the stored generated
-/// columns the UPDATE recomputes (PG `ExecGetAllUpdatedCols`). Those are the ones computed from an
-/// assigned column, or all of them when the table has a BEFORE UPDATE row trigger (`before_row`),
-/// which may change any column (PG `ExecInitGenerated`).
-pub(crate) fn updated_columns(assigned: &[i16], generated: &[(i16, BoundExpr)], before_row: bool) -> Vec<i16> {
-    let mut out = assigned.to_vec();
-    for (attnum, expr) in generated.iter() {
-        let depends = before_row
-            || expr.any(&mut |e: &BoundExpr| {
-                matches!(&e.kind, ExprKind::InputRef(i) if assigned.iter().any(|a| i64::from(*a) == i64::from(*i) + 1))
-            });
-        if depends && !out.contains(attnum) {
-            out.push(*attnum);
-        }
-    }
-    out
-}
-
-/// [`updated_columns`] of an UPDATE of `relation`.
-pub(crate) fn trigger_columns(cx: &ExecContext, relation: Oid, spec: &UpdateSpec) -> Vec<i16> {
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let assigned: Vec<i16> = spec.assignments.iter().map(|(attnum, _)| *attnum).collect();
-    updated_columns(&assigned, &spec.generated, crate::triggers::has_row_before(cx, relation, event))
+/// The columns the UPDATE assigns, which `UPDATE OF` triggers are matched against (`crate::triggers`
+/// adds the generated columns computed from them).
+pub(crate) fn trigger_columns(spec: &UpdateSpec) -> Vec<i16> {
+    spec.assignments.iter().map(|(attnum, _)| *attnum).collect()
 }
 
 /// Attnums written by the UPDATE: assignments plus stored generated columns (recomputed).
@@ -377,16 +369,6 @@ mod tests {
         assert!(slot(0, 3).is_err());
         assert!(slot(-1, 3).is_err());
         assert!(slot(4, 3).is_err());
-    }
-
-    #[test]
-    fn updated_columns_follow_generated_dependencies() {
-        let generated = vec![
-            (3, BoundExpr::input_ref(0, TypeId::INT4)),
-            (4, BoundExpr::input_ref(1, TypeId::INT4)),
-        ];
-        assert_eq!(updated_columns(&[2], &generated, false), vec![2, 4]);
-        assert_eq!(updated_columns(&[2], &generated, true), vec![2, 3, 4]);
     }
 
     #[test]

@@ -274,7 +274,7 @@ impl<'a> CatalogTxn<'a> {
             self.alter_database_owner(&name, new_owner)?;
         }
 
-        // Statistics objects follow below; casts, transforms and access methods have no owner.
+        // Aggregates belong to their functions; casts and transforms have no owner.
         let owned: Vec<ExtObject> = self
             .data()
             .ext

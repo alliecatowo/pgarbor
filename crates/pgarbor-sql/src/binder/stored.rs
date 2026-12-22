@@ -331,7 +331,7 @@ pub fn reject_regrole_constants(e: &BoundExpr) -> Result<()> {
 /// Dependency list of a bound expression (module docs).
 pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Result<Vec<ObjectAddress>> {
     let mut out: Vec<ObjectAddress> = Vec::new();
-    visit_deps(e, table, &mut out)?;
+    visit_deps(b.env, e, table, &mut out)?;
     e.walk(&mut |node| {
         if let ExprKind::FieldSelect(f) = &node.kind {
             if let Some(dep) = super::expr_misc::field_dependency(b.env, f.arg.ty.oid, f.field) {
@@ -570,7 +570,7 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 
 /// Pre-order visit: the node's own dependencies first, then its children left to right, so the
 /// resulting order is first occurrence.
-fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
+fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
     for op in node_operators(&e.kind).into_iter().filter(|op| user(op.op)) {
         push_dep(out, ObjectAddress::new(ObjClass::Operator, op.op));
@@ -593,15 +593,19 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o).map(|mut dep| {
-            // The table being created names itself: the catalog fills in its OID.
-            if dep.oid == pgarbor_catalog::pending::PENDING_RELATION {
-                dep.oid = pgarbor_catalog::ddl::spec::SELF_REL;
+        // The table being created names itself: the catalog fills in its OID.
+        ExprKind::Const(Datum::Oid(o))
+            if e.ty.oid == pgarbor_types::oids::REGCLASS && *o == pgarbor_catalog::pending::PENDING_RELATION =>
+        {
+            push_dep(out, ObjectAddress::relation(pgarbor_catalog::ddl::spec::SELF_REL));
+        }
+        ExprKind::Const(Datum::Oid(o)) => {
+            if let Some(dep) = reg_constant_dependency(env, e.ty.oid, *o) {
+                push_dep(out, dep);
             }
-            dep
-        })),
+        }
         ExprKind::SubLink(sl) => {
-            for dep in sublink_dependencies(&sl.subquery, table)? {
+            for dep in sublink_dependencies(env, &sl.subquery, table)? {
                 push_dep(out, dep);
             }
         }
@@ -645,7 +649,7 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
     let mut failure = None;
     e.for_each_child(&mut |c| {
         if failure.is_none() {
-            failure = visit_deps(c, table, out).err();
+            failure = visit_deps(env, c, table, out).err();
         }
     });
     failure.map_or(Ok(()), Err)
@@ -674,6 +678,7 @@ mod tests {
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
+                packed_arg: false,
             })),
             TypeId::INT4,
         )
@@ -684,11 +689,25 @@ mod tests {
     }
 
     #[test]
-    fn nextval_default_depends_on_sequence_only() {
-        // nextval('s'::regclass) with the sequence at OID 16400; nextval (1574) is builtin.
-        let e = func(1574, "nextval", vec![seq_oid_const(16400)]);
-        let deps = visit_collect(&e, Some(16500));
-        assert_eq!(deps, vec![ObjectAddress::relation(16400)]);
+    fn nextval_default_depends_on_sequence_only() -> Result<()> {
+        // A real sequence OID is a dependency; nextval (1574) is builtin.
+        use pgarbor_catalog::ddl::spec::CreateSequenceSpec;
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut sequence = None;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            sequence = t.create_sequence(&CreateSequenceSpec {
+                namespace: 2200, name: "s".into(), owner: 10,
+                persistence: pgarbor_catalog::model::Persistence::Permanent,
+                options: Default::default(), owned_by: None, if_not_exists: false,
+            })?;
+            Ok(())
+        })?;
+        let oid = sequence.expect("sequence created");
+        let e = func(1574, "nextval", vec![seq_oid_const(oid)]);
+        let mut deps = Vec::new();
+        visit_deps(&env, &e, Some(16500), &mut deps)?;
+        assert_eq!(deps, vec![ObjectAddress::relation(oid)]);
+        Ok(())
     }
 
     #[test]
@@ -736,7 +755,8 @@ mod tests {
     /// Test-only wrapper that runs the private visitor like `collect_dependencies` does.
     fn visit_collect(e: &BoundExpr, table: Option<Oid>) -> Vec<ObjectAddress> {
         let mut out = Vec::new();
-        visit_deps(e, table, &mut out);
+        let env = test_binder_env().expect("catalog");
+        visit_deps(&env, e, table, &mut out).expect("dependencies");
         out
     }
 

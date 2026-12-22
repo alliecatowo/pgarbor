@@ -150,6 +150,7 @@ fn record_joins_and_sublinks_use_the_comparison_operator() {
             // PostgreSQL splits a written row constructor into one operand per field.
             if sql.contains("WHERE row(") {
                 let error = s.simple_query(&sql).expect_err(&sql);
+                assert_eq!(error.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR, "{sql}");
                 assert_eq!(error.message, "subquery has too few columns", "{sql}");
                 continue;
             }

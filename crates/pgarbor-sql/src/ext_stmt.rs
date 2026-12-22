@@ -194,7 +194,7 @@ pub enum ExtStmt {
     /// `CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler` (`index` for TYPE INDEX).
     CreateAccessMethod { name: Ident, index: bool, handler: ObjectName },
     /// `DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]`.
-    DropAccessMethod { if_exists: bool, name: Ident, cascade: bool },
+    DropAccessMethod { if_exists: bool, names: Vec<Ident>, cascade: bool },
     /// FOREIGN DATA WRAPPER, SERVER and USER MAPPING statements.
     Foreign(ForeignStmt),
     CreateCollation { if_not_exists: bool, name: ObjectName, from: Option<ObjectName>, defs: Vec<DefElem> },

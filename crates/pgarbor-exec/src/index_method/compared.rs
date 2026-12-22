@@ -37,6 +37,7 @@ use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
 use pgarbor_types::compare::try_sort_by;
 use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::txn::LatestRead;
 
 /// One index entry.
 #[derive(Clone, Debug)]
@@ -248,6 +249,16 @@ pub(crate) fn search(ex: &mut Executor, idx: &IndexDesc, bounds: &Bounds<'_>) ->
 /// Whether another row may not have an equal key: NULLs are distinct unless NULLS NOT DISTINCT.
 fn can_conflict(idx: &IndexDesc, keys: &[Datum]) -> bool {
     idx.nulls_not_distinct || !keys.iter().any(Datum::is_null)
+}
+
+/// Take the lock [`find_equal`] needs for `row`, unless that means waiting: then its key.
+pub(crate) fn lock_busy(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option<Vec<u8>>> {
+    if !keys_of(ex, idx, row)?.is_some_and(|k| can_conflict(idx, &k)) {
+        return Ok(None);
+    }
+    let prefix = index_prefix(idx.oid);
+    let read = ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::NoWait)?;
+    Ok(matches!(read, LatestRead::NotAvailable).then(|| prefix.to_vec()))
 }
 
 /// Lock the unique index and look for the entry of a row other than `own` with the key of `row`.

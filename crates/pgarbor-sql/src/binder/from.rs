@@ -488,6 +488,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         return Err(at(e, pos));
     }
     let only = crate::names::is_only_marked(name);
+    if !only {
+        b.inherited.push(rel.oid);
+    }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
@@ -692,8 +695,8 @@ fn bind_function_factor(
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
-    if args.len() > 1 && qn.name == "unnest" {
-        return bind_multi_unnest(b, name, args, with_ordinality, table_alias, alias);
+    if args.len() > 1 && qn.name == "unnest" && qn.schema.is_none() {
+        return bind_multi_unnest(b, args, with_ordinality, table_alias, alias);
     }
 
     let func = Function {
@@ -862,7 +865,6 @@ fn register_table(
 /// per argument. The function scan zips them and pads the shorter ones with NULL.
 fn bind_multi_unnest(
     b: &mut Binder,
-    name: &ObjectName,
     args: Vec<FunctionArg>,
     with_ordinality: bool,
     table_alias: Option<String>,
@@ -871,7 +873,7 @@ fn bind_multi_unnest(
     let mut calls: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for arg in args {
         let func = Function {
-            name: name.clone(),
+            name: builtin_unnest_name(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -1047,19 +1049,17 @@ fn is_marker_name(name: &ObjectName, marker: &str) -> bool {
 fn multi_array_unnest_members(name: &ObjectName, args: &[FunctionArg]) -> Option<Vec<FunctionArg>> {
     let parts = &name.0;
     let last = parts.last()?.as_ident()?;
-    let qualified_ok = match parts.len() {
-        1 => true,
-        2 => parts[0].as_ident().is_some_and(|i| i.value == "pg_catalog"),
-        _ => false,
+    let matches = |id: &Ident, name: &str| {
+        if id.quote_style.is_some() { id.value == name } else { id.value.eq_ignore_ascii_case(name) }
     };
-    if args.len() < 2 || last.value != "unnest" || !qualified_ok {
+    if args.len() < 2 || !matches(last, "unnest") || parts.len() != 1 {
         return None;
     }
     let mut members = Vec::with_capacity(args.len());
     for arg in args {
         let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else { return None };
         let func = Function {
-            name: name.clone(),
+            name: builtin_unnest_name(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -1075,6 +1075,10 @@ fn multi_array_unnest_members(name: &ObjectName, args: &[FunctionArg]) -> Option
         members.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(func))));
     }
     Some(members)
+}
+
+fn builtin_unnest_name() -> ObjectName {
+    ObjectName(vec![ObjectNamePart::Identifier(Ident::new("pg_catalog")), ObjectNamePart::Identifier(Ident::new("unnest"))])
 }
 
 /// One member of `ROWS FROM (..)`: the call and its optional column definition list (the parser wraps a
@@ -1309,11 +1313,16 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     let Some(catalogs) = b.env.branch_catalogs() else {
         return Err(PgError::unimplemented("feat-sql", "reading other branches without a database"));
     };
-    let other = catalogs.env(&branch)?;
+    let (branch_id, other) = catalogs.env(&branch)?;
     let rel = resolve_on_branch(b.env, &other, &branch, &table)?;
     if fc.func == TABLE_AT_OID {
-        let Some(mut shape) = fc.args.get(1).cloned() else { return Ok(None) };
-        shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(&rel)));
+        let Some(table_arg) = fc.args.get_mut(1) else { return Ok(None) };
+        let schema = other.snapshot().namespace(rel.namespace).ok_or_else(|| PgError::internal("namespace of branch relation not found"))?;
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let qualified = format!("{}.{}", quote(&schema.name), quote(&rel.name));
+        let mut shape = table_arg.clone();
+        table_arg.kind = ExprKind::Const(pgarbor_types::Datum::Text(qualified));
+        shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(branch_id, &rel)));
         fc.args.push(shape);
         fc.func = TABLE_AT_SHAPED_OID;
     }

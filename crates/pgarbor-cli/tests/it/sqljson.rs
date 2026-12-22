@@ -47,6 +47,7 @@ fn empty_array_fallback_becomes_a_sql_array() {
     );
 }
 
+
 #[test]
 fn constructor_edge_forms_bind_and_survive_reopening() {
     let c = Cli::new();

@@ -59,8 +59,26 @@ pub fn open_srf_desc(
     }
 
     if call.func >= crate::plfunc::FIRST_USER_OID {
+        let f = crate::plfunc::lookup(&*ex.cx, call.func)?;
+        crate::perm::require_function_privilege(&ex.cx.se, &f)?;
+        if f.language == crate::plfunc::LANG_INTERNAL && f.retset {
+            if f.strict && args.iter().any(Datum::is_null) {
+                return Ok(values_iter(Vec::new()));
+            }
+            let _guard = crate::plfunc::DepthGuard::enter()?;
+            ex.cx.check_interrupts()?;
+            return crate::plfunc::with_function_context(&mut *ex.cx, &f, |cx| {
+                let caller_view = cx.stmt.view.clone();
+                if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
+                    cx.stmt.view = None;
+                }
+                let iter = crate::internal_fn::open_set(&*cx, &f, &args, &arg_types, result_type);
+                cx.stmt.view = caller_view;
+                iter
+            });
+        }
         ex.cx.stmt.record_desc = record_desc.map(<[(String, TypeId)]>::to_vec);
-        let out = crate::plfunc::call_user_function(&mut *ex.cx, call.func, args, arg_types, result_type, call.retset);
+        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false);
         // Not every language reads it, and it must not reach a later call.
         ex.cx.stmt.record_desc = None;
         return Ok(values_iter(out?.into_set()));
@@ -98,6 +116,13 @@ pub fn open_srf_desc(
             if session_fns::handles(proc) {
                 let vals = session_fns::call_set(ex, proc, &args)?;
                 return Ok(values_iter(vals));
+            }
+            // Another branch's table is read as it is pulled, not collected like the other calls.
+            if proc.name == "pgarbor_table_at" {
+                let cx: &ExecContext = &*ex.cx;
+                let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);
+                let cctx = CatalogCallCtx { env: &cx.se.env, session: &sess, io_config: &cx.se.io };
+                return sysfuncs::session_fns::open_table_at(&cctx, &args);
             }
             if sysfuncs::handles(proc) {
                 let cx: &ExecContext = &*ex.cx;
@@ -208,6 +233,7 @@ mod tests {
             sql_extract: false,
             sql_normalize: false,
             input_collation: 0,
+            packed_arg: false,
         }
     }
 

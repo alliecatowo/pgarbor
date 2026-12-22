@@ -60,22 +60,35 @@ impl<'a> CatalogTxn<'a> {
         ))
     }
 
-    /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]. Built-in methods cannot be dropped.
-    pub fn drop_access_method(&mut self, if_exists: bool, name: &str, cascade: bool) -> Result<()> {
-        if let Some(a) = self.snapshot()?.user_access_method_by_name(name) {
-            let addr = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
-            return self.drop_objects(&[addr], if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict });
+    /// DROP ACCESS METHOD [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
+    pub fn drop_access_methods(&mut self, if_exists: bool, names: &[String], cascade: bool) -> Result<()> {
+        let snap = self.snapshot()?;
+        let mut targets = Vec::new();
+        for name in names {
+            let user = snap.user_access_method_by_name(name);
+            let builtin = builtin::ACCESS_METHODS.iter().any(|a| a.name == name);
+            if (user.is_some() || builtin) && !self.current_is_superuser_ext()? {
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
+            }
+            if let Some(a) = user {
+                let addr = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
+            } else if builtin {
+                return Err(PgError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!("cannot drop access method {name} because it is required by the database system"),
+                ));
+            } else if if_exists {
+                self.notice(PgError::notice(format!("access method \"{name}\" does not exist, skipping")));
+            } else {
+                return Err(errors::access_method_does_not_exist(name));
+            }
         }
-        if builtin::ACCESS_METHODS.iter().any(|a| a.name == name) {
-            return Err(PgError::new(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop access method {name} because it is required by the database system"),
-            ));
+        if !targets.is_empty() {
+            self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })?;
         }
-        if if_exists {
-            self.notice(PgError::notice(format!("access method \"{name}\" does not exist, skipping")));
-            return Ok(());
-        }
-        Err(errors::access_method_does_not_exist(name))
+        Ok(())
     }
 }

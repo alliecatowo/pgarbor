@@ -145,14 +145,15 @@ pub fn catalog_object_word(name: &str) -> &'static str {
 }
 
 /// Whether `role` may `SELECT` the built-in relation `name` without an explicit `GRANT`: the whole
-/// relation (`column` is `None`) or one column of it.
+/// relation (`column` is `None`) or one column of it. `pg_read_all_data` covers all of them.
 pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: Option<&str>) -> Result<bool> {
     const PG_READ_ALL_STATS: Oid = 3375;
     if name == "pg_subscription" {
-        return Ok(column.is_some_and(|c| c != "subconninfo"));
+        return Ok(column.is_some_and(|c| c != "subconninfo") || graph.has_privs_of_role(role, PG_READ_ALL_DATA)?);
     }
     match RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name) {
         None => Ok(true),
+        Some(_) if graph.has_privs_of_role(role, PG_READ_ALL_DATA)? => Ok(true),
         Some(&(_, _, stats)) => Ok(stats && graph.has_privs_of_role(role, PG_READ_ALL_STATS)?),
     }
 }
@@ -729,10 +730,6 @@ impl RoleGraph {
     }
 }
 
-/// PG `aclmask`: privileges (subset of `mask`) `role` holds on an object with the given effective
-/// ACL and owner (module docs: PUBLIC + role + inherited roles + ownership + superuser). With
-/// `with_grant_option` only bits held WITH GRANT OPTION count (owner/superuser: all).
-///
 /// Members of `pg_read_all_data` and `pg_write_all_data` hold `USAGE` on every schema.
 pub fn data_role_uses_schemas(graph: &RoleGraph, role: Oid) -> Result<bool> {
     Ok(graph.has_privs_of_role(role, PG_READ_ALL_DATA)? || graph.has_privs_of_role(role, PG_WRITE_ALL_DATA)?)
@@ -742,6 +739,10 @@ const PG_READ_ALL_DATA: Oid = 6181;
 const PG_WRITE_ALL_DATA: Oid = 6182;
 const PG_MAINTAIN: Oid = 6337;
 
+/// PG `aclmask`: privileges (subset of `mask`) `role` holds on an object with the given effective
+/// ACL and owner (module docs: PUBLIC + role + inherited roles + ownership + superuser). With
+/// `with_grant_option` only bits held WITH GRANT OPTION count (owner/superuser: all).
+///
 /// Like PG, ownership implies only the grant options; ordinary privileges of the owner come from
 /// the ACL itself (the effective ACL contains the owner's default items), so an owner who revoked
 /// their own privileges really lost them. Superusers hold everything.

@@ -23,7 +23,7 @@
 //!   deferred.
 //! * `RESTRICT`: the same without looking for a new row with the old key.
 //! * `CASCADE` delete: every referencing row goes through `dml_delete::apply_delete`; `CASCADE` update:
-//!   its FK columns get the new referenced values through `dml_update::apply_update`. The events those
+//!   its FK columns get the new referenced values through `dml_inherit::update_or_move` (a row may change partitions). The events those
 //!   changes cause join the queue being fired, so a chain of any length needs no recursion.
 //! * `SET NULL` / `SET DEFAULT`: update the FK columns (`delete_set_columns` if non-empty for ON
 //!   DELETE) of each referencing row to NULL / the column default; a NOT NULL FK column then fails with
@@ -37,7 +37,7 @@
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
+use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -49,7 +49,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
 use crate::dml_delete::apply_delete;
-use crate::dml_update::apply_update;
+use crate::dml_inherit::update_or_move;
 use crate::error::{fk_missing_parent, fk_still_referenced, key_description, row_lock_not_available};
 use crate::eval::eval;
 use crate::index_key::{entry_rowid, index_prefix};
@@ -68,7 +68,7 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
-        if !triggers_fire(ex, fk.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+        if !triggers_fire(ex, fk.oid, td.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
             continue;
         }
         if let Some(old) = old {
@@ -88,7 +88,7 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
         if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
             continue;
         }
-        if !triggers_fire(ex, fk.oid, false) {
+        if !triggers_fire(ex, fk.oid, td.oid, false) {
             continue;
         }
         let old_key = key_vals(old, &fk.ref_cols)?;
@@ -105,36 +105,101 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
     Ok(())
 }
 
-/// A cross-partition UPDATE of a row referenced through `root` is an UPDATE of `root` to its foreign
-/// keys (PG `ExecCrossPartitionUpdateForeignKey`): replace the delete actions that moving the row out
-/// of its partition queued (from event `since` on) for the keys cloned from `root`'s. `old` and `new`
-/// are in `root`'s layout.
-pub fn requeue_moved_row(ex: &mut Executor, root: &TableDesc, since: usize, old: &[Datum], new: &[Datum]) -> Result<()> {
-    let snapshot = ex.cx.se.env.snapshot();
-    let cloned_from_root = |mut fk: Oid| {
-        while fk != 0 {
-            if root.fks_in.iter().any(|f| f.oid == fk) {
-                return true;
-            }
-            fk = snapshot.constraint(fk).map_or(0, |c| c.parent);
+/// An UPDATE moving a row between partitions deletes it from `source` and inserts it elsewhere, but
+/// to the keys referencing the statement's table `td` it is one UPDATE (PG `ExecDelete` skips their
+/// triggers). Drop the ON DELETE actions the delete queued since `start` for those keys;
+/// [`queue_moved_actions`] queues the UPDATE. A key declared on `source` itself still sees a DELETE.
+pub(crate) fn drop_moved_actions(ex: &mut Executor, td: Oid, source: Oid, start: usize) {
+    let snap = ex.cx.se.env.snapshot().clone();
+    let mut top = snap.partition_ancestors(td);
+    top.push(td);
+    for event in ex.cx.stmt.after.split_off(start) {
+        match event {
+            AfterEvent::FkAction { fk, table, new_key: None, .. }
+                if table == source
+                    && snap.constraint(fk).and_then(|c| c.fk.as_ref()).is_some_and(|f| top.contains(&f.ref_table)) => {}
+            other => ex.cx.stmt.after.push(other),
         }
-        false
-    };
-    let queued = ex.cx.stmt.after.split_off(since.min(ex.cx.stmt.after.len()));
-    let kept: Vec<AfterEvent> = queued
-        .into_iter()
-        .filter(|e| !matches!(e, AfterEvent::FkAction { fk, new_key: None, .. } if cloned_from_root(*fk)))
-        .collect();
-    ex.cx.stmt.after.extend(kept);
-    queue_referenced(ex, root, old, Some(new))
+    }
+}
+
+/// Once the moved row is stored in `dest`: queue the ON UPDATE actions of the keys referencing the
+/// statement's table `td` that changed (PG `ExecCrossPartitionUpdateForeignKey`, which refuses a key
+/// declared between `source` and `td`). `td`'s triggers decide which fire, not those of the partitions.
+pub(crate) fn queue_moved_actions(
+    ex: &mut Executor,
+    td: &TableDesc,
+    source: &TableDesc,
+    dest: &TableDesc,
+    old: &[Datum],
+    new: &[Datum],
+) -> Result<()> {
+    let snap = ex.cx.se.env.snapshot().clone();
+    for ancestor in snap.partition_ancestors(source.oid) {
+        if ancestor == td.oid {
+            break;
+        }
+        let referenced = snap
+            .foreign_keys_referencing(ancestor)
+            .into_iter()
+            .any(|c| c.kind == ConstraintKind::ForeignKey && c.enforced);
+        if referenced {
+            let name = snap.relation(ancestor).map(|r| r.name.clone()).unwrap_or_default();
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+            )
+            .with_detail(format!(
+                "A foreign key points to ancestor \"{name}\" but not the root ancestor \"{}\".",
+                td.name
+            ))
+            .with_hint(format!("Consider defining the foreign key on table \"{}\".", td.name)));
+        }
+    }
+    for (i, fk) in td.fks_in.iter().enumerate() {
+        let fk = fk.oid;
+        if td.fks_in.iter().take(i).any(|f| f.oid == fk) || !triggers_fire(ex, fk, td.oid, false) {
+            continue;
+        }
+        let columns = |table: &TableDesc| {
+            let found = table.fks_in.iter().find(|f| f.oid == fk).map(|f| f.ref_cols.clone());
+            found.ok_or_else(|| PgError::internal("foreign key is missing from the referenced partition"))
+        };
+        let from = columns(source)?;
+        let old_key = key_vals(old, &from)?;
+        if old_key.iter().any(Datum::is_null) {
+            continue;
+        }
+        let new_key = key_vals(new, &columns(dest)?)?;
+        // The partitions may order their columns differently: compare in the source's layout.
+        let mut moved = old.to_vec();
+        for (a, v) in from.iter().zip(&new_key) {
+            set_col(&mut moved, *a, v.clone())?;
+        }
+        if cols_changed(&ex.cx.se.env, source, &from, old, &moved)? {
+            // On the declared table, whose names PostgreSQL reports for the update.
+            let declared = snap.constraint(fk).and_then(|c| c.fk.as_ref()).map(|f| f.ref_table);
+            let table = declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+            ex.cx.stmt.after.push(AfterEvent::FkAction { fk, table, old_key, new_key: Some(new_key) });
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ALTER TABLE .. DISABLE TRIGGER` or `session_replication_role` leaves the key's triggers
-/// on the referencing (`check`) or referenced side switched on.
-fn triggers_fire(ex: &Executor, fk: Oid, check: bool) -> bool {
+/// on `table`, which stores the changed row, switched on: those of the referencing (`check`) or the
+/// referenced side. A partition has triggers of its own.
+fn triggers_fire(ex: &Executor, fk: Oid, table: Oid, check: bool) -> bool {
     let replica = ex.cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
-    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref());
-    found.is_none_or(|f| if check { f.check_triggers } else { f.action_triggers }.fires(replica))
+    let Some(c) = ex.cx.se.env.snapshot().constraint(fk) else { return true };
+    c.fk.as_ref().is_none_or(|f| {
+        let (declared, mode, partitions) = if check {
+            (c.table, f.check_triggers, &f.partition_check_triggers)
+        } else {
+            (f.ref_table, f.action_triggers, &f.partition_action_triggers)
+        };
+        if table == declared { mode } else { partitions.get(&table).copied().unwrap_or_default() }.fires(replica)
+    })
 }
 
 /// Fire an [`AfterEvent::FkCheck`]: row `rowid` of the referencing table, if it still exists, must
@@ -167,7 +232,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     let result = crate::plpgsql::at_trigger_depth(|| {
         // PG runs the action as one statement on the table that declares the key, so that table's
         // statement triggers fire, whether or not a row matches.
-        let statement = action_statement(ex, fk, new_key.is_some());
+        let statement = action_statement(ex, fk, new_key.is_some())?;
         if let Some((declared, event, updated)) = &statement {
             ex.rt.versions.next_command();
             ex.output_command()?;
@@ -184,21 +249,6 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     });
     ex.cx.stmt.wco = outer_wco;
     result
-}
-
-/// The table, event and assigned columns of the statement PG runs for the referential action of `fk`;
-/// `None` when the action only checks.
-fn action_statement(ex: &Executor, fk: Oid, on_update: bool) -> Option<(Oid, TriggerEvent, Vec<i16>)> {
-    let constraint = ex.cx.se.env.snapshot().constraint(fk)?;
-    let spec = constraint.fk.as_ref()?;
-    match if on_update { spec.on_update } else { spec.on_delete } {
-        FkAction::NoAction | FkAction::Restrict => None,
-        FkAction::Cascade if !on_update => Some((constraint.table, TriggerEvent::Delete, Vec::new())),
-        _ if !on_update && !spec.delete_set_columns.is_empty() => {
-            Some((constraint.table, TriggerEvent::Update, spec.delete_set_columns.clone()))
-        }
-        _ => Some((constraint.table, TriggerEvent::Update, constraint.columns.clone())),
-    }
 }
 
 /// Run `body` as the owner of `table`, as PG runs referential actions.
@@ -218,14 +268,20 @@ fn as_owner(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> R
     crate::plfunc::as_user(&mut *ex.cx, owner, |cx| body(&mut Executor::new(rt, cx)))
 }
 
-/// Keep a referencing row's change for the transition tables of the table that declares `fk`.
-fn record_change(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, event: TriggerEvent, old: &[Datum], new: Option<&[Datum]>) -> Result<()> {
-    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map_or(fk_td.oid, |c| c.table);
-    let root = table_desc(&*ex.cx, declared)?;
-    let old = crate::partition::convert_row(fk_td, &root, old);
-    let new = new.map(|row| crate::partition::convert_row(fk_td, &root, row));
-    crate::triggers::record_change(ex.cx, &root, event, Some(&old), new.as_deref());
-    Ok(())
+/// The table, kind and assigned columns of the statement a referential action runs; `None` for
+/// `NO ACTION` and `RESTRICT`, which only read.
+fn action_statement(ex: &Executor, fk: Oid, update: bool) -> Result<Option<(Oid, TriggerEvent, Vec<i16>)>> {
+    let snap = ex.cx.se.env.snapshot();
+    let found = snap.constraint(fk).and_then(|c| c.fk.as_ref().map(|f| (c, f)));
+    let (c, f) = found.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    Ok(match if update { f.on_update } else { f.on_delete } {
+        FkAction::NoAction | FkAction::Restrict => None,
+        FkAction::Cascade if !update => Some((c.table, TriggerEvent::Delete, Vec::new())),
+        FkAction::SetNull | FkAction::SetDefault if !update && !f.delete_set_columns.is_empty() => {
+            Some((c.table, TriggerEvent::Update, f.delete_set_columns.clone()))
+        }
+        _ => Some((c.table, TriggerEvent::Update, c.columns.clone())),
+    })
 }
 
 fn fire_action_on(
@@ -248,9 +304,9 @@ fn fire_action_on(
                 Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
             }
         }
-        FkAction::Cascade | FkAction::SetNull => change_as_owner(ex, fk_td, fk, action, old_key, new_key),
+        FkAction::Cascade | FkAction::SetNull => change_referencing(ex, fk_td, fk, action, old_key, new_key),
         FkAction::SetDefault => {
-            change_as_owner(ex, fk_td, fk, action, old_key, new_key)?;
+            change_referencing(ex, fk_td, fk, action, old_key, new_key)?;
             check_parent_gone(ex, fk_td, fk, old_key)
         }
     }
@@ -698,50 +754,35 @@ fn lock_matching(
 // Parent side
 // ---------------------------------------------------------------------------------------------
 
-/// The default value of column `attnum` of the FK table, evaluated for `row` (NULL when none).
-fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datum]) -> Result<Datum> {
+/// SET DEFAULT's value for column `attnum` of the partition or table `fk_td`. It is the default of the
+/// same-named column of `declared`, which PG's action statement targets: a partition's own default
+/// does not apply (NULL when there is none).
+fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, attnum: i16) -> Result<Datum> {
+    let missing = || PgError::internal("referential action column is missing from the table");
+    let name = &fk_td.cols.iter().find(|c| c.attnum == attnum).ok_or_else(missing)?.name;
+    let attnum = declared.cols.iter().find(|c| c.name == *name).ok_or_else(missing)?.attnum;
     let default: Option<StoredExpr> = ex
         .cx
         .se
         .env
         .snapshot()
-        .relation(fk_td.oid)
+        .relation(declared.oid)
         .and_then(|rel| rel.columns.iter().find(|c| c.attnum == attnum))
         .and_then(|c| c.default.as_ref())
         .map(|d| d.expr.clone());
     let Some(stored) = default else {
         return Ok(Datum::Null);
     };
-    let bound = bind_stored_text(&ex.cx.se, &stored, fk_td.oid)?;
+    let bound = bind_stored_text(&ex.cx.se, &stored, declared.oid)?;
     let expr = columns_to_input_refs(bound)?;
-    let value = eval(ex, &expr, row)?;
-    let col_ty = col_type(fk_td, attnum)?;
+    let value = eval(ex, &expr, &[])?;
+    let col_ty = col_type(declared, attnum)?;
     cast_value(ex, &value, expr.ty, col_ty)
 }
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
-/// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
-/// [`change_referencing`] as the owner of the referencing table (PG `ri_PerformCheck`), so the
-/// triggers, defaults and queued events of the changed rows see that role.
-fn change_as_owner(
-    ex: &mut Executor,
-    fk_td: &TableDesc,
-    fk: &FkDesc,
-    action: FkAction,
-    old_key: &[Datum],
-    new_key: Option<&[Datum]>,
-) -> Result<()> {
-    let user = ex.cx.se.env.current_user();
-    let owner = ex.cx.se.env.snapshot().relation(fk_td.oid).map_or(user, |r| r.owner);
-    if owner == user {
-        return change_referencing(ex, fk_td, fk, action, old_key, new_key);
-    }
-    let rt = &mut *ex.rt;
-    crate::plfunc::as_user(ex.cx, owner, |cx| {
-        change_referencing(&mut Executor::new(rt, cx), fk_td, fk, action, old_key, new_key)
-    })
-}
-
+/// change as a statement of its own on the table that declares the key, as that table's owner
+/// (`ri_PerformCheck`): an update through a partitioned table can move a row to another partition.
 fn change_referencing(
     ex: &mut Executor,
     fk_td: &TableDesc,
@@ -750,6 +791,8 @@ fn change_referencing(
     old_key: &[Datum],
     new_key: Option<&[Datum]>,
 ) -> Result<()> {
+    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
+    let declared = table_desc(&*ex.cx, declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?)?;
     let snapshot = ex.cx.se.env.snapshot();
     // Its BEFORE triggers may write the rows it is about to change.
     let has_triggers = snapshot
@@ -757,13 +800,15 @@ fn change_referencing(
         .any(|t| t.row && t.timing == pgarbor_catalog::model::TriggerTiming::Before);
     let view = if has_triggers { ex.cx.txn.open_read_view() } else { None };
     let caller_view = std::mem::replace(&mut ex.cx.stmt.view, view);
-    let out = as_owner(ex, fk_td.oid, |ex| change_referencing_rows(ex, fk_td, fk, action, old_key, new_key));
+    let out = as_owner(ex, declared.oid, |ex| change_referencing_rows(ex, &declared, fk_td, fk, action, old_key, new_key));
     ex.cx.stmt.view = caller_view;
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn change_referencing_rows(
     ex: &mut Executor,
+    declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
@@ -785,10 +830,10 @@ fn change_referencing_rows(
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
         let new_vals = new_fk_vals.as_deref();
-        if let Err(e) = change_referencing_row(ex, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
+        if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
             // PG runs these actions as SPI statements, so an error of the referencing row's constraints
             // or triggers is reported with the statement as its CONTEXT (`ri_triggers.c`).
-            let sql = referencing_action_sql(fk_td, fk, action, &set_cols, new_vals.is_some())?;
+            let sql = referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_vals.is_some())?;
             return Err(e.with_context_line(sql));
         }
     }
@@ -799,6 +844,7 @@ fn change_referencing_rows(
 #[allow(clippy::too_many_arguments)]
 fn change_referencing_row(
     ex: &mut Executor,
+    declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
@@ -816,7 +862,8 @@ fn change_referencing_row(
     let changed = match (action, new_fk_vals) {
         (FkAction::Cascade, None) => {
             if apply_delete(ex, fk_td, rowid, &img, "deleted")? {
-                record_change(ex, fk_td, fk, TriggerEvent::Delete, &img, None)?;
+                let old = crate::partition::convert_row(fk_td, declared, &img);
+                crate::triggers::record_change(ex.cx, declared, TriggerEvent::Delete, Some(&old), None);
             }
             return Ok(());
         }
@@ -831,7 +878,7 @@ fn change_referencing_row(
                 let v = if action == FkAction::SetNull {
                     Datum::Null
                 } else {
-                    column_default(ex, fk_td, *a, &img)?
+                    column_default(ex, declared, fk_td, *a)?
                 };
                 set_col(&mut row, *a, v)?;
             }
@@ -841,8 +888,10 @@ fn change_referencing_row(
             return Err(PgError::internal("unexpected referential action in cascade"));
         }
     };
-    if let Some(stored) = apply_update(ex, fk_td, rowid, &img, row, Some(changed))? {
-        record_change(ex, fk_td, fk, TriggerEvent::Update, &img, Some(&stored))?;
+    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed)? {
+        let old = crate::partition::convert_row(fk_td, declared, &img);
+        let new = crate::partition::convert_row(moved_to.as_deref().unwrap_or(fk_td), declared, &stored);
+        crate::triggers::record_change(ex.cx, declared, TriggerEvent::Update, Some(&old), Some(&new));
     }
     Ok(())
 }
@@ -851,6 +900,7 @@ fn change_referencing_row(
 /// SET DEFAULT / ON UPDATE CASCADE (`$1..$n` bind the new key for the update form), and the
 /// quoting always double-quotes names as `ri_triggers.c` does.
 fn referencing_action_sql(
+    declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
@@ -889,9 +939,11 @@ fn referencing_action_sql(
         wheres.push(format!("${} OPERATOR(pg_catalog.=) {}", where_base + i + 1, col_name(*a)?));
     }
     let table = format!("{}.{}", q(&fk.fk_schema), q(&fk.fk_table_name));
+    // `ri_triggers.c` leaves out ONLY for a partitioned referencing table.
+    let only = if declared.kind == RelKind::PartitionedTable { "" } else { "ONLY " };
     let head = match action {
-        FkAction::Cascade if !cascade_update => format!("DELETE FROM ONLY {table}"),
-        _ => format!("UPDATE ONLY {table} SET {}", sets.join(", ")),
+        FkAction::Cascade if !cascade_update => format!("DELETE FROM {only}{table}"),
+        _ => format!("UPDATE {only}{table} SET {}", sets.join(", ")),
     };
     Ok(format!("SQL statement \"{head} WHERE {}\"", wheres.join(" AND ")))
 }

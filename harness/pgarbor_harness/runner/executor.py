@@ -72,11 +72,19 @@ class _Run:
         self.stale: set[str] = set()   # sessions to reconnect lazily
         self.stopped = False
 
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def budget(self) -> float:
+        """Time the next operation may take: the step limit within what is left of the case."""
+        return min(self.step_timeout_s, self.remaining())
+
     def get(self, name: str) -> Any:
         s = self.sessions.get(name)
         if s is None:
-            s = session_mod.Session(self.env.endpoint, name, self.step_timeout_s)
+            s = session_mod.Session(self.env.endpoint, name, self.budget())
             self.sessions[name] = s
+        s.step_timeout_s = self.budget()  # bounds connect and reconnect
         if name not in self.connected:
             s.connect()
             self.connected.add(name)
@@ -84,6 +92,7 @@ class _Run:
         elif name in self.stale:
             s.reconnect()
             self.stale.discard(name)
+        s.step_timeout_s = self.budget()  # connecting used part of it
         return s
 
     def close_all(self) -> None:
@@ -166,6 +175,9 @@ def _run_setup(run: _Run, transcript: Transcript) -> None:
             run.stopped = True   # no point running steps without a completed setup
     except Exception as e:  # noqa: BLE001
         obs.harness_error = f"{type(e).__name__}: {e}"
+        run.stopped = True
+    if not run.stopped and time.monotonic() > run.deadline:
+        obs.timed_out = True
         run.stopped = True
     obs.elapsed_ms = int((time.monotonic() - t0) * 1000)
     # setup must hold no locks/snapshots
@@ -276,7 +288,7 @@ def _dispatch_sync(sess: Any, step: Step) -> StepOutput:
 def _do_async(run: _Run, step: Step, obs: StepObservation) -> None:
     sess = run.get(step.session)
     sess.start(step.kind, step.payload)
-    done = sess.poll_done(config.BLOCK_SETTLE_S)
+    done = sess.poll_done(min(config.BLOCK_SETTLE_S, run.remaining()))
     obs.results = []
     obs.txn_status = "A"
     obs.blocked_observed = not done
@@ -285,8 +297,9 @@ def _do_async(run: _Run, step: Step, obs: StepObservation) -> None:
 def _do_reconnect(run: _Run, step: Step, obs: StepObservation) -> None:
     sess = run.sessions.get(step.session)
     if sess is None:
-        sess = session_mod.Session(run.env.endpoint, step.session, run.step_timeout_s)
+        sess = session_mod.Session(run.env.endpoint, step.session, run.budget())
         run.sessions[step.session] = sess
+    sess.step_timeout_s = run.budget()
     sess.reconnect()
     run.connected.add(step.session)
     run.stale.discard(step.session)
@@ -309,6 +322,7 @@ def _do_restart(run: _Run, step: Step, obs: StepObservation) -> None:
     for name, sess in run.sessions.items():
         if name in run.connected:
             try:
+                sess.step_timeout_s = run.budget()
                 sess.reconnect()
                 run.stale.discard(name)
             except ConnectionError:

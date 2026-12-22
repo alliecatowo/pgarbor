@@ -103,9 +103,16 @@ fn long_operator_chains_do_not_overflow_the_stack() {
 }
 
 #[test]
+fn wide_independent_index_expressions_are_not_a_deep_operator_chain() {
+    let path = format!("$[{}]", vec!["0+0"; 16_001].join(","));
+    assert!(parse(&path).is_ok());
+}
+
+#[test]
 fn radix_literals_are_arbitrary_precision() {
     assert_eq!(run("1", "0x100000000000000000000000000000000").unwrap(), ["340282366920938463463374607431768211456"]);
 }
+
 
 #[test]
 fn lax_existence_checks_stop_at_the_first_item() {

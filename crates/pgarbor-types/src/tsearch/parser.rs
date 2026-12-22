@@ -1,5 +1,9 @@
 //! The `default` text search parser: splits text into typed tokens the way PostgreSQL's does.
 
+use std::cell::Cell;
+
+use crate::tslex::parser::{is_alpha, is_mark, is_url_char};
+
 pub const ASCIIWORD: u8 = 1;
 pub const WORD: u8 = 2;
 pub const NUMWORD: u8 = 3;
@@ -57,53 +61,62 @@ pub struct Token<'a> {
     pub text: &'a str,
 }
 
-/// PostgreSQL counts non-ASCII decimal digits as letters: they join words but do not make a
-/// word a `numword`. First code point of each run of ten (Unicode `Nd`).
-const DIGIT_BLOCKS: &[u32] = &[
-    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
-    0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90, 0x1B50, 0x1BB0,
-    0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
-];
-
-/// Combining marks and zero-width characters, which stay inside a word.
-const ZERO_WIDTH: &[(u32, u32)] = &[
-    (0x0300, 0x036F),
-    (0x0483, 0x0489),
-    (0x0591, 0x05C7),
-    (0x0610, 0x061A),
-    (0x064B, 0x065F),
-    (0x0900, 0x0903),
-    (0x093A, 0x094F),
-    (0x0951, 0x0957),
-    (0x200B, 0x200F),
-    (0x20D0, 0x20FF),
-    (0xFE00, 0xFE0F),
-    (0xFE20, 0xFE2F),
-];
-
+/// Digits other than ASCII ones count as letters here: they join words but do not make a word a
+/// `numword`.
 fn is_digit(c: char) -> bool {
     c.is_ascii_digit()
 }
 
+fn is_word_start(c: char) -> bool {
+    c.is_ascii_digit() || is_alpha(c)
+}
+
 fn is_word_char(c: char) -> bool {
-    let u = u32::from(c);
-    c.is_alphanumeric() && (c.is_alphabetic() || is_digit(c))
-        || DIGIT_BLOCKS.iter().any(|b| (*b..*b + 10).contains(&u))
-        || ZERO_WIDTH.iter().any(|(a, b)| (*a..=*b).contains(&u))
+    is_word_start(c) || is_mark(c)
 }
 
 /// Byte-level lookahead over the input. All multi-character token forms are ASCII.
-struct Text<'a>(&'a str);
+///
+/// A chain of words that is rejected as an email address or host is consumed one word at a time, so
+/// the scans of such chains are remembered: every later word of a chain ends where the first did.
+struct Text<'a> {
+    input: &'a str,
+    /// The start and end of the last local part scanned.
+    local_part: Cell<(usize, usize)>,
+    /// The last domain scanned at a token, and the last one scanned after an `@`.
+    token_domain: Cell<Domain>,
+    email_domain: Cell<Domain>,
+    /// Set once a `<!--` has found no `-->`: then no later one can.
+    unclosed_comment: Cell<bool>,
+}
 
-impl Text<'_> {
+/// One scan over dot-separated labels.
+#[derive(Clone, Copy, Default)]
+struct Domain {
+    from: usize,
+    to: usize,
+    /// The start and end of the last label that begins with a top-level domain.
+    top: Option<(usize, usize)>,
+}
+
+impl<'a> Text<'a> {
+    fn new(input: &'a str) -> Self {
+        Text {
+            input,
+            local_part: Cell::default(),
+            token_domain: Cell::default(),
+            email_domain: Cell::default(),
+            unclosed_comment: Cell::default(),
+        }
+    }
     fn at(&self, i: usize) -> u8 {
-        self.0.as_bytes().get(i).copied().unwrap_or(0)
+        self.input.as_bytes().get(i).copied().unwrap_or(0)
     }
     fn char_at(&self, i: usize) -> Option<char> {
-        self.0.get(i..).and_then(|s| s.chars().next())
+        self.input.get(i..).and_then(|s| s.chars().next())
     }
     fn run(&self, mut i: usize, f: impl Fn(u8) -> bool) -> usize {
-        while i < self.0.len() && f(self.at(i)) {
+        while i < self.input.len() && f(self.at(i)) {
             i += 1;
         }
         i
@@ -114,7 +127,11 @@ impl Text<'_> {
     fn alnum(&self, i: usize) -> usize {
         self.run(i, |c| c.is_ascii_alphanumeric())
     }
+    /// The end of the word at `i`, or `i` when none starts there.
     fn word_end(&self, mut i: usize) -> usize {
+        if !self.char_at(i).is_some_and(is_word_start) {
+            return i;
+        }
         while let Some(c) = self.char_at(i).filter(|c| is_word_char(*c)) {
             i += c.len_utf8();
         }
@@ -131,49 +148,64 @@ impl Text<'_> {
     }
 
     /// Dot-separated labels ending in a top-level domain of two or more letters.
-    fn domain(&self, i: usize) -> Option<usize> {
-        let mut end = self.joined(i, b"-_");
-        if end == i {
+    fn domain(&self, i: usize, last: &Cell<Domain>) -> Option<usize> {
+        if !self.at(i).is_ascii_alphanumeric() {
             return None;
         }
-        let mut best = None;
-        while self.at(end) == b'.' && self.at(end + 1).is_ascii_alphanumeric() {
-            let start = end + 1;
+        let mut scan = last.get();
+        if !(scan.from..scan.to).contains(&i) {
+            scan = self.scan_domain(i);
+            last.set(scan);
+        }
+        // A top-level domain has to follow a dot, so it starts after `i`.
+        scan.top.filter(|&(start, _)| start > i).map(|(_, end)| end)
+    }
+
+    fn scan_domain(&self, from: usize) -> Domain {
+        let mut to = self.joined(from, b"-_");
+        let mut top = None;
+        while self.at(to) == b'.' && self.at(to + 1).is_ascii_alphanumeric() {
+            let start = to + 1;
             let letters = self.run(start, |c| c.is_ascii_alphabetic());
             if letters - start >= 2 && !self.at(letters).is_ascii_digit() {
-                best = Some(letters);
+                top = Some((start, letters));
             }
-            end = self.joined(start, b"-_");
+            to = self.joined(start, b"-_");
         }
-        best
+        Domain { from, to, top }
     }
 
     /// A domain with an optional port.
-    fn host(&self, i: usize) -> Option<usize> {
-        let end = self.domain(i)?;
+    fn host(&self, i: usize, last: &Cell<Domain>) -> Option<usize> {
+        let end = self.domain(i, last)?;
         if self.at(end) == b':' && self.at(end + 1).is_ascii_digit() {
             return Some(self.digits(end + 1));
         }
         Some(end)
     }
 
+    /// An email address starting with the letter or digit at `i`.
     fn email(&self, i: usize) -> Option<usize> {
-        let at = self.joined(i, b"._-");
-        if at == i || self.at(at) != b'@' {
+        let (from, mut at) = self.local_part.get();
+        if !(from..at).contains(&i) {
+            at = self.joined(i, b"._-");
+            self.local_part.set((i, at));
+        }
+        if self.at(at) != b'@' {
             return None;
         }
-        self.host(at + 1)
+        self.host(at + 1, &self.email_domain)
     }
 
     /// End of the URL path that starts at `i`, if there is one.
     fn url_path(&self, i: usize) -> Option<usize> {
-        let part = |c: u8| c.is_ascii_graphic() && !b"<>|^`{}[]\\'\"".contains(&c);
+        let part = |c: u8| is_url_char(char::from(c));
         (self.at(i) == b'/' && part(self.at(i + 1))).then(|| self.run(i + 1, part))
     }
 
     fn protocol(&self, i: usize) -> Option<usize> {
         let end = self.run(i, |c| c.is_ascii_alphabetic());
-        (end > i && self.0.get(end..).is_some_and(|s| s.starts_with("://"))).then_some(end + 3)
+        (end > i && self.input.get(end..).is_some_and(|s| s.starts_with("://"))).then_some(end + 3)
     }
 
     /// The rest of a file or path name, from a position inside it.
@@ -257,10 +289,31 @@ impl Text<'_> {
         Some((if groups == 2 { FLOAT } else { UINT }, end))
     }
 
+    /// Whether the text at `i` turns ignoring on (`<script`, `<style`) or off (their end tags).
+    /// As in PostgreSQL the name alone decides, followed by `>` or a space, even if the tag is
+    /// never closed.
+    fn script_or_style(&self, i: usize) -> Option<bool> {
+        let rest = self.input.get(i..)?.strip_prefix('<')?;
+        let (on, rest) = match rest.strip_prefix('/') {
+            Some(rest) => (false, rest),
+            None => (true, rest),
+        };
+        ["script", "style"].iter().find_map(|name| {
+            let (head, tail) = rest.as_bytes().split_at_checked(name.len())?;
+            let ends = tail.first().is_some_and(|&c| c == b'>' || c.is_ascii_whitespace());
+            (ends && head.eq_ignore_ascii_case(name.as_bytes())).then_some(on)
+        })
+    }
+
     fn tag(&self, i: usize) -> Option<usize> {
-        let rest = self.0.get(i..)?;
+        let rest = self.input.get(i..)?;
         if rest.starts_with("<!--") {
-            return rest[4..].find("-->").map(|n| i + 4 + n + 3);
+            if self.unclosed_comment.get() {
+                return None;
+            }
+            let end = rest[4..].find("-->").map(|n| i + 4 + n + 3);
+            self.unclosed_comment.set(end.is_none());
+            return end;
         }
         let mut j = i + 1;
         if matches!(self.at(j), b'/' | b'!' | b'?') {
@@ -277,7 +330,7 @@ impl Text<'_> {
             _ => {}
         }
         let mut quote = 0;
-        while j < self.0.len() {
+        while j < self.input.len() {
             let c = self.at(j);
             if quote != 0 {
                 if c == quote {
@@ -316,7 +369,7 @@ impl Text<'_> {
     }
 
     fn word_kind(&self, start: usize, end: usize, ascii: u8, letters: u8, numeric: u8) -> u8 {
-        let word = &self.0[start..end];
+        let word = &self.input[start..end];
         if word.chars().any(is_digit) {
             numeric
         } else if word.is_ascii() {
@@ -329,13 +382,32 @@ impl Text<'_> {
 
 /// Split `input` into tokens. Hyphenated words and URLs yield the whole followed by their parts.
 pub fn parse(input: &str) -> Vec<Token<'_>> {
-    let t = Text(input);
+    let t = Text::new(input);
     let mut out = Vec::new();
     let mut i = 0;
+    let mut ignore = false;
     while i < input.len() {
-        i = token(&t, input, i, &mut out);
+        if let Some(on) = t.script_or_style(i) {
+            ignore = on;
+        }
+        i = match ignore {
+            true => ignored(&t, input, i, &mut out),
+            false => token(&t, input, i, &mut out),
+        };
     }
     out
+}
+
+/// Append the token at `i` inside a script or style element, where only tags and comments are
+/// recognized and everything else up to the next `<` is blank.
+fn ignored<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -> usize {
+    let tag = if t.at(i) == b'<' { t.tag(i) } else { None };
+    let (kind, end) = match tag {
+        Some(end) => (TAG, end),
+        None => (BLANK, input[i..].char_indices().skip(1).find(|&(_, c)| c == '<').map_or(input.len(), |(n, _)| i + n)),
+    };
+    out.push(Token { kind, text: &input[i..end] });
+    end
 }
 
 /// Append the token (or compound of tokens) at `i` and return the position after it.
@@ -347,7 +419,7 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
             emit(EMAIL, i, end);
             return end;
         }
-        if let Some(end) = t.host(i) {
+        if let Some(end) = t.host(i, &t.token_domain) {
             if let Some(path) = t.url_path(end) {
                 emit(URL, i, path);
                 emit(HOST, i, end);
@@ -383,12 +455,14 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
         return end;
     }
     let Some(first) = t.char_at(i) else { return input.len() };
-    if is_word_char(first) {
+    if is_word_start(first) {
         let end = t.word_end(i);
         let has_letter = |from: usize, to: usize| input[from..to].chars().any(|c| !is_digit(c));
         let mut parts = vec![(i, end)];
         let mut last = end;
-        while has_letter(i, end) && t.at(last) == b'-' {
+        // Checked once: rescanning a long first part for every later part would be quadratic.
+        let hyphenable = has_letter(i, end);
+        while hyphenable && t.at(last) == b'-' {
             let next = t.word_end(last + 1);
             if next == last + 1 || !has_letter(last + 1, next) {
                 break;
@@ -437,7 +511,7 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
     // A run of everything that cannot start another token.
     let mut end = i + first.len_utf8();
     while let Some(c) = t.char_at(end) {
-        if is_word_char(c) || matches!(c, '<' | '-' | '+' | '&' | '/') {
+        if is_word_start(c) || matches!(c, '<' | '-' | '+' | '&' | '/') {
             break;
         }
         end += c.len_utf8();

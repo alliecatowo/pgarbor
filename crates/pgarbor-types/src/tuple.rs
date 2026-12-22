@@ -238,6 +238,7 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             put_bytes(out, &v.send());
         }
         Datum::TsQuery(q) => {
+            q.check_storable()?;
             out.push(T_TSQUERY);
             put_bytes(out, &q.send());
         }

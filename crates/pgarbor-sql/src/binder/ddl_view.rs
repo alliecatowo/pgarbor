@@ -197,7 +197,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
     let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
 
-    let mut deps = view_dependencies(&bq, &b.views)?;
+    let mut deps = view_dependencies(b.env, &bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {
             deps.push(dep);
@@ -446,9 +446,9 @@ fn option_value_text(e: &Expr) -> Option<String> {
     match e {
         Expr::Value(v) => match &v.value {
             Value::Boolean(flag) => Some(if *flag { "true".to_string() } else { "false".to_string() }),
-            Value::SingleQuotedString(s) => Some(s.clone()),
             Value::Number(_, _) => Some(v.value.to_string()),
-            _ => None,
+            // Every spelling of a string ('..', E'..', $$..$$) is its contents.
+            other => other.clone().into_string(),
         },
         Expr::Identifier(id) => Some(fold_ident(id)),
         _ => None,

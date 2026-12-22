@@ -17,8 +17,8 @@ use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
 use crate::ir::{
-    BoundExpr, CoerceToDomain, CoercionForm, ExprKind, FieldAssignExpr, FieldSelect, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
-    TargetColumn, TargetTable,
+    BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
+    TargetColumn, TargetStep, TargetTable, WrittenTarget,
 };
 use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
 
@@ -28,15 +28,12 @@ use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
 pub(super) enum Step {
     Field { number: i16, name: String, ty: TypeId },
     Subscript { items: Vec<SubscriptItem>, is_slice: bool, ty: TypeId },
-    /// The value so far has a domain type and a later step assigns into its base type. Never last.
-    Domain { domain: TypeId, base: TypeId },
 }
 
 impl Step {
     fn ty(&self) -> TypeId {
         match self {
             Step::Field { ty, .. } | Step::Subscript { ty, .. } => *ty,
-            Step::Domain { base, .. } => *base,
         }
     }
 }
@@ -56,6 +53,15 @@ impl InsertCol {
         InsertCol { attnum, pos: None, path: Vec::new() }
     }
 
+    /// The entry as written, for the deparser.
+    pub(super) fn written(&self) -> WrittenTarget {
+        let path = self.path.iter().map(|step| match step {
+            Step::Field { name, .. } => TargetStep::Field(name.clone()),
+            Step::Subscript { items, is_slice, .. } => TargetStep::Subscript { items: items.clone(), is_slice: *is_slice },
+        });
+        WrittenTarget { attnum: self.attnum, path: path.collect() }
+    }
+
     /// The type the entry's source value must have: the step's type, or the column type when whole.
     pub(super) fn value_ty(&self, column_ty: TypeId) -> TypeId {
         self.path.last().map(Step::ty).unwrap_or(column_ty)
@@ -66,7 +72,6 @@ impl InsertCol {
         let kind = match self.path.last()? {
             Step::Field { name, .. } => IndirectKind::Field(name.clone()),
             Step::Subscript { .. } => IndirectKind::Element,
-            Step::Domain { .. } => return None,
         };
         Some(Indirect { kind, pos: self.pos })
     }
@@ -155,7 +160,6 @@ pub(super) fn bind_path(
     while i < pieces.len() {
         match &pieces[i] {
             Piece::Field(id) => {
-                unwrap_nested_domain(b, cur, &mut path);
                 let step = field_step(b, cur, id, &target_name, pos)?;
                 target_name = b.ident(id);
                 cur = step.ty();
@@ -174,7 +178,6 @@ pub(super) fn bind_path(
                         Piece::Field(_) => None,
                     })
                     .collect();
-                unwrap_nested_domain(b, cur, &mut path);
                 let step = subscript_step(b, cur, &run, pos, update)?;
                 cur = step.ty();
                 path.push(step);
@@ -182,15 +185,6 @@ pub(super) fn bind_path(
         }
     }
     Ok(InsertCol { attnum: col.attnum, pos, path })
-}
-
-/// A part of a domain-typed field or element is assigned in the base type, and the rebuilt value is
-/// checked against the domain again. The column's own domain is checked on the finished value.
-fn unwrap_nested_domain(b: &Binder, cur: TypeId, path: &mut Vec<Step>) {
-    let base = registry::base_type(b.env, cur.oid);
-    if !path.is_empty() && base != cur.oid {
-        path.push(Step::Domain { domain: cur, base: TypeId::of(base) });
-    }
 }
 
 /// A `.field` step on a value of type `cur` (PG `transformAssignmentIndirection`, the field case).
@@ -265,74 +259,41 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 }
 
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
-/// Each step's old part is read back with `FieldSelect` / `SubscriptExpr` only when more steps follow.
-pub(super) fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
-    let Some((step, rest)) = path.split_first() else { return value };
+/// Nested assignments receive the old selected value from their parent, so both the outer
+/// container and each subscript expression are evaluated once.
+pub(super) fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
+    let Some((step, rest)) = path.split_first() else { return Ok(value) };
     let container_ty = container.ty;
-    match step {
-        Step::Domain { domain, base } => {
-            let mut inner = container;
-            inner.ty = *base;
-            let arg = compose(inner, rest, value);
-            BoundExpr::new(
-                ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
-                    arg,
-                    domain: domain.oid,
-                    form: CoercionForm::Implicit,
-                    pos: None,
-                })),
-                *domain,
-            )
+    let nested = !rest.is_empty();
+    let inner = if nested {
+        let declared = step.ty();
+        let base = registry::base_type(b.env, declared.oid);
+        let inner = compose(b, BoundExpr::null(TypeId::of(base)), rest, value)?;
+        if inner.ty == declared {
+            inner
+        } else {
+            coerce::coerce_assignment(b, &BoundArg::new(inner, None), "", declared)?
         }
-        Step::Field { number, name, ty } => {
-            let inner = if rest.is_empty() {
-                value
-            } else {
-                let old = BoundExpr::new(
-                    ExprKind::FieldSelect(Box::new(FieldSelect {
-                        arg: container.clone(),
-                        field: *number,
-                        field_name: name.clone(),
-                    })),
-                    *ty,
-                );
-                compose(old, rest, value)
-            };
-            BoundExpr::new(
-                ExprKind::FieldAssign(Box::new(FieldAssignExpr {
-                    container,
-                    field: *number,
-                    field_name: name.clone(),
-                    value: inner,
-                })),
-                container_ty,
-            )
-        }
-        Step::Subscript { items, is_slice, ty } => {
-            let inner = if rest.is_empty() {
-                value
-            } else {
-                let old = BoundExpr::new(
-                    ExprKind::Subscript(Box::new(SubscriptExpr {
-                        array: container.clone(),
-                        subscripts: items.clone(),
-                        is_slice: *is_slice,
-                    })),
-                    *ty,
-                );
-                compose(old, rest, value)
-            };
-            BoundExpr::new(
-                ExprKind::SubscriptAssign(Box::new(SubscriptAssignExpr {
-                    container,
-                    subscripts: items.clone(),
-                    is_slice: *is_slice,
-                    value: inner,
-                })),
-                container_ty,
-            )
-        }
-    }
+    } else {
+        value
+    };
+    let kind = match step {
+        Step::Field { number, name, .. } => ExprKind::FieldAssign(Box::new(FieldAssignExpr {
+            container,
+            field: *number,
+            field_name: name.clone(),
+            nested,
+            value: inner,
+        })),
+        Step::Subscript { items, is_slice, .. } => ExprKind::SubscriptAssign(Box::new(SubscriptAssignExpr {
+            container,
+            subscripts: items.clone(),
+            is_slice: *is_slice,
+            nested,
+            value: inner,
+        })),
+    };
+    Ok(BoundExpr::new(kind, container_ty))
 }
 
 /// The value of target column `column` from its source entries (all for the same column, in source
@@ -345,7 +306,7 @@ pub(super) fn fold(b: &mut Binder, column: &TargetColumn, parts: Vec<(&InsertCol
     }
     let mut acc = null_container(b, column.ty);
     for (entry, value) in parts {
-        acc = compose(acc, &entry.path, value);
+        acc = compose(b, acc, &entry.path, value)?;
     }
     if acc.ty == column.ty {
         return Ok(acc);
@@ -463,7 +424,14 @@ mod tests {
             },
         ];
         let container = BoundExpr::constant(Datum::Null, TypeId::of(oids::RECORD));
-        let out = compose(container, &path, int_const(9));
+        let (_, env) = pgarbor_catalog::testing::bootstrapped().expect("catalog");
+        let ctx = crate::binder::context::BindContext {
+            transform_null_equals: false,
+            env: &env, session: crate::binder::context::BindSession { database: "postgres".into() }, io_config: Default::default(), statement_timestamp: 0, declared_params: Vec::new(),
+        };
+        let source = crate::source::SourceMap::new("");
+        let mut binder = Binder::new(&ctx, &source);
+        let out = compose(&mut binder, container, &path, int_const(9)).expect("compose");
         let ExprKind::FieldAssign(field) = out.kind else {
             panic!("expected a field store at the outside")
         };
@@ -473,7 +441,9 @@ mod tests {
         };
         assert!(!elem.is_slice);
         assert_eq!(elem.subscripts.len(), 1);
-        assert!(matches!(elem.container.kind, ExprKind::FieldSelect(_)));
+        assert!(field.nested);
+        assert!(!elem.nested);
+        assert!(matches!(elem.container.kind, ExprKind::Const(Datum::Null)));
         assert!(matches!(elem.value.kind, ExprKind::Const(_)));
     }
 }

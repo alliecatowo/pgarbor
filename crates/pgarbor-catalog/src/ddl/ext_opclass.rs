@@ -732,7 +732,7 @@ impl<'a> CatalogTxn<'a> {
             AlterExt::Owner(o) => self.alter_ext_owner(addr, *o),
             AlterExt::SetSchema(s) => {
                 let env = self.env()?;
-                let ns = env.namespace_oid(s)?;
+                let ns = env.explicit_namespace_oid(s)?;
                 self.set_ext_schema(addr, ns)
             }
         }

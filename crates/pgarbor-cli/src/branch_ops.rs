@@ -9,10 +9,10 @@ use pgarbor::Database;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    BranchCreateArgs, BranchDeleteArgs, BranchListArgs, BranchPurgeArgs, BranchRenameArgs, BranchRestoreArgs,
+    BranchCreateArgs, BranchDeleteArgs, BranchDiffArgs, BranchListArgs, BranchPurgeArgs, BranchRenameArgs, BranchRestoreArgs,
     BranchSetDefaultArgs, DbFlag,
 };
-use crate::cmd::branch::{apply, basic, hints, snapshot};
+use crate::cmd::branch::{apply, basic, diff, hints, snapshot};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{self, OpenSpec};
@@ -24,6 +24,7 @@ use crate::{control_client, paths, serve_registry};
 pub enum BranchOp {
     Create { name: String, from: Option<String>, snapshot: Option<String>, copy_snapshots: bool },
     List { all: bool, space: bool },
+    Diff { name: String, against: Option<String>, snapshot: Option<String> },
     Rename { old: String, new: String },
     Delete { name: String, force: bool, purge: bool },
     Restore { name_or_id: String, as_name: Option<String> },
@@ -69,6 +70,9 @@ fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResul
         BranchOp::List { all, space } => {
             basic::list_on(ctx, db, path, &BranchListArgs { all: *all, space: *space, db: flag() })
         }
+        BranchOp::Diff { name, against, snapshot } => diff::diff_on(ctx, db, &BranchDiffArgs {
+            name: name.clone(), against: against.clone(), snapshot: snapshot.clone(), db: flag(),
+        }),
         BranchOp::Rename { old, new } => {
             basic::rename_on(ctx, db, &BranchRenameArgs { old: old.clone(), new: new.clone(), db: flag() })
         }
@@ -93,7 +97,8 @@ fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResul
 pub(crate) fn run(ctx: &mut Ctx, db_flag: &DbFlag, op: BranchOp) -> CliResult<Exit> {
     let path = paths::resolve_db(None, db_flag.db.as_deref())?;
     let shown = path.display().to_string();
-    let db = match open::open_database(&path, &OpenSpec::existing()) {
+    let spec = if matches!(op, BranchOp::Diff { .. }) { OpenSpec::read_only() } else { OpenSpec::existing() };
+    let db = match open::open_database(&path, &spec) {
         Ok(db) => db,
         Err(locked) if locked.exit == Exit::LOCKED => {
             let Some(info) = serve_registry::read_info(&path)?.filter(|info| info.control.is_some()) else {
@@ -102,6 +107,8 @@ pub(crate) fn run(ctx: &mut Ctx, db_flag: &DbFlag, op: BranchOp) -> CliResult<Ex
             let reply = control_client::run_branch(&info, &Forwarded { op, json: ctx.json, path: shown })?;
             let _ = ctx.out.write_all(reply.stdout.as_bytes());
             let _ = ctx.out.flush();
+            let _ = ctx.err.write_all(reply.stderr.as_bytes());
+            let _ = ctx.err.flush();
             return match reply.error {
                 None => Ok(Exit(reply.exit)),
                 Some(error) => Err(CliError {
@@ -128,6 +135,8 @@ pub(crate) struct Reply {
     ok: bool,
     exit: u8,
     stdout: String,
+    #[serde(default)]
+    stderr: String,
     error: Option<ReplyError>,
 }
 
@@ -140,13 +149,19 @@ struct ReplyError {
 }
 
 pub(crate) fn reply(stdout: Vec<u8>, result: CliResult<Exit>) -> serde_json::Value {
+    reply_with_stderr(stdout, Vec::new(), result)
+}
+
+fn reply_with_stderr(stdout: Vec<u8>, stderr: Vec<u8>, result: CliResult<Exit>) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let reply = match result {
-        Ok(exit) => Reply { ok: true, exit: exit.code(), stdout, error: None },
+        Ok(exit) => Reply { ok: true, exit: exit.code(), stdout, stderr, error: None },
         Err(e) => Reply {
             ok: false,
             exit: e.exit.code(),
             stdout,
+            stderr,
             error: Some(ReplyError { message: e.message, detail: e.detail, hint: e.hint, sqlstate: e.sqlstate }),
         },
     };
@@ -169,8 +184,10 @@ impl std::io::Write for Capture {
 /// Server side: run a forwarded command on the served database.
 pub(crate) fn serve(db: &Database, forwarded: &Forwarded) -> serde_json::Value {
     let out = Capture::default();
-    let mut ctx = Ctx::with_sinks(forwarded.json, Box::new(out.clone()), Box::new(std::io::sink()));
+    let err = Capture::default();
+    let mut ctx = Ctx::with_sinks(forwarded.json, Box::new(out.clone()), Box::new(err.clone()));
     let result = execute(&mut ctx, db, &forwarded.path, &forwarded.op);
     let stdout = out.0.lock().map(|bytes| bytes.clone()).unwrap_or_default();
-    reply(stdout, result)
+    let stderr = err.0.lock().map(|bytes| bytes.clone()).unwrap_or_default();
+    reply_with_stderr(stdout, stderr, result)
 }

@@ -26,7 +26,8 @@ use super::CatalogCallCtx;
 use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
 use crate::session::{
-    ActivityRow, BranchOp, BranchRow, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo, SettingRow,
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo,
+    SettingRow,
 };
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -210,7 +211,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_stat_get_activity" => activity_records(ctx, proc, arg_int4(args, 0)?),
         "pg_lock_status" => Ok(ctx.session.locks()?.iter().map(lock_record).collect()),
         "pg_cursor" => Ok(ctx.session.cursors()?.into_iter().map(cursor_record).collect()),
-        "pgarbor_table_at" => table_at(ctx, args),
+        "pgarbor_table_at" => open_table_at(ctx, args)?.collect(),
         "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
         "pg_available_extensions" => Ok(extension_records(false)),
@@ -352,18 +353,21 @@ fn lock_record(l: &LockRow) -> Datum {
     ])
 }
 
-/// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
-fn table_at(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
+/// Start the read `pgarbor_table_at` stands for: the form of the call that hands out rows one by one.
+// CONTRACT
+pub fn open_table_at(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<BranchRows> {
     // The two-argument form reaches execution only outside FROM, where nothing gives it columns.
     let [branch, table, shape] = args else {
         return Err(PgError::unimplemented("feat-sql", "pgarbor_table_at outside the FROM clause"));
     };
     let (Datum::Text(branch), Datum::Text(table), Datum::Text(shape)) = (branch, table, shape) else {
-        return Ok(Vec::new());
+        return Ok(Box::new(std::iter::empty()));
     };
     let role = ctx.env.current_user();
     let name = ctx.env.snapshot().role_name(role).unwrap_or("").to_string();
-    ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name })
+    let session_role = ctx.env.session_user();
+    let session_name = ctx.env.snapshot().role_name(session_role).unwrap_or("").to_string();
+    ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name, session_role, session_role_name: &session_name })
 }
 
 /// The instant the time zone listings describe: the start of the transaction.
@@ -382,6 +386,7 @@ pub(crate) fn utc_offset(z: &tz::ZoneListing) -> Datum {
     Datum::Interval(Interval { months: 0, days: 0, micros: i64::from(z.secs_east) * 1_000_000 })
 }
 
+/// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
 fn branch_record(b: BranchRow) -> Datum {
     Datum::Record(vec![
         Datum::text(b.name),

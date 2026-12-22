@@ -49,6 +49,7 @@ use crate::locks::table::LockScope;
 use crate::locks::tag::LockTag;
 use crate::overlay::Overlay;
 use crate::savepoint::Savepoint;
+use crate::sequence::state::SequenceState;
 use crate::session::SessionShared;
 use crate::shared_keys;
 use crate::types::{
@@ -201,11 +202,15 @@ pub struct Txn {
     pub(crate) overlay: Overlay,
     /// Database trees to create or drop with the commit.
     pub(crate) database_ops: Vec<DatabaseOp>,
+    /// Private sequence states after [`Txn::detach_sequences`].
+    pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
+    /// Keys this transaction has [announced](Txn::announce) items under.
+    pub(crate) announced_keys: std::collections::HashSet<LockTag>,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
@@ -265,11 +270,13 @@ impl Txn {
             pinned_snapshot: None,
             statements: 0,
             database_ops: Vec::new(),
+            detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
             last_subxact: 0,
             held_keys: HashMap::new(),
+            announced_keys: Default::default(),
             limits: WaitLimits::default(),
             wrote: false,
             xid_requested: false,
@@ -627,20 +634,12 @@ impl Txn {
         crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
     }
 
-    /// Whether this transaction already holds a row lock at least as strong as `mode` on `key`.
-    pub(crate) fn holds_row_lock(&self, key: &[u8], mode: LockMode) -> bool {
-        self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode))
-    }
-
     /// Lock a data-tree key (module docs).
     pub fn lock_key(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LockOutcome> {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));
         if !already_held {
             let subxact = self.current_subxact();
-            // A shared row is one object for every database: lock it under one tag.
-            let database =
-                if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
-            let tag = LockTag::Key { branch: self.branch, database, key: key.to_vec() };
+            let tag = self.key_tag(key);
             let scope = LockScope::Transaction { txn: self.id, subxact };
             let res = self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)?;
             if res == AcquireResult::NotAvailable {
@@ -668,6 +667,62 @@ impl Txn {
         }
     }
 
+    /// Whether this transaction already holds a lock on `key`.
+    pub fn holds_key(&self, key: &[u8]) -> bool {
+        self.held_keys.contains_key(key)
+    }
+
+    /// Give up the lock on `key` before the end of the transaction. Only for locks that protect
+    /// nothing this transaction has read or written yet.
+    pub fn release_key(&mut self, key: &[u8]) -> Result<()> {
+        let Some(held) = self.held_keys.remove(key) else { return Ok(()) };
+        let scope = LockScope::Transaction { txn: self.id, subxact: held.subxact };
+        self.engine.locks().release_one(self.session.id, scope, &self.key_tag(key), held.mode)?;
+        Ok(())
+    }
+
+    /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False when
+    /// `policy` does not block and a writer holds it.
+    pub fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
+        if self.holds_key(key) {
+            return Ok(true);
+        }
+        let tag = self.key_tag(key);
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        let locks = self.engine.locks();
+        if locks.acquire(&self.session, scope, &tag, LockMode::ForShare, policy, &self.limits)? == AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        locks.release_one(self.session.id, scope, &tag, LockMode::ForShare)?;
+        Ok(true)
+    }
+
+    /// Show `value` to other transactions under `key` as this one's uncommitted `item`, until the
+    /// transaction ends or the current subtransaction is rolled back.
+    pub fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
+        let tag = self.key_tag(key);
+        self.announced_keys.insert(tag.clone());
+        self.engine.announcements.add(tag, self.id, self.current_subxact(), item, value);
+    }
+
+    /// What other unfinished transactions [announced](Txn::announce) under `key`, as `(item, value)`.
+    pub fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.engine.announcements.others(&self.key_tag(key), self.id)
+    }
+
+    /// Withdraw the announcements of subtransaction `from` and later ones.
+    pub(crate) fn forget_announced(&self, from: SubXactId) {
+        for tag in &self.announced_keys {
+            self.engine.announcements.forget(tag, self.id, from);
+        }
+    }
+
+    fn key_tag(&self, key: &[u8]) -> LockTag {
+        // A shared row is one object for every database: lock it under one tag.
+        let database = if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
+        LockTag::Key { branch: self.branch, database, key: key.to_vec() }
+    }
+
     /// Lock for UPDATE/DELETE with isolation-dependent conflict handling (module docs).
     pub fn lock_key_for_write(&mut self, key: &[u8]) -> Result<LockOutcome> {
         let outcome = self.lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)?;
@@ -688,6 +743,15 @@ impl Txn {
         let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
         self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)
+    }
+
+    /// Give back one `lock_relation` grant taken in the current subtransaction, for a momentary
+    /// lock. Locks the transaction already held stay: each acquisition is counted.
+    pub fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        self.engine.locks().release_one(self.session.id, scope, &tag, mode)?;
+        Ok(())
     }
 
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):
@@ -712,6 +776,9 @@ impl Txn {
         self.overlay.clear();
         self.savepoints.clear();
         self.held_keys.clear();
+        // Before the locks go: a waiter must not see the announcements of an ended transaction.
+        self.forget_announced(SubXactId::TOP);
+        self.announced_keys.clear();
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res

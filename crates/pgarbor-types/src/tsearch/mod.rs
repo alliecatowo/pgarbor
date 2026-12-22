@@ -39,6 +39,18 @@ pub fn input_notice(query: &TsQuery, input: &str) -> Option<PgError> {
     query.is_empty().then(|| notice(format!("text-search query doesn't contain lexemes: \"{input}\"")))
 }
 
+/// A lexeme is a NUL-terminated string in the binary and stored formats, and no server encoding
+/// admits the byte.
+pub(crate) fn check_no_nul(word: &str) -> Result<()> {
+    if word.contains('\0') {
+        return Err(PgError::new(
+            SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+            "invalid byte sequence for encoding \"UTF8\": 0x00",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }

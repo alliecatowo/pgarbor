@@ -139,6 +139,7 @@ impl Txn {
         self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
+        self.forget_announced(from);
         self.new_storage.rollback(from);
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
         self.savepoints.truncate(idx + 1);
@@ -197,6 +198,7 @@ impl Txn {
         self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
+        self.forget_announced(from);
         self.new_storage.rollback(from);
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {

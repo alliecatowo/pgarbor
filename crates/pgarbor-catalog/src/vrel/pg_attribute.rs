@@ -294,7 +294,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
         Some(text) if info.array != 0 => io::input(&ctx.io_ctx(), TypeId::new(info.array, -1), &array_literal(text))?,
         _ => Datum::Null,
     };
-    let acl = d::acl_array(col.acl.as_ref(), ctx.env.snapshot());
+    let acl = d::acl_array(col.acl.as_ref());
     let options = if col.options.is_empty() { Datum::Null } else { d::text_array(&col.options) };
     let foreign = ctx.env.snapshot().relation(relid).and_then(|r| r.foreign.as_ref());
     let fdw_options = foreign.and_then(|f| f.columns.get(&col.attnum)).map_or(Datum::Null, |o| super::foreign::options_datum(o));

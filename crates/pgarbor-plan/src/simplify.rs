@@ -38,7 +38,7 @@ use std::cmp::Ordering;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
-    ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
+    CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
@@ -110,8 +110,23 @@ pub fn make_and(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 /// Simplify `e` bottom-up. `case_val` is the constant simple-CASE operand that `CaseTestValue`
 /// placeholders read (PG `context->case_val`); `None` outside a constant-operand CASE.
 fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    // `collation` of the node only holds ICU collations; a built-in one is kept by a COLLATE.
+    let explicit = match &e.kind {
+        ExprKind::Case(_) | ExprKind::Coalesce(_) => e.explicit_result_collation(),
+        _ => None,
+    };
     let collation = e.collation;
-    Ok(simp_node(ctx, e, case_val)?.keep_collation(collation))
+    let simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    // CASE and COALESCE determine their result collation before pruning unreachable inputs.
+    // The selected expression may carry no explicit collation even when the original did.
+    if let Some(explicit) = explicit {
+        if simplified.explicit_result_collation() != Some(explicit) {
+            let ty = simplified.ty;
+            let wrapped = BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: simplified, collation: explicit })), ty);
+            return Ok(wrapped.keep_collation(collation));
+        }
+    }
+    Ok(simplified)
 }
 
 fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
@@ -933,6 +948,7 @@ mod tests {
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
+                packed_arg: false,
             })),
             TypeId::of(1184),
         );

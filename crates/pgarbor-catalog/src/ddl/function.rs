@@ -180,8 +180,16 @@ fn drop_command(f: &Function) -> &'static str {
 }
 
 /// The result row layout implied by the output parameters (name, type) in declaration order.
-fn output_row(args: &[FuncArg]) -> Vec<(&str, Oid)> {
-    args.iter().filter(|a| is_output_mode(a.mode)).map(|a| (a.name.as_str(), a.type_oid)).collect()
+pub fn output_row(args: &[FuncArg]) -> Vec<(String, Oid)> {
+    args.iter()
+        .filter(|a| is_output_mode(a.mode))
+        .enumerate()
+        .map(|(i, a)| {
+            // PG `build_function_result_tupdesc_d`: an unnamed output is `columnN`.
+            let name = if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() };
+            (name, a.type_oid)
+        })
+        .collect()
 }
 
 /// `name` part of a stored `name=value` configuration entry.
@@ -617,6 +625,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let before = self.env()?;
         self.require_schema_create(new_schema)?;
+        self.check_set_namespace(old.namespace, new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
         let in_types = old.in_arg_types();
         let snap = self.snapshot()?;
@@ -859,6 +868,12 @@ mod tests {
         assert_eq!(err.message, "cannot change return type of existing function");
         assert_eq!(err.hint.as_deref(), Some("Use DROP FUNCTION f(integer) first."));
         Ok(())
+    }
+
+    #[test]
+    fn output_row_names_unnamed_outputs_by_position() {
+        let args = [arg("a", INT4, ArgMode::In), arg("", INT4, ArgMode::Out), arg("label", TEXT, ArgMode::Out)];
+        assert_eq!(output_row(&args), vec![("column1".to_string(), INT4), ("label".to_string(), TEXT)]);
     }
 
     #[test]

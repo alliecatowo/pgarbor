@@ -134,7 +134,10 @@ fn resolve_listen_branch(db: &Database, req: &Request) -> Result<BoundBranch, Cl
     if let Some(uuid) = &req.db_uuid {
         crate::paths::check_handle_database(uuid, &db.engine().container().db_uuid().to_hyphenated())?;
     }
-    let name = req.branch.as_deref().filter(|b| !b.is_empty());
+    if req.branch.as_deref() == Some("") {
+        return Err(CliError::not_found("branch \"\" does not exist"));
+    }
+    let name = req.branch.as_deref();
     let id = req.branch_id.as_deref();
     let branches = db.list_branches(false)?;
     let hint = req.branch_hint.as_deref().or(id).unwrap_or_default();
@@ -575,6 +578,18 @@ mod tests {
         assert_eq!(parse_request(r#"{"op":"listen","branch":"feature"}"#).and_then(|r| r.branch), Some("feature".into()));
         assert!(parse_request("not json").is_none());
         assert!(parse_request(r#"{"op":"ping","extra":true}"#).is_none());
+    }
+
+    #[test]
+    fn explicit_empty_branch_is_not_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("test.pga"), pgarbor::OpenOptions::default())
+            .expect("create database");
+        let listen = |request: serde_json::Value| {
+            resolve_listen_branch(&db, &serde_json::from_value(request).expect("request")).map(|bound| bound.name)
+        };
+        assert_eq!(listen(serde_json::json!({"op":"listen"})).expect("default"), "main");
+        assert!(listen(serde_json::json!({"op":"listen","branch":""})).is_err());
     }
 
     #[test]

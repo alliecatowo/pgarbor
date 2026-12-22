@@ -14,7 +14,6 @@ use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::sysfuncs::privs;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
 use pgarbor_catalog::model::common::DescriptionKey;
-use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, Result, SqlState};
 use pgarbor_core::overlay::ReadView;
@@ -671,7 +670,6 @@ pub(crate) fn exec_ddl(cx: &mut ExecContext, oid: Oid, change: &LargeObjectChang
 /// Rows of `pg_largeobject_metadata` / `pg_largeobject`; `None` for any other relation.
 pub(crate) fn catalog_rows(
     seen: &AsOfStatement,
-    snapshot: &CatalogSnapshot,
     relation: Oid,
 ) -> Result<Option<Vec<Vec<Datum>>>> {
     if relation == relid::PG_LARGEOBJECT_METADATA {
@@ -680,7 +678,7 @@ pub(crate) fn catalog_rows(
             rows.into_iter()
                 .map(|(oid, m)| {
                     let acl = lo::get_acl(seen, oid)?;
-                    Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref(), snapshot)])
+                    Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref())])
                 })
                 .collect::<Result<Vec<_>>>()?,
         ));

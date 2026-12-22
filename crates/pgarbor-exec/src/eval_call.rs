@@ -165,9 +165,20 @@ fn invoke_collated(
         return Ok(Datum::Null);
     }
     if funcs::takes_query(proc) {
-        let (types, rows) = crate::spi::query_rows(ex.cx, text_arg(args, 1)?)?;
         let base = args.first().ok_or_else(|| PgError::internal("ts_rewrite without a query"))?;
-        return funcs::ts_rewrite_rows(base, &types, &rows);
+        if matches!(base, Datum::TsQuery(query) if query.is_empty()) {
+            return Ok(base.clone());
+        }
+        // PG `tsquery_rewrite_query` reads a cursor 100 rows at a time, and has already fetched
+        // the next batch when it sees that the query is empty.
+        let mut cursor = crate::spi::open_query(ex.cx, text_arg(args, 1)?)?;
+        let mut rows = cursor.fetch(ex.cx, Some(100))?;
+        let mut rewrite = funcs::TsRewriteRows::new(base, &cursor.types())?;
+        while !rows.is_empty() && !rewrite.is_empty() {
+            rewrite.apply(&rows)?;
+            rows = cursor.fetch(ex.cx, Some(100))?;
+        }
+        return rewrite.finish();
     }
     if let FuncImpl::External = handle.imp {
         if session_fns::handles(proc) {
@@ -210,10 +221,11 @@ fn input_constraint_error(ex: &mut Executor, args: &[Datum]) -> Result<Option<Pg
         io.now = Some(crate::exec_session::ExecSessionContext::new(&ex.cx.se, &*ex.cx.txn).transaction_timestamp());
         pgarbor_types::io::input(&io, ty, text_arg(args, 0)?)?
     };
+    use crate::eval_cast::DomainCheckError;
     match crate::eval_cast::check_domain_input(ex, ty, &value) {
         Ok(()) => Ok(None),
-        Err(e) if matches!(e.sqlstate.class(), "XX" | "53" | "54" | "57" | "58" | "0A") => Err(e),
-        Err(e) => Ok(Some(e)),
+        Err(DomainCheckError::Soft(e)) => Ok(Some(e)),
+        Err(DomainCheckError::Hard(e)) => Err(e),
     }
 }
 
@@ -278,6 +290,12 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
+    if f.func == 1269 && f.packed_arg {
+        if let (Some(value @ (Datum::Text(_) | Datum::Bytea(_))), Some(ty)) = (args.first(), arg_types.first()) {
+            let size = pgarbor_types::physical::stored_size(&ex.se().env, ty.oid, value)?;
+            return Ok(Datum::Int4(i32::try_from(size).unwrap_or(i32::MAX)));
+        }
+    }
     if f.variadic && handle.proc.variadic == pgarbor_types::oids::ANY {
         // `f(VARIADIC arr)` on a `VARIADIC "any"` proc: PG hands the array over with funcvariadic set
         // and the proc unpacks it. The builtins here take the elements one by one, so unpack first.
