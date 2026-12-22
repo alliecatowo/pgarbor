@@ -389,6 +389,18 @@ fn a_language_is_validated_by_its_validator_not_its_handler() {
 #[test]
 fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
     let (_db, mut s) = setup();
+    for sql in [
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION step(st int[], x int) RETURNS int[] LANGUAGE sql AS 'SELECT st || nextval(''s''::regclass)::int'",
+        "CREATE FUNCTION fin(st int[], d bigint) RETURNS text LANGUAGE sql AS 'SELECT d::text || '' '' || st::text'",
+        "CREATE AGGREGATE agg(bigint ORDER BY int) (SFUNC = step, STYPE = int[], FINALFUNC = fin, INITCOND = '{}')",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT agg(nextval('s')) WITHIN GROUP (ORDER BY x) FROM generate_series(1,2) x"),
+        vec![vec![Datum::Text("3 {1,2}".into())]]
+    );
     execute(&mut s, "CREATE SEQUENCE b");
     let builtin = "SELECT percentile_disc(currval('b') / 2.0) WITHIN GROUP (ORDER BY x) FILTER (WHERE nextval('b') > 0) FROM generate_series(1,2) x";
     assert_eq!(rows(&mut s, builtin), vec![vec![Datum::Int4(2)]]);
