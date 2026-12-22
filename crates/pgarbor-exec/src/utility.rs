@@ -19,6 +19,7 @@
 //!   - `Vacuum`, `Analyze`, `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
 use pgarbor_catalog::model::{acl_mode, IndexMethod, RelKind};
+use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::{Datum, TypeId};
@@ -343,6 +344,67 @@ fn item_position(items: &mut Vec<ReindexItem>, table: Oid, name: &str) -> usize 
     items.len() - 1
 }
 
+/// REINDEX of a partitioned table or index cannot run inside a transaction block or a function,
+/// because PostgreSQL rebuilds each partition in its own transaction (`ReindexPartitions`).
+/// `refusal` is the forbidding rule of the caller's context; its error gets PostgreSQL's context.
+pub fn check_partitioned_reindex(
+    snap: &CatalogSnapshot,
+    targets: &[Oid],
+    refusal: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let partitioned = |table: Oid| snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
+    let found = targets.iter().find_map(|&oid| match snap.class(oid) {
+        Some(ClassRef::Relation(rel)) if partitioned(rel) => Some((oid, "table", "REINDEX TABLE")),
+        Some(ClassRef::Index(idx)) if snap.index(idx).is_some_and(|i| partitioned(i.table)) => {
+            Some((oid, "index", "REINDEX INDEX"))
+        }
+        _ => None,
+    });
+    let Some((oid, what, command)) = found else { return Ok(()) };
+    refusal(command).map_err(|error| {
+        let Some((namespace, name, _)) = snap.class_identity(oid) else { return error };
+        let schema = snap.namespace(namespace).map(|n| n.name.as_str()).unwrap_or_default();
+        error.with_context_line(format!("while reindexing partitioned {what} \"{schema}.{name}\""))
+    })
+}
+
+/// Queue the partition indexes below `table` (only those under `parent_index` when it is given).
+/// Partitioned tables and indexes have no storage, so only the leaves are rebuilt.
+fn partition_items(
+    snap: &CatalogSnapshot,
+    table: Oid,
+    parent_index: Option<Oid>,
+    items: &mut Vec<ReindexItem>,
+) -> Result<()> {
+    for (child, _) in partition::partitions_of(snap, table)? {
+        let rel = snap.relation(child).ok_or_else(|| error::relation_vanished(child))?;
+        let indexes: Vec<Oid> = snap
+            .indexes_of(child)
+            .into_iter()
+            .filter(|i| parent_index.is_none_or(|p| i.parent == p))
+            .map(|i| i.oid)
+            .collect();
+        match rel.kind {
+            RelKind::Table => {
+                let pos = item_position(items, child, &rel.name);
+                for index in indexes {
+                    if !items[pos].indexes.contains(&index) {
+                        items[pos].indexes.push(index);
+                    }
+                }
+            }
+            RelKind::PartitionedTable if parent_index.is_none() => partition_items(snap, child, None, items)?,
+            RelKind::PartitionedTable => {
+                for index in indexes {
+                    partition_items(snap, child, Some(index), items)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the REINDEX targets against the catalog snapshot into owned work items (no borrow of the
 /// snapshot survives the call). Empty `targets` = every user table, in OID order.
 fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexItem>> {
@@ -369,6 +431,10 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
             None => return Err(error::relation_vanished(oid)),
             Some(ClassRef::Relation(rel_oid)) => {
                 let rel = snap.relation(rel_oid).ok_or_else(|| error::relation_vanished(rel_oid))?;
+                if rel.kind == RelKind::PartitionedTable {
+                    partition_items(snap, rel_oid, None, &mut items)?;
+                    continue;
+                }
                 if !matches!(rel.kind, RelKind::Table | RelKind::MatView) {
                     return Err(PgError::new(
                         SqlState::WRONG_OBJECT_TYPE,
@@ -385,6 +451,10 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
             Some(ClassRef::Index(idx_oid)) => {
                 let idx = snap.index(idx_oid).ok_or_else(|| error::relation_vanished(idx_oid))?;
                 let table = snap.relation(idx.table).ok_or_else(|| error::relation_vanished(idx.table))?;
+                if table.kind == RelKind::PartitionedTable {
+                    partition_items(snap, table.oid, Some(idx_oid), &mut items)?;
+                    continue;
+                }
                 let pos = item_position(&mut items, table.oid, &table.name);
                 if !items[pos].indexes.contains(&idx_oid) {
                     items[pos].indexes.push(idx_oid);
