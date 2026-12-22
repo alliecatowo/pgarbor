@@ -71,7 +71,12 @@ impl<'a> CatalogTxn<'a> {
     /// EXECUTE on a function for the current user (42501 `permission denied for function f`).
     pub(crate) fn require_function_execute(&mut self, oid: Oid) -> Result<()> {
         let snap = self.snapshot()?;
-        let Some(f) = snap.function(oid) else { return Ok(()) };
+        let Some(f) = snap.function(oid) else {
+            let Some(p) = pgarbor_types::catalog_data::builtin_proc(oid) else { return Ok(()) };
+            let acl = snap.builtin_routine_acl(oid);
+            let owner = builtin::BOOTSTRAP_SUPERUSER;
+            return self.require_acl(&snap, AclObject::Function, owner, acl.as_ref(), acl_mode::EXECUTE, p.name);
+        };
         self.require_acl(&snap, AclObject::Function, f.owner, f.acl.as_ref(), acl_mode::EXECUTE, &f.name)
     }
 
@@ -127,7 +132,7 @@ impl<'a> CatalogTxn<'a> {
                 let utf8 = |c: i32| c == builtin::UTF8_ENCODING;
                 let in_ns = |enc_ok: &dyn Fn(i32) -> bool| -> bool {
                     (ns == builtin::PG_CATALOG_NAMESPACE
-                        && builtin::COLLATIONS.iter().any(|c| c.name == name && enc_ok(c.encoding)))
+                        && env.snapshot().builtin_collations().any(|c| c.name == name && enc_ok(c.encoding)))
                         || env.snapshot().user_collations().any(|c| c.namespace == ns && c.name == name && enc_ok(c.encoding))
                 };
                 if in_ns(&utf8) {

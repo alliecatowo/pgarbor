@@ -181,12 +181,12 @@ fn wait_policy(wait: LockWait) -> WaitPolicy {
     }
 }
 
-/// Rowid of the target in `slot`: `Ok(None)` for a NULL slot, the u64 rowid for an `Int8` slot
-/// (scans store the rowid bit-for-bit as `i64`), XX000 for anything else (executor bug).
+/// Rowid of the target in `slot`: `Ok(None)` for a NULL slot, the row id behind the `ctid` the
+/// scan stored there, XX000 for anything else (executor bug).
 fn rowid_of(row: &[Datum], slot: usize) -> Result<Option<u64>> {
     match row.get(slot) {
         Some(Datum::Null) => Ok(None),
-        Some(Datum::Int8(v)) => Ok(Some(*v as u64)),
+        Some(d @ Datum::Int8(_)) => Ok(Some(pgarbor_types::tid::to_rowid(d)?)),
         Some(_) => Err(PgError::internal(format!("LockRows rowid slot {slot} does not hold a rowid"))),
         None => Err(PgError::internal(format!(
             "LockRows rowid slot {slot} is outside the input row of {} slots",
@@ -251,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn int8_rowid_slot_is_read_bit_for_bit() {
-        let row = vec![Datum::Int4(1), Datum::Int8(-1)];
-        assert_eq!(rowid_of(&row, 1).unwrap(), Some(u64::MAX));
+    fn ctid_slot_gives_the_row_id() {
+        let row = vec![Datum::Int4(1), pgarbor_types::tid::from_rowid(1000).unwrap()];
+        assert_eq!(rowid_of(&row, 1).unwrap(), Some(1000));
     }
 
     #[test]

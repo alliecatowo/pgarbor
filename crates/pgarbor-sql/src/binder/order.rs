@@ -61,7 +61,7 @@ use super::expr::bind_expr;
 use super::expr_ops::resolve_named_op;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, CoercionForm, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
+    BoundExpr, BoundQuery, BoundSelect, CoercionForm, ColumnRef, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
     SetOpBody, SortKey, TargetEntry,
 };
 
@@ -192,6 +192,8 @@ enum CollState {
     Implicit(Oid),
     Conflict,
     Explicit(Oid),
+    /// Two different `COLLATE` clauses meet.
+    Mismatch(Oid, Oid),
     Unsure,
 }
 
@@ -199,12 +201,13 @@ enum CollState {
 fn merge_collation(a: CollState, b: CollState) -> CollState {
     match (a, b) {
         (CollState::Unsure, _) | (_, CollState::Unsure) => CollState::Unsure,
+        (CollState::Mismatch(x, y), _) | (_, CollState::Mismatch(x, y)) => CollState::Mismatch(x, y),
         (CollState::Nothing, x) | (x, CollState::Nothing) => x,
         (CollState::Explicit(x), CollState::Explicit(y)) => {
             if x == y {
                 CollState::Explicit(x)
             } else {
-                CollState::Unsure
+                CollState::Mismatch(x, y)
             }
         }
         (CollState::Explicit(x), _) | (_, CollState::Explicit(x)) => CollState::Explicit(x),
@@ -247,7 +250,7 @@ pub(super) fn output_collations(b: &Binder, q: &BoundQuery) -> Vec<Oid> {
         .map(|i| match query_column_collation(b, q, i) {
             CollState::Explicit(c) | CollState::Implicit(c) => c,
             CollState::Conflict => oids::INDETERMINATE_COLLATION,
-            CollState::Nothing | CollState::Unsure => 0,
+            CollState::Nothing | CollState::Mismatch(..) | CollState::Unsure => 0,
         })
         .collect()
 }
@@ -307,7 +310,7 @@ pub(super) fn call_input_collation(b: &Binder, args: &[BoundExpr]) -> Oid {
     match state {
         CollState::Explicit(c) | CollState::Implicit(c) => c,
         CollState::Conflict => oids::INDETERMINATE_COLLATION,
-        CollState::Nothing | CollState::Unsure => 0,
+        CollState::Nothing | CollState::Mismatch(..) | CollState::Unsure => 0,
     }
 }
 
@@ -315,12 +318,56 @@ pub(super) fn call_input_collation(b: &Binder, args: &[BoundExpr]) -> Oid {
 /// else the merge of its collatable inputs, falling back to the collation of its type (`name` is
 /// `C`). A type that is not collatable passes none on.
 fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
+    collation_state(b, e, &|cr, type_collation| {
+        let entry = (b.scopes.len().checked_sub(1 + cr.levels_up as usize))
+            .and_then(|level| b.scopes.get(level))
+            .zip((cr.rt_index as usize).checked_sub(1))
+            .and_then(|(scope, k)| scope.range_table.get(k));
+        let column = usize::try_from(cr.attnum - 1).ok();
+        match entry.zip(column).map(|(entry, col)| column_collation(b, &entry.kind, col)) {
+            None | Some(CollState::Nothing | CollState::Unsure) => CollState::Implicit(type_collation),
+            Some(state) => state,
+        }
+    })
+}
+
+/// PG `exprCollation` of an expression over the columns of a table being defined, whose collations
+/// `column` gives by attribute number: 0 when its type is not collatable, `None` when its inputs'
+/// collations conflict. Two different `COLLATE` clauses are an error (42P21).
+pub(super) fn table_expr_collation(
+    b: &Binder,
+    e: &BoundExpr,
+    column: &dyn Fn(i16) -> Option<Oid>,
+) -> Result<Option<Oid>> {
+    let state = collation_state(b, e, &|cr, type_collation| {
+        CollState::Implicit(column(cr.attnum).filter(|c| *c != 0).unwrap_or(type_collation))
+    });
+    Ok(match state {
+        CollState::Explicit(c) | CollState::Implicit(c) => Some(c),
+        CollState::Nothing => Some(0),
+        CollState::Mismatch(x, y) => {
+            let msg = format!(
+                "collation mismatch between explicit collations \"{}\" and \"{}\"",
+                super::expr_func::collation_name(b, x)?,
+                super::expr_func::collation_name(b, y)?
+            );
+            return Err(PgError::new(SqlState::COLLATION_MISMATCH, msg));
+        }
+        CollState::Conflict | CollState::Unsure => None,
+    })
+}
+
+/// [`input_collation_state`] with the state of a column (given its type's collation) from `column`.
+fn collation_state(b: &Binder, e: &BoundExpr, column: &dyn Fn(&ColumnRef, Oid) -> CollState) -> CollState {
     if let ExprKind::Collate(c) = &e.kind {
         return CollState::Explicit(c.collation);
     }
     let type_collation = TypeEnv::type_info(b.env, e.ty.oid).map_or(0, |t| t.collation);
     if type_collation == 0 {
         return CollState::Nothing;
+    }
+    if let ExprKind::Column(cr) = &e.kind {
+        return column(cr, type_collation);
     }
     // A field carries the collation it was declared with, whatever its row was made of.
     if let ExprKind::FieldSelect(f) = &e.kind {
@@ -332,19 +379,8 @@ fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
             return CollState::Implicit(c);
         }
     }
-    if let ExprKind::Column(cr) = &e.kind {
-        let entry = (b.scopes.len().checked_sub(1 + cr.levels_up as usize))
-            .and_then(|level| b.scopes.get(level))
-            .zip((cr.rt_index as usize).checked_sub(1))
-            .and_then(|(scope, k)| scope.range_table.get(k));
-        let column = usize::try_from(cr.attnum - 1).ok();
-        return match entry.zip(column).map(|(entry, col)| column_collation(b, &entry.kind, col)) {
-            None | Some(CollState::Nothing | CollState::Unsure) => CollState::Implicit(type_collation),
-            Some(state) => state,
-        };
-    }
     let mut state = CollState::Nothing;
-    for_each_result_input(e, &mut |child| state = merge_collation(state, input_collation_state(b, child)));
+    for_each_result_input(e, &mut |child| state = merge_collation(state, collation_state(b, child, column)));
     match (&e.kind, state) {
         // A domain declared with a collation of its own imposes it on all but a COLLATE clause.
         (ExprKind::CoerceToDomain(_), CollState::Nothing | CollState::Implicit(_) | CollState::Conflict)

@@ -21,7 +21,7 @@
 //!   (`00:00:02.333333`).
 //! - `min`/`max`: exactly the overloads present in `catalog_data::AGGREGATES` (ints, floats, numeric,
 //!   text, bpchar, bytea (PG18), date/time types, interval, oid, enum (anyenum), arrays (anyarray),
-//!   tid (unsupported type → 0A000)), compared with `compare::cmp_datums`.
+//!   tid), compared with `compare::cmp_datums`.
 //!   Result type = input type (bpchar keeps padding).
 //! - `bool_and`/`every`, `bool_or`; `bit_and`/`bit_or`/`bit_xor` over int2/int4/int8 (and bit, unsupported).
 //! - `any_value(anyelement)`: first non-NULL value.
@@ -104,11 +104,7 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
         }
         "min" | "max" => {
             let t = first_arg_type(name, spec)?;
-            match t.oid {
-                // tid: no PGArbor value semantics yet.
-                27 => Err(unsupported_aggregate(name, t, ctx)),
-                _ => Ok(Box::new(MinMax { ty: t, is_max: name == "max", cur: None })),
-            }
+            Ok(Box::new(MinMax { ty: t, is_max: name == "max", cur: None }))
         }
         "bool_and" | "every" => Ok(Box::new(BoolAgg { is_and: true, n: 0, t: 0, f: 0 })),
         "bool_or" => Ok(Box::new(BoolAgg { is_and: false, n: 0, t: 0, f: 0 })),

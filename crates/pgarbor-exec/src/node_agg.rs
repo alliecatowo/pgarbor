@@ -67,7 +67,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
-use crate::eval_call::{call_function, resolve_handle, with_func_ctx};
+use crate::eval_call::{call_function, resolve_support_handle, with_func_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
 
@@ -162,6 +162,7 @@ impl SupportFunction {
             if p.kind != ProcKind::Function || p.retset {
                 return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
             }
+            crate::perm::require_builtin_privilege_as(&cx.se, oid, owner)?;
             return Ok(Self { oid, strict: p.strict, user_function: None });
         }
         let f = crate::plfunc::lookup(cx, oid)?;
@@ -184,7 +185,7 @@ impl SupportFunction {
             )
             .map(|output| output.into_scalar());
         }
-        let handle = resolve_handle(ex, self.oid, "aggregate support function")?;
+        let handle = resolve_support_handle(ex, self.oid)?;
         call_function(ex, &handle, &args, types, result)
     }
 }
@@ -473,6 +474,8 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
                 rt.sort_keys.clear();
             }
             rt.catalog = Some(catalog);
+        } else {
+            crate::perm::require_builtin_privilege(&b.cx.se, call.agg)?;
         }
         calls.push(rt);
     }

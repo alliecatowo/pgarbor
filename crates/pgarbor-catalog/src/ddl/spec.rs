@@ -268,8 +268,26 @@ pub struct PartitionKeyItemSpec {
     /// Expression key (canonical text + dependencies) and its type.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
-    /// `COLLATE` written on a column key.
+    /// Collation of the expression itself (0 when its type is not collatable).
+    pub expr_collation: Oid,
+    /// Explicit `COLLATE`; `None` = the collation of the column or expression.
     pub collation: Option<Oid>,
+    /// Explicit operator class; `None` = the default class of the key type.
+    pub opclass: Option<Oid>,
+}
+
+impl PartitionKeyItemSpec {
+    /// A plain column key with its own collation and default operator class.
+    pub fn column(name: String) -> Self {
+        PartitionKeyItemSpec {
+            column: Some(name),
+            expr: None,
+            expr_type: None,
+            expr_collation: 0,
+            collation: None,
+            opclass: None,
+        }
+    }
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (...)`.
@@ -730,6 +748,15 @@ pub trait ExprRewriter {
         change: &NameChange,
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// [`ExprRewriter::rewrite_query`] for the condition and actions of a rule of relation `table`.
+    fn rewrite_rule(
+        &self,
+        table: Oid,
+        rule: &crate::model::Rule,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<crate::model::Rule>;
 }
 
 /// Returns every expression unchanged (tests, and statements that provably affect no expression).
@@ -773,6 +800,16 @@ impl ExprRewriter for NoRewrite {
         _env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr> {
         Ok(expr.clone())
+    }
+
+    fn rewrite_rule(
+        &self,
+        _table: Oid,
+        rule: &crate::model::Rule,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<crate::model::Rule> {
+        Ok(rule.clone())
     }
 }
 

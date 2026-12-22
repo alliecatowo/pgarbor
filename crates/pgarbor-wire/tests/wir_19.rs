@@ -228,3 +228,41 @@ fn shutdown_preserves_replacements_and_removes_owned_socket() {
     assert!(paths[1].exists(), "replacement socket was removed");
     assert!(!paths[2].exists(), "original socket was not cleaned up");
 }
+
+#[test]
+fn listener_stays_on_its_branch_through_rename_and_name_reuse() {
+    let db = Database::in_memory().expect("test database");
+    let run = |branch: &str, sql: &str| {
+        let mut session = db.session(branch, Default::default()).expect("session");
+        session.simple_query(sql).expect("query");
+        session.close();
+    };
+    run("main", "create table marker (v int)");
+    db.create_branch("feature", "main").expect("branch");
+    run("feature", "insert into marker values (1)");
+    let server = Server::start(db.clone(), ServerConfig::loopback("feature")).expect("test server");
+    let addr = server.tcp_addr().expect("TCP listener");
+    let connect = || WireClient::connect_tcp(addr, "postgres", "postgres", None);
+    let marker = |client: &mut WireClient| {
+        let response = client.simple_query("select v from marker order by v").expect("query");
+        assert!(response.error.is_none());
+        response.results[0].rows.clone()
+    };
+    let mut first = connect().expect("connect");
+
+    db.rename_branch("feature", "old").expect("rename");
+    db.create_branch("feature", "main").expect("new branch");
+    run("feature", "insert into marker values (2)");
+
+    for sql in ["begin", "insert into marker values (3)", "commit"] {
+        assert!(first.simple_query(sql).expect("query").error.is_none(), "{sql}");
+    }
+    let mut second = connect().expect("connect after rename");
+    let expected = vec![vec![Some(b"1".to_vec())], vec![Some(b"3".to_vec())]];
+    assert_eq!(marker(&mut second), expected);
+
+    drop((first, second));
+    db.delete_branch("old", true).expect("delete");
+    assert!(connect().is_err(), "a deleted branch must not be replaced by its name's new owner");
+    server.shutdown().expect("shutdown");
+}

@@ -34,9 +34,8 @@
 //!   (ignored), USER (member list)`; role names via `env.role_oid` (42704); reserved name prefix `pg_`:
 //!   42939 `role name "pg_x" is reserved` DETAIL `Role names starting with "pg_" are reserved.`
 //!   `password` is stored as given here; hashing (SCRAM) is the executor's.
-//! * [`bind_create_database`] (`Statement::CreateDatabase { db_name, if_not_exists, location, ..}`
-//!   plus sqlparser option list): `CREATE DATABASE n [OWNER r] [TEMPLATE t] [ENCODING 'e'] [LOCALE ..]
-//!   [CONNECTION LIMIT n] [IS_TEMPLATE b] [ALLOW_CONNECTIONS b]` -> `CreateDatabase(BoundCreateDatabase)`.
+//! * [`bind_create_database_options`] (`CREATE DATABASE`, PG grammar): option names and values;
+//!   catalog checks are the executor's -> `CreateDatabase(BoundCreateDatabase)`.
 //!   Only UTF8 encoding is accepted (22023 `new encoding (LATIN1) is incompatible with ...` otherwise).
 //!   Cannot run inside a transaction block (25001 `CREATE DATABASE cannot run inside a transaction
 //!   block`) — that check belongs to the session layer, not here.
@@ -979,33 +978,116 @@ pub fn bind_create_role(b: &mut Binder, kind: RoleStmtKind, name: &Ident, option
     Ok(BoundStatement::CreateRole(Box::new(spec)))
 }
 
-/// `Statement::CreateDatabase`.
+/// `Statement::CreateDatabase`: sqlparser's dialect forms. PostgreSQL's own grammar is parsed by
+/// `parser_extra` and bound by [`bind_create_database_options`].
 pub fn bind_create_database(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let Statement::CreateDatabase { db_name, if_not_exists, or_replace, transient, location, managed_location, clone, .. } =
-        stmt
-    else {
+    let Statement::CreateDatabase { db_name, .. } = stmt else {
         return Err(PgError::internal("binder: bind_create_database called for another statement"));
     };
     let pos = obj_pos(b, db_name);
-    if *or_replace {
-        return Err(diag::syntax("syntax error", pos));
-    }
-    if *transient || location.is_some() || managed_location.is_some() || clone.is_some() {
-        return Err(unsupported("CREATE DATABASE with TRANSIENT, LOCATION or CLONE", pos));
-    }
-    let name = single_name(b, db_name)?;
-    let owner = b.env.current_user();
-    Ok(BoundStatement::CreateDatabase(Box::new(BoundCreateDatabase {
-        name,
-        owner,
+    Err(diag::syntax("syntax error", pos))
+}
+
+/// PG `createdb`'s option checks that need no catalog.
+pub fn bind_create_database_options(
+    b: &mut Binder,
+    name: &Ident,
+    options: &[(String, Option<String>)],
+) -> Result<BoundStatement> {
+    let mut d = BoundCreateDatabase {
+        name: b.ident(name),
+        owner: None,
         template: None,
         encoding: None,
         locale: None,
+        lc_collate: None,
+        lc_ctype: None,
         connection_limit: -1,
         is_template: false,
         allow_connections: true,
-        if_not_exists: *if_not_exists,
-    })))
+        tablespace: None,
+        oid: None,
+    };
+    let number = |option: &str, v: &str| {
+        v.parse::<i64>().map_err(|_| PgError::new(SqlState::SYNTAX_ERROR, format!("{option} requires a numeric value")))
+    };
+    let boolean = |option: &str, v: &str| match v.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("{option} requires a Boolean value"))),
+    };
+    for (option, value) in options {
+        let known = matches!(
+            option.as_str(),
+            "owner" | "template" | "encoding" | "locale" | "lc_collate" | "lc_ctype" | "tablespace"
+                | "connection_limit" | "is_template" | "allow_connections" | "oid" | "strategy"
+                | "locale_provider" | "location" | "builtin_locale" | "icu_locale" | "icu_rules"
+                | "collation_version"
+        );
+        if !known {
+            return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("option \"{option}\" not recognized")));
+        }
+        if option == "location" {
+            b.notice(
+                PgError::notice("LOCATION is not supported anymore")
+                    .with_severity(pgarbor_common::Severity::Warning)
+                    .with_hint("Consider using tablespaces instead."),
+            );
+        }
+        let Some(v) = value else { continue };
+        match option.as_str() {
+            "owner" => d.owner = Some(v.clone()),
+            "template" => d.template = Some(v.clone()),
+            "encoding" => d.encoding = Some(v.clone()),
+            "locale" => d.locale = Some(v.clone()),
+            "lc_collate" => d.lc_collate = Some(v.clone()),
+            "lc_ctype" => d.lc_ctype = Some(v.clone()),
+            "tablespace" => d.tablespace = Some(v.clone()),
+            "is_template" => d.is_template = boolean(option, v)?,
+            "allow_connections" => d.allow_connections = boolean(option, v)?,
+            "connection_limit" => {
+                let n = number(option, v)?;
+                d.connection_limit = i32::try_from(n).ok().filter(|n| *n >= -1).ok_or_else(|| {
+                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid connection limit: {n}"))
+                })?;
+            }
+            "oid" => {
+                let n = number(option, v)?;
+                d.oid = Some(u32::try_from(n).ok().filter(|n| *n >= pgarbor_common::FIRST_NORMAL_OID).ok_or_else(
+                    || {
+                        PgError::new(
+                            SqlState::INVALID_PARAMETER_VALUE,
+                            format!("OIDs less than {} are reserved for system objects", pgarbor_common::FIRST_NORMAL_OID),
+                        )
+                    },
+                )?);
+            }
+            "strategy" => {
+                if !v.eq_ignore_ascii_case("wal_log") && !v.eq_ignore_ascii_case("file_copy") {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid create database strategy \"{v}\""),
+                    )
+                    .with_hint("Valid strategies are \"wal_log\" and \"file_copy\"."));
+                }
+            }
+            "locale_provider" => match v.to_ascii_lowercase().as_str() {
+                "libc" => {}
+                "icu" | "builtin" => {
+                    return Err(PgError::unimplemented("BS-6", "CREATE DATABASE with a non-libc locale provider"));
+                }
+                _ => {
+                    return Err(PgError::new(
+                        SqlState(*b"42P17"),
+                        format!("unrecognized locale provider: {v}"),
+                    ));
+                }
+            },
+            "location" => {}
+            _ => return Err(PgError::unimplemented("BS-6", "CREATE DATABASE with ICU or collation version options")),
+        }
+    }
+    Ok(BoundStatement::CreateDatabase(Box::new(d)))
 }
 
 #[cfg(test)]
@@ -1077,11 +1159,13 @@ mod tests {
             Parsed::Extra(ExtraStatement::Ext(ExtStmt::CreateType { name, body: CreateTypeBody::Listed(rep) })) => {
                 bind_create_type(b, name, Some(rep))
             }
+            Parsed::Extra(ExtraStatement::CreateDatabase { name, options }) => {
+                bind_create_database_options(b, name, options)
+            }
             Parsed::Extra(other) => panic!("unexpected statement in test: {other:?}"),
             Parsed::Ast(stmt) => match &**stmt {
                 Statement::CreateSchema { .. } => bind_create_schema(b, stmt),
                 Statement::CreateDomain(_) => bind_create_domain(b, stmt),
-                Statement::CreateDatabase { .. } => bind_create_database(b, stmt),
                 other => panic!("unexpected statement in test: {other}"),
             },
         })

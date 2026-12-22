@@ -1,11 +1,12 @@
 //! CREATE [OR REPLACE] / ALTER .. RENAME / DROP RULE (catalog side). PG reference: `rewriteDefine.c`,
 //! `rewriteRemove.c`. A user rule lives in its relation's `Relation::rules`; the `_RETURN` rule of a
 //! view is the view definition itself.
+use crate::ddl::spec::ExprRewriter;
+use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{ObjClass, ObjectAddress, RelKind, Relation, Rule, StoredExpr};
+use crate::model::{CatalogObject, ObjClass, ObjectAddress, RelKind, Relation, Rule, StoredExpr};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
-use pgarbor_types::text::format::quote_identifier;
 
 /// Name of the ON SELECT rule of a view.
 pub const RETURN_RULE: &str = "_RETURN";
@@ -19,37 +20,52 @@ pub fn missing_rule(name: &str, table: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("rule \"{name}\" for relation \"{table}\" does not exist"))
 }
 
-/// What a rename changes that stored rule text spells out.
-pub(crate) enum Renamed<'a> {
-    Column { table: Oid, attnum: i16 },
-    Relation { schema: &'a str, name: &'a str },
-    Schema { name: &'a str },
-    /// A function or type, renamed or moved.
-    Object(ObjectAddress),
+/// Whether stored `text` may name an object called `name`, quoted or not.
+fn mentions(text: &str, name: &str) -> bool {
+    text.contains(name) || text.contains(&name.replace('"', "\"\""))
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// Rule conditions and actions are stored as text, which a rename would leave pointing at the old
-    /// name (or at another object that takes it). PG follows the rename; until the text is rewritten the
-    /// rename is refused.
-    pub(crate) fn require_no_rule_names(&mut self, renamed: Renamed<'_>) -> Result<()> {
-        let snap = self.snapshot()?;
-        let needle = match renamed {
-            Renamed::Column { .. } | Renamed::Object(_) => None,
-            Renamed::Relation { schema, name } => {
-                Some(format!("{}.{}", quote_identifier(schema)?, quote_identifier(name)?))
+    /// Rules, policies and SQL-standard routine bodies are stored as whole statements. After a function, type
+    /// or schema named `old_name` was renamed or moved, has `rewriter` bind each with `old` (the catalog before the
+    /// change) and print it again with the current one, so the text keeps following the same objects.
+    pub(crate) fn rewrite_statement_texts(
+        &mut self,
+        old: &CatalogEnv,
+        old_name: &str,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let new = self.env()?;
+        let mut updates = Vec::new();
+        for f in self.data.functions.values() {
+            let Some(body) = f.sql_body.as_ref().filter(|body| mentions(&body.sql, old_name)) else { continue };
+            let text = rewriter.rewrite_routine_body(f, body, old, &new)?;
+            if text != *body {
+                let mut changed = f.clone();
+                changed.sql_body = Some(text);
+                updates.push(CatalogObject::Function(changed));
             }
-            Renamed::Schema { name } => Some(format!("{}.", quote_identifier(name)?)),
-        };
-        let used = snap.user_relations().into_iter().flat_map(|r| r.rules.iter()).any(|rule| match &renamed {
-            Renamed::Column { table, attnum } => rule.depends_on.contains(&ObjectAddress::column(*table, *attnum)),
-            Renamed::Object(addr) => rule.depends_on.contains(addr),
-            _ => needle.as_deref().is_some_and(|n| {
-                rule.exec_qual.iter().chain(rule.exec_actions.iter()).any(|text| text.contains(n))
-            }),
-        });
-        if used {
-            return Err(PgError::unimplemented("SQL-28", "renaming an object that a rule refers to"));
+        }
+        for rel in self.data.relations.values().filter(|r| !r.rules.is_empty() || !r.policies.is_empty()) {
+            let mut changed = rel.clone();
+            for policy in &mut changed.policies {
+                for expr in [&mut policy.using, &mut policy.with_check].into_iter().flatten() {
+                    if mentions(&expr.sql, old_name) {
+                        *expr = rewriter.rewrite_query(rel.oid, expr, old, &new)?;
+                    }
+                }
+            }
+            for rule in &mut changed.rules {
+                if rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
+                    *rule = rewriter.rewrite_rule(rel.oid, rule, old, &new)?;
+                }
+            }
+            if changed.rules != rel.rules || changed.policies != rel.policies {
+                updates.push(CatalogObject::Relation(changed));
+            }
+        }
+        for object in updates {
+            self.put(object)?;
         }
         Ok(())
     }

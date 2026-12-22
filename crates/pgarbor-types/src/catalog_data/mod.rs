@@ -345,6 +345,19 @@ pub struct BuiltinAggregate {
     pub module: ImplModule,
 }
 
+impl BuiltinAggregate {
+    /// `aggnumdirectargs`. PostgreSQL's ordered-set aggregates each aggregate one column, and its
+    /// hypothetical-set ones declare a single `VARIADIC "any"` that covers the direct arguments.
+    pub fn num_direct_args(&self) -> i16 {
+        let declared = builtin_proc(self.oid).map_or(0, |p| p.arg_types.len() as i16);
+        match self.kind {
+            AggKind::Normal => 0,
+            AggKind::OrderedSet => (declared - 1).max(0),
+            AggKind::Hypothetical => declared,
+        }
+    }
+}
+
 /// Binary search a builtin type row by OID.
 pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {
     TYPES.binary_search_by_key(&oid, |t| t.oid).ok().map(|i| &TYPES[i])

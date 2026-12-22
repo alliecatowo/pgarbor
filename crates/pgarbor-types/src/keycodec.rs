@@ -306,7 +306,7 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
     match base {
         oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
         | oids::CIRCLE | oids::RECORD => false,
-        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::MONEY | oids::XID8 | oids::PG_LSN | oids::CHAR | oids::FLOAT4
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::MONEY | oids::XID8 | oids::PG_LSN | oids::TID | oids::CHAR | oids::FLOAT4
         | oids::FLOAT8 | oids::NUMERIC | oids::TEXT | oids::VARCHAR | oids::NAME | oids::ACLITEM | oids::BPCHAR
         | oids::BYTEA | oids::BIT | oids::VARBIT | oids::UUID | oids::INET | oids::CIDR | oids::MACADDR | oids::MACADDR8
         | oids::DATE | oids::TIME | oids::TIMETZ
@@ -350,7 +350,7 @@ fn encode_body(
             Datum::Int8(v) => put_i64(out, *v),
             _ => return Err(type_mismatch("int8", d)),
         },
-        oids::XID8 | oids::PG_LSN => match d {
+        oids::XID8 | oids::PG_LSN | oids::TID => match d {
             Datum::Int8(v) => out.extend_from_slice(&(*v as u64).to_be_bytes()),
             _ => return Err(type_mismatch("int8", d)),
         },

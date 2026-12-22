@@ -115,7 +115,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     // Step 3: render, running the plan first when ANALYZE was requested.
     let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
     let session = ExplainSession { planner, settings };
-    if opts.analyze && executes_query(stmt) {
+    if opts.analyze {
         analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
     } else {
         pgarbor_plan::explain_plan(&plan, opts, &session)
@@ -130,12 +130,6 @@ fn ensure_plannable(stmt: &BoundStatement) -> Result<()> {
     } else {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not supported"))
     }
-}
-
-/// Whether ANALYZE runs the statement. `CREATE TABLE AS ... WITH NO DATA` only creates the table, so it
-/// is explained without running anything.
-fn executes_query(stmt: &BoundStatement) -> bool {
-    !matches!(stmt, BoundStatement::CreateTableAs(ctas) if !ctas.with_data)
 }
 
 /// Step 3 with ANALYZE: execute the plan to completion with per-node instrumentation and render the

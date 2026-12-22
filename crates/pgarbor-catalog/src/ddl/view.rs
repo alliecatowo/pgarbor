@@ -212,10 +212,10 @@ fn view_columns(env: &CatalogEnv, columns: &[ColumnSpec]) -> Result<Vec<Column>>
     Ok(out)
 }
 
-/// Collation name for messages (builtin collations; others are shown by OID).
-fn collation_label(oid: Oid) -> String {
-    match builtin::builtin_collation(oid) {
-        Some(c) => c.name.to_string(),
+/// Collation name for messages.
+fn collation_label(env: &CatalogEnv, oid: Oid) -> String {
+    match env.collation_info(oid) {
+        Some(c) => c.name,
         None => oid.to_string(),
     }
 }
@@ -240,8 +240,8 @@ fn check_replace_columns(old: &[Column], new: &[Column], env: &CatalogEnv) -> Re
                 format!(
                     "cannot change collation of view column \"{}\" from \"{}\" to \"{}\"",
                     o.name,
-                    collation_label(o.collation),
-                    collation_label(n.collation)
+                    collation_label(env, o.collation),
+                    collation_label(env, n.collation)
                 ),
             ));
         }

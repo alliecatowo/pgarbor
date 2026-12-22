@@ -1031,10 +1031,11 @@ impl<'e> Printer<'e> {
                 if *only {
                     self.buf.push_str("ONLY ");
                 }
+                let now = current_name(self.env, *oid, name).to_string();
                 let rel = if self.opts.qualify_non_visible {
                     self.env.qualified_class_name(*oid)?
                 } else {
-                    quote_identifier(name)?
+                    quote_identifier(&now)?
                 };
                 self.buf.push_str(&rel);
                 if refname != current_name(self.env, *oid, name) {

@@ -156,6 +156,23 @@ pub struct OpExpr {
     pub args: Vec<BoundExpr>,
 }
 
+impl OpExpr {
+    /// Collation of the `COLLATE` clause written on an operand, or on an argument of the escape function
+    /// around the pattern of `LIKE ... ESCAPE` and `SIMILAR TO`.
+    pub fn explicit_collation(&self) -> Option<Oid> {
+        // `like_escape`, `similar_to_escape` with and without an escape character.
+        const ESCAPE_FUNCTIONS: [Oid; 3] = [1637, 1986, 1987];
+        let clause = |e: &BoundExpr| match &e.kind {
+            ExprKind::Collate(c) => Some(c.collation),
+            _ => None,
+        };
+        self.args.iter().find_map(|a| match &a.kind {
+            ExprKind::FuncCall(f) if ESCAPE_FUNCTIONS.contains(&f.func) => f.args.iter().find_map(clause),
+            _ => clause(a),
+        })
+    }
+}
+
 /// AND / OR / NOT. PG `BoolExpr`. `And`/`Or` have >= 2 args (LEFT-nested same-op chains are flattened by
 /// the binder), `Not` exactly 1.
 // CONTRACT

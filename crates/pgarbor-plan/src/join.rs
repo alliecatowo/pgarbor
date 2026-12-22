@@ -685,8 +685,8 @@ fn try_index_nested_loop(
     let qual = simplify::make_and(qual_parts);
     // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
     if scan.with_rowid {
-        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::INT8));
-        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::TID));
+        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
     }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
@@ -927,6 +927,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for k in n.bounds.eq.iter_mut() {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => map_in_place(e, f)?,
+                    KeyEq::IsNull => {}
                 }
             }
             map_range(&mut n.bounds.lower, f)?;
