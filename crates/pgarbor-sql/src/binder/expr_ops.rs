@@ -461,7 +461,7 @@ fn bind_connective(b: &mut Binder, left: &Expr, right: &Expr, op: BoolOp, ec: Ex
     let mut args = Vec::with_capacity(operands.len());
     for e in operands {
         let arg = bind_operand(b, e, ec)?;
-        args.push(if arg.ty().oid == oids::BOOL { arg.expr } else { coerce::coerce_to_boolean(b, &arg, what)? });
+        args.push(coerce::coerce_to_boolean(b, &arg, what)?);
     }
     Ok(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op, args })), TypeId::BOOL))
 }
