@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -137,7 +137,7 @@ pub trait EngineServices {
         Ok(Vec::new())
     }
     /// `pgarbor_table_at`; `settings` are the session's values the read should inherit.
-    fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
+    fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<BranchRows> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }
     fn branch_admin(&self, _op: BranchOp, _role: &str) -> Result<()> {

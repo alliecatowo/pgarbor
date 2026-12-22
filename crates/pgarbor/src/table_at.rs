@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use pgarbor_catalog::branch_read::{relation_shape, resolve_on_branch, BranchCatalogs};
-use pgarbor_catalog::session::BranchTable;
+use pgarbor_catalog::session::{BranchRows, BranchTable};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -12,7 +12,7 @@ use pgarbor_types::Datum;
 
 use crate::database::Database;
 use crate::session::Session;
-use crate::types::{SessionOptions, StatementResult};
+use crate::types::SessionOptions;
 
 #[derive(Debug)]
 struct Catalogs {
@@ -38,7 +38,7 @@ pub(crate) fn read(
     current: &str,
     caller: &Arc<pgarbor_core::SessionShared>,
     request: BranchTable,
-) -> Result<Vec<Datum>> {
+) -> Result<BranchRows> {
     caller.interrupts.check()?;
     let branch = request.branch;
     // A second session on this branch could wait forever on locks this one holds.
@@ -56,10 +56,50 @@ pub(crate) fn read(
     let opts = SessionOptions { user: request.session_role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
     let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.session_role)?;
     reader.handle.shared().interrupts.set_parent(caller);
-    rows(&mut reader, &|| caller.interrupts.check(), request)
+    declare(&mut reader, request)?;
+    Ok(Box::new(Rows { reader: Some(reader), caller: Arc::clone(caller), batch: Vec::new().into_iter() }))
 }
 
-fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request: BranchTable) -> Result<Vec<Datum>> {
+/// The rows of an open read. The reader session, with its snapshot and locks, lasts until the last
+/// row is fetched or this is dropped.
+struct Rows {
+    reader: Option<Session>,
+    caller: Arc<pgarbor_core::SessionShared>,
+    batch: std::vec::IntoIter<Vec<Datum>>,
+}
+
+impl Rows {
+    fn refill(&mut self) -> Result<()> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(()) };
+        self.caller.interrupts.check()?;
+        let (rows, done) = reader.portal_rows("", BATCH)?;
+        self.batch = rows.into_iter();
+        if done {
+            self.reader = None;
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for Rows {
+    type Item = Result<Datum>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(row) = self.batch.next() {
+                return Some(Ok(Datum::Record(row)));
+            }
+            self.reader.as_ref()?;
+            if let Err(error) = self.refill() {
+                self.reader = None;
+                return Some(Err(error));
+            }
+        }
+    }
+}
+
+/// Open the reader's unnamed portal on the table, in a transaction of its own.
+fn declare(reader: &mut Session, request: BranchTable) -> Result<()> {
     reader.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
     // Takes the transaction's snapshot, so the column check and the rows see one state.
     reader.simple_query("SELECT 1")?;
@@ -90,25 +130,10 @@ fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request
         .map(|n| n.name.clone())
         .ok_or_else(|| PgError::internal("namespace of the relation not found"))?;
     let columns: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| quote(&c.name)).collect();
-    reader.simple_query(&format!(
-        "DECLARE pgarbor_table_at NO SCROLL CURSOR FOR SELECT {} FROM {}.{}",
-        columns.join(", "),
-        quote(&schema),
-        quote(&rel.name)
-    ))?;
-    let fetch = format!("FETCH {BATCH} FROM pgarbor_table_at");
-    let mut out = Vec::new();
-    loop {
-        check_interrupts()?;
-        let Some(StatementResult::Rows { rows, .. }) = reader.simple_query(&fetch)?.pop().map(|o| o.result) else {
-            return Err(PgError::internal("FETCH returned no rows result"));
-        };
-        let last = rows.len() < BATCH;
-        out.extend(rows.into_iter().map(Datum::Record));
-        if last {
-            return Ok(out);
-        }
-    }
+    let select = format!("SELECT {} FROM {}.{}", columns.join(", "), quote(&schema), quote(&rel.name));
+    // A portal runs its plan as rows are asked for; a SQL cursor would collect them all first.
+    reader.parse("", &select, &[])?;
+    reader.bind("", "", &[], &[], &[])
 }
 
 /// The handle an environment carries.

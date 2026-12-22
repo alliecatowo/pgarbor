@@ -93,6 +93,13 @@ pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row
                 let vals = session_fns::call_set(ex, proc, &args)?;
                 return Ok(values_iter(vals));
             }
+            // Another branch's table is read as it is pulled, not collected like the other calls.
+            if proc.name == "pgarbor_table_at" {
+                let cx: &ExecContext = &*ex.cx;
+                let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);
+                let cctx = CatalogCallCtx { env: &cx.se.env, session: &sess, io_config: &cx.se.io };
+                return sysfuncs::session_fns::open_table_at(&cctx, &args);
+            }
             if sysfuncs::handles(proc) {
                 let cx: &ExecContext = &*ex.cx;
                 let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);

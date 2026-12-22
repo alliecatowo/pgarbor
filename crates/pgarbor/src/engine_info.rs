@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -220,7 +220,7 @@ impl EngineServices for SessionServices<'_> {
         });
         Ok(rows.collect())
     }
-    fn table_at(&self, read: BranchTable, settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
+    fn table_at(&self, read: BranchTable, settings: Vec<(String, String)>) -> Result<BranchRows> {
         let current = self.current_branch()?.unwrap_or_default();
         crate::table_at::read(self.db, settings, &current, self.shared, read)
     }

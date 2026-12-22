@@ -173,3 +173,21 @@ fn branch_reader_preserves_session_and_current_roles() {
     execute(&mut dest, "REVOKE effective_role FROM login_role");
     assert_eq!(caller.simple_query("SELECT id FROM pgarbor_table_at('roles', 't')").expect_err("destination membership").sqlstate.code(), "42501");
 }
+
+#[test]
+fn a_row_limit_stops_the_branch_reader() {
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    // Row 2000 cannot be computed: only a read that stops before it succeeds.
+    execute(&mut dev, "INSERT INTO t SELECT g, 'ok' FROM generate_series(3, 2500) g");
+    execute(&mut dev, "CREATE VIEW v AS SELECT 10 / (id - 2000) AS x FROM t");
+    execute(&mut main, "CREATE VIEW v AS SELECT 0 AS x");
+    execute(&mut main, "BEGIN");
+    assert_eq!(rows(&mut main, "SELECT * FROM pgarbor_table_at('dev', 'v') LIMIT 1"), vec![vec![int(0)]]);
+    // The reader is gone with the statement, so its lock on the other branch is too.
+    execute(&mut dev, "SET lock_timeout = '5s'");
+    execute(&mut dev, "DROP VIEW v");
+    execute(&mut main, "COMMIT");
+    execute(&mut dev, "CREATE VIEW v AS SELECT 10 / (id - 2000) AS x FROM t");
+    fails(&mut main, "SELECT count(*) FROM pgarbor_table_at('dev', 'v')", "22012", "division by zero");
+}
