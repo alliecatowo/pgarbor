@@ -6,7 +6,7 @@
 //! operator classes, and it gives no position for column clauses. [`extract`] removes those clauses from the
 //! tokens and records them, with the position of every element and clause, in a [`TableLayout`] that the
 //! binder reads next to the AST (`Binder::table_layout`).
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
@@ -278,13 +278,40 @@ fn constraint_with(c: &mut Cur, mut k: usize, end: usize) -> Result<Vec<String>>
     if c.is(k, "INCLUDE") && matches!(c.tok(k + 1), Some(Token::LParen)) {
         k = c.after_group(k + 1);
     }
+    let mut options = Vec::new();
     if k < end && c.is(k, "WITH") && matches!(c.tok(k + 1), Some(Token::LParen)) {
-        let options = definition_list(c, k + 1)?;
+        options = definition_list(c, k + 1)?;
         let after = c.after_group(k + 1);
         c.drop_range(k, after);
-        return Ok(options);
+        k = after;
     }
-    Ok(Vec::new())
+    index_tablespace(c, k, end)?;
+    Ok(options)
+}
+
+/// `USING INDEX TABLESPACE name` at `k`: only `pg_default` can hold the constraint's index, so the
+/// clause is checked and removed.
+fn index_tablespace(c: &mut Cur, k: usize, end: usize) -> Result<()> {
+    if !(k + 3 < end && c.is(k, "USING") && c.is(k + 1, "INDEX") && c.is(k + 2, "TABLESPACE")) {
+        return Ok(());
+    }
+    let name = match c.tok(k + 3) {
+        Some(Token::Word(w)) if w.quote_style.is_some() => w.value.clone(),
+        Some(Token::Word(w)) => w.value.to_ascii_lowercase(),
+        _ => return Err(c.syntax_error(k + 3)),
+    };
+    match name.as_str() {
+        "pg_default" => {}
+        "pg_global" => {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "only shared relations can be placed in pg_global tablespace",
+            ));
+        }
+        _ => return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))),
+    }
+    c.drop_range(k, k + 4);
+    Ok(())
 }
 
 fn starts_constraint(c: &Cur, k: usize) -> bool {
@@ -302,6 +329,18 @@ fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElem
     let body = if c.is(start, "CONSTRAINT") { start + 2 } else { start };
     let index_options =
         if c.is(body, "PRIMARY") || c.is(body, "UNIQUE") { constraint_with(c, body, end)? } else { Vec::new() };
+    if c.is(body, "EXCLUDE") {
+        // The clause follows the element list and its `WITH (..)`; the `WHERE (..)` comes after it.
+        let mut k = body + 1;
+        while k < end {
+            if matches!(c.tok(k), Some(Token::LParen)) {
+                k = c.after_group(k);
+                continue;
+            }
+            index_tablespace(c, k, end)?;
+            k += 1;
+        }
+    }
     Ok(TableElement { is_column: false, pos, clauses: vec![Clause { pos, index_options }], ..TableElement::default() })
 }
 
@@ -675,6 +714,17 @@ mod tests {
     use super::*;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::tokenizer::Tokenizer;
+
+    #[test]
+    fn index_tablespace_clause_is_checked_and_removed() {
+        let (text, _) = run("CREATE TABLE t (a int PRIMARY KEY USING INDEX TABLESPACE pg_default, \
+                             UNIQUE (a) USING INDEX TABLESPACE pg_default)");
+        assert!(!text.to_ascii_uppercase().contains("TABLESPACE"), "{text}");
+        let sql = "CREATE TABLE t (a int UNIQUE USING INDEX TABLESPACE nope)";
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
+        let err = extract(toks, &SourceMap::new(sql)).expect_err("unknown tablespace");
+        assert_eq!(err.message, "tablespace \"nope\" does not exist");
+    }
 
     fn run(sql: &str) -> (String, TableLayout) {
         let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
