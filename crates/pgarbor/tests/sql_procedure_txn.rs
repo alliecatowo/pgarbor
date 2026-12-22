@@ -87,3 +87,38 @@ fn a_transaction_boundary_ends_the_local_role_and_search_path_of_a_procedure() {
     .expect("procedure");
     s.simple_query("CALL p()").expect("call");
 }
+
+/// Observed on PostgreSQL 18.6: the portal of a read-only cursor loop outlives COMMIT and ROLLBACK
+/// (PG `HoldPinnedPortals`), and `WHERE CURRENT OF` it no longer names a row.
+#[test]
+fn a_bound_cursor_loop_keeps_its_cursor_across_commit_and_rollback() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "CREATE TABLE log (a int, step text)",
+        // Opening another cursor in the new transaction must leave the loop's cursor alone.
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ DECLARE c CURSOR FOR SELECT a FROM t ORDER BY a; \
+         e CURSOR FOR SELECT 1 AS one; \
+         BEGIN FOR r IN c LOOP INSERT INTO log VALUES (r.a, 'commit'); COMMIT; ROLLBACK; \
+         FOR i IN e LOOP INSERT INTO log VALUES (r.a, 'open'); END LOOP; END LOOP; END $$",
+        "CALL p()",
+        // FETCH in the body goes on from the loop's place.
+        "CREATE PROCEDURE f() LANGUAGE plpgsql AS $$ DECLARE d CURSOR FOR SELECT a FROM t ORDER BY a; x int; \
+         BEGIN FOR r IN d LOOP COMMIT; FETCH d INTO x; INSERT INTO log VALUES (x, 'fetch ' || r.a); \
+         END LOOP; END $$",
+        "CALL f()",
+        // The expected rows, as a block that raises when they differ.
+        "DO $$ BEGIN ASSERT (SELECT array_agg(a || ' ' || step ORDER BY a, step) FROM log WHERE a IS NOT NULL) \
+         = ARRAY['1 commit', '1 open', '2 commit', '2 fetch 1', '2 open', '3 commit', '3 open']; \
+         ASSERT (SELECT step FROM log WHERE a IS NULL) = 'fetch 3'; END $$",
+        "CREATE PROCEDURE cur() LANGUAGE plpgsql AS $$ DECLARE c CURSOR FOR SELECT a FROM t; \
+         BEGIN FOR r IN c LOOP COMMIT; UPDATE t SET a = a WHERE CURRENT OF c; END LOOP; END $$",
+    ] {
+        s.simple_query(sql).expect(sql);
+    }
+    let err = s.simple_query("CALL cur()").expect_err("held cursor");
+    assert_eq!(err.sqlstate.code(), "24000");
+    assert!(err.message.ends_with("is held from a previous transaction"), "{}", err.message);
+}

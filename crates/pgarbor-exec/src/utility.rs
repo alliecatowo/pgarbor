@@ -266,6 +266,7 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
         let defaults = guc.transaction_boundary(committed)?;
         Ok((!chain).then_some(defaults))
     })?;
+    crate::cursors::hold_pinned(services.backend_pid(), cx.txn.txn_id());
     if commit {
         cx.se.env = cx.se.env.clone().with_committed(None);
     } else if let Some(env) = &cx.stmt.boundary_env {

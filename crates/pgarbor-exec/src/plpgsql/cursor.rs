@@ -270,6 +270,10 @@ impl Interp {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
         self.open_portal(cx, &name, rows, scroll, text)?;
+        cursors::with_portal(pid(cx), txn, &name, |p| {
+            p.pinned = true;
+            Ok(())
+        })?;
         // The cursor variable names the portal while the loop runs.
         let unnamed = self.var_value(idx).is_null();
         if unnamed {
@@ -282,6 +286,8 @@ impl Interp {
             let t = PlTarget { name: vec![target.to_string()], subscripts: Vec::new(), text: target.to_string(), offset: 0 };
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
+                // The body may have ended the transaction, which moves the pinned portal to the new one.
+                let txn = cx.txn.txn_id();
                 let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
                 Ok(rows.pop())
             };
@@ -291,7 +297,7 @@ impl Interp {
             flow
         })();
         self.pop_scope();
-        cursors::close(pid(cx), txn, &name);
+        cursors::close(pid(cx), cx.txn.txn_id(), &name);
         if unnamed {
             self.vars.borrow_mut()[idx].value = Datum::Null;
         }

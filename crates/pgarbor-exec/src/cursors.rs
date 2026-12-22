@@ -34,6 +34,10 @@ pub struct Portal {
     pub binary: bool,
     /// Transaction that created the cursor.
     pub txn_id: u64,
+    /// A running PL/pgSQL `FOR` loop reads it, so it outlives COMMIT and ROLLBACK (PG `pinned`).
+    pub pinned: bool,
+    /// Carried past the transaction that created it, where `WHERE CURRENT OF` cannot use it.
+    pub held: bool,
     /// Source text (`pg_cursors.statement`).
     pub statement: String,
     pub creation_ms: i64,
@@ -90,18 +94,25 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.to_string()).unwrap_or_default();
     let (pid, txn_id) = (ex.cx.se.services.backend_pid(), ex.cx.txn.txn_id());
     if exists(pid, txn_id, &name) {
-        return with_portal(pid, txn_id, &name, |p| p.positions.row_of(&name, p.cur, table, &table_name));
+        return with_portal(pid, txn_id, &name, |p| match p.held {
+            true => Err(held_cursor(&name)),
+            false => p.positions.row_of(&name, p.cur, table, &table_name),
+        });
     }
     let place = PLACES.with(|p| p.borrow().get(&(pid, name.clone())).and_then(Weak::upgrade));
     let place = place.ok_or_else(|| missing(&name))?;
     if place.held.get() {
-        return Err(cursor_state(format!("cursor \"{name}\" is held from a previous transaction")));
+        return Err(held_cursor(&name));
     }
     place.positions.row_of(&name, place.cur.get(), table, &table_name)
 }
 
 fn cursor_state(message: String) -> PgError {
     PgError::new(SqlState::INVALID_CURSOR_STATE, message)
+}
+
+fn held_cursor(name: &str) -> PgError {
+    cursor_state(format!("cursor \"{name}\" is held from a previous transaction"))
 }
 
 impl CursorPositions {
@@ -143,6 +154,8 @@ impl Portal {
             holdable: false,
             binary: false,
             txn_id,
+            pinned: false,
+            held: false,
             statement: String::new(),
             creation_ms: 0,
             positions: Rc::default(),
@@ -394,6 +407,17 @@ pub fn end_transaction(pid: i32, txn_id: u64, committed: bool) {
             }
             committed || portal.txn_id != txn_id
         })
+    });
+}
+
+/// COMMIT or ROLLBACK inside a procedure: the pinned cursors of `pid` move to transaction `txn_id`
+/// (PG `HoldPinnedPortals`).
+pub fn hold_pinned(pid: i32, txn_id: u64) {
+    REGISTRY.with(|r| {
+        for (_, portal) in r.borrow_mut().iter_mut().filter(|((p, _), portal)| *p == pid && portal.pinned) {
+            portal.txn_id = txn_id;
+            portal.held = true;
+        }
     });
 }
 
