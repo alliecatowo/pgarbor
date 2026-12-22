@@ -31,8 +31,8 @@
 //!    * `FunctionCall` -> `function_call::handle` (FunctionCallResponse or ErrorResponse, then
 //!      ReadyForQuery);
 //!    * `Password` -> FATAL `08P01` `invalid frontend message type 112`.
-//! 5. After every Query and every Sync: `notify_out::deliver` when idle (NotificationResponse after
-//!    ReadyForQuery, as PG does).
+//! 5. After every Query and every Sync, notifications go out before ReadyForQuery when idle, as PG does
+//!    (`notify_out::queue`); `notify_out::deliver` sends those that arrive later.
 //!
 //! ## Panics
 //! A panic inside `Session` code must not take the server down: the connection thread

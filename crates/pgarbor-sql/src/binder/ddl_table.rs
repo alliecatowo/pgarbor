@@ -1024,7 +1024,7 @@ pub fn bind_create_table_as_execute(b: &mut Binder, create: &Statement, execute:
     ct.columns.clear();
     let mut bound = bind_create_table_as(b, &ct)?;
     if let BoundStatement::CreateTableAs(ctas) = &mut bound {
-        let BoundStatement::Execute(exe) = super::plhook::without_hook(|| super::utility::bind_execute(b, execute))? else {
+        let BoundStatement::Execute(exe) = super::plhook::without_variables(b.src, || super::utility::bind_execute(b, execute))? else {
             return Err(PgError::internal("EXECUTE did not bind as EXECUTE"));
         };
         ctas.execute = Some(Box::new((*exe, aliases)));

@@ -52,7 +52,7 @@ use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::run_stmt::{statement_needs_snapshot, ParamValues};
+use crate::run_stmt::{statement_needs_snapshot, statement_reads_in_passing, ParamValues};
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, StatementDescription, StatementResult};
@@ -349,15 +349,24 @@ impl Session {
         } else if let Some(txn) = self.txn.as_mut() {
             if raw.as_ref().is_some_and(statement_needs_snapshot) {
                 txn.begin_statement()?;
+            } else if raw.as_ref().is_some_and(statement_reads_in_passing) {
+                txn.begin_passing_statement()?;
             }
         }
-        let env = self.refresh_env()?;
+        let env = self.refresh_env();
+        if let Some(txn) = self.txn.as_mut() {
+            txn.end_passing_statement();
+        }
+        let env = env?;
         let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
                 let mut lost = Vec::new();
-                let out = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
+                let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
                 self.pending_notices.append(&mut lost);
-                let out = out?;
+                if bound.is_err() {
+                    self.check_lock_table_block(r)?;
+                }
+                let out = bound?;
                 let columns = self.describe_columns(&env, &out.statement)?;
                 let role = plan_role(&env, out.depends_on_role);
                 (Some(out.statement), out.param_types, columns, out.notices, role)
@@ -766,15 +775,21 @@ impl Session {
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
+        let takes_rows = self.rule_results.is_some() && matches!(stmt, BoundStatement::Rewritten(_));
+        let mut rule_rows = takes_rows.then(Vec::new);
         let run = self.with_exec(command, &env, values, types, |cx| {
-            match chan.as_deref_mut() {
+            cx.stmt.rule_rows = rule_rows.take();
+            let result = match chan.as_deref_mut() {
                 Some(c) => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, c),
                 None => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, &mut NoCopyChannel),
-            }
+            };
+            rule_rows = cx.stmt.rule_rows.take();
+            result
         });
         self.copy_channel = chan;
         let (exec_result, effects) = run?;
         self.pending_notices.extend(effects.notices);
+        self.set_rule_results(&env, rule_rows)?;
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
             ExecResult::Command { tag } => Ok(StatementResult::Command { tag }),

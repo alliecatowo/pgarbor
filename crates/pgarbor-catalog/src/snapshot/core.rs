@@ -374,6 +374,24 @@ impl CatalogSnapshot {
     pub fn type_obj(&self, oid: Oid) -> Option<&TypeObj> {
         self.inner.data.types.get(&oid)
     }
+    /// The enum labels that got another name between `then` and this catalog, as (type, old name, new name). A name
+    /// that another label of the type has now is left out: it does not tell which one a stored value means.
+    pub fn labels_renamed_since(&self, then: &CatalogSnapshot) -> Vec<(Oid, String, String)> {
+        let mut out = Vec::new();
+        for (oid, before) in &then.inner.data.types {
+            let (TypeDef::Enum { labels: before }, Some(TypeDef::Enum { labels: now })) =
+                (&before.def, self.type_obj(*oid).map(|t| &t.def))
+            else {
+                continue;
+            };
+            for old in before.iter().filter(|old| now.iter().all(|l| l.label != old.label)) {
+                if let Some(new) = now.iter().find(|l| l.oid == old.oid) {
+                    out.push((*oid, old.label.clone(), new.label.clone()));
+                }
+            }
+        }
+        out
+    }
     pub fn user_type(&self, oid: Oid) -> Option<UserTypeRef> {
         self.inner.idx.user_types.get(&oid).copied()
     }

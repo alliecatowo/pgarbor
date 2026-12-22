@@ -18,5 +18,5 @@ pub mod tag;
 pub use advisory::{AdvisoryKey, AdvisoryMode, AdvisoryScope, UnlockResult};
 pub use manager::LockManager;
 pub use mode::LockMode;
-pub use table::{LockInfo, LockScope};
+pub use table::{KeyWait, LockInfo, LockScope};
 pub use tag::LockTag;

@@ -1,0 +1,174 @@
+//! What a transaction with one snapshot for all its statements (REPEATABLE READ, SERIALIZABLE) sees of later
+//! commits. PostgreSQL reads rows as of that snapshot, but looks relations, columns, types and so on up in the
+//! catalog as of now. So a table made meanwhile is there and empty, an added column shows its default, and the
+//! old rows of a table that was truncated or written again are gone.
+//!
+//! [`LaterCatalog`] is that view of the catalog, renewed for each statement. TRUNCATE and the like change
+//! rows for every snapshot, which the trees do not tell: the transaction that does it reports it here when it
+//! commits ([`StorageChanges`]), as long as there is a transaction that has to know.
+use crate::shared_keys;
+use crate::types::SubXactId;
+use pgarbor_common::rowver::{position_key, positions_key};
+use pgarbor_common::{BranchId, CommitSeq, KvIter, Oid, RelId, Result, SpaceId, TxnId};
+use pgarbor_storage::TreeSnapshot;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// What a relation holds for the snapshots taken before the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageChange {
+    /// Nothing: TRUNCATE, or a rewrite whose rows are new row versions (ALTER TABLE).
+    Emptied,
+    /// The new rows, as PostgreSQL writes them frozen (REFRESH MATERIALIZED VIEW).
+    Frozen,
+}
+
+type Changed = BTreeMap<RelId, StorageChange>;
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Transactions with a snapshot of their own, by id, and when it was taken (0: about to be).
+    readers: HashMap<TxnId, CommitSeq>,
+    changes: HashMap<(BranchId, Oid, RelId), (CommitSeq, StorageChange)>,
+}
+
+/// Committed storage changes that a running transaction may have to know.
+#[derive(Debug, Default)]
+pub(crate) struct StorageChanges(Mutex<Inner>);
+
+impl StorageChanges {
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before transaction `txn` takes its snapshot (`taken` = 0), and again once it has it.
+    pub(crate) fn add_reader(&self, txn: TxnId, taken: CommitSeq) {
+        self.inner().readers.insert(txn, taken);
+    }
+
+    pub(crate) fn remove_reader(&self, txn: TxnId) {
+        let mut inner = self.inner();
+        if inner.readers.remove(&txn).is_none() {
+            return;
+        }
+        match inner.readers.values().min().copied() {
+            None => inner.changes.clear(),
+            Some(oldest) => inner.changes.retain(|_, (seq, _)| *seq > oldest),
+        }
+    }
+
+    /// The commit `seq` made `changes`. Called before its table locks go, so whoever gets one sees them.
+    pub(crate) fn publish(&self, branch: BranchId, database: Oid, seq: CommitSeq, changes: &[(SubXactId, RelId, StorageChange)]) {
+        let mut inner = self.inner();
+        if inner.readers.is_empty() {
+            return;
+        }
+        for (_, relid, change) in changes {
+            inner.changes.insert((branch, database, *relid), (seq, *change));
+        }
+    }
+
+    pub(crate) fn since(&self, branch: BranchId, database: Oid, seq: CommitSeq) -> Changed {
+        let inner = self.inner();
+        let of_database = inner.changes.iter().filter(|((b, d, _), (at, _))| *b == branch && *d == database && *at > seq);
+        of_database.map(|((_, _, relid), (_, change))| (*relid, *change)).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Later,
+    Nowhere,
+}
+
+/// Committed data newer than a transaction's snapshot, and the keys that are read from it.
+#[derive(Debug)]
+pub struct LaterCatalog {
+    tree: TreeSnapshot,
+    shared: Option<TreeSnapshot>,
+    commit_seq: CommitSeq,
+    changed: Changed,
+    /// Disjoint key ranges `[low, high)` in key order that are not read from the snapshot.
+    ranges: Vec<(Vec<u8>, Vec<u8>, Source)>,
+}
+
+impl LaterCatalog {
+    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed) -> LaterCatalog {
+        // Sequences are not versioned: their state is always the latest.
+        let latest = (SpaceId::CATALOG.prefix().to_vec(), SpaceId(SpaceId::SEQUENCES.0 + 1).prefix().to_vec());
+        // The versions of the catalog, `cat:version` and so on, are beside it.
+        let version = |end: &[u8]| [&SpaceId::BRANCH_META.prefix()[..], end].concat();
+        let mut ranges = vec![(latest.0, latest.1, Source::Later), (version(b"cat:"), version(b"cat;"), Source::Later)];
+        for (relid, change) in &changed {
+            let source = match change {
+                StorageChange::Emptied => Source::Nowhere,
+                StorageChange::Frozen => Source::Later,
+            };
+            // The rows or entries, and where moved rows are.
+            for first in [relid.to_be_bytes().to_vec(), positions_key(*relid)] {
+                let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(*relid, u64::MAX) };
+                end.push(0);
+                ranges.push((first, end, source));
+            }
+        }
+        ranges.sort_by(|a, b| a.0.cmp(&b.0));
+        LaterCatalog { tree, shared, commit_seq, changed, ranges }
+    }
+
+    pub(crate) fn commit_seq(&self) -> CommitSeq {
+        self.commit_seq
+    }
+
+    pub(crate) fn changed(&self) -> &Changed {
+        &self.changed
+    }
+
+    /// The value of `key` if it is not read from the snapshot.
+    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        let after = self.ranges.partition_point(|(low, _, _)| low.as_slice() <= key);
+        match after.checked_sub(1).and_then(|i| self.ranges.get(i)).filter(|(_, high, _)| key < high.as_slice()) {
+            None => Ok(None),
+            Some((_, _, Source::Nowhere)) => Ok(Some(None)),
+            Some((_, _, Source::Later)) => crate::txn::base_get(&self.tree, self.shared.as_ref(), key).map(Some),
+        }
+    }
+
+    /// Scan `own`, except for the ranges that are read elsewhere.
+    pub(crate) fn scan<'a>(
+        &'a self,
+        own: (&'a TreeSnapshot, Option<&'a TreeSnapshot>),
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<KvIter<'a>> {
+        let mut out: Vec<KvIter<'a>> = Vec::new();
+        let mut from: &[u8] = &[];
+        for (low, high, source) in &self.ranges {
+            if let Some((lower, upper)) = shared_keys::clip(lower, upper, from, low) {
+                out.push(crate::txn::base_scan(own.0, own.1, lower, upper)?);
+            }
+            if let Some((lower, upper)) = shared_keys::clip(lower, upper, low, high)
+                && *source == Source::Later
+            {
+                out.push(crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)?);
+            }
+            from = high;
+        }
+        let past = match upper {
+            Bound::Included(k) => k >= from,
+            Bound::Excluded(k) => k > from,
+            Bound::Unbounded => true,
+        };
+        if past {
+            let lower = match lower {
+                Bound::Included(k) | Bound::Excluded(k) if k >= from => lower,
+                _ => Bound::Included(from),
+            };
+            out.push(crate::txn::base_scan(own.0, own.1, lower, upper)?);
+        }
+        Ok(match out.len() {
+            1 => out.swap_remove(0),
+            _ => Box::new(out.into_iter().flatten()),
+        })
+    }
+}

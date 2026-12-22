@@ -131,14 +131,20 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
     }
 }
 
-/// One `pg_locks` row from the core diagnostics row (one-to-one; `waitstart` converted).
-fn lock_from_diag(r: pgarbor_core::diag::LockRow) -> LockRow {
-    LockRow {
+/// One `pg_locks` row from the core diagnostics row (`waitstart` and the tuple's place converted).
+fn lock_from_diag(r: pgarbor_core::diag::LockRow) -> Result<LockRow> {
+    let place = match r.slot {
+        Some(slot) => Some(pgarbor_types::tid::block_and_offset(&pgarbor_types::tid::from_rowid(slot)?)?),
+        None => None,
+    };
+    // A shared catalog belongs to no database, and its locks do not take the fast path.
+    let shared = r.locktype == "relation" && r.relation.is_some_and(|oid| pgarbor_catalog::vrel::pg_class::SHARED_CATALOGS.contains(&oid));
+    Ok(LockRow {
         locktype: r.locktype,
-        database: r.database,
+        database: if shared { Some(0) } else { r.database },
         relation: r.relation,
-        page: r.page,
-        tuple: r.tuple,
+        page: place.map(|(page, _)| page as i32),
+        tuple: place.map(|(_, tuple)| tuple as i16),
         virtualxid: r.virtualxid,
         transactionid: r.transactionid,
         classid: r.classid,
@@ -148,9 +154,9 @@ fn lock_from_diag(r: pgarbor_core::diag::LockRow) -> LockRow {
         pid: r.pid,
         mode: r.mode,
         granted: r.granted,
-        fastpath: r.fastpath,
+        fastpath: r.fastpath && !shared,
         waitstart: r.waitstart_ms.map(unix_ms_to_timestamptz),
-    }
+    })
 }
 
 /// One `pg_prepared_statements` row for a named prepared statement.
@@ -197,12 +203,23 @@ impl EngineServices for SessionServices<'_> {
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
+        pgarbor_exec::cursors::end_transaction(pid);
         let mut listen = self.listen.borrow_mut();
         if committed {
             listen.at_commit(self.db.notify_hub(), pid);
         } else {
             listen.at_abort();
         }
+    }
+    fn subtransaction_started(&self) {
+        self.listen.borrow_mut().begin_level(None);
+    }
+    fn subtransaction_ended(&self, rolled_back: bool) {
+        let mut listen = self.listen.borrow_mut();
+        if rolled_back {
+            listen.rollback_level(None);
+        }
+        listen.release_level(None);
     }
     fn compiled_signature(&self, version: u64, current: String) -> String {
         self.signatures.borrow_mut().entry(version).or_insert(current).clone()
@@ -271,7 +288,7 @@ impl EngineServices for SessionServices<'_> {
     fn locks(&self) -> Result<Vec<LockRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::lock_rows(engine, Some(self.shared.branch))?;
-        Ok(rows.into_iter().map(lock_from_diag).collect())
+        rows.into_iter().map(lock_from_diag).collect()
     }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         let mut rows = Vec::new();
@@ -388,11 +405,18 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
-        Ok(self.cursors.clone())
+        // Those of PL/pgSQL come and go while the statement runs.
+        let mut rows = self.cursors.clone();
+        rows.extend(pgarbor_exec::cursors::listed(self.shared.id.0));
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
     }
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         let engine: &Engine = self.db.engine();
         diag::blocking_pids(engine, SessionId(pid))
+    }
+    fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
+        diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
     }
     fn database_file(&self) -> Option<std::path::PathBuf> {
         self.db.engine().container().host_path()

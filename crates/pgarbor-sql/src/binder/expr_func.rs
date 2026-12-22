@@ -793,12 +793,30 @@ struct CallFlags {
 
 /// Is this argument the parser's `VARIADIC` marker (`crate::parser::VARIADIC_MARKER`)?
 pub(super) fn is_variadic_marker(a: &FunctionArg) -> bool {
+    variadic_marker(a).is_some()
+}
+
+fn variadic_marker(a: &FunctionArg) -> Option<&sqlparser::ast::Ident> {
     let id = match a {
         FunctionArg::Named { name, .. } => Some(name),
         FunctionArg::ExprNamed { name: Expr::Identifier(id), .. } => Some(id),
         _ => None,
     };
-    id.is_some_and(|i| i.quote_style == Some('"') && i.value == crate::parser::VARIADIC_MARKER)
+    id.filter(|i| i.quote_style == Some('"') && i.value.starts_with(crate::parser::VARIADIC_MARKER))
+}
+
+/// The parameter that a `VARIADIC name => expr` argument names.
+pub(super) fn variadic_arg_name(a: &FunctionArg) -> Option<sqlparser::ast::Ident> {
+    variadic_marker(a).and_then(crate::parser::variadic_name)
+}
+
+/// Note that a call names parameter `id`, which it may do once.
+pub(super) fn add_arg_name(b: &mut Binder, names: &[Option<String>], id: &sqlparser::ast::Ident) -> Result<Option<String>> {
+    let n = b.ident(id);
+    if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
+        return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
+    }
+    Ok(Some(n))
 }
 
 /// Does the call use the VARIADIC keyword (`f(a, VARIADIC arr)`)? PG grammar allows it only as the
@@ -1127,15 +1145,22 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
             let mut seen_named = false;
             for a in &list.args {
                 if is_variadic_marker(a) {
-                    // `VARIADIC expr` (the last argument): bound as a plain positional argument; the
-                    // variadic flag itself comes from `variadic_call`.
+                    // The last argument, with or without a name; the variadic flag itself comes from
+                    // `variadic_call`.
                     let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
                     | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(e), .. }) = a
                     else {
                         return Err(diag::syntax("syntax error", pos));
                     };
+                    let name = match variadic_arg_name(a) {
+                        Some(id) => add_arg_name(b, &names, &id)?,
+                        None if seen_named => {
+                            return Err(diag::syntax("positional argument cannot follow named argument", super::ddl_function::variadic_pos(b, e)));
+                        }
+                        None => None,
+                    };
                     args.push(bind_arg(b, e, ec)?);
-                    names.push(None);
+                    names.push(name);
                     continue;
                 }
                 match a {
@@ -1157,23 +1182,17 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                     }
                     FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } => {
                         seen_named = true;
-                        let n = b.ident(name);
-                        if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(name.span)));
-                        }
+                        let name = add_arg_name(b, &names, name)?;
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
-                        names.push(Some(n));
+                        names.push(name);
                     }
                     FunctionArg::ExprNamed { name: Expr::Identifier(id), arg: FunctionArgExpr::Expr(e), .. } => {
                         seen_named = true;
-                        let n = b.ident(id);
-                        if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
-                        }
+                        let name = add_arg_name(b, &names, id)?;
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
-                        names.push(Some(n));
+                        names.push(name);
                     }
                     _ => return Err(diag::syntax("syntax error", pos)),
                 }

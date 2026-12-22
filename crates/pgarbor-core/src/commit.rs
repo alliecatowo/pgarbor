@@ -179,7 +179,8 @@ impl Txn {
             engine.sequences().invalidate_keys(&self.branch, self.database, &seq_relids);
         }
         self.slot_counters_saved(&slot_counters);
-        self.finish_versions(true);
+        self.finish_versions(Some(seq));
+        engine.storage_changes.publish(self.branch, self.database, seq, &self.storage_changes);
         // The commit is durable; a lock-release failure cannot undo it.
         let _ = self.release_all();
         // 6. Session activity.
@@ -218,7 +219,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     // Shared rows go to their own tree; both roots move in this one storage transaction.
     // A session of the shared database keeps every key in that one tree.
     let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        txn.overlay.as_map().clone().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
+        txn.overlay.committed_entries().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
     local.extend(guarded_writes(txn, &w.tree(old_root))?);
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
     let local = WriteBatch::from_map(local);

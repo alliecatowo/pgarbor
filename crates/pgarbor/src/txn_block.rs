@@ -58,14 +58,13 @@
 //!   no warning in `ImplicitBlock`/`InBlock`. Tag `SET`.
 //! * `SET SESSION CHARACTERISTICS AS TRANSACTION modes`: updates `default_transaction_isolation`,
 //!   `default_transaction_read_only`, `default_transaction_deferrable` (session scope). Tag `SET`.
-//! `SET LOCAL` warns (25P01) only in state `Started`. `LOCK`/`DECLARE` use `require_transaction_block`,
-//! the savepoint commands `require_explicit_block`,
+//! `SET LOCAL` warns (25P01) only in state `Started`. `SAVEPOINT` uses `require_transaction_block`, `LOCK` `require_any_block`,
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
-use pgarbor_exec::large_object;
+use pgarbor_exec::{cursors, large_object};
 use pgarbor_common::{PgError, Result, Severity, SqlState};
-use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
+use pgarbor_core::{CommitOutcome, IsolationLevel, SubXactId, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
@@ -165,7 +164,10 @@ pub fn allowed_in_failed_block(stmt: &BoundStatement) -> bool {
     matches!(
         stmt,
         BoundStatement::Transaction(
-            TransactionStmt::Commit { .. } | TransactionStmt::Rollback { .. } | TransactionStmt::RollbackToSavepoint(_)
+            TransactionStmt::Commit { .. }
+                | TransactionStmt::Rollback { .. }
+                | TransactionStmt::RollbackToSavepoint(_)
+                | TransactionStmt::PrepareTransaction(_)
         )
     )
 }
@@ -226,7 +228,7 @@ impl Session {
                     self.pending_notices.extend(side.notices);
                     return Ok(());
                 }
-                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -304,6 +306,7 @@ impl Session {
         self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         large_object::end_transaction(pid);
+        cursors::end_transaction(pid);
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
@@ -331,12 +334,18 @@ impl Session {
         unwound
     }
 
-    /// Characteristics of a block chained from a failed one: the abort already reverted the
-    /// transaction-scoped `transaction_isolation` / `transaction_read_only` settings, so xact.c
-    /// `RestoreTransactionCharacteristics` restores the session defaults.
-    fn chain_defaults(&self) -> Result<TxnOptions> {
-        let defaults = guc_derive::txn_defaults(&self.guc)?;
-        Ok(TxnOptions { kind: TxnKind::Explicit, ..defaults })
+    /// Characteristics of the block `AND CHAIN` starts after the current one, which is rolled back when
+    /// `aborts`. PG saves them once the block's subtransactions are gone: an aborted one takes its
+    /// read-only setting along. A statement that failed outside any savepoint has aborted the
+    /// transaction itself, and with it the modes of its BEGIN and SET TRANSACTION: what it started with
+    /// is left, the session defaults or the modes of the block it was chained to.
+    fn chain_characteristics(&self, aborts: bool) -> Result<TxnOptions> {
+        let txn = self.txn.as_ref().ok_or_else(no_txn_err)?;
+        if self.block == BlockState::Failed && txn.savepoint_depth() == 0 {
+            return Ok(TxnOptions { kind: TxnKind::Explicit, ..txn.initial_options() });
+        }
+        let read_only = if aborts { txn.is_read_only_outside_savepoints() } else { txn.is_read_only() };
+        Ok(TxnOptions { read_only, ..characteristics(txn) })
     }
 
     /// Start a new explicit block with the given characteristics (`AND CHAIN`).
@@ -415,11 +424,10 @@ impl Session {
     fn commit_statement(&mut self, chain: bool) -> Result<StatementResult> {
         match self.block {
             BlockState::InBlock | BlockState::Failed => {
-                let failed = self.block == BlockState::Failed;
-                let chars = characteristics(self.txn.as_ref().ok_or_else(no_txn_err)?);
+                let kept = self.chain_characteristics(self.block == BlockState::Failed)?;
                 let outcome = self.end_transaction(true)?;
                 if chain {
-                    self.start_chained(if failed { self.chain_defaults()? } else { chars })?;
+                    self.start_chained(kept)?;
                 }
                 Ok(command(tag_for(outcome)))
             }
@@ -437,15 +445,81 @@ impl Session {
         }
     }
 
+    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). `max_prepared_transactions`
+    /// is 0, PostgreSQL's default, and cannot be changed: a transaction is never prepared. The statement
+    /// ends it all the same, after the checks that come first at the end of any transaction.
+    fn prepare_transaction(&mut self, gid: &str) -> Result<StatementResult> {
+        if matches!(self.block, BlockState::Started | BlockState::ImplicitBlock) {
+            self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
+        }
+        if matches!(self.block, BlockState::Started | BlockState::Failed) {
+            self.end_transaction(false)?;
+            return Ok(command("ROLLBACK"));
+        }
+        let refused = self.check_preparable(gid);
+        self.end_transaction(false)?;
+        Err(refused)
+    }
+
+    /// Why the open transaction cannot be prepared, in the order PG `PrepareTransaction` finds out.
+    fn check_preparable(&mut self, gid: &str) -> PgError {
+        let refuse = |why: &str| {
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}"))
+        };
+        if let Err(e) = self.run_deferred() {
+            return e;
+        }
+        if self.portals.has_new_holdable_cursor() {
+            return refuse("created a cursor WITH HOLD");
+        }
+        if let Err(e) = self.run_on_commit() {
+            return e;
+        }
+        match self.used_temp_relations() {
+            Ok(true) => return refuse("operated on temporary objects"),
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+        if self.txn.as_ref().is_some_and(Txn::has_exported_snapshots) {
+            return refuse("exported snapshots");
+        }
+        // PG `GIDSIZE`, with the terminating zero.
+        if gid.len() >= 200 {
+            let message = format!("transaction identifier \"{gid}\" is too long");
+            return PgError::new(SqlState::INVALID_PARAMETER_VALUE, message);
+        }
+        PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
+            .with_hint("Set \"max_prepared_transactions\" to a nonzero value.")
+    }
+
+    /// Whether the open transaction created a temporary relation or holds a lock on one (PG
+    /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
+    fn used_temp_relations(&mut self) -> Result<bool> {
+        let session = self.handle.id();
+        let env = self.refresh_env()?;
+        let Some(temp) = env.existing_temp_namespace() else { return Ok(false) };
+        let locks = self.db.engine().locks().snapshot()?;
+        let locked = |oid| locks.iter().any(|l| l.session == session && l.granted && l.tag.relation == Some(oid));
+        let created = |oid| env.committed().is_some_and(|c| c.relation(oid).is_none());
+        let used = env.snapshot().user_relations().any(|r| r.namespace == temp && (created(r.oid) || locked(r.oid)));
+        Ok(used)
+    }
+
+    /// `COMMIT PREPARED` / `ROLLBACK PREPARED`: no transaction is ever prepared.
+    fn finish_prepared(&mut self, what: &str, gid: &str) -> Result<StatementResult> {
+        self.prevent_in_transaction_block(what)?;
+        let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
+        Err(PgError::new(SqlState::UNDEFINED_OBJECT, message))
+    }
+
     /// `ROLLBACK [AND CHAIN]` / `ABORT` (module docs).
     fn rollback_statement(&mut self, chain: bool) -> Result<StatementResult> {
         match self.block {
             BlockState::InBlock | BlockState::Failed => {
-                let failed = self.block == BlockState::Failed;
-                let chars = characteristics(self.txn.as_ref().ok_or_else(no_txn_err)?);
+                let kept = self.chain_characteristics(true)?;
                 self.end_transaction(false)?;
                 if chain {
-                    self.start_chained(if failed { self.chain_defaults()? } else { chars })?;
+                    self.start_chained(kept)?;
                 }
                 Ok(command("ROLLBACK"))
             }
@@ -465,34 +539,40 @@ impl Session {
 
     /// `SAVEPOINT name` (module docs).
     fn savepoint_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_explicit_block("SAVEPOINT")?;
+        self.require_transaction_block("SAVEPOINT")?;
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
         self.deferred.savepoint(name);
         self.portals.cursor_savepoints.push(name.to_owned());
         large_object::savepoint(self.pid(), name);
+        self.listen.borrow_mut().begin_level(Some(name));
+        cursors::begin_level(self.pid(), Some(name));
         Ok(command("SAVEPOINT"))
     }
 
     /// `RELEASE [SAVEPOINT] name` (module docs).
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_explicit_block("RELEASE SAVEPOINT")?;
+        self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
         self.portals.unwind_cursors(name, false);
         self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
+        self.listen.borrow_mut().release_level(Some(name));
+        cursors::end_savepoint(self.pid(), name, false);
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
     }
 
     /// `ROLLBACK TO [SAVEPOINT] name` (module docs). A failed block becomes `InBlock` again.
     fn rollback_to_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_explicit_block("ROLLBACK TO SAVEPOINT")?;
+        self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.portals.unwind_cursors(name, true);
         self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
+        self.listen.borrow_mut().rollback_level(Some(name));
+        cursors::end_savepoint(self.pid(), name, true);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
@@ -505,12 +585,11 @@ impl Session {
         Ok(command("SET"))
     }
 
-    /// `SET TRANSACTION SNAPSHOT` (PG `ImportSnapshot`). `pg_export_snapshot()` is not implemented, so
-    /// no identifier names a snapshot.
+    /// `SET TRANSACTION SNAPSHOT` (PG `ImportSnapshot`).
     fn import_snapshot(&mut self, id: &str) -> Result<StatementResult> {
         self.warn_no_transaction_block("SET TRANSACTION");
         let txn = self.current_txn_mut()?;
-        if txn.snapshot().is_some() {
+        if txn.snapshot().is_some() || txn.xid().is_some() || txn.current_subxact() != SubXactId::TOP {
             return Err(PgError::new(
                 SqlState::ACTIVE_SQL_TRANSACTION,
                 "SET TRANSACTION SNAPSHOT must be called before any query",
@@ -525,7 +604,10 @@ impl Session {
         if !id.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F' | '-')) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\"")));
         }
-        Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("snapshot \"{id}\" does not exist")))
+        txn.import_snapshot(id)?;
+        // What the session cached is the catalog as of now.
+        self.env = None;
+        Ok(command("SET"))
     }
 
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION modes` (module docs).
@@ -580,13 +662,9 @@ impl Session {
             BlockState::InBlock => {
                 self.current_txn_mut()?.mark_failed();
                 self.block = BlockState::Failed;
-                self.listen.borrow_mut().at_abort();
                 Ok(())
             }
-            BlockState::Failed => {
-                self.listen.borrow_mut().at_abort();
-                Ok(())
-            }
+            BlockState::Failed => Ok(()),
         }
     }
 
@@ -612,6 +690,7 @@ impl Session {
                     | TransactionStmt::Commit { .. }
                     | TransactionStmt::Rollback { .. }
                     | TransactionStmt::RollbackToSavepoint(_)
+                    | TransactionStmt::PrepareTransaction(_)
             );
             if !accepted {
                 return Err(failed_block_err());
@@ -626,30 +705,33 @@ impl Session {
             TransactionStmt::RollbackToSavepoint(name) => self.rollback_to_statement(name),
             TransactionStmt::SetTransaction(modes) => self.set_transaction_statement(modes),
             TransactionStmt::ImportSnapshot(id) => self.import_snapshot(id),
+            TransactionStmt::PrepareTransaction(gid) => self.prepare_transaction(gid),
+            TransactionStmt::CommitPrepared(gid) => self.finish_prepared("COMMIT PREPARED", gid),
+            TransactionStmt::RollbackPrepared(gid) => self.finish_prepared("ROLLBACK PREPARED", gid),
             TransactionStmt::SetSessionCharacteristics(modes) => self.set_session_characteristics(modes),
         }
     }
 
-    /// 25P01 `{what} can only be used in transaction blocks` when the statement has a transaction of
-    /// its own (PG `RequireTransactionBlock`: LOCK TABLE, DECLARE). `ImplicitBlock` counts as a block:
-    /// the statements of one Query string, and of a pipeline after its first, share a transaction.
+    /// 25P01 `{what} can only be used in transaction blocks` unless the state is `InBlock`/`Failed`
+    /// (PG `RequireTransactionBlock`: LOCK TABLE, SAVEPOINT, DECLARE, ...). `ImplicitBlock` counts as NOT
+    /// a block here (oracle: `lock table t; select 1` in one Query string fails).
     pub(crate) fn require_transaction_block(&self, what: &str) -> Result<()> {
         match self.block {
-            BlockState::ImplicitBlock | BlockState::InBlock | BlockState::Failed => Ok(()),
-            BlockState::Idle | BlockState::Started => Err(Self::no_transaction_block(what)),
-        }
-    }
-
-    /// The savepoint commands also refuse `ImplicitBlock` (PG `DefineSavepoint` and its siblings).
-    pub(crate) fn require_explicit_block(&self, what: &str) -> Result<()> {
-        match self.block {
             BlockState::InBlock | BlockState::Failed => Ok(()),
-            _ => Err(Self::no_transaction_block(what)),
+            _ => Err(PgError::new(
+                SqlState::NO_ACTIVE_SQL_TRANSACTION,
+                format!("{what} can only be used in transaction blocks"),
+            )),
         }
     }
 
-    fn no_transaction_block(what: &str) -> PgError {
-        PgError::new(SqlState::NO_ACTIVE_SQL_TRANSACTION, format!("{what} can only be used in transaction blocks"))
+    /// [`Session::require_transaction_block`] for LOCK TABLE and DECLARE CURSOR, which several statements in one
+    /// Query string may also use; the savepoint commands may not.
+    pub(crate) fn require_any_block(&self, what: &str) -> Result<()> {
+        match self.block {
+            BlockState::ImplicitBlock => Ok(()),
+            _ => self.require_transaction_block(what),
+        }
     }
 
     /// WARNING 25P01 `{what} can only be used in transaction blocks` for a statement whose effect ends
@@ -727,8 +809,8 @@ mod tests {
         assert!(s.require_transaction_block("SAVEPOINT").is_err());
         assert!(s.prevent_in_transaction_block("VACUUM").is_ok());
         s.block = BlockState::ImplicitBlock;
-        assert!(s.require_transaction_block("LOCK TABLE").is_ok());
-        assert!(s.require_explicit_block("SAVEPOINT").is_err());
+        assert!(s.require_transaction_block("SAVEPOINT").is_err());
+        assert!(s.require_any_block("LOCK TABLE").is_ok());
         assert_eq!(s.prevent_in_transaction_block("VACUUM").err().map(|e| e.sqlstate.code().to_string()).as_deref(), Some("25001"));
         s.block = BlockState::InBlock;
         assert!(s.require_transaction_block("SAVEPOINT").is_ok());

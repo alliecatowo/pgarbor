@@ -44,6 +44,7 @@
 pub use pgarbor_storage::WriteBatch;
 use crate::engine::Engine;
 use crate::error;
+use crate::later::LaterCatalog;
 use crate::locks::mode::LockMode;
 use crate::locks::table::LockScope;
 use crate::locks::tag::LockTag;
@@ -80,20 +81,39 @@ pub struct TxnSnapshot {
     /// them (amendment pgarbor-core-05).
     pub shared: Option<TreeSnapshot>,
     pub commit_seq: CommitSeq,
+    /// What is read as of a later commit (amendment pgarbor-core-later-catalog).
+    pub later: Option<Arc<LaterCatalog>>,
 }
 
 impl TxnSnapshot {
     /// Committed value of `key`, from the tree that owns it.
     pub(crate) fn base_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        base_get(&self.tree, self.shared.as_ref(), key)
+        match self.later.as_ref().map(|later| later.get(key)).transpose()?.flatten() {
+            Some(value) => Ok(value),
+            None => base_get(&self.tree, self.shared.as_ref(), key),
+        }
     }
 
     pub(crate) fn base_scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+        match &self.later {
+            Some(later) => later.scan((&self.tree, self.shared.as_ref()), lower, upper),
+            None => base_scan(&self.tree, self.shared.as_ref(), lower, upper),
+        }
     }
 }
 
-fn base_scan<'a>(
+/// The committed rows as of the snapshot, the catalog's too.
+impl KvRead for TxnSnapshot {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.base_get(key)
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.base_scan(lower, upper)
+    }
+}
+
+pub(crate) fn base_scan<'a>(
     tree: &'a TreeSnapshot,
     shared: Option<&'a TreeSnapshot>,
     lower: Bound<&[u8]>,
@@ -105,7 +125,7 @@ fn base_scan<'a>(
     }
 }
 
-fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
     match shared {
         Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
         _ => tree.get(key),
@@ -143,6 +163,16 @@ impl XidSnapshot {
         let xmin = others.first().copied().into_iter().chain(own).fold(xmax, u64::min);
         others.retain(|&x| x < xmax);
         XidSnapshot { xmin, xmax, running: others }
+    }
+
+    /// The same view for another transaction, which must take `own` for running.
+    pub(crate) fn seen_by_others(&self, own: Option<u64>) -> XidSnapshot {
+        let mut seen = self.clone();
+        if let Some(own) = own.filter(|x| *x < seen.xmax && !seen.running.contains(x)) {
+            seen.running.push(own);
+            seen.running.sort_unstable();
+        }
+        seen
     }
 }
 
@@ -203,12 +233,16 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// What the transaction started with, before any `SET TRANSACTION`.
+    pub(crate) initial: TxnOptions,
     /// Set while a statement writes a temporary relation, which a read-only transaction allows.
     pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
+    /// `snapshot` is only this statement's ([`Txn::begin_passing_statement`]).
+    pub(crate) passing: bool,
     /// Data snapshot a utility statement took before it waited for locks ([`Txn::pin_snapshot`]).
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
@@ -226,6 +260,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// See [`Txn::note_storage_change`].
+    pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -242,6 +278,8 @@ pub struct Txn {
     /// Row versions written, ended and locked so far ([`crate::versions`]).
     pub(crate) versions: TxnVersions,
     pub(crate) started_unix_us: u64,
+    /// Snapshots exported so far ([`Txn::export_snapshot`]).
+    pub(crate) exported_snapshots: u32,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
 }
@@ -320,11 +358,13 @@ impl Txn {
             generation: head.record.generation,
             kind: opts.kind,
             isolation: opts.isolation,
+            initial: opts.clone(),
             read_only,
             temp_writes: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
+            passing: false,
             pinned_snapshot: None,
             statements: 0,
             database_ops: Vec::new(),
@@ -335,6 +375,7 @@ impl Txn {
             cursors: Default::default(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
+            storage_changes: Vec::new(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
@@ -344,6 +385,7 @@ impl Txn {
             xid_snapshot: None,
             versions: TxnVersions::default(),
             started_unix_us: now,
+            exported_snapshots: 0,
             finished: false,
         })
     }
@@ -371,6 +413,7 @@ impl Txn {
         let opts = after_end(commit && ended.is_ok());
         ended?;
         if let Some(opts) = opts? {
+            self.initial = opts.clone();
             self.isolation = opts.isolation;
             self.read_only = opts.read_only || self.engine.is_read_only();
             self.deferrable = opts.deferrable;
@@ -528,6 +571,10 @@ impl Txn {
     pub fn isolation(&self) -> IsolationLevel {
         self.isolation
     }
+    /// The characteristics the transaction started with, before any `SET TRANSACTION`.
+    pub fn initial_options(&self) -> TxnOptions {
+        self.initial.clone()
+    }
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -591,7 +638,7 @@ impl Txn {
         // subtransaction's locks go (at ROLLBACK TO), so leave them alone.
         if self.savepoints.is_empty() {
             crate::ssi::finish_txn(self, false);
-            self.finish_versions(false);
+            self.finish_versions(None);
             self.stop_running();
             let _ = self.engine.locks().release_txn(self.session.id, self.id);
         }
@@ -645,23 +692,98 @@ impl Txn {
     /// must not call this, so `SET TRANSACTION` stays legal after them.)
     pub fn begin_statement(&mut self) -> Result<()> {
         self.check_not_failed()?;
+        self.end_passing_statement();
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
             let take = || {
                 let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() })
+                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None })
             };
+            let keeps = !self.isolation.uses_statement_snapshot();
+            if keeps {
+                self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
+            }
             let snapshot = if self.isolation == IsolationLevel::Serializable {
                 self.engine.ssi().begin(self, take)?
             } else {
                 take()?
             };
+            if keeps {
+                self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
+            }
             self.snapshot = Some(snapshot);
             self.publish_snapshot();
             self.xid_snapshot = Some(self.current_xids());
+        } else {
+            self.renew_catalog()?;
         }
         self.versions.end_command()?;
         self.statements += 1;
         Ok(())
+    }
+
+    /// Read the catalog as of now beside the transaction's snapshot ([`crate::later`]).
+    fn renew_catalog(&mut self) -> Result<()> {
+        let head = match fresh_head(self) {
+            // The snapshot can still be read, only writing to such a branch is an error.
+            Err(e) if e == error::branch_changed_under_transaction(&self.branch_name) => return Ok(()),
+            head => head?,
+        };
+        let seq = head.snapshot.commit_seq();
+        let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
+        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+            return Ok(());
+        }
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
+        Ok(())
+    }
+
+    /// The transaction's snapshot with the catalog as of that snapshot too, if a statement may see a newer
+    /// one: catalog tables read as tables show that.
+    pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
+        let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
+        Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// Whether this transaction has written `key`.
+    pub fn has_written_key(&self, key: &[u8]) -> bool {
+        self.overlay.get(key).is_some()
+    }
+
+    /// Whether what this statement knows of the catalog, by its version `keys`, and of truncated tables is
+    /// still true. For transactions that keep their snapshot.
+    pub fn catalog_matches_head(&self, keys: &[&[u8]]) -> Result<bool> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        let same = match &snapshot.later {
+            Some(later) => *later.changed() == changed,
+            None => changed.is_empty(),
+        };
+        Ok(same && self.snapshot_matches_head(Some(keys))?)
+    }
+
+    /// Start of a statement that needs no transaction snapshot (PG `LOCK TABLE`): it reads what is committed
+    /// now, whatever the isolation level. [`Txn::end_passing_statement`] ends it. A transaction that has
+    /// its snapshot already goes on with it.
+    pub fn begin_passing_statement(&mut self) -> Result<()> {
+        if self.snapshot.is_some() && !self.passing {
+            return self.begin_statement();
+        }
+        self.check_not_failed()?;
+        let head = fresh_head(self)?;
+        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None });
+        self.passing = true;
+        self.versions.end_command()?;
+        self.statements += 1;
+        Ok(())
+    }
+
+    /// The statement [`Txn::begin_passing_statement`] started is over: the transaction has no snapshot
+    /// again, so the next statement takes it and `SET TRANSACTION` stays allowed.
+    pub fn end_passing_statement(&mut self) {
+        if std::mem::take(&mut self.passing) {
+            self.snapshot = None;
+        }
     }
 
     /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility
@@ -769,7 +891,7 @@ impl Txn {
             return Ok(None);
         }
         let head = fresh_head(self)?;
-        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() };
+        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None };
         Ok(self.snapshot.replace(latest))
     }
 
@@ -942,7 +1064,7 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
-        self.finish_versions(false);
+        self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();
         self.savepoints.clear();
@@ -951,6 +1073,10 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         self.stop_running();
+        self.engine.storage_changes.remove_reader(self.id);
+        if self.has_exported_snapshots() {
+            self.engine.exported.forget(self.id);
+        }
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res

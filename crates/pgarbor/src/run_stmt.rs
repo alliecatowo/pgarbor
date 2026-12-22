@@ -23,7 +23,7 @@
 //!    * `Transaction(t)` -> `txn_block::exec_transaction_stmt`;
 //!    * `Set/Reset/Show/SetRole/SetSessionAuthorization/Discard/Listen/Unlisten/Notify` ->
 //!      `session_utility::*`; `Prepare/Execute/Deallocate` -> `prepared::*`;
-//!    * `Lock` additionally requires a transaction block (`require_transaction_block("LOCK TABLE")`);
+//!    * `Lock` requires a transaction block, checked before it is bound (`check_lock_table_block`);
 //!      `Maintenance` of `Vacuum` inside a block: 25001 `VACUUM cannot run inside a transaction block`;
 //!      outside a block `Vacuum` runs in `vacuum_in_own_transactions`, one transaction per relation;
 //!      `CreateDatabase`/`DropDatabase`: 25001 `CREATE DATABASE cannot run inside a transaction block`
@@ -38,7 +38,7 @@
 //!    default: `NoCopyChannel`, so `COPY ... STDIN/STDOUT` without a channel fails 0A000). `ExecResult` -> `StatementResult` (columns via `column_infos`; for `Rows`
 //!    results from `Query` statements the binder's `OutputColumn` names/types equal the plan's).
 //! 7. **Catalog retry** (READ COMMITTED only): if execution fails with `pgarbor_exec::error::
-//!    is_catalog_retry(&e)` and the isolation level is READ COMMITTED/UNCOMMITTED and fewer than 8
+//!    is_catalog_retry(&e)` and fewer than 8
 //!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
@@ -171,6 +171,23 @@ impl Session {
     }
 
     /// Bind `raw` against the current env with `declared` parameter types (module docs step 4).
+    /// LOCK TABLE outside a transaction block fails before its names are looked up.
+    pub(crate) fn check_lock_table_block(&self, raw: &RawStatement) -> Result<()> {
+        match raw.locks_tables(self.lexing().encoding)? {
+            true => self.require_any_block("LOCK TABLE"),
+            false => Ok(()),
+        }
+    }
+
+    /// Only the analysis of `raw`, for its errors.
+    pub(crate) fn analyze_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<()> {
+        if statement_needs_snapshot(raw) {
+            self.live_txn()?.begin_statement()?;
+        }
+        self.refresh_env()?;
+        self.bind_statement(raw, &params.types).map(drop)
+    }
+
     pub(crate) fn bind_statement(&mut self, raw: &RawStatement, declared: &[TypeId]) -> Result<BindOutput> {
         let env = self
             .env
@@ -201,8 +218,12 @@ impl Session {
         // A catalog change can commit before even the nonblocking grant, so
         // validate the binding after every lock has been acquired.
         let catalog_keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
-        let keys = if waited { None } else { Some(&catalog_keys[..]) };
-        if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(keys)? {
+        let current = if waited && txn.isolation().uses_statement_snapshot() {
+            txn.snapshot_matches_head(None)?
+        } else {
+            txn.snapshot_matches_head(Some(&catalog_keys))?
+        };
+        if !current {
             return Err(pgarbor_exec::error::catalog_retry());
         }
         Ok(())
@@ -215,7 +236,15 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }
+        let outcome = self.run_attempts(raw, params);
+        if let Some(txn) = self.txn.as_mut() {
+            txn.end_passing_statement();
+        }
+        outcome
+    }
 
+    /// Steps 1-8 with the restarts of step 7.
+    fn run_attempts(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
@@ -230,7 +259,6 @@ impl Session {
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && self.read_committed()
                         && !self.mid_statement_commit => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
@@ -256,7 +284,7 @@ impl Session {
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
         let param_status = self.guc.take_reported_changes();
-        Ok(StatementOutput { result, notices, param_status, result_formats: Vec::new() })
+        Ok(StatementOutput { earlier: Vec::new(), result, notices, param_status, result_formats: Vec::new() })
     }
 
     /// One bind/plan/execute attempt (steps 2-6). Notices are appended to `notices` as they arise.
@@ -276,6 +304,7 @@ impl Session {
             if raw.drops_index_concurrently()? {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
+            self.check_lock_table_block(raw)?;
             let needs_snapshot = match raw.as_extra() {
                 // Changing constraint modes reads only the catalog, unless postponed checks are waiting.
                 Some(ExtraStatement::SetConstraints { .. }) => self.deferred.has_pending(),
@@ -283,6 +312,8 @@ impl Session {
             };
             if needs_snapshot {
                 self.live_txn()?.begin_statement()?;
+            } else if statement_reads_in_passing(raw) {
+                self.live_txn()?.begin_passing_statement()?;
             }
             // Constraint names are resolved against the current catalog even without a snapshot,
             // so the environment of an earlier statement must not be reused.
@@ -324,7 +355,6 @@ impl Session {
         }
 
         match &statement {
-            BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
@@ -442,8 +472,11 @@ impl Session {
             self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         }
         let (mut positions, mut unfetched) = (Vec::new(), None);
+        let takes_rows = self.rule_results.is_some() && matches!(statement, BoundStatement::Rewritten(_));
+        let mut rule_rows = takes_rows.then(Vec::new);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
+            cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
             let result = match channel.as_deref_mut() {
@@ -452,6 +485,7 @@ impl Session {
             };
             positions = std::mem::take(&mut cx.stmt.positions);
             unfetched = cx.stmt.unfetched.take();
+            rule_rows = cx.stmt.rule_rows.take();
             result
         });
         if for_cursor {
@@ -463,6 +497,7 @@ impl Session {
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
+        self.set_rule_results(&env, rule_rows)?;
 
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
@@ -472,6 +507,21 @@ impl Session {
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
+    }
+
+    /// Keep the rows of the SELECTs that rules added to the statement that just ran.
+    pub(crate) fn set_rule_results(
+        &mut self,
+        env: &pgarbor_catalog::CatalogEnv,
+        rows: Option<Vec<pgarbor_exec::rewritten::RuleRows>>,
+    ) -> Result<()> {
+        let Some(rows) = rows else { return Ok(()) };
+        let results = rows
+            .into_iter()
+            .map(|r| Ok(StatementResult::Rows { columns: self.column_infos(env, &r.desc)?, rows: r.rows, tag: String::new() }))
+            .collect::<Result<_>>()?;
+        self.rule_results = Some(results);
+        Ok(())
     }
 
     /// VACUUM / ANALYZE that is not part of a transaction block: with several relations, the
@@ -622,14 +672,15 @@ impl Session {
 }
 
 /// Statements that need a statement snapshot before binding (module docs, step 3). Transaction control,
-/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), DISCARD, LISTEN/UNLISTEN/NOTIFY and DEALLOCATE
-/// take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after `SET`. Everything
-/// else (data, catalog, PREPARE which binds its inner statement, EXECUTE, LOCK, ...) takes one. Statements
-/// that do not classify as handled take one too, so their binder error is raised against a fresh catalog.
+/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), LISTEN/UNLISTEN/NOTIFY, LOCK TABLE and CHECKPOINT
+/// ([`statement_reads_in_passing`]) take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after them
+/// (PG `PlannedStmtRequiresSnapshot`). Everything else (data, catalog, PREPARE which binds its inner
+/// statement, EXECUTE, DEALLOCATE, DISCARD, ...) takes one. Statements that do not classify as handled take
+/// one too, so their binder error is raised against a fresh catalog.
 pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
     // `TransactionModes` is BEGIN / START TRANSACTION / SET TRANSACTION parsed by the extra parser:
     // transaction control, which must not take a snapshot (SET TRANSACTION checks FirstSnapshotSet).
-    if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. })) {
+    if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. } | ExtraStatement::Checkpoint)) {
         return false;
     }
     !matches!(
@@ -638,11 +689,19 @@ pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
             StmtFamily::Transaction
                 | StmtFamily::Set
                 | StmtFamily::Show
-                | StmtFamily::Discard
                 | StmtFamily::Notify
-                | StmtFamily::Deallocate
+                | StmtFamily::Lock
         )
     )
+}
+
+/// LOCK TABLE looks its tables up in the current catalog without taking the transaction's snapshot, and
+/// CHECKPOINT the role's rights.
+pub(crate) fn statement_reads_in_passing(raw: &RawStatement) -> bool {
+    if matches!(raw.as_extra(), Some(ExtraStatement::Checkpoint)) {
+        return true;
+    }
+    matches!(classify_parsed(&raw.parsed), StmtClass::Handled(StmtFamily::Lock))
 }
 
 /// Command name of a bound statement for 25006 messages (`cannot execute {name} in a read-only
@@ -884,16 +943,16 @@ mod tests {
             "SET search_path = public",
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
             "SHOW server_version",
-            "DISCARD ALL",
             "LISTEN ch",
             "NOTIFY ch, 'x'",
-            "DEALLOCATE p",
+            "LOCK TABLE t",
+            "CHECKPOINT",
         ];
         for sql in session_sql {
             let raw = pgarbor_sql::parse_one(sql).expect("fixture parses");
             assert!(!statement_needs_snapshot(&raw), "{sql} must not take a snapshot");
         }
-        for sql in ["SELECT 1", "INSERT INTO t VALUES (1)", "CREATE TABLE t(id int)", "PREPARE p AS SELECT 1", "EXECUTE p"] {
+        for sql in ["SELECT 1", "INSERT INTO t VALUES (1)", "CREATE TABLE t(id int)", "PREPARE p AS SELECT 1", "EXECUTE p", "DEALLOCATE p", "DISCARD ALL"] {
             let raw = pgarbor_sql::parse_one(sql).expect("fixture parses");
             assert!(statement_needs_snapshot(&raw), "{sql} must take a snapshot");
         }

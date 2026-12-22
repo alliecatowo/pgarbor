@@ -130,6 +130,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             };
             ctx.skipping_until_sync = false;
             let mut io = ctx.io.borrow_mut();
+            crate::notify_out::queue(&mut io, session)?;
             result_encode::finish_cycle(&mut io, &mut ctx.reporter, status)
         }
         Frontend::Flush => ctx.io.borrow_mut().flush(),

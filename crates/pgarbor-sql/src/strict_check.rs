@@ -188,8 +188,8 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     }
     // PostgreSQL gram.y does not have the SQL-standard window null-treatment clause.
     for i in 0..sig.len().saturating_sub(1) {
-        // `SELECT select`, `SELECT where`, ...: a reserved word that cannot begin a target list.
-        if word(i) == "SELECT" && matches!(word(i + 1).as_str(), "SELECT" | "WHERE" | "GROUP" | "HAVING" | "THEN" | "WHEN" | "ELSE") {
+        // `SELECT select`, `SELECT when`, ...: a reserved word that can neither begin nor follow a target list.
+        if word(i) == "SELECT" && matches!(word(i + 1).as_str(), "SELECT" | "THEN" | "WHEN" | "ELSE") {
             return Err(at_token(sig[i + 1], src));
         }
     }

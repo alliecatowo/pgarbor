@@ -155,6 +155,15 @@ impl RawStatement {
             _ => None,
         }
     }
+    /// Whether this is LOCK TABLE. A name with too many parts is an error of the grammar, so it comes first.
+    pub fn locks_tables(&self, encoding: i32) -> Result<bool> {
+        let Some(Statement::Lock(lock)) = self.as_ast() else { return Ok(false) };
+        for table in &lock.tables {
+            crate::names::qual_name(&table.name, &self.source, encoding, &mut Vec::new())?;
+        }
+        Ok(true)
+    }
+
     /// The sqlparser statement, if this is not an extra.
     pub fn as_ast(&self) -> Option<&Statement> {
         match &self.parsed {
@@ -3791,32 +3800,76 @@ fn bare_view_options(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 }
 
 /// Rewrite each `VARIADIC` keyword that starts a call argument (directly after `(` or `,`) into the
-/// marker argument [`VARIADIC_MARKER`]. Only statements other than `CREATE`/`ALTER`/`DROP` are
+/// marker argument [`VARIADIC_MARKER`]. The name of `VARIADIC name => expr` goes into the marker
+/// ([`variadic_name`]). Nothing may follow the argument (gram.y `func_application`). Only statements other than `CREATE`/`ALTER`/`DROP` are
 /// rewritten: there `VARIADIC` is an argument mode in a function signature, which sqlparser parses.
-fn mark_variadic_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
     let words: Vec<&str> = head.iter().map(String::as_str).collect();
     if is_function_header(&words) || matches!(words.as_slice(), ["ALTER" | "DROP", "FUNCTION" | "PROCEDURE" | "ROUTINE", ..]) {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     let mut out = Vec::with_capacity(toks.len());
     let mut prev: Option<&Token> = None;
-    for t in toks {
+    let mut named = None;
+    for (i, t) in toks.iter().enumerate() {
+        if named == Some(i) {
+            continue;
+        }
         if matches!(t.token, Token::Whitespace(_)) {
             out.push(t.clone());
             continue;
         }
         let starts_arg = matches!(prev, Some(Token::LParen | Token::Comma));
         if starts_arg && bare_word(&t.token).as_deref() == Some("VARIADIC") {
-            let word = Word { value: VARIADIC_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
-            out.push(TokenWithSpan::new(Token::Word(word), t.span));
-            out.push(TokenWithSpan::new(Token::RArrow, t.span));
+            if let Some(comma) = argument_end(toks, i + 1).filter(|&end| toks[end].token == Token::Comma) {
+                return Err(unexpected_token(toks, comma, src));
+            }
+            let name = next_significant(toks, i + 1).and_then(|n| match (&toks[n].token, next_significant(toks, n + 1)) {
+                (Token::Word(w), Some(arrow)) if toks[arrow].token == Token::RArrow => Some((n, w)),
+                _ => None,
+            });
+            match name {
+                // The arrow follows in the text.
+                Some((n, w)) => {
+                    let quote = if w.quote_style.is_some() { '"' } else { ' ' };
+                    out.push(marker_word(&format!("{VARIADIC_MARKER}{quote}{}", w.value), toks[n].span));
+                    named = Some(n);
+                }
+                None => {
+                    out.push(marker_word(VARIADIC_MARKER, t.span));
+                    out.push(TokenWithSpan::new(Token::RArrow, t.span));
+                }
+            }
         } else {
             out.push(t.clone());
         }
         prev = Some(&t.token);
     }
-    out
+    Ok(out)
+}
+
+/// The comma or closing parenthesis that ends the argument at `from`.
+fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(from) {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::Comma if depth == 0 => return Some(i),
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::SemiColon => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parameter name in a marker of [`mark_variadic_args`], as it was written.
+pub(crate) fn variadic_name(marker: &sqlparser::ast::Ident) -> Option<sqlparser::ast::Ident> {
+    let name = marker.value.strip_prefix(VARIADIC_MARKER)?;
+    let quote_style = name.starts_with('"').then_some('"');
+    let value = name.get(1..).filter(|n| !n.is_empty())?;
+    Some(sqlparser::ast::Ident { value: value.to_string(), quote_style, span: marker.span })
 }
 
 /// Rewrite `BETWEEN SYMMETRIC low AND high` into `BETWEEN "<SYMMETRIC_MARKER>"(low) AND high`. The lower bound
@@ -5615,6 +5668,78 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     out
+}
+
+/// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
+pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
+
+/// `SELECT` may have no target list (gram.y `opt_target_list`), but sqlparser 0.63 accepts that only
+/// before FROM. Give the other ones a placeholder FROM.
+fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
+    let mut out = Vec::with_capacity(toks.len());
+    // Whether a SELECT was seen at each level of parentheses: `AS SELECT` after one is a column label.
+    let mut selects = vec![false];
+    let mut first = None;
+    let (mut previous, mut marked) = (None, None);
+    for (i, t) in toks.iter().enumerate() {
+        out.push(t.clone());
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if first.is_none() {
+            first = word(Some(i));
+        }
+        match t.token {
+            Token::LParen => selects.push(false),
+            Token::RParen if selects.len() > 1 => {
+                selects.pop();
+            }
+            Token::SemiColon => {
+                selects = vec![false];
+                first = None;
+            }
+            _ => {}
+        }
+        let starts = word(Some(i)).as_deref() == Some("SELECT")
+            && !previous.is_some_and(|p: usize| matches!(toks[p].token, Token::Period | Token::Comma))
+            && match word(previous).as_deref() {
+                Some("AS") => selects.last() == Some(&false),
+                // `CREATE POLICY ... FOR SELECT`, `CREATE RULE ... AS ON SELECT`.
+                Some("FOR" | "ON") => first.as_deref() != Some("CREATE"),
+                Some("GRANT" | "REVOKE") => false,
+                _ => true,
+            };
+        if starts {
+            if let Some(top) = selects.last_mut() {
+                *top = true;
+            }
+            marked = Some(i);
+        } else if word(Some(i)).as_deref() == Some("ALL") && previous.is_some() && previous == marked {
+            marked = Some(i);
+        }
+        previous = Some(i);
+        if marked == Some(i) && ends_select_list(&toks, i + 1) {
+            out.push(TokenWithSpan::new(Token::make_keyword("FROM"), t.span));
+            out.push(marker_word(NO_FROM_MARKER, t.span));
+        }
+    }
+    out
+}
+
+/// Whether the target list of a SELECT ends at token `at`, for a reason other than FROM.
+fn ends_select_list(toks: &[TokenWithSpan], at: usize) -> bool {
+    let Some(next) = next_significant(toks, at) else { return true };
+    match &toks[next].token {
+        Token::EOF | Token::SemiColon | Token::RParen => true,
+        token => matches!(
+            bare_word(token).as_deref(),
+            Some(
+                "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET"
+                    | "FETCH" | "FOR"
+            )
+        ),
+    }
 }
 
 /// Name of the placeholder CTE that [`mark_parenthesized_set_operand`] adds; the binder ignores it.
@@ -7838,7 +7963,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = grant_signature_types(&toks);
-    let toks = mark_variadic_args(&toks);
+    let toks = mark_variadic_args(&toks, src)?;
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
     let toks = param_name_before_mode(&toks);
@@ -7915,6 +8040,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_parenthesized_set_operand(&toks);
+    let toks = mark_empty_select_list(toks);
     let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
@@ -8035,8 +8161,8 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let src = SourceMap::new(sql);
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
-    let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
+    let tokens = mark_variadic_args(&tokens, &src)?;
+    let tokens = mark_quantified_operator(&tokens, &src);
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
@@ -8299,7 +8425,9 @@ mod tests {
         assert!(parse("select * from a, b for key share of a, b skip locked").is_ok());
         assert!(parse("create view v as select * from t for no key update").is_ok());
         assert!(parse("create table c as select * from t for key share of t").is_ok());
-        assert!(parse("select * from t for update of public.t").is_err());
+        // Refused when the query is analysed, after the errors that come first.
+        assert!(parse("select * from t for update of public.t").is_ok());
+        assert!(parse("select * from t for update of a.b.c.d").is_err());
     }
 
     #[test]
