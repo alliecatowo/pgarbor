@@ -285,6 +285,7 @@ fn bind_create_default(b: &mut Binder<'_>, e: &Expr, ty: Oid, pos: Option<u32>) 
 
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
 fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<BoundExpr> {
+    let _names = b.env.enter_stored(&sd.sql, &sd.depends_on);
     with_empty_scope(b, |b| {
         let e = parse_expr_text(&sd.sql)?;
         let bound = bind_expr(b, &e, ExprCtx::column_default())?;
@@ -1820,11 +1821,18 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         if ret == oids::TRIGGER {
             return Err(invalid_fn_def("SQL functions cannot return type trigger"));
         }
+        if ret == oids::EVENT_TRIGGER {
+            return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
+        }
         check_sql_arg_types(b, &specs)?;
     }
     if lang.name == "plpgsql" && ret == oids::TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
+            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
+    }
+    if lang.name == "plpgsql" && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
+        return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
     if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {

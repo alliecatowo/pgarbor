@@ -52,7 +52,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{KvWrite, Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
@@ -63,7 +63,7 @@ use crate::index_method;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
-use crate::txn::{kv_scan_vec, ExecTxn, LatestRead};
+use crate::txn::{kv_scan_vec, LatestRead};
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
 // CONTRACT
@@ -463,7 +463,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn duplicate_key_insert_is_23505() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -481,7 +480,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn null_keys_do_not_conflict() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -494,7 +492,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn update_with_unchanged_key_writes_nothing() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -508,7 +505,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn update_that_changes_key_moves_entry() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -523,7 +519,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn delete_removes_entry() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -536,7 +531,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-02, EXE-03"]
     fn find_conflict_returns_live_row() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();

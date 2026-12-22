@@ -10,9 +10,25 @@ that do run still give a different result from PostgreSQL.
 
 ## Serializable isolation (CORE-16)
 
-SERIALIZABLE tracks reads and writes and rejects dangerous histories with `40001`, but the tracking is
-experimental. The tests cover a few schedules, not PostgreSQL's full isolation suite. Retry the whole
-transaction on `40001` and do not rely on it alone for correctness.
+SERIALIZABLE runs serializable snapshot isolation, and READ ONLY DEFERRABLE
+waits for a safe snapshot. Where it differs from PostgreSQL, it mostly differs
+in which transactions receive 40001. Its tests cover a few schedules, not
+PostgreSQL's full isolation suite, so retry the whole transaction on 40001.
+
+Differences:
+
+- Predicate locks are key ranges, not tuples and pages. A scan locks its whole
+  requested range, and past 1024 ranges a transaction's reads collapse into one,
+  so some transactions fail here that PostgreSQL would commit.
+- A READ ONLY transaction that is not DEFERRABLE stays tracked until it ends;
+  PostgreSQL stops tracking it once its snapshot becomes safe.
+- `max_pred_locks_per_*` settings have no effect, predicate locks do not appear
+  in `pg_locks`, and two-phase commit is not covered.
+
+## Concurrent DDL
+
+Schema changes on one branch take a single catalog lock until the transaction ends, so a second
+transaction's DDL waits even when it touches unrelated objects. PostgreSQL does not block it.
 
 ## Resource limits
 

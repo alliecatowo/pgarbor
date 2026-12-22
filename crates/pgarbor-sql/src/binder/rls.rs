@@ -111,7 +111,6 @@ fn policy_ctx() -> ExprCtx {
 
 /// Bind a stored policy expression over the table (`Column{0, 1, attnum}`).
 fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Result<BoundExpr> {
-    let _stored = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let e = bind_stored_expr(b, stored, rel.oid, policy_ctx())?;
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)
@@ -218,6 +217,21 @@ pub fn target_wcos(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> 
     }
     let kind = if cmd == RlsCmd::Insert { WcoKind::RlsInsert } else { WcoKind::RlsUpdate };
     with_check_options(b, rel, cmd, kind, false, &mut out)?;
+    if reads {
+        with_check_options(b, rel, RlsCmd::Select, kind, true, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Checks of the EXISTING row for the DML actions that cannot filter it away in the scan (MERGE
+/// UPDATE/DELETE, ON CONFLICT DO UPDATE): the command's USING quals, plus the SELECT ones when
+/// `reads`, raised as errors (PG `add_with_check_options(..., force_using)`). Over rt 1.
+pub fn existing_row_checks(b: &mut Binder, rel: &Relation, cmd: RlsCmd, kind: WcoKind, reads: bool) -> Result<Vec<TargetWco>> {
+    let mut out = Vec::new();
+    if !rls_active(b, rel)? {
+        return Ok(out);
+    }
+    with_check_options(b, rel, cmd, kind, true, &mut out)?;
     if reads {
         with_check_options(b, rel, RlsCmd::Select, kind, true, &mut out)?;
     }

@@ -24,6 +24,7 @@
 //! A plain failing row is an `Err` (the statement fails).
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
+use pgarbor_sql::ir::WcoKind;
 use pgarbor_types::Datum;
 
 use crate::constraints;
@@ -103,7 +104,7 @@ fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u6
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row.to_vec())?;
         return insert_row_ref(ex, &leaf, &leaf_row);
     }
-    constraints::enforce(ex, td, row)?;
+    constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
     crate::partition::check_direct_insert(ex, td, row)?;
     let rowid = rowstore::insert_heap(ex, td, row)?;
     let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
@@ -177,7 +178,7 @@ pub fn insert_input_row(
     )? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
-        crate::constraints::check_rls_wco(ex, td, &row)?;
+        crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
     }
     match &spec.on_conflict {
         Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, conflict, row, conflict_state)? {
@@ -274,7 +275,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn defaults_fill_unsupplied_columns_and_generated_sees_full_row() {
         let td = table(vec![col(1, "a", false), col(2, "b", false), col(3, "c", false)]);
         let spec = InsertSpec {
@@ -288,7 +288,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-31, EXE-02, EXE-04, EXE-32"]
     fn insert_row_rejects_null_in_not_null_column() {
         let mut c = col(1, "a", false);
         c.not_null = true;

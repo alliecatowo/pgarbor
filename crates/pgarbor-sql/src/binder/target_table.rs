@@ -389,7 +389,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05, SQL-17 and SQL-29"]
     fn plain_default_and_checks_are_bound() {
         use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
         use pgarbor_catalog::model::{Persistence, StoredExpr};

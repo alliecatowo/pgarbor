@@ -49,7 +49,7 @@
 //! constraint-owned? PG allows renaming a constraint index and ALSO renames the constraint
 //! (`index_rename` -> `RenameConstraintById` when `indisunique`... the constraint is renamed too).
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
-use super::common::{system_column_attnum, SYSTEM_COLUMNS};
+use super::common::system_column_attnum;
 use super::spec::*;
 use crate::builtin;
 use crate::env::CatalogEnv;
@@ -233,39 +233,6 @@ impl<'a> CatalogTxn<'a> {
     pub fn default_btree_opclass(&mut self, type_oid: Oid) -> Result<Option<Oid>> {
         let env = self.env()?;
         Ok(index_am::default_opclass(&env, type_oid, IndexMethod::Btree))
-    }
-
-    /// Re-derive the `IndexKey` list entry for plain column `attnum` of `table` (type, collation,
-    /// default opclass, name = column name).
-    pub(crate) fn plain_index_key(&mut self, table: Oid, attnum: i16) -> Result<IndexKey> {
-        let env = self.env()?;
-        let rel = relation_of(&env, table)?;
-        let (name, type_id, collation) = if attnum < 0 {
-            let name = SYSTEM_COLUMNS
-                .iter()
-                .find(|(_, a)| *a == attnum)
-                .map(|(n, _)| (*n).to_string())
-                .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum}")))?;
-            let ty = TypeId::of(system_column_type_oid(&name));
-            (name, ty, 0)
-        } else {
-            let c = rel
-                .column(attnum)
-                .filter(|c| c.is_visible())
-                .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {table}")))?;
-            (c.name.clone(), c.type_id, c.collation)
-        };
-        let opclass = opclass_for(&env, type_id, IndexMethod::Btree)?;
-        Ok(IndexKey {
-            column: Some(attnum),
-            expr: None,
-            name,
-            type_id,
-            collation,
-            opclass,
-            descending: false,
-            nulls_first: false,
-        })
     }
 
     /// Writes the `Index` object (`pg_class` relkind 'i' + `pg_index`) and returns its OID.

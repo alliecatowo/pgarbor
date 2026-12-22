@@ -261,6 +261,12 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
+            BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets } => {
+                let env = self.refresh_env()?;
+                pgarbor_exec::utility::check_partitioned_reindex(env.snapshot(), targets, |command| {
+                    self.prevent_in_transaction_block(command)
+                })?;
+            }
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
                 self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
             }
@@ -602,7 +608,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01"]
     fn snapshot_classification() {
         let session_sql = [
             "BEGIN",
@@ -627,7 +632,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-05, API-06, API-09, API-11, API-13 and SQL-01"]
     fn create_insert_select_tags_and_rows() {
         let db = crate::database::Database::in_memory().expect("in-memory database");
         let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");

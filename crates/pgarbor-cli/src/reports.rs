@@ -120,6 +120,9 @@ pub struct BranchRow {
     pub snapshots: Vec<String>,
     /// Present with `branch list --space`.
     pub space: Option<BranchSpaceRow>,
+    /// Present with `branch list`: true when a live `pgarbor serve` has a listener on this branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served: Option<bool>,
 }
 
 // CONTRACT
