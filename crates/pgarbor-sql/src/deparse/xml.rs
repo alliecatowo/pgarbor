@@ -16,8 +16,7 @@ fn list(ctx: &DeparseCtx, args: &[BoundExpr], labels: &[String], out: &mut Strin
         expr(ctx, a, out)?;
         if let Some(label) = labels.get(i) {
             out.push_str(" AS ");
-            let label = pgarbor_types::xml::unmap_name(label);
-            out.push_str(&pgarbor_types::text::format::quote_identifier(&label)?);
+            out.push_str(&pgarbor_types::text::format::quote_identifier(label)?);
         }
     }
     Ok(())

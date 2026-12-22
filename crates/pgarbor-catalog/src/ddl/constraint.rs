@@ -1827,7 +1827,7 @@ mod tests {
         let err = testing::run(&mut kv, &env, |tx| tx.validate_constraint(t, "t_a_key")).err();
         let err = err.expect("must fail");
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
-        assert_eq!(err.message, "constraint \"t_a_key\" of relation \"t\" is not a foreign key or check constraint");
+        assert_eq!(err.message, "cannot validate constraint \"t_a_key\" of relation \"t\"");
 
         let mut chk = ConstraintSpec::new(ConstraintSpecKind::Check {
             expr: StoredExpr::new("(a > 0)"),
