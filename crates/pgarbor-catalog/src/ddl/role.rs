@@ -229,7 +229,7 @@ fn roles_closure(edges: &[RoleMembership], start: Oid, kind: Recurse, admin_of: 
     (list, admin_role)
 }
 
-fn is_admin_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool {
+pub(crate) fn is_admin_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool {
     if is_super(d, member) {
         return true;
     }

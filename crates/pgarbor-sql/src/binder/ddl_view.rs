@@ -41,6 +41,7 @@ use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, SetExpr, SqlOption, Statement, Value};
 
 use super::context::Binder;
+use super::rights::require_maintain;
 use super::select::bind_subselect;
 use crate::deparse::query::{deparse_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;
@@ -273,9 +274,10 @@ pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: boo
         .relation(oid)
         .ok_or_else(|| PgError::internal("ddl_view: relation missing from catalog snapshot"))?;
     match rel.kind {
-        RelKind::MatView => {}
+        RelKind::MatView => require_maintain(b, oid)?,
         // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).
         RelKind::Table | RelKind::PartitionedTable => {
+            require_maintain(b, oid)?;
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 format!("\"{}\" is not a materialized view", rel.name),

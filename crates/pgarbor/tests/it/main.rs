@@ -144,4 +144,5 @@ mod collation_catalog_update;
 mod wal_positions;
 mod large_object_files;
 mod acl_storage;
+mod owner_rights;
 mod builtin_schema_acl;

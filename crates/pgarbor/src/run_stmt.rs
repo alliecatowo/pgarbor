@@ -344,8 +344,11 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
                 self.prevent_in_transaction_block(command)?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }
-                | MaintenanceKind::ReindexNotOwner { concurrently, .. }, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexNotOwner { command, concurrently, .. }, .. } => {
+                let command = if *concurrently { "REINDEX CONCURRENTLY" } else { command };
+                self.prevent_in_transaction_block(command)?
+            }
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }, .. } => {
                 let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
                 self.prevent_in_transaction_block(command)?
             }

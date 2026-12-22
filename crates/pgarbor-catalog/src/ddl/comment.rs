@@ -37,9 +37,9 @@
 //! Every object whose owner is in `old_roles` gets `new_owner`, in this order: schemas, relations
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
-//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or member of both `old_roles` and `new_owner`
-//! (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role "r"
-//! may reassign objects owned by it.`). Roles that own nothing are skipped. Pinned/builtin objects
+//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or the
+//! privileges of every one of `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL
+//! `Only roles with privileges of role "r" may reassign objects owned by it.` or `... objects to it.`). Roles that own nothing are skipped. Pinned/builtin objects
 //! are never reassigned (owner `postgres` rows of system catalogs are not persisted).
 //!
 //! ## DROP OWNED BY roles [CASCADE]
@@ -66,18 +66,6 @@ struct AclSlot {
     kind: AclObject,
     name: String,
     acl: Option<Acl>,
-}
-
-/// PG `get_relkind_objtype` words used in ownership messages.
-fn relkind_word(kind: RelKind) -> &'static str {
-    match kind {
-        RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable | RelKind::Toast => "table",
-        RelKind::View => "view",
-        RelKind::MatView => "materialized view",
-        RelKind::Index | RelKind::PartitionedIndex => "index",
-        RelKind::Sequence => "sequence",
-        RelKind::CompositeType => "type",
-    }
 }
 
 /// Name of a role for messages (XX000 when the OID is unknown).
@@ -121,27 +109,6 @@ fn ensure_column_live(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()
     }
 }
 
-/// 42501 `must be owner of <kind> <name>` for an address (used for the system-object rule).
-fn owner_error(snap: &CatalogSnapshot, addr: &ObjectAddress) -> PgError {
-    let (word, name): (&str, String) = match addr.class {
-        ObjClass::Relation => match snap.class_identity(addr.oid) {
-            Some((_, n, k)) => (relkind_word(k), n.to_string()),
-            None => ("table", addr.oid.to_string()),
-        },
-        ObjClass::Type => ("type", snap.type_obj(addr.oid).map(|t| t.name.clone()).unwrap_or_else(|| addr.oid.to_string())),
-        ObjClass::Namespace => {
-            ("schema", snap.namespace(addr.oid).map(|n| n.name.clone()).unwrap_or_else(|| addr.oid.to_string()))
-        }
-        ObjClass::Proc => ("function", snap.function(addr.oid).map(|f| f.name.clone()).unwrap_or_else(|| addr.oid.to_string())),
-        ObjClass::Database => {
-            ("database", snap.database(addr.oid).map(|d| d.name.clone()).unwrap_or_else(|| addr.oid.to_string()))
-        }
-        ObjClass::Role => ("role", snap.role_name(addr.oid).map(str::to_string).unwrap_or_else(|| addr.oid.to_string())),
-        _ => ("object", addr.oid.to_string()),
-    };
-    errors::must_be_owner(word, &name)
-}
-
 impl<'a> CatalogTxn<'a> {
     /// COMMENT ON (module docs).
     // CONTRACT
@@ -154,9 +121,6 @@ impl<'a> CatalogTxn<'a> {
             ensure_column_live(&snap, addr)?;
         }
         self.require_owner(addr)?;
-        if addr.is_pinned() && !self.current_is_superuser(&snap) {
-            return Err(owner_error(&snap, addr));
-        }
         // Empty text deletes the row (handled by set_description).
         self.set_description(key, text)
     }
@@ -511,7 +475,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): superuser, or the
-    /// current role has the privileges of every old role and is a member of the new owner.
+    /// current role has the privileges of every old role and of the new owner.
     fn check_reassign_permission(&mut self, old_roles: &[Oid], new_owner: Option<Oid>) -> Result<()> {
         let env = self.env()?;
         let snap = env.snapshot();
@@ -520,20 +484,19 @@ impl<'a> CatalogTxn<'a> {
         if graph.is_superuser(cur) {
             return Ok(());
         }
+        let verb = if new_owner.is_some() { "reassign" } else { "drop" };
+        let need = |role: Oid, what: &str| {
+            if graph.has_privs_of_role(cur, role)? {
+                return Ok(());
+            }
+            let name = role_name(snap, role)?;
+            Err(errors::permission_denied_to(&format!("{verb} objects"))
+                .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects {what} it.")))
+        };
         for &old in old_roles {
-            if !graph.has_privs_of_role(cur, old)? {
-                let name = role_name(snap, old)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects owned by it.")));
-            }
+            need(old, "owned by")?;
         }
-        if let Some(new) = new_owner {
-            if !graph.is_member_of_role(cur, new)? {
-                let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be member of role \"{name}\"")));
-            }
-        }
-        Ok(())
+        new_owner.map_or(Ok(()), |new| need(new, "to"))
     }
 
     /// Every object that carries an ACL in the working data (schemas, tables/views/matviews,

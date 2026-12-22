@@ -14,6 +14,7 @@ use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::env::CatalogEnv;
 use crate::model::ext::{TsConfig, TsDict};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
+use crate::ownership::Written;
 use crate::stored_names::NameUse;
 use crate::txn::CatalogTxn;
 
@@ -795,10 +796,7 @@ impl CatalogTxn<'_> {
             match dict {
                 Some(dict) => {
                     let addr = ObjectAddress::new(ObjClass::TsDictionary, dict.oid);
-                    let schema_owner = self.owner_of(&ObjectAddress::namespace(dict.namespace))?;
-                    if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                        self.require_owner(&addr)?;
-                    }
+                    self.require_drop(&addr, Written::as_named(&name.display()))?;
                     targets.push(addr);
                 }
                 None if if_exists => {
@@ -826,10 +824,7 @@ impl CatalogTxn<'_> {
             };
             if let Some(config) = config {
                 let addr = address(config.oid);
-                let schema_owner = self.owner_of(&ObjectAddress::namespace(config.namespace))?;
-                if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                    self.require_owner(&addr)?;
-                }
+                self.require_drop(&addr, Written::as_named(&name.display()))?;
                 if addr.is_pinned() {
                     return Err(PgError::unimplemented(
                         "CAT-EXT-TS",
