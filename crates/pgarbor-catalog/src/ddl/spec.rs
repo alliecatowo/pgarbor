@@ -721,3 +721,10 @@ impl ExprRewriter for NoRewrite {
         Ok(expr.clone())
     }
 }
+
+/// An index column named by `ALTER INDEX ... ALTER COLUMN`: its 1-based number or its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexColumnSpec {
+    Number(i16),
+    Name(String),
+}
