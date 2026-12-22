@@ -11,7 +11,7 @@ psycopg must be imported lazily *inside* functions (``from psycopg import pq``) 
 the harness imports with the stdlib + PyYAML only. API used (psycopg >= 3.2, ``psycopg.pq``;
 verify names against the installed package's ``psycopg/pq/abc.py`` after ``uv sync``):
 
-  PGconn.connect(conninfo: bytes) -> PGconn;   .status (pq.ConnStatus.OK / BAD)
+  PGconn.connect_start(conninfo: bytes) -> PGconn; .connect_poll() (pq.PollingStatus); .status
   .error_message (bytes) ; .socket (fd) ; .nonblocking = 1 ; .finish()
   .send_query(bytes) ; .send_query_params(cmd, values, param_types=, param_formats=,
       result_format=) ; .send_prepare(name, cmd, param_types=) ;
@@ -294,17 +294,32 @@ class Session:
 
     # -- connection ---------------------------------------------------------------------------
     def connect(self) -> None:
-        """PGconn.connect(endpoint.conninfo().encode()); status BAD -> raise
-        ConnectionError(error_message). Install notice_handler; set nonblocking."""
+        """PQconnectStart + PQconnectPoll on endpoint.conninfo(), bounded by ``step_timeout_s``;
+        a failed or late connection raises ConnectionError. Install notice_handler; set
+        nonblocking."""
         from psycopg import pq  # lazy: harness imports with stdlib + PyYAML only
 
         self.close()
         info = self.endpoint.conninfo()
         if "client_encoding" not in info:
             info += " client_encoding=UTF8"
-        conn = pq.PGconn.connect(info.encode("utf-8"))
-        if int(conn.status) != 0:
-            msg = (_dec(conn.error_message) or "connection failed").strip()
+        deadline = time.monotonic() + self.step_timeout_s
+        conn = pq.PGconn.connect_start(info.encode("utf-8"))
+        state = pq.PollingStatus.WRITING  # what libpq asks of a connection just started
+        late = False
+        while conn.status != pq.ConnStatus.BAD and state in (pq.PollingStatus.READING,
+                                                           pq.PollingStatus.WRITING):
+            fd = conn.socket
+            reading = state == pq.PollingStatus.READING
+            r, w, _ = select.select([fd] if reading else [], [] if reading else [fd], [],
+                                    max(0.0, deadline - time.monotonic()))
+            if not r and not w:
+                late = True
+                break
+            state = conn.connect_poll()
+        if late or state != pq.PollingStatus.OK:
+            msg = ("connection timed out" if late
+                   else (_dec(conn.error_message) or "connection failed").strip())
             try:
                 conn.finish()
             except Exception:

@@ -75,12 +75,16 @@ class _Run:
     def remaining(self) -> float:
         return max(0.0, self.deadline - time.monotonic())
 
+    def budget(self) -> float:
+        """Time the next operation may take: the step limit within what is left of the case."""
+        return min(self.step_timeout_s, self.remaining())
+
     def get(self, name: str) -> Any:
         s = self.sessions.get(name)
-        timeout = min(self.step_timeout_s, self.remaining())
         if s is None:
-            s = session_mod.Session(self.env.endpoint, name, timeout)
+            s = session_mod.Session(self.env.endpoint, name, self.budget())
             self.sessions[name] = s
+        s.step_timeout_s = self.budget()  # bounds connect and reconnect
         if name not in self.connected:
             s.connect()
             self.connected.add(name)
@@ -88,7 +92,7 @@ class _Run:
         elif name in self.stale:
             s.reconnect()
             self.stale.discard(name)
-        s.step_timeout_s = min(self.step_timeout_s, self.remaining())
+        s.step_timeout_s = self.budget()  # connecting used part of it
         return s
 
     def close_all(self) -> None:
@@ -293,8 +297,9 @@ def _do_async(run: _Run, step: Step, obs: StepObservation) -> None:
 def _do_reconnect(run: _Run, step: Step, obs: StepObservation) -> None:
     sess = run.sessions.get(step.session)
     if sess is None:
-        sess = session_mod.Session(run.env.endpoint, step.session, run.step_timeout_s)
+        sess = session_mod.Session(run.env.endpoint, step.session, run.budget())
         run.sessions[step.session] = sess
+    sess.step_timeout_s = run.budget()
     sess.reconnect()
     run.connected.add(step.session)
     run.stale.discard(step.session)
@@ -317,6 +322,7 @@ def _do_restart(run: _Run, step: Step, obs: StepObservation) -> None:
     for name, sess in run.sessions.items():
         if name in run.connected:
             try:
+                sess.step_timeout_s = run.budget()
                 sess.reconnect()
                 run.stale.discard(name)
             except ConnectionError:
