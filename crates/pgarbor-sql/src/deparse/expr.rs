@@ -138,13 +138,22 @@ fn push_named(out: &mut String, text: Option<String>) -> Result<()> {
     }
 }
 
-/// Operator text; operators outside the builtin OID range need schema qualification that `OpRef`
-/// does not carry (user-defined operators are not part of v1).
-fn op_name(op: &OpRef) -> Result<&str> {
-    if op.op >= FIRST_NORMAL_OID {
-        return Err(PgError::unimplemented("SQL-43", "deparse of user-defined operators"));
+/// PG `generate_operator_name`: the bare name when search_path resolves it to this operator,
+/// `OPERATOR(schema.name)` for a user operator it does not.
+fn op_name(ctx: &DeparseCtx, op: &OpRef) -> Result<String> {
+    if op.op < FIRST_NORMAL_OID {
+        return Ok(op.name.clone());
     }
-    Ok(op.name.as_str())
+    let Some(info) = ctx.catalog.operator_info(op.op) else {
+        return Err(pgarbor_catalog::errors::cache_lookup_failed("operator", op.op));
+    };
+    if !ctx.opts.qualify_non_visible || ctx.catalog.operator_is_visible(op.op) {
+        return Ok(info.name);
+    }
+    let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| n.name.clone()) else {
+        return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", info.namespace));
+    };
+    Ok(format!("OPERATOR({}.{})", quote_identifier(&ns)?, info.name))
 }
 
 /// Comma-separated list (`, `), with `VARIADIC ` in front of the last argument when `variadic`.
@@ -175,7 +184,7 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
         expr(ctx, &s.expr, out)?;
         if let Some(op) = &s.using_op {
             out.push_str(" USING ");
-            out.push_str(op_name(op)?);
+            out.push_str(&op_name(ctx, op)?);
         } else if s.descending {
             out.push_str(" DESC");
         }
@@ -471,7 +480,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push('(');
             expr(ctx, &s.left, out)?;
             out.push(' ');
-            out.push_str(op_name(&s.op)?);
+            out.push_str(&op_name(ctx, &s.op)?);
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
             expr(ctx, &s.right, out)?;
             out.push_str("))");
@@ -555,18 +564,18 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
 }
 
 fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
-    let name = op_name(&op.op)?;
+    let name = op_name(ctx, &op.op)?;
     out.push('(');
     match op.args.as_slice() {
         [l, r] => {
             expr(ctx, l, out)?;
             out.push(' ');
-            out.push_str(name);
+            out.push_str(&name);
             out.push(' ');
             expr(ctx, r, out)?;
         }
         [a] => {
-            out.push_str(name);
+            out.push_str(&name);
             out.push(' ');
             expr(ctx, a, out)?;
         }
@@ -661,7 +670,7 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             out.push('(');
             expr(ctx, test, out)?;
             out.push(' ');
-            out.push_str(op_name(op)?);
+            out.push_str(&op_name(ctx, op)?);
             out.push_str(if s.kind == SubLinkKind::Any { " ANY (" } else { " ALL (" });
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
@@ -681,7 +690,7 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
             out.push('(');
             expr(ctx, test, out)?;
             out.push(' ');
-            out.push_str(op_name(op)?);
+            out.push_str(&op_name(ctx, op)?);
             out.push_str(if p.kind == SubLinkKind::Any { " ANY " } else { " ALL " });
             out.push_str(&text);
             out.push(')');

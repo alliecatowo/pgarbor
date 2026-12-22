@@ -5,7 +5,8 @@
 //! `grep 'module: ImplModule::IntOps' src/catalog_data/procs.rs`), matched by `proc.prosrc`:
 //! - arithmetic for every width pair: `int{2,4,8}{pl,mi,mul,div}`, `int24pl`, `int42mi`, `int48mul`,
 //!   `int84div`, `int28*`, `int82*` ..., `int{2,4,8}mod`, `int{2,4,8}um` (negate), `int{2,4,8}up`,
-//!   `int{2,4,8}abs`, `int{2,4}larger/smaller`, `int8larger/smaller`, `int4inc`;
+//!   `int{2,4,8}abs`, `int{2,4}larger/smaller`, `int8larger/smaller`, `int4inc`,
+//!   `int8inc[_any]`, `int8dec[_any]`;
 //! - comparison for every width pair: `int{2,4,8}{eq,ne,lt,le,gt,ge}`, `int24eq`, `int48lt`, ...,
 //!   `btint{2,4,8}cmp`, `btint24cmp` ... (return Int4 -1/0/1);
 //! - bitwise: `int{2,4,8}{and,or,xor,not,shl,shr}`;
@@ -123,6 +124,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "int4abs" => op_abs::<O4>,
         "int8abs" => op_abs::<O8>,
         "int4inc" => op_inc,
+        // The second argument of the `_any` forms (the counted value) is ignored.
+        "int8inc" | "int8inc_any" => op_inc8,
+        "int8dec" | "int8dec_any" => op_dec8,
         "int2larger" => op_larger::<O2>,
         "int4larger" => op_larger::<O4>,
         "int8larger" => op_larger::<O8>,
@@ -349,6 +353,14 @@ fn op_abs<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// `int4inc`: x + 1.
 fn op_inc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_add(1), Width::W4)
+}
+
+fn op_inc8(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_add(1), Width::W8)
+}
+
+fn op_dec8(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_sub(1), Width::W8)
 }
 
 fn op_larger<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
