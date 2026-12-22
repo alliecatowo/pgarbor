@@ -190,3 +190,24 @@ fn a_composite_field_keeps_its_declared_collation() {
     let sql = "SELECT concat_ws('|', (payload).x = 'A', (d).x = 'A', (ROW('a')::ct).x = 'A', pg_collation_for((payload).x)) FROM p";
     assert_eq!(lines(&mut s, sql), ["t|t|t|ci"]);
 }
+
+#[test]
+fn turkic_lower_case_looks_past_marks_for_the_dot() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION tr (provider = icu, locale = 'tr-TR')");
+    // PostgreSQL 18.6: the dot above belongs to the I across a cedilla or a mark below, not across an acute.
+    let cases = [
+        ("I\u{307}", "i"),
+        ("I\u{327}\u{307}", "i\u{327}"),
+        ("I\u{596}\u{307}", "i\u{596}"),
+        ("I\u{301}\u{307}", "\u{131}\u{301}\u{307}"),
+        ("Ix\u{307}", "\u{131}x\u{307}"),
+        ("\u{130}\u{307}", "i\u{307}"),
+        ("I\u{327}\u{307}\u{307}I", "i\u{327}\u{307}\u{131}"),
+    ];
+    for (input, wanted) in cases {
+        let got = lines(&mut s, &format!("SELECT lower('{input}' COLLATE tr)"));
+        assert_eq!(got, [wanted], "{input:?}");
+    }
+}
