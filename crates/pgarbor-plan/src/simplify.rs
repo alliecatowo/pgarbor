@@ -520,7 +520,7 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         Some(h) => h,
         None => return Ok(None),
     };
-    let types = [s.left.ty, TypeId::of(arr.elem)];
+    let types = [s.left.ty, pgarbor_types::anon_record::element_type(s.right.ty, arr.elem)];
     let mut has_null = false;
     for item in &arr.items {
         let r = invoke(ctx, &h, &[lv.clone(), item.clone()], &types, TypeId::BOOL)?;

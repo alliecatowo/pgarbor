@@ -67,6 +67,8 @@
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
 //! AT TIME ZONE -> `timezone`, SIMILAR TO -> `similar_to_escape`, LIKE ESCAPE -> `like_escape`).
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_common::ids::FIRST_NORMAL_OID;
+use pgarbor_types::anon_record::result_type;
 use pgarbor_types::cast::{find_cast, CastPathway};
 use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
 use pgarbor_types::oids;
@@ -592,6 +594,11 @@ pub fn build_call(
             None => false,
         }
     } else { false };
+    let ret = if resolved.oid < FIRST_NORMAL_OID {
+        result_type(resolved.ret, out.iter().map(|arg| arg.ty))
+    } else {
+        resolved.ret
+    };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
@@ -607,7 +614,7 @@ pub fn build_call(
             input_collation,
             packed_arg,
         })),
-        resolved.ret,
+        ret,
     ))
 }
 

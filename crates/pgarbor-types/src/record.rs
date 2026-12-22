@@ -32,11 +32,13 @@ use crate::context::{FuncCtx, IoCtx, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
+use crate::keycodec::has_comparison;
 use crate::names;
 use crate::oids;
 use crate::tuple;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// PG `FirstGenbkiObjectId`: type OIDs below this are built-in.
 const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
@@ -484,13 +486,62 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 // Comparison (record_eq / record_cmp)
 // ---------------------------------------------------------------------------------------------
 
+/// Compare two anonymous records whose column types are both declared, as PG `record_eq` (`eq`) and
+/// `record_cmp` do: a column's types must agree and be comparable whatever its values are, and a row that
+/// is equal as far as both go must not be longer. `None` when a shape is not known.
+fn compare_declared(ctx: &FuncCtx, a: &Datum, b: &Datum, eq: bool) -> Result<Option<Ordering>> {
+    let (x, y) = record_pair(a, b)?;
+    let shape = |i: usize, values: &[Datum]| {
+        crate::anon_record::field_types(ctx.env, ctx.arg_type(i)).filter(|types| types.len() == values.len())
+    };
+    let (Some(left), Some(right)) = (shape(0, x), shape(1, y)) else { return Ok(None) };
+    let columns = left.iter().zip(right.iter()).zip(x.iter().zip(y));
+    for (column, ((ltype, rtype), (l, r))) in columns.enumerate() {
+        let name = |ty: &TypeId| names::display_name(ctx.env, ty.oid);
+        if ltype.oid != rtype.oid {
+            let (left, right) = (name(ltype), name(rtype));
+            let message =
+                format!("cannot compare dissimilar column types {left} and {right} at record column {}", column + 1);
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, message));
+        }
+        // `xid` and `cid` can only be hashed.
+        let by_hash = eq && matches!(ltype.oid, oids::XID | oids::CID);
+        if ltype.oid == oids::UNKNOWN || !by_hash && !has_comparison(ctx.env, ltype.oid, &mut HashSet::new()) {
+            let what = if eq { "an equality operator" } else { "a comparison function" };
+            let message = format!("could not identify {what} for type {}", name(ltype));
+            return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, message));
+        }
+        let order = match (l.is_null(), r.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) if eq => match compare::sql_eq(ctx.env, *ltype, l, r)? {
+                Some(true) => Ordering::Equal,
+                _ => Ordering::Less,
+            },
+            (false, false) => compare::cmp_datums(ctx.env, *ltype, l, r)?,
+        };
+        if order != Ordering::Equal {
+            return Ok(Some(order));
+        }
+    }
+    if left.len() != right.len() {
+        return Err(column_count_error());
+    }
+    Ok(Some(Ordering::Equal))
+}
+
 /// `record_eq` semantics. Named composites use the column equality operators via `compare::sql_eq`.
-/// Anonymous records: columns are compared in order up to the first NULL; a NULL column has no
-/// known type, so reaching one gives 42883 (PG's lookup of the unknown column's equality operator).
+/// Anonymous records without declared column types: columns are compared in order up to the first NULL; a
+/// NULL column has no known type, so reaching one gives 42883 (PG's lookup of the unknown column's
+/// equality operator).
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     let ty = rec_type(ctx);
     if ty.oid != oids::RECORD {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
+    }
+    if let Some(order) = compare_declared(ctx, a, b, true)? {
+        return Ok(order == Ordering::Equal);
     }
     let (x, y) = record_pair(a, b)?;
     if x.len() != y.len() {
@@ -517,6 +568,9 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
+    if let Some(order) = compare_declared(ctx, a, b, false)? {
+        return Ok(order);
+    }
     compare::cmp_datums(ctx.env, rec_type(ctx), a, b)
 }
 

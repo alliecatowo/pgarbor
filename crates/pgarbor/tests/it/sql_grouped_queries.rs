@@ -108,3 +108,40 @@ fn a_parenthesized_list_in_group_by_is_several_keys() {
     let error = s.simple_query("SELECT a, count(*) FROM t GROUP BY ROW(a, id)").expect_err("one key");
     assert_eq!(error.sqlstate.code(), "42803");
 }
+
+#[test]
+fn records_and_arrays_of_records_compare_by_their_declared_column_types() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g(s int, d int); INSERT INTO g VALUES (1, 2), (2, 1)");
+    for (query, expected) in [
+        (
+            "WITH RECURSIVE r(n) AS (SELECT s FROM g WHERE s = 1 UNION SELECT d FROM g, r WHERE s = n) \
+             CYCLE n SET c USING p SELECT * FROM r",
+            "(1,f,\"{(1)}\") (2,f,\"{(1),(2)}\") (1,t,\"{(1),(2),(1)}\")",
+        ),
+        (
+            "WITH RECURSIVE r(n, k) AS (SELECT null::int, 1 UNION ALL SELECT n, k + 1 FROM r WHERE k < 3) \
+             CYCLE n SET c USING p SELECT * FROM r",
+            "(,1,f,\"{()}\") (,2,t,\"{(),()}\")",
+        ),
+        ("SELECT row(null::int) = ANY (ARRAY[row(null::int)])", "(t)"),
+        ("SELECT row(null::int, 2) = ANY (ARRAY[row(null::int, 3), row(1, 2)])", "(f)"),
+        ("SELECT row(1, 2) = ANY (ARRAY[row(2)])", "(f)"),
+        ("SELECT array[row(1, null::text)] UNION SELECT array[row(1, null::text)]", "(\"{\"\"(1,)\"\"}\")"),
+        ("SELECT array_agg(DISTINCT ARRAY[row(s)]) FROM (SELECT s FROM g UNION ALL SELECT s FROM g) u", "(\"{{(1)},{(2)}}\")"),
+    ] {
+        assert_eq!(texts(&mut s, query), expected, "{query}");
+    }
+    for (query, message) in [
+        ("SELECT row(null) = ANY (ARRAY[row(null)])", "could not identify an equality operator for type unknown"),
+        ("SELECT row(null::json) = ANY (ARRAY[row(null::json)])", "could not identify an equality operator for type json"),
+        (
+            "SELECT row(null::int8) = ANY (ARRAY[row(null::int)])",
+            "cannot compare dissimilar column types bigint and integer at record column 1",
+        ),
+        ("SELECT row(1, 2) = ANY (ARRAY[row(1)])", "cannot compare record types with different numbers of columns"),
+    ] {
+        assert_eq!(s.simple_query(query).expect_err(query).message, message, "{query}");
+    }
+}

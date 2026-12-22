@@ -148,6 +148,10 @@ fn encode_typed_value(
         (Some(types), Datum::Record(fields)) if types.len() == fields.len() => {
             put_anonymous_record(env, &types, fields, out)
         }
+        (Some(types), Datum::Array(a)) if a.elem == oids::RECORD => put_items(a, out, |item, out| match item {
+            Datum::Record(fields) if types.len() == fields.len() => put_anonymous_record(env, &types, fields, out),
+            _ => encode_body(env, a.elem, item, declared_elems, out),
+        }),
         _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };
     if let Err(e) = body {
@@ -186,7 +190,7 @@ fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
 /// Whether PG has a default btree comparison for values of type `oid`. `seen` holds the composite
 /// types already looked into: many columns can share one, and a missing comparison ends the whole
 /// lookup, so none needs a second visit.
-fn has_comparison(env: &dyn TypeEnv, oid: Oid, seen: &mut HashSet<Oid>) -> bool {
+pub(crate) fn has_comparison(env: &dyn TypeEnv, oid: Oid, seen: &mut HashSet<Oid>) -> bool {
     match oid {
         oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
         | oids::CIRCLE | oids::XID | oids::CID => false,
@@ -674,13 +678,18 @@ fn encode_body(
 }
 
 fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
+    put_items(a, out, |item, out| encode_body(env, elem, item, declared_elems, out))
+}
+
+/// The items of an array, each written by `put`, then its dimensions.
+fn put_items(a: &Array, out: &mut Vec<u8>, mut put: impl FnMut(&Datum, &mut Vec<u8>) -> Result<()>) -> Result<()> {
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, elem, item, declared_elems, out)?;
+            put(item, out)?;
         }
     }
     out.push(0x01);
