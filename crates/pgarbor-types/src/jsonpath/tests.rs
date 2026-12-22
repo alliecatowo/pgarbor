@@ -89,3 +89,20 @@ fn methods_and_predicates() {
     );
     assert_eq!(run("[1,2,3]", "strict $[2 to 1]").unwrap_err(), "jsonpath array subscript is out of bounds");
 }
+
+#[test]
+fn long_operator_chains_do_not_overflow_the_stack() {
+    let sum = format!("${}", " + 1".repeat(10_000));
+    let printed = parse(&sum).unwrap().to_text().unwrap();
+    assert!(printed.ends_with(" + 1)"));
+    assert_eq!(run("1", &sum).unwrap(), ["10001"]);
+    let any = format!("$ ? (@ == 0{})", " || @ == 1".repeat(5_000));
+    assert_eq!(run("1", &any).unwrap(), ["1"]);
+    let long = format!("${}", " + 1".repeat(200_000));
+    assert_eq!(parse(&long).unwrap_err().message, "stack depth limit exceeded");
+}
+
+#[test]
+fn radix_literals_are_arbitrary_precision() {
+    assert_eq!(run("1", "0x100000000000000000000000000000000").unwrap(), ["340282366920938463463374607431768211456"]);
+}
