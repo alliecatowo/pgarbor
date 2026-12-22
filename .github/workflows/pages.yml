@@ -7,19 +7,16 @@ on:
       - 'site/**'
       - 'demo/**'
       - 'crates/**'
+      - 'contracts/reference/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/workflows/pages.yml'
+  # Engine and demo changes are built and smoke-tested on PRs by ci.yml.
   pull_request:
     branches: [main]
     paths:
       - 'site/**'
-      - 'demo/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
