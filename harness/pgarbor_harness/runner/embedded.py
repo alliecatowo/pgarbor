@@ -1,6 +1,6 @@
 """Recorded-corpus campaign against PGArbor; preserves the recorded comparator policy.
 
-Cases made of SQL and reconnect steps run socket-free, one fresh Rust process/database per case.
+Single-session cases made of SQL and reconnect steps run socket-free, one fresh Rust process/database per case.
 Protocol, multi-session, restart and capability-dependent cases run over the wire against a fresh
 ``pgarbor serve`` when the ``pgarbor`` binary is built beside the example, else they are BLOCKED.
 Only those records (``transport: server``) say anything about wire behavior.
@@ -206,6 +206,8 @@ def _validate_raw_transcript(case, raw_transcript: dict) -> None:
 def _wire_requirement(case):
     if any(s.is_async or s.kind not in ("sql", "reconnect") for s in case.steps):
         return "embedded_step_capability"
+    if len({s.session for s in case.steps}) > 1:
+        return "embedded_multi_session"
     if missing := set(case.required_capabilities) & {"server-restart", "extended-protocol", "wire-protocol"}:
         return "embedded_required_capability:" + sorted(missing)[0]
     return None

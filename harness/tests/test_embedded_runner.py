@@ -53,6 +53,25 @@ def test_async_runs_over_the_wire_when_a_server_is_available(tmp_path, monkeypat
     assert result["executed"] and result["transport"] == "server"
 
 
+def test_sync_multiple_sessions_require_wire(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch)
+    case.steps.append(Step(1, "sql", "b", {"sql": "SELECT 2"}))
+    monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw: pytest.fail("launched embedded process"))
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "BLOCKED" and result["reason"] == "embedded_multi_session"
+    called = []
+
+    def over_wire(case, server, expected_root, out_dir, reruns, timeout):
+        called.append((server, timeout))
+        return CaseResult(case.id, case.family, embedded.Outcome.PASS)
+
+    monkeypatch.setattr(embedded, "run_over_wire", over_wire)
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1, server="live")
+    assert called == [("live", 1)] and result["outcome"] == "PASS"
+    assert result["transport"] == "server" and result["executed"]
+
+
+
 def test_timeout_never_counts_as_pass(tmp_path, monkeypatch):
     case, _, out = fixture(tmp_path, monkeypatch)
     def timeout(*a, **kw):

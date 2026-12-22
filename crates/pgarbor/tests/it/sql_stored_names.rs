@@ -70,9 +70,21 @@ fn policy_sub_selects_record_and_keep_their_relations() {
         "CREATE POLICY p ON public.t USING (EXISTS (SELECT 1 FROM allowed x WHERE x.v = a))",
         "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY",
         "CREATE ROLE reader",
-        "GRANT USAGE ON SCHEMA public TO reader",
+        "GRANT USAGE ON SCHEMA public, decoy TO reader",
+        "GRANT SELECT ON decoy.allowed TO reader",
         "GRANT SELECT ON public.t, public.allowed TO reader",
         "SET ROLE reader",
         "SET search_path = decoy",
     ]);
+    assert_rows(&mut s, "SELECT a FROM public.t ORDER BY a", "VALUES (1)");
+
+    let main = db.engine().branches().get(&pgarbor_branches::BranchRef::Name("main".into())).expect("branch");
+    let head = db.engine().branch_head(&main.id, 5).expect("head");
+    let snap = pgarbor_catalog::CatalogSnapshot::load(&head.tree).expect("read committed catalog");
+    let public = snap.namespace_by_name("public").expect("public schema");
+    let allowed = snap.class_in_namespace(public.oid, "allowed").expect("public.allowed");
+    let t = snap.class_in_namespace(public.oid, "t").expect("public.t");
+    let stored = snap.relation(t.oid()).expect("table").policies[0].using.as_ref().expect("USING expression");
+    assert!(stored.depends_on.iter().any(|dep| dep.class == pgarbor_catalog::model::ObjClass::Relation
+        && dep.oid == allowed.oid()), "policy dependencies: {:?}", stored.depends_on);
 }
