@@ -60,6 +60,8 @@ impl IcuCollator {
     }
 
     fn matches(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+        // Every part of the pattern recurses (PG `check_stack_depth` in `GenericMatchText`).
+        pgarbor_common::stack::check()?;
         if pattern == "%" {
             return Ok(Match::Yes);
         }
@@ -168,6 +170,13 @@ mod tests {
 
     fn like(tag: &str, text: &str, pattern: &str) -> bool {
         IcuCollator::open(tag).and_then(|c| c.like(text, pattern)).expect("matches")
+    }
+
+    #[test]
+    fn like_reports_a_pattern_too_deep_for_the_stack() {
+        let collator = IcuCollator::open("und-u-ks-level2").expect("collator");
+        let error = collator.like(&"ab".repeat(100_000), &"a_".repeat(100_000)).expect_err("too deep");
+        assert_eq!(error.message, "stack depth limit exceeded");
     }
 
     // Expected values were taken from PostgreSQL 18.
