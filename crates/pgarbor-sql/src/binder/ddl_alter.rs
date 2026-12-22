@@ -1099,31 +1099,7 @@ fn cmd_alter_column_type(
         };
         match stored {
             None => None,
-            Some(stored) => {
-                let bound_default = bind_stored_expr(b, &stored, ev.oid, ExprCtx::column_default())?;
-                let darg = BoundArg::new(bound_default, None);
-                match try_coerce(
-                    b,
-                    &darg,
-                    new_ty,
-                    CastContext::Assignment,
-                    CoercionForm::Implicit,
-                )? {
-                    Some(e) => {
-                        let stored = store_expr(b, &e, Some(ev.oid), &no_names)?;
-                        Some(Some(stored))
-                    }
-                    None => {
-                        return Err(PgError::new(
-                            SqlState::DATATYPE_MISMATCH,
-                            format!(
-                                "default for column \"{col}\" cannot be cast automatically to type {}",
-                                b.type_name(new_ty)
-                            ),
-                        ));
-                    }
-                }
-            }
+            Some(stored) => Some(Some(rebind_alter_column_default(b, &stored, ev.oid, col, new_ty)?)),
         }
     } else {
         None
@@ -1140,6 +1116,22 @@ fn cmd_alter_column_type(
     });
     Ok(new_ty)
 }
+
+/// Rebind a relation's own default when ALTER COLUMN TYPE changes the column type.
+pub fn rebind_alter_column_default(
+    b: &mut Binder, stored: &StoredExpr, relation: Oid, column: &str, new_ty: TypeId,
+) -> Result<StoredExpr> {
+    let bound_default = bind_stored_expr(b, stored, relation, ExprCtx::column_default())?;
+    let darg = BoundArg::new(bound_default, None);
+    match try_coerce(b, &darg, new_ty, CastContext::Assignment, CoercionForm::Implicit)? {
+        Some(expr) => store_expr(b, &expr, Some(relation), &no_names),
+        None => Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("default for column \"{column}\" cannot be cast automatically to type {}", b.type_name(new_ty)),
+        )),
+    }
+}
+
 
 /// Whether the ALTER TYPE rewrites the table (PG `ATColumnChangeRequiresRewrite`, simplified).
 /// `plain`: no USING, or USING is the bare column itself.

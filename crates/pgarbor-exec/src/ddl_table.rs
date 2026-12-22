@@ -97,13 +97,21 @@ fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> 
         check_no_pending_events(cx, cx.se.env.snapshot(), table, "ALTER TABLE")?;
     }
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
+    let env = cx.se.env.clone();
+    let bind = BindContext {
+        env: &env,
+        session: BindSession { database: cx.se.services.database_name() },
+        io_config: cx.se.io.clone(),
+        statement_timestamp: cx.se.txn_ts,
+        declared_params: Vec::new(),
+    };
     let ((), outcome) = run_ddl(cx, |ddl| {
         for cmd in &alter.commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
             } else {
-                apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
+                apply_command(ddl, table, cmd, alter.only, &mut rewrites, &bind)?;
             }
         }
         Ok(())
@@ -253,6 +261,7 @@ fn alter_column_type_tree(
     cmd: &AlterTableCmd,
     only: bool,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
+    bind: &BindContext,
 ) -> Result<()> {
     let AlterTableCmd::AlterColumnType { column, using, needs_rewrite, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
@@ -296,7 +305,29 @@ fn alter_column_type_tree(
     }
     alter_column_type_one(ddl, table, cmd, rewrites)?;
     for child in below {
-        alter_column_type_one(ddl, child, cmd, rewrites)?;
+        let env = ddl.env()?;
+        let mut child_cmd = cmd.clone();
+        if let AlterTableCmd::AlterColumnType { new_default, new_type, .. } = &mut child_cmd {
+            *new_default = None;
+            if let Some(col) = env.snapshot().relation(child).and_then(|r| r.column_by_name(column)) {
+                if let Some(default) = col.default.as_ref().filter(|_| col.type_id != *new_type) {
+                    let ctx = BindContext {
+                        env: &env,
+                        session: bind.session.clone(),
+                        io_config: bind.io_config.clone(),
+                        statement_timestamp: bind.statement_timestamp,
+                        declared_params: Vec::new(),
+                    };
+                    let source = SourceMap::new(&default.expr.sql);
+                    let mut binder = Binder::new(&ctx, &source);
+                    let expr = pgarbor_sql::binder::ddl_alter::rebind_alter_column_default(
+                        &mut binder, &default.expr, child, column, *new_type,
+                    )?;
+                    *new_default = Some(Some(expr));
+                }
+            }
+        }
+        alter_column_type_one(ddl, child, &child_cmd, rewrites)?;
     }
     Ok(())
 }
@@ -398,6 +429,7 @@ fn apply_command(
     cmd: &AlterTableCmd,
     only: bool,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
+    bind: &BindContext,
 ) -> Result<()> {
     match cmd {
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
@@ -420,7 +452,7 @@ fn apply_command(
                 }
             }
         }
-        AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites)?,
+        AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites, bind)?,
         AlterTableCmd::SetDefault { column, expr } => {
             ddl.set_column_default(table, column, expr.clone())?;
             if !only {

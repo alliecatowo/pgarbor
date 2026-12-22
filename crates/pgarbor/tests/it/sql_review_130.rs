@@ -138,3 +138,27 @@ fn explain_shows_the_subplan_of_a_sampling_argument() {
     let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t TABLESAMPLE bernoulli((SELECT 50))");
     assert!(plan.iter().flatten().any(|d| matches!(d, Datum::Text(t) if t.contains("InitPlan 1"))), "{plan:?}");
 }
+
+#[test]
+fn recursive_alter_column_type_retains_child_defaults() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int DEFAULT 1);
+        CREATE TABLE c(a int DEFAULT 2) INHERITS (p);
+        CREATE TABLE d() INHERITS (p);
+        ALTER TABLE d ALTER COLUMN a DROP DEFAULT;
+        ALTER TABLE p ALTER COLUMN a TYPE bigint");
+    execute(&mut s, "INSERT INTO p DEFAULT VALUES; INSERT INTO c DEFAULT VALUES; INSERT INTO d DEFAULT VALUES");
+    assert_eq!(rows(&mut s, "SELECT a FROM p ORDER BY a NULLS LAST"),
+        vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)], vec![Datum::Null]]);
+}
+
+#[test]
+fn validated_check_cannot_merge_with_child_not_valid_check() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
+        INSERT INTO c VALUES (-1); ALTER TABLE c ADD CONSTRAINT chk CHECK(a>0) NOT VALID");
+    fails(&mut s, "ALTER TABLE p ADD CONSTRAINT chk CHECK(a>0)", "42P17",
+        "constraint \"chk\" conflicts with NOT VALID constraint on relation \"c\"");
+}
