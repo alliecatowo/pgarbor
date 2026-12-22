@@ -137,6 +137,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
         note_columns_only_tested(st, &mut plan, sel)?;
+    } else {
+        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
@@ -476,7 +478,13 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
-            ScanSource::Subquery(build_query(st, query)?)
+            let mut plan = build_query(st, query)?;
+            if let LogicalNode::Project(project) = &mut plan.node
+                && let LogicalNode::LockRows(lock) = &mut project.input.node
+            {
+                lock.barrier = crate::row_marks::is_barrier(st, entry.access.view);
+            }
+            ScanSource::Subquery(plan)
         }
         RangeKind::Function { funcs, with_ordinality } => {
             let body = if *with_ordinality { None } else { crate::inline::plan_range_function(st, funcs)? };
@@ -885,7 +893,7 @@ fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Resul
         return Ok(plan);
     }
     let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
-    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables }));
+    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables, barrier: false }));
     Ok(LogicalPlan { node, vars, out, rels, level })
 }
 

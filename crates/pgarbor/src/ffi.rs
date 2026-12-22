@@ -211,9 +211,14 @@ fn notice_messages(notices: Vec<PgError>) -> Vec<String> {
 
 /// Convert one statement output to its text form. Rows are encoded with the text format (empty format
 /// list = all text), which is the same encoding `io::output` gives the wire layer.
-fn statement_to_ffi(session: &Session, out: StatementOutput) -> Result<FfiResult> {
-    let StatementOutput { result, notices, .. } = out;
-    let notices = notice_messages(notices);
+/// Each result set is a result of its own; the notices go with the first.
+fn statement_to_ffi(session: &Session, out: StatementOutput) -> Result<Vec<FfiResult>> {
+    let StatementOutput { earlier, result, notices, .. } = out;
+    let mut notices = notice_messages(notices);
+    earlier.into_iter().chain([result]).map(|r| result_to_ffi(session, r, std::mem::take(&mut notices))).collect()
+}
+
+fn result_to_ffi(session: &Session, result: StatementResult, notices: Vec<String>) -> Result<FfiResult> {
     match result {
         StatementResult::Empty => Ok(FfiResult { notices, ..FfiResult::default() }),
         StatementResult::Command { tag } => Ok(FfiResult { tag, notices, ..FfiResult::default() }),
@@ -243,7 +248,7 @@ fn exec_inner(session: Handle, sql: &str) -> Outcome<Vec<FfiResult>> {
         }
         let mut results = Vec::with_capacity(statements.len());
         for st in statements {
-            results.push(statement_to_ffi(s, st)?);
+            results.extend(statement_to_ffi(s, st)?);
         }
         Ok(results)
     })
@@ -257,7 +262,7 @@ fn exec_partial_inner(session: Handle, sql: &str) -> Outcome<(Vec<FfiResult>, Op
         let mut results = Vec::with_capacity(statements.len());
         for st in statements {
             match statement_to_ffi(s, st) {
-                Ok(result) => results.push(result),
+                Ok(more) => results.extend(more),
                 Err(e) => return Ok((results, Some(e.into()))),
             }
         }

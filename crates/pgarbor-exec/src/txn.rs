@@ -17,6 +17,7 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_core::later::StorageChange;
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
@@ -29,7 +30,7 @@ use pgarbor_core::sequence::store as seqstore;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::versions::NewRows;
-use pgarbor_core::{IsolationLevel, LockOutcome, TxnKv, WaitPolicy};
+use pgarbor_core::{IsolationLevel, LockOutcome, Replaced, TxnKv, WaitPolicy};
 
 /// Answer of [`ExecTxn::lock_and_read_latest`].
 // CONTRACT
@@ -40,7 +41,8 @@ pub enum LatestRead {
     /// `changed` = the latest committed value differs from what this statement's snapshot sees (a
     /// concurrent transaction committed a change to this key): READ COMMITTED callers re-evaluate
     /// against `value` (EvalPlanQual), REPEATABLE READ / SERIALIZABLE never get `changed = true`
-    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`).
+    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`),
+    /// except with `ForKeyShare`: whether the change matters depends on the row's key.
     Locked { value: Option<Vec<u8>>, changed: bool },
     /// `WaitPolicy::NoWait` / `SkipLocked` and another transaction holds the lock.
     NotAvailable,
@@ -158,9 +160,24 @@ pub trait ExecTxn: KvWrite {
     }
     /// This transaction locked the row version `v`.
     fn lock_version(&mut self, _relid: RelId, _v: &RowHeader, _mode: LockMode) {}
-    /// Command `cid` deletes or replaces the row version `v`: the `xmax` of a replacement.
-    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32) -> u64 {
+    /// Command `cid` deletes or replaces the row version `v` under the row lock `mode`: the `xmax` of a
+    /// replacement.
+    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32, _mode: LockMode) -> u64 {
         0
+    }
+    /// `pg_export_snapshot()`: the identifier under which other transactions can import the snapshot.
+    fn export_snapshot(&mut self) -> Result<String> {
+        Err(PgError::unimplemented("CORE-SNAPSHOT-EXPORT", "pg_export_snapshot without an engine"))
+    }
+    /// How the row version `v` was replaced, `None` if no transaction did.
+    fn version_replaced(&self, _relid: RelId, _v: &RowHeader) -> Option<Replaced> {
+        None
+    }
+    /// See `pgarbor_core::Txn::note_replaced`.
+    fn note_replaced(&mut self, _relid: RelId, _rowid: u64, _old: &RowHeader) {}
+    /// See `pgarbor_core::Txn::rekeyed_since_snapshot`.
+    fn rekeyed_since_snapshot(&self, _relid: RelId, _rowid: u64) -> bool {
+        false
     }
     /// `xmax` and `cmin`/`cmax` of the row version `v` as of now.
     fn version_state(&self, _relid: RelId, v: &RowHeader) -> (u64, u32) {
@@ -256,8 +273,44 @@ pub trait ExecTxn: KvWrite {
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
-    /// subject to lock_timeout / deadlock detection / cancel.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;    /// Show `value` to other transactions under `key` until this one ends
+    /// subject to lock_timeout / deadlock detection / cancel. The caller decides what a value committed
+    /// after the snapshot of a REPEATABLE READ transaction means: a unique key is looked up as of now, as
+    /// in PG, and is then written with [`ExecTxn::put_fresh`]. For rows see [`ExecTxn::lock_and_read_latest`].
+    fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
+    /// [`ExecTxn::lock_current`] that fails with 40001 under REPEATABLE READ / SERIALIZABLE when the value
+    /// was changed after the transaction's snapshot.
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
+        let read = self.lock_current(key, mode, policy)?;
+        match &read {
+            LatestRead::Locked { value, changed: true } if !self.isolation().uses_statement_snapshot() => {
+                Err(if value.is_some() {
+                    pgarbor_core::error::serialization_concurrent_update()
+                } else {
+                    pgarbor_core::error::serialization_concurrent_delete()
+                })
+            }
+            _ => Ok(read),
+        }
+    }
+    /// Whether another transaction that is still running deleted or replaced the row version `v`. A
+    /// transaction that only locked it does not count.
+    fn ended_by_other(&self, _relid: RelId, _v: &RowHeader) -> bool {
+        false
+    }
+    /// The value of `key` in the transaction's snapshot, without its own writes. None without a snapshot.
+    fn snapshot_get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Store an entry that only this transaction reads and no commit writes.
+    fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put(key, value)
+    }
+    /// The statement is about to fail because of the value of `key`: a SERIALIZABLE transaction reports the
+    /// serialization failure that writing the key would have been instead (PG `_bt_check_unique`).
+    fn note_write(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Show `value` to other transactions under `key` until this one ends
     /// (`pgarbor_core::Txn::announce`). A single-session implementation has nobody to tell.
     fn announce(&mut self, _key: &[u8], _item: u64, _value: Vec<u8>) {}
     /// What other unfinished transactions announced under `key`.
@@ -278,6 +331,12 @@ pub trait ExecTxn: KvWrite {
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
         Ok(())
     }
+    /// This transaction deletes row `rowid` to store it in another partition.
+    fn move_row_away(&mut self, _relid: RelId, _rowid: u64) {}
+    /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
+    fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
+        false
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -286,6 +345,16 @@ pub trait ExecTxn: KvWrite {
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// [`ExecTxn::lock_relation`] for a statement that finds out itself, with [`ExecTxn::catalog_moved_on`], whether
+    /// it still means this relation: a stale snapshot is no error here.
+    fn lock_named_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
+        self.lock_relation(relid, mode, policy)
+    }
+    /// Lock an index or a child of a table that is locked already, or a table a check reads. True when it waited
+    /// and others have committed since the statement's snapshot.
+    fn lock_more(&mut self, _relid: RelId, _mode: LockMode) -> Result<bool> {
+        Ok(false)
+    }
     /// Release one successful `lock_relation` of this statement before the transaction ends
     /// (PG `UnlockRelationOid`).
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
@@ -344,6 +413,12 @@ pub trait ExecTxn: KvWrite {
             None => self.delete(key).map(drop),
         }
     }
+
+    /// Whether catalog changes were committed since the statement read the catalog: it starts again
+    /// (`error::catalog_retry`).
+    fn catalog_moved_on(&self) -> Result<bool> {
+        Ok(false)
+    }
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
     fn pin_snapshot(&mut self) {}
     fn exchange_pinned_snapshot(&mut self) -> bool {
@@ -365,7 +440,7 @@ pub trait ExecTxn: KvWrite {
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64>;
     /// `currval`: 55000 `currval of sequence "s" is not yet defined in this session`.
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64>;
-    /// `lastval`: 55000 `lastval is not yet defined in this session`.
+    /// `lastval`, with the sequence it belongs to: 55000 `lastval is not yet defined in this session`.
     fn seq_lastval(&self) -> Result<(RelId, i64)>;
     /// Visible state for `SELECT * FROM seq` / `pg_sequences`.
     fn seq_state(&self, relid: RelId) -> Result<SequenceState>;
@@ -378,6 +453,8 @@ pub trait ExecTxn: KvWrite {
 
     /// The current subtransaction created `table`, or (`created` = false) gave it new storage.
     fn note_new_storage(&mut self, _table: RelId, _created: bool) {}
+    /// The relation has other contents for older snapshots too once this commits.
+    fn note_storage_change(&mut self, _relation: RelId, _change: StorageChange) {}
     /// Whether the current subtransaction or a committed child of it did so (core `Txn::has_new_storage`).
     fn has_new_storage(&self, _table: RelId) -> bool {
         false
@@ -560,9 +637,24 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
         self.txn_mut().lock_version(relid, v, mode);
     }
-    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
-        self.txn_mut().end_version(relid, v, cid)
+    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
+        self.txn_mut().end_version(relid, v, cid, mode)
     }
+    fn export_snapshot(&mut self) -> Result<String> {
+        self.txn_mut().export_snapshot()
+    }
+    fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.txn().version_replaced(relid, v)
+    }
+
+    fn note_replaced(&mut self, relid: RelId, rowid: u64, old: &RowHeader) {
+        self.txn_mut().note_replaced(relid, rowid, old);
+    }
+
+    fn rekeyed_since_snapshot(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().rekeyed_since_snapshot(relid, rowid)
+    }
+
     fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
         self.txn().version_state(relid, v)
     }
@@ -645,34 +737,49 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().release_key(key)
     }
 
+    fn move_row_away(&mut self, relid: RelId, rowid: u64) {
+        self.txn_mut().move_row_away(relid, rowid)
+    }
+
+    fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().row_moved_away(relid, rowid)
+    }
+
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
         self.txn_mut().wait_for_key(key, policy)
     }
 
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
+    fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
         self.txn().check_not_failed()?;
         let outcome = self.txn_mut().lock_key(key, mode, policy)?;
-        let own: Option<Option<Vec<u8>>> = self.txn().overlay().get(key).map(|e| e.map(|v| v.to_vec()));
-        match outcome {
-            LockOutcome::NotAvailable => Ok(LatestRead::NotAvailable),
+        let latest = match outcome {
+            LockOutcome::NotAvailable => return Ok(LatestRead::NotAvailable),
             LockOutcome::Unchanged => {
                 let value = KvRead::get(self, key)?;
-                Ok(LatestRead::Locked { value, changed: false })
+                return Ok(LatestRead::Locked { value, changed: false });
             }
-            LockOutcome::Changed(latest) => {
-                if !self.txn().isolation().uses_statement_snapshot() {
-                    return Err(if latest.is_some() {
-                        pgarbor_core::error::serialization_concurrent_update()
-                    } else {
-                        pgarbor_core::error::serialization_concurrent_delete()
-                    });
-                }
-                match own {
-                    Some(mine) => Ok(LatestRead::Locked { value: mine, changed: false }),
-                    None => Ok(LatestRead::Locked { value: latest, changed: true }),
-                }
-            }
-        }
+            LockOutcome::Changed(latest) => latest,
+        };
+        Ok(match self.txn().overlay().get(key) {
+            Some(mine) => LatestRead::Locked { value: mine.map(|v| v.to_vec()), changed: false },
+            None => LatestRead::Locked { value: latest, changed: true },
+        })
+    }
+
+    fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
+        self.txn().ended_by_other(relid, v)
+    }
+
+    fn note_write(&self, key: &[u8]) -> Result<()> {
+        TxnKv::note_write_attempt(self, key)
+    }
+
+    fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        TxnKv::snapshot_get(self, key)
+    }
+
+    fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        TxnKv::put_private(self, key, value)
     }
 
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
@@ -686,6 +793,19 @@ impl ExecTxn for TxnKv<'_> {
 
     fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
         self.txn_mut().unlock_relation_session(relid, mode)
+    }
+
+    fn lock_more(&mut self, relid: RelId, mode: LockMode) -> Result<bool> {
+        if self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        self.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
+        Ok(self.txn().isolation().uses_statement_snapshot() && !self.txn().snapshot_matches_head(None)?)
+    }
+
+    fn lock_named_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        Ok(self.txn_mut().lock_relation(relid, mode, policy)? != pgarbor_core::AcquireResult::NotAvailable)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
@@ -702,17 +822,18 @@ impl ExecTxn for TxnKv<'_> {
         }
         // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
         // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
-        // Transaction snapshots keep their view.
+        // Transaction snapshots keep their view of the rows, but not of the catalog.
         // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
         let stale_reader = waited
             && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
-        let stale_writer = mode == LockMode::RowExclusive
-            && !self.txn().snapshot_matches_head(Some(&[
+        let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
+        let stale_writer = (mode == LockMode::RowExclusive || waited && keeps_snapshot)
+            && !self.txn().catalog_matches_head(&[
                 &pgarbor_catalog::ddl_lock_key(),
                 &pgarbor_catalog::shared_ddl_lock_key(),
-            ]))?;
+            ])?;
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
@@ -761,6 +882,11 @@ impl ExecTxn for TxnKv<'_> {
 
     fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, unchanged: &[&[u8]]) -> Result<()> {
         self.txn_mut().write_if_unchanged(key, value, unchanged)
+    }
+
+    fn catalog_moved_on(&self) -> Result<bool> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        Ok(!self.txn().catalog_matches_head(&keys)?)
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
@@ -823,6 +949,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn seq_drop(&mut self, relid: RelId) -> Result<()> {
         seqstore::drop(self.txn_mut(), relid)
+    }
+    fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
+        self.txn_mut().note_storage_change(relation, change);
     }
     fn note_new_storage(&mut self, table: RelId, created: bool) {
         self.txn_mut().note_new_storage(table, created);

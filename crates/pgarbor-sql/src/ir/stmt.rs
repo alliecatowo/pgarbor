@@ -823,6 +823,12 @@ pub enum TransactionStmt {
     ImportSnapshot(String),
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
     SetSessionCharacteristics(TxnModes),
+    /// `PREPARE TRANSACTION 'gid'`.
+    PrepareTransaction(String),
+    /// `COMMIT PREPARED 'gid'`.
+    CommitPrepared(String),
+    /// `ROLLBACK PREPARED 'gid'`.
+    RollbackPrepared(String),
 }
 
 /// `SET` scope.
@@ -1376,6 +1382,9 @@ impl BoundStatement {
                 TransactionStmt::SetTransaction(_)
                 | TransactionStmt::ImportSnapshot(_)
                 | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
+                TransactionStmt::PrepareTransaction(_) => "PREPARE TRANSACTION".into(),
+                TransactionStmt::CommitPrepared(_) => "COMMIT PREPARED".into(),
+                TransactionStmt::RollbackPrepared(_) => "ROLLBACK PREPARED".into(),
             },
             BoundStatement::Set(_) | BoundStatement::SetRole { .. } | BoundStatement::SetSessionAuthorization { .. } => {
                 "SET".into()

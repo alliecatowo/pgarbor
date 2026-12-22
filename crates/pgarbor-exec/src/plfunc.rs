@@ -500,9 +500,15 @@ pub fn signature(cx: &ExecContext, f: &Function) -> String {
 }
 
 /// PG `inline_function` analyzes the body of a function with one statement before it looks at what that does, so an
-/// analysis error is reported from there even when the body is not inlined afterwards.
+/// analysis error is reported from there even when the body is not inlined afterwards. A utility statement is
+/// analyzed only when it runs.
 fn analyzed_by_inlining(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
-    !f.retset && f.ret != oids::RECORD && !f.security_definer && f.config.is_empty() && stmts.len() == 1
+    let [stmt] = stmts else { return false };
+    !f.retset
+        && f.ret != oids::RECORD
+        && !f.security_definer
+        && f.config.is_empty()
+        && pgarbor_sql::binder::plhook::is_analyzed(&stmt.parsed)
 }
 
 /// Run a SQL-language function (module docs).
@@ -549,7 +555,7 @@ pub fn call_sql_function(
                 spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };
             spi::lock_views(cx, &bound)?;
-            check_sql_statement(f, &bound.statement).map_err(analysis)?;
+            check_sql_statement(f, &bound.statement).map_err(in_statement)?;
             inline = early_analysis && inlinable_value(f, &bound.statement).is_some();
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let folded_args = (inline && const_args).then_some(args);

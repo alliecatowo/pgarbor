@@ -312,6 +312,18 @@ pub enum LockStrength {
     KeyShare,
 }
 
+impl LockStrength {
+    /// `FOR UPDATE` etc., as PostgreSQL writes the clause in messages (`LCS_asString`).
+    pub fn clause(self) -> &'static str {
+        match self {
+            LockStrength::Update => "FOR UPDATE",
+            LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
+            LockStrength::Share => "FOR SHARE",
+            LockStrength::KeyShare => "FOR KEY SHARE",
+        }
+    }
+}
+
 /// `NOWAIT` / `SKIP LOCKED`.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

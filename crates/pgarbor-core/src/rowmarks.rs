@@ -9,7 +9,7 @@
 //! with equal marks form one run: a bulk DELETE of a table is one entry.
 use crate::locks::mode::LockMode;
 use crate::txn::strength;
-use pgarbor_common::{BranchId, Oid, RelId};
+use pgarbor_common::{BranchId, CommitSeq, Oid, RelId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
@@ -47,10 +47,22 @@ struct Run {
 enum Holder {
     /// The transaction, which holds this row lock.
     Lock(LockMode),
-    /// The transaction, which deleted or replaced the version.
-    Ended,
+    /// The transaction, which deleted or replaced the version under this row lock: `ForNoKeyUpdate` when
+    /// the replacement has the same key.
+    Ended(LockMode),
     /// A group of lockers, with or without a command that ended the version.
     Group,
+}
+
+/// How a version was replaced, as far as its mark tells ([`RowMarks::replaced`]).
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    /// The replacement has the same key, so FOR KEY SHARE does not conflict with it (PG: no
+    /// `HEAP_KEYS_UPDATED` on the version).
+    pub key_kept: bool,
+    /// The transaction that replaced it has not finished.
+    pub running: bool,
 }
 
 /// Transactions that lock one row together, and the number of runs naming them.
@@ -73,9 +85,24 @@ struct Inner {
     next_group: u64,
     /// Ended versions of committed transactions: (first transaction id that cannot see them, where).
     dead: VecDeque<(u64, Vec<EndedRun>)>,
+    /// Row ids that committed transactions moved to another partition, as first => last.
+    moved: HashMap<StorageKey, BTreeMap<u64, u64>>,
+    /// The runs of `moved`: (first transaction id that cannot see the rows in their old place, where).
+    moves: VecDeque<(u64, Vec<EndedRun>)>,
+    /// Rows that committed transactions replaced under FOR UPDATE, in commit order.
+    rekeys: VecDeque<Rekeyed>,
 }
 
-/// Slots of versions one transaction ended.
+/// What one transaction replaced under FOR UPDATE.
+#[derive(Debug)]
+struct Rekeyed {
+    /// The first transaction id that cannot see the older versions.
+    horizon: u64,
+    seq: CommitSeq,
+    rows: Vec<EndedRun>,
+}
+
+/// Slots of versions one transaction ended, or ids of rows it moved to another partition or gave another key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EndedRun {
     pub xid: u64,
@@ -177,15 +204,12 @@ impl Inner {
         }
     }
 
-    /// Row locks other transactions still hold on the version, from its mark.
+    /// Row locks running transactions hold on the version, from its mark. Whoever ended it holds one too.
     fn holders(&self, run: Option<Run>) -> Vec<(u64, LockMode)> {
         let Some(run) = run else { return Vec::new() };
         let mut held = match run.holder {
-            Holder::Lock(mode) => vec![(run.mark.xmax, mode)],
-            Holder::Group if run.mark.cid.is_none() => {
-                self.groups.get(&run.mark.xmax).map_or_else(Vec::new, |g| g.members.clone())
-            }
-            _ => Vec::new(),
+            Holder::Lock(mode) | Holder::Ended(mode) => vec![(run.mark.xmax, mode)],
+            Holder::Group => self.groups.get(&run.mark.xmax).map_or_else(Vec::new, |g| g.members.clone()),
         };
         held.retain(|(xid, _)| self.running.contains(xid));
         held
@@ -231,6 +255,10 @@ impl Inner {
 
     /// Drop every mark of the storages `gone` picks.
     fn forget(&mut self, gone: impl Fn(&StorageKey) -> bool) {
+        self.moved.retain(|k, _| !gone(k));
+        for commit in &mut self.rekeys {
+            commit.rows.retain(|run| !gone(&run.key));
+        }
         let keys: Vec<StorageKey> = self.rows.keys().filter(|k| gone(k)).copied().collect();
         for key in keys {
             for run in self.rows.remove(&key).into_iter().flat_map(BTreeMap::into_values) {
@@ -251,13 +279,29 @@ impl RowMarks {
         self.lock().get(key, slot).map(|r| r.mark)
     }
 
+    /// Whether a running transaction other than `own` deleted or replaced the version at `slot`.
+    pub(crate) fn being_ended(&self, key: &StorageKey, slot: u64, own: &dyn Fn(u64) -> bool) -> bool {
+        let inner = self.lock();
+        let Some(run) = inner.get(key, slot).filter(|run| run.mark.cid.is_some()) else { return false };
+        match run.holder {
+            Holder::Lock(_) => false,
+            Holder::Ended(_) => inner.running.contains(&run.mark.xmax) && !own(run.mark.xmax),
+            // The command is that of the member with the strength of an update.
+            Holder::Group => inner.groups.get(&run.mark.xmax).is_some_and(|group| {
+                let writes = strength(LockMode::ForNoKeyUpdate);
+                group.members.iter().any(|(x, mode)| strength(*mode) >= writes && inner.running.contains(x) && !own(*x))
+            }),
+        }
+    }
+
     /// `xid` (one of `own`) locked the version (PG `heap_lock_tuple`): it becomes the version's
     /// `xmax`, together with the other lockers still running. `stored` is the `xmax` the version was
     /// written with.
     pub(crate) fn lock_version(&self, key: StorageKey, slot: u64, stored: u64, xid: u64, own: &dyn Fn(u64) -> bool, mode: LockMode) {
         let mut inner = self.lock();
         let run = inner.get(&key, slot);
-        if run.is_none() && own(stored) {
+        // PG gives a replacement only the KEY SHARE part of the locks on the version before it.
+        if run.is_none() && own(stored) && mode == LockMode::ForKeyShare {
             return;
         }
         let mut held = inner.holders(run);
@@ -270,16 +314,40 @@ impl RowMarks {
         if held.is_empty() {
             return inner.set(key, slot, RowMark { xmax: xid, cid: None }, Holder::Lock(mode));
         }
+        // Only FOR KEY SHARE gets here while another transaction replaces the version: it stays replaced.
+        let writer = held.iter().any(|(_, m)| strength(*m) >= strength(LockMode::ForNoKeyUpdate));
+        let cid = run.and_then(|r| r.mark.cid).filter(|_| writer);
         held.push((xid, mode));
         held.sort_unstable_by_key(|(x, _)| *x);
         let group = inner.group(held);
-        inner.set(key, slot, RowMark { xmax: group, cid: None }, Holder::Group);
+        inner.set(key, slot, RowMark { xmax: group, cid }, Holder::Group);
     }
 
-    /// Command `cid` of `xid` deleted or replaced the version. Returns the `xmax` its replacement
+    /// How the version at `slot` was replaced, `None` if no mark says that it was. The one who replaced it
+    /// may have rolled back.
+    pub(crate) fn replaced(&self, key: &StorageKey, slot: u64) -> Option<Replaced> {
+        let inner = self.lock();
+        let run = inner.get(key, slot).filter(|r| r.mark.cid.is_some())?;
+        let writers = match run.holder {
+            Holder::Lock(_) => return None,
+            Holder::Ended(mode) => vec![(run.mark.xmax, mode)],
+            Holder::Group => {
+                let mut members = inner.groups.get(&run.mark.xmax)?.members.clone();
+                members.retain(|(_, m)| strength(*m) >= strength(LockMode::ForNoKeyUpdate));
+                members
+            }
+        };
+        Some(Replaced {
+            key_kept: writers.iter().all(|(_, m)| *m != LockMode::ForUpdate),
+            running: writers.iter().any(|(x, _)| inner.running.contains(x)),
+        })
+    }
+
+    /// Command `cid` of `xid` deleted or replaced the version; `mode` is the row lock that takes,
+    /// `ForNoKeyUpdate` if the replacement has the same key. Returns the `xmax` its replacement
     /// starts with: that of the lockers still running, `xid`'s own transaction included. `stored` as in
     /// [`RowMarks::lock_version`].
-    pub(crate) fn end_version(&self, key: StorageKey, slot: u64, stored: u64, xid: u64, cid: u32) -> u64 {
+    pub(crate) fn end_version(&self, key: StorageKey, slot: u64, stored: u64, xid: u64, cid: u32, mode: LockMode) -> u64 {
         let mut inner = self.lock();
         let run = inner.get(&key, slot);
         let mut held = inner.holders(run);
@@ -289,11 +357,13 @@ impl RowMarks {
             _ => 0,
         };
         inner.running.insert(xid);
+        // Nobody else can hold FOR UPDATE here. PG keeps the stronger of the own lock and the update's.
+        let mode = if held.iter().any(|(_, m)| *m == LockMode::ForUpdate) { LockMode::ForUpdate } else { mode };
         held.retain(|(x, _)| *x != xid);
         let (xmax, holder) = if held.is_empty() {
-            (xid, Holder::Ended)
+            (xid, Holder::Ended(mode))
         } else {
-            held.push((xid, LockMode::ForNoKeyUpdate));
+            held.push((xid, mode));
             held.sort_unstable_by_key(|(x, _)| *x);
             (inner.group(held), Holder::Group)
         };
@@ -314,16 +384,60 @@ impl RowMarks {
         inner.limit();
     }
 
+    /// A committed transaction moved the rows `runs` to other partitions. Transactions before `horizon` may
+    /// still find them in their old place.
+    pub(crate) fn rows_moved(&self, horizon: u64, runs: Vec<EndedRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        for run in &runs {
+            inner.moved.entry(run.key).or_default().insert(run.first, run.last);
+        }
+        inner.moves.push_back((horizon, runs));
+    }
+
+    /// Whether the deleted row `rowid` went to another partition (PG `HeapTupleHeaderIndicatesMovedPartitions`).
+    pub(crate) fn moved_away(&self, key: &StorageKey, rowid: u64) -> bool {
+        let inner = self.lock();
+        let run = inner.moved.get(key).and_then(|runs| runs.range(..=rowid).next_back());
+        run.is_some_and(|(_, last)| *last >= rowid)
+    }
+
+    /// The transaction that committed as `seq` replaced the rows `rows` under FOR UPDATE. Transactions before
+    /// `horizon` may still read their older versions.
+    pub(crate) fn rows_rekeyed(&self, horizon: u64, seq: CommitSeq, rows: Vec<EndedRun>) {
+        if !rows.is_empty() {
+            self.lock().rekeys.push_back(Rekeyed { horizon, seq, rows });
+        }
+    }
+
+    /// Whether a commit after `seen` replaced row `rowid` under FOR UPDATE.
+    pub(crate) fn rekeyed_after(&self, key: &StorageKey, rowid: u64, seen: CommitSeq) -> bool {
+        let covers = |run: &EndedRun| run.key == *key && (run.first..=run.last).contains(&rowid);
+        self.lock().rekeys.iter().any(|commit| commit.seq > seen && commit.rows.iter().any(covers))
+    }
+
     /// Drop the marks of versions no transaction can see: `oldest` is the oldest one running.
     pub(crate) fn prune(&self, oldest: impl FnOnce() -> u64) {
         let mut inner = self.lock();
-        if inner.dead.is_empty() {
+        if inner.dead.is_empty() && inner.moves.is_empty() && inner.rekeys.is_empty() {
             return;
         }
         let oldest = oldest();
         while let Some((_, ended)) = inner.dead.pop_front_if(|(horizon, _)| *horizon <= oldest) {
             for run in ended {
                 inner.clear(&run.key, run.first, run.last);
+            }
+        }
+        while inner.rekeys.pop_front_if(|commit| commit.horizon <= oldest).is_some() {}
+        while let Some((_, runs)) = inner.moves.pop_front_if(|(horizon, _)| *horizon <= oldest) {
+            for run in runs {
+                let Some(rows) = inner.moved.get_mut(&run.key) else { continue };
+                rows.remove(&run.first);
+                if rows.is_empty() {
+                    inner.moved.remove(&run.key);
+                }
             }
         }
     }
@@ -357,7 +471,7 @@ mod tests {
     fn a_bulk_delete_is_one_run_and_can_be_split() {
         let marks = RowMarks::default();
         for slot in [1, 2, 3, 5, 4] {
-            assert_eq!(marks.end_version(KEY, slot, 0, 10, 0), 0);
+            assert_eq!(marks.end_version(KEY, slot, 0, 10, 0, LockMode::ForNoKeyUpdate), 0);
         }
         assert_eq!(marks.lock().runs, 1);
         marks.finish(&[10], 11, Vec::new());
@@ -372,12 +486,25 @@ mod tests {
     fn a_replacement_inherits_the_locks_still_held() {
         let marks = RowMarks::default();
         marks.lock_version(KEY, 1, 0, 10, &|x| x == 10, LockMode::ForUpdate);
-        assert_eq!(marks.end_version(KEY, 1, 0, 10, 4), 10);
+        assert_eq!(marks.end_version(KEY, 1, 0, 10, 4, LockMode::ForNoKeyUpdate), 10);
         assert_eq!(marks.get(&KEY, 1), mark(10, Some(4)));
         // A finished locker leaves nothing to inherit.
         marks.lock_version(KEY, 2, 0, 10, &|x| x == 10, LockMode::ForUpdate);
         marks.finish(&[10], 11, Vec::new());
-        assert_eq!(marks.end_version(KEY, 2, 0, 11, 0), 0);
+        assert_eq!(marks.end_version(KEY, 2, 0, 11, 0, LockMode::ForNoKeyUpdate), 0);
+    }
+
+    #[test]
+    fn moved_rows_are_known_while_somebody_may_look_for_them() {
+        let marks = RowMarks::default();
+        let run = |first, last| EndedRun { xid: 10, key: KEY, first, last };
+        marks.rows_moved(12, vec![run(3, 5), run(9, 9)]);
+        assert_eq!([2, 3, 5, 6, 9].map(|r| marks.moved_away(&KEY, r)), [false, true, true, false, true]);
+        marks.prune(|| 11);
+        assert!(marks.moved_away(&KEY, 4));
+        marks.prune(|| 12);
+        assert!(!marks.moved_away(&KEY, 4));
+        assert!(marks.lock().moved.is_empty());
     }
 
     #[test]
@@ -423,9 +550,28 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_version_tells_whether_its_key_stayed() {
+        let marks = RowMarks::default();
+        let own = |x: u64| x == 10;
+        assert_eq!(marks.replaced(&KEY, 1), None);
+        marks.end_version(KEY, 1, 0, 10, 0, LockMode::ForNoKeyUpdate);
+        assert_eq!(marks.replaced(&KEY, 1), Some(Replaced { key_kept: true, running: true }));
+        // Another transaction's key share lock leaves the version replaced.
+        marks.lock_version(KEY, 1, 0, 11, &|x| x == 11, LockMode::ForKeyShare);
+        assert_eq!(marks.get(&KEY, 1).and_then(|m| m.cid), Some(0));
+        marks.finish(&[10], 11, Vec::new());
+        assert_eq!(marks.replaced(&KEY, 1), Some(Replaced { key_kept: true, running: false }));
+        // The own stronger lock counts, as in PostgreSQL.
+        marks.lock_version(KEY, 2, 0, 10, &own, LockMode::ForUpdate);
+        assert_eq!(marks.replaced(&KEY, 2), None);
+        marks.end_version(KEY, 2, 0, 10, 1, LockMode::ForNoKeyUpdate);
+        assert_eq!(marks.replaced(&KEY, 2), Some(Replaced { key_kept: false, running: true }));
+    }
+
+    #[test]
     fn committed_deletions_go_when_no_older_transaction_runs() {
         let marks = RowMarks::default();
-        marks.end_version(KEY, 7, 0, 10, 0);
+        marks.end_version(KEY, 7, 0, 10, 0, LockMode::ForNoKeyUpdate);
         marks.finish(&[10], 12, vec![EndedRun { xid: 10, key: KEY, first: 7, last: 7 }]);
         marks.prune(|| 11);
         assert_eq!(marks.get(&KEY, 7), mark(10, Some(0)));

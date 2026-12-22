@@ -1274,6 +1274,7 @@ pub(crate) fn candidates<'c>(
         simplified.push(simplify_expr(st, k.expr.clone())?);
     }
     let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table.oid).into_iter().collect();
+    indexes.retain(|i| env.index_covers_snapshot(i));
     indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
     let mut out = Vec::new();
     for idx in indexes {

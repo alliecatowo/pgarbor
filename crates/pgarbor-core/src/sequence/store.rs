@@ -486,11 +486,12 @@ pub fn currval(txn: &Txn, relid: RelId, name: &str) -> Result<i64> {
     }
 }
 
-/// `lastval()` and its sequence: session memory; absent → `state::lastval_undefined()`.
+/// `lastval()`: the sequence and its value from session memory; absent → `state::lastval_undefined()`.
+/// The caller checks that the sequence still exists.
 pub fn lastval(txn: &Txn) -> Result<(RelId, i64)> {
     let s = lock_session(txn);
     match s.lastval.and_then(|k| s.last.get(&k).map(|v| (k.1, *v))) {
-        Some(v) => Ok(v),
+        Some(last) => Ok(last),
         None => Err(state::lastval_undefined()),
     }
 }

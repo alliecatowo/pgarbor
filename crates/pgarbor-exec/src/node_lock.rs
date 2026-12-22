@@ -72,6 +72,7 @@ pub(crate) fn lock_target_tables(ex: &mut Executor, targets: &[LockTarget]) -> R
             let name = snapshot.relation(table).map(|r| r.name.to_string()).unwrap_or_default();
             return Err(crate::error::relation_lock_not_available(&name));
         }
+        ex.rt.target_locks.push((table, LockMode::RowShare));
     }
     Ok(())
 }
@@ -174,12 +175,14 @@ fn lock_row_targets(
             return Ok(None);
         }
         let read = rowstore::version_at_open(ex, table, rowid)?;
-        let lock = match rowstore::lock_row(ex, &member, rowid, mode, policy)? {
-            RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(table, rowid) => RowLock::Changed(latest),
+        let lock = match rowstore::lock_row_for_select(ex, &member, rowid, mode, policy)
+            .map_err(|e| rowstore::wait_context(ex, e, &member, rowid, "locking"))? {
+            // FOR KEY SHARE compared the version read with the latest one itself.
+            RowLock::Current(latest) if mode != LockMode::ForKeyShare && read.is_some() && read != ex.rt.versions.latest(table, rowid) => RowLock::Changed(latest),
             lock => lock,
         };
         match lock {
-            RowLock::Gone => return Ok(None),
+            RowLock::Gone => return rowstore::check_not_moved(ex, table, rowid).map(|()| None),
             RowLock::Current(_) => rowstore::mark_locked(ex, table, rowid, mode)?,
             RowLock::Changed(latest) => {
                 rowstore::mark_locked(ex, table, rowid, mode)?;

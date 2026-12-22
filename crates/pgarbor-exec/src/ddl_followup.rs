@@ -10,7 +10,7 @@
 //! | `ValidateCheck{table, constraint}` | scan; evaluate the CHECK; FALSE -> `error::check_violated_by_existing` (23514); the catalog marks the constraint validated already |
 //! | `ValidateForeignKey{table, constraint}` | `fk::validate_foreign_key` |
 //! | `RewriteTable{table}` | [`rewrite_table`] with the `ColumnRewrite`s collected by the handler |
-//! | `DropRelationData{relation}` | `rowstore::delete_relation_data(relation)` |
+//! | `DropRelationData{relation}` | `rowstore::delete_relation_data_latest(relation)` |
 //! | `CreateSequenceState{sequence}` | `ExecTxn::seq_create(oid, params)` with `SequenceParams` from the new catalog row (`snapshot.sequence(oid)`; `start` value is the initial `last_value`, `is_called = false`) |
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
@@ -32,6 +32,7 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use pgarbor_core::later::StorageChange;
 use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
@@ -201,7 +202,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                 .map_err(|e| fk::partition_removal_error(e, partition, name))?;
         }
         FollowUp::DropRelationData { relation } => {
-            rowstore::delete_relation_data(ex, *relation)?;
+            rowstore::delete_relation_data_latest(ex, *relation)?;
         }
         FollowUp::CreateSequenceState { sequence } => {
             let params = sequence_params(ex.se(), *sequence)?;
@@ -335,6 +336,9 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
 
+    for relid in std::iter::once(table).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
+        ex.txn().note_storage_change(relid, StorageChange::Emptied);
+    }
     index_maint::rebuild_all(ex, &td)
 }
 

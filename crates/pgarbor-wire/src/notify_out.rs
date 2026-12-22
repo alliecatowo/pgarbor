@@ -5,7 +5,8 @@
 //! (`Session::take_notifications`). The connection thread never blocks forever in a read: it polls
 //! with a short read timeout ([`poll_interval`]) and, whenever the session is idle (status `I`, no
 //! open transaction block, not skipping until Sync), drains the mailbox and queues one
-//! `NotificationResponse{pid, channel, payload}` per notification, then flushes. Notifications
+//! `NotificationResponse{pid, channel, payload}` per notification, then flushes. At the end of a query cycle they
+//! go before `ReadyForQuery`, as in PG `PostgresMain`. Notifications
 //! arriving while a transaction block is open stay queued and are delivered after it ends (PG parity:
 //! delivery only outside transactions). The hub waker is not used (a blocked `read` cannot be woken
 //! portably without extra descriptors); latency is bounded by the poll interval.
@@ -38,8 +39,18 @@ fn poll_interval_for(idle_poll: Duration, listening: bool) -> Duration {
 }
 
 /// Deliver pending notifications if the session is idle (module docs). Returns how many were sent.
-/// The pid in each message is the NOTIFYING backend's pid (`Notification::pid`).
 pub fn deliver(io: &mut ConnIo, session: &mut Session) -> WireResult<usize> {
+    let count = queue(io, session)?;
+    if count > 0 {
+        io.flush()?;
+    }
+    Ok(count)
+}
+
+/// [`deliver`] at the end of a command cycle, where `ReadyForQuery` follows and flushes. A client that notified
+/// itself has the notification with its command's result.
+/// The pid in each message is the NOTIFYING backend's pid (`Notification::pid`).
+pub fn queue(io: &mut ConnIo, session: &mut Session) -> WireResult<usize> {
     if session.txn_status() != TxnStatus::Idle {
         return Ok(0);
     }
@@ -52,9 +63,6 @@ pub fn deliver(io: &mut ConnIo, session: &mut Session) -> WireResult<usize> {
             channel: notification.channel,
             payload: notification.payload,
         })?;
-    }
-    if count > 0 {
-        io.flush()?;
     }
     Ok(count)
 }

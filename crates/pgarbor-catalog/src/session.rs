@@ -261,6 +261,10 @@ pub trait SessionInfo {
         let _ = pid;
         Ok(Vec::new())
     }
+    /// `pg_safe_snapshot_blocking_pids(pid)`.
+    fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
+        Vec::new()
+    }
     /// `pg_postmaster_start_time()` (timestamptz µs).
     fn server_start_time(&self) -> i64 {
         0

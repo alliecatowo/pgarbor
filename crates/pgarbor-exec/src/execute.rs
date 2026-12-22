@@ -58,6 +58,15 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoCopyChannel;
 
+/// Run VACUUM, ANALYZE, CLUSTER or REINDEX. They change nothing `pg_dump` shows, so PG allows them in a
+/// read-only transaction (utility.c `ClassifyUtilityCommandAsReadOnly`).
+fn maintain(cx: &mut ExecContext, command: impl FnOnce(&mut ExecContext) -> Result<ExecResult>) -> Result<ExecResult> {
+    let outer = cx.txn.set_temp_writes(true);
+    let result = command(cx);
+    cx.txn.set_temp_writes(outer);
+    result
+}
+
 fn no_channel() -> PgError {
     PgError::new(
         pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
@@ -158,8 +167,8 @@ fn dispatch(
         S::RefreshMatView { view, with_data, concurrently } => {
             ddl_objects::exec_refresh_matview(cx, *view, *with_data, *concurrently)
         }
-        S::Vacuum(v) => crate::analyze::exec_vacuum(cx, v),
-        S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
+        S::Vacuum(v) => maintain(cx, |cx| crate::analyze::exec_vacuum(cx, v)),
+        S::Maintenance { kind, targets } => maintain(cx, |cx| utility::exec_maintenance(cx, *kind, targets)),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::SetConstraints(set) => {
             crate::after::set_constraints(cx, set)?;

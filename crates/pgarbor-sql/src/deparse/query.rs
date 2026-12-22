@@ -1587,7 +1587,7 @@ impl<'e> Printer<'e> {
                 let targets: Vec<u32> = if lc.of.is_empty() {
                     let mut all = Vec::new();
                     for (n, e) in s.range_table.iter().enumerate() {
-                        if matches!(e.kind, RangeKind::Relation { .. }) {
+                        if matches!(e.kind, RangeKind::Relation { .. } | RangeKind::Subquery { .. }) {
                             all.push(n as u32 + 1);
                         }
                     }

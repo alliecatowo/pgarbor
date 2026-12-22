@@ -56,3 +56,22 @@ pub fn seen(s: &mut Session, sql: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// Runs `statements` in a session of its own, `then` once that session waits for a lock, and returns what
+/// each statement showed ([`seen`]).
+pub fn while_waiting(db: &Database, statements: &[&str], then: impl FnOnce()) -> Vec<String> {
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let mut s = session(db, "main");
+            statements.iter().map(|sql| seen(&mut s, sql)).collect()
+        });
+        let mut observer = session(db, "main");
+        let started = std::time::Instant::now();
+        while seen(&mut observer, "SELECT count(*) FROM pg_locks WHERE NOT granted") == "0" {
+            assert!(!waiting.is_finished() && started.elapsed().as_secs() < 30, "{statements:?} did not wait");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        then();
+        waiting.join().expect("waiting session")
+    })
+}

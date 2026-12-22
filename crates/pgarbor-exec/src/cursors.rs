@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+use pgarbor_catalog::session::CursorRow;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -35,9 +36,14 @@ pub struct Portal {
     pub binary: bool,
     /// Transaction that created the cursor.
     pub txn_id: u64,
+    /// A running FOR loop reads it: it outlives a COMMIT or ROLLBACK in the loop (PG `PinPortal`).
+    pub pinned: bool,
+    /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
+    pub level: usize,
     /// Source text (`pg_cursors.statement`).
     pub statement: String,
-    pub creation_ms: i64,
+    /// `pg_cursors.creation_time`.
+    pub creation_ts: i64,
     pub positions: Rc<CursorPositions>,
     /// What follows `rows`, shared by the copies of the portal.
     pub rest: Rc<RefCell<Rest>>,
@@ -238,8 +244,10 @@ impl Portal {
             holdable: false,
             binary: false,
             txn_id,
+            pinned: false,
+            level: 0,
             statement: String::new(),
-            creation_ms: 0,
+            creation_ts: 0,
             positions: Rc::default(),
             rest: Rc::default(),
         }
@@ -429,13 +437,15 @@ pub enum Direction {
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<(i32, String), Portal>> = RefCell::new(HashMap::new());
+    /// The open savepoints (named) and exception blocks of each backend.
+    static LEVELS: RefCell<HashMap<i32, Vec<Option<String>>>> = RefCell::new(HashMap::new());
     static UNNAMED: RefCell<HashMap<i32, u32>> = RefCell::new(HashMap::new());
 }
 
 /// Drop the cursors of `pid` that do not survive into transaction `txn_id`.
 fn prune(pid: i32, txn_id: u64) {
     REGISTRY.with(|r| {
-        r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.holdable || portal.txn_id == txn_id);
+        r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.holdable || portal.pinned || portal.txn_id == txn_id);
     });
 }
 
@@ -446,7 +456,7 @@ pub fn exists(pid: i32, txn_id: u64, name: &str) -> bool {
 }
 
 /// Register a new cursor; `in_use_msg` = PL/pgSQL wording (`already in use`) else SQL (`already exists`).
-pub fn open(pid: i32, txn_id: u64, portal: Portal, in_use_msg: bool) -> Result<()> {
+pub fn open(pid: i32, txn_id: u64, mut portal: Portal, in_use_msg: bool) -> Result<()> {
     prune(pid, txn_id);
     REGISTRY.with(|r| {
         let mut m = r.borrow_mut();
@@ -459,6 +469,7 @@ pub fn open(pid: i32, txn_id: u64, portal: Portal, in_use_msg: bool) -> Result<(
             };
             return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), msg));
         }
+        portal.level = LEVELS.with(|l| l.borrow().get(&pid).map_or(0, Vec::len));
         m.insert(key, portal);
         Ok(())
     })
@@ -491,25 +502,75 @@ pub fn close_all(pid: i32) {
     REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), _| *p != pid));
 }
 
-/// Transaction end: non-holdable cursors go; an abort also drops holdable cursors created in it.
-pub fn end_transaction(pid: i32, txn_id: u64, committed: bool) {
+/// Transaction end: the cursors go, but for the ones a FOR loop is reading.
+pub fn end_transaction(pid: i32) {
+    LEVELS.with(|l| l.borrow_mut().remove(&pid));
     REGISTRY.with(|r| {
         r.borrow_mut().retain(|(p, _), portal| {
-            if *p != pid {
-                return true;
+            if *p == pid {
+                portal.level = 0;
             }
-            if !portal.holdable {
-                return false;
-            }
-            committed || portal.txn_id != txn_id
+            *p != pid || portal.holdable || portal.pinned
         })
     });
 }
 
-/// Make holdable cursors independent of their transaction after it committed.
-pub fn list(pid: i32, txn_id: u64) -> Vec<Portal> {
-    prune(pid, txn_id);
-    REGISTRY.with(|r| r.borrow().iter().filter(|((p, _), _)| *p == pid).map(|(_, v)| v.clone()).collect())
+/// `SAVEPOINT name`, or an exception block (without a name).
+pub fn begin_level(pid: i32, name: Option<&str>) {
+    LEVELS.with(|l| l.borrow_mut().entry(pid).or_default().push(name.map(str::to_owned)));
+}
+
+/// The end of the innermost exception block.
+pub fn end_block(pid: i32, failed: bool) {
+    let level = LEVELS.with(|l| {
+        let mut levels = l.borrow_mut();
+        let open = levels.get_mut(&pid)?;
+        open.pop();
+        Some(open.len())
+    });
+    if let Some(level) = level {
+        leave_levels(pid, level, failed);
+    }
+}
+
+/// `RELEASE name`, or `ROLLBACK TO name`, which closes what was opened since and leaves the savepoint open.
+pub fn end_savepoint(pid: i32, name: &str, rollback: bool) {
+    let level = LEVELS.with(|l| {
+        let mut levels = l.borrow_mut();
+        let open = levels.get_mut(&pid)?;
+        let at = open.iter().rposition(|n| n.as_deref() == Some(name))?;
+        open.truncate(at + usize::from(rollback));
+        Some(at)
+    });
+    if let Some(level) = level {
+        leave_levels(pid, level, rollback);
+    }
+}
+
+/// The cursors opened above `level` are closed, or belong to it from now on.
+fn leave_levels(pid: i32, level: usize, close: bool) {
+    REGISTRY.with(|r| {
+        r.borrow_mut().retain(|(p, _), portal| {
+            if *p != pid || portal.level <= level {
+                return true;
+            }
+            portal.level = level;
+            !close
+        })
+    });
+}
+
+/// `pg_cursors` rows of the cursors that routines of this backend opened.
+pub fn listed(pid: i32) -> Vec<CursorRow> {
+    let row = |p: &Portal| CursorRow {
+        name: p.name.clone(),
+        statement: p.statement.clone(),
+        is_holdable: p.holdable,
+        is_binary: p.binary,
+        is_scrollable: p.scroll,
+        creation_time: p.creation_ts,
+    };
+    REGISTRY.with(|r| r.borrow().iter().filter(|((p, _), _)| *p == pid).map(|(_, p)| row(p)).collect())
 }
 
 /// Next `<unnamed portal N>` name of this backend.
