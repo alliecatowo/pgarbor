@@ -1379,7 +1379,7 @@ impl<'a> CatalogTxn<'a> {
 
         // Objects that follow the relation: its indexes and its owned (serial / identity) sequences.
         let idx_oids: Vec<Oid> = snap.indexes_of(rel).iter().map(|i| i.oid).collect();
-        let seq_oids: Vec<Oid> = rel
+        let seq_oids: Vec<Oid> = snap
             .data()
             .sequences
             .values()
