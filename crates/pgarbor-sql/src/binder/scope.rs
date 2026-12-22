@@ -481,7 +481,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
 }
 
 /// System column attnum for the names PG resolves through `specialAttNum`.
-fn system_attnum(name: &str) -> Option<i16> {
+pub(super) fn system_attnum(name: &str) -> Option<i16> {
     match name {
         "ctid" => Some(-1),
         "xmin" => Some(-2),
