@@ -38,8 +38,8 @@
 //!    default: `NoCopyChannel`, so `COPY ... STDIN/STDOUT` without a channel fails 0A000). `ExecResult` -> `StatementResult` (columns via `column_infos`; for `Rows`
 //!    results from `Query` statements the binder's `OutputColumn` names/types equal the plan's).
 //! 7. **Catalog retry** (READ COMMITTED only): if execution fails with `pgarbor_exec::error::
-//!    is_catalog_retry(&e)` and the isolation level is READ COMMITTED/UNCOMMITTED and fewer than 8
-//!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
+//!    is_catalog_retry(&e)` and the isolation level is READ COMMITTED/UNCOMMITTED and fewer than
+//!    `MAX_CATALOG_ATTEMPTS` attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
 //!    stay queued until commit. Row-returning results are materialized (`Vec<Vec<Datum>>`).
@@ -83,7 +83,7 @@ pub struct ParamValues {
 }
 
 /// Bind/plan/execute attempts of one statement under READ COMMITTED (module docs, step 7).
-pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 8;
+pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 100;
 
 impl Session {
     /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
