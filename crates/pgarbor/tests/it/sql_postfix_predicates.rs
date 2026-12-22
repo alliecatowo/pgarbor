@@ -42,3 +42,15 @@ fn column_options_and_cluster_in_alter_table_lists() {
         execute(&mut s, sql);
     }
 }
+
+#[test]
+fn set_alias_xml_named_statement_and_xml_statistics_expression() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE u(a int)");
+    execute(&mut s, "INSERT INTO u VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT set.a FROM u set"), vec![vec![Datum::Int4(1)]]);
+    execute(&mut s, "UPDATE u SET a = 2");
+    execute(&mut s, "PREPARE xmlforest(int) AS SELECT $1");
+    assert_eq!(rows(&mut s, "EXECUTE xmlforest(3)"), vec![vec![Datum::Int4(3)]]);
+    execute(&mut s, "CREATE STATISTICS st ON a, (xmlconcat('<a/>')::text) FROM u");
+}

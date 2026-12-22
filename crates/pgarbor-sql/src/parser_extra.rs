@@ -84,6 +84,13 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     // statements (amendment triggers-01): `parser_trigger`.
     let is_trigger = trigger::is_trigger_statement(&tokens);
     if is_trigger || ext::is_ext_statement(&tokens) {
+        // Statistics expressions are SQL expressions, so they take the SQL/XML and SQL/JSON rewrites.
+        let tokens = if head_words(&tokens).iter().any(|w| w == "STATISTICS") {
+            let tokens = crate::parser_xml::rewrite(&tokens, src)?.unwrap_or(tokens);
+            crate::parser_sqljson::rewrite(&tokens, src)?.unwrap_or(tokens)
+        } else {
+            tokens
+        };
         let dialect = PostgreSqlDialect {};
         let mut cx = Cx {
             p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),

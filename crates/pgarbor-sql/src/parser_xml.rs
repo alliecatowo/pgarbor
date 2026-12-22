@@ -150,7 +150,9 @@ impl Rewriter<'_> {
             let name = w.filter(|w| NAMES.contains(&w.as_str()));
             let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
-            if let (Some(name), false, true) = (name, after_dot, open) {
+            // A prepared statement or relation may carry one of these names before its own list.
+            let names_object = out.last().and_then(word).is_some_and(|w| matches!(w.as_str(), "PREPARE" | "EXECUTE" | "INTO" | "TABLE" | "REFERENCES"));
+            if let (Some(name), false, true) = (name, after_dot || names_object, open) {
                 if let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
                     self.construct(&name, t, &toks[close], body, depth, &mut out)?;

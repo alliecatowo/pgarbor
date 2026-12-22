@@ -2,6 +2,7 @@
 //!
 //! sqlparser reads a FROM item as `name(args)`, so `CAST(x AS t)`, `SUBSTRING(x FROM n)` and the like
 //! are wrapped as `"\0fromexpr"(CAST(x AS t))`; the binder binds the single argument as the item.
+//! The same walk over FROM lists quotes a `SET` written as an item's alias.
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Word};
 
 /// Function name standing for an expression written as a FROM item.
@@ -20,6 +21,8 @@ struct Level {
     /// Arguments of a call in which `FROM` is part of the syntax, not a clause.
     from_is_argument: bool,
     in_from_list: bool,
+    /// Opened by a FROM item (a sub-query or join) or after its name (function arguments).
+    closes_item: bool,
 }
 
 fn bare(t: &TokenWithSpan) -> Option<String> {
@@ -59,23 +62,30 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut closes: Vec<usize> = Vec::new();
     let mut levels = vec![Level::default()];
     let mut at_item = false;
+    // The previous token ends a FROM item, so a following `SET` is its alias (gram.y `alias_clause`
+    // takes the unreserved keyword; `UPDATE t SET` has no FROM list before it).
+    let mut after_item = false;
+    let mut set_aliases: Vec<usize> = Vec::new();
     for (k, &i) in sig.iter().enumerate() {
         let was_at_item = std::mem::take(&mut at_item);
+        let was_after_item = std::mem::take(&mut after_item);
         let Some(level) = levels.last_mut() else { break };
         let previous = k.checked_sub(1).and_then(word_at);
         match &toks[i].token {
             Token::LParen => {
                 let from_is_argument = matches!(previous.as_deref(), Some("EXTRACT" | "OVERLAY" | "SUBSTRING" | "TRIM"));
-                levels.push(Level { from_is_argument, in_from_list: was_at_item });
+                levels.push(Level { from_is_argument, in_from_list: was_at_item, closes_item: was_at_item || was_after_item });
                 at_item = was_at_item;
             }
             Token::RParen => {
                 if levels.len() > 1 {
-                    levels.pop();
+                    after_item = levels.pop().is_some_and(|l| l.closes_item);
                 }
             }
             Token::Comma => at_item = level.in_from_list,
             Token::SemiColon => level.in_from_list = false,
+            // A qualified item name.
+            Token::Period => at_item = was_after_item,
             Token::Word(w) if w.quote_style.is_none() => {
                 let word = w.value.to_ascii_uppercase();
                 let next_is_paren = sig.get(k + 1).is_some_and(|&j| matches!(toks[j].token, Token::LParen));
@@ -86,6 +96,10 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                         opens.push(i);
                         closes.push(end);
                     }
+                    continue;
+                }
+                if word == "SET" && was_after_item && level.in_from_list {
+                    set_aliases.push(i);
                     continue;
                 }
                 match word.as_str() {
@@ -101,13 +115,14 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     "LATERAL" => at_item = was_at_item,
                     "SELECT" | "VALUES" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET"
                     | "UNION" | "INTERSECT" | "EXCEPT" | "RETURNING" | "SET" | "FOR" => level.in_from_list = false,
-                    _ => {}
+                    _ => after_item = was_at_item,
                 }
             }
+            Token::Word(_) => after_item = was_at_item,
             _ => {}
         }
     }
-    if opens.is_empty() {
+    if opens.is_empty() && set_aliases.is_empty() {
         return toks.to_vec();
     }
     let mut out = Vec::with_capacity(toks.len() + 3 * opens.len());
@@ -121,7 +136,13 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             out.push(synth(Token::Word(marker), t.span));
             out.push(synth(Token::LParen, t.span));
         }
-        out.push(t.clone());
+        match &t.token {
+            Token::Word(w) if set_aliases.contains(&i) => {
+                let alias = Word { value: w.value.to_ascii_lowercase(), quote_style: Some('"'), ..w.clone() };
+                out.push(synth(Token::Word(alias), t.span));
+            }
+            _ => out.push(t.clone()),
+        }
         for _ in closes.iter().filter(|&&end| end == i) {
             out.push(synth(Token::RParen, t.span));
         }
