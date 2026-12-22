@@ -25,7 +25,7 @@
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 use std::collections::HashSet;
 
 use crate::dml_insert;
@@ -119,20 +119,23 @@ fn resolve_conflict(
     }
     crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
     let mut new_row = existing.clone();
-    let mut modified: Vec<i16> = Vec::with_capacity(assignments.len() + generated.len());
     for (attnum, expr) in assignments.iter() {
         let value = eval::eval(ex, expr, &eval_row)?;
         let slot = slot_index(ncols, *attnum)?;
         new_row[slot] = value;
-        modified.push(*attnum);
     }
-    // Stored generated columns are recomputed over the new row; their values change, so they count as
-    // modified for index maintenance.
+    // Stored generated columns are recomputed over the new row (PG `ExecOnConflictUpdate`).
     dml_update::recompute_generated(ex, generated, &mut new_row)?;
-    modified.extend(generated.iter().map(|(attnum, _)| *attnum));
+    let modified = modified_attnums(assignments, generated);
     let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
+}
+
+/// Attnums whose values the DO UPDATE may change: the SET targets, then the recomputed stored generated
+/// columns. Index maintenance uses this as its hint, so a generated column's indexes are refreshed too.
+fn modified_attnums(assignments: &[(i16, BoundExpr)], generated: &[(i16, BoundExpr)]) -> Vec<i16> {
+    assignments.iter().chain(generated.iter()).map(|(attnum, _)| *attnum).collect()
 }
 
 /// Evaluation row for DO UPDATE: `existing ++ excluded` (planner layout, plan.rs `ConflictPlanAction`).
@@ -171,6 +174,14 @@ mod tests {
         assert!(slot_index(3, 0).is_err());
         assert!(slot_index(3, -1).is_err());
         assert!(slot_index(3, 4).is_err());
+    }
+
+    #[test]
+    fn modified_attnums_include_recomputed_generated_columns() {
+        let set = vec![(1, BoundExpr::null(TypeId::INT4))];
+        let generated = vec![(3, BoundExpr::null(TypeId::INT4))];
+        assert_eq!(modified_attnums(&set, &generated), vec![1, 3]);
+        assert_eq!(modified_attnums(&set, &[]), vec![1]);
     }
 
     #[test]
