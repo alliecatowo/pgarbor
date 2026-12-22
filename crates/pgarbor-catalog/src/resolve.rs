@@ -543,7 +543,11 @@ impl CatalogEnv {
             return registry::type_by_name(typname).map(|t| t.oid);
         }
         if ns == builtin::INFORMATION_SCHEMA_NAMESPACE {
-            return catalog_data::TYPES.iter().find(|t| t.namespace == ns && t.name == typname).map(|t| t.oid);
+            // The schema also accepts user types, next to its built-in domains.
+            let builtin_type = catalog_data::TYPES.iter().find(|t| t.namespace == ns && t.name == typname);
+            if let Some(t) = builtin_type {
+                return Some(t.oid);
+            }
         }
         self.snapshot().user_type_in_namespace(ns, typname)
     }
@@ -648,6 +652,15 @@ mod tests {
             env.creation_namespace_for(Some("information_schema"), "t").unwrap(),
             builtin::INFORMATION_SCHEMA_NAMESPACE
         );
+    }
+
+    #[test]
+    fn user_row_types_resolve_in_information_schema() {
+        let (mut kv, env) = testing::bootstrapped().unwrap();
+        let ns = builtin::INFORMATION_SCHEMA_NAMESPACE;
+        let (_r, env) =
+            testing::run(&mut kv, &env, |t| t.create_table(&table_spec(ns, "hidden2", false)).map(|_| ())).unwrap();
+        assert!(env.lookup_type(Some("information_schema"), "hidden2").unwrap().is_some());
     }
 
     #[test]
