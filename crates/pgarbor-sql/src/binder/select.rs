@@ -331,6 +331,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             for (i, entry) in block.select.range_table.iter_mut().enumerate() {
                 let index = i as u32 + 1;
                 if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
+                    mark_locked(entry);
                     super::rls::add_locking_quals(b, entry)?;
                 }
             }
@@ -726,6 +727,17 @@ enum LockSite<'a> {
     Select(&'a BoundSelect),
     Values,
     SetOp,
+}
+
+/// Record that the rows of `entry` are locked, and those of the relations a view or sub-select reads (PG
+/// `markQueryForLocking`).
+fn mark_locked(entry: &mut RangeEntry) {
+    entry.access.lock = true;
+    if let RangeKind::Subquery { query } = &mut entry.kind {
+        if let QueryBody::Select(sel) = &mut query.body {
+            sel.range_table.iter_mut().for_each(mark_locked);
+        }
+    }
 }
 
 fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Result<Vec<LockingClause>> {

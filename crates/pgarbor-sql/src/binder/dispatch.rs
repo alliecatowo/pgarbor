@@ -134,7 +134,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     }
     super::collation::assign_statement(&b, &mut statement)?;
     let param_types = params::finalize(&mut b)?;
-    Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views })
+    Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views, depends_on_role: b.depends_on_role.get() })
 }
 
 /// Route an AST statement to its binder (routing table). `top_level` = it is the statement the

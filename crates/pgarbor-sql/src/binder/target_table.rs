@@ -48,7 +48,7 @@
 //!   `DmlKind::Copy` only where the target is written.
 //! * UPDATE/DELETE on a view use PG-style wording (`UPDATE on a view ...`, `DELETE from a view ...`)
 //!   with the same 0A000 SQLSTATE as INSERT; the spec names only the INSERT text.
-use pgarbor_catalog::model::{Column, ConstraintKind, RelKind, TypeDef};
+use pgarbor_catalog::model::{acl_mode, Column, ConstraintKind, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{Relation, StoredExpr};
 use pgarbor_catalog::builtin::system_rels::relid;
@@ -63,7 +63,7 @@ use super::from::relation_range_entry;
 use super::scope::{add_namespace_for_range, add_range_entry};
 use super::stored::{bind_stored_default, bind_stored_expr};
 use crate::diag::with_position;
-use crate::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeEntry, TargetCheck, TargetColumn, TargetTable};
+use crate::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeEntry, RulePrivilege, TargetCheck, TargetColumn, TargetTable};
 
 /// Which statement opens the target (selects the privilege flag and error wording).
 // CONTRACT
@@ -254,6 +254,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         checks,
         wco: Vec::new(),
         check_as: b.check_as,
+        requires: Vec::new(),
     })
 }
 
@@ -269,6 +270,19 @@ pub fn target_range_entry(b: &mut Binder, rel: &Relation, alias: Option<&str>, k
     entry.access.update = kind == DmlKind::Update;
     entry.access.delete = kind == DmlKind::Delete;
     Ok(entry)
+}
+
+/// Require `SELECT` on what the statement reads of `target`, recorded on its range entry `entry` (PG
+/// `RTEPermissionInfo::selectedCols`). It holds even when no scan of the target is left in the plan.
+pub(super) fn require_reads(target: &mut TargetTable, entry: Option<&RangeEntry>) {
+    if let Some(entry) = entry.filter(|e| e.access.select) {
+        target.requires.push(RulePrivilege {
+            table: target.oid,
+            mode: acl_mode::SELECT,
+            columns: entry.access.select_cols.clone(),
+            check_as: target.check_as,
+        });
+    }
 }
 
 /// UPDATE opens its target without defaults. Bind only DEFAULT markers in the SET list,

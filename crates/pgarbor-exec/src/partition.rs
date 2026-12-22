@@ -23,7 +23,7 @@ use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{func, Datum, TypeId};
 
 use crate::context::ExecContext;
-use crate::error::{relation_vanished, row_description};
+use crate::error::relation_vanished;
 use crate::eval;
 use crate::eval_call::with_func_ctx;
 use crate::runtime::Executor;
@@ -255,13 +255,16 @@ pub fn route(ex: &mut Executor, td: Rc<TableDesc>, row: Vec<Datum>) -> Result<(R
         let child = match find_partition(ex, &info, &key)? {
             Some(c) => c,
             None => {
-                let desc = key_description(ex, &info, &key)?;
-                return Err(PgError::new(
+                let e = PgError::new(
                     SqlState::CHECK_VIOLATION,
                     format!("no partition of relation \"{}\" found for row", info.name),
-                )
-                .with_detail(format!("Partition key of the failing row contains {desc}."))
-                .with_table(&td.schema, &td.name));
+                );
+                let columns = info.key_names.iter().map(|name| td.col_by_name(name).map(|c| c.attnum));
+                let detail = match crate::visible::key(ex, td.oid, columns)? {
+                    true => Some(format!("Partition key of the failing row contains {}.", key_description(ex, &info, &key)?)),
+                    false => None,
+                };
+                return Err(crate::visible::with_detail(e, detail).with_table(&td.schema, &td.name));
             }
         };
         let ctd = table_desc(&*ex.cx, child)?;
@@ -300,12 +303,11 @@ pub fn check_partition_constraint(ex: &mut Executor, td: &TableDesc, row: &[Datu
 
 /// 23514 `new row for relation "p1" violates partition constraint` + failing row.
 pub fn partition_constraint_error(ex: &Executor, td: &TableDesc, row: &[Datum]) -> PgError {
-    let desc = row_description(&ex.cx.se.io_ctx(), &td.desc_cols(), row).unwrap_or_default();
-    PgError::new(
+    let e = PgError::new(
         SqlState::CHECK_VIOLATION,
         format!("new row for relation \"{}\" violates partition constraint", td.name),
-    )
-    .with_detail(format!("Failing row contains {desc}."))
+    );
+    crate::visible::with_detail(e, crate::visible::failing_row(ex, td, row).unwrap_or_default())
     .with_table(&td.schema, &td.name)
 }
 

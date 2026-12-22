@@ -532,6 +532,9 @@ pub struct StmtState {
     /// WITH CHECK OPTIONs (view check options, row-security WITH CHECKs) of the DML targets being
     /// modified, by table OID (amendment pgarbor-exec-merge-wco-rls); consulted by `constraints::enforce`.
     pub wco: Vec<(Oid, Vec<pgarbor_sql::ir::TargetWco>)>,
+    /// The targets of the DML statements being run, innermost last, with the columns each writes: what an
+    /// error may show of a rejected row (`crate::visible`).
+    pub written: Vec<(Oid, Vec<i16>)>,
     /// Partition routing descriptions (`crate::partition`, amendment pgarbor-exec-11).
     pub partitions: RefCell<crate::partition::PartCache>,
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may

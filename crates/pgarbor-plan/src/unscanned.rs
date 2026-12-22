@@ -1,19 +1,65 @@
 //! `SELECT` privileges on relations named in a part of a query that the plan drops. PostgreSQL checks
-//! the range table of the whole statement, whether or not a relation is scanned.
+//! the range table of the whole statement, whether or not a relation is scanned. Also what a scan does not
+//! check: `UPDATE` on relations whose rows are locked.
 use pgarbor_catalog::model::acl_mode;
-use pgarbor_common::{stack, Result};
+use pgarbor_common::{stack, Oid, Result};
 use pgarbor_sql::ir::{
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, CteBody, ExprKind, FromItem, QueryBody, RangeKind,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, CteBody, ExprKind, FromItem, QueryBody, RangeEntry, RangeKind,
     RulePrivilege,
 };
 
 use crate::context::PlannerState;
+use crate::plan::{NodeKind, PlanNode, TableRef};
 
 /// Record what the FROM and WHERE of `sel`, which will not be planned, require.
 pub(crate) fn require_from_and_where(st: &mut PlannerState, sel: &BoundSelect) -> Result<()> {
     let outer = st.cte_scopes.clone();
     let mut walk = Walk { st, scopes: outer.iter().map(|s| s.ctes.as_slice()).collect() };
     walk.input(sel)
+}
+
+/// The table with row security that sub-select `entry` stands for, and the role that reads it. What the
+/// statement reads of the table is recorded on `entry`.
+fn secured_table(entry: &RangeEntry) -> Option<(Oid, Option<Oid>)> {
+    let RangeKind::Subquery { query } = &entry.kind else { return None };
+    let QueryBody::Select(sel) = &query.body else { return None };
+    let table = sel.range_table.first().filter(|_| entry.access.rls_wrapper)?;
+    let RangeKind::Relation { oid, .. } = &table.kind else { return None };
+    Some((*oid, table.access.check_as))
+}
+
+/// Record `UPDATE` on the relation or view of `entry` if its rows are locked.
+pub(crate) fn require_lock(st: &mut PlannerState, entry: &RangeEntry) {
+    let table = match &entry.kind {
+        RangeKind::Relation { oid, .. } => Some(*oid),
+        _ => entry.access.view,
+    };
+    if let Some(table) = table.filter(|_| entry.access.lock) {
+        let check_as = entry.access.check_as;
+        st.unscanned.push(RulePrivilege { table, mode: acl_mode::UPDATE, columns: Vec::new(), check_as });
+    }
+}
+
+/// Record what the scans of `node` check, which the plan leaves out because it yields no row.
+pub(crate) fn require_scans(st: &mut PlannerState, node: &PlanNode) {
+    match &node.kind {
+        NodeKind::SeqScan(s) => require_scan(st, &s.table),
+        NodeKind::IndexScan(s) => require_scan(st, &s.table),
+        NodeKind::BitmapHeapScan(s) => require_scan(st, &s.table),
+        NodeKind::VirtualScan(s) => require_scan(st, &s.table),
+        _ => {}
+    }
+    for child in node.children() {
+        require_scans(st, child);
+    }
+}
+
+/// Record the `SELECT` check of a scan of `table`.
+pub(crate) fn require_scan(st: &mut PlannerState, table: &TableRef) {
+    if let Some(oid) = table.select_acl {
+        let (columns, check_as) = (table.select_cols.clone(), table.check_as);
+        st.unscanned.push(RulePrivilege { table: oid, mode: acl_mode::SELECT, columns, check_as });
+    }
 }
 
 struct Walk<'s, 'c, 'q> {
@@ -25,19 +71,23 @@ struct Walk<'s, 'c, 'q> {
 impl<'q> Walk<'_, '_, 'q> {
     fn input(&mut self, sel: &'q BoundSelect) -> Result<()> {
         for entry in &sel.range_table {
+            require_lock(self.st, entry);
             match &entry.kind {
                 RangeKind::Relation { oid, .. } => {
                     if entry.access.select || !entry.access.select_cols.is_empty() {
                         self.st.note_relation(*oid)?;
-                        self.st.unscanned.push(RulePrivilege {
-                            table: *oid,
-                            mode: acl_mode::SELECT,
-                            columns: entry.access.select_cols.clone(),
-                            check_as: entry.access.check_as,
-                        });
+                        self.select(*oid, entry, entry.access.check_as);
                     }
                 }
-                RangeKind::Subquery { query } => self.query(query)?,
+                RangeKind::Subquery { query } => {
+                    if let Some(view) = entry.access.view {
+                        self.select(view, entry, entry.access.check_as);
+                    }
+                    if let Some((oid, check_as)) = secured_table(entry) {
+                        self.select(oid, entry, check_as);
+                    }
+                    self.query(query)?;
+                }
                 RangeKind::Function { funcs, .. } => {
                     for f in funcs {
                         self.expr(&f.expr)?;
@@ -62,6 +112,12 @@ impl<'q> Walk<'_, '_, 'q> {
             self.join_quals(item)?;
         }
         sel.where_.as_ref().map_or(Ok(()), |w| self.expr(w))
+    }
+
+    /// `SELECT` on `table` for the columns the statement reads of `entry`.
+    fn select(&mut self, table: Oid, entry: &RangeEntry, check_as: Option<Oid>) {
+        let columns = entry.access.select_cols.clone();
+        self.st.unscanned.push(RulePrivilege { table, mode: acl_mode::SELECT, columns, check_as });
     }
 
     fn cte(&mut self, index: usize, levels_up: usize) -> Result<()> {

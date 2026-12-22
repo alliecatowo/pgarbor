@@ -21,11 +21,12 @@ use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
 
-use crate::error::{check_violation, not_null_violation, row_description};
+use crate::error::{check_violation, not_null_violation};
 use crate::eval::{eval, eval_bool3};
 use pgarbor_catalog::model::GeneratedKind;
 use crate::runtime::Executor;
 use crate::tabledesc::{CheckDesc, ColDesc, TableDesc};
+use crate::visible;
 
 /// The first (attnum order) live NOT NULL column whose value in `row` is NULL. A row shorter than
 /// the column list counts the missing slots as NULL.
@@ -69,8 +70,8 @@ pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Resul
         Some(c) => c,
         None => return Ok(()),
     };
-    let desc = row_description(&ex.cx.se.io_ctx(), &td.desc_cols(), row)?;
-    Err(not_null_violation(&td.schema, &td.name, &col.name, &desc))
+    let detail = visible::failing_row(ex, td, row)?;
+    Err(visible::with_detail(not_null_violation(&td.schema, &td.name, &col.name, ""), detail))
 }
 
 /// CHECK enforcement for the NEW row (module docs). A constraint whose expression is FALSE raises
@@ -82,8 +83,8 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
     for c in checks_in_name_order(td) {
         let v = eval_bool3(ex, &c.expr, row)?;
         if v == Some(false) {
-            let desc = row_description(&ex.cx.se.io_ctx(), &td.desc_cols(), row)?;
-            return Err(check_violation(&td.schema, &td.name, &c.name, &desc));
+            let detail = visible::failing_row(ex, td, row)?;
+            return Err(visible::with_detail(check_violation(&td.schema, &td.name, &c.name, ""), detail));
         }
     }
     Ok(())
@@ -163,12 +164,11 @@ fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sq
             continue;
         }
         if kind == WcoKind::ViewCheck {
-            let desc = row_description(&ex.cx.se.io_ctx(), &td.desc_cols(), row)?;
-            return Err(pgarbor_common::PgError::new(
+            let e = pgarbor_common::PgError::new(
                 pgarbor_common::SqlState(*b"44000"),
                 format!("new row violates check option for view \"{}\"", w.relname),
-            )
-            .with_detail(format!("Failing row contains {desc}.")));
+            );
+            return Err(visible::with_detail(e, visible::failing_row(ex, td, row)?));
         }
         let policy = w.polname.as_ref().map(|p| format!(" \"{p}\"")).unwrap_or_default();
         let (subject, using) = match kind {

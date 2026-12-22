@@ -1000,6 +1000,9 @@ pub(super) fn bind_called_statement(
     };
     let out = bind_with_hook(raw, &ctx, Rc::new(hook))?;
     b.notices.extend(out.notices);
+    if out.depends_on_role {
+        b.depends_on_role.set(true);
+    }
     Ok(out.statement)
 }
 

@@ -192,8 +192,12 @@ fn nested_writes_possible(plan: &Plan, cx: &ExecContext) -> bool {
 
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
+    // PG checks the target before the relations in FROM.
+    if let NodeKind::ModifyTable(n) = &plan.root.kind {
+        modify::require_target(&cx.se, n)?;
+    }
     for need in &plan.unscanned {
-        crate::perm::require_select(&cx.se, need.table, &need.columns, need.check_as)?;
+        crate::perm::require(&cx.se, need)?;
     }
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;

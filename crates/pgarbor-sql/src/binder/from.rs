@@ -569,14 +569,14 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
     // PG `setRuleCheckAsUser`: the view's relations are checked as its owner, unless it is
     // `security_invoker`, which checks them as the current user even below another view.
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
-    let outer = std::mem::replace(&mut b.check_as, check_as);
     let depth = std::mem::take(&mut b.depth);
     let stored = std::sync::Arc::new(crate::source::SourceMap::new(&view.query.sql));
     let outer_src = b.stored_src.replace(stored);
-    let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    let bound = b
+        .with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, query, &names)))
+        .map_err(stored_text_error);
     b.depth = depth;
     b.stored_src = outer_src;
-    b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation

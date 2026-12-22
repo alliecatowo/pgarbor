@@ -293,7 +293,7 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
+        let BindOutput { statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
         if let BoundStatement::Explain(explain) = &statement {
             if let Some((n, position)) = explain.options.unbound_param {

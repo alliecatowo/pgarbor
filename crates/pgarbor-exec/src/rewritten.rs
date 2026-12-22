@@ -9,9 +9,7 @@ use crate::result::ExecResult;
 
 /// Check what the statement as written needs on the relations its rules replaced.
 pub fn check_privileges(cx: &ExecContext, rewritten: &BoundRewritten) -> Result<()> {
-    rewritten.requires.iter().try_for_each(|need| {
-        crate::perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)
-    })
+    rewritten.requires.iter().try_for_each(|need| crate::perm::require(&cx.se, need))
 }
 
 pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecResult> {
