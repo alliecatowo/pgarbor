@@ -1,6 +1,6 @@
 # PGArbor
 
-[![Rust workspace tests](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml)
+[![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver)](https://github.com/alliecatowo/pgarbor/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange)
