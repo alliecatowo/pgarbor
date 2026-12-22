@@ -241,6 +241,9 @@ impl EngineServices for NoServices {}
 pub struct ExecOptions {
     /// `EXPLAIN ANALYZE`: operators record [`pgarbor_plan::explain_fmt::NodeActual`] (rows, loops, time).
     pub collect_stats: bool,
+    /// `EXPLAIN` without `ANALYZE` (PG `EXEC_FLAG_EXPLAIN_ONLY`): operators are built for their
+    /// permission checks and never run, so a read-only transaction may build a writing plan.
+    pub explain_only: bool,
 }
 
 /// Everything of the session environment that execution only READS (module docs).
