@@ -18,6 +18,7 @@ mod sql_branch_contract;
 mod sql_cluster_semantics;
 mod sql_compaction;
 mod sql_concurrency_contract;
+mod sql_cte_row_events;
 mod sql_detach_export_handles;
 mod sql_fault_recovery;
 mod sql_file_durability;

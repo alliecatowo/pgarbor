@@ -1,10 +1,9 @@
 //! Row events of data-modifying CTEs: foreign keys, referential actions and deferrable keys, however
 //! the statement is run or read. Expected results are PostgreSQL 18.6's.
-mod support;
 
 use pgarbor::{Database, PortalStatus, Session, TxnStatus};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use crate::support::{execute, rows, session};
 
 fn setup() -> (Database, Session) {
     let db = Database::in_memory().expect("database");
