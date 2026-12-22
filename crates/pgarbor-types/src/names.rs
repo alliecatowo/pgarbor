@@ -489,6 +489,11 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
             break;
         }
     }
+    if parts.len() > 3 {
+        let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
+        let message = format!("improper qualified name (too many dotted names): {}", full.join("."));
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, message));
+    }
     if parts.len() > 2 {
         let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
         return Err(PgError::new(
@@ -603,6 +608,9 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
 /// e.g. `"character varying(10)[]"`, `"timestamp(3) with time zone"`, `"public.mood"`, `"\"char\""`.
 // CONTRACT
 pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
+    if is_no_type_string(s) {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("invalid type name \"{s}\"")));
+    }
     // PG reports a syntax error in the type string with the string as context.
     let tn = parse_type_name(s).map_err(|e| {
         if e.sqlstate == SqlState::SYNTAX_ERROR {
@@ -612,6 +620,15 @@ pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
         }
     })?;
     resolve_type_name(env, &tn)
+}
+
+/// A string the grammar reads but that names no type: blank, or a `SETOF` type. PostgreSQL reports it
+/// softly, so `to_regtype` returns NULL for it.
+pub(crate) fn is_no_type_string(s: &str) -> bool {
+    let s = s.trim();
+    s.is_empty()
+        || s.split_once(char::is_whitespace)
+            .is_some_and(|(first, rest)| first.eq_ignore_ascii_case("setof") && parse_type_name(rest).is_ok())
 }
 
 // ---------------------------------------------------------------------------------------------

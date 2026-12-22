@@ -270,7 +270,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitle" => |args, _| bit_compare(args, |o| o.is_le()),
         "bitgt" => |args, _| bit_compare(args, |o| o.is_gt()),
         "bitge" => |args, _| bit_compare(args, |o| o.is_ge()),
-        "bitcmp" => |args, _| Ok(Datum::Int4(bits(&args[0])?.compare(bits(&args[1])?) as i32)),
+        "bitcmp" => |args, _| Ok(Datum::Int4(bits(&args[0])?.compare_int(bits(&args[1])?))),
         "bit_and" => |args, _| bit_combine(args, "AND", |a, b| a & b),
         "bit_or" => |args, _| bit_combine(args, "OR", |a, b| a | b),
         "bitxor" => |args, _| bit_combine(args, "XOR", |a, b| a ^ b),
@@ -429,6 +429,10 @@ fn bit_scale(args: &[Datum], oid: pgarbor_common::Oid) -> Result<Datum> {
     let [value, Datum::Int4(width), Datum::Bool(explicit)] = args else {
         return Err(PgError::internal("invalid bit coercion arguments"));
     };
+    // A length that is not positive leaves the value alone; only a direct call can pass one.
+    if *width <= 0 {
+        return Ok(value.clone());
+    }
     coerce_bits(TypeId::new(oid, *width), value.clone(), *explicit)
 }
 

@@ -279,6 +279,14 @@ impl BitString {
     pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
         self.bytes.cmp(&other.bytes).then(self.len.cmp(&other.len))
     }
+
+    /// What `bitcmp` and `varbitcmp` return: the `memcmp` of the common bytes, then -1 or 1 by length.
+    pub(crate) fn compare_int(&self, other: &Self) -> i32 {
+        match crate::compare::pg_memcmp(&self.bytes, &other.bytes) {
+            0 => self.compare(other) as i32,
+            difference => difference,
+        }
+    }
 }
 
 /// `Date` value for 'infinity'.

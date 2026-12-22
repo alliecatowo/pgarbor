@@ -145,3 +145,4 @@ mod wal_positions;
 mod large_object_files;
 mod builtin_schema_acl;
 mod time_and_text_output;
+mod functions_a_b;

@@ -33,7 +33,7 @@
 //!   `hhmmss-zz` run-together form PG supports).
 use super::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp};
 use super::lexer::{parse_datetime, Field, FieldKind};
-use super::tz::{lookup_zone_in, offset_at_utc, region_fixed_offset, region_is_zone, region_offset_at_local, ZoneSpec};
+use super::tz::{lookup_tzset_in, lookup_zone_in, offset_at_utc, region_fixed_offset, region_is_zone, region_offset_at_local, ZoneSpec};
 use crate::context::TimeZoneSetting;
 use super::{dt_parse_error, DateTimeKind, DtErr, Tm, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};
 use crate::context::{DateOrder, IoCtx};
@@ -851,7 +851,7 @@ fn decode_date_time_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
                         let m = decode_number_field(&text[..cp], fmask, &mut tm, &mut fsec, &mut is2digits)?;
                         tmask = m | M_TZ;
                     } else {
-                        match lookup_zone_in(&ctx.config.time_zone, text)? {
+                        match lookup_tzset_in(&ctx.config.time_zone, text)? {
                             Ok(ZoneSpec::Fixed { secs_east, .. }) => tzv = -secs_east,
                             Ok(ZoneSpec::Region(n)) => region = Some(n),
                             Err(e) => return Err(e.into()),
@@ -1093,7 +1093,7 @@ fn decode_time_only_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
                     let m = decode_number_field(&text[..cp], fmask | DATE_M, &mut tm, &mut fsec, &mut is2digits)?;
                     tmask = m | M_TZ;
                 } else {
-                    match lookup_zone_in(&ctx.config.time_zone, text)? {
+                    match lookup_tzset_in(&ctx.config.time_zone, text)? {
                         Ok(ZoneSpec::Fixed { secs_east, .. }) => tzv = -secs_east,
                         Ok(ZoneSpec::Region(n)) => region = Some(n),
                         Err(e) => return Err(e.into()),

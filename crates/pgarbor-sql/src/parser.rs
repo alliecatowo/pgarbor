@@ -2536,9 +2536,19 @@ fn last_significant(out: &[TokenWithSpan]) -> Option<&Token> {
 /// Does the last significant token already emitted end an operand, so that a following operator is binary?
 fn follows_operand(out: &[TokenWithSpan]) -> bool {
     match last_significant(out) {
-        Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)) => {
-            true
-        }
+        Some(
+            Token::RParen
+            | Token::RBracket
+            | Token::Number(..)
+            | Token::Placeholder(_)
+            | Token::SingleQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::HexStringLiteral(_),
+        ) => true,
         Some(Token::Word(w)) => {
             w.quote_style.is_some() || !OPERAND_BREAKING_WORDS.contains(&w.value.to_ascii_uppercase().as_str())
         }
