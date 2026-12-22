@@ -2421,12 +2421,38 @@ pub fn bind_alter_table_inherit(
     })))
 }
 
+/// The CHECK that a concurrent detach leaves on the former partition, repeating its partition
+/// constraint (PG `DetachAddConstraintIfNeeded`).
+fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<AlterTableCmd>> {
+    let snap = b.env.snapshot();
+    if snap.relation(parent).and_then(|r| r.partition_key.as_ref()).is_some_and(|k| k.strategy == b'h') {
+        return Err(PgError::unimplemented("SQL-14", "DETACH PARTITION CONCURRENTLY of a hash partition"));
+    }
+    let Some((namespace, name, _)) = snap.class_identity(child) else { return Ok(Vec::new()) };
+    let Some(schema) = snap.namespace(namespace).map(|n| n.name.clone()) else { return Ok(Vec::new()) };
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let table = format!("{}.{}", quoted(&schema), quoted(name));
+    let Some(def) = pgarbor_catalog::partition::constraint_def(b.env, child)? else { return Ok(Vec::new()) };
+    let parsed = crate::parser::parse(&format!("ALTER TABLE {table} ADD CHECK ({def})"))?;
+    let Some(crate::parser::Parsed::Ast(statement)) = parsed.into_iter().next().map(|r| r.parsed) else {
+        return Err(PgError::internal("partition constraint did not parse"));
+    };
+    let Statement::AlterTable(at) = *statement else {
+        return Err(PgError::internal("partition constraint did not parse"));
+    };
+    let BoundStatement::AlterTable(bound) = bind_alter_table(b, &at)? else {
+        return Err(PgError::internal("partition constraint did not bind"));
+    };
+    Ok(bound.commands.into_iter().map(|cmd| AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) }).collect())
+}
+
 /// `ExtraStatement::DetachPartition`.
 pub fn bind_detach_partition(
     b: &mut Binder,
     if_exists: bool,
     name: &ObjectName,
     partition: &ObjectName,
+    mode: crate::ir::DetachMode,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match lookup_target(b, &qn)? {
@@ -2444,10 +2470,15 @@ pub fn bind_detach_partition(
         Some((p, _)) => p,
         None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
     };
+    let mut commands = vec![AlterTableCmd::DetachPartition { partition: child, mode }];
+    let is_partition = b.env.snapshot().relation(child).and_then(|r| r.partition_of.as_ref()).is_some_and(|(p, _)| *p == oid);
+    if mode == crate::ir::DetachMode::Concurrently && is_partition {
+        commands.extend(detached_bound_check(b, oid, child)?);
+    }
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
         relation: oid,
         keyword: AlterRelKeyword::Table,
-        commands: vec![AlterTableCmd::DetachPartition { partition: child }],
+        commands,
         only: false,
     })))
 }

@@ -352,6 +352,10 @@ impl Session {
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
                 self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
             }
+            BoundStatement::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
+                pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) => {
+                self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?
+            }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
             BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
