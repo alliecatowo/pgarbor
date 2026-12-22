@@ -111,6 +111,17 @@ fn top_level(toks: &[TokenWithSpan], pred: impl Fn(&TokenWithSpan) -> bool) -> V
     found
 }
 
+/// The type name before a trailing `option` word of `XMLSERIALIZE`. `indent` and `no` can also name
+/// the type, so the word is an option only if a whole type name, not a dangling qualifier, precedes it.
+fn before_type_option<'t>(ty: &'t [TokenWithSpan], option: &str) -> Option<&'t [TokenWithSpan]> {
+    match ty {
+        [head @ .., last] if word(last).as_deref() == Some(option) => {
+            head.last().is_some_and(|t| t.token != Token::Period).then_some(head)
+        }
+        _ => None,
+    }
+}
+
 /// XMLTABLE is a table-function grammar construct only in a FROM item; a table name in DDL
 /// may use the same spelling. For comma-separated items, find the preceding FROM at this level.
 fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
@@ -263,16 +274,12 @@ impl Rewriter<'_> {
                 };
                 let mut ty = &rest[as_at + 1..];
                 let mut indent = false;
-                if let [head @ .., last] = ty {
-                    if word(last).as_deref() == Some("INDENT") {
+                                if let Some(head) = before_type_option(ty, "INDENT") {
+                    ty = head;
+                    indent = true;
+                    if let Some(head) = before_type_option(ty, "NO") {
                         ty = head;
-                        indent = true;
-                        if let [head @ .., no] = ty {
-                            if word(no).as_deref() == Some("NO") {
-                                ty = head;
-                                indent = false;
-                            }
-                        }
+                        indent = false;
                     }
                 }
                 if ty.is_empty() {
