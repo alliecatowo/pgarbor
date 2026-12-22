@@ -1071,11 +1071,22 @@ pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
     let name = fold_ident(key);
     if name == "oids" {
         // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
-        // rejected. The value is a Boolean (defGetBoolean: 42601 `oids requires a Boolean value`).
-        let on = match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "t" | "on" | "yes" | "y" | "1" => true,
-            "false" | "f" | "off" | "no" | "n" | "0" => false,
-            _ => return Err(diag::syntax("\"oids\" requires a Boolean value", None)),
+        // rejected. The value is a Boolean (defGetBoolean: a word or string `true`, `false`, `on` or
+        // `off`, or the integer 0 or 1; else 42601 `oids requires a Boolean value`).
+        let text = match opt {
+            SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string(),
+            SqlOption::KeyValue { value: Expr::Identifier(word), .. } => Some(word.value.clone()),
+            _ => None,
+        };
+        let on = match text.as_deref().unwrap_or(&raw).to_ascii_lowercase().as_str() {
+            "true" | "on" => true,
+            "false" | "off" => false,
+            // A quoted number keeps its quotes in `raw`, so only an integer parses.
+            _ => match raw.parse::<i64>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => return Err(diag::syntax("oids requires a Boolean value", None)),
+            },
         };
         if on {
             return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));

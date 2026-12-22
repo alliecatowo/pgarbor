@@ -267,3 +267,23 @@ fn empty_storage_option_lists_are_syntax_errors() {
         assert_eq!(error.message, "syntax error at or near \")\"", "{sql}");
     }
 }
+
+#[test]
+fn oids_option_takes_the_boolean_spellings_of_postgresql() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (i, value) in ["'false'", "'FaLsE'", "$$off$$", r"E'fal\x73e'", r#""FALSE""#, "off", "false", "0", "-0"].iter().enumerate() {
+        execute(&mut s, &format!("CREATE TABLE t{i} (a int) WITH (oids = {value})"));
+    }
+    for (value, state, message) in [
+        ("'true'", "0A000", "tables declared WITH OIDS are not supported"),
+        ("1", "0A000", "tables declared WITH OIDS are not supported"),
+        ("'0'", "42601", "oids requires a Boolean value"),
+        ("' false '", "42601", "oids requires a Boolean value"),
+        ("yes", "42601", "oids requires a Boolean value"),
+        ("2", "42601", "oids requires a Boolean value"),
+    ] {
+        let error = s.simple_query(&format!("CREATE TABLE u (a int) WITH (oids = {value})")).expect_err(value);
+        assert_eq!((error.sqlstate.0.as_slice(), error.message.as_str()), (state.as_bytes(), message), "{value}");
+    }
+}
