@@ -187,8 +187,51 @@ fn needs_domain_check(steps: &[CastStep]) -> bool {
 pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let _ = result_type;
     let value = eval(ex, &c.arg, row)?;
-    check_domain_value(ex, c.domain, &value)?;
+    // A literal of a container type reports the error at the literal, as PG's input function does.
+    check_value_domains(ex, c.domain, &value).map_err(|e| match c.pos {
+        Some(p) => e.with_position(p),
+        None => e,
+    })?;
     Ok(value)
+}
+
+/// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
+/// constraints, then the base type's parts), and the elements and fields of arrays and composites at
+/// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
+fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    if info.is_domain() {
+        check_domain_value(ex, ty, value)?;
+        let base = pgarbor_types::registry::base_type(&ex.se().env, ty);
+        return check_container_parts(ex, base, value);
+    }
+    check_container_parts(ex, ty, value)
+}
+
+/// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
+fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    match value {
+        Datum::Array(arr) if info.is_array() => {
+            for item in &arr.items {
+                check_value_domains(ex, info.elem, item)?;
+            }
+        }
+        Datum::Record(fields) if info.is_composite() => {
+            if let Some(cols) = ex.se().env.composite_fields(ty) {
+                for (col, field) in cols.iter().zip(fields) {
+                    if !col.dropped {
+                        check_value_domains(ex, col.type_id.oid, field)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
