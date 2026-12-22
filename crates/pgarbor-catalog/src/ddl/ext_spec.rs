@@ -122,6 +122,9 @@ pub struct OpFamilyDropSpec {
 /// extensibility kinds; the binder resolves every other kind to an `ObjectAddress`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtObjRef {
+    /// A designator whose lookup failed in the binder. Resolving it returns that error, after the
+    /// checks that come before the lookup.
+    Unresolved(Box<pgarbor_common::PgError>),
     Operator(OperRef),
     Aggregate(AggRef),
     OpClass { name: QName, method: String },

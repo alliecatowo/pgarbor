@@ -196,6 +196,16 @@ fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarb
     super::ddl_drop::extension_member_address(b, o)
 }
 
+fn alter_extension_member_ref(b: &mut Binder, o: &ObjectRef) -> Result<ExtObjRef> {
+    if let Some(r) = ext_obj_ref(b, o)? {
+        return Ok(r);
+    }
+    match extension_member_object(b, o)? {
+        Some(addr) => Ok(ExtObjRef::Address(addr)),
+        None => Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
+    }
+}
+
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     Ok(Some(match o {
         ObjectRef::Type { keyword, ty } if keyword == "DOMAIN" => ExtObjRef::Domain(tn(b, ty)?),
@@ -651,13 +661,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
         ExtStmt::AlterExtensionMember { name, add, object } => {
-            let object = match ext_obj_ref(b, object)? {
-                Some(o) => o,
-                None => match extension_member_object(b, object)? {
-                    Some(addr) => ExtObjRef::Address(addr),
-                    None => return Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
-                },
-            };
+            // The member is looked up only after the extension and its ownership are checked, so a
+            // failed lookup travels to the catalog, which reports it at that point.
+            let object = alter_extension_member_ref(b, object).unwrap_or_else(|e| ExtObjRef::Unresolved(Box::new(e)));
             Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
         ExtStmt::DropExtension { if_exists, names, cascade } => {

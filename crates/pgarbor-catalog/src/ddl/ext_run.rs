@@ -184,6 +184,7 @@ fn no_label_provider(provider: Option<&str>) -> PgError {
 pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> Result<Option<ObjectAddress>> {
     match r {
         ExtObjRef::Address(a) => Ok(Some(*a)),
+        ExtObjRef::Unresolved(e) => Err((**e).clone()),
         ExtObjRef::Domain(tn) => {
             let oid = resolve_tn(env, tn)?;
             if !env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain()) {

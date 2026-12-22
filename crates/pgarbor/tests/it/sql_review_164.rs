@@ -311,3 +311,31 @@ fn every_cte_insert_keeps_its_own_overriding_clause() {
                SELECT (SELECT id FROM a), (SELECT id FROM b), (SELECT id FROM d)";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(10), Datum::Int4(1), Datum::Int4(30)]]);
 }
+
+#[test]
+fn alter_extension_checks_the_extension_before_its_member() {
+    let (db, mut s) = setup();
+    for object in [
+        "TABLE missing_table",
+        "FUNCTION nofn()",
+        "TYPE notype",
+        "SCHEMA noschema",
+        "OPERATOR +(notype, int)",
+        "CAST (notype AS int)",
+    ] {
+        for action in ["ADD", "DROP"] {
+            let sql = format!("ALTER EXTENSION missing_ext {action} {object}");
+            let error = s.simple_query(&sql).expect_err("no extension");
+            assert_eq!(error.sqlstate.code(), "42704", "{sql}: {}", error.message);
+            assert_eq!(error.message, "extension \"missing_ext\" does not exist", "{sql}");
+        }
+    }
+    let sql = "ALTER EXTENSION plpgsql ADD TABLE missing_table";
+    let error = s.simple_query(sql).expect_err("no table");
+    assert_eq!(error.sqlstate.code(), "42P01", "{}", error.message);
+    execute(&mut s, "CREATE ROLE member_outsider LOGIN");
+    let mut outsider = session(&db, "main");
+    execute(&mut outsider, "SET ROLE member_outsider");
+    let error = outsider.simple_query(sql).expect_err("not owner");
+    assert_eq!(error.message, "must be owner of extension plpgsql");
+}
