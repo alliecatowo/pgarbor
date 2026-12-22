@@ -139,6 +139,14 @@ impl Session {
         std::mem::take(&mut self.pending_notices)
     }
 
+    /// [`Session::take_notices`] without those below `client_min_messages`. The wire layer sends them
+    /// before the error of a failed extended-protocol message, and before the ReadyForQuery of a Sync.
+    pub fn take_client_notices(&mut self) -> Vec<PgError> {
+        let mut notices = self.take_notices();
+        self.filter_client_notices(&mut notices);
+        notices
+    }
+
     /// Drain asynchronous notifications queued for this session (LISTEN/NOTIFY). The wire layer calls
     /// this when idle and after each ReadyForQuery.
     pub fn take_notifications(&mut self) -> Vec<Notification> {
