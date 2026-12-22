@@ -176,7 +176,8 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             expr_sublink::bind_exists(b, subquery, *negated, ec)
         }
         Expr::Subquery(q) => {
-            check_sublink(ec, pos)?;
+            // PG `SubLink.location` is the opening parenthesis of the sub-select.
+            check_sublink(ec, expr_sublink::open_paren_pos(b, b.pos(&**q)))?;
             expr_sublink::bind_scalar_subquery(b, q, ec)
         }
         Expr::Tuple(elems) => expr_misc::bind_row(b, elems, ec),
@@ -272,16 +273,17 @@ fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: 
     if e.sqlstate != SqlState::FEATURE_NOT_SUPPORTED || e.message != format!("system column \"{name}\" is not supported by PGArbor yet") {
         return e;
     }
-    // The CHECK error carries the column position; the generation-expression error carries none
-    // (recorded from PostgreSQL 18.6).
+    // CHECK and CREATE TABLE generation-expression errors carry the column position (recorded from
+    // PostgreSQL 18.6); ALTER TABLE generation expressions carry none (see `bind_alter_generated_expr`).
     match ec.clause {
         ExprClause::CheckConstraint => diag::with_position(
             PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("system column \"{name}\" reference in check constraint is invalid")),
             pos,
         ),
-        ExprClause::GeneratedColumn => {
-            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression"))
-        }
+        ExprClause::GeneratedColumn => diag::with_position(
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression")),
+            pos,
+        ),
         _ => e,
     }
 }
