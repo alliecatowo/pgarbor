@@ -142,12 +142,18 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
     Ok(())
 }
 
-/// Queue the AFTER STATEMENT triggers of one event behind the row events queued so far.
+/// Queue the AFTER STATEMENT triggers of one event behind the row events queued so far. A trigger
+/// already queued for the same table and event moves here, so it fires once however many parts of the
+/// statement wrote the table (PG `cancel_prior_stmt_triggers`).
 pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
     let triggers = select(cx, relation, TriggerTiming::After, false, event, updated);
     for trigger in triggers {
         let width = table_desc(cx, relation)?.ncols();
         if condition_holds(cx, &trigger, width, None, None)? {
+            cx.stmt.after.retain(|queued| {
+                !matches!(queued, AfterEvent::Trigger { trigger: t, table, event: e, old: None, new: None }
+                    if (*t, *table, *e) == (trigger.oid, relation, event))
+            });
             cx.stmt.after.push(AfterEvent::Trigger { trigger: trigger.oid, table: relation, event, old: None, new: None });
         }
     }
