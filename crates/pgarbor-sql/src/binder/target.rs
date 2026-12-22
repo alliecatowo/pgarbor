@@ -143,9 +143,11 @@ pub fn figure_colname(b: &mut Binder, e: &Expr) -> Result<String> {
     Ok(truncate_ident(&name, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(name))
 }
 
-/// PG `FigureIndexColname`: the name an index gives an expression key, `None` when nothing in it has one.
+/// The name an index or exclusion-constraint key expression gives its column (PG
+/// `FigureIndexColname`): that of `figure_colname`, or `None` where it would be `?column?`.
 pub(super) fn figure_index_colname(b: &mut Binder, e: &Expr) -> Result<Option<String>> {
-    Ok(figure_inner(b, e, None)?.1)
+    let name = figure_inner(b, e, None)?.1;
+    Ok(name.map(|n| truncate_ident(&n, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(n)))
 }
 
 /// Origin of a bound expression (module docs).
@@ -464,7 +466,8 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             }
         }
         Expr::Array(_) => named("array"),
-        Expr::Exists { .. } => named("exists"),
+        // `NOT EXISTS` is a boolean NOT over the sublink, which names nothing.
+        Expr::Exists { negated: false, .. } => named("exists"),
         Expr::Tuple(_) => named("row"),
         Expr::Subquery(q) => {
             let from_bound = match bound.map(|x| &x.kind) {

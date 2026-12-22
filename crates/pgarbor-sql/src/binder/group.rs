@@ -49,7 +49,7 @@
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{ops, TypeEnv, TypeId};
-use sqlparser::ast::{Expr, GroupByExpr, GroupByWithModifier, Value};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, GroupByWithModifier, Value};
 use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
@@ -57,7 +57,7 @@ use super::expr::bind_expr;
 use super::order::sort_group_type;
 use super::scope::resolve_column;
 use crate::diag::{self, ExprClause};
-use crate::ir::{
+use crate::ir::{GroupingNode, 
     BoundExpr, BoundQuery, BoundSelect, ColumnRef, CteBody, ExprKind, FrameBound, FromItem, GroupBy, QueryBody,
     RangeEntry, RangeKind, TargetEntry, WindowDef,
 };
@@ -89,19 +89,25 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
     let mut exprs: Vec<usize> = Vec::new();
     let mut has_sets = false;
     let mut alternatives: Vec<Vec<Vec<usize>>> = Vec::with_capacity(items.len());
+    let mut written = Vec::with_capacity(items.len());
     for item in items {
         has_sets |= match item {
             Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_) => true,
             Expr::Tuple(members) => members.is_empty(),
             _ => false,
         };
-        alternatives.push(grouping_item(b, target_list, &mut exprs, item)?);
+        let (sets, node) = grouping_item(b, target_list, &mut exprs, item)?;
+        alternatives.push(sets);
+        written.push(node);
     }
 
     // Plain `GROUP BY a, b` is one grouping set holding every item; any grouping-set construct (or
     // an empty `()` item) makes the clause a list of explicit sets.
     let sets = if has_sets { Some(product(alternatives)?) } else { None };
-    Ok(GroupBy { exprs, sets })
+    if !has_sets {
+        written.clear();
+    }
+    Ok(GroupBy { exprs, sets, written })
 }
 
 /// Rewrite `Grouping` nodes (module docs). Operates on the target list, HAVING and ORDER BY
@@ -211,26 +217,63 @@ fn grouping_item(
     tl: &mut Vec<TargetEntry>,
     exprs: &mut Vec<usize>,
     item: &Expr,
-) -> Result<Vec<Vec<usize>>> {
+) -> Result<(Vec<Vec<usize>>, GroupingNode)> {
     match item {
         Expr::GroupingSets(sets) => {
             let mut alternatives: Vec<Vec<usize>> = Vec::new();
+            let mut nodes = Vec::with_capacity(sets.len());
             for set in sets {
-                alternatives.extend(grouping_set_alternatives(b, tl, exprs, set)?);
+                let (more, node) = grouping_set_alternatives(b, tl, exprs, set)?;
+                alternatives.extend(more);
+                // PG `flatten_grouping_sets`: nested GROUPING SETS merge into the outer list.
+                match node {
+                    GroupingNode::Sets(inner) => nodes.extend(inner),
+                    node => nodes.push(node),
+                }
             }
-            Ok(alternatives)
+            Ok((alternatives, GroupingNode::Sets(nodes)))
         }
         Expr::Rollup(units) => {
             let units = unit_members(b, tl, exprs, units)?;
-            Ok(rollup_alternatives(&units))
+            Ok((rollup_alternatives(&units), GroupingNode::Rollup(units)))
         }
         Expr::Cube(units) => {
             let units = unit_members(b, tl, exprs, units)?;
-            cube_alternatives(&units)
+            Ok((cube_alternatives(&units)?, GroupingNode::Cube(units)))
         }
-        Expr::Tuple(members) if members.is_empty() => Ok(vec![Vec::new()]),
-        other => Ok(vec![vec![group_member(b, tl, exprs, other)?]]),
+        Expr::Tuple(members) if members.is_empty() => Ok((vec![Vec::new()], GroupingNode::Simple(Vec::new()))),
+        other if marker_units(other).is_some() => {
+            let (cube, units) = marker_units(other).unwrap_or_default();
+            let units = unit_members(b, tl, exprs, &units)?;
+            Ok(if cube {
+                (cube_alternatives(&units)?, GroupingNode::Cube(units))
+            } else {
+                (rollup_alternatives(&units), GroupingNode::Rollup(units))
+            })
+        }
+        other => {
+            let member = group_member(b, tl, exprs, other)?;
+            Ok((vec![vec![member]], GroupingNode::Simple(vec![member])))
+        }
     }
+}
+
+/// The units of a `ROLLUP` / `CUBE` marker call (`true` for CUBE) left by the parser inside
+/// `GROUPING SETS`.
+fn marker_units(e: &Expr) -> Option<(bool, Vec<Vec<Expr>>)> {
+    let Expr::Function(f) = e else { return None };
+    let name = f.name.0.first()?.as_ident()?.value.as_str();
+    let cube = name == crate::parser::CUBE_MARKER;
+    if !cube && name != crate::parser::ROLLUP_MARKER {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else { return None };
+    let units = list.args.iter().map(|arg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Tuple(members))) => Some(members.clone()),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Nested(inner))) => Some(vec![(**inner).clone()]),
+        _ => None,
+    });
+    Some((cube, units.collect::<Option<Vec<_>>>()?))
 }
 
 /// One element of a GROUPING SETS list: a nested construct contributes its own alternatives, anything
@@ -240,9 +283,9 @@ fn grouping_set_alternatives(
     tl: &mut Vec<TargetEntry>,
     exprs: &mut Vec<usize>,
     set: &[Expr],
-) -> Result<Vec<Vec<usize>>> {
+) -> Result<(Vec<Vec<usize>>, GroupingNode)> {
     if let [single] = set {
-        if matches!(single, Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_)) {
+        if matches!(single, Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_)) || marker_units(single).is_some() {
             return grouping_item(b, tl, exprs, single);
         }
     }
@@ -253,7 +296,7 @@ fn grouping_set_alternatives(
             members.push(k);
         }
     }
-    Ok(vec![members])
+    Ok((vec![members.clone()], GroupingNode::Simple(members)))
 }
 
 /// The units of a ROLLUP / CUBE: each unit is one expression or a parenthesized list, as positions.

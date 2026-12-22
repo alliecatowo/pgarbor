@@ -213,6 +213,10 @@ pub struct Constraint {
     /// `conexclop`: the operators of an exclusion constraint, parallel to the index key columns.
     #[serde(default)]
     pub exclusion_ops: Vec<Oid>,
+    /// The constraint came from a partitioned parent and was detached with its partition: it keeps
+    /// `connoinherit` false.
+    #[serde(default)]
+    pub detached: bool,
     /// `connoinherit` (CHECK ... NO INHERIT).
     #[serde(default)]
     pub no_inherit: bool,

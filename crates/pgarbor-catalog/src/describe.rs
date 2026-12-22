@@ -74,7 +74,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             if !type_exists(env, addr.oid) {
                 return Ok(None);
             }
-            Ok(Some(format!("type {}", format_type(env, addr.oid, -1)?)))
+            Ok(Some(format!("type {}", pgarbor_types::names::display_name(env, addr.oid))))
         }
         ObjClass::Namespace => Ok(snap.namespace(addr.oid).map(|n| format!("schema {}", n.name))),
         ObjClass::Constraint => constraint_description(env, addr.oid),

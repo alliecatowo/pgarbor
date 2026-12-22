@@ -150,7 +150,7 @@ fn funcname_signature(env: &CatalogEnv, name: &str, arg_types: &[Oid]) -> Result
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format_type(env, *t, -1)?);
+        s.push_str(&pgarbor_types::names::display_name(env, *t));
     }
     s.push(')');
     Ok(s)
@@ -349,7 +349,7 @@ impl<'a> CatalogTxn<'a> {
                     } else {
                         return Err(invalid_definition(format!(
                             "function result type must be {} because of OUT parameters",
-                            format_type(&env, req, -1)?
+                            pgarbor_types::names::display_name(&env, req)
                         )));
                     }
                 }

@@ -90,6 +90,12 @@ pub(super) const DROP_DOMAIN_KEY: &str = "drop domain";
 
 /// Bind one statement (module docs).
 pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutput> {
+    bind_statement_keeping(stmt, ctx, &mut Vec::new())
+}
+
+/// [`bind_statement`] that leaves in `lost` the notices raised before binding failed: PG has already sent
+/// them when it reports the error.
+pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut Vec<PgError>) -> Result<BindOutput> {
     let mut b = Binder::new(ctx, &stmt.source);
     b.identity_groups = stmt.identity_groups.iter().cloned().collect();
     b.fk_set_groups = stmt.fk_set_groups.clone();
@@ -134,8 +140,14 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
-    let levels = super::rule_rewrite::bind_levels(&mut b, bind)?;
-    let mut statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    let rewritten = super::rule_rewrite::bind_levels(&mut b, bind).and_then(|levels| super::rule_rewrite::rewrite(&mut b, levels));
+    let mut statement = match rewritten {
+        Ok(statement) => statement,
+        Err(error) => {
+            lost.append(&mut b.notices);
+            return Err(error);
+        }
+    };
     if crate::parser::is_foreign_table_text(&stmt.text, "ALTER") {
         super::ddl_alter::require_foreign_table(b.env, &mut statement)?;
     }

@@ -1,7 +1,7 @@
 //! Recursive-descent PL/pgSQL parser (PG `pl_gram.y`). Produces [`PlFunction`]; SQL fragments are kept
 //! as text. Errors carry the BYTE offset of the offending token in the body ([`PlParseError::offset`]);
 //! the caller turns it into a statement position.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_common::{PgError, SqlState};
 
@@ -39,7 +39,8 @@ struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     /// Cursor names declared in the enclosing blocks (for FOR-over-cursor detection).
-    cursors: Vec<HashSet<String>>,
+    /// Each with whether it takes arguments.
+    cursors: Vec<HashMap<String, bool>>,
     /// Enclosing blocks and loops, innermost last: (label, is_loop). For EXIT / CONTINUE validation.
     scopes: Vec<(Option<String>, bool)>,
 }
@@ -207,7 +208,7 @@ impl<'a> Parser<'a> {
     fn parse_block(&mut self, label: Option<String>, top: bool) -> PResult<PlBlock> {
         let line = self.line();
         let mut decls = Vec::new();
-        self.cursors.push(HashSet::new());
+        self.cursors.push(HashMap::new());
         if self.at_word("declare") {
             self.pos += 1;
             self.parse_decls(&mut decls)?;
@@ -339,7 +340,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let query = self.read_until_semi("missing SQL statement")?;
                 if let Some(s) = self.cursors.last_mut() {
-                    s.insert(name.clone());
+                    s.insert(name.clone(), !args.is_empty());
                 }
                 decls.push(PlDecl::Cursor { name, scroll, args, query, line });
                 continue;
@@ -363,7 +364,9 @@ impl<'a> Parser<'a> {
                 }
             }
             let mut not_null = false;
+            let mut not_off = 0;
             if self.at_word("not") {
+                not_off = self.peek().map_or(0, |t| t.start);
                 self.pos += 1;
                 self.expect_word("null")?;
                 not_null = true;
@@ -378,10 +381,10 @@ impl<'a> Parser<'a> {
             if not_null && default.is_none() {
                 return Err(perr(
                     PgError::new(
-                        SqlState::SYNTAX_ERROR,
+                        SqlState::NULL_VALUE_NOT_ALLOWED,
                         format!("variable \"{name}\" must have a default value, since it's declared NOT NULL"),
                     ),
-                    Some(ty_off),
+                    Some(not_off),
                 ));
             }
             decls.push(PlDecl::Var { name, constant, ty, collate, not_null, default, line, offset: t.start });
@@ -609,9 +612,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let is_continue = t.text == "continue";
                 let mut label = None;
+                let mut label_off = t.start;
                 if let Some(l) = self.peek().cloned() {
                     if l.is_ident() && !l.is_word("when") {
                         self.pos += 1;
+                        label_off = l.start;
                         label = Some(l.text);
                     }
                 }
@@ -624,20 +629,21 @@ impl<'a> Parser<'a> {
                                     SqlState::SYNTAX_ERROR,
                                     format!("there is no label \"{l}\" attached to any block or loop enclosing this statement"),
                                 ),
-                                Some(t.start),
+                                Some(label_off),
                             ))
                         }
                         Some((_, false)) if is_continue => {
                             return Err(perr(
                                 PgError::new(SqlState::SYNTAX_ERROR, format!("block label \"{l}\" cannot be used in CONTINUE")),
-                                Some(t.start),
+                                Some(label_off),
                             ))
                         }
                         Some(_) => {}
                     },
                     None if !self.scopes.iter().any(|(_, is_loop)| *is_loop) => {
+                        let exception = if is_continue { "" } else { ", unless it has a label" };
                         return Err(perr(
-                            PgError::new(SqlState::SYNTAX_ERROR, format!("{word} cannot be used outside a loop, unless it has a label")),
+                            PgError::new(SqlState::SYNTAX_ERROR, format!("{word} cannot be used outside a loop{exception}")),
                             Some(t.start),
                         ))
                     }
@@ -794,7 +800,9 @@ impl<'a> Parser<'a> {
 
     /// `name[.name]*[subscripts]*`.
     fn read_target(&mut self) -> PResult<PlTarget> {
-        let first = self.next().filter(|t| t.is_ident()).ok_or_else(|| self.syntax_here())?;
+        // Refused before it is consumed, so the error names it.
+        let first = self.peek().filter(|t| t.is_ident()).cloned().ok_or_else(|| self.syntax_here())?;
+        self.pos += 1;
         let mut name = vec![first.text.clone()];
         let mut end = first.end;
         let mut subscripts = Vec::new();
@@ -1047,7 +1055,7 @@ impl<'a> Parser<'a> {
         }
         // FOR r IN cursor_name [(args)] LOOP
         if let Some(c) = self.peek().cloned() {
-            let is_cursor = c.is_ident() && self.cursors.iter().any(|s| s.contains(&c.text));
+            let is_cursor = c.is_ident() && self.cursors.iter().any(|s| s.contains_key(&c.text));
             let follows = self.peek_at(1).is_some_and(|n| n.is_word("loop") || n.is_op("("));
             if is_cursor && follows {
                 self.pos += 1;
@@ -1108,6 +1116,9 @@ impl<'a> Parser<'a> {
             let var = targets[0].name.join(".");
             return Ok(PlStmt { kind: PlStmtKind::ForInt { label, var, reverse, lower, upper, step, body }, line, offset: 0 });
         }
+        if reverse && self.at_word("loop") {
+            self.read_expr(&["loop"], "LOOP")?;
+        }
         if reverse {
             return Err(self.nopos(PgError::new(SqlState::SYNTAX_ERROR, "cannot specify REVERSE in query FOR loop")));
         }
@@ -1119,19 +1130,20 @@ impl<'a> Parser<'a> {
 
     fn parse_return(&mut self) -> PResult<PlStmt> {
         let line = self.line();
+        let offset = self.peek().map_or(0, |t| t.start);
         self.pos += 1;
         if self.at_op(";") {
             self.pos += 1;
-            return Ok(PlStmt { kind: PlStmtKind::Return { expr: None }, line, offset: 0 });
+            return Ok(PlStmt { kind: PlStmtKind::Return { expr: None }, line, offset });
         }
         if self.at_word("next") {
             self.pos += 1;
             if self.at_op(";") {
                 self.pos += 1;
-                return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: None }, line, offset: 0 });
+                return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: None }, line, offset });
             }
             let e = self.read_expr(&[";"], ";")?.0;
-            return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: Some(e) }, line, offset: 0 });
+            return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: Some(e) }, line, offset });
         }
         if self.at_word("query") {
             self.pos += 1;
@@ -1149,10 +1161,10 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Execute { query, using } }, line, offset: 0 });
+                return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Execute { query, using } }, line, offset });
             }
             let q = self.read_until_semi("missing SQL statement")?;
-            return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Static(q) }, line, offset: 0 });
+            return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Static(q) }, line, offset });
         }
         let e = self.read_expr(&[";"], ";")?.0;
         Ok(PlStmt { kind: PlStmtKind::Return { expr: Some(e) }, line, offset: 0 })
@@ -1285,6 +1297,7 @@ impl<'a> Parser<'a> {
 
     fn parse_getdiag(&mut self) -> PResult<PlStmt> {
         let line = self.line();
+        let statement_start = self.peek().map_or(0, |t| t.start);
         self.pos += 1;
         let mut stacked = false;
         if self.at_word("current") {
@@ -1325,7 +1338,7 @@ impl<'a> Parser<'a> {
                         SqlState::SYNTAX_ERROR,
                         format!("diagnostics item {} is not allowed in GET STACKED DIAGNOSTICS", it.text.to_uppercase()),
                     ),
-                    Some(it.start),
+                    Some(statement_start),
                 ));
             }
             if !stacked && stacked_only {
@@ -1334,7 +1347,7 @@ impl<'a> Parser<'a> {
                         SqlState::SYNTAX_ERROR,
                         format!("diagnostics item {} is not allowed in GET CURRENT DIAGNOSTICS", it.text.to_uppercase()),
                     ),
-                    Some(it.start),
+                    Some(statement_start),
                 ));
             }
             items.push((target, item));
@@ -1387,6 +1400,17 @@ impl<'a> Parser<'a> {
         }
         if scroll.is_some() {
             return Err(self.msg_here("syntax error, expected \"FOR\""));
+        }
+        // Without FOR the cursor must be declared with its query, and its arguments must match.
+        let declared = self.cursors.iter().rev().find_map(|s| s.get(&c.text).copied());
+        let Some(has_args) = declared else {
+            return Err(self.msg_here("syntax error, expected \"FOR\""));
+        };
+        if has_args != self.at_op("(") {
+            let what = if has_args { "has arguments" } else { "has no arguments" };
+            let message = format!("cursor \"{}\" {what}", c.text);
+            let at = self.peek().map_or(c.start, |t| t.start);
+            return Err(perr(PgError::new(SqlState::SYNTAX_ERROR, message), Some(at)));
         }
         let mut args = None;
         if self.at_op("(") {

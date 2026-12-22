@@ -182,10 +182,24 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::IsNotUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", true, ec),
         Expr::IsDistinctFrom(l, r) => {
             let op_pos = binary_op_pos(b.src, l);
+            // PG `transformAExprDistinct`: against a bare NULL this is a scalar NULL test.
+            if is_null_literal(r) {
+                return expr_ops::bind_scalar_null_test(b, l, false, ec);
+            }
+            if is_null_literal(l) {
+                return expr_ops::bind_scalar_null_test(b, r, false, ec);
+            }
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
         Expr::IsNotDistinctFrom(l, r) => {
             let op_pos = binary_op_pos(b.src, l);
+            // PG `transformAExprDistinct`: against a bare NULL this is a scalar NULL test.
+            if is_null_literal(r) {
+                return expr_ops::bind_scalar_null_test(b, l, true, ec);
+            }
+            if is_null_literal(l) {
+                return expr_ops::bind_scalar_null_test(b, r, true, ec);
+            }
             expr_ops::bind_distinct_from(b, l, r, true, op_pos, ec)
         }
         Expr::InList { expr, list, negated } => {

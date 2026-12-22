@@ -1328,6 +1328,7 @@ fn check_srf_placement(b: &mut Binder, retset: bool, ec: ExprCtx, pos: Option<u3
     if !retset {
         return Ok(());
     }
+    b.last_srf_pos = pos;
     if b.agg_depth > 0 {
         return Err(diag::with_position(
             PgError::new(

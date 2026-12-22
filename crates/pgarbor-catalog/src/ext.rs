@@ -1444,8 +1444,8 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some((fam, row)) => Some(format!(
                 "operator {} ({}, {}) of {}: {}",
                 row.strategy,
-                format_type(env, row.lefttype, -1)?,
-                format_type(env, row.righttype, -1)?,
+                pgarbor_types::names::display_name(env, row.lefttype),
+                pgarbor_types::names::display_name(env, row.righttype),
                 env.opfamily_description(fam).unwrap_or_default(),
                 env.format_operator(row.operator).unwrap_or_default()
             )),
@@ -1459,8 +1459,8 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
                 Some(format!(
                     "function {} ({}, {}) of {}: {}",
                     row.procnum,
-                    format_type(env, row.lefttype, -1)?,
-                    format_type(env, row.righttype, -1)?,
+                    pgarbor_types::names::display_name(env, row.lefttype),
+                    pgarbor_types::names::display_name(env, row.righttype),
                     env.opfamily_description(fam).unwrap_or_default(),
                     proc
                 ))
@@ -1473,7 +1473,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
-            Some(c) => Some(format!("cast from {} to {}", format_type(env, c.source, -1)?, format_type(env, c.target, -1)?)),
+            Some(c) => Some(format!("cast from {} to {}", pgarbor_types::names::display_name(env, c.source), pgarbor_types::names::display_name(env, c.target))),
             None => None,
         },
         ObjClass::Extension => match env.snapshot().user_extension(oid) {
@@ -1496,7 +1496,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
                 "transform for {} language {}",
-                format_type(env, t.type_oid, -1)?,
+                pgarbor_types::names::display_name(env, t.type_oid),
                 env.snapshot().language(t.language).map(|l| l.name).unwrap_or_default()
             )),
             None => None,
