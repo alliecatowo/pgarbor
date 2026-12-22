@@ -302,6 +302,19 @@ pub fn coerce_execute_args(
     args: Vec<BoundExpr>,
     param_types: &[TypeId],
 ) -> Result<Vec<BoundExpr>> {
+    coerce_execute_args_at(ctx, src, name, args, param_types, &[])
+}
+
+/// [`coerce_execute_args`] with the source position of each argument (`positions[i]`, when known): a
+/// coercion error such as 22P02 for `EXECUTE q('abc')` points at the argument's text, as PG does.
+pub fn coerce_execute_args_at(
+    ctx: &BindContext,
+    src: &crate::source::SourceMap,
+    name: &str,
+    args: Vec<BoundExpr>,
+    param_types: &[TypeId],
+    positions: &[Option<u32>],
+) -> Result<Vec<BoundExpr>> {
     if args.len() != param_types.len() {
         return Err(PgError::new(
             SqlState::SYNTAX_ERROR,
@@ -314,7 +327,14 @@ pub fn coerce_execute_args(
     for (i, (arg, target)) in args.into_iter().zip(param_types.iter().copied()).enumerate() {
         let given = arg.ty;
         let bound_arg = BoundArg::new(arg, None);
-        match coerce::try_coerce(&mut b, &bound_arg, target, CastContext::Assignment, CoercionForm::Implicit)? {
+        let coerced = coerce::try_coerce(&mut b, &bound_arg, target, CastContext::Assignment, CoercionForm::Implicit)
+            .map_err(|mut err| {
+                if err.position.is_none() {
+                    err.position = positions.get(i).copied().flatten();
+                }
+                err
+            })?;
+        match coerced {
             Some(coerced) => out.push(coerced),
             None => {
                 let msg = format!(
@@ -652,6 +672,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         Some(m) => lock_mode_of(m),
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
+    let mut descendants: Vec<Oid> = Vec::new();
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -683,11 +704,22 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         }
         let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
         match rel.kind {
-            RelKind::Table | RelKind::PartitionedTable | RelKind::View => tables.push(rel.oid),
+            RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
+                tables.push(rel.oid);
+                if !target.only {
+                    let mut pending = env.snapshot().inheritance_children(rel.oid);
+                    while let Some(child) = pending.pop() {
+                        if !descendants.contains(&child) {
+                            descendants.push(child);
+                            pending.extend(env.snapshot().inheritance_children(child));
+                        }
+                    }
+                }
+            }
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, descendants, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------

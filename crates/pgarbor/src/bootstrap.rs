@@ -180,7 +180,7 @@ fn build_session(
     let notices = apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
-    Ok(Session {
+    let mut session = Session {
         db: db.clone(),
         handle,
         opts,
@@ -201,7 +201,10 @@ fn build_session(
         closed: false,
         copy_channel: None,
         deferred: Default::default(),
-    })
+    };
+    // Temporary objects a dead process left under this backend id.
+    session.remove_temp_objects()?;
+    Ok(session)
 }
 
 /// A `role` given by startup options or stored settings takes effect like `SET ROLE`; one the login

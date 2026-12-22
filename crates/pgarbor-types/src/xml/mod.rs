@@ -2,11 +2,15 @@
 //!
 //! An xml value is its text (`Datum::Text`): input only checks well-formedness, so the text is kept
 //! as written. [`output`] drops a redundant XML declaration like `xml_out` does.
+pub(crate) mod funcs;
 pub mod parser;
 pub mod serialize;
 pub mod xpath;
+pub use funcs::table;
 
-use crate::context::IoCtx;
+use crate::context::{DateStyle, IoConfig, IoCtx};
+use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
+use crate::{oids, registry};
 use crate::datum::{Datum, TypeId};
 use parser::{Doc, Kind, Options};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -336,6 +340,59 @@ pub fn root(value: &str, version: Option<&str>, standalone: Standalone) -> Strin
     let mut out = String::new();
     print_decl(&mut out, version, standalone);
     out.push_str(&value[decl.len..]);
+    out
+}
+
+/// PG `map_sql_value_to_xml_value`: a non-null SQL value as XML character data. With `escape`, the
+/// characters XML reserves are escaped unless the value is itself xml.
+pub fn sql_value(ctx: &IoCtx, ty: TypeId, d: &Datum, escape: bool) -> Result<String> {
+    let base = registry::base_type_and_typmod(ctx.env, ty.oid, -1).0;
+    if let Datum::Array(array) = d {
+        let mut out = String::new();
+        for item in &array.items {
+            if !item.is_null() {
+                let value = sql_value(ctx, TypeId::of(array.elem), item, true)?;
+                out.push_str(&format!("<element>{value}</element>"));
+            }
+        }
+        return Ok(out);
+    }
+    let out = match d {
+        Datum::Bool(b) => b.to_string(),
+        Datum::Bytea(bytes) if ctx.config.xml_binary_hex => bytes.iter().map(|b| format!("{b:02X}")).collect(),
+        Datum::Bytea(bytes) => crate::bytea::base64_encode(bytes),
+        Datum::Date(v) if *v == DATE_INFINITY || *v == DATE_NEG_INFINITY => return Err(infinite("date")),
+        Datum::Timestamp(v) | Datum::TimestampTz(v) if *v == TIMESTAMP_INFINITY || *v == TIMESTAMP_NEG_INFINITY => {
+            return Err(infinite("timestamp"))
+        }
+        Datum::Date(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => {
+            let config = IoConfig { date_style: DateStyle::Iso, ..ctx.config.clone() };
+            let iso = IoCtx { env: ctx.env, config: &config, now: ctx.now };
+            xsd_datetime(&crate::io::output(&iso, ty, d)?, matches!(d, Datum::TimestampTz(_)))
+        }
+        _ => crate::io::output(ctx, ty, d)?,
+    };
+    Ok(if escape && base != oids::XML { escape_text(&out) } else { out })
+}
+
+fn infinite(what: &str) -> PgError {
+    PgError::new(SqlState(*b"22008"), format!("{what} out of range"))
+        .with_detail(format!("XML does not support infinite {what} values."))
+}
+
+/// ISO output in XML Schema form: `T` between date and time, a two-part zone offset.
+fn xsd_datetime(iso: &str, zoned: bool) -> String {
+    let mut out = iso.to_string();
+    if out.as_bytes().get(10..12).is_some_and(|b| b[0] == b' ' && b[1].is_ascii_digit()) {
+        out.replace_range(10..11, "T");
+    }
+    if zoned {
+        let era = if out.ends_with(" BC") { out.split_off(out.len() - 3) } else { String::new() };
+        if out.len() > 3 && matches!(out.as_bytes()[out.len() - 3], b'+' | b'-') {
+            out.push_str(":00");
+        }
+        out.push_str(&era);
+    }
     out
 }
 

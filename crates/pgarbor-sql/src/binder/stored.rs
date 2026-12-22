@@ -324,6 +324,21 @@ pub fn bind_ddl_column_default(
     bind_ddl_expr_impl(b, e, ec, Some(target), table, columns_ref, column_names, strip_pos, Some(column))
 }
 
+/// [`bind_ddl_expr`] for ALTER TABLE generation expressions (`ADD COLUMN .. GENERATED ALWAYS AS`,
+/// `SET EXPRESSION AS`): PG cooks them with a parse state that has no source text, so every error
+/// raised while binding carries no cursor position.
+pub fn bind_alter_generated_expr(
+    b: &mut Binder,
+    e: &sqlparser::ast::Expr,
+    ec: ExprCtx,
+    target: Option<TypeId>,
+    table: Option<Oid>,
+    columns_ref: &mut Vec<i16>,
+    column_names: &dyn Fn(i16) -> Option<String>,
+) -> Result<(BoundExpr, StoredExpr)> {
+    bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, true, None)
+}
+
 /// [`bind_ddl_expr`] for CREATE TABLE column clauses and CREATE DOMAIN DEFAULT: both are cooked with
 /// the query string (`AddRelationNewConstraints`, `cookDefault`), so DEFAULT errors keep their cursor position.
 pub fn bind_ddl_expr_with_source(
@@ -421,6 +436,25 @@ fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExp
 
 fn internal_stored(e: PgError) -> PgError {
     PgError::internal("could not bind stored expression").with_detail(e.message)
+}
+
+/// The text of a domain CHECK, whose one column is the value being checked: PostgreSQL writes it as the
+/// keyword `VALUE`, unquoted, which folds back to the `value` scope column when the text is bound again.
+pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<String> {
+    struct DomainValue;
+    impl ColumnNamer for DomainValue {
+        fn column(&self, col: &ColumnRef) -> Option<String> {
+            (col.levels_up == 0 && col.rt_index == 1 && col.attnum == 1).then(|| "VALUE".to_string())
+        }
+        fn input_ref(&self, _index: u32) -> Option<String> {
+            None
+        }
+        fn outer_ref(&self, _outer: &OuterRef) -> Option<String> {
+            None
+        }
+    }
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
+    deparse_expr(&ctx, bound)
 }
 
 /// Renders `Column{levels_up 0, rt 1, attnum}` as the quoted name the caller provides. Anything else

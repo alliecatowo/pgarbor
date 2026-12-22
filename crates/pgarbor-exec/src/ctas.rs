@@ -59,6 +59,7 @@ const INTERRUPT_EVERY: u64 = 1024;
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
+    crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
     if bound.with_data && plan.is_none() {
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
@@ -160,7 +161,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     for n in &bound.notices {
         cx.notice(n.clone());
     }
-    with_restricted_search_path(cx, owner, |cx| {
+    with_restricted_search_path(cx, owner, true, |cx| {
         let plan = {
             let pctx = PlanContext {
                 env: &cx.se.env,
@@ -195,17 +196,25 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     })
 }
 
-/// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations. Stored
-/// expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
-fn with_restricted_search_path<T>(
+/// Run `f` with search_path `pg_catalog, pg_temp` (PG `RestrictSearchPath`), as PG does for
+/// maintenance operations and index builds. `security_restricted` also marks the statement as a
+/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view and
+/// table-population maintenance; index builds only restrict the path). Stored expression text keeps
+/// binding with the caller's env (`SessionEnv::stored_env`).
+pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
+    security_restricted: bool,
     f: impl FnOnce(&mut ExecContext) -> Result<T>,
 ) -> Result<T> {
     const RESTRICTED: &str = "pg_catalog, pg_temp";
     let caller = cx.se.env.clone();
     let path = SearchPath::parse(RESTRICTED)?;
-    let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
+    let mut restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?;
+    if let Some(temp) = caller.path().temp_namespace {
+        restricted = restricted.with_temp_namespace(temp, &path)?;
+    }
+    let restricted = restricted
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
         .with_check_function_bodies(caller.check_function_bodies())
@@ -223,7 +232,8 @@ fn with_restricted_search_path<T>(
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
     cx.se.env = restricted;
     cx.stmt.tables.borrow_mut().clear();
-    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, true);
+    let now_restricted = security_restricted || cx.stmt.security_restricted;
+    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, now_restricted);
     let guard = RestrictedPath { cx, caller, outer_stored, outer_restricted };
     f(&mut *guard.cx)
 }

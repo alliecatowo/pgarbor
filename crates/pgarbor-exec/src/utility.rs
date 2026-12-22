@@ -18,7 +18,7 @@
 //!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
 //!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
-use pgarbor_catalog::model::{acl_mode, IndexMethod, RelKind};
+use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, RelKind};
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -61,8 +61,40 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
+        lock_view_sources(cx, oid, core_mode, policy)?;
+    }
+    for &oid in &l.descendants {
+        let Some(name) = cx.se.env.snapshot().relation(oid).map(|r| r.name.clone()) else { continue };
+        cx.check_interrupts()?;
+        if !cx.txn.lock_relation(oid, core_mode, policy)? {
+            return Err(error::relation_lock_not_available(&name));
+        }
     }
     Ok(ExecResult::command("LOCK TABLE"))
+}
+
+/// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
+fn lock_view_sources(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snap = env.snapshot();
+    let mut pending = vec![root];
+    let mut seen = vec![root];
+    while let Some(oid) = pending.pop() {
+        let Some(view) = snap.relation(oid).and_then(|r| r.view.as_ref()) else { continue };
+        for dep in &view.query.depends_on {
+            let Some(rel) = snap.relation(dep.oid).filter(|_| dep.class == ObjClass::Relation) else { continue };
+            if !lockable_kind(&rel.kind) || seen.contains(&rel.oid) {
+                continue;
+            }
+            seen.push(rel.oid);
+            pending.push(rel.oid);
+            cx.check_interrupts()?;
+            if !cx.txn.lock_relation(rel.oid, mode, policy)? {
+                return Err(error::relation_lock_not_available(&rel.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `DO` (PG `ExecuteDoStmt`): run the block with the PL/pgSQL interpreter. Transaction control is
@@ -162,14 +194,24 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
 }
 
-pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
+pub fn exec_maintenance(
+    cx: &mut ExecContext,
+    kind: MaintenanceKind,
+    targets: &[Oid],
+) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Cluster => cluster(cx, targets),
+        MaintenanceKind::Cluster => {
+            for &oid in targets {
+                crate::rel_locks::lock_relation(cx, oid, CoreLockMode::AccessExclusive)?;
+            }
+            cluster(cx, targets)
+        }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => reindex(cx, targets),
+        MaintenanceKind::Reindex => reindex(cx, targets, false),
+        MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
     }
 }
 
@@ -437,7 +479,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap.
-fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     let mut rt = Runtime::default();
@@ -450,6 +492,20 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
         for &index_oid in &item.indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
+            if concurrently && !idx.exclusion.is_empty() {
+                if targets.contains(&index_oid) {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "concurrent index creation for exclusion constraints is not supported",
+                    ));
+                }
+                let message = format!(
+                    "cannot reindex exclusion constraint index \"{}.{}\" concurrently, skipping",
+                    td.schema, idx.name
+                );
+                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
+                continue;
+            }
             rowstore::delete_relation_data(&mut ex, index_oid)?;
             index_maint::build_index(&mut ex, &td, idx)?;
         }
@@ -552,7 +608,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        let stmt = BoundLock { tables: vec![999_999], mode: LockMode::AccessShare, nowait: false };
+        let stmt = BoundLock { tables: vec![999_999], descendants: Vec::new(), mode: LockMode::AccessShare, nowait: false };
         assert!(exec_lock(&mut cx, &stmt).is_err());
     }
 
@@ -566,7 +622,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // pg_class is OID 1259 and readable by everyone.
-        let stmt = BoundLock { tables: vec![1259], mode: LockMode::AccessShare, nowait: true };
+        let stmt = BoundLock { tables: vec![1259], descendants: Vec::new(), mode: LockMode::AccessShare, nowait: true };
         assert_eq!(exec_lock(&mut cx, &stmt).unwrap().tag(), "LOCK TABLE");
     }
 

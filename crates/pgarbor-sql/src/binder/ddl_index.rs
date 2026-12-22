@@ -45,7 +45,7 @@ use sqlparser::ast::{
     BinaryOperator, CreateIndex, Expr, Ident, IndexColumn, IndexOption, IndexType, ObjectName, ObjectNamePart,
     OrderByExpr, OrderBySort, Value, ValueWithSpan,
 };
-use sqlparser::tokenizer::{Location, Span};
+use sqlparser::tokenizer::{Span, Token};
 
 use super::context::{Binder, ExprCtx};
 use super::stored;
@@ -152,9 +152,19 @@ fn index_name(b: &mut Binder, n: &ObjectName) -> Result<String> {
 
 /// Position of the `.` that follows identifier `id` (written without spaces, as PG reports it).
 pub(super) fn dot_position(b: &Binder, id: &Ident) -> Option<u32> {
+    // The identifier span ends just past its last character; the first significant token after it
+    // is the dot (blanks and comments may sit between the two), and PG reports that token's position.
     let end = id.span.end;
-    let at_dot = Location { line: end.line, column: end.column + 1 };
-    b.pos_span(Span::new(at_dot, at_dot))
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let toks = sqlparser::tokenizer::Tokenizer::new(&dialect, b.src.text()).tokenize_with_location().ok()?;
+    let dot = toks.iter().find(|t| {
+        (t.span.start.line, t.span.start.column) >= (end.line, end.column)
+            && !matches!(t.token, Token::Whitespace(_))
+    })?;
+    if dot.token != Token::Period {
+        return None;
+    }
+    b.pos_span(Span::new(dot.span.start, dot.span.start))
 }
 
 /// Table of the index: 42P01 via the catalog, cross-database names, system catalogs, kind check.
@@ -213,6 +223,10 @@ fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> 
 }
 
 /// One key column (module docs): a bare column name or an expression, with opclass, COLLATE and order.
+pub(crate) fn resolve_table_opclass(b: &mut Binder, n: &ObjectName, key_type: Oid, method: IndexMethod) -> Result<Oid> {
+    resolve_opclass(b, n, Some(key_type), method)
+}
+
 fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMethod) -> Result<IndexKeySpec> {
     let (descending, nulls_first) = sort_options(b, &ic.column)?;
     let (base, collation) = match &ic.column.expr {

@@ -161,7 +161,11 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            values.push(self.decode_param(*ty, bytes.as_deref(), format)?);
+            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|error| {
+                let text = bytes.as_deref().filter(|_| format == FormatCode::Text);
+                self.parameter_context(error, portal, index, text)
+            })?;
+            values.push(value);
         }
         if let Some(columns) = ps.columns.as_ref() {
             check_result_formats(result_formats.len(), columns.len())?;
@@ -173,6 +177,25 @@ impl Session {
             ParamValues { types: param_types, values },
             result_formats.to_vec(),
         )
+    }
+
+    /// PG `bind_param_error_callback`: name the parameter whose value was rejected. A text value is
+    /// shown cut to `log_parameter_max_length_on_error` bytes (default 0: only "..."; -1: in full).
+    fn parameter_context(&self, error: PgError, portal: &str, index: usize, text: Option<&[u8]>) -> PgError {
+        let subject = if portal.is_empty() { "unnamed portal".to_string() } else { format!("portal \"{portal}\"") };
+        let number = index + 1;
+        let line = match text.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+            Some(value) => {
+                let limit = self
+                    .guc
+                    .show("log_parameter_max_length_on_error")
+                    .ok()
+                    .and_then(|v| v.trim_end_matches('B').parse::<i64>().ok());
+                format!("{subject} parameter ${number} = {}", quoted_parameter(value, limit))
+            }
+            None => format!("{subject} parameter ${number}"),
+        };
+        error.with_context_line(line)
     }
 
     /// Parse message.
@@ -272,6 +295,18 @@ impl Session {
     pub fn in_error_state(&self) -> bool {
         self.error_since_sync
     }
+}
+
+/// `appendStringInfoStringQuoted`: single quotes doubled, "..." after a value cut at `limit` bytes.
+/// `None` or a negative limit keeps the whole value.
+fn quoted_parameter(value: &str, limit: Option<i64>) -> String {
+    let limit = limit.and_then(|l| usize::try_from(l).ok()).unwrap_or(value.len());
+    let mut end = limit.min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let ellipsis = if end < value.len() { "..." } else { "" };
+    format!("'{}{ellipsis}'", value[..end].replace('\'', "''"))
 }
 
 #[cfg(test)]

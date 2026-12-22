@@ -656,6 +656,31 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             };
             Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
+        ExtStmt::DependsOnExtension { object, no, extension } => {
+            let (target, tag) = match object {
+                ObjectRef::Trigger { name, table } => {
+                    (ExtObjRef::Trigger { name: b.ident(name), table: qname(b, table)? }, "ALTER TRIGGER")
+                }
+                ObjectRef::Routine { keyword, name, args } => {
+                    let tag = match keyword.to_ascii_uppercase().as_str() {
+                        "PROCEDURE" => "ALTER PROCEDURE",
+                        "ROUTINE" => "ALTER ROUTINE",
+                        _ => "ALTER FUNCTION",
+                    };
+                    (ExtObjRef::Routine { keyword: keyword.clone(), func: func_ref(b, name, args)? }, tag)
+                }
+                ObjectRef::Relation { keyword, name } => {
+                    let tag = match keyword.to_ascii_uppercase().as_str() {
+                        "INDEX" => "ALTER INDEX",
+                        "MATERIALIZED VIEW" => "ALTER MATERIALIZED VIEW",
+                        _ => return Err(PgError::unimplemented("SQL-EXT-01", "DEPENDS ON EXTENSION for this object kind")),
+                    };
+                    (ExtObjRef::Relation { keyword: keyword.clone(), name: qname(b, name)? }, tag)
+                }
+                _ => return Err(PgError::unimplemented("SQL-EXT-01", "DEPENDS ON EXTENSION for this object kind")),
+            };
+            Ok(ext(ExtDdl::DependsOnExtension { object: target, no: *no, extension: b.ident(extension), tag }))
+        }
         ExtStmt::DropExtension { if_exists, names, cascade } => {
             let names = names.iter().map(|n| b.ident(n)).collect();
             Ok(ext(ExtDdl::DropExtensions { if_exists: *if_exists, names, cascade: *cascade }))

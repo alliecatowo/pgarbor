@@ -372,7 +372,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     let Some(rel) = snap.relation(oid) else { return Ok(()) };
     let wait = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
-    if !cx.txn.lock_relation(oid, LockMode::ShareUpdateExclusive, wait)? {
+    // VACUUM FULL rewrites the table (PG `vacuum_rel`); everything else runs alongside readers and writers.
+    let mode = if v.vacuum && v.full { LockMode::AccessExclusive } else { LockMode::ShareUpdateExclusive };
+    if !cx.txn.lock_relation(oid, mode, wait)? {
         let verb = if v.vacuum { "vacuum" } else { "analyze" };
         if v.skip_locked {
             let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);

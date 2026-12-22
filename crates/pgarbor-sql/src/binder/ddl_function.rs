@@ -899,8 +899,8 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         check_plpgsql_compile(src, text, &names)?;
     // The real parser has the last word (EXIT / CONTINUE label rules and whatever the scans above miss).
     let parsed = crate::plpgsql::parse_body(text);
-    if let Ok(f) = &parsed {
-        check_plpgsql_type_anchors(b, &f.block, &names)?;
+    if let Ok(parsed_fn) = &parsed {
+        check_plpgsql_type_anchors(b, &parsed_fn.block, &names, &f.name)?;
     }
     if let Err(pe) = parsed {
         let mut err = pe.error;
@@ -910,6 +910,10 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         if let Some(off) = pe.offset {
             let idx = text.get(..off.min(text.len())).map_or(0, |s| s.chars().count());
             err.position = src.position(idx);
+        } else {
+            // A compile error without a cursor (PG `plpgsql_error_callback`): CONTEXT names the line.
+            let line = text.get(..pe.near.min(text.len())).map_or(1, |s| s.matches('\n').count() + 1);
+            err = err.with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line {line}", f.name));
         }
         return Err(err);
     }
@@ -1018,12 +1022,12 @@ fn check_plpgsql_compile(src: &BodySource, text: &str, names: &[&str]) -> Result
 /// `table.column%TYPE` anchors of a block's declarations must name an existing column (the compile of
 /// PG's validator resolves them): 42703 `column "c" of relation "t" does not exist`. Anchors whose
 /// first name is a variable or parameter, or that do not name a relation, are left to run time.
-fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, params: &[&str]) -> Result<()> {
+fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, params: &[&str], fname: &str) -> Result<()> {
     use crate::plpgsql::{PlDecl, PlType};
     let mut declared: Vec<&str> = params.to_vec();
     for d in &block.decls {
         match d {
-            PlDecl::Var { name, ty: PlType::VarType { name: path, .. }, .. } => {
+            PlDecl::Var { name, ty: PlType::VarType { name: path, .. }, line, .. } => {
                 if path.len() >= 2 && !declared.contains(&path[0].as_str()) {
                     let (schema, table, column) = match path.as_slice() {
                         [t, c] => (None, t.as_str(), c.as_str()),
@@ -1036,7 +1040,8 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
                                 return Err(PgError::new(
                                     SqlState::UNDEFINED_COLUMN,
                                     format!("column \"{column}\" of relation \"{}\" does not exist", rel.name),
-                                ));
+                                )
+                                .with_context_line(format!("compilation of PL/pgSQL function \"{fname}\" near line {line}")));
                             }
                         }
                     }
@@ -1048,7 +1053,7 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
     }
     for st in &block.body {
         if let crate::plpgsql::PlStmtKind::Block(inner) = &st.kind {
-            check_plpgsql_type_anchors(b, inner, &declared)?;
+            check_plpgsql_type_anchors(b, inner, &declared, fname)?;
         }
     }
     Ok(())
@@ -1313,22 +1318,23 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
     let mut in_exprs: Vec<BoundExpr> = Vec::with_capacity(in_decl.len());
     for (p, decl) in in_decl.iter().enumerate() {
         if resolved.nvariadic > 0 && p + 1 == in_decl.len() {
-            // The VARIADIC parameter takes every trailing argument as one array (PG `ExecEvalArray`
-            // packing in the call): each element is coerced to the element type, then built.
-            let elem = resolved.coerce_to.get(resolved.arg_order.get(p).copied().unwrap_or(usize::MAX)).copied();
-            let elem = elem.ok_or_else(|| PgError::internal("CALL: missing VARIADIC element type"))?;
-            let mut elements: Vec<BoundExpr> = Vec::with_capacity(resolved.nvariadic);
-            for &idx in resolved.arg_order.get(p..).unwrap_or(&[]) {
-                let source = kept.get(idx).ok_or_else(|| PgError::internal("CALL: VARIADIC argument out of range"))?;
-                let ty = resolved.coerce_to.get(idx).copied().unwrap_or(elem);
-                elements.push(coerce_strict(b, source, TypeId::of(ty), CastContext::Implicit, CoercionForm::Implicit)?);
+            // Expanded VARIADIC call: the trailing arguments become the elements of the variadic array,
+            // packed the way a function call packs them (binder `expr_func`).
+            let nvariadic = resolved.nvariadic;
+            let elem = resolved
+                .coerce_to
+                .get(p)
+                .copied()
+                .ok_or_else(|| PgError::internal("CALL: variadic element type missing"))?;
+            let mut elements: Vec<BoundExpr> = Vec::with_capacity(nvariadic);
+            for j in p..p + nvariadic {
+                let arg = kept.get(j).ok_or_else(|| PgError::internal("CALL: variadic argument missing"))?;
+                elements.push(coerce_strict(b, arg, TypeId::of(elem), CastContext::Implicit, CoercionForm::Implicit)?);
             }
             let arr = pgarbor_types::registry::array_type_of(env, elem)
-                .ok_or_else(|| PgError::internal("CALL: no array type for the VARIADIC element type"))?;
-            in_exprs.push(BoundExpr::new(
-                ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: elem, multidims: false })),
-                TypeId::of(arr),
-            ));
+                .ok_or_else(|| PgError::internal("CALL: no array type for the variadic element type"))?;
+            let arr_expr = crate::ir::ArrayExpr { elements, elem_type: elem, multidims: false };
+            in_exprs.push(BoundExpr::new(crate::ir::ExprKind::Array(Box::new(arr_expr)), TypeId::of(arr)));
             continue;
         }
         let idx = resolved.arg_order.get(p).copied().unwrap_or(usize::MAX);

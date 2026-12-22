@@ -30,8 +30,8 @@ pub mod routine;
 
 use crate::diag;
 use crate::extra_stmt::{
-    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ColumnAttrAction, ExtraStatement,
-    MaintenanceOption, MaintenanceTarget, MatViewCmd,
+    AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
+    ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -134,6 +134,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::CreateRole => parse_create_role(&mut cx),
             Known::AlterRole => parse_alter_role(&mut cx),
             Known::AlterDomain => parse_alter_domain(&mut cx),
+            Known::AlterDefaultPrivileges => parse_alter_default_privileges(&mut cx),
             Known::AlterDatabase => parse_alter_database(&mut cx),
             Known::AlterMaterializedView => parse_alter_matview(&mut cx),
             Known::AlterIndex => parse_alter_index(&mut cx),
@@ -149,7 +150,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
-            Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
@@ -167,6 +167,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
 /// Statement kinds this module parses fully.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Known {
+    AlterDefaultPrivileges,
     Refresh,
     Reindex,
     Cluster,
@@ -202,8 +203,6 @@ enum Known {
     AlterTableCluster,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
-    /// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (always 0A000 after parsing).
-    AlterDependsOnExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
     AlterIndexColumn,
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (sqlparser's `ALTER INDEX .. RENAME` has no `IF EXISTS`).
@@ -247,6 +246,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
     (&["ALTER", "DOMAIN"], Known::AlterDomain),
+    (&["ALTER", "DEFAULT", "PRIVILEGES"], Known::AlterDefaultPrivileges),
     (&["ALTER", "DATABASE"], Known::AlterDatabase),
     (&["ALTER", "MATERIALIZED", "VIEW"], Known::AlterMaterializedView),
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
@@ -276,7 +276,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "USER", "MAPPING"], "CREATE USER MAPPING"),
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
-    (&["ALTER", "DEFAULT", "PRIVILEGES"], "ALTER DEFAULT PRIVILEGES"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -455,9 +454,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("INDEX", Some("SET")) if lparen || is(i + 1, "TABLESPACE") => Some(Known::AlterIndex),
         ("INDEX", Some("RESET")) if lparen => Some(Known::AlterIndex),
         ("INDEX", Some("ALTER")) => Some(Known::AlterIndexColumn),
-        ("INDEX", Some("DEPENDS")) | ("INDEX", Some("NO")) if !has_if_exists && (is(i + 1, "ON") || is(i + 1, "DEPENDS")) => {
-            Some(Known::AlterDependsOnExtension)
-        }
         ("INDEX", Some("RENAME")) if has_if_exists && is(i + 1, "TO") => Some(Known::AlterIndexRename),
         ("INDEX", Some("ATTACH")) | ("TABLE", Some("ATTACH" | "DETACH")) if is(i + 1, "PARTITION") => {
             Some(Known::AlterPartitionCmd)
@@ -1424,6 +1420,110 @@ fn language_name(cx: &mut Cx<'_>) -> Result<Ident> {
 }
 
 /// PG `DropOwnedStmt`: `DROP OWNED BY role_list opt_drop_behavior`.
+/// PG `AlterDefaultPrivilegesStmt` (gram.y): `ALTER DEFAULT PRIVILEGES [DefACLOption ...] DefACLAction`.
+/// `DefACLOption` is `FOR {ROLE|USER} role_list` or `IN SCHEMA name_list` (repeatable). `DefACLAction`
+/// is `GRANT privileges ON target TO grantees [WITH GRANT OPTION]` or `REVOKE [GRANT OPTION FOR]
+/// privileges ON target FROM grantees [CASCADE|RESTRICT]`; `privileges` is `ALL [PRIVILEGES]` or a
+/// name list with optional column lists; `target` is `TABLES | FUNCTIONS | ROUTINES | SEQUENCES |
+/// TYPES | SCHEMAS | LARGE OBJECTS`. Singular `TABLE` and any other word are syntax errors.
+fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("DEFAULT")?;
+    cx.expect_word("PRIVILEGES")?;
+    let mut for_roles = Vec::new();
+    let mut schemas = Vec::new();
+    loop {
+        if cx.word("FOR") {
+            if !(cx.word("ROLE") || cx.word("USER")) {
+                return Err(cx.fail_here());
+            }
+            for_roles.extend(cx.comma_list(role_spec)?);
+        } else if cx.word("IN") {
+            cx.expect_word("SCHEMA")?;
+            schemas.extend(cx.comma_list(|c| c.ident())?);
+        } else {
+            break;
+        }
+    }
+    let (is_grant, grant_option_for) = if cx.word("GRANT") {
+        (true, false)
+    } else if cx.word("REVOKE") {
+        let option_for = cx.word("GRANT");
+        if option_for {
+            cx.expect_word("OPTION")?;
+            cx.expect_word("FOR")?;
+        }
+        (false, option_for)
+    } else {
+        return Err(cx.fail_here());
+    };
+    let mut has_column_list = false;
+    let privileges = if cx.word("ALL") {
+        cx.word("PRIVILEGES");
+        None
+    } else {
+        let mut names = Vec::new();
+        loop {
+            names.push(cx.ident()?);
+            if cx.token(&Token::LParen) {
+                has_column_list = true;
+                cx.comma_list(|c| c.ident())?;
+                cx.expect_token(&Token::RParen)?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        Some(names)
+    };
+    cx.expect_word("ON")?;
+    let object = if cx.word("TABLES") {
+        DefaultAclObject::Tables
+    } else if cx.word("FUNCTIONS") || cx.word("ROUTINES") {
+        DefaultAclObject::Functions
+    } else if cx.word("SEQUENCES") {
+        DefaultAclObject::Sequences
+    } else if cx.word("TYPES") {
+        DefaultAclObject::Types
+    } else if cx.word("SCHEMAS") {
+        DefaultAclObject::Schemas
+    } else if cx.word("LARGE") {
+        cx.expect_word("OBJECTS")?;
+        DefaultAclObject::LargeObjects
+    } else {
+        return Err(cx.fail_here());
+    };
+    let grantees;
+    let mut with_grant_option = false;
+    let mut cascade = false;
+    if is_grant {
+        cx.expect_word("TO")?;
+        grantees = cx.comma_list(role_spec)?;
+        if cx.word("WITH") {
+            cx.expect_word("GRANT")?;
+            cx.expect_word("OPTION")?;
+            with_grant_option = true;
+        }
+    } else {
+        cx.expect_word("FROM")?;
+        grantees = cx.comma_list(role_spec)?;
+        cascade = parse_drop_behavior(cx);
+    }
+    cx.finish()?;
+    Ok(ExtraStatement::AlterDefaultPrivileges(AlterDefaultPrivileges {
+        for_roles,
+        schemas,
+        is_grant,
+        grant_option_for,
+        privileges,
+        has_column_list,
+        object,
+        grantees,
+        with_grant_option,
+        cascade,
+    }))
+}
+
 fn parse_drop_owned(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("DROP")?;
     cx.expect_word("OWNED")?;
@@ -2381,21 +2481,6 @@ fn parse_alter_table_options(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AlterTableOptions { if_exists, name, actions })
 }
 
-/// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (gram.y `AlterObjectDependsStmt`; no `IF EXISTS`).
-/// The pg_depend extension marker is not recorded yet, so the statement is 0A000 after parsing.
-fn parse_alter_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("INDEX")?;
-    cx.object_name()?;
-    cx.word("NO");
-    cx.expect_word("DEPENDS")?;
-    cx.expect_word("ON")?;
-    cx.expect_word("EXTENSION")?;
-    cx.ident()?;
-    cx.finish()?;
-    Ok(unsupported("ALTER INDEX ... DEPENDS ON EXTENSION"))
-}
-
 /// `ALTER VIEW [IF EXISTS] name OWNER TO role` (PG `AlterTableStmt` with `OBJECT_VIEW`, `AT_ChangeOwner`).
 fn parse_alter_view_owner(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
@@ -2834,10 +2919,9 @@ mod tests {
             ok("ALTER TABLE IF EXISTS t RESET (fillfactor)"),
             ExtraStatement::AlterTableOptions { if_exists: true, .. }
         ));
-        assert_eq!(
-            ok("ALTER INDEX i NO DEPENDS ON EXTENSION plpgsql"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... DEPENDS ON EXTENSION".to_string() }
-        );
+        // Parsed by `parser_ext`, which runs it.
+        let parsed = crate::parser::parse("ALTER INDEX i NO DEPENDS ON EXTENSION plpgsql").expect("parses");
+        assert!(format!("{parsed:?}").contains("DependsOnExtension"), "{parsed:?}");
         assert!(is_extra("ALTER PROCEDURAL LANGUAGE plpgsql RENAME TO x"));
     }
 
@@ -3075,6 +3159,22 @@ mod tests {
             ok("COMMENT ON FUNCTION f() IS 'x'"),
             ExtraStatement::CommentRoutine { args: Some(ref a), .. } if a.is_empty()
         ));
+    }
+
+    #[test]
+    fn comment_on_constraint_forms() {
+        let ExtraStatement::CommentConstraint { domain, comment, .. } = ok("COMMENT ON CONSTRAINT c ON t IS 'x'")
+        else {
+            panic!("COMMENT ON CONSTRAINT parses");
+        };
+        assert!(!domain);
+        assert_eq!(comment.as_deref(), Some("x"));
+        assert!(matches!(
+            ok("COMMENT ON CONSTRAINT c ON DOMAIN d IS NULL"),
+            ExtraStatement::CommentConstraint { domain: true, comment: None, .. }
+        ));
+        let e = err("COMMENT ON CONSTRAINT c t IS 'x'");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
     }
 
     #[test]
@@ -3334,10 +3434,33 @@ mod tests {
 
     #[test]
     fn unsupported_commands_keep_feature_text() {
-        assert_eq!(
-            ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
-            ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
-        );
+        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+    }
+
+    #[test]
+    fn alter_default_privileges_parses_every_clause() {
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES FOR ROLE a, b IN SCHEMA s GRANT ALL ON TABLES TO r WITH GRANT OPTION"),
+            ExtraStatement::AlterDefaultPrivileges(ref s)
+                if s.is_grant && s.with_grant_option && !s.grant_option_for && s.privileges.is_none()
+                    && s.for_roles.len() == 2 && s.schemas.len() == 1
+                    && s.object == DefaultAclObject::Tables && s.grantees.len() == 1 && !s.cascade
+        ));
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES REVOKE GRANT OPTION FOR SELECT (a), usage ON ROUTINES FROM PUBLIC CASCADE"),
+            ExtraStatement::AlterDefaultPrivileges(ref s)
+                if !s.is_grant && s.grant_option_for && s.has_column_list && s.cascade
+                    && s.object == DefaultAclObject::Functions && s.privileges.as_ref().is_some_and(|p| p.len() == 2)
+                    && s.for_roles.is_empty() && s.schemas.is_empty()
+        ));
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES GRANT SELECT ON LARGE OBJECTS TO PUBLIC"),
+            ExtraStatement::AlterDefaultPrivileges(ref s) if s.object == DefaultAclObject::LargeObjects
+        ));
+        assert!(run("ALTER DEFAULT PRIVILEGES").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLE TO PUBLIC").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM PUBLIC CASCADE RESTRICT").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC CASCADE").is_err());
     }
 
     #[test]

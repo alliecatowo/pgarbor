@@ -470,8 +470,8 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
 /// parameter list in sqlparser 0.63, and `DEFAULT` is not an operator class name (syntax error at it).
 /// For the GiST `tsvector_ops` class the parameter list is validated here like PG's reloption parser
-/// (`parse_one_reloption`: 22023) and then removed from the tokens, so the statement reaches the binder
-/// (which rejects the GiST method with 0A000). Other operator classes keep their tokens.
+/// (`parse_one_reloption`: 22023) and then removed from the tokens: the index builds no signature, so the
+/// length changes no result. Known gap: it is not recorded, so `pg_get_indexdef` omits it.
 fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -3578,62 +3578,6 @@ fn substring_similar_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Prefix of the function name that stands for an SQL/XML construct with special syntax
-/// (`xmlelement(name n, ..)`, `xmlpi(name n)`, ...). sqlparser 0.63 cannot read those argument lists, and
-/// PGArbor has no XML values, so [`mark_xml_constructs`] replaces the whole call with a call of this
-/// prefix plus the lowercase construct name, which the binder reports as 0A000 (SQL-10).
-pub const XML_UNSUPPORTED_MARKER: &str = "\0pgarbor xml construct ";
-
-/// Replace `xmlelement(..)`, `xmlpi(..)`, `xmlroot(..)`, `xmlparse(..)`, `xmlserialize(..)`,
-/// `xmlexists(..)` and `xmlforest(..)` calls (a bare, unqualified name directly followed by `(`) by
-/// `<XML_UNSUPPORTED_MARKER><name>()`.
-fn mark_xml_constructs(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    const NAMES: [&str; 8] =
-        ["XMLELEMENT", "XMLPI", "XMLROOT", "XMLPARSE", "XMLSERIALIZE", "XMLEXISTS", "XMLFOREST", "XMLCONCAT"];
-    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
-    let mut i = 0usize;
-    while i < toks.len() {
-        let name = bare_word(&toks[i].token).filter(|w| NAMES.contains(&w.as_str()));
-        let open = name.as_ref().and_then(|_| next_significant(toks, i + 1));
-        let after_dot = out.iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_))).is_some_and(|t| matches!(t.token, Token::Period));
-        match (name, open) {
-            (Some(n), Some(open)) if matches!(toks[open].token, Token::LParen) && !after_dot => {
-                let mut depth = 0usize;
-                let mut close = None;
-                for k in open..toks.len() {
-                    match toks[k].token {
-                        Token::LParen => depth += 1,
-                        Token::RParen => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                close = Some(k);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(close) = close else {
-                    out.push(toks[i].clone());
-                    i += 1;
-                    continue;
-                };
-                let span = Span::new(toks[i].span.start, toks[close].span.end);
-                let word = Word { value: format!("{XML_UNSUPPORTED_MARKER}{}", n.to_ascii_lowercase()), quote_style: Some('"'), keyword: Keyword::NoKeyword };
-                out.push(TokenWithSpan::new(Token::Word(word), span));
-                out.push(TokenWithSpan::new(Token::LParen, span));
-                out.push(TokenWithSpan::new(Token::RParen, span));
-                i = close + 1;
-            }
-            _ => {
-                out.push(toks[i].clone());
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 /// Name prefix of the marker identifier that stands for the `WHERE index_predicate` of an `ON CONFLICT
 /// (cols) WHERE pred` inference clause. sqlparser 0.63 has no field for it, so [`mark_conflict_where`]
 /// removes the predicate and appends this prefix plus the predicate's source text as one more element
@@ -5132,7 +5076,7 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     words.push("NULL");
                     for (n, word) in words.into_iter().enumerate() {
                         if n > 0 {
-                            out.push(TokenWithSpan::new(Token::Whitespace(Whitespace::Space), span));
+                            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
                         }
                         out.push(TokenWithSpan::new(Token::make_word(word, None), span));
                     }
@@ -5210,41 +5154,6 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
         let Some(of) = next_significant(toks, current + 1) else { continue };
         if word(current, "CURRENT") && word(of, "OF") {
             return Err(PgError::unimplemented("SQL-01", "WHERE CURRENT OF cursor"));
-        }
-    }
-    Ok(())
-}
-
-/// `expr IS [NOT] DOCUMENT` and `XMLPARSE ( DOCUMENT|CONTENT expr [PRESERVE|STRIP WHITESPACE] )` (gram.y
-/// `a_expr IS DOCUMENT_P`, `XMLPARSE '(' document_or_content a_expr xml_whitespace_option ')'`). sqlparser has
-/// neither form, and the xml type has no implementation yet (TYP-42), so both are 0A000 at the keyword instead of
-/// a syntax error. `XMLPARSE` is only matched when a `(` follows, and `DOCUMENT` only after `IS [NOT]`.
-fn reject_xml_syntax(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
-    for i in 0..toks.len() {
-        let at = if word(i, "XMLPARSE") {
-            match next_significant(toks, i + 1) {
-                Some(open) if matches!(toks[open].token, Token::LParen) => Some((i, "XMLPARSE")),
-                _ => None,
-            }
-        } else if word(i, "IS") {
-            let Some(mut k) = next_significant(toks, i + 1) else { continue };
-            if word(k, "NOT") {
-                match next_significant(toks, k + 1) {
-                    Some(n) => k = n,
-                    None => continue,
-                }
-            }
-            if word(k, "DOCUMENT") { Some((k, "IS DOCUMENT")) } else { None }
-        } else {
-            None
-        };
-        if let Some((pos_tok, what)) = at {
-            let err = PgError::unimplemented("SQL-01", what);
-            return Err(match src.char_pos(toks[pos_tok].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
         }
     }
     Ok(())
@@ -5753,7 +5662,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
-    let toks = mark_xml_constructs(&toks);
+    let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_variadic_args(&toks);
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
@@ -5815,7 +5724,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
     reject_using_alias(&toks, src)?;
-    reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
@@ -5937,6 +5845,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let tokens = mark_quantified_multiply(&tokens);
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
+    let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let expr = parser.parse_expr().map_err(|_| fail())?;
     if !matches!(parser.peek_token().token, Token::EOF) {
@@ -6259,19 +6168,6 @@ mod tests {
         assert!(err.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
     }
 
-    #[test]
-    fn xml_is_document_and_xmlparse_are_leased_0a000() {
-        for sql in [
-            "SELECT '<a/>'::xml IS DOCUMENT",
-            "SELECT xml 'abc' IS NOT DOCUMENT",
-        ] {
-            let err = parse_one(sql).err();
-            assert!(err.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED), "{sql}");
-        }
-        // XMLPARSE is rewritten to a marker call by the XML function pass and rejected (0A000, SQL-10)
-        // by the binder, so it parses.
-        assert!(parse_one("SELECT XMLPARSE (CONTENT 'x')").is_ok());
-    }
 
     #[test]
     fn nested_array_literal_and_subscripted_set_target_parse() {

@@ -268,6 +268,12 @@ pub fn choose_statistics_name(snapshot: &CatalogSnapshot, namespace: Oid, table_
     })
 }
 
+/// PG `ChooseIndexName` for an exclusion constraint: `<table>_<columns>_excl`.
+pub fn choose_exclusion_name(snapshot: &CatalogSnapshot, namespace: Oid, table_name: &str, column_names: &[String]) -> String {
+    let addition = join_names(column_names);
+    choose_relation_name_impl(snapshot, namespace, table_name, Some(&addition), "excl", &[], true)
+}
+
 /// What an index key is, for `choose_index_column_names`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]

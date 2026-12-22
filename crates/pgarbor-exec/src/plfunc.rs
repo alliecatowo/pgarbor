@@ -113,9 +113,24 @@ pub fn call_user_function(
     result_type: TypeId,
     want_set: bool,
 ) -> Result<CallOutput> {
+    call_user_function_shaped(cx, oid, args, arg_types, result_type, want_set, false)
+}
+
+/// Like `call_user_function`; `const_args` says the call's argument expressions are all constants at the
+/// call site, which is when PG evaluates the call at plan time (IMMUTABLE) or inlines it with the constants
+/// folded (other volatilities). See `call_sql_function`.
+pub fn call_user_function_shaped(
+    cx: &mut ExecContext,
+    oid: Oid,
+    args: Vec<Datum>,
+    arg_types: Vec<TypeId>,
+    result_type: TypeId,
+    want_set: bool,
+    const_args: bool,
+) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
     crate::perm::require_function_privilege(&cx.se, &f)?;
-    call_checked_function(cx, f, args, arg_types, result_type, want_set)
+    call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args)
 }
 
 /// Run a function after its EXECUTE privilege has been checked for the appropriate role.
@@ -126,6 +141,7 @@ pub(crate) fn call_checked_function(
     arg_types: Vec<TypeId>,
     result_type: TypeId,
     want_set: bool,
+    const_args: bool,
 ) -> Result<CallOutput> {
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
@@ -142,12 +158,12 @@ pub(crate) fn call_checked_function(
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
-            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
+            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args),
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
             }
-            Some(LanguageEngine::C) => Err(PgError::unimplemented("EXE-06", "C language functions")),
+            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set),
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
             }
@@ -435,13 +451,18 @@ pub fn call_sql_function(
     arg_types: &[TypeId],
     result_type: TypeId,
     want_set: bool,
+    const_args: bool,
 ) -> Result<CallOutput> {
     let stmts = match &f.sql_body {
         Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
         None => spi::parse(&f.body),
     }
     .map_err(|e| sql_fn_context(e, f, 0, None))?;
-    let inline = inlinable(f, &stmts);
+    // PG evaluates an IMMUTABLE call with constant arguments at plan time through the SQL executor, so its
+    // errors carry the `statement N` CONTEXT; any other call with constant arguments is inlined and its
+    // folded constants fail `during inlining`.
+    let folded = const_args && f.volatility == FuncVolatility::Immutable;
+    let inline = !folded && inlinable(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
     let n = stmts.len();
@@ -456,7 +477,13 @@ pub fn call_sql_function(
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
-                if inline { e } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) }
+                if !inline {
+                    sql_fn_context(e, f, i + 1, Some(&raw.text))
+                } else if const_args {
+                    inlining_context(e, f)
+                } else {
+                    e
+                }
             })
         })();
         match step {
@@ -471,16 +498,15 @@ pub fn call_sql_function(
     if result_type.oid == oids::VOID || (f.kind == FuncKind::Procedure && result_type.oid != oids::RECORD) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
-    let last = last.ok_or_else(|| {
+    // PG checks the final statement's shape when the function starts, so these are `during startup`.
+    let final_stmt_mismatch = || {
         PgError::new(SqlState(*b"42P13"), format!("return type mismatch in function declared to return {}", type_name(cx, result_type)))
             .with_detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.")
-    })?;
+            .with_context_line(format!("SQL function \"{}\" during startup", f.name))
+    };
+    let last = last.ok_or_else(final_stmt_mismatch)?;
     if !last.returns_rows {
-        return Err(PgError::new(
-            SqlState(*b"42P13"),
-            format!("return type mismatch in function declared to return {}", type_name(cx, result_type)),
-        )
-        .with_detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING."));
+        return Err(final_stmt_mismatch());
     }
     let fields = result_fields(cx, f, result_type, arg_types);
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
@@ -499,7 +525,7 @@ pub fn call_sql_function(
 /// CALL of a SQL procedure: `result_type` is `record` when it has OUT / INOUT parameters (their
 /// values come from the final statement's first row), else `void`.
 pub fn call_sql_function_for_call(cx: &mut ExecContext, f: &Function, args: &[Datum], arg_types: &[TypeId], result_type: TypeId) -> Result<Datum> {
-    Ok(call_sql_function(cx, f, args, arg_types, result_type, false)?.into_scalar())
+    Ok(call_sql_function(cx, f, args, arg_types, result_type, false, false)?.into_scalar())
 }
 
 /// Turn one row of the final statement into the function's result value (PG `check_sql_fn_retval`).

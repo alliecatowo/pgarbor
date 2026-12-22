@@ -229,6 +229,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     Ok(())
 }
 
+/// Whether the bare `name` is a column of some visible range entry (at any query level), as opposed to
+/// a relation name (whole-row reference) or nothing.
+pub fn names_column(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<bool> {
+    Ok(search_unqualified(b, name, pos)?.is_some())
+}
+
 /// Resolve `qualifier.name` (qualifier empty for a bare identifier; at most `[schema, table]`) at
 /// `pos`. Implements the rules in the module docs including outer scopes, whole-row references,
 /// system columns, ambiguity and all PG error texts. Returns `Ok(None)` ONLY when nothing matches
@@ -481,7 +487,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
 }
 
 /// System column attnum for the names PG resolves through `specialAttNum`.
-fn system_attnum(name: &str) -> Option<i16> {
+pub(super) fn system_attnum(name: &str) -> Option<i16> {
     match name {
         "ctid" => Some(-1),
         "xmin" => Some(-2),

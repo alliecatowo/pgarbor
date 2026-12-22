@@ -202,6 +202,9 @@ pub struct Constraint {
     pub is_local: bool,
     #[serde(default)]
     pub inh_count: i16,
+    /// `conexclop`: the operators of an exclusion constraint, parallel to the index key columns.
+    #[serde(default)]
+    pub exclusion_ops: Vec<Oid>,
     /// `connoinherit` (CHECK ... NO INHERIT).
     #[serde(default)]
     pub no_inherit: bool,

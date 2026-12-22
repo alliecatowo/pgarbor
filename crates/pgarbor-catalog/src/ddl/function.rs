@@ -711,6 +711,11 @@ impl<'a> CatalogTxn<'a> {
                     hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;
                 }
             }
+            for p in r.policies.iter_mut() {
+                for e in [&mut p.using, &mut p.with_check].into_iter().flatten() {
+                    hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;
+                }
+            }
             if hit {
                 updates.push(CatalogObject::Relation(r));
             }

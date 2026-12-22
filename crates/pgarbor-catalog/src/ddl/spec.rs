@@ -178,8 +178,15 @@ pub enum ConstraintSpecKind {
     NotNull {
         column: String,
     },
-    /// EXCLUDE constraints are not supported in v1 (0A000).
-    Exclusion,
+    /// `EXCLUDE [USING method] (key WITH op, ...)`.
+    Exclusion {
+        method: IndexMethod,
+        keys: Vec<IndexKeySpec>,
+        /// Operator OIDs, parallel to `keys`.
+        operators: Vec<Oid>,
+        include: Vec<String>,
+        predicate: Option<StoredExpr>,
+    },
 }
 
 /// A table constraint as written.
@@ -237,7 +244,7 @@ pub struct CreateTableSpec {
 
 /// `ON COMMIT` action of a temporary table (PG `OnCommitAction`).
 // CONTRACT
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OnCommitAction {
     /// No ON COMMIT clause.
     #[default]

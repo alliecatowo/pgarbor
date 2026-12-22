@@ -484,11 +484,34 @@ impl<'a> CatalogTxn<'a> {
             }
             None => None,
         };
+        // A partition's identity columns share the parent's identity sequence (PG copies attidentity to the
+        // partition; the sequence is the parent's, so no new sequence is created for the partition).
+        let parent_identities: Vec<(String, Identity)> = match &partition_of {
+            Some(p) => self
+                .data()
+                .relations
+                .get(&p.parent)
+                .map(|parent| {
+                    parent
+                        .columns
+                        .iter()
+                        .filter(|c| !c.dropped)
+                        .filter_map(|c| c.identity.map(|idn| (c.name.clone(), idn)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         self.update_relation(table, |r| {
             for (i, c) in r.columns.iter_mut().enumerate() {
                 if let (Some(l), Some(n)) = (merged.is_local.get(i), merged.inh_count.get(i)) {
                     c.is_local = *l;
                     c.inh_count = *n;
+                }
+                if c.identity.is_none() && !c.dropped {
+                    if let Some((_, idn)) = parent_identities.iter().find(|(name, _)| *name == c.name) {
+                        c.identity = Some(*idn);
+                    }
                 }
             }
             r.inherits = parents.clone();
@@ -549,6 +572,7 @@ impl<'a> CatalogTxn<'a> {
                         enforced: k.enforced,
                         is_local: false,
                         inh_count: k.inh_count,
+                        exclusion_ops: Vec::new(),
                         no_inherit: false,
                         period: false,
                         fk: None,
@@ -609,6 +633,7 @@ impl<'a> CatalogTxn<'a> {
                         enforced: true,
                         is_local: false,
                         inh_count: *count,
+                        exclusion_ops: Vec::new(),
                         no_inherit: false,
                         period: false,
                         fk: None,
