@@ -313,8 +313,6 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
     // The columns the statement references are recorded on the wrapper as they are bound; the
     // planner hands them to this scan. Columns only the policies read need no privilege.
     inner.access.select_cols = Vec::new();
-    // The wrapper is not a table to the statement, so VIRTUAL columns get their values in here.
-    let generated = virtual_generation_exprs(b, rel.oid, 1)?;
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(rel.columns.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(rel.columns.len());
     for (i, c) in rel.columns.iter().enumerate() {
@@ -322,9 +320,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         let ty = if c.dropped { TypeId::of(0) } else { c.type_id };
         let name = entry.columns.get(i).map(|rc| rc.name.clone()).unwrap_or_else(|| c.name.clone());
         let origin = if c.dropped { None } else { Some(ColumnOrigin { table: rel.oid, attnum }) };
-        let value = generated.iter().find(|(slot, _)| *slot == i).map(|(_, value)| value.clone());
-        let expr = value.unwrap_or_else(|| BoundExpr::column(0, 1, attnum, ty));
-        target_list.push(TargetEntry { expr, name: name.clone(), junk: false, origin });
+        target_list.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
         output.push(OutputColumn { name, ty, origin });
     }
     let where_ = by_level(quals);

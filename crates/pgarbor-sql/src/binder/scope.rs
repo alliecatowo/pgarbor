@@ -493,8 +493,17 @@ fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_commo
     if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
-    Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {
-        Some(RangeKind::Relation { oid, .. }) => Some(*oid),
+    let Some(entry) = entry_at(scope, rt_index) else { return Ok(None) };
+    Ok(match &entry.kind {
+        RangeKind::Relation { oid, .. } => Some(*oid),
+        // The sub-select in the place of a table with row security has the table's columns.
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => match &query.body {
+            crate::ir::QueryBody::Select(sel) => sel.range_table.first().and_then(|table| match &table.kind {
+                RangeKind::Relation { oid, .. } => Some(*oid),
+                _ => None,
+            }),
+            _ => None,
+        },
         _ => None,
     })
 }
