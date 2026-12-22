@@ -16,13 +16,16 @@ use super::target_table::DmlKind;
 use crate::ir::{
     AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundCte, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
     BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, CteBody, ExprKind, FromItem, InsertSource,
-    MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RulePrivilege,
+    MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RowExpr, RulePrivilege,
     TargetEntry, TargetTable,
 };
 
 /// Placeholders for the OLD / NEW level while a condition or action is restructured.
 const OLD_MARK: u32 = u32::MAX - 1;
 const NEW_MARK: u32 = u32::MAX;
+
+/// Range alias of the rows of a multi-row VALUES action.
+const ACTION_VALUES: &str = "*rule_action_values*";
 
 fn unsupported(what: &str) -> PgError {
     PgError::unimplemented("SQL-28", what)
@@ -602,6 +605,8 @@ struct Source {
     entry: RangeEntry,
     /// Attribute slots of the target; NEW column `a` is source column `width + a`.
     width: i16,
+    /// Which attribute slots are dropped columns, which a whole-row reference leaves out.
+    dropped: Vec<bool>,
     /// Columns an UPDATE sets together from one sub-SELECT: a rule cannot read their NEW values.
     set_together: Vec<i16>,
 }
@@ -628,11 +633,16 @@ impl Source {
         walk_stmt(stmt, 0, &mut |e, depth| {
             if let ExprKind::Column(c) = &mut e.kind {
                 if c.rt_index == OLD_MARK || c.rt_index == NEW_MARK {
-                    if c.attnum <= 0 {
-                        return Err(unsupported("a whole-row or system column reference to OLD or NEW"));
+                    if c.attnum < 0 {
+                        return Err(unsupported("a system column reference to OLD or NEW"));
                     }
                     if depth < home {
                         return Err(unsupported("OLD or NEW in this part of a rule action"));
+                    }
+                    if c.attnum == 0 {
+                        let new = c.rt_index == NEW_MARK;
+                        e.kind = ExprKind::Row(Box::new(self.whole_row(new, rt, depth - home)?));
+                        return Ok(true);
                     }
                     if c.rt_index == NEW_MARK {
                         if self.set_together.contains(&c.attnum) {
@@ -646,6 +656,25 @@ impl Source {
             }
             Ok(false)
         })
+    }
+
+    /// The OLD or NEW row as a `ROW(..)` of the source's columns.
+    fn whole_row(&self, new: bool, rt: u32, levels_up: u32) -> Result<RowExpr> {
+        if new && !self.set_together.is_empty() {
+            return Err(set_together_error());
+        }
+        let skip = if new { self.width } else { 0 };
+        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false };
+        for (i, _) in (1..=self.width).zip(&self.dropped).filter(|(_, dropped)| !**dropped) {
+            let attnum = skip + i;
+            let column = usize::try_from(attnum - 1)
+                .ok()
+                .and_then(|at| self.entry.columns.get(at))
+                .ok_or_else(|| PgError::internal("rule row column out of range"))?;
+            row.args.push(BoundExpr::column(levels_up, rt, attnum, column.ty));
+            row.names.push(column.name.split_once('.').map_or(column.name.as_str(), |(_, n)| n).to_string());
+        }
+        Ok(row)
     }
 
     fn of(b: &mut Binder, stmt: &BoundStatement, rel: &Relation) -> Result<Source> {
@@ -715,7 +744,8 @@ impl Source {
             visible: false,
             access: AccessNeeded::default(),
         };
-        Ok(Source { entry, width, set_together })
+        let dropped = rel.columns.iter().map(|c| c.dropped).collect();
+        Ok(Source { entry, width, dropped, set_together })
     }
 }
 
@@ -899,6 +929,10 @@ fn attach(action: &mut BoundStatement, source: &Source, qual: Option<&BoundExpr>
                 return Err(unsupported("INSERT from a set operation or VALUES lists as a rule action"));
             };
             let rt = join(&mut s.range_table, &mut s.from)?;
+            // The rows of a multi-row VALUES read OLD and NEW laterally, so those come first.
+            if s.range_table.first().is_some_and(|r| r.alias == ACTION_VALUES) {
+                s.from.rotate_right(1);
+            }
             filter(&mut s.where_);
             s.has_sublinks = true;
             (rt, 1)
@@ -913,9 +947,45 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
     let mut sel = BoundSelect::empty();
     match &ins.source {
         InsertSource::Query(_) => return Ok(()),
+        InsertSource::Values(rows) if rows.len() > 1 => {
+            let types = ins
+                .columns
+                .iter()
+                .map(|a| ins.target.column(*a).map(|c| c.ty).ok_or_else(|| PgError::internal("INSERT column out of range")))
+                .collect::<Result<Vec<_>>>()?;
+            let rows = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(ins.columns.iter().zip(&types))
+                        .map(|(e, (a, ty))| match e.kind {
+                            ExprKind::SetToDefault { .. } => column_default(&ins.target, *a, *ty),
+                            _ => e.clone(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut columns = Vec::new();
+            for (n, (ty, a)) in (1i16..).zip(types.iter().zip(&ins.columns)) {
+                let name = ins.target.column(*a).map_or_else(String::new, |c| c.name.clone());
+                sel.target_list.push(output(BoundExpr::column(0, 1, n, *ty), name.clone()));
+                columns.push(RangeColumn { name, ty: *ty, dropped: false });
+            }
+            let output = types.iter().map(|t| OutputColumn { name: "column".into(), ty: *t, origin: None }).collect();
+            let values = query_of(QueryBody::Values(BoundValues { types, rows }), output);
+            sel.range_table.push(RangeEntry {
+                kind: RangeKind::Subquery { query: Box::new(values) },
+                alias: ACTION_VALUES.to_string(),
+                columns,
+                lateral: true,
+                visible: false,
+                access: AccessNeeded::default(),
+            });
+            sel.from.push(FromItem::Range(1));
+        }
         InsertSource::Values(rows) => {
-            let [row] = rows.as_slice() else {
-                return Err(unsupported("a multi-row INSERT as a rule action"));
+            let Some(row) = rows.first() else {
+                return Err(PgError::internal("INSERT VALUES without a row"));
             };
             for (e, a) in row.iter().zip(&ins.columns) {
                 let column = ins.target.column(*a).ok_or_else(|| PgError::internal("INSERT column out of range"))?;
@@ -980,6 +1050,11 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                 walk_expr(&mut q, 0, &mut |e, depth| {
                     if let ExprKind::Column(c) = &mut e.kind {
                         if c.rt_index == OLD_MARK || c.rt_index == NEW_MARK {
+                            if c.attnum == 0 {
+                                let new = c.rt_index == NEW_MARK;
+                                e.kind = ExprKind::Row(Box::new(source.whole_row(new, 1, depth)?));
+                                return Ok(true);
+                            }
                             if c.rt_index == NEW_MARK {
                                 c.attnum += width;
                             }

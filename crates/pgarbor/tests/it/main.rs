@@ -89,6 +89,7 @@ mod sql_where_current_of;
 mod sql_typed_tables;
 mod sql_user_casts;
 mod column_size_compressed;
+mod rule_action_rows;
 mod ruledef_pretty;
 mod ctas_execute_variable;
 mod deallocate_in_function;
