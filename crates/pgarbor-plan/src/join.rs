@@ -667,6 +667,11 @@ fn try_index_nested_loop(
     qual_parts.extend(residual.iter().cloned());
     let nother = residual.len();
     let qual = simplify::make_and(qual_parts);
+    // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
+    if scan.with_rowid {
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::INT8));
+        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+    }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
 }
