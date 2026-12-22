@@ -136,3 +136,35 @@ fn a_child_check_matches_whatever_path_it_was_written_under() {
     execute(&mut s, "CREATE TABLE child (a int, CONSTRAINT k CHECK (f(a) > 0))");
     execute(&mut s, "ALTER TABLE child INHERIT parent");
 }
+
+#[test]
+fn whole_rows_keep_their_cast() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int, b text)");
+    execute(&mut s, "CREATE TYPE pair AS (r t, n int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 'one')");
+    for (select, shown, row) in [
+        ("(ROW(t.*)::t).id AS x", "(ROW(id, b)::t).id AS x", "1"),
+        ("(ROW(t, 7)::pair).r AS x", "(ROW(t.*::t, 7)::pair).r AS x", "(1,one)"),
+        ("COALESCE(t.*, ROW(2, 'b')::t) AS x", "COALESCE(t.*, ROW(2, 'b'::text)::t) AS x", "(1,one)"),
+        ("ARRAY[t.*, t] AS x", "ARRAY[t.*, t.*] AS x", "{\"(1,one)\",\"(1,one)\"}"),
+        ("(t.*)::text", "(t.*)::text AS t", "(1,one)"),
+    ] {
+        execute(&mut s, &format!("CREATE VIEW v AS SELECT {select} FROM t"));
+        assert_eq!(text(&mut s, "SELECT pg_get_viewdef('v'::regclass)"), format!(" SELECT {shown}\n   FROM t;"));
+        assert_eq!(text(&mut s, "SELECT v::text FROM (SELECT * FROM v) AS q(v)"), row, "{select}");
+        execute(&mut s, "DROP VIEW v");
+    }
+}
+
+#[test]
+fn an_index_takes_its_name_from_the_expression() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b text)");
+    execute(&mut s, "CREATE INDEX ON t (lower(b), (a::text), (a + 1))");
+    execute(&mut s, "CREATE INDEX ON t (((ROW(a, b)::t).b))");
+    let names = "SELECT string_agg(indexname, ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 't'";
+    assert_eq!(text(&mut s, names), "t_b_idx t_lower_a_expr_idx");
+}

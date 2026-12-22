@@ -3642,21 +3642,33 @@ fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// `t.* IS DISTINCT FROM u.*`, `t.*::text`: a whole-row star that is an operand is the composite value
-/// (PG `columnref`, which only expands a star that is a whole target item). sqlparser ends a select item
-/// at the `*`, so the reference is parenthesized when an operator follows it.
+/// `t.* IS DISTINCT FROM u.*`, `t.*::text`, `ARRAY[t.*]`: a whole-row star that is an operand or an array
+/// element is the composite value (PG `columnref`, which only expands a star that is a whole target item).
+/// sqlparser ends an expression at the `*`, so the reference is parenthesized there.
 fn parenthesize_operand_star(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is_operator = |j: usize| {
-        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon)
-            || matches!(bare_word(&toks[j].token).as_deref(), Some("IS" | "ISNULL" | "NOTNULL" | "IN"))
+        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon | Token::StringConcat)
+            || matches!(
+                bare_word(&toks[j].token).as_deref(),
+                Some("IS" | "ISNULL" | "NOTNULL" | "IN" | "NOT" | "BETWEEN" | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" | "END" | "OPERATOR")
+            )
     };
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let token = |k: usize| significant.get(k).map(|&i| &toks[i].token);
     let mut opens = Vec::new();
     let mut closes = Vec::new();
-    for k in 2..significant.len() {
-        let star = matches!(token(k), Some(Token::Mul)) && matches!(token(k - 1), Some(Token::Period));
-        if !star || !significant.get(k + 1).is_some_and(|&j| is_operator(j)) {
+    // Whether each open parenthesis or bracket is a bracket.
+    let mut brackets: Vec<bool> = Vec::new();
+    for k in 0..significant.len() {
+        match token(k) {
+            Some(Token::LBracket) => brackets.push(true),
+            Some(Token::LParen) => brackets.push(false),
+            Some(Token::RBracket | Token::RParen) => drop(brackets.pop()),
+            _ => {}
+        }
+        let star = k >= 2 && matches!(token(k), Some(Token::Mul)) && matches!(token(k - 1), Some(Token::Period));
+        let element = brackets.last() == Some(&true);
+        if !star || !(element || significant.get(k + 1).is_some_and(|&j| is_operator(j))) {
             continue;
         }
         // Back over the qualifier: `name`, `schema.name`, `db.schema.name`.

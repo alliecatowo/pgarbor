@@ -27,25 +27,32 @@ impl DefinitionPrinter for SqlPrinter {
         // Printing a definition takes no privilege on what it names.
         let reader = env.with_full_privileges();
         let recorded = print_as(&reader.for_stored_text(&stored.sql, &stored.depends_on), env, owner, stored, style);
-        match recorded {
+        let printed = match recorded {
             // Text of older versions has no dependencies on record; only the path can say what it names.
             Err(_) if stored.depends_on.is_empty() => print_as(&reader, env, owner, stored, style),
             printed => printed,
-        }
+        };
+        printed.map_err(unplaced)
     }
 
     fn restyle(&self, env: &CatalogEnv, rel: Oid, text: &str, style: PrintStyle) -> Result<String> {
         let owner = if rel == 0 { TextOwner::Constant } else { TextOwner::Relation(rel) };
         let stored = StoredExpr { sql: text.to_string(), ..StoredExpr::default() };
-        print_as(&env.with_full_privileges(), env, owner, &stored, style)
+        print_as(&env.with_full_privileges(), env, owner, &stored, style).map_err(unplaced)
     }
 
     fn print_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule, style: PrintStyle) -> Result<Rule> {
         // The executable texts are written for an empty search_path.
         let reader = env.with_full_privileges();
         let reader = reader.with_current_user(reader.current_user(), &SearchPath { items: Vec::new() })?;
-        reprint_rule(&reader, env, table, rule, options(style))
+        reprint_rule(&reader, env, table, rule, options(style)).map_err(unplaced)
     }
+}
+
+/// A position in stored text says nothing about the statement that asked.
+fn unplaced(mut e: PgError) -> PgError {
+    e.position = None;
+    e
 }
 
 fn options(style: PrintStyle) -> DeparseOptions {
