@@ -685,6 +685,16 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             if c.func != 0 {
                 push(out, me, proc(c.func), DepType::Normal);
             }
+            // A function whose argument or result only reaches the cast's types through another
+            // cast depends on that cast too (PG `CastCreate`'s `incastid` / `outcastid`).
+            if let Some(f) = snapshot.function(c.func) {
+                let into = f.in_arg_types().first().map(|&arg| (c.source, arg));
+                for (from, to) in into.into_iter().chain([(f.ret, c.target)]) {
+                    if let Some(via) = snapshot.user_casts().find(|v| v.source == from && v.target == to) {
+                        push(out, me, ObjectAddress::new(ObjClass::Cast, via.oid), DepType::Normal);
+                    }
+                }
+            }
         }
         ExtObject::EventTrigger(t) => {
             let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);

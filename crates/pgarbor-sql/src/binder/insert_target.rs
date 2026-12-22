@@ -149,12 +149,15 @@ pub(super) fn bind_path(
     }
     let mut path: Vec<Step> = Vec::new();
     let mut cur = col.ty;
+    // PG names the innermost field reached so far as the "column" of the next field step.
+    let mut target_name = col.name.to_string();
     let mut i = 0usize;
     while i < pieces.len() {
         match &pieces[i] {
             Piece::Field(id) => {
                 unwrap_nested_domain(b, cur, &mut path);
-                let step = field_step(b, cur, id, &col.name, pos)?;
+                let step = field_step(b, cur, id, &target_name, pos)?;
+                target_name = b.ident(id);
                 cur = step.ty();
                 path.push(step);
                 i += 1;

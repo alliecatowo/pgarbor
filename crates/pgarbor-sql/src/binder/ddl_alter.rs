@@ -89,6 +89,7 @@ use crate::names::QualName;
 
 use super::inline_volatility::inlined_volatility;
 use super::coerce::try_coerce;
+use super::target_table::type_default;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
@@ -660,18 +661,6 @@ fn fast_default_of(b: &Binder, e: &BoundExpr) -> Result<(Option<String>, bool)> 
     }
 }
 
-/// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
-    use pgarbor_catalog::model::TypeDef;
-    use pgarbor_catalog::snapshot::UserTypeRef;
-    let snap = b.env.snapshot();
-    let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
-    let obj = snap.type_obj(t)?;
-    match &obj.def {
-        TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
-        _ => None,
-    }
-}
 
 /// `serial`, `serial2/4/8`, `smallserial`, `bigserial` (arrive as custom type names).
 fn serial_kind(dt: &DataType) -> Option<SerialKind> {
@@ -921,9 +910,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
             spec.not_null = Some(None);
         }
     } else if !has_default && !is_identity && !is_generated {
-        // A column of a domain with a DEFAULT: existing rows take the domain's default as the
+        // A column of a type with a DEFAULT: existing rows take the type's default as the
         // column's missing value (PG `ATExecAddColumn` uses `get_typdefault`).
-        if let Some(stored) = domain_default(b, type_id.oid) {
+        if let Some(stored) = type_default(b, type_id.oid) {
             let coerced = bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?;
             let (fast, volatile) = fast_default_of(b, &coerced)?;
             if !volatile {
