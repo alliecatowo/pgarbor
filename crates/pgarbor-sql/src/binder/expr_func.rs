@@ -244,9 +244,8 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
     }
     let name: String = qn.name.clone();
-    if let Some(construct) = name.strip_prefix(crate::parser::XML_UNSUPPORTED_MARKER) {
-        let err = PgError::unimplemented("SQL-12", format!("{} (XML) expression", construct.to_ascii_uppercase()));
-        return Err(diag::with_position(err, pos));
+    if name == crate::parser_xml::XML_MARKER {
+        return super::expr_xml::bind_call(b, f, ec);
     }
     let schema: Option<&str> = qn.schema.as_deref();
     let qdisp: String = qn.display();

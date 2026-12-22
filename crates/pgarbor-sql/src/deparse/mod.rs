@@ -22,6 +22,7 @@ use crate::ir::{ColumnRef, OuterRef};
 
 pub mod expr;
 mod json;
+mod xml;
 pub mod query;
 
 /// Renders variable references. Return `None` for a reference the namer cannot resolve (the

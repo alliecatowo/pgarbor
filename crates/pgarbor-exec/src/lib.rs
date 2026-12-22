@@ -54,6 +54,7 @@ pub mod eval;
 pub mod eval_call;
 pub mod eval_cast;
 pub mod eval_json;
+mod eval_xml;
 mod eval_srf;
 pub mod exec_session;
 pub mod execute;

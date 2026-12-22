@@ -1,0 +1,158 @@
+//! The builtin xml functions and `xmlagg` (PG `utils/adt/xml.c`).
+use pgarbor_common::{PgError, Result, SqlState};
+
+use super::parser::{Doc, Kind};
+use super::xpath::{self, Evaluator, NodeRef, Value};
+use super::{comment, concat, escape_text, parse_value, serialize};
+use crate::array::Array;
+use crate::catalog_data::BuiltinProc;
+use crate::context::FuncCtx;
+use crate::datum::Datum;
+use crate::agg::AggState;
+use crate::func::{FuncImpl, ScalarFn};
+use crate::oids;
+
+fn text(args: &[Datum], i: usize) -> Result<&str> {
+    args.get(i).and_then(Datum::as_str).ok_or_else(|| PgError::internal("xml function argument is not text"))
+}
+
+fn well_formed(args: &[Datum], document: bool) -> Result<Datum> {
+    Ok(Datum::Bool(parse_value(text(args, 0)?, document, false).is_ok()))
+}
+
+pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    let function: ScalarFn = match proc.prosrc {
+        "xmlcomment" => |args, _| comment(text(args, 0)?).map(Datum::Text),
+        "xmltext" => |args, _| Ok(Datum::Text(escape_text(text(args, 0)?))),
+        "xmlconcat2" => |args, _| match args {
+            [Datum::Null, other] | [other, Datum::Null] => Ok(other.clone()),
+            _ => concat([text(args, 0)?, text(args, 1)?]).map(Datum::Text),
+        },
+        "xml_is_well_formed" => |args, ctx| well_formed(args, ctx.io.xml_option_document),
+        "xml_is_well_formed_document" => |args, _| well_formed(args, true),
+        "xml_is_well_formed_content" => |args, _| well_formed(args, false),
+        "xpath" => xpath_values,
+        "xmlexists" | "xpath_exists" => exists,
+        // The two-argument forms are SQL-language wrappers that pass no namespaces.
+        _ if proc.oid == 2932 => xpath_values,
+        _ if proc.oid == 3050 => exists,
+        _ => return None,
+    };
+    Some(FuncImpl::Scalar(function))
+}
+
+fn xpath_values(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
+    evaluate(args, |doc, value| {
+        Ok(Datum::Array(Box::new(Array::from_vec(oids::XML, results(doc, value)))))
+    })
+}
+
+fn exists(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
+    evaluate(args, |_, value| {
+        Ok(Datum::Bool(match value {
+            Value::Nodes(nodes) => !nodes.is_empty(),
+            _ => true,
+        }))
+    })
+}
+
+/// The `(prefix, URI)` pairs of the namespace array, `ARRAY[ARRAY[p, u], ..]`.
+fn namespace_pairs(value: Option<&Datum>) -> Result<Vec<(String, String)>> {
+    let Some(Datum::Array(array)) = value else { return Ok(Vec::new()) };
+    if array.items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if array.dims.len() != 2 || array.dims.get(1).is_none_or(|d| d.0 != 2) {
+        return Err(PgError::new(SqlState(*b"22000"), "invalid array for XML namespace mapping").with_detail(
+            "The array must be two-dimensional with the length of the second axis equal to 2.",
+        ));
+    }
+    let mut out = Vec::new();
+    for pair in array.items.chunks(2) {
+        match pair {
+            [p, u] => match (p.as_str(), u.as_str()) {
+                (Some(p), Some(u)) => out.push((p.to_string(), u.to_string())),
+                _ => {
+                    return Err(PgError::new(SqlState(*b"22004"), "neither namespace name nor URI may be null"));
+                }
+            },
+            _ => return Err(PgError::internal("odd namespace array")),
+        }
+    }
+    Ok(out)
+}
+
+fn xpath_error(e: xpath::Error) -> PgError {
+    let (message, detail) = match e {
+        xpath::Error::Syntax(d) => ("invalid XPath expression", d),
+        xpath::Error::Eval(d) => ("could not create XPath object", d),
+    };
+    PgError::new(SqlState(*b"10608"), message).with_detail(detail)
+}
+
+/// Run `args = (path, document[, namespaces])` and pass the XPath value to `finish`.
+fn evaluate(
+    args: &[Datum],
+    finish: impl FnOnce(&Doc, Value) -> Result<Datum>,
+) -> Result<Datum> {
+    let expression = text(args, 0)?;
+    let namespaces = namespace_pairs(args.get(2))?;
+    if expression.is_empty() {
+        return Err(PgError::new(SqlState(*b"10608"), "empty XPath expression"));
+    }
+    let data = text(args, 1)?;
+    let doc = match parse_value(data, true, false) {
+        Ok(parsed) => parsed.doc,
+        Err(e) => {
+            let mut out = PgError::new(SqlState(*b"2200M"), "could not parse XML document");
+            out.detail = e.detail;
+            return Err(out);
+        }
+    };
+    let path = xpath::compile(expression).map_err(xpath_error)?;
+    let evaluator = Evaluator { doc: &doc, namespaces: &namespaces };
+    let value = evaluator.evaluate(&path, NodeRef::node(0)).map_err(xpath_error)?;
+    finish(&doc, value)
+}
+
+/// PG `xml_xpathobjtoxmlarray`: nodes are copied out as markup, other values become escaped text.
+fn results(doc: &Doc, value: Value) -> Vec<Datum> {
+    match value {
+        Value::Nodes(nodes) => nodes.into_iter().map(|n| Datum::Text(node_value(doc, n))).collect(),
+        Value::Bool(b) => vec![Datum::Text(b.to_string())],
+        Value::Num(n) => vec![Datum::Text(xpath::format_number(n))],
+        Value::Str(s) => vec![Datum::Text(escape_text(&s))],
+    }
+}
+
+fn node_value(doc: &Doc, n: NodeRef) -> String {
+    if n.ns > 0 || matches!(doc.nodes[n.id].kind, Kind::Attribute | Kind::Text) {
+        return escape_text(&xpath::string_value(doc, n));
+    }
+    let style = serialize::Style { format: false, ascii_text: false, ascii_attr: false };
+    let mut out = String::new();
+    serialize::node(&mut out, doc, n.id, style, &serialize::inherited_namespaces(doc, n.id));
+    out
+}
+
+/// `xmlagg`: `xmlconcat` over the non-null inputs.
+#[derive(Default)]
+pub(crate) struct XmlAgg {
+    values: Vec<String>,
+}
+
+impl AggState for XmlAgg {
+    fn transition(&mut self, args: &[Datum], _: &FuncCtx) -> Result<()> {
+        if let Some(value) = args.first().and_then(Datum::as_str) {
+            self.values.push(value.to_string());
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _: &FuncCtx) -> Result<Datum> {
+        if self.values.is_empty() {
+            return Ok(Datum::Null);
+        }
+        concat(self.values.iter().map(String::as_str)).map(Datum::Text)
+    }
+}

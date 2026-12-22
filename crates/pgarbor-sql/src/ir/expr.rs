@@ -391,6 +391,32 @@ pub struct IsJsonExpr {
     pub unique_keys: bool,
 }
 
+/// Which SQL/XML construct an [`XmlExpr`] is, with its keywords and labels.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum XmlOp {
+    /// `XMLELEMENT`: the first `attributes.len()` arguments are attribute values, the rest content.
+    Element { name: String, attributes: Vec<String> },
+    /// `XMLFOREST`: one element per argument.
+    Forest { names: Vec<String> },
+    Concat,
+    /// `XMLPI`: the optional argument is the content.
+    Pi { target: String },
+    /// `XMLROOT`: the value, then the version unless `NO VALUE`.
+    Root { standalone: pgarbor_types::xml::Standalone },
+    Parse { document: bool, preserve_whitespace: bool },
+    /// `XMLSERIALIZE`; the node's type is the target type.
+    Serialize { document: bool, indent: bool },
+    IsDocument { negated: bool },
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct XmlExpr {
+    pub op: XmlOp,
+    pub args: Vec<BoundExpr>,
+}
+
 /// Which SQL/JSON constructor a [`JsonCtorExpr`] is.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -707,6 +733,8 @@ pub enum ExprKind {
     IsJson(Box<IsJsonExpr>),
     /// `JSON_ARRAY` and the forms of `JSON_OBJECT` no builtin function expresses.
     JsonCtor(Box<JsonCtorExpr>),
+    /// An SQL/XML construct (`XMLELEMENT`, `XMLPARSE`, `IS DOCUMENT`, ...).
+    Xml(Box<XmlExpr>),
     /// The `DEFAULT` keyword in INSERT VALUES / UPDATE SET: replaced by the column default during
     /// planning (`pgarbor_plan::dml`). `attnum` is filled by the binder.
     SetToDefault { attnum: i16 },

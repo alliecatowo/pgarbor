@@ -1,0 +1,401 @@
+//! SQL/XML syntax sqlparser cannot read (gram.y `func_expr_common_subexpr`, `a_expr IS DOCUMENT_P`).
+//!
+//! Each construct becomes a call `"\0xml"('<spec>', args..)`, where `<spec>` is the construct name and
+//! its keywords and labels joined by [`SPEC_SEPARATOR`]; `binder::expr_xml` reads it back.
+//! `x IS [NOT] DOCUMENT` becomes `x IS DISTINCT FROM "\0isdocument <not>"`, `XMLSERIALIZE` a cast of the
+//! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
+//! function.
+use pgarbor_common::{PgError, Result};
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
+
+use crate::source::SourceMap;
+
+/// Function name standing for a rewritten XML construct.
+pub const XML_MARKER: &str = "\0xml";
+/// Prefix of the identifier standing for an `IS DOCUMENT` predicate.
+pub const IS_DOCUMENT_MARKER: &str = "\0isdocument";
+/// Separates the fields of a construct's spec string.
+pub const SPEC_SEPARATOR: char = '\u{1}';
+
+const MAX_NESTING: u32 = 64;
+const NAMES: [&str; 8] =
+    ["XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT", "XMLSERIALIZE"];
+
+/// Rewrite the XML syntax of a statement; `None` when it has none.
+pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
+    let relevant = |t: &TokenWithSpan| word(t).is_some_and(|w| w == "DOCUMENT" || NAMES.contains(&w.as_str()));
+    if !toks.iter().any(relevant) {
+        return Ok(None);
+    }
+    let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
+    Rewriter { src }.expand(&sig, 0).map(Some)
+}
+
+fn word(t: &TokenWithSpan) -> Option<String> {
+    match &t.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// The value of a `ColLabel`: folded to lower case unless quoted.
+fn label(t: &TokenWithSpan) -> Option<String> {
+    match &t.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        Token::Word(w) => Some(w.value.clone()),
+        _ => None,
+    }
+}
+
+fn synth(token: Token, like: &TokenWithSpan) -> TokenWithSpan {
+    TokenWithSpan::new(token, like.span)
+}
+
+fn quoted(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    synth(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), like)
+}
+
+fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    synth(Token::make_keyword(name), like)
+}
+
+/// Index of the parenthesis closing the one at `open`.
+fn closing(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, t) in toks.iter().enumerate().skip(open) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Positions of the tokens at bracket depth 0 for which `pred` holds.
+fn top_level(toks: &[TokenWithSpan], pred: impl Fn(&TokenWithSpan) -> bool) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            _ if depth == 0 && pred(t) => found.push(k),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for k in top_level(toks, |t| t.token == Token::Comma) {
+        parts.push(&toks[start..k]);
+        start = k + 1;
+    }
+    parts.push(&toks[start..]);
+    parts
+}
+
+struct Rewriter<'a> {
+    src: &'a SourceMap,
+}
+
+/// A rewritten construct: the spec fields and the argument expressions.
+struct Call {
+    spec: Vec<String>,
+    args: Vec<Vec<TokenWithSpan>>,
+}
+
+impl Rewriter<'_> {
+    fn syntax(&self, t: &TokenWithSpan) -> PgError {
+        let e = PgError::syntax(format!("syntax error at or near \"{}\"", t.token), None);
+        match self.src.char_pos(t.span.start) {
+            Some(p) => e.with_position(p),
+            None => e,
+        }
+    }
+
+    fn expand(&self, toks: &[TokenWithSpan], depth: u32) -> Result<Vec<TokenWithSpan>> {
+        if depth > MAX_NESTING {
+            return Err(PgError::syntax("XML expression is nested too deeply".to_string(), None));
+        }
+        let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        let mut i = 0;
+        while let Some(t) = toks.get(i) {
+            let w = word(t);
+            if w.as_deref() == Some("IS") {
+                let negated = toks.get(i + 1).and_then(word).as_deref() == Some("NOT");
+                let at = i + 1 + usize::from(negated);
+                if let Some(document) = toks.get(at).filter(|d| word(d).as_deref() == Some("DOCUMENT")) {
+                    out.push(t.clone());
+                    out.push(keyword("DISTINCT", t));
+                    out.push(keyword("FROM", t));
+                    let marker = format!("{IS_DOCUMENT_MARKER} {}", u8::from(negated));
+                    out.push(quoted(&marker, document));
+                    i = at + 1;
+                    continue;
+                }
+            }
+            let name = w.filter(|w| NAMES.contains(&w.as_str()));
+            let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
+            let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
+            if let (Some(name), false, true) = (name, after_dot, open) {
+                if let Some(close) = closing(toks, i + 1) {
+                    let body = &toks[i + 2..close];
+                    self.construct(&name, t, &toks[close], body, depth, &mut out)?;
+                    i = close + 1;
+                    continue;
+                }
+            }
+            out.push(t.clone());
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn construct(
+        &self,
+        name: &str,
+        head: &TokenWithSpan,
+        close: &TokenWithSpan,
+        body: &[TokenWithSpan],
+        depth: u32,
+        out: &mut Vec<TokenWithSpan>,
+    ) -> Result<()> {
+        let mut call = Call { spec: vec![name.to_ascii_lowercase()], args: Vec::new() };
+        let mut cast_to = None;
+        match name {
+            "XMLCONCAT" => {
+                for part in split_commas(body) {
+                    call.args.push(self.expr(part, close, depth)?);
+                }
+            }
+            "XMLFOREST" => {
+                for part in split_commas(body) {
+                    self.labelled(part, close, depth, &mut call)?;
+                }
+            }
+            "XMLELEMENT" => self.element(body, close, depth, &mut call)?,
+            "XMLPI" => {
+                let parts = split_commas(body);
+                call.spec.push(self.name_clause(parts[0], close)?);
+                match parts.as_slice() {
+                    [_] => {}
+                    [_, content] => call.args.push(self.expr(content, close, depth)?),
+                    [_, _, extra, ..] => return Err(self.syntax(extra.first().unwrap_or(close))),
+                    [] => return Err(self.syntax(close)),
+                }
+            }
+            "XMLROOT" => self.root(body, close, depth, &mut call)?,
+            "XMLPARSE" => {
+                call.spec.push(self.document_or_content(body, close)?);
+                let mut rest = &body[1..];
+                let mut preserve = false;
+                if let [head @ .., a, b] = rest {
+                    let mode = word(a).filter(|m| m == "PRESERVE" || m == "STRIP");
+                    if let (Some(mode), Some("WHITESPACE")) = (mode, word(b).as_deref()) {
+                        preserve = mode == "PRESERVE";
+                        rest = head;
+                    }
+                }
+                call.spec.push(u8::from(preserve).to_string());
+                call.args.push(self.expr(rest, close, depth)?);
+            }
+            "XMLSERIALIZE" => {
+                call.spec.push(self.document_or_content(body, close)?);
+                let rest = &body[1..];
+                let Some(&as_at) = top_level(rest, |t| word(t).as_deref() == Some("AS")).last() else {
+                    return Err(self.syntax(close));
+                };
+                let mut ty = &rest[as_at + 1..];
+                let mut indent = false;
+                if let [head @ .., last] = ty {
+                    if word(last).as_deref() == Some("INDENT") {
+                        ty = head;
+                        indent = true;
+                        if let [head @ .., no] = ty {
+                            if word(no).as_deref() == Some("NO") {
+                                ty = head;
+                                indent = false;
+                            }
+                        }
+                    }
+                }
+                if ty.is_empty() {
+                    return Err(self.syntax(close));
+                }
+                call.spec.push(u8::from(indent).to_string());
+                call.args.push(self.expr(&rest[..as_at], close, depth)?);
+                let mut null = vec![keyword("CAST", head), synth(Token::LParen, head), keyword("NULL", head)];
+                null.push(keyword("AS", head));
+                null.extend_from_slice(ty);
+                null.push(synth(Token::RParen, close));
+                call.args.push(null);
+                cast_to = Some(ty.to_vec());
+            }
+            "XMLEXISTS" => return self.exists(head, close, body, depth, out),
+            _ => return Err(self.syntax(head)),
+        }
+        if let Some(ty) = &cast_to {
+            out.push(keyword("CAST", head));
+            out.push(synth(Token::LParen, head));
+            self.emit(call, head, close, out);
+            out.push(keyword("AS", head));
+            out.extend_from_slice(ty);
+            out.push(synth(Token::RParen, close));
+        } else {
+            self.emit(call, head, close, out);
+        }
+        Ok(())
+    }
+
+    fn emit(&self, call: Call, head: &TokenWithSpan, close: &TokenWithSpan, out: &mut Vec<TokenWithSpan>) {
+        out.push(quoted(XML_MARKER, head));
+        out.push(synth(Token::LParen, head));
+        let spec = call.spec.join(&SPEC_SEPARATOR.to_string());
+        out.push(synth(Token::SingleQuotedString(spec), head));
+        for arg in call.args {
+            out.push(synth(Token::Comma, head));
+            out.extend(arg);
+        }
+        out.push(synth(Token::RParen, close));
+    }
+
+    fn expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> Result<Vec<TokenWithSpan>> {
+        if toks.is_empty() {
+            return Err(self.syntax(close));
+        }
+        self.expand(toks, depth + 1)
+    }
+
+    /// `a_expr [AS ColLabel]`; an absent label is recorded as empty.
+    fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+        let mut expr = part;
+        let mut name = String::new();
+        if let [head @ .., kw, last] = part {
+            if word(kw).as_deref() == Some("AS") {
+                name = label(last).ok_or_else(|| self.syntax(last))?;
+                expr = head;
+            }
+        }
+        call.spec.push(name);
+        call.args.push(self.expr(expr, close, depth)?);
+        Ok(())
+    }
+
+    /// `NAME ColLabel`.
+    fn name_clause(&self, part: &[TokenWithSpan], close: &TokenWithSpan) -> Result<String> {
+        match part {
+            [kw, name] if word(kw).as_deref() == Some("NAME") => label(name).ok_or_else(|| self.syntax(name)),
+            [kw, _, extra, ..] if word(kw).as_deref() == Some("NAME") => Err(self.syntax(extra)),
+            [first, ..] => Err(self.syntax(first)),
+            [] => Err(self.syntax(close)),
+        }
+    }
+
+    fn document_or_content(&self, body: &[TokenWithSpan], close: &TokenWithSpan) -> Result<String> {
+        let first = body.first().ok_or_else(|| self.syntax(close))?;
+        match word(first).as_deref() {
+            Some("DOCUMENT") => Ok("document".to_string()),
+            Some("CONTENT") => Ok("content".to_string()),
+            _ => Err(self.syntax(first)),
+        }
+    }
+
+    /// `NAME ColLabel [, XMLATTRIBUTES(attr, ..)] [, a_expr, ..]`. The spec holds the element name, the
+    /// number of attributes and their labels.
+    fn element(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+        let parts = split_commas(body);
+        call.spec.push(self.name_clause(parts[0], close)?);
+        let mut rest = &parts[1..];
+        let mut attributes = Call { spec: Vec::new(), args: Vec::new() };
+        if let Some((first, others)) = rest.split_first() {
+            let is_attributes = first.first().and_then(word).as_deref() == Some("XMLATTRIBUTES")
+                && first.get(1).is_some_and(|t| t.token == Token::LParen)
+                && closing(first, 1) == Some(first.len() - 1);
+            if is_attributes {
+                for part in split_commas(&first[2..first.len() - 1]) {
+                    self.labelled(part, close, depth, &mut attributes)?;
+                }
+                rest = others;
+            }
+        }
+        call.spec.push(attributes.spec.len().to_string());
+        call.spec.append(&mut attributes.spec);
+        call.args.append(&mut attributes.args);
+        for part in rest {
+            call.args.push(self.expr(part, close, depth)?);
+        }
+        Ok(())
+    }
+
+    /// `a_expr, VERSION (a_expr | NO VALUE) [, STANDALONE (YES | NO | NO VALUE)]`.
+    fn root(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+        let parts = split_commas(body);
+        let (value, version, standalone) = match parts.as_slice() {
+            [v, ver] => (*v, *ver, None),
+            [v, ver, s] => (*v, *ver, Some(*s)),
+            _ => return Err(self.syntax(close)),
+        };
+        call.args.push(self.expr(value, close, depth)?);
+        let Some((kw, version)) = version.split_first() else { return Err(self.syntax(close)) };
+        if word(kw).as_deref() != Some("VERSION") {
+            return Err(self.syntax(kw));
+        }
+        let words = |toks: &[TokenWithSpan]| toks.iter().filter_map(word).collect::<Vec<_>>().join(" ");
+        if words(version) != "NO VALUE" {
+            call.args.push(self.expr(version, close, depth)?);
+        }
+        let mode = match standalone {
+            None => "omitted",
+            Some(s) => match words(s).as_str() {
+                "STANDALONE YES" => "yes",
+                "STANDALONE NO" => "no",
+                "STANDALONE NO VALUE" => "novalue",
+                _ => return Err(self.syntax(s.first().unwrap_or(close))),
+            },
+        };
+        call.spec.push(mode.to_string());
+        Ok(())
+    }
+
+    /// `c_expr PASSING [BY {REF|VALUE}] c_expr [BY {REF|VALUE}]` -> `"xmlexists"(path, document)`.
+    fn exists(
+        &self,
+        head: &TokenWithSpan,
+        close: &TokenWithSpan,
+        body: &[TokenWithSpan],
+        depth: u32,
+        out: &mut Vec<TokenWithSpan>,
+    ) -> Result<()> {
+        let Some(&passing) = top_level(body, |t| word(t).as_deref() == Some("PASSING")).first() else {
+            return Err(self.syntax(close));
+        };
+        let mechanism = |toks: &[TokenWithSpan]| {
+            matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
+                && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
+        };
+        let mut document = &body[passing + 1..];
+        if document.len() > 2 && mechanism(&document[..2]) {
+            document = &document[2..];
+        }
+        if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
+            document = &document[..document.len() - 2];
+        }
+        out.push(quoted("xmlexists", head));
+        out.push(synth(Token::LParen, head));
+        out.extend(self.expr(&body[..passing], close, depth)?);
+        out.push(synth(Token::Comma, head));
+        out.extend(self.expr(document, close, depth)?);
+        out.push(synth(Token::RParen, close));
+        Ok(())
+    }
+}

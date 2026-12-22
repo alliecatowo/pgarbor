@@ -113,6 +113,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             if let Some(e) = super::expr_sqljson::bind_is_json(b, l, r, ec)? {
                 return Ok(e);
             }
+            if let Some(e) = super::expr_xml::bind_is_document(b, l, r, ec)? {
+                return Ok(e);
+            }
             let op_pos = binary_op_pos(b.src, l);
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
