@@ -351,6 +351,18 @@ pub struct TypeAcl {
     pub acl: Acl,
 }
 
+/// The current name, schema and owner of a built-in operator class or family that ALTER changed,
+/// stored under the built-in's OID. Everything else about it stays the compiled-in row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinNamed {
+    pub oid: Oid,
+    /// An operator family, else an operator class.
+    pub family: bool,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -385,6 +397,8 @@ pub enum ExtObject {
     /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
     DroppedBuiltin(Oid),
     TypeAcl(TypeAcl),
+    // Appended last (persisted encoding).
+    BuiltinNamed(BuiltinNamed),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -427,6 +441,7 @@ impl ExtObject {
             ExtObject::UserMapping(m) => m.oid,
             ExtObject::DroppedBuiltin(oid) => *oid,
             ExtObject::TypeAcl(a) => a.oid,
+            ExtObject::BuiltinNamed(b) => b.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

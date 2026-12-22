@@ -457,6 +457,11 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::CreateIndex(spec) if spec.concurrently => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE INDEX CONCURRENTLY cannot be executed from a function"))
         }
+        S::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
+            pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) =>
+        {
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot be executed from a function"))
+        }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexMultiple(command), .. } => Err(PgError::new(

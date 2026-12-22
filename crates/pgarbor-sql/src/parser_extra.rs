@@ -2810,7 +2810,7 @@ fn parse_alter_index_rename(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name {ATTACH PARTITION p {FOR VALUES ..|DEFAULT} | DETACH PARTITION p
 /// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX name ATTACH PARTITION p` (PG `partition_cmd`,
-/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH CONCURRENTLY / FINALIZE are 0A000.
+/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH takes CONCURRENTLY or FINALIZE.
 fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     let is_index = cx.word("INDEX");
@@ -2836,13 +2836,17 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("PARTITION")?;
     let partition = cx.object_name()?;
     if !attach {
-        if !is_index && is_eof(&cx.peek()) {
-            return Ok(ExtraStatement::DetachPartition { if_exists, name, partition });
+        let mode = if cx.word("CONCURRENTLY") {
+            crate::ir::DetachMode::Concurrently
+        } else if cx.word("FINALIZE") {
+            crate::ir::DetachMode::Finalize
+        } else {
+            crate::ir::DetachMode::Plain
+        };
+        if is_index || !is_eof(&cx.peek()) {
+            return Err(cx.fail_here());
         }
-        while !is_eof(&cx.peek()) {
-            cx.p.next_token();
-        }
-        return Ok(unsupported("ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE"));
+        return Ok(ExtraStatement::DetachPartition { if_exists, name, partition, mode });
     }
     if is_index {
         return Ok(ExtraStatement::AttachIndexPartition { name, partition });

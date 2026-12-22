@@ -772,6 +772,8 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
         ExtObject::TypeAcl(_) => ObjClass::Type,
         ExtObject::OpFamily(_) => ObjClass::OpFamily,
+        ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,
+        ExtObject::BuiltinNamed(_) => ObjClass::OpClass,
         ExtObject::OpClass(_) => ObjClass::OpClass,
         ExtObject::Cast(_) => ObjClass::Cast,
         ExtObject::Conversion(_) => ObjClass::Conversion,

@@ -357,6 +357,7 @@ impl<'a> CatalogTxn<'a> {
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
         let relation = Relation {
+    had_subclass: false, had_index: false,
             oid,
             name: spec.name.clone(),
             namespace: spec.namespace,
