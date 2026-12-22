@@ -23,7 +23,8 @@
 //!   REVOKE: `GRANT OPTION FOR` -> `grant_option = true`, `CASCADE` -> `cascade`.
 //! * Order of checks follows `ExecuteGrantStmt`: grantor, objects, grantees, then privilege validity.
 //!
-//! `ALTER DEFAULT PRIVILEGES` is an `ExtraStatement::Unsupported`.
+//! `ALTER DEFAULT PRIVILEGES` is `ExtraStatement::AlterDefaultPrivileges`: `bind_alter_default_privileges`
+//! validates it like PG and then reports 0A000 (the default ACL catalog is not implemented).
 //!
 //! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
 //! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
@@ -46,6 +47,7 @@ use super::context::Binder;
 use super::dispatch::GRANT_ROUTINE_KEY;
 use super::types;
 use crate::diag;
+use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject};
 use crate::ir::BoundStatement;
 use crate::names::QualName;
 
@@ -185,6 +187,99 @@ pub fn bind_grant(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         ),
         _ => Err(PgError::internal("binder: bind_grant called with a statement that is not GRANT or REVOKE")),
     }
+}
+
+/// `ALTER DEFAULT PRIVILEGES` (PG `ExecAlterDefaultPrivilegesStmt` and `SetDefaultACL`). Checks run in
+/// PG's order: privilege names (42601 `unrecognized privilege type`), `FOR ROLE` roles and grantees
+/// (42704), column lists and privileges that the object kind lacks (0LP01), `IN SCHEMA` schemas
+/// (3F000), `IN SCHEMA` with `SCHEMAS` or `LARGE OBJECTS` (0LP01), and grant options for PUBLIC (0LP01).
+/// A statement that passes all of them is reported as 0A000: default ACL rows are not stored yet.
+pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges) -> Result<BoundStatement> {
+    let mut named = Vec::new();
+    if let Some(names) = &s.privileges {
+        for name in names {
+            named.push(default_acl_privilege(name)?);
+        }
+    }
+    for id in &s.for_roles {
+        role_from_ident(b, id)?;
+    }
+    let mut grantees = Vec::new();
+    for id in &s.grantees {
+        grantees.push(default_acl_grantee(b, id)?);
+    }
+    if s.has_column_list {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "default privileges cannot be set for columns"));
+    }
+    let (valid, word) = match s.object {
+        DefaultAclObject::Tables => (acl_mode::ALL_RELATION, "relation"),
+        DefaultAclObject::Sequences => (acl_mode::ALL_SEQUENCE, "sequence"),
+        DefaultAclObject::Functions => (acl_mode::ALL_FUNCTION, "function"),
+        DefaultAclObject::Types => (acl_mode::ALL_TYPE, "type"),
+        DefaultAclObject::Schemas => (acl_mode::ALL_SCHEMA, "schema"),
+        DefaultAclObject::LargeObjects => (acl_mode::SELECT | acl_mode::UPDATE, "large object"),
+    };
+    if let Some((display, _)) = named.iter().find(|(_, bit)| bit & !valid != 0) {
+        return Err(PgError::new(
+            INVALID_GRANT_OPERATION,
+            format!("invalid privilege type {display} for {word}"),
+        ));
+    }
+    for id in &s.schemas {
+        let name = b.ident(id);
+        b.env.namespace_oid(&name)?;
+        let kind = match s.object {
+            DefaultAclObject::Schemas => Some("SCHEMAS"),
+            DefaultAclObject::LargeObjects => Some("LARGE OBJECTS"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Err(PgError::new(
+                INVALID_GRANT_OPERATION,
+                format!("cannot use IN SCHEMA clause when using GRANT/REVOKE ON {kind}"),
+            ));
+        }
+    }
+    if s.is_grant && s.with_grant_option && grantees.contains(&0) {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "grant options can only be granted to roles"));
+    }
+    Err(diag::unsupported_construct("ALTER DEFAULT PRIVILEGES", None))
+}
+
+/// One privilege name of `ALTER DEFAULT PRIVILEGES`: the PG display word and its acl bit. Unknown names
+/// are 42601 `unrecognized privilege type "x"` (unquoted names are shown lowercased, as PG does).
+fn default_acl_privilege(name: &Ident) -> Result<(&'static str, u32)> {
+    let upper = name.value.to_ascii_uppercase();
+    let known = match upper.as_str() {
+        "SELECT" => ("SELECT", acl_mode::SELECT),
+        "INSERT" => ("INSERT", acl_mode::INSERT),
+        "UPDATE" => ("UPDATE", acl_mode::UPDATE),
+        "DELETE" => ("DELETE", acl_mode::DELETE),
+        "TRUNCATE" => ("TRUNCATE", acl_mode::TRUNCATE),
+        "REFERENCES" => ("REFERENCES", acl_mode::REFERENCES),
+        "TRIGGER" => ("TRIGGER", acl_mode::TRIGGER),
+        "CREATE" => ("CREATE", acl_mode::CREATE),
+        "CONNECT" => ("CONNECT", acl_mode::CONNECT),
+        "TEMP" | "TEMPORARY" => ("TEMP", acl_mode::CREATE_TEMP),
+        "EXECUTE" => ("EXECUTE", acl_mode::EXECUTE),
+        "USAGE" => ("USAGE", acl_mode::USAGE),
+        "SET" => ("SET", acl_mode::SET),
+        "MAINTAIN" => ("MAINTAIN", acl_mode::MAINTAIN),
+        _ => {
+            let shown = if name.quote_style.is_none() { name.value.to_ascii_lowercase() } else { name.value.clone() };
+            return Err(PgError::new(SqlState(*b"42601"), format!("unrecognized privilege type \"{shown}\"")));
+        }
+    };
+    Ok(known)
+}
+
+/// A grantee of `ALTER DEFAULT PRIVILEGES`: unquoted `PUBLIC` is OID 0, other names go through
+/// [`role_from_ident`] (42704 for unknown roles).
+fn default_acl_grantee(b: &mut Binder, id: &Ident) -> Result<Oid> {
+    if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("public") {
+        return Ok(0);
+    }
+    role_from_ident(b, id)
 }
 
 /// `GRANT role TO member` / `REVOKE role FROM member` (called by `bind_grant` when the statement is the
@@ -899,6 +994,31 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].columns, vec![relname, relnamespace]);
         assert_eq!(specs[0].privileges, PrivilegeSet::Bits(acl_mode::SELECT));
+        Ok(())
+    }
+
+    #[test]
+    fn alter_default_privileges_validation_errors_match_pg() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let e = error_of(&env, "alter default privileges grant fooo on tables to postgres");
+        assert_eq!(e.sqlstate.code(), "42601");
+        assert_eq!(e.message, "unrecognized privilege type \"fooo\"");
+        let e = error_of(&env, "alter default privileges grant execute on tables to postgres");
+        assert_eq!(e.sqlstate.code(), "0LP01");
+        assert_eq!(e.message, "invalid privilege type EXECUTE for relation");
+        let e = error_of(&env, "alter default privileges grant select on tables to public with grant option");
+        assert_eq!(e.sqlstate.code(), "0LP01");
+        assert_eq!(e.message, "grant options can only be granted to roles");
+        let e = error_of(&env, "alter default privileges grant select on tables to nobody_here");
+        assert_eq!(e.sqlstate.code(), "42704");
+        Ok(())
+    }
+
+    #[test]
+    fn alter_default_privileges_valid_statement_is_unsupported() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let e = error_of(&env, "alter default privileges grant select on tables to postgres");
+        assert_eq!(e.sqlstate.code(), "0A000");
         Ok(())
     }
 
