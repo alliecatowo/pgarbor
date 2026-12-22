@@ -52,7 +52,12 @@ fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Visit<'
                     walk_expr(e, depth, f)?;
                 }
             }
-            RangeKind::Relation { .. } | RangeKind::Cte { .. } => {}
+            RangeKind::Relation { sample, .. } => {
+                for e in sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                    walk_expr(e, depth, f)?;
+                }
+            }
+            RangeKind::Cte { .. } => {}
         }
     }
     Ok(())

@@ -1,7 +1,6 @@
 # pgarbor-core — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-core.json`
-(CORE-01..CORE-16).
+Status: RATIFIED skeleton (contract freeze). Feature ids: (CORE-01..CORE-16).
 Amendments: `pgarbor-core-01-id-allocation`, `pgarbor-core-02-sessions-databases-branch-scope`.
 Depends on: pgarbor-common, pgarbor-storage, pgarbor-branches.
 

@@ -72,8 +72,8 @@ Names and purpose only. Never put values in the repo or in this file. Set values
 | `PGARBOR_CONTAINER_RUNTIME` | Optional | Container CLI the harness shells out to: `podman` or `docker`. Unset, the harness uses the first of podman or docker found on PATH. | Cloud environment settings, or per command |
 | `PGARBOR_PG_SOURCE` | Optional | PostgreSQL source reference path (default `~/develop/reference/postgres-18`). | Cloud environment settings, or leave to the script default |
 | `PGARBOR_DB` | Optional | Default database file for the `pgarbor` CLI. | Cloud environment settings |
-| `PGARBOR_REPO` | Optional | Repo root override for the harness and factory (otherwise discovered). | Cloud environment settings |
-| `PGARBOR_FAULT_SEEDS`, `PGARBOR_FAULT_SEED`, `PGARBOR_FAULT_CRASH_AT` | Optional | Fault-suite seeds and repro crash points. Set by the factory campaign or by hand. | Per command |
+| `PGARBOR_REPO` | Optional | Repo root override for the harness (otherwise discovered). | Cloud environment settings |
+| `PGARBOR_FAULT_SEEDS`, `PGARBOR_FAULT_SEED`, `PGARBOR_FAULT_CRASH_AT` | Optional | Fault-suite seeds and repro crash points. Set by hand. | Per command |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Optional, do not set | See GitHub auth below. Leaving them unset lets the GitHub proxy inject credentials. | Not needed |
 | `BUILD`, `STRICT`, `ORACLE_PORTS`, `SKIP_PG_SOURCE` | Optional | Setup-script switches (see the header of `scripts/cloud-setup.sh`). | Script: read from the environment when the script runs |
 

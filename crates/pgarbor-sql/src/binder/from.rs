@@ -67,9 +67,9 @@ use sqlparser::ast::{
 };
 
 use super::context::{Binder, ExprCtx};
-use super::{cte, expr_func, join, scope, select, types, values};
+use super::{coerce, cte, expr, expr_func, join, scope, select, types, values};
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, RangeColumn, RangeEntry, RangeFunction, RangeKind};
+use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
 use crate::names::QualName;
 use crate::parser;
 
@@ -124,9 +124,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         } => {
             let pos = b.pos(name);
             if sample.is_some() {
-                return Err(diag::unsupported_construct("TABLESAMPLE", pos));
+                return Err(diag::syntax_error_near("TABLESAMPLE", pos));
             }
-            if !with_hints.is_empty() {
+            let clause = tablesample_hints(with_hints);
+            if !with_hints.is_empty() && clause.is_none() {
                 return Err(diag::syntax_error_near("WITH", pos));
             }
             if version.is_some() {
@@ -155,7 +156,11 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));
                     }
-                    bind_named_table(b, name, alias.as_ref())
+                    let item = bind_named_table(b, name, alias.as_ref())?;
+                    if let Some(clause) = clause {
+                        bind_tablesample(b, &item, pos, clause)?;
+                    }
+                    Ok(item)
                 }
             }
         }
@@ -175,7 +180,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         }
         TableFactor::Derived { lateral, subquery, alias, sample } => {
             if sample.is_some() {
-                return Err(diag::unsupported_construct("TABLESAMPLE", None));
+                return Err(diag::syntax_error_near("TABLESAMPLE", None));
             }
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
@@ -245,6 +250,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
             rel_kind: rel.kind,
             only,
             pseudo: None,
+            sample: None,
         },
         alias: alias.map(str::to_string).unwrap_or_else(|| rel.name.clone()),
         columns,
@@ -404,6 +410,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                     rel_kind: RelKind::Sequence,
                     only: false,
                     pseudo: None,
+                    sample: None,
                 },
                 alias: alias_name.clone().unwrap_or_else(|| seq.name.clone()),
                 columns,
@@ -562,6 +569,9 @@ fn bind_function_factor(
     with_ordinality: bool,
     alias: Option<&TableAlias>,
 ) -> Result<FromItem> {
+    if is_marker_name(name, crate::parser_sqljson::SQLJSON_MARKER) {
+        return bind_json_table(b, &args, with_ordinality, alias);
+    }
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
@@ -663,6 +673,29 @@ fn bind_function_factor(
     register_entry(b, entry)
 }
 
+/// `FROM JSON_TABLE(..)`: a function item whose columns the table itself declares.
+fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, alias: Option<&TableAlias>) -> Result<FromItem> {
+    let (call, mut columns) = super::expr_sqljson::bind_table(b, args)?;
+    let count = columns.len();
+    if with_ordinality {
+        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+    }
+    let mut entry = RangeEntry {
+        kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
+        alias: alias.map_or_else(|| "json_table".to_string(), |a| b.ident(&a.name)),
+        columns,
+        lateral: true,
+        visible: true,
+        access: AccessNeeded::default(),
+    };
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
+    }
+    let own = entry.columns[..count].to_vec();
+    entry.kind = RangeKind::Function { funcs: vec![RangeFunction { expr: call, columns: own }], with_ordinality };
+    register_entry(b, entry)
+}
+
 /// `unnest(a, b, ...)` in FROM (PG: the arrays expand side by side, as with `ROWS FROM`): one unnest call
 /// per argument. The function scan zips them and pads the shorter ones with NULL.
 fn bind_multi_unnest(
@@ -717,6 +750,128 @@ fn bind_multi_unnest(
         .collect();
     entry.kind = RangeKind::Function { funcs, with_ordinality };
     register_entry(b, entry)
+}
+
+/// A `TABLESAMPLE` clause as carried by the parser's marker table hints.
+struct SampleClause<'a> {
+    method: &'a Function,
+    repeatable: Option<&'a Function>,
+}
+
+fn tablesample_hints(hints: &[Expr]) -> Option<SampleClause<'_>> {
+    let marked = |e: &Expr, marker: &str| matches!(e, Expr::Function(f) if f.name.0.first().and_then(|p| p.as_ident()).is_some_and(|i| i.value == marker));
+    match hints {
+        [m @ Expr::Function(method), rest @ ..] if marked(m, parser::TABLESAMPLE_MARKER) => {
+            let repeatable = match rest {
+                [] => None,
+                [r @ Expr::Function(f)] if marked(r, parser::REPEATABLE_MARKER) => Some(f),
+                _ => return None,
+            };
+            Some(SampleClause { method, repeatable })
+        }
+        _ => None,
+    }
+}
+
+/// The plain expression list of a marker call (PG `expr_list`).
+fn sample_args(f: &Function) -> Result<Vec<&Expr>> {
+    let bad = || diag::syntax_error_near("(", None);
+    match &f.args {
+        FunctionArguments::List(l) if l.duplicate_treatment.is_none() && l.clauses.is_empty() => l
+            .args
+            .iter()
+            .map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e),
+                _ => Err(bad()),
+            })
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
+/// PG `transformRangeTableSample`: check the relation kind, the method and the argument count, then
+/// bind the arguments, which see no other item of this FROM level.
+fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, clause: SampleClause<'_>) -> Result<()> {
+    let wrong_object = || {
+        at(
+            PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "TABLESAMPLE clause can only be applied to tables and materialized views",
+            ),
+            rel_pos,
+        )
+    };
+    let FromItem::Range(rt) = item else { return Err(wrong_object()) };
+    let index = (*rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("invalid range table index"))?;
+    let oid = match b.scope_mut()?.range_table.get(index).map(|e| &e.kind) {
+        Some(RangeKind::Relation {
+            oid, rel_kind: RelKind::Table | RelKind::MatView | RelKind::PartitionedTable, ..
+        }) => *oid,
+        _ => return Err(wrong_object()),
+    };
+    if oid < 16384 {
+        return Err(PgError::unimplemented("SQL-23", "TABLESAMPLE on a system catalog"));
+    }
+
+    let names = &clause.method.name.0[1..];
+    let method_pos = names.first().and_then(|p| p.as_ident()).and_then(|i| b.pos(&ObjectName(vec![ObjectNamePart::Identifier(i.clone())])));
+    let parts: Vec<String> = names.iter().filter_map(|p| p.as_ident()).map(|i| b.ident(i)).collect();
+    let method = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["bernoulli"] | ["pg_catalog", "bernoulli"] => SampleMethod::Bernoulli,
+        ["system"] | ["pg_catalog", "system"] => SampleMethod::System,
+        _ => {
+            return Err(at(
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                method_pos,
+            ))
+        }
+    };
+    let args = sample_args(clause.method)?;
+    let [percent] = args.as_slice() else {
+        return Err(at(
+            PgError::new(
+                SqlState::INVALID_TABLESAMPLE_ARGUMENT,
+                format!("tablesample method {} requires 1 argument, not {}", method.name(), args.len()),
+            ),
+            method_pos,
+        ));
+    };
+    let seed = match clause.repeatable.map(sample_args).transpose()?.as_deref() {
+        None => None,
+        Some([e]) => Some(*e),
+        Some(_) => return Err(diag::syntax_error_near(",", None)),
+    };
+
+    let (base, saved) = hide_earlier_items(b)?;
+    // A LATERAL subquery could see the items before this relation, so errors suggest it.
+    let hint_base = b.lateral_hint_items.len();
+    let level = b.scopes.len() - 1;
+    let earlier = saved.len().saturating_sub(1);
+    b.lateral_hint_items.extend(
+        saved.iter().take(earlier).enumerate().filter_map(|(offset, &(only, ok))| (!only || ok).then_some((level, base + offset))),
+    );
+    let bound = (|| {
+        let arg = expr::bind_arg(b, percent, ExprCtx::function_in_from())?;
+        let percent = coerce::coerce_to_specific(b, &arg, TypeId::of(oids::FLOAT4), "TABLESAMPLE")?;
+        let repeatable = match seed {
+            Some(e) => {
+                let arg = expr::bind_arg(b, e, ExprCtx::function_in_from())?;
+                Some(coerce::coerce_to_specific(b, &arg, TypeId::of(oids::FLOAT8), "REPEATABLE")?)
+            }
+            None => None,
+        };
+        Ok::<_, PgError>(TableSample { method, percent, repeatable })
+    })();
+    b.lateral_hint_items.truncate(hint_base);
+    for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
+        item.lateral_only = only;
+        item.lateral_ok = ok;
+    }
+    let bound = bound?;
+    if let Some(RangeKind::Relation { sample, .. }) = b.scope_mut()?.range_table.get_mut(index).map(|e| &mut e.kind) {
+        *sample = Some(Box::new(bound));
+    }
+    Ok(())
 }
 
 /// Is `name` the single-identifier marker `marker` (`crate::parser::ROWS_FROM_MARKER` and friends)?

@@ -23,6 +23,7 @@
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
 //! * [`exec_drop_database`]: 0A000 `DROP DATABASE` (single database per branch) except for `IF EXISTS`
 //!   on a database that does not exist -> NOTICE `database "x" does not exist, skipping`.
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
@@ -31,6 +32,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
+use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
@@ -143,6 +145,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         let name = relation_name(snap, oid)?;
         lock_for_truncate(cx, &name, oid)?;
         truncate_perm(cx, oid)?;
+        check_no_pending_events(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
     }
 
@@ -166,6 +169,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
                 lock_for_truncate(cx, &name, child)?;
                 cx.notice(notice(format!("truncate cascades to table \"{name}\"")));
                 truncate_perm(cx, child)?;
+                check_no_pending_events(cx, snap, child, "TRUNCATE")?;
                 rels.push(child);
             }
         }
@@ -195,6 +199,13 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             delete_relation_data(&mut ex, oid)?;
             for idx in snap.indexes_of(oid) {
                 delete_relation_data(&mut ex, idx.oid)?;
+                // An empty BRIN index still knows the size of its ranges.
+                if idx.method == IndexMethod::Brin && idx.valid {
+                    let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
+                    if let Some(i) = td.index(idx.oid) {
+                        crate::index_maint::build_index(&mut ex, &td, i)?;
+                    }
+                }
             }
         }
     }

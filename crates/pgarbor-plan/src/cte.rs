@@ -271,6 +271,7 @@ fn block_exprs(q: &BoundQuery) -> Vec<&BoundExpr> {
             for rte in &sel.range_table {
                 match &rte.kind {
                     RangeKind::Function { funcs, .. } => out.extend(funcs.iter().map(|f| &f.expr)),
+                    RangeKind::Relation { sample, .. } => out.extend(sample.iter().flat_map(|s| s.exprs())),
                     RangeKind::Values { values } => {
                         for row in &values.rows {
                             out.extend(row.iter());

@@ -99,14 +99,13 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         | ObjClass::AmOp | ObjClass::AmProc | ObjClass::Conversion => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
         }
-        ObjClass::Language => {
-            Ok(builtin::LANGUAGES.iter().find(|l| l.oid == addr.oid).map(|l| format!("language {}", l.name)))
-        }
         ObjClass::AccessMethod => Ok(builtin::ACCESS_METHODS
             .iter()
             .find(|a| a.oid == addr.oid)
             .map(|a| format!("access method {}", a.name))),
-        ObjClass::Extension | ObjClass::TsConfig => Ok(crate::ext::describe_ext(env, addr)?.flatten()),
+        ObjClass::Extension | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::Transform => {
+            Ok(crate::ext::describe_ext(env, addr)?.flatten())
+        }
         ObjClass::Rewrite => {
             // The `_RETURN` rule of a view or materialized view; its OID is the relation's OID.
             match snap.relation(addr.oid) {
@@ -171,12 +170,14 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Cast
         | ObjClass::Extension
         | ObjClass::TsConfig
+        | ObjClass::TsDictionary
         | ObjClass::OpClass
         | ObjClass::OpFamily
         | ObjClass::AmOp
         | ObjClass::AmProc
-        | ObjClass::Conversion => crate::ext::type_description_ext(env, addr).flatten(),
-        ObjClass::Language => builtin::LANGUAGES.iter().find(|l| l.oid == addr.oid).map(|_| "language"),
+        | ObjClass::Conversion
+        | ObjClass::Language
+        | ObjClass::Transform => crate::ext::type_description_ext(env, addr).flatten(),
         ObjClass::AccessMethod => builtin::ACCESS_METHODS.iter().find(|a| a.oid == addr.oid).map(|_| "access method"),
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())

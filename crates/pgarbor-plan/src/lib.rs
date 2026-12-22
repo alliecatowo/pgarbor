@@ -1,7 +1,7 @@
 //! PGArbor planner: bound IR -> logical plan -> optimized physical plan, plus EXPLAIN.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-plan.md` and `contracts/leases/pgarbor-plan.json` (PLN-01..).
+//! `contracts/crates/pgarbor-plan.md`.
 //!
 //! ## Pipeline (`planner::plan_statement`)
 //! ```text
@@ -21,6 +21,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod agg;
+pub mod bitmap;
 pub mod build;
 pub mod build_dml;
 pub mod build_merge;

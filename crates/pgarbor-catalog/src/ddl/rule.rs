@@ -24,6 +24,8 @@ pub(crate) enum Renamed<'a> {
     Column { table: Oid, attnum: i16 },
     Relation { schema: &'a str, name: &'a str },
     Schema { name: &'a str },
+    /// A function or type, renamed or moved.
+    Object(ObjectAddress),
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -33,7 +35,7 @@ impl<'a> CatalogTxn<'a> {
     pub(crate) fn require_no_rule_names(&mut self, renamed: Renamed<'_>) -> Result<()> {
         let snap = self.snapshot()?;
         let needle = match renamed {
-            Renamed::Column { .. } => None,
+            Renamed::Column { .. } | Renamed::Object(_) => None,
             Renamed::Relation { schema, name } => {
                 Some(format!("{}.{}", quote_identifier(schema)?, quote_identifier(name)?))
             }
@@ -41,6 +43,7 @@ impl<'a> CatalogTxn<'a> {
         };
         let used = snap.user_relations().into_iter().flat_map(|r| r.rules.iter()).any(|rule| match &renamed {
             Renamed::Column { table, attnum } => rule.depends_on.contains(&ObjectAddress::column(*table, *attnum)),
+            Renamed::Object(addr) => rule.depends_on.contains(addr),
             _ => needle.as_deref().is_some_and(|n| {
                 rule.exec_qual.iter().chain(rule.exec_actions.iter()).any(|text| text.contains(n))
             }),

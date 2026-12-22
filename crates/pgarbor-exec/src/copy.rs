@@ -22,7 +22,7 @@
 //!   (`TargetTable` defaults: bound exprs over the target; use `eval_standalone` after
 //!   `columns_to_input_refs`), apply `where_` (over the full row, FALSE/NULL skips), run
 //!   `dml_insert::insert_row` for each row (all constraints, indexes, FKs; end-of-statement
-//!   `fk::run_pending` once). BATCH row ids per chunk of rows. Tag `COPY n`.
+//!   `after::finish_query` once). BATCH row ids per chunk of rows. Tag `COPY n`.
 //!
 //! ## Text format rules (`CopyFormat::Text`, delimiter default TAB, null string `\N`)
 //! Rows end with `\n` (accept `\r\n`/`\r` on input only if consistent; PG complains
@@ -65,7 +65,7 @@ use crate::build::open_plan;
 use crate::context::ExecContext;
 use crate::dml_insert;
 use crate::eval;
-use crate::fk;
+use crate::after;
 use crate::perm;
 use crate::result::ExecResult;
 use crate::rowstore::HeapCursor;
@@ -1095,7 +1095,7 @@ fn copy_from_rows(
         dml_insert::insert_row(&mut ex, td, row)?;
         count += 1;
     }
-    fk::run_pending(&mut ex)?;
+    after::finish_query(ex.cx)?;
     Ok(count)
 }
 
