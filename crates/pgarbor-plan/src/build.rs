@@ -154,7 +154,7 @@ fn select_exprs(sel: &BoundSelect) -> Vec<&BoundExpr> {
 fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect) -> Result<()> {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
-            if !matches!(scan.source, ScanSource::Table { .. }) {
+            if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
                 return Ok(());
             }
             let rt = scan.rt_index;
@@ -256,6 +256,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 },
                 is_virtual,
             }
+            .sampled(match &entry.kind {
+                RangeKind::Relation { sample, .. } => sample.clone(),
+                _ => None,
+            })
         }
         RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
         RangeKind::Function { funcs, with_ordinality } => {
@@ -841,6 +845,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: "c".to_string(),
             columns: Vec::new(),
@@ -880,6 +885,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: "missing".to_string(),
             columns: Vec::new(),

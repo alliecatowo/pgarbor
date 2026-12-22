@@ -18,7 +18,7 @@
 //!   its range entry (`Column{rt_index: k, attnum: i+1}` <-> child slot `i`).
 //! * View references were already expanded to sub-queries by the binder.
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, GroupBy, LockStrength, LockWait};
+use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, GroupBy, LockStrength, LockWait, TableSample};
 use pgarbor_types::TypeId;
 
 use crate::plan::{FunctionItem, JoinType, OutCol, SetOpCmd, SortKeySpec, TableRef};
@@ -71,6 +71,8 @@ pub enum LogicalNode {
 pub enum ScanSource {
     /// Base table or virtual catalog relation (`is_virtual` = `oid < 16384`).
     Table { table: TableRef, is_virtual: bool },
+    /// Base table read through `TABLESAMPLE`: always a sequential scan, never an index path.
+    Sample { table: TableRef, sample: Box<TableSample> },
     Subquery(LogicalPlan),
     Function { funcs: Vec<FunctionItem>, with_ordinality: bool },
     Values { rows: Vec<Vec<BoundExpr>> },
@@ -80,6 +82,16 @@ pub enum ScanSource {
     WorkTable { cte_id: u32 },
     /// `SELECT` without FROM: exactly one empty row.
     OneRow,
+}
+
+impl ScanSource {
+    /// A `Table` source turned into `Sample` when a `TABLESAMPLE` clause is present.
+    pub(crate) fn sampled(self, sample: Option<Box<TableSample>>) -> ScanSource {
+        match (self, sample) {
+            (ScanSource::Table { table, .. }, Some(sample)) => ScanSource::Sample { table, sample },
+            (source, _) => source,
+        }
+    }
 }
 
 /// A leaf scan with its pushed-down quals.

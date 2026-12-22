@@ -298,18 +298,38 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
 
 /// Leaf scans (module docs, `Scan`).
 fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Result<PlanNode> {
-    match &scan.source {
-        ScanSource::Table { table, is_virtual } => {
-            if !*is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
-                return crate::inherit::plan_inherited_scan(st, lp, scan, table);
+    let processed;
+    let source = match &scan.source {
+        ScanSource::Sample { table, sample } => {
+            let mut sample = sample.clone();
+            for e in sample.exprs_mut() {
+                let folded = crate::simplify::simplify_expr(st, e.clone())?;
+                *e = subplan::process_sublinks(st, folded)?;
             }
-            if !*is_virtual {
+            processed = ScanSource::Sample { table: table.clone(), sample };
+            &processed
+        }
+        other => other,
+    };
+    match source {
+        ScanSource::Table { .. } | ScanSource::Sample { .. } => {
+            let (table, is_virtual) = match source {
+                ScanSource::Table { table, is_virtual } => (table, *is_virtual),
+                ScanSource::Sample { table, .. } => (table, false),
+                _ => return Err(PgError::internal("not a base table scan")),
+            };
+            if !is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
+                let mut inherited = scan.clone();
+                inherited.source = source.clone();
+                return crate::inherit::plan_inherited_scan(st, lp, &inherited, table);
+            }
+            if !is_virtual {
                 st.note_relation(table.oid);
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
-                source: scan.source.clone(),
+                source: source.clone(),
                 quals,
                 with_rowid: scan.with_rowid,
             };

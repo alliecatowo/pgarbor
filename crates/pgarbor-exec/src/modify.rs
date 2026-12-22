@@ -520,7 +520,7 @@ mod tests {
             col_types: vec![TypeId::of(23)],
         };
         let out = vec![OutCol { name: "a".to_string(), ty: TypeId::of(23) }];
-        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true] }), out)
+        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true], sample: None }), out)
     }
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {

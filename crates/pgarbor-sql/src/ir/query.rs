@@ -116,6 +116,8 @@ pub enum RangeKind {
         only: bool,
         /// Which pseudo relation this is, if any (ON CONFLICT `excluded`).
         pseudo: Option<PseudoRelation>,
+        /// `TABLESAMPLE` clause; only set on tables, materialized views and partitioned tables.
+        sample: Option<Box<TableSample>>,
     },
     /// `(SELECT ...) alias`, an expanded view, or a lateral subquery.
     Subquery { query: Box<BoundQuery> },
@@ -154,6 +156,45 @@ pub struct RangeEntry {
     /// binding values, and for entries hidden by a join alias).
     pub visible: bool,
     pub access: AccessNeeded,
+}
+
+/// Built-in tablesample methods.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SampleMethod {
+    Bernoulli,
+    System,
+}
+
+impl SampleMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            SampleMethod::Bernoulli => "bernoulli",
+            SampleMethod::System => "system",
+        }
+    }
+}
+
+/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`. Both expressions are evaluated when the scan
+/// starts (and again on each rescan).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSample {
+    pub method: SampleMethod,
+    /// `float4`.
+    pub percent: BoundExpr,
+    /// `float8`.
+    pub repeatable: Option<BoundExpr>,
+}
+
+impl TableSample {
+    pub fn exprs(&self) -> impl Iterator<Item = &BoundExpr> {
+        std::iter::once(&self.percent).chain(self.repeatable.iter())
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        std::iter::once(&mut self.percent).chain(self.repeatable.iter_mut())
+    }
 }
 
 /// Join type of a [`JoinItem`]. Semi/anti joins are created by the planner, never the binder.
