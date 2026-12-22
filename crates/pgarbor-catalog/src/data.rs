@@ -27,6 +27,8 @@ pub struct CatalogData {
     /// Extensibility objects (operators, aggregate definitions, operator families/classes, casts,
     /// conversions, collations, extensions), amendment pgarbor-catalog-09.
     pub ext: BTreeMap<Oid, ExtObject>,
+    /// Planner statistics by relation OID (amendment pgarbor-catalog-statistics).
+    pub stats: BTreeMap<Oid, std::sync::Arc<RelationStats>>,
 }
 
 impl CatalogData {
@@ -69,6 +71,9 @@ impl CatalogData {
             CatalogObject::Ext(o) => {
                 self.ext.insert(o.oid(), o);
             }
+            CatalogObject::Stats(o) => {
+                self.stats.insert(o.relation, o);
+            }
         }
     }
 
@@ -88,6 +93,7 @@ impl CatalogData {
             ObjKind::Database => self.databases.remove(&oid).is_some(),
             ObjKind::Trigger => self.triggers.remove(&oid).is_some(),
             ObjKind::Ext => self.ext.remove(&oid).is_some(),
+            ObjKind::Stats => self.stats.remove(&oid).is_some(),
             ObjKind::Description => false,
         }
     }
@@ -107,6 +113,7 @@ impl CatalogData {
             ObjKind::Database => CatalogObject::Database(self.databases.get(&oid)?.clone()),
             ObjKind::Trigger => CatalogObject::Trigger(self.triggers.get(&oid)?.clone()),
             ObjKind::Ext => CatalogObject::Ext(self.ext.get(&oid)?.clone()),
+            ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
             ObjKind::Description => return None,
         })
     }

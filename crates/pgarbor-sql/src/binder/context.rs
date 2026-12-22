@@ -151,6 +151,10 @@ impl ExprCtx {
     pub const fn index_expr() -> ExprCtx {
         ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::IndexExpression) }
     }
+    /// Expression of CREATE STATISTICS.
+    pub const fn statistics_expr() -> ExprCtx {
+        ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::StatisticsExpression) }
+    }
     /// `GENERATED ALWAYS AS (expr) STORED`.
     pub const fn generated() -> ExprCtx {
         ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::GeneratedColumn) }

@@ -1,0 +1,347 @@
+//! Planner statistics (amendment `pgarbor-catalog-statistics`): what `ANALYZE` stores.
+//!
+//! [`RelationStats`] is one persisted object per analyzed relation, keyed by the relation's OID. It
+//! holds PostgreSQL's `pg_class` estimates (`relpages`, `reltuples`, `relallvisible`), the
+//! `pg_statistic` rows of the relation and of its expression indexes, and the `pg_statistic_ext_data`
+//! rows of its statistics objects. The statistics OBJECTS (`CREATE STATISTICS`) are
+//! `ExtObject::Statistic`; keeping the collected data here means a DDL statement never copies it.
+//!
+//! Sampled values are stored with the tuple codec (hex text inside the JSON row) and floats by their
+//! bits, so a value read back is exactly the value that was collected.
+use super::common::StoredExpr;
+use pgarbor_common::Oid;
+use pgarbor_types::Datum;
+use serde::{Deserialize, Serialize};
+
+/// `pg_statistic_ext` kinds.
+pub const STATS_EXT_NDISTINCT: u8 = b'd';
+pub const STATS_EXT_DEPENDENCIES: u8 = b'f';
+pub const STATS_EXT_MCV: u8 = b'm';
+pub const STATS_EXT_EXPRESSIONS: u8 = b'e';
+
+/// `pg_statistic` slot kinds (`STATISTIC_KIND_*`).
+pub const KIND_MCV: i16 = 1;
+pub const KIND_HISTOGRAM: i16 = 2;
+pub const KIND_CORRELATION: i16 = 3;
+pub const KIND_MCELEM: i16 = 4;
+pub const KIND_DECHIST: i16 = 5;
+pub const KIND_RANGE_LENGTH_HISTOGRAM: i16 = 6;
+pub const KIND_BOUNDS_HISTOGRAM: i16 = 7;
+
+/// `pg_statistic_ext` row (a statistics object).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatisticExt {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    /// The table the object belongs to.
+    pub relation: Oid,
+    /// `stxkeys`: column numbers in ascending order.
+    pub keys: Vec<i16>,
+    /// `stxkind`: letters in the order d, f, m, e.
+    pub kinds: Vec<u8>,
+    /// `stxexprs`: expressions in definition order.
+    #[serde(default)]
+    pub exprs: Vec<StoredExpr>,
+    /// `stxstattarget` (None = NULL, the default).
+    #[serde(default)]
+    pub target: Option<i16>,
+}
+
+impl StatisticExt {
+    pub fn has_kind(&self, kind: u8) -> bool {
+        self.kinds.contains(&kind)
+    }
+}
+
+/// Everything ANALYZE and VACUUM recorded for one relation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RelationStats {
+    pub relation: Oid,
+    pub pages: i32,
+    /// -1 = never counted.
+    #[serde(with = "bits32")]
+    pub tuples: f32,
+    #[serde(default)]
+    pub all_visible: i32,
+    #[serde(default)]
+    pub indexes: Vec<IndexStats>,
+    #[serde(default)]
+    pub columns: Vec<ColumnStats>,
+    #[serde(default)]
+    pub extended: Vec<ExtendedStats>,
+}
+
+impl RelationStats {
+    pub fn new(relation: Oid) -> RelationStats {
+        RelationStats { relation, tuples: -1.0, ..RelationStats::default() }
+    }
+
+    /// Statistics of column `attnum` (`inherited`: of the whole inheritance tree).
+    pub fn column(&self, attnum: i16, inherited: bool) -> Option<&ColumnStats> {
+        self.columns.iter().find(|c| c.attnum == attnum && c.inherited == inherited)
+    }
+
+    /// Insert or replace the row of one column, keeping `(attnum, inherited)` order.
+    pub fn put_column(&mut self, stats: ColumnStats) {
+        self.columns.retain(|c| (c.attnum, c.inherited) != (stats.attnum, stats.inherited));
+        self.columns.push(stats);
+        self.columns.sort_by_key(|c| (c.attnum, c.inherited));
+    }
+
+    pub fn index(&self, oid: Oid) -> Option<&IndexStats> {
+        self.indexes.iter().find(|i| i.index == oid)
+    }
+
+    pub fn extended(&self, statistic: Oid, inherited: bool) -> Option<&ExtendedStats> {
+        self.extended.iter().find(|e| e.statistic == statistic && e.inherited == inherited)
+    }
+
+    pub fn put_extended(&mut self, stats: ExtendedStats) {
+        self.extended.retain(|e| (e.statistic, e.inherited) != (stats.statistic, stats.inherited));
+        self.extended.push(stats);
+        self.extended.sort_by_key(|e| (e.statistic, e.inherited));
+    }
+}
+
+/// `pg_class` estimates of an index, plus the `pg_statistic` rows of its expression keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub index: Oid,
+    pub pages: i32,
+    #[serde(with = "bits32")]
+    pub tuples: f32,
+    /// `attnum` = key position (1-based).
+    #[serde(default)]
+    pub columns: Vec<ColumnStats>,
+}
+
+/// One `pg_statistic` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnStats {
+    pub attnum: i16,
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(with = "bits32")]
+    pub null_frac: f32,
+    pub width: i32,
+    /// `stadistinct`: 0 unknown, positive a count, negative a fraction of the row count.
+    #[serde(with = "bits32")]
+    pub distinct: f32,
+    /// At most 5, in slot order.
+    #[serde(default)]
+    pub slots: Vec<StatSlot>,
+}
+
+impl ColumnStats {
+    pub fn slot(&self, kind: i16) -> Option<&StatSlot> {
+        self.slots.iter().find(|s| s.kind == kind)
+    }
+}
+
+/// One slot of a `pg_statistic` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatSlot {
+    pub kind: i16,
+    pub op: Oid,
+    #[serde(default)]
+    pub collation: Oid,
+    /// `stanumbersN` (empty = NULL).
+    #[serde(default, with = "vec_bits32")]
+    pub numbers: Vec<f32>,
+    /// Element type of `stavaluesN` (0 = NULL).
+    #[serde(default)]
+    pub value_type: Oid,
+    #[serde(default, with = "datum_row")]
+    pub values: Vec<Datum>,
+}
+
+/// One `pg_statistic_ext_data` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedStats {
+    pub statistic: Oid,
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(default)]
+    pub ndistinct: Option<Vec<NDistinctItem>>,
+    #[serde(default)]
+    pub dependencies: Option<Vec<DependencyItem>>,
+    #[serde(default)]
+    pub mcv: Option<Vec<McvItem>>,
+    /// One entry per expression; `None` when nothing could be computed for it.
+    #[serde(default)]
+    pub exprs: Option<Vec<Option<ColumnStats>>>,
+}
+
+/// Number of distinct combinations of `attrs` (expressions are numbered -1, -2, ...).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NDistinctItem {
+    pub attrs: Vec<i16>,
+    #[serde(with = "bits64")]
+    pub ndistinct: f64,
+}
+
+/// Degree to which all attributes but the last determine the last one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DependencyItem {
+    pub attrs: Vec<i16>,
+    #[serde(with = "bits64")]
+    pub degree: f64,
+}
+
+/// One combination of a multivariate most-common-values list (NULL = `Datum::Null`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McvItem {
+    #[serde(with = "datum_row")]
+    pub values: Vec<Datum>,
+    #[serde(with = "bits64")]
+    pub frequency: f64,
+    #[serde(with = "bits64")]
+    pub base_frequency: f64,
+}
+
+/// PG `statext_ndistinct_out` (the type output of `pg_ndistinct`).
+pub fn ndistinct_text(items: &[NDistinctItem]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        // PG prints the estimate with `%d` after a cast to int.
+        .map(|i| format!("\"{}\": {}", attr_list(&i.attrs, ", "), i.ndistinct as i32))
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+/// PG `statext_dependencies_out` (the type output of `pg_dependencies`).
+pub fn dependencies_text(items: &[DependencyItem]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .filter_map(|i| {
+            let (last, first) = i.attrs.split_last()?;
+            Some(format!("\"{} => {last}\": {:.6}", attr_list(first, ", "), i.degree))
+        })
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn attr_list(attrs: &[i16], sep: &str) -> String {
+    attrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(sep)
+}
+
+mod bits32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u32(v.to_bits())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        u32::deserialize(d).map(f32::from_bits)
+    }
+}
+
+mod bits64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.to_bits())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        u64::deserialize(d).map(f64::from_bits)
+    }
+}
+
+mod vec_bits32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[f32], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|f| f.to_bits()))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+        Ok(Vec::<u32>::deserialize(d)?.into_iter().map(f32::from_bits).collect())
+    }
+}
+
+/// A list of values as the hex text of a stored row.
+mod datum_row {
+    use pgarbor_types::{tuple, Datum};
+    use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serializer};
+    use std::fmt::Write;
+
+    pub fn serialize<S: Serializer>(v: &[Datum], s: S) -> Result<S::Ok, S::Error> {
+        let bytes = tuple::encode_row(v).map_err(|e| S::Error::custom(e.message))?;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            write!(hex, "{b:02x}").map_err(S::Error::custom)?;
+        }
+        s.serialize_str(&hex)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Datum>, D::Error> {
+        let hex = String::deserialize(d)?;
+        if hex.is_empty() {
+            return Ok(Vec::new());
+        }
+        let digit = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
+        let bytes: Option<Vec<u8>> = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|p| match p {
+                [hi, lo] => Some(digit(*hi)? << 4 | digit(*lo)?),
+                _ => None,
+            })
+            .collect();
+        let bytes = bytes.ok_or_else(|| D::Error::custom("invalid hex in stored statistics"))?;
+        tuple::decode_row(&bytes).map_err(|e| D::Error::custom(e.message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collected_values_survive_the_json_row_exactly() {
+        let stats = RelationStats {
+            relation: 16384,
+            pages: 3,
+            tuples: 0.1,
+            all_visible: 0,
+            indexes: vec![IndexStats { index: 16390, pages: 2, tuples: 7.0, columns: vec![] }],
+            columns: vec![ColumnStats {
+                attnum: 1,
+                inherited: false,
+                null_frac: 1.0 / 3.0,
+                width: 8,
+                distinct: -0.7,
+                slots: vec![StatSlot {
+                    kind: KIND_HISTOGRAM,
+                    op: 97,
+                    collation: 0,
+                    numbers: vec![0.1, f32::MIN_POSITIVE],
+                    value_type: 701,
+                    values: vec![Datum::Float8(f64::NAN), Datum::Float8(0.1 + 0.2), Datum::Text("a\"\n".into())],
+                }],
+            }],
+            extended: vec![ExtendedStats {
+                statistic: 16400,
+                inherited: true,
+                ndistinct: Some(vec![NDistinctItem { attrs: vec![1, -1], ndistinct: 11.0 }]),
+                dependencies: None,
+                mcv: Some(vec![McvItem { values: vec![Datum::Null, Datum::Int4(3)], frequency: 0.1 + 0.2, base_frequency: 1e-17 }]),
+                exprs: Some(vec![None]),
+            }],
+        };
+        let text = serde_json::to_string(&stats).expect("serialize");
+        let back: RelationStats = serde_json::from_str(&text).expect("deserialize");
+        // NaN is not equal to itself, so compare the stored form.
+        assert_eq!(serde_json::to_string(&back).expect("serialize"), text);
+        assert_eq!(back.extended, stats.extended);
+    }
+
+    #[test]
+    fn output_text_matches_postgresql() {
+        let nd = [NDistinctItem { attrs: vec![1, 2], ndistinct: 4.0 }, NDistinctItem { attrs: vec![-1, -2], ndistinct: 2.0 }];
+        assert_eq!(ndistinct_text(&nd), "{\"1, 2\": 4, \"-1, -2\": 2}");
+        let deps = [
+            DependencyItem { attrs: vec![1, 2], degree: 1.0 },
+            DependencyItem { attrs: vec![1, 2, 3], degree: 0.0005 },
+        ];
+        assert_eq!(dependencies_text(&deps), "{\"1 => 2\": 1.000000, \"1, 2 => 3\": 0.000500}");
+    }
+}
