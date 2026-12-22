@@ -421,7 +421,12 @@ pub fn bind_cast(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     // `ARRAY[]::T[]`: the empty array takes the cast's type (see `expr_misc::cast_empty_array`).
-    if let Expr::Array(arr) = operand {
+    // Parentheses around the constructor change nothing.
+    let mut bare = operand;
+    while let Expr::Nested(inner) = bare {
+        bare = inner;
+    }
+    if let Expr::Array(arr) = bare {
         if arr.named && arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
