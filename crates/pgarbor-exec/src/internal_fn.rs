@@ -10,6 +10,7 @@ use pgarbor_catalog::model::{ArgMode, Function};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{self, BuiltinProc, ProcKind};
 use pgarbor_types::context::TypeEnv;
+use pgarbor_types::contrib;
 use pgarbor_types::func::{self, FuncImpl};
 use pgarbor_types::registry::{base_type, element_type_of};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -50,7 +51,7 @@ impl Polymorphs {
         let element = element_type_of(env, ty);
         match builtin {
             _ if ty == builtin => true,
-            oids::TEXT => ty == oids::VARCHAR,
+            oids::TEXT => ty == oids::VARCHAR || physical(env, ty) == oids::TEXT,
             oids::VARCHAR => ty == oids::TEXT,
             oids::RECORD => typtype(ty) == Some(b'c'),
             ANYELEMENT => typtype(ty) != Some(b'p') && bind(&mut self.element, ty),
@@ -78,7 +79,7 @@ impl Polymorphs {
             ANYCOMPATIBLEARRAY => self.compatible.is_some() && element_type_of(env, ty) == self.compatible,
             ANYRANGE => self.range == Some(ty),
             ANYMULTIRANGE => self.multirange == Some(ty),
-            oids::TEXT => ty == oids::TEXT || ty == oids::VARCHAR,
+            oids::TEXT => ty == oids::VARCHAR || physical(env, ty) == oids::TEXT,
             oids::VARCHAR => ty == oids::VARCHAR || ty == oids::TEXT,
             _ => ty == builtin,
         }
@@ -116,6 +117,23 @@ fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
         .filter(|(_, m)| matches!(m, b'o' | b'b' | b't'))
         .map(|(t, _)| *t);
     declared_out.map(|a| a.type_oid).eq(builtin_out) && poly.result_fits(env, f.ret, p.ret)
+}
+
+/// Run `f`, a `LANGUAGE c` function. Only extension installation creates these.
+pub(crate) fn call_extension(cx: &mut ExecContext, f: &Function, args: &[Datum], want_set: bool) -> Result<CallOutput> {
+    Ok(match contrib::call(&cx.se.env, &f.body, args)? {
+        contrib::Output::Set(rows) => CallOutput::Set(rows),
+        contrib::Output::Scalar(v) if want_set => CallOutput::Set(vec![v]),
+        contrib::Output::Scalar(v) => CallOutput::Scalar(v),
+    })
+}
+
+/// The builtin type whose values a user base type over builtin I/O holds.
+fn physical(env: &dyn TypeEnv, ty: Oid) -> Oid {
+    env.type_info(ty)
+        .filter(|i| i.typtype == b'b' && ty >= 16384)
+        .and_then(|i| pgarbor_types::io::builtin_with_input(i.input))
+        .map_or(ty, |t| t.oid)
 }
 
 /// Run the internal function `f`. Strictness of the declaration is applied by the caller; the

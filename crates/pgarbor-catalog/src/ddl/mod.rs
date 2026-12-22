@@ -46,6 +46,8 @@ pub mod constraint;
 pub mod drop_stmt;
 pub mod event_trigger;
 pub mod ext;
+pub(crate) mod contrib;
+mod contrib_scripts;
 pub mod ext_aggregate;
 pub mod ext_language;
 pub mod ext_misc;
