@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn duplicate_columns_are_rejected() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        testing::run(&mut kv, &env, |t| t.create_view(&view_spec("none", vec![], false)).map(|_| ()))?;
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_view(&view_spec("none", vec![], false)).map(|_| ()))?;
         let dup = vec![int_col("a"), int_col("a")];
         let e = expect_err(testing::run(&mut kv, &env, |t| t.create_view(&view_spec("v", dup, false)).map(|_| ())));
         assert_eq!(e.sqlstate.code(), "42701");

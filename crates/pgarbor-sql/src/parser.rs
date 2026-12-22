@@ -8091,7 +8091,9 @@ mod tests {
         assert!(parse("select * from a, b for key share of a, b skip locked").is_ok());
         assert!(parse("create view v as select * from t for no key update").is_ok());
         assert!(parse("create table c as select * from t for key share of t").is_ok());
-        assert!(parse("select * from t for update of public.t").is_err());
+        // Refused when the query is analysed, after the errors that come first.
+        assert!(parse("select * from t for update of public.t").is_ok());
+        assert!(parse("select * from t for update of a.b.c.d").is_err());
     }
 
     #[test]
