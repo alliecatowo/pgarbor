@@ -7,7 +7,7 @@
 //! data commits. Readers never block. pgarbor-core wraps the destructive operations (delete,
 //! reset, purge) with active-session checks; calling them directly bypasses those checks (CLI
 //! offline mode owns the file exclusively, so there are no sessions).
-use crate::compare::{self, CompareReport};
+use crate::compare::{self, CompareReport, SinceForkReport};
 use crate::detach::{self, DetachReport};
 use crate::directory::{self, DirectoryStatus};
 use crate::export;
@@ -148,6 +148,11 @@ impl BranchManager {
 
     pub fn compare(&self, a: &BranchRef, b: &BranchRef, opts: &CompareOptions) -> Result<CompareReport> {
         compare::compare(&self.snapshot(), a, b, opts)
+    }
+
+    /// What `a` and `b` each changed since one was forked from the other.
+    pub fn compare_since_fork(&self, a: &BranchRef, b: &BranchRef, opts: &CompareOptions) -> Result<SinceForkReport> {
+        compare::compare_since_fork(&self.snapshot(), a, b, opts)
     }
 
     pub fn space(&self) -> Result<(Vec<BranchSpace>, SpaceReport)> {
