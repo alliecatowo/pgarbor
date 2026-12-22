@@ -128,6 +128,7 @@ pub enum ExtObjRef {
     OpFamily { name: QName, method: String },
     Cast { source: TypeName, target: TypeName },
     Conversion(QName),
+    EventTrigger(String),
     Collation(QName),
     Extension(String),
     Language(String),
@@ -171,6 +172,9 @@ pub enum ExtDdl {
     AlterOpClass { name: QName, method: String, action: AlterExt },
     DropOpClasses { if_exists: bool, names: Vec<QName>, method: String, cascade: bool },
 
+    CreateEventTrigger { name: String, event: String, filters: Vec<(String, Vec<String>)>, function: QName },
+    AlterEventTrigger { name: String, enabled: Option<u8>, action: Option<AlterExt> },
+    DropEventTriggers { if_exists: bool, names: Vec<String>, cascade: bool },
     CreateCast { source: TypeName, target: TypeName, func: Option<FuncRef>, inout: bool, context: u8 },
     DropCast { if_exists: bool, source: TypeName, target: TypeName, cascade: bool },
 
@@ -272,6 +276,9 @@ impl ExtDdl {
             CreateOpClass { .. } => "CREATE OPERATOR CLASS",
             AlterOpClass { .. } => "ALTER OPERATOR CLASS",
             DropOpClasses { .. } => "DROP OPERATOR CLASS",
+            CreateEventTrigger { .. } => "CREATE EVENT TRIGGER",
+            AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
+            DropEventTriggers { .. } => "DROP EVENT TRIGGER",
             CreateCast { .. } => "CREATE CAST",
             DropCast { .. } => "DROP CAST",
             CreateConversion { .. } => "CREATE CONVERSION",
