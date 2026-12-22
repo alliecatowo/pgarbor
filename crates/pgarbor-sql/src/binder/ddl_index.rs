@@ -306,7 +306,9 @@ fn check_sort_options(oe: &OrderByExpr, method: IndexMethod) -> Result<()> {
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).
 fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
-    let oid = b.env.collation_oid(qn.schema_str(), &qn.name).map_err(|e| at(e, qn.pos))?;
+    // A key column's COLLATE is looked up by ComputeIndexAttrs without a parse state, so an unknown
+    // collation carries no position (only the expression form `(x COLLATE c)` is parsed in context).
+    let oid = b.env.collation_oid(qn.schema_str(), &qn.name)?;
     if b.env.collation_info(oid).is_some_and(|c| !c.deterministic) {
         return Err(at(PgError::unimplemented("SQL-32", "indexes with a nondeterministic collation"), qn.pos));
     }
