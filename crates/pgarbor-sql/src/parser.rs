@@ -203,26 +203,35 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
         Ok(t) => Ok(t),
         Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
     };
-    let mut tokens = tokenize(sql)?;
-    // sqlparser's `@-` branch swallows the character after the operator. Lex those places as `^-`
-    // (two one-character tokens); `spell_operator_runs` reads the real name from the source text.
-    let mut patched = sql.as_bytes().to_vec();
-    loop {
-        let mut changed = false;
-        for token in &tokens {
-            let Some(at) = src.byte_offset(token.span.start) else { continue };
-            let rest = sql.get(at..).unwrap_or("");
-            if rest.starts_with("@-") && !rest.starts_with("@-@") && patched.get(at) == Some(&b'@') {
-                patched[at] = b'^';
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(tokens);
-        }
-        let text = std::str::from_utf8(&patched).map_err(|_| PgError::internal("patched query text"))?;
-        tokens = tokenize(text)?;
+    // sqlparser's `@-` branch consumes the character after the operator, or fails on it. Lex those
+    // places as `^-` (two one-character tokens); `spell_operator_runs` reads the real name from the
+    // source text.
+    let candidates: Vec<usize> = sql
+        .match_indices("@-")
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let in_longer_operator = sql[..at].ends_with(|c: char| "+-*/<>=~!@#%^&|`?".contains(c));
+            !in_longer_operator && !sql[at + 2..].starts_with('@')
+        })
+        .collect();
+    if candidates.is_empty() {
+        return tokenize(sql);
     }
+    let patch = |places: &[usize]| {
+        let mut text = sql.to_owned();
+        for &at in places {
+            text.replace_range(at..at + 1, "^");
+        }
+        text
+    };
+    // With every candidate patched, the ones that start a token are operators; the others lie
+    // inside a literal, quoted name or comment and must keep their text.
+    let token_starts: std::collections::HashSet<usize> = tokenize(&patch(&candidates))?
+        .iter()
+        .filter_map(|token| src.byte_offset(token.span.start))
+        .collect();
+    let operators: Vec<usize> = candidates.into_iter().filter(|at| token_starts.contains(at)).collect();
+    tokenize(&patch(&operators))
 }
 
 fn parse_ranges(
@@ -6931,9 +6940,9 @@ mod at_minus_tests {
 
     #[test]
     fn at_minus_does_not_swallow_the_next_character() {
-        for sql in ["SELECT 2 @- 3", "SELECT @-(-5)", "SELECT @- -5"] {
+        for sql in ["SELECT 2 @- 3", "SELECT @-(-5)", "SELECT @- -5", "SELECT '@- ', 1 <@-2 /* @- */"] {
             let src = SourceMap::new(sql);
-            let tokens = tokenize_batch(sql, &src).unwrap_or_default();
+            let tokens = tokenize_batch(sql, &src).expect("tokenizes");
             let text: String = tokens
                 .iter()
                 .filter_map(|t| token_bytes(&src, &t.span).ok())
