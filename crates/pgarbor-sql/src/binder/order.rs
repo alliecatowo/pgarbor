@@ -253,7 +253,7 @@ pub(super) fn output_collations(b: &Binder, q: &BoundQuery) -> Vec<Oid> {
 }
 
 /// Collation of an expression of a SELECT block. Column references take the collation of the column
-/// they name; `COLLATE` is explicit; other collatable expressions merge their inputs.
+/// they name; `COLLATE` is explicit; other collatable expressions merge the inputs of their result.
 fn expr_collation(b: &Binder, sel: &BoundSelect, e: &BoundExpr) -> CollState {
     match &e.kind {
         ExprKind::Collate(c) => CollState::Explicit(c.collation),
@@ -266,9 +266,19 @@ fn expr_collation(b: &Binder, sel: &BoundSelect, e: &BoundExpr) -> CollState {
         _ if TypeEnv::type_info(b.env, e.ty.oid).map_or(0, |t| t.collation) == 0 => CollState::Nothing,
         _ => {
             let mut state = CollState::Nothing;
-            e.for_each_child(&mut |child| state = merge_collation(state, expr_collation(b, sel, child)));
+            for_each_result_input(e, &mut |child| state = merge_collation(state, expr_collation(b, sel, child)));
             state
         }
+    }
+}
+
+/// The inputs of `e` that reach its result and so take part in its collation: not a CASE operand or
+/// condition, nor an array subscript.
+fn for_each_result_input<'a>(e: &'a BoundExpr, f: &mut dyn FnMut(&'a BoundExpr)) {
+    match &e.kind {
+        ExprKind::Case(case) => case.arms.iter().map(|arm| &arm.result).chain(case.default.as_deref()).for_each(f),
+        ExprKind::Subscript(subscript) => f(&subscript.array),
+        _ => e.for_each_child(f),
     }
 }
 
@@ -334,13 +344,7 @@ fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
         };
     }
     let mut state = CollState::Nothing;
-    // Only the inputs that reach the result count, so not a CASE condition or an array subscript.
-    let mut merge = |child: &BoundExpr| state = merge_collation(state, input_collation_state(b, child));
-    match &e.kind {
-        ExprKind::Case(case) => case.arms.iter().map(|arm| &arm.result).chain(case.default.as_deref()).for_each(merge),
-        ExprKind::Subscript(subscript) => merge(&subscript.array),
-        _ => e.for_each_child(&mut merge),
-    }
+    for_each_result_input(e, &mut |child| state = merge_collation(state, input_collation_state(b, child)));
     match (&e.kind, state) {
         // A domain declared with a collation of its own imposes it on all but a COLLATE clause.
         (ExprKind::CoerceToDomain(_), CollState::Nothing | CollState::Implicit(_) | CollState::Conflict)
