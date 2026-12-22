@@ -234,8 +234,12 @@ fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 
 /// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that requires
 /// ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects and views, where
-/// each table with row security sits in the wrapper built by [`wrap_select`].
+/// each table with row security sits in the wrapper built by [`wrap_select`]. Call it before the entry is
+/// marked: an entry that is marked already, by a clause further in, has its conditions.
 pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
+    if entry.access.lock {
+        return Ok(());
+    }
     let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
     let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
     if !entry.access.rls_wrapper {
@@ -251,7 +255,18 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
         security_quals(b, rel, RlsCmd::Update, &mut quals)?;
         Ok(quals)
     })?;
-    quals.extend(sel.where_.take());
+    // PostgreSQL adds a condition that is already there only once (`list_append_unique`), so a volatile
+    // one that both commands share runs once per row.
+    let own = match sel.where_.take() {
+        Some(w) if quals.contains(&w) => Vec::new(),
+        Some(BoundExpr { kind: ExprKind::Bool(all), .. }) if all.op == BoolOp::And => all.args,
+        other => other.into_iter().collect(),
+    };
+    for qual in own {
+        if !quals.contains(&qual) {
+            quals.push(qual);
+        }
+    }
     sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
     sel.where_ = conjunction(quals);
     Ok(())

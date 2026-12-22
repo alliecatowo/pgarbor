@@ -728,8 +728,8 @@ fn lock_entries(b: &mut Binder, sel: &mut BoundSelect, locking: &[LockingClause]
     for (i, entry) in sel.range_table.iter_mut().enumerate() {
         let index = i as u32 + 1;
         if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
-            mark_locked(entry);
             super::rls::add_locking_quals(b, entry)?;
+            mark_locked(entry);
         }
     }
     Ok(())
