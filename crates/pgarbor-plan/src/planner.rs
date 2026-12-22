@@ -193,7 +193,10 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
             simplified.push(simplify::simplify_expr(st, e.clone())?);
         }
     }
-    let exprs = subplan::process_sublinks_in(st, simplified)?;
+    let mut exprs = Vec::with_capacity(simplified.len());
+    for e in simplified {
+        exprs.push(subplan::process_sublinks_above(st, e, &child.vars)?);
+    }
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
@@ -599,7 +602,10 @@ fn push_below_locks(
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
+    let mut quals = Vec::with_capacity(f.quals.len());
+    for q in &f.quals {
+        quals.push(subplan::process_sublinks_above(st, q.clone(), &child.vars)?);
+    }
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),

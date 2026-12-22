@@ -42,6 +42,7 @@
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
 use pgarbor_common::{PgError, Result};
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
@@ -63,6 +64,23 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
             other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })
+}
+
+/// [`process_sublinks`] of an expression over the rows of a node with `vars`: what the node has already computed, such
+/// as an aggregate whose argument is a sub-select, is taken from its row.
+pub fn process_sublinks_above(st: &mut PlannerState, mut e: BoundExpr, vars: &[BoundExpr]) -> Result<BoundExpr> {
+    if !e.contains_sublink() {
+        return Ok(e);
+    }
+    walk_expr(&mut e, 0, &mut |x, depth| {
+        if depth > 0 || matches!(x.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+            return Ok(false);
+        }
+        let Some(slot) = vars.iter().position(|v| v.contains_sublink() && v == x) else { return Ok(false) };
+        *x = BoundExpr::input_ref(slot as u32, x.ty);
+        Ok(true)
+    })?;
+    process_sublinks(st, e)
 }
 
 /// Process all sub-links of a list of expressions (target list, quals, join conditions...).
