@@ -456,6 +456,12 @@ pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>)
     u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
 }
 
+/// Rows whose values take `width` bytes that fit on a page.
+pub fn rows_of_width(width: usize) -> u32 {
+    let row = max_align(max_align(TUPLE_HEADER) + width) + LINE_POINTER;
+    u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
+}
+
 /// Pages of a TOAST table and its index holding `chunks` chunks (four to a page).
 pub fn toast_pages(chunks: u64) -> u32 {
     let heap = u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);

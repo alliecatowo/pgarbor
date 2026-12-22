@@ -6,5 +6,4 @@
   is still hashed, because its costs do not follow PostgreSQL's.
 * With `PlanOptions::verbose` the target list also carries the keys of every window as resjunk columns, and
   the nodes below the projection that drops resjunk columns list them in `Output`.
-* Unchanged: an index that bounds a scan wins over a sequential scan (`plan-scan-costs.md`), and
-  `PlanContext::table_rows` stays empty (`pgarbor-plan-01-row-count-hints.md`, deferred).
+* Scans are chosen as `pgarbor-plan-index-only-scan` says, for the sizes of `pgarbor-plan-live-sizes`.
