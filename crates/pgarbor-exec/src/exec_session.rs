@@ -143,6 +143,9 @@ fn seq_state_row(st: SequenceState, start_value: i64) -> SequenceStateRow {
 }
 
 impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
+    fn notice(&self, notice: PgError) {
+        self.se.notice(notice);
+    }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.se.guc.settings()
     }

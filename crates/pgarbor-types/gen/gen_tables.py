@@ -225,7 +225,7 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
-    r'^pg_reload_conf$', r'^pg_filenode_relation$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$',
 ]
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
 # crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.

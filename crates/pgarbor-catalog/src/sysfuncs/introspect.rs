@@ -48,6 +48,7 @@ pub const NAMES: &[&str] = &[
     "pg_indexam_has_property",
     "pg_index_has_property",
     "pg_index_column_has_property",
+    "amvalidate",
     "_pg_index_position",
     "pg_collation_actual_version",
     "pg_database_collation_actual_version",
@@ -112,6 +113,10 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_indexam_has_property" => indexam_has_property(args),
         "pg_index_has_property" => index_has_property(ctx, args),
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
+        "amvalidate" => match oid_arg(args, 0) {
+            Some(opclass) => super::amvalidate::amvalidate(ctx, opclass).map(Datum::Bool),
+            None => Ok(Datum::Null),
+        },
         "_pg_index_position" => index_position(ctx, args),
         "pg_collation_actual_version" => collation_actual_version(ctx, args),
         "pg_database_collation_actual_version" => database_collation_actual_version(ctx, args),

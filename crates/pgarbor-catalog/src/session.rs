@@ -194,6 +194,8 @@ pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
 pub trait SessionInfo {
+    /// Sends a message to the client. Sessions without a client drop it.
+    fn notice(&self, _notice: pgarbor_common::PgError) {}
     /// All GUCs as `pg_settings` rows, sorted by name (PG order is by name, case-insensitively).
     fn settings(&self) -> Result<Vec<SettingRow>>;
     /// Current value of one GUC as text (`current_setting(name)`), `None` if unknown.
