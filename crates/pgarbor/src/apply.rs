@@ -291,6 +291,9 @@ impl Database {
             return Ok(report);
         }
 
+        // The branch already made its sequence calls, which are merged below. Replaying its rows can
+        // evaluate defaults again (ON DELETE SET DEFAULT, for one), which must not move the parent's.
+        target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?.detach_sequences();
         write(&mut target, &changed, &mut report)?;
         target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
         for (table, shape, rows) in expected.values() {

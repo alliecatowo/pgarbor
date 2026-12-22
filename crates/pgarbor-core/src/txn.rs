@@ -48,6 +48,7 @@ use crate::locks::table::LockScope;
 use crate::locks::tag::LockTag;
 use crate::overlay::Overlay;
 use crate::savepoint::Savepoint;
+use crate::sequence::state::SequenceState;
 use crate::session::SessionShared;
 use crate::shared_keys;
 use crate::types::{
@@ -121,6 +122,8 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    /// Private sequence states after [`Txn::detach_sequences`].
+    pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
@@ -177,6 +180,7 @@ impl Txn {
             state: TxnState::InProgress,
             snapshot: None,
             statements: 0,
+            detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
             last_subxact: 0,

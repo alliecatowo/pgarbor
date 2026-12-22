@@ -15,3 +15,7 @@ affected cache entries. Failed checks or failed durability publish neither row n
 
 The branch apply API checks deferred constraints before either a dry run succeeds or a commit is
 attempted. Sequence changes are reconciled again at commit using the latest visible states.
+
+`Txn::detach_sequences` makes later `nextval` and `setval` calls of that transaction work on private
+sequence states that are never written. Branch apply calls it before replaying rows, so defaults
+evaluated by the replay cannot move the parent's sequences.

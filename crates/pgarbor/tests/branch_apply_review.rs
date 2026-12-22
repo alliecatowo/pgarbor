@@ -175,3 +175,42 @@ fn changed_identity_always_values_are_replaced_not_assigned() {
     ]);
     assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(1)]]);
 }
+
+#[test]
+fn replay_never_advances_a_sequence_through_set_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE SEQUENCE s START 100; CREATE TABLE t(id bigint PRIMARY KEY, u int UNIQUE); \
+        CREATE TABLE child(id int PRIMARY KEY, t_id bigint DEFAULT nextval('s') REFERENCES t ON DELETE SET DEFAULT); \
+        INSERT INTO t VALUES (1, 1), (2, 2), (100, 100); INSERT INTO child VALUES (1, 1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "UPDATE t SET u = 3 WHERE id = 1; UPDATE t SET u = 1 WHERE id = 2; \
+        UPDATE t SET u = 2 WHERE id = 1");
+    for dry_run in [true, false] {
+        let report = db.apply_branch("feat", dry_run).unwrap();
+        assert!(!report.applied);
+        assert!(report.conflicts.iter().any(|c| c.contains("public.child")), "{:?}", report.conflicts);
+        assert_eq!(rows(&mut main, "SELECT last_value, is_called FROM s"), vec![vec![Datum::Int8(100), Datum::Bool(false)]]);
+    }
+}
+
+#[test]
+fn replayed_deletes_leave_sequences_to_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE SEQUENCE s START 100; CREATE TABLE t(id bigint PRIMARY KEY); \
+        CREATE TABLE child(id int PRIMARY KEY, t_id bigint DEFAULT nextval('s') REFERENCES t ON DELETE SET DEFAULT); \
+        INSERT INTO t VALUES (1), (100); INSERT INTO child VALUES (1, 1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM t WHERE id = 1");
+    let state = "SELECT last_value, is_called FROM s";
+    let report = db.apply_branch("feat", true).unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(rows(&mut main, state), vec![vec![Datum::Int8(100), Datum::Bool(false)]]);
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!(rows(&mut main, state), vec![vec![Datum::Int8(100), Datum::Bool(true)]]);
+    assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int8(100)]]);
+}

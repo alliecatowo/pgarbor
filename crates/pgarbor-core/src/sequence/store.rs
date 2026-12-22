@@ -253,6 +253,28 @@ fn overlay_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
     }
 }
 
+/// The state a detached transaction advances from: its own, else a copy of the shared one.
+fn detached_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
+    let Some(detached) = &txn.detached_sequences else { return Ok(None) };
+    if let Some(state) = detached.get(&relid) {
+        return Ok(Some(*state));
+    }
+    if let Some(state) = overlay_state(txn, relid)? {
+        return Ok(Some(state));
+    }
+    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
+    match txn.engine.sequences().lock_entries().get(&ckey) {
+        Some(entry) => Ok(Some(entry.state)),
+        None => load_from_head(&txn.engine, &ckey.branch, ckey.database, relid).map(Some),
+    }
+}
+
+fn keep_detached(txn: &mut Txn, relid: RelId, state: SequenceState) {
+    if let Some(detached) = &mut txn.detached_sequences {
+        detached.insert(relid, state);
+    }
+}
+
 /// Durably write the given sequence states in one storage commit onto the head of `branch`,
 /// provided it was not reset since the transaction began (`generation`). Caller holds the
 /// `entries` lock.
@@ -334,11 +356,29 @@ fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance) {
     s.lastval = Some(skey);
 }
 
+impl Txn {
+    /// From now on `nextval` and `setval` in this transaction work on private copies of the
+    /// sequences, which are discarded with it. For replaying rows whose sequence use has already
+    /// happened, where only [`SequenceMerge`] may move a sequence.
+    pub fn detach_sequences(&mut self) {
+        self.detached_sequences.get_or_insert_with(Default::default);
+    }
+}
+
 /// `nextval(regclass)`.
 pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
     txn.check_not_failed()?;
     txn.check_writable("nextval()")?;
     let skey = (txn.database, relid);
+
+    if let Some(cur) = detached_state(txn, relid)? {
+        let adv = state::advance(&cur, params, false)?;
+        keep_detached(txn, relid, adv.state);
+        let mut s = lock_session(txn);
+        s.last.insert(skey, adv.value);
+        s.lastval = Some(skey);
+        return Ok(adv.value);
+    }
 
     // Session CACHE range first: no shared state involved.
     {
@@ -387,7 +427,9 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
     let new_state = state::validate_setval(params, value, is_called)?;
     let skey = (txn.database, relid);
 
-    if overlay_state(txn, relid)?.is_some() {
+    if detached_state(txn, relid)?.is_some() {
+        keep_detached(txn, relid, new_state);
+    } else if overlay_state(txn, relid)?.is_some() {
         txn.overlay.put_unlogged(&seq_key(relid), &new_state.encode()?)?;
     } else {
         let engine = Arc::clone(&txn.engine);
