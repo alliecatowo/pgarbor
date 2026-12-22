@@ -288,8 +288,11 @@ pub struct StmtState {
     /// A maintenance operation (materialized view populate / refresh) is running (PG
     /// `SECURITY_RESTRICTED_OPERATION`).
     pub security_restricted: bool,
-    /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
-    pub pending_fk: Vec<crate::fk::PendingFkCheck>,
+    /// Row events of the running query that fire when it ends (`crate::after`).
+    pub after: Vec<crate::after::AfterEvent>,
+    /// Row events postponed to COMMIT and the `SET CONSTRAINTS` modes. The session owns them and
+    /// lends them to each statement of the transaction (`crate::after`).
+    pub deferred: crate::after::DeferredState,
     /// Rows modified by the statement so far (diagnostics).
     pub rows_modified: u64,
     /// WITH CHECK OPTIONs (view check options, row-security WITH CHECKs) of the DML targets being
