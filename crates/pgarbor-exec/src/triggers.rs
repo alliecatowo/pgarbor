@@ -131,8 +131,8 @@ pub(crate) fn before_row(
     if triggers.is_empty() {
         return Ok(Some(row));
     }
-    if event != TriggerEvent::Delete && td.cols.iter().any(|c| c.generated.is_some()) {
-        return Err(crate::ddl_objects::unsupported_trigger("BEFORE ROW triggers with generated columns"));
+    if event == TriggerEvent::Update && td.cols.iter().any(|c| c.generated.is_some()) {
+        return Err(crate::ddl_objects::unsupported_trigger("BEFORE UPDATE row triggers with generated columns"));
     }
     for trigger in &triggers {
         let new = (event != TriggerEvent::Delete).then_some(row.as_slice());

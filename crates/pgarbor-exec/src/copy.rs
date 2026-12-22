@@ -1284,8 +1284,13 @@ impl CopyFrom<'_> {
                 return Ok(false);
             }
         }
-        let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
-        let Some(row) = crate::triggers::before_row(ex.cx, self.td, event, None, row, &[])? else { return Ok(false) };
+        // A partitioned target fires the triggers of the leaf, after routing.
+        let row = if self.td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
+            row
+        } else {
+            let Some(row) = dml_insert::before_insert(ex, self.td, &self.spec.generated, row)? else { return Ok(false) };
+            row
+        };
         Ok(dml_insert::insert_row_maybe(ex, self.td, row)?.is_some())
     }
 

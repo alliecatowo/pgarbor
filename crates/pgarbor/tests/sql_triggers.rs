@@ -37,6 +37,12 @@ fn log(s: &mut Session) -> Vec<String> {
     found
 }
 
+fn copy_in(s: &mut Session, sql: &str, data: &str) {
+    let channel = pgarbor::MemChannel { input: Some(data.as_bytes().to_vec()), output: Vec::new() };
+    s.set_copy_channel(Some(Box::new(channel)));
+    execute(s, sql);
+}
+
 fn watch(s: &mut Session, table: &str) {
     for (name, when, level) in [
         ("bs", "BEFORE", "STATEMENT"),
@@ -156,6 +162,38 @@ fn unrelated_assignments_do_not_match_generated_column_triggers() {
         execute(&mut s, sql);
         assert_eq!(log(&mut s), ["t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"], "{sql}");
     }
+}
+
+#[test]
+fn stored_generated_columns_are_computed_from_the_row_before_insert_triggers_return() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE FUNCTION repair() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            INSERT INTO log(m) VALUES (NEW::text);
+            IF NEW.a = 0 THEN NEW.a := 1; END IF;
+            NEW.g := 99;
+            NEW.v := 99;
+            RETURN NEW;
+          END $$;
+        CREATE TABLE t(a int primary key, g int generated always as (10/a) stored,
+                       v int generated always as (a+1) virtual);
+        CREATE TRIGGER fix BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION repair()");
+    let fixed = vec![vec![Datum::Int4(1), Datum::Int4(10), Datum::Int4(2)]];
+    for sql in ["INSERT INTO t(a) VALUES (0)", "INSERT INTO t(a) VALUES (0) ON CONFLICT DO NOTHING"] {
+        execute(&mut s, sql);
+        assert_eq!(log(&mut s), ["(0,,)"], "{sql}");
+        assert_eq!(rows(&mut s, "SELECT * FROM t"), fixed, "{sql}");
+        execute(&mut s, "DELETE FROM t");
+    }
+    copy_in(&mut s, "COPY t(a) FROM STDIN", "0\n");
+    assert_eq!(log(&mut s), ["(0,,)"]);
+    assert_eq!(rows(&mut s, "SELECT * FROM t"), fixed);
+    execute(&mut s, "CREATE TABLE p(a int, g int generated always as (10/a) stored) PARTITION BY RANGE(a);
+        CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10);
+        CREATE TRIGGER once BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION note()");
+    copy_in(&mut s, "COPY p(a) FROM STDIN", "2\n");
+    assert_eq!(log(&mut s), ["c BEFORE ROW INSERT"]);
+    assert_eq!(rows(&mut s, "SELECT * FROM p"), vec![vec![Datum::Int4(2), Datum::Int4(5)]]);
 }
 
 #[test]

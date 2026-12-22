@@ -25,7 +25,7 @@
 use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
-use pgarbor_sql::ir::WcoKind;
+use pgarbor_sql::ir::{BoundExpr, WcoKind};
 use pgarbor_types::Datum;
 
 use crate::constraints;
@@ -88,8 +88,11 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
             row[slot] = Datum::Null;
         }
     }
-    // Stored generated columns see the full row built so far (attnum order).
-    if td.kind != pgarbor_catalog::model::RelKind::PartitionedTable {
+    // Stored generated columns see the full row built so far (attnum order). BEFORE ROW triggers run
+    // first and may change it, so with those they wait for [`before_insert`].
+    if td.kind != pgarbor_catalog::model::RelKind::PartitionedTable
+        && !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert)
+    {
         for (attnum, expr) in spec.generated.iter() {
             let slot = slot_index(td, *attnum)?;
             let value = eval::eval(ex, expr, &row)?;
@@ -99,17 +102,32 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     Ok(row)
 }
 
+/// The BEFORE ROW INSERT triggers of `td`, then the stored generated columns of the row they return.
+/// `None`: a trigger skipped the row. Without such triggers the row is already complete.
+pub(crate) fn before_insert(
+    ex: &mut Executor,
+    td: &TableDesc,
+    generated: &[(i16, BoundExpr)],
+    row: Vec<Datum>,
+) -> Result<Option<Vec<Datum>>> {
+    if !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert) {
+        return Ok(Some(row));
+    }
+    let Some(mut row) = crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])? else {
+        return Ok(None);
+    };
+    crate::dml_update::recompute_generated(ex, generated, &mut row)?;
+    Ok(Some(row))
+}
+
 /// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it.
 pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    let mut row = if crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert) {
-        let Some(row) = crate::triggers::before_row(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])? else {
-            return Ok(None);
-        };
-        row
-    } else {
-        row
-    };
-    crate::dml_update::recompute_generated(ex, &leaf.stored_generated, &mut row)?;
+    let triggered = crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert);
+    let Some(mut row) = before_insert(ex, leaf, &leaf.stored_generated, row)? else { return Ok(None) };
+    // Routing left the generated columns of an untriggered row to be computed here.
+    if !triggered {
+        crate::dml_update::recompute_generated(ex, &leaf.stored_generated, &mut row)?;
+    }
     if !crate::partition::check_partition_constraint(ex, leaf, &row)? {
         return Err(PgError::new(
             pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
@@ -205,7 +223,7 @@ pub fn insert_input_row(
             }
         };
     }
-    let Some(row) = crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])? else { return Ok(None) };
+    let Some(row) = before_insert(ex, td, &spec.generated, row)? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
