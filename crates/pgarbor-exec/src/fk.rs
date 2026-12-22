@@ -37,7 +37,7 @@
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, StoredExpr};
+use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, RelKind, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -56,13 +56,19 @@ use crate::index_key::{entry_rowid, index_prefix};
 use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
-use crate::tabledesc::{bind_stored_text, columns_to_input_refs, table_desc, FkDesc, IndexDesc, TableDesc};
+use crate::tabledesc::{
+    bind_stored_text, columns_to_input_refs, leaf_partitions, move_referenced_side, table_desc, FkDesc, IndexDesc, TableDesc,
+};
 
 /// Queue the foreign-key events of one stored row change (module docs): `old` None = INSERT, `new`
 /// None = DELETE.
 pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&[Datum]>, new: Option<&[Datum]>) -> Result<()> {
     if let Some(old) = old {
-        for fk in &td.fks_in {
+        for (i, fk) in td.fks_in.iter().enumerate() {
+            // One event per constraint: firing it visits every referencing partition.
+            if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
+                continue;
+            }
             let old_key = key_vals(old, &fk.ref_cols)?;
             if old_key.iter().any(Datum::is_null) {
                 continue;
@@ -92,8 +98,8 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
 
 /// Fire an [`AfterEvent::FkCheck`]: row `rowid` of the referencing table, if it still exists, must
 /// have a parent.
-pub fn fire_check(ex: &mut Executor, fk: Oid, rowid: u64) -> Result<()> {
-    let (fk_td, fk) = find_fk(ex, fk)?;
+pub fn fire_check(ex: &mut Executor, table: Oid, fk: Oid, rowid: u64) -> Result<()> {
+    let (fk_td, fk) = find_fk(ex, table, fk)?;
     let Some(row) = rowstore::get_row(ex, &fk_td, rowid)? else { return Ok(()) };
     check_row(ex, &fk_td, &fk, &row)
 }
@@ -112,25 +118,40 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -
 
 /// Fire an [`AfterEvent::FkAction`]: run the referential action of `fk` for a referenced key that was
 /// deleted (`new_key` None) or updated to `new_key` (module docs).
-pub fn fire_action(ex: &mut Executor, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
-    let (fk_td, fk) = find_fk(ex, fk)?;
+pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
+    let ref_td = table_desc(&*ex.cx, table)?;
+    let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
+    for fk in referencing {
+        let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
+        fire_action_on(ex, &fk_td, &fk, old_key, new_key)?;
+    }
+    Ok(())
+}
+
+fn fire_action_on(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    old_key: &[Datum],
+    new_key: Option<&[Datum]>,
+) -> Result<()> {
     let action = if new_key.is_some() { fk.on_update } else { fk.on_delete };
     match action {
-        FkAction::NoAction => check_parent_gone(ex, &fk_td, &fk, old_key),
+        FkAction::NoAction => check_parent_gone(ex, fk_td, fk, old_key),
         FkAction::Restrict => {
-            let fk_types = col_types(&fk_td, &fk.cols)?;
-            let ref_types = referenced_types(ex, &fk)?;
+            let fk_types = col_types(fk_td, &fk.cols)?;
+            let ref_types = referenced_types(ex, fk)?;
             let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
-            if find_referencing(ex, &fk_td, &fk, &fk_key, 1)?.is_empty() {
+            if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
                 Ok(())
             } else {
-                Err(parent_reference_error(ex, &fk, old_key, &ref_types, action)?)
+                Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
             }
         }
-        FkAction::Cascade | FkAction::SetNull => change_referencing(ex, &fk_td, &fk, action, old_key, new_key),
+        FkAction::Cascade | FkAction::SetNull => change_referencing(ex, fk_td, fk, action, old_key, new_key),
         FkAction::SetDefault => {
-            change_referencing(ex, &fk_td, &fk, action, old_key, new_key)?;
-            check_parent_gone(ex, &fk_td, &fk, old_key)
+            change_referencing(ex, fk_td, fk, action, old_key, new_key)?;
+            check_parent_gone(ex, fk_td, fk, old_key)
         }
     }
 }
@@ -138,6 +159,12 @@ pub fn fire_action(ex: &mut Executor, fk: Oid, old_key: &[Datum], new_key: Optio
 /// Validate an existing foreign key against all rows of `table` (module docs).
 pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> Result<()> {
     let fk_td = table_desc(&*ex.cx, table)?;
+    if fk_td.kind == RelKind::PartitionedTable {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
+            validate_foreign_key(ex, leaf, constraint)?;
+        }
+        return Ok(());
+    }
     let fk = fk_td
         .fks_out
         .iter()
@@ -297,12 +324,8 @@ fn reorder<T: Clone>(values: &[T], pos: &[usize]) -> Result<Vec<T>> {
         .collect()
 }
 
-/// The FK constraint `fk_oid` with the description of its referencing table.
-fn find_fk(ex: &mut Executor, fk_oid: Oid) -> Result<(Rc<TableDesc>, FkDesc)> {
-    let table = match ex.cx.se.env.snapshot().constraint(fk_oid) {
-        Some(c) => c.table,
-        None => return Err(PgError::internal(format!("cache lookup failed for constraint {fk_oid}"))),
-    };
+/// The FK constraint `fk_oid` as it applies to rows of `table`, with that table's description.
+fn find_fk(ex: &mut Executor, table: Oid, fk_oid: Oid) -> Result<(Rc<TableDesc>, FkDesc)> {
     let td = table_desc(&*ex.cx, table)?;
     let fk = td
         .fks_out
@@ -365,26 +388,51 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     let probe_ref = cast_all(ex, key, &fk_types, &ref_types)?;
-    let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
-        PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
-    })?;
-    let pos = index_order(idx, &fk.ref_cols)?;
-    let probe = reorder(&probe_ref, &pos)?;
-    let present = match index_maint::lookup_unique(ex, idx, &probe)? {
-        None => false,
-        Some(rowid) => match rowstore::lock_row(ex, &ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
-            RowLock::Gone => false,
-            RowLock::NotAvailable => return Err(row_lock_not_available(&ref_td.name)),
-            RowLock::Current(img) | RowLock::Changed(img) => {
-                key_matches(&ex.cx.se.env, &img, &fk.ref_cols, &ref_types, &probe_ref)?
+    let present = if ref_td.kind == RelKind::PartitionedTable {
+        let mut found = false;
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
+            let leaf_td = table_desc(&*ex.cx, leaf)?;
+            if referenced_row_exists(ex, &leaf_td, &on_leaf, &ref_types, &probe_ref)? {
+                found = true;
+                break;
             }
-        },
+        }
+        found
+    } else {
+        referenced_row_exists(ex, &ref_td, fk, &ref_types, &probe_ref)?
     };
     if present {
         Ok(())
     } else {
         Err(missing_parent_error(ex, fk_td, fk, key)?)
     }
+}
+
+/// Find and lock the row of `ref_td` holding the referenced key `probe_ref`.
+fn referenced_row_exists(
+    ex: &mut Executor,
+    ref_td: &TableDesc,
+    fk: &FkDesc,
+    ref_types: &[TypeId],
+    probe_ref: &[Datum],
+) -> Result<bool> {
+    let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
+        PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
+    })?;
+    let pos = index_order(idx, &fk.ref_cols)?;
+    let probe = reorder(probe_ref, &pos)?;
+    Ok(match index_maint::lookup_unique(ex, idx, &probe)? {
+        None => false,
+        Some(rowid) => match rowstore::lock_row(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
+            RowLock::Gone => false,
+            RowLock::NotAvailable => return Err(row_lock_not_available(&ref_td.name)),
+            RowLock::Current(img) | RowLock::Changed(img) => {
+                key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref)?
+            }
+        },
+    })
 }
 
 /// NO ACTION check for a vanished referenced key (module docs).

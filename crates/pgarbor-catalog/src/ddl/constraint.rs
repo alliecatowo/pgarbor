@@ -868,7 +868,10 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
         let rel = self.con_check_target(table, "ADD CONSTRAINT")?;
-        if !matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. }) {
+        if !matches!(
+            spec.kind,
+            ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } | ConstraintSpecKind::ForeignKey { .. }
+        ) {
             reject_partitioned(&rel)?;
         }
         self.con_add(table, spec, false)
@@ -983,7 +986,7 @@ impl<'a> CatalogTxn<'a> {
             }
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
-        if !matches!(con.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+        if !matches!(con.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::ForeignKey) {
             reject_partitioned(&rel)?;
         }
 
@@ -1060,7 +1063,9 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
-        reject_partitioned(&rel)?;
+        if self.con_find(table, name).is_none_or(|c| c.kind != ConstraintKind::ForeignKey) {
+            reject_partitioned(&rel)?;
+        }
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1101,7 +1106,9 @@ impl<'a> CatalogTxn<'a> {
         enforced: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
-        reject_partitioned(&rel)?;
+        if self.con_find(table, name).is_none_or(|c| c.kind != ConstraintKind::ForeignKey) {
+            reject_partitioned(&rel)?;
+        }
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };

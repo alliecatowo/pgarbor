@@ -268,8 +268,8 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
         return Ok(());
     }
     match event {
-        AfterEvent::FkCheck { fk, rowid, .. } => fk::fire_check(ex, fk, rowid),
-        AfterEvent::FkAction { fk, old_key, new_key, .. } => fk::fire_action(ex, fk, &old_key, new_key.as_deref()),
+        AfterEvent::FkCheck { fk, table, rowid } => fk::fire_check(ex, table, fk, rowid),
+        AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),
         AfterEvent::UniqueRecheck { index, table, rowid, .. } => index_maint::fire_unique_recheck(ex, table, index, rowid),
     }
 }

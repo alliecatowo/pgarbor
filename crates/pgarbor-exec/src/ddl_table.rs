@@ -155,6 +155,30 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
             | AlterTableCmd::DropExpression { .. }
             | AlterTableCmd::SetExpression { .. }
     );
+    // Foreign keys of a partitioned table apply to its partitions without per-partition rows.
+    let foreign_key = |name: &str| {
+        snap.constraints_of(table).iter().any(|c| c.name == name && c.kind == ConstraintKind::ForeignKey)
+    };
+    let partitioned_fk = rel.kind == RelKind::PartitionedTable
+        && match cmd {
+            AlterTableCmd::AddConstraint(spec) => match &spec.kind {
+                ConstraintSpecKind::ForeignKey { ref_table, .. } if only => {
+                    let referenced = snap.relation(*ref_table).unwrap_or(rel);
+                    return Err(PgError::new(
+                        pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
+                        format!(
+                            "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
+                            rel.name, referenced.name
+                        ),
+                    ));
+                }
+                kind => matches!(kind, ConstraintSpecKind::ForeignKey { .. }),
+            },
+            AlterTableCmd::DropConstraint { name, .. }
+            | AlterTableCmd::ValidateConstraint { name }
+            | AlterTableCmd::AlterConstraint { name, .. } => !only && foreign_key(name),
+            _ => false,
+        };
     // PRIMARY KEY / UNIQUE of a partitioned table: the catalog recurses into the partitions.
     let index_constraint = rel.kind == RelKind::PartitionedTable
         && match cmd {
@@ -169,7 +193,7 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
     if index_constraint && only {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
     }
-    if recursing && !index_constraint && !only && !snap.inheritance_children(table).is_empty() {
+    if recursing && !index_constraint && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
     }
     Ok(())
