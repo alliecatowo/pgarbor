@@ -328,3 +328,22 @@ fn table_names_that_read_like_clauses() {
     );
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_table"), ["2"]);
 }
+
+#[test]
+fn a_function_named_options_is_not_an_options_action() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION options(int) RETURNS int LANGUAGE sql AS 'select $1'");
+    run(&mut s, "CREATE TABLE t (c int, d int)");
+    run(&mut s, "ALTER TABLE t ALTER COLUMN c SET DEFAULT options(1)");
+    run(&mut s, "ALTER TABLE IF EXISTS ONLY t ALTER d SET DEFAULT 1 + options(2)");
+    run(&mut s, "INSERT INTO t DEFAULT VALUES");
+    run(&mut s, "ALTER TABLE t ALTER c TYPE int USING options(c)");
+    assert_eq!(rows(&mut s, "SELECT c, d FROM t"), ["1|3"]);
+    for (sql, action) in [
+        ("ALTER TABLE t OPTIONS (a 'b')", "OPTIONS"),
+        ("ALTER TABLE public.t * ALTER COLUMN c OPTIONS (a 'b')", "ALTER COLUMN ... OPTIONS"),
+    ] {
+        expect(&mut s, sql, "42809", &format!("ALTER action {action} cannot be performed on relation \"t\""));
+    }
+}

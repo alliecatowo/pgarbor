@@ -995,16 +995,20 @@ pub(super) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
     if !is(0, "ALTER") || !(is(1, "TABLE") || (is(1, "FOREIGN") && is(2, "TABLE"))) {
         return false;
     }
+    // OPTIONS starts an action, or follows the column of `ALTER [COLUMN] name`. Elsewhere it is a name: a
+    // function in a default or USING expression, the type of an added column, and so on.
+    let indexed: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
+    let mut start = crate::foreign_table::first_alter_action(tokens, &indexed);
     let mut depth = 0i32;
-    for k in 3..sig.len() {
+    for k in start..sig.len() {
         match &sig[k].token {
             Token::LParen => depth += 1,
             Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => start = k + 1,
             Token::Word(_) if depth == 0 && is(k, "OPTIONS") => {
-                // `ADD COLUMN c type OPTIONS (...)` is a column definition.
-                let start = (3..k).rev().find(|&j| sig[j].token == Token::Comma).map_or(0, |j| j + 1);
-                let defines = (start..k).any(|j| is(j, "ADD") || is(j, "TYPE"));
-                if !defines && sig.get(k + 1).is_some_and(|t| t.token == Token::LParen) {
+                let after_column = is(start, "ALTER")
+                    && (k == start + 2 && !is(start + 1, "COLUMN") || k == start + 3 && is(start + 1, "COLUMN"));
+                if (k == start || after_column) && sig.get(k + 1).is_some_and(|t| t.token == Token::LParen) {
                     return true;
                 }
             }
