@@ -249,11 +249,14 @@ fn decimal_equals(digits: u64, ten: i32, odd: u64, two: i32) -> bool {
 /// under round-half-even. `reads_back` says whether a text parses to `v`.
 fn shortest_inside(sci: String, value: (u64, i32, bool), round: impl Fn(usize) -> String, reads_back: impl Fn(&str) -> bool) -> String {
     let (mantissa, exponent, narrow_below) = value;
+    // Zero has no neighbour to sit halfway to.
+    if mantissa == 0 {
+        return sci;
+    }
     let on_boundary = |digits: u64, ten: i32| {
         let above = (2 * mantissa + 1, exponent - 1);
         let below = if narrow_below { (4 * mantissa - 1, exponent - 2) } else { (2 * mantissa - 1, exponent - 1) };
-        mantissa != 0
-            && (decimal_equals(digits, ten, above.0, above.1) || decimal_equals(digits, ten, below.0, below.1))
+        decimal_equals(digits, ten, above.0, above.1) || decimal_equals(digits, ten, below.0, below.1)
     };
     let decompose = |text: &str| {
         let (sign, digits, exp) = split_sci(text);
