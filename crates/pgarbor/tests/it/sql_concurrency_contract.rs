@@ -77,3 +77,27 @@ fn merge_handles_a_target_row_that_stops_joining() {
         assert_eq!(got, expected, "{clauses}");
     }
 }
+
+/// PostgreSQL 18.6: that inserted row is in the transition table too.
+#[test]
+fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_joining() {
+    let db=Database::in_memory().expect("database");
+    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    a.simple_query("CREATE TABLE t(id int,k int); CREATE TABLE s(k int); CREATE TABLE log(id int); INSERT INTO t VALUES(1,1); INSERT INTO s VALUES(1); \
+                    CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO log SELECT id FROM added; RETURN NULL; END'; \
+                    CREATE TRIGGER note AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION note()").expect("setup");
+    a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
+    std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            let mut b=db.session("main",SessionOptions::default()).expect("session b");
+            b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let waited = !merge.is_finished();
+        a.simple_query("COMMIT").expect("commit");
+        assert_eq!(merge.join().expect("merge thread"), Ok(()));
+        assert!(waited, "did not wait");
+    });
+    let output=a.simple_query("SELECT id FROM log").expect("log");
+    assert!(matches!(&output[0].result,StatementResult::Rows {rows,..} if rows == &[[Datum::Int4(2)]]), "{:?}", output[0].result);
+}

@@ -727,6 +727,7 @@ fn run_merge(
                     let vals = eval::eval_exprs(ex, values, &input_row)?;
                     if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
                         count += 1;
+                        crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
                             kept.push(ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", td.oid));
                         }
