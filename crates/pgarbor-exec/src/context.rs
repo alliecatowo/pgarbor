@@ -313,6 +313,9 @@ pub trait EngineServices {
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
         Ok(Vec::new())
     }
+    fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
+        Vec::new()
+    }
     /// Host path of the database file, whose directory is the data directory of server-side file names;
     /// `None` without a host file (amendment exec-large-object-files).
     fn database_file(&self) -> Option<std::path::PathBuf> {

@@ -102,6 +102,7 @@ fn lock_member(
     input: &[Datum],
     rowid: u64,
 ) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
+    ex.txn().write_xid();
     match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?
     {
@@ -223,7 +224,7 @@ pub(crate) fn update_or_move(
     }
     let written = dml_update::written_columns(ex.cx, mtd, modified);
     let stored =
-        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated", LockMode::ForUpdate)?;
+        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated")?;
     Ok(Some((None, stored)))
 }
 

@@ -58,6 +58,7 @@ pub fn delete_one(
 
     let change = if policy.merge { "updated or deleted" } else { "deleted" };
     check_before_delete(ex, td, rowid, change)?;
+    ex.txn().write_xid();
     let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "deleting"))?
     {

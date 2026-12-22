@@ -30,7 +30,7 @@ use pgarbor_core::sequence::store as seqstore;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::versions::NewRows;
-use pgarbor_core::{IsolationLevel, LockOutcome, TxnKv, WaitPolicy};
+use pgarbor_core::{IsolationLevel, LockOutcome, Replaced, TxnKv, WaitPolicy};
 
 /// Answer of [`ExecTxn::lock_and_read_latest`].
 // CONTRACT
@@ -41,7 +41,8 @@ pub enum LatestRead {
     /// `changed` = the latest committed value differs from what this statement's snapshot sees (a
     /// concurrent transaction committed a change to this key): READ COMMITTED callers re-evaluate
     /// against `value` (EvalPlanQual), REPEATABLE READ / SERIALIZABLE never get `changed = true`
-    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`).
+    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`),
+    /// except with `ForKeyShare`: whether the change matters depends on the row's key.
     Locked { value: Option<Vec<u8>>, changed: bool },
     /// `WaitPolicy::NoWait` / `SkipLocked` and another transaction holds the lock.
     NotAvailable,
@@ -159,9 +160,24 @@ pub trait ExecTxn: KvWrite {
     }
     /// This transaction locked the row version `v`.
     fn lock_version(&mut self, _relid: RelId, _v: &RowHeader, _mode: LockMode) {}
-    /// Command `cid` deletes or replaces the row version `v`: the `xmax` of a replacement.
-    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32) -> u64 {
+    /// Command `cid` deletes or replaces the row version `v` under the row lock `mode`: the `xmax` of a
+    /// replacement.
+    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32, _mode: LockMode) -> u64 {
         0
+    }
+    /// `pg_export_snapshot()`: the identifier under which other transactions can import the snapshot.
+    fn export_snapshot(&mut self) -> Result<String> {
+        Err(PgError::unimplemented("CORE-SNAPSHOT-EXPORT", "pg_export_snapshot without an engine"))
+    }
+    /// How the row version `v` was replaced, `None` if no transaction did.
+    fn version_replaced(&self, _relid: RelId, _v: &RowHeader) -> Option<Replaced> {
+        None
+    }
+    /// See `pgarbor_core::Txn::note_replaced`.
+    fn note_replaced(&mut self, _relid: RelId, _rowid: u64, _old: &RowHeader) {}
+    /// See `pgarbor_core::Txn::rekeyed_since_snapshot`.
+    fn rekeyed_since_snapshot(&self, _relid: RelId, _rowid: u64) -> bool {
+        false
     }
     /// `xmax` and `cmin`/`cmax` of the row version `v` as of now.
     fn version_state(&self, _relid: RelId, v: &RowHeader) -> (u64, u32) {
@@ -329,6 +345,11 @@ pub trait ExecTxn: KvWrite {
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// Lock an index or a child of a table that is locked already, or a table a check reads. True when it waited
+    /// and others have committed since the statement's snapshot.
+    fn lock_more(&mut self, _relid: RelId, _mode: LockMode) -> Result<bool> {
+        Ok(false)
+    }
     /// Release one successful `lock_relation` of this statement before the transaction ends
     /// (PG `UnlockRelationOid`).
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
@@ -414,8 +435,8 @@ pub trait ExecTxn: KvWrite {
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64>;
     /// `currval`: 55000 `currval of sequence "s" is not yet defined in this session`.
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64>;
-    /// `lastval`: 55000 `lastval is not yet defined in this session`.
-    fn seq_lastval(&self) -> Result<i64>;
+    /// `lastval`, with the sequence it belongs to: 55000 `lastval is not yet defined in this session`.
+    fn seq_lastval(&self) -> Result<(RelId, i64)>;
     /// Visible state for `SELECT * FROM seq` / `pg_sequences`.
     fn seq_state(&self, relid: RelId) -> Result<SequenceState>;
     /// CREATE SEQUENCE: transactional initial state `(start, 0, false)`.
@@ -611,9 +632,24 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
         self.txn_mut().lock_version(relid, v, mode);
     }
-    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
-        self.txn_mut().end_version(relid, v, cid)
+    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
+        self.txn_mut().end_version(relid, v, cid, mode)
     }
+    fn export_snapshot(&mut self) -> Result<String> {
+        self.txn_mut().export_snapshot()
+    }
+    fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.txn().version_replaced(relid, v)
+    }
+
+    fn note_replaced(&mut self, relid: RelId, rowid: u64, old: &RowHeader) {
+        self.txn_mut().note_replaced(relid, rowid, old);
+    }
+
+    fn rekeyed_since_snapshot(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().rekeyed_since_snapshot(relid, rowid)
+    }
+
     fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
         self.txn().version_state(relid, v)
     }
@@ -754,6 +790,14 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().unlock_relation_session(relid, mode)
     }
 
+    fn lock_more(&mut self, relid: RelId, mode: LockMode) -> Result<bool> {
+        if self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        self.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
+        Ok(self.txn().isolation().uses_statement_snapshot() && !self.txn().snapshot_matches_head(None)?)
+    }
+
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
         self.txn().check_not_failed()?;
         // Ask without waiting first: what a statement must redo depends on whether it waited.
@@ -881,7 +925,7 @@ impl ExecTxn for TxnKv<'_> {
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
         seqstore::currval(self.txn(), relid, name)
     }
-    fn seq_lastval(&self) -> Result<i64> {
+    fn seq_lastval(&self) -> Result<(RelId, i64)> {
         seqstore::lastval(self.txn())
     }
     fn seq_state(&self, relid: RelId) -> Result<SequenceState> {

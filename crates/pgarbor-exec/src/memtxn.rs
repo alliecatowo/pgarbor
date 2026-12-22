@@ -242,9 +242,9 @@ impl ExecTxn for MemTxn {
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
         self.last_val.get(&relid).copied().ok_or_else(|| seqstate::currval_undefined(name))
     }
-    fn seq_lastval(&self) -> Result<i64> {
+    fn seq_lastval(&self) -> Result<(RelId, i64)> {
         self.last_seq
-            .and_then(|r| self.last_val.get(&r).copied())
+            .and_then(|r| self.last_val.get(&r).map(|v| (r, *v)))
             .ok_or_else(seqstate::lastval_undefined)
     }
     fn seq_state(&self, relid: RelId) -> Result<SequenceState> {

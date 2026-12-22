@@ -355,10 +355,11 @@ impl Session {
         let env = env?;
         let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
-                let out = {
-                    let ctx = self.bind_context(&env, declared.to_vec())?;
-                    pgarbor_sql::bind(r, &ctx)?
-                };
+                let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind(r, &ctx));
+                if bound.is_err() {
+                    self.check_lock_table_block(r)?;
+                }
+                let out = bound?;
                 let columns = self.describe_columns(&env, &out.statement)?;
                 let role = plan_role(&env, out.depends_on_role);
                 (Some(out.statement), out.param_types, columns, out.notices, role)

@@ -41,6 +41,7 @@ pub mod txn;
 pub mod txn_kv;
 pub mod types;
 pub mod versions;
+mod exported;
 mod free_slots;
 
 pub use alloc::IdAllocator;
@@ -50,7 +51,7 @@ pub use engine::{BranchAdminOptions, BranchHead, Engine};
 pub use locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockManager, LockMode, LockTag, UnlockResult};
 pub use options::{EngineOptions, SessionRequest};
 pub use overlay::Overlay;
-pub use rowmarks::{RowMark, RowMarks, StorageKey};
+pub use rowmarks::{Replaced, RowMark, RowMarks, StorageKey};
 pub use savepoint::Savepoint;
 pub use sequence::{SequenceParams, SequenceState, SequenceStore};
 pub use session::{Activity, BackendState, Interrupts, SessionHandle, SessionRegistry, SessionShared};

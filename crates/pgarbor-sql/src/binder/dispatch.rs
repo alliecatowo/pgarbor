@@ -245,6 +245,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Reindex { .. } | ExtraStatement::Cluster { .. } | ExtraStatement::Checkpoint => {
             utility::bind_maintenance(b, None, Some(stmt))
         }
+        ExtraStatement::TwoPhase(t) => Ok(BoundStatement::Transaction(t.clone())),
         ExtraStatement::SetConstraints { names, deferred } => {
             utility_session::bind_set_constraints(b, names.as_deref(), *deferred)
         }

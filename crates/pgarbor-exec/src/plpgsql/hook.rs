@@ -627,7 +627,8 @@ impl Interp {
             {
                 bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
-            check(&bound.statement).map_err(decorate)?;
+            // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+            check(&bound.statement)?;
             self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();

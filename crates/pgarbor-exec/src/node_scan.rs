@@ -107,13 +107,33 @@ pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
     }
 }
 
-/// Take the scan lock on the table (module docs): `AccessShare`, waiting for DDL only.
+/// Take the scan lock on the table (module docs), waiting for DDL only: `AccessShare`, or the lock the statement
+/// already has on it as a target. PG's planner opens every index of the table in the same mode.
 pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
-    if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? {
-        Ok(())
-    } else {
-        Err(error::relation_lock_not_available(table_name))
+    let mut stale = false;
+    let mode = match ex.target_lock(relid) {
+        Some(mode) => {
+            stale |= ex.txn().lock_more(relid, mode)?;
+            mode
+        }
+        None if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? => LockMode::AccessShare,
+        None => return Err(error::relation_lock_not_available(table_name)),
+    };
+    let env = ex.cx.se.env.clone();
+    for index in env.snapshot().indexes_of(relid) {
+        stale |= ex.txn().lock_more(index.oid, mode)?;
     }
+    // Read again what the holder committed.
+    if stale { Err(error::catalog_retry()) } else { Ok(()) }
+}
+
+/// The lock of a scan of a catalog or a sequence.
+pub(crate) fn lock_virtual_relation(ex: &mut Executor, relid: Oid) -> Result<()> {
+    if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? {
+        return Ok(());
+    }
+    let name = ex.cx.se.env.snapshot().relation(relid).map(|r| r.name.to_string()).unwrap_or_default();
+    Err(error::relation_lock_not_available(&name))
 }
 
 /// PG `ExecOpenScanRelation`: a materialized view created or last refreshed `WITH NO DATA` is not
@@ -1033,6 +1053,7 @@ struct VirtualScanSource {
     system: Vec<i16>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
+    locked: bool,
     loaded: bool,
     buf: VecDeque<Row>,
     counter: u32,
@@ -1040,6 +1061,10 @@ struct VirtualScanSource {
 
 impl VirtualScanSource {
     fn load(&mut self, ex: &mut Executor) -> Result<()> {
+        if !self.locked {
+            lock_virtual_relation(ex, self.oid)?;
+            self.locked = true;
+        }
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
         // The position of a row is its place among all rows.
         let numbered = self.system.contains(&CTID);
@@ -1153,6 +1178,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         system: n.system.clone(),
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
+        locked: false,
         loaded: false,
         buf: VecDeque::new(),
         counter: 0,

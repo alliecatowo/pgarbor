@@ -140,6 +140,8 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
         delete_relation_data_latest(&mut ex, oid)?;
         ex.txn().note_storage_change(oid, StorageChange::Emptied);
         for idx in snap.indexes_of(oid) {
+            // The table's lock came first, so nothing can have changed below it.
+            ex.txn().lock_more(idx.oid, LockMode::AccessExclusive)?;
             delete_relation_data_latest(&mut ex, idx.oid)?;
             ex.txn().note_storage_change(idx.oid, StorageChange::Emptied);
             // An empty BRIN index still knows the size of its ranges.

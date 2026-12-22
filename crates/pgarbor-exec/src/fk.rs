@@ -309,7 +309,7 @@ fn fire_action_on(
             let fk_types = col_types(fk_td, &fk.cols)?;
             let ref_types = referenced_types(ex, fk)?;
             let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-            if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
+            if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
                 Ok(())
             } else {
                 Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
@@ -662,6 +662,22 @@ fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[
     ))
 }
 
+/// The table lock of a check's query, once for each statement: ROW SHARE for `SELECT ... FOR KEY SHARE`, ROW
+/// EXCLUSIVE for an action that writes.
+fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
+    if ex.rt.checked_tables.contains(&(relid, mode)) {
+        return Ok(());
+    }
+    // The check reads the latest rows, so waiting makes nothing stale.
+    ex.txn().lock_more(relid, mode)?;
+    let env = ex.cx.se.env.clone();
+    for index in env.snapshot().indexes_of(relid) {
+        ex.txn().lock_more(index.oid, mode)?;
+    }
+    ex.rt.checked_tables.push((relid, mode));
+    Ok(())
+}
+
 /// Find and lock the row of `ref_td` holding the referenced key `probe_ref`.
 fn referenced_row_exists(
     ex: &mut Executor,
@@ -673,6 +689,7 @@ fn referenced_row_exists(
     let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
         PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
     })?;
+    lock_checked_table(ex, ref_td.oid, LockMode::RowShare)?;
     let pos = index_order(idx, &fk.ref_cols)?;
     let probe = reorder(probe_ref, &pos)?;
     // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the
@@ -725,6 +742,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
             PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, side_td.oid))
         })?;
         let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
+        lock_checked_table(ex, side_td.oid, LockMode::RowShare)?;
         if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
             return Ok(());
         }
@@ -732,7 +750,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
     let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-    if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
+    if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
         return Ok(());
     }
     Err(still_referenced_error(ex, fk, old_key, &ref_types)?)
@@ -783,7 +801,16 @@ fn with_latest_read<T>(ex: &mut Executor, query: impl FnOnce(&mut Executor) -> R
 }
 
 /// Rowids of the referencing rows whose FK columns equal `fk_key` (FK-column types), at most `limit`.
-fn find_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &[Datum], limit: usize) -> Result<Vec<u64>> {
+/// `mode` is the table lock of the query that looks for them.
+fn find_referencing(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    fk_key: &[Datum],
+    limit: usize,
+    mode: LockMode,
+) -> Result<Vec<u64>> {
+    lock_checked_table(ex, fk_td.oid, mode)?;
     with_latest_read(ex, |ex| scan_referencing(ex, fk_td, fk, fk_key, limit))
 }
 
@@ -913,7 +940,7 @@ fn change_referencing_rows(
         fk.cols.clone()
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
-    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
+    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();
         if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
             // PG runs these actions as SPI statements, so an error of the referencing row's constraints

@@ -549,7 +549,7 @@ pub fn call_sql_function(
                 spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };
             spi::lock_views(cx, &bound)?;
-            check_sql_statement(f, &bound.statement).map_err(analysis)?;
+            check_sql_statement(f, &bound.statement).map_err(in_statement)?;
             inline = early_analysis && inlinable_value(f, &bound.statement).is_some();
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let folded_args = (inline && const_args).then_some(args);

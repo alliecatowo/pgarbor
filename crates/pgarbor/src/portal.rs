@@ -764,6 +764,11 @@ impl PortalStore {
         rows
     }
 
+    /// Whether the open transaction declared a cursor WITH HOLD.
+    pub(crate) fn has_new_holdable_cursor(&self) -> bool {
+        self.cursors.values().any(|c| c.hold && c.depth.is_some())
+    }
+
     pub(crate) fn end_cursors(&mut self, committed: bool) {
         self.map.clear();
         self.cursor_savepoints.clear();
@@ -951,7 +956,11 @@ impl Session {
         let mut result_formats = Vec::new();
         let result = match stmt {
             SimpleStatement::Declare { name, query, hold, scroll, binary } => {
-                if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
+                if !*hold && let Err(outside) = self.require_any_block("DECLARE CURSOR") {
+                    // The errors of the query come first.
+                    self.analyze_statement(query, params)?;
+                    return Err(outside);
+                }
                 if self.portals.name_taken(name)
                     || self.txn.as_ref().is_some_and(|t| pgarbor_exec::cursors::exists(self.handle.id().0, t.id().0, name))
                 {

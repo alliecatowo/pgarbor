@@ -55,6 +55,7 @@ use crate::context::{ExecContext, SessionEnv};
 use crate::store_space::SharedStore;
 use crate::trigger_stats::TriggerStats;
 use crate::txn::ExecTxn;
+use pgarbor_core::locks::LockMode;
 
 /// One row of values (`PlanNode::width()` slots).
 pub type Row = Vec<Datum>;
@@ -255,6 +256,10 @@ pub struct Runtime {
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
     pub modified_rows: std::collections::HashSet<(pgarbor_common::Oid, u64)>,
+    /// The relations the statement writes or locks rows of, with the lock it has on them.
+    pub(crate) target_locks: Vec<(Oid, LockMode)>,
+    /// The tables its foreign key checks have locked.
+    pub(crate) checked_tables: Vec<(Oid, LockMode)>,
     /// Command id and row versions of the statement ([`crate::rowver`]).
     pub(crate) versions: crate::rowver::StatementVersions,
 }
@@ -269,6 +274,25 @@ pub struct Executor<'r, 'c, 'a> {
 impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     pub fn new(rt: &'r mut Runtime, cx: &'c mut ExecContext<'a>) -> Executor<'r, 'c, 'a> {
         Executor { rt, cx }
+    }
+
+    /// The lock the statement has, or wants, on `relation` because it is a target or below one.
+    pub(crate) fn target_lock(&self, relation: Oid) -> Option<LockMode> {
+        if self.rt.target_locks.is_empty() {
+            return None;
+        }
+        let snapshot = self.cx.se.env.snapshot();
+        let mut line = vec![relation];
+        let mut next = 0;
+        while let Some(&oid) = line.get(next) {
+            if let Some((_, mode)) = self.rt.target_locks.iter().find(|(target, _)| *target == oid) {
+                return Some(*mode);
+            }
+            let parents = snapshot.relation(oid).into_iter().flat_map(|r| r.inherits.iter().copied());
+            line.extend(parents);
+            next += 1;
+        }
+        None
     }
 
     /// Run `f` with `params` pushed as the innermost `OuterRef` frame (module docs). The frame is
@@ -471,6 +495,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
         NodeKind::SeqScan(n) => Some(&n.table),
         NodeKind::IndexScan(n) => Some(&n.table),
         NodeKind::BitmapHeapScan(n) => Some(&n.table),
+        NodeKind::VirtualScan(n) => return crate::node_scan::lock_virtual_relation(ex, n.table.oid),
         NodeKind::LockRows(n) => {
             crate::node_lock::lock_target_tables(ex, &n.targets)?;
             None

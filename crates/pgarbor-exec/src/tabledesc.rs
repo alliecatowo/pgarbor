@@ -223,6 +223,19 @@ impl TableDesc {
     pub fn index(&self, oid: Oid) -> Option<&IndexDesc> {
         self.indexes.iter().find(|i| i.oid == oid)
     }
+    /// Whether `new` has another key than `old` for foreign keys and row locks (PG
+    /// `INDEX_ATTR_BITMAP_KEY`): the key columns of every unique index without expressions or predicate.
+    pub(crate) fn key_changed(&self, old: &[Datum], new: &[Datum]) -> bool {
+        self.key_columns().any(|c| usize::try_from(c - 1).is_ok_and(|i| old.get(i) != new.get(i)))
+    }
+
+    /// The columns [`TableDesc::key_changed`] compares.
+    pub(crate) fn key_columns(&self) -> impl Iterator<Item = i16> {
+        self.unique_indexes()
+            .filter(|idx| idx.predicate.is_none() && idx.keys.iter().all(|k| k.expr.is_none()))
+            .flat_map(|idx| idx.keys.iter().filter_map(|k| k.column))
+    }
+
     pub fn unique_indexes(&self) -> impl Iterator<Item = &IndexDesc> {
         self.indexes.iter().filter(|i| i.unique)
     }

@@ -5,6 +5,12 @@ mod support;
 
 mod after_trigger_role;
 mod concurrent_index_build;
+mod key_share_locks;
+mod lock_view;
+mod locking_clauses;
+mod locking_clause_errors;
+mod session_state;
+mod snapshot_export;
 mod function_scan_rescan;
 mod agg_distinct_order;
 mod amvalidate;
@@ -156,5 +162,4 @@ mod lock_partitioned_rows;
 mod secured_system_columns;
 mod lock_sub_selects;
 mod joined_whole_rows;
-mod locking_clauses;
 mod multi_session;

@@ -23,7 +23,7 @@
 //!    * `Transaction(t)` -> `txn_block::exec_transaction_stmt`;
 //!    * `Set/Reset/Show/SetRole/SetSessionAuthorization/Discard/Listen/Unlisten/Notify` ->
 //!      `session_utility::*`; `Prepare/Execute/Deallocate` -> `prepared::*`;
-//!    * `Lock` additionally requires a transaction block (`require_transaction_block("LOCK TABLE")`);
+//!    * `Lock` requires a transaction block, checked before it is bound (`check_lock_table_block`);
 //!      `Maintenance` of `Vacuum` inside a block: 25001 `VACUUM cannot run inside a transaction block`;
 //!      outside a block `Vacuum` runs in `vacuum_in_own_transactions`, one transaction per relation;
 //!      `CreateDatabase`/`DropDatabase`: 25001 `CREATE DATABASE cannot run inside a transaction block`
@@ -171,6 +171,23 @@ impl Session {
     }
 
     /// Bind `raw` against the current env with `declared` parameter types (module docs step 4).
+    /// LOCK TABLE outside a transaction block fails before its names are looked up.
+    pub(crate) fn check_lock_table_block(&self, raw: &RawStatement) -> Result<()> {
+        match raw.locks_tables(self.lexing().encoding)? {
+            true => self.require_any_block("LOCK TABLE"),
+            false => Ok(()),
+        }
+    }
+
+    /// Only the analysis of `raw`, for its errors.
+    pub(crate) fn analyze_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<()> {
+        if statement_needs_snapshot(raw) {
+            self.live_txn()?.begin_statement()?;
+        }
+        self.refresh_env()?;
+        self.bind_statement(raw, &params.types).map(drop)
+    }
+
     pub(crate) fn bind_statement(&mut self, raw: &RawStatement, declared: &[TypeId]) -> Result<BindOutput> {
         let env = self
             .env
@@ -285,6 +302,7 @@ impl Session {
             if raw.drops_index_concurrently()? {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
+            self.check_lock_table_block(raw)?;
             let needs_snapshot = match raw.as_extra() {
                 // Changing constraint modes reads only the catalog, unless postponed checks are waiting.
                 Some(ExtraStatement::SetConstraints { .. }) => self.deferred.has_pending(),
@@ -335,7 +353,6 @@ impl Session {
         }
 
         match &statement {
-            BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?

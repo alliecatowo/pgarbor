@@ -16,10 +16,46 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use crate::diag;
 use crate::ir::LockStrength;
 use crate::source::SourceMap;
+use crate::names::fold_ident;
 use crate::strict_check::colid;
 use crate::syntax_error::token_problem;
 
 const MARKER: &str = "\0pgarbor lock ";
+/// Stands for a listed name with a schema. PostgreSQL refuses it only after the checks of the query.
+const QUALIFIED: &str = "\0pgarbor qualified";
+
+/// Whether the clause lists this name with a schema.
+pub(crate) fn is_qualified(name: &Ident) -> bool {
+    name.value == QUALIFIED
+}
+
+/// The rest of a `qualified_name` from the period at `sig[i]` on. Returns the index after it; more than three
+/// parts are an error of the grammar.
+fn qualified_rest(sig: &[&TokenWithSpan], first: usize, src: &SourceMap) -> Result<usize> {
+    let mut parts = Vec::new();
+    let mut i = first;
+    loop {
+        match sig.get(i).map(|t| &t.token) {
+            Some(Token::Word(w)) => parts.push(fold_ident(&Ident { value: w.value.clone(), quote_style: w.quote_style, span: sig[i].span })),
+            Some(Token::Mul) => return Err(token_or_end(sig, i + 1, src)),
+            _ => return Err(token_or_end(sig, i, src)),
+        }
+        i += 1;
+        if !sig.get(i).is_some_and(|t| t.token == Token::Period) {
+            break;
+        }
+        i += 1;
+    }
+    if parts.len() > 3 {
+        let message = format!("improper qualified name (too many dotted names): {}", parts.join("."));
+        return Err(diag::syntax(message, src.char_pos(sig[first].span.start)));
+    }
+    Ok(i)
+}
+
+fn token_or_end(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> PgError {
+    sig.get(i).map_or_else(|| diag::syntax_error_eof(src.end_pos()), |t| token_problem(t, src))
+}
 
 /// The lock strength spelled by `words[at..]` (after `FOR`) and the number of words it takes.
 fn strength_at(words: &[String], at: usize) -> Option<(LockStrength, usize)> {
@@ -34,16 +70,20 @@ fn strength_at(words: &[String], at: usize) -> Option<(LockStrength, usize)> {
 }
 
 /// One `FOR ...` item: its strength, the tokens of the relations it lists, and the index after it.
-struct Item<'t> {
+struct Item {
     strength: LockStrength,
-    names: Vec<&'t TokenWithSpan>,
+    names: Vec<TokenWithSpan>,
+    /// One of the names has a schema.
+    qualified: bool,
     /// The words of the strength end here.
     spelled: usize,
+    /// The names end here.
+    listed: usize,
     end: usize,
 }
 
 /// The locking item that starts with the `FOR` at `at`.
-fn item_at<'t>(sig: &[&'t TokenWithSpan], words: &[String], at: usize, src: &SourceMap) -> Result<Option<Item<'t>>> {
+fn item_at(sig: &[&TokenWithSpan], words: &[String], at: usize, src: &SourceMap) -> Result<Option<Item>> {
     if words.get(at).is_none_or(|w| w != "FOR") {
         return Ok(None);
     }
@@ -51,27 +91,32 @@ fn item_at<'t>(sig: &[&'t TokenWithSpan], words: &[String], at: usize, src: &Sou
     let spelled = at + 1 + len;
     let mut end = spelled;
     let mut names = Vec::new();
+    let mut qualified = false;
     if words.get(end).is_some_and(|w| w == "OF") {
         loop {
             let name = end + 1;
             end = colid(sig, name, src)?;
-            if matches!(sig[end].token, Token::Period) {
-                let msg = format!("{} must specify unqualified relation names", strength.clause());
-                return Err(diag::syntax(msg, src.char_pos(sig[name].span.start)));
+            if sig.get(end).is_some_and(|t| t.token == Token::Period) {
+                end = qualified_rest(sig, name, src)?;
+                qualified = true;
+                let marker = Word { value: QUALIFIED.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+                names.push(TokenWithSpan::new(Token::Word(marker), sig[name].span));
+            } else {
+                names.push(sig[name].clone());
             }
-            names.push(sig[name]);
-            if !matches!(sig[end].token, Token::Comma) {
+            if !sig.get(end).is_some_and(|t| t.token == Token::Comma) {
                 break;
             }
         }
     }
+    let listed = end;
     let wait = |i: usize| words.get(end + i).map(String::as_str).unwrap_or_default();
     end += match (wait(0), wait(1)) {
         ("NOWAIT", _) => 1,
         ("SKIP", "LOCKED") => 2,
         _ => 0,
     };
-    Ok(Some(Item { strength, names, spelled, end }))
+    Ok(Some(Item { strength, names, qualified, spelled, listed, end }))
 }
 
 /// Words that start a clause after the select list, or another query.
@@ -156,7 +201,7 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
         let mut clause: Vec<TokenWithSpan> = Vec::new();
         while let Some(item) = item_at(&sig, &words, i, src)? {
             let plain = matches!(item.strength, LockStrength::Update | LockStrength::Share);
-            if plain && item.names.len() <= 1 {
+            if plain && !item.qualified && item.names.len() <= 1 {
                 clause.extend(toks[place(i)..place(item.end)].iter().cloned());
             } else {
                 let at = sig[item.spelled - 1].span;
@@ -167,13 +212,11 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                 });
                 clause.push(word("OF", None, Keyword::OF, at));
                 clause.push(word(&format!("{MARKER}{}", item.strength.clause()), Some('"'), Keyword::NoKeyword, at));
-                let mut listed = item.spelled;
-                for name in &item.names {
+                for name in item.names {
                     clause.push(TokenWithSpan::new(Token::Period, name.span));
-                    clause.push((*name).clone());
-                    listed += 2;
+                    clause.push(name);
                 }
-                clause.extend(toks[place(listed)..place(item.end)].iter().cloned());
+                clause.extend(toks[place(item.listed)..place(item.end)].iter().cloned());
             }
             i = item.end;
         }

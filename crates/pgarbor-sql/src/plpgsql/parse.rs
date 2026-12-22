@@ -717,24 +717,20 @@ impl<'a> Parser<'a> {
                 mk(PlStmtKind::Null)
             }
             "commit" | "rollback" => {
-                // `ROLLBACK TO ...`, `COMMIT PREPARED`: plain SQL (rejected at run time).
-                let nt = self.peek_at(1).cloned();
-                if nt.as_ref().is_some_and(|n| n.is_op(";") || n.is_word("and")) {
+                // PL/pgSQL's own statements: `ROLLBACK TO ...`, `COMMIT PREPARED ...` and `COMMIT WORK` are not.
+                self.pos += 1;
+                let mut chain = false;
+                if self.at_word("and") {
                     self.pos += 1;
-                    let mut chain = false;
-                    if self.at_word("and") {
+                    if self.at_word("no") {
                         self.pos += 1;
-                        if self.at_word("no") {
-                            self.pos += 1;
-                        } else {
-                            chain = true;
-                        }
-                        self.expect_word("chain")?;
+                    } else {
+                        chain = true;
                     }
-                    self.expect_semi()?;
-                    return if t.text == "commit" { mk(PlStmtKind::Commit { chain }) } else { mk(PlStmtKind::Rollback { chain }) };
+                    self.expect_word("chain")?;
                 }
-                self.parse_sql_stmt()
+                self.expect_semi()?;
+                if t.text == "commit" { mk(PlStmtKind::Commit { chain }) } else { mk(PlStmtKind::Rollback { chain }) }
             }
             _ => self.parse_sql_stmt(),
         }
