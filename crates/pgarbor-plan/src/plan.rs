@@ -50,7 +50,7 @@
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_catalog::persist::CatalogVersion;
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, OpRef, SubLinkKind, TargetTable};
+use pgarbor_sql::ir::{BoundExpr, OpRef, SubLinkKind, TableSample, TargetTable};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::TypeId;
 
@@ -345,6 +345,8 @@ pub struct SeqScan {
     /// v1: the planner always sets every entry to `true` (column pruning is a later optimization; the
     /// executor must still honor `false` entries by leaving the slot Null if it wants to).
     pub needed: Vec<bool>,
+    /// `TABLESAMPLE`: the rows are sampled before `filter` is applied.
+    pub sample: Option<Box<TableSample>>,
 }
 
 /// Scan direction of an index scan.
