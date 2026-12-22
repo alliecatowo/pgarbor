@@ -490,6 +490,18 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// Event triggers, in the order they fire (by name).
+    pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
+        let mut triggers: Vec<_> = self
+            .ext_objects()
+            .filter_map(|e| match e {
+                ExtObject::EventTrigger(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        triggers.into_iter()
+    }
     pub fn user_casts(&self) -> impl Iterator<Item = &CastDef> {
         self.ext_objects().filter_map(|e| match e {
             ExtObject::Cast(c) => Some(c),
@@ -1199,6 +1211,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             }
             None => None,
         },
+        ObjClass::EventTrigger => {
+            env.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| format!("event trigger {}", t.name))
+        }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
@@ -1241,6 +1256,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::AmOp => env.amop_row(oid).map(|_| "operator of access method"),
         ObjClass::AmProc => env.amproc_row(oid).map(|_| "function of access method"),
         ObjClass::Conversion => env.conversion_info(oid).map(|_| "conversion"),
+        ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
@@ -1272,6 +1288,9 @@ impl CatalogEnv {
             ObjClass::Conversion => self.conversion_info(oid).map(|c| (c.owner, "conversion", c.name)),
             ObjClass::Collation => self.collation_info(oid).map(|c| (c.owner, "collation", c.name)),
             ObjClass::TsConfig => self.ts_config_by_oid(oid).map(|c| (c.owner, "text search configuration", c.name)),
+            ObjClass::EventTrigger => {
+                self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
+            }
             ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {

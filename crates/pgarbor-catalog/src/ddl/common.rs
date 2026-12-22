@@ -171,6 +171,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::TsConfig => "text search configuration",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -426,6 +427,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Collation
             | ObjClass::Extension
             | ObjClass::Language
+            | ObjClass::EventTrigger
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
@@ -491,6 +493,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Collation
             | ObjClass::Extension
             | ObjClass::Language
+            | ObjClass::EventTrigger
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
