@@ -51,7 +51,7 @@ use crate::relstats::RelEstimate;
 use crate::scan_cost::{self, Cost, SortSize};
 use crate::sort_limit::columns_of;
 use crate::wanted::{Equal, Grouping, Share, Then, Wanted};
-use crate::simplify::{make_and, simplify_expr, split_conjuncts};
+use crate::simplify::{simplify_expr, split_conjuncts};
 
 /// Distinct `Aggref` (level 0) expressions found in `exprs`, in first-appearance order.
 pub fn collect_aggrefs(exprs: &[&BoundExpr]) -> Result<Vec<BoundExpr>> {

@@ -13,7 +13,7 @@ use pgarbor_catalog::model::stats::{
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr};
 use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
@@ -245,6 +245,14 @@ impl<'a> RelEstimate<'a> {
                         _ => self.equal(c.attnum, None) * UNKNOWN_ARRAY_LENGTH,
                     },
                 },
+                _ => cost::sel_of(e),
+            },
+            // By the first column alone (`rowcomparesel`).
+            ExprKind::RowCompare(r) => match (r.ops.first(), r.left.first(), r.right.first()) {
+                (Some(op), Some(l), Some(r)) => {
+                    let first = OpExpr { op: op.clone(), args: vec![l.clone(), r.clone()] };
+                    self.clause(&BoundExpr::new(ExprKind::Op(Box::new(first)), e.ty))
+                }
                 _ => cost::sel_of(e),
             },
             _ => match self.contained(e) {

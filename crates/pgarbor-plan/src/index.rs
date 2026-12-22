@@ -55,7 +55,8 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::predicate::{implied_by, strip_relabel};
 use pgarbor_sql::ir::{
-    ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, ScalarArrayOp, SubLinkKind,
+    ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
+    SubLinkKind,
 };
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
@@ -333,6 +334,37 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
 fn builtin_op(name: &str, ty: Oid) -> Option<OpRef> {
     let op = operators_named(name).find(|o| o.left == ty && o.right == ty)?;
     Some(OpRef { op: op.oid, proc: op.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 })
+}
+
+/// A reference to operator `oid`.
+fn op_ref(env: &CatalogEnv, oid: Oid, collation: Oid) -> Option<OpRef> {
+    let op = env.operator_info(oid)?;
+    let (volatility, strict) = match builtin_proc(op.proc) {
+        Some(p) => (p.volatility, p.strict),
+        None => env.snapshot().function(op.proc).map(|f| (f.volatility.to_types(), f.strict))?,
+    };
+    Some(OpRef { op: op.oid, proc: op.proc, name: op.name, volatility, strict, collation })
+}
+
+/// `<=` for a `<` of the operator class of `key`, `>=` for a `>`. The others already hold for equal values.
+fn or_equal(env: &CatalogEnv, op: &OpRef, cmp: Cmp, key: &IndexKey) -> Option<OpRef> {
+    let strategy = match cmp {
+        Cmp::Lt => 2,
+        Cmp::Gt => 4,
+        _ => return Some(op.clone()),
+    };
+    if op.op >= FIRST_NORMAL_OID {
+        return op_ref(env, index_am::strategy_operator(env, key.opclass, strategy)?, op.collation);
+    }
+    let name = match op.name.as_str() {
+        "<" => "<=",
+        ">" => ">=",
+        "~<~" => "~<=~",
+        "~>~" => "~>=~",
+        _ => return None,
+    };
+    let types = operators_named(&op.name).find(|o| o.oid == op.op).map(|o| (o.left, o.right))?;
+    op_ref(env, operators_named(name).find(|o| (o.left, o.right) == types)?.oid, op.collation)
 }
 
 /// `key OP 'value'`, the derived condition as EXPLAIN shows it in `Index Cond`.
@@ -728,6 +760,90 @@ fn prefix_tests(p: &PrefixBounds, key: &IndexKey) -> Vec<(BoundExpr, Test)> {
 
 /// Match the classified quals against the key columns of `idx` (PG `match_clauses_to_index`). `None` when none
 /// matches.
+/// The side of `e` that is the key: `expr`, or without one the column that `id` names.
+fn key_side(expr: Option<&BoundExpr>, id: KeyIdentity, e: &BoundExpr, rt: u32) -> Option<(KeyIdentity, TypeId)> {
+    match expr {
+        Some(expr) => {
+            let inner = strip_collate(e);
+            (inner == strip_collate(expr)).then_some((id, inner.ty))
+        }
+        None => scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == id),
+    }
+}
+
+/// What a row comparison means for the index column where it starts.
+struct RowRange {
+    pos: usize,
+    /// The index condition says all that the qual says.
+    exact: bool,
+    cond: BoundExpr,
+    test: Test,
+}
+
+/// The row comparison `q` as a condition on an index, starting at key column `k` (PG `expand_indexqual_rowcompare`).
+/// `compare(j, e)` is how `e` compares key column `j`. Pairs that are no such comparison end the condition, which then
+/// also holds for rows that are equal up to there.
+fn row_range(
+    env: &CatalogEnv,
+    keys: &[IndexKey],
+    k: usize,
+    pos: usize,
+    q: &BoundExpr,
+    compare: &dyn Fn(usize, &BoundExpr) -> Option<(Cmp, QualInfo)>,
+) -> Option<RowRange> {
+    let ExprKind::RowCompare(row) = &q.kind else { return None };
+    let pair = |i: usize| {
+        let args = vec![row.left.get(i)?.clone(), row.right.get(i)?.clone()];
+        Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: row.ops.get(i)?.clone(), args })), TypeId::BOOL))
+    };
+    let (cmp, first) = compare(k, &pair(0)?)?;
+    if !matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+        return None;
+    }
+    let mut at = vec![k];
+    for i in 1..row.ops.len() {
+        let pair = pair(i)?;
+        let same = |j: &usize| compare(*j, &pair).is_some_and(|(c, info)| c == cmp && info.commuted == first.commuted);
+        let Some(j) = (0..keys.len()).find(same) else { break };
+        at.push(j);
+    }
+    let exact = at.len() == row.ops.len();
+    let RowCompare { mut kind, left, right, ops, eq_ops } = (**row).clone();
+    let (mut left, mut right) = if first.commuted { (right, left) } else { (left, right) };
+    let turned = |ops: Vec<OpRef>| match first.commuted {
+        true => ops.iter().map(|o| commuted_op(env, o)).collect::<Option<Vec<_>>>(),
+        false => Some(ops),
+    };
+    let (mut ops, mut eq_ops) = (turned(ops)?, turned(eq_ops)?);
+    if first.commuted {
+        kind = match kind {
+            RowCompareKind::Lt => RowCompareKind::Gt,
+            RowCompareKind::Le => RowCompareKind::Ge,
+            RowCompareKind::Gt => RowCompareKind::Lt,
+            RowCompareKind::Ge => RowCompareKind::Le,
+        };
+    }
+    if !exact {
+        [&mut left, &mut right].into_iter().for_each(|side| side.truncate(at.len()));
+        eq_ops.truncate(at.len());
+        ops = ops.iter().zip(&at).map(|(o, &j)| or_equal(env, o, cmp, &keys[j])).collect::<Option<_>>()?;
+        kind = match kind {
+            RowCompareKind::Lt | RowCompareKind::Le => RowCompareKind::Le,
+            RowCompareKind::Gt | RowCompareKind::Ge => RowCompareKind::Ge,
+        };
+    }
+    let cond = match (at.len(), ops.pop()) {
+        (1, Some(op)) => ExprKind::Op(Box::new(OpExpr { op, args: vec![left.pop()?, right.pop()?] })),
+        (_, last) => {
+            ops.extend(last);
+            ExprKind::RowCompare(Box::new(RowCompare { kind, left, right, ops, eq_ops }))
+        }
+    };
+    let end = RangeEnd { value: range_value(env, &first)?, inclusive: true };
+    let test = if matches!(cmp, Cmp::Lt | Cmp::Le) { Test::Upper(end) } else { Test::Lower(end) };
+    Some(RowRange { pos, exact, cond: BoundExpr::new(cond, TypeId::BOOL), test })
+}
+
 fn build_match(
     env: &CatalogEnv,
     idx: &Index,
@@ -753,13 +869,7 @@ fn build_match(
     let mut used = vec![false; quals.len()];
     for (k, (&id, key)) in ids.iter().zip(keys).enumerate() {
         let expr = usable.exprs[k].as_ref();
-        let key_of = |e: &BoundExpr| match expr {
-            Some(expr) => {
-                let inner = strip_collate(e);
-                (inner == strip_collate(expr)).then_some((id, inner.ty))
-            }
-            None => scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == id),
-        };
+        let key_of = |e: &BoundExpr| key_side(expr, id, e, rt);
         let infos: Vec<QualInfo> = match expr {
             Some(_) => quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)).collect(),
             None => column_infos.iter().filter(|q| q.key == id).cloned().collect(),
@@ -769,6 +879,16 @@ fn build_match(
             let test = key_cmp(env, &q, key, column_collation(id)).and_then(|cmp| range_test(env, cmp, &q, key));
             if let Some(test) = test {
                 found.push((q.pos, q.exact, vec![(q.cond, test)]));
+            }
+        }
+        let compare = |j: usize, e: &BoundExpr| {
+            let of = |e: &BoundExpr| key_side(usable.exprs[j].as_ref(), ids[j], e, rt);
+            let info = classify(env, e, rt, 0, allow_other_rels, &of)?;
+            Some((key_cmp(env, &info, &keys[j], column_collation(ids[j]))?, info))
+        };
+        for (pos, q) in quals.iter().enumerate() {
+            if let Some(row) = row_range(env, keys, k, pos, q, &compare) {
+                found.push((row.pos, row.exact, vec![(row.cond, row.test)]));
             }
         }
         for p in prefix_bounds(env, quals, key, &key_of) {
@@ -817,7 +937,8 @@ fn build_match(
                     Test::Upper(end) if bounds.upper.is_none() => bounds.upper = Some(end.clone()),
                     _ => continue,
                 }
-                enforced[i] = true;
+                // The range ends at the first column of a row; the others are compared with the entries.
+                enforced[i] = !matches!(conds[i].kind, ExprKind::RowCompare(_));
                 excludes_null = true;
             }
             if !excludes_null && here().any(|(_, t)| matches!(t, Test::NotNull)) {
@@ -865,12 +986,7 @@ fn sort_operator(env: &CatalogEnv, k: &IndexKey, descending: bool) -> Option<OpR
         return None;
     }
     let strategy = if descending { 5 } else { 1 };
-    let op = env.operator_info(index_am::strategy_operator(env, k.opclass, strategy)?)?;
-    let (volatility, strict) = match builtin_proc(op.proc) {
-        Some(p) => (p.volatility, p.strict),
-        None => env.snapshot().function(op.proc).map(|f| (f.volatility.to_types(), f.strict))?,
-    };
-    Some(OpRef { op: op.oid, proc: op.proc, name: op.name, volatility, strict, collation: 0 })
+    op_ref(env, index_am::strategy_operator(env, k.opclass, strategy)?, 0)
 }
 
 /// The order an index scan in direction `dir` produces: the key columns in index order after the

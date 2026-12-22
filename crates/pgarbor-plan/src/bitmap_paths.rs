@@ -17,7 +17,7 @@ use pgarbor_types::catalog_data::Volatility;
 use crate::bitmap::{bitmap_out, searches, Searched};
 use crate::context::PlannerState;
 use crate::cost::{self, CPU_OPERATOR_COST};
-use crate::index::{self, index_ref, Candidate, IndexMatch};
+use crate::index::{self, index_ref, Candidate, IndexMatch, MatchedQual};
 use crate::logical::LogicalScan;
 use crate::plan::{BitmapHeapScan, BitmapIndexScan, Estimate, NodeKind, OutCol, PlanNode, TableRef};
 use crate::relstats::{clamp_rows, RelEstimate};
@@ -43,6 +43,12 @@ enum Tree<'c> {
     Other(Box<Searched<'c>>),
     And(Vec<Path<'c>>),
     Or(Vec<Path<'c>>),
+}
+
+/// Whether the recheck of a bitmap scan covers the condition `q` of the query. A row comparison with the key on the
+/// right is not known to follow from its mirror image, which is what the index tests.
+fn rechecked(m: &IndexMatch, q: &MatchedQual) -> bool {
+    q.exact && (!matches!(q.qual.kind, ExprKind::RowCompare(_)) || m.conds.contains(&q.qual))
 }
 
 impl<'c> Path<'c> {
@@ -113,7 +119,7 @@ impl<'c> Path<'c> {
     /// Whether the searches answer all of the conditions in [`Self::uses`], leaving none to the filter.
     fn is_exact(&self) -> bool {
         match &self.tree {
-            Tree::Btree { m, .. } => m.matched.iter().all(|q| q.exact),
+            Tree::Btree { m, .. } => m.matched.iter().all(|q| rechecked(m, q)),
             Tree::Other(_) => true,
             Tree::And(paths) | Tree::Or(paths) => paths.iter().all(Path::is_exact),
         }
@@ -123,7 +129,7 @@ impl<'c> Path<'c> {
     fn proven(&self) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let exact = m.matched.iter().filter(|q| q.exact).map(|q| &q.qual);
+                let exact = m.matched.iter().filter(|q| rechecked(m, q)).map(|q| &q.qual);
                 exact.chain(&m.conds).chain(predicate).cloned().collect()
             }
             Tree::Other(s) => s.recheck.clone(),
@@ -137,7 +143,7 @@ impl<'c> Path<'c> {
     fn recheck(&self, in_arm: bool) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| q.exact || in_arm).map(|q| q.qual.clone()).collect();
+                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| rechecked(m, q) || in_arm).map(|q| q.qual.clone()).collect();
                 out.extend(predicate.iter().filter(|p| !implied_by(&m.conds, p)).cloned());
                 out
             }
