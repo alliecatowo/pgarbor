@@ -152,3 +152,26 @@ fn unique_swap_never_applies_a_referential_action() {
     assert!(report.conflicts.iter().any(|c| c.contains("public.child")), "{:?}", report.conflicts);
     assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(1)]]);
 }
+
+#[test]
+fn changed_identity_always_values_are_replaced_not_assigned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(id int PRIMARY KEY, n int GENERATED ALWAYS AS IDENTITY UNIQUE, v int); \
+        CREATE TABLE child(t_id int REFERENCES t); \
+        INSERT INTO t(id, v) VALUES (1, 10), (2, 20); INSERT INTO child VALUES (1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM child; DELETE FROM t WHERE id = 1; \
+        INSERT INTO t(id, n, v) OVERRIDING SYSTEM VALUE VALUES (1, 7, 10); INSERT INTO child VALUES (1)");
+    for dry_run in [true, false] {
+        let report = db.apply_branch("feat", dry_run).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!((report.inserted, report.updated, report.deleted), (0, 1, 0));
+    }
+    assert_eq!(rows(&mut main, "SELECT id, n, v FROM t ORDER BY id"), vec![
+        vec![Datum::Int4(1), Datum::Int4(7), Datum::Int4(10)],
+        vec![Datum::Int4(2), Datum::Int4(2), Datum::Int4(20)],
+    ]);
+    assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(1)]]);
+}

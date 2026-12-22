@@ -62,7 +62,9 @@ struct Shape {
     writable: Vec<bool>,
     /// Positions of the primary key columns in `columns`; empty without a primary key.
     key: Vec<usize>,
-    identity: bool,
+    /// Whether a column is `GENERATED ALWAYS AS IDENTITY`: an INSERT can supply its value with
+    /// OVERRIDING SYSTEM VALUE, but no UPDATE can assign it.
+    identity_always: Vec<bool>,
     /// Foreign keys from this table to itself: referencing and referenced positions in `columns`.
     self_references: Vec<(Vec<usize>, Vec<usize>)>,
 }
@@ -449,7 +451,7 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         columns: Vec::new(),
         writable: Vec::new(),
         key: Vec::new(),
-        identity: false,
+        identity_always: Vec::new(),
         self_references: Vec::new(),
     };
     let mut numbers = Vec::new();
@@ -461,7 +463,7 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
             shape.key.push(shape.columns.len());
         }
         numbers.push(number.clone());
-        shape.identity |= identity.as_deref() == Some("a");
+        shape.identity_always.push(identity.as_deref() == Some("a"));
         shape.columns.push(quote(name));
         shape.writable.push(generated.as_deref() == Some(""));
     }
@@ -584,7 +586,7 @@ fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
     if columns.is_empty() {
         return format!("INSERT INTO {} DEFAULT VALUES", t.table.sql);
     }
-    let overriding = if t.shape.identity { " OVERRIDING SYSTEM VALUE" } else { "" };
+    let overriding = if t.shape.identity_always.contains(&true) { " OVERRIDING SYSTEM VALUE" } else { "" };
     let values: Vec<_> = after.iter().map(|row| {
         let values: Vec<_> = row.iter().zip(&t.shape.writable).filter_map(|(v, w)| w.then(|| literal(v))).collect();
         format!("({})", values.join(", "))
@@ -672,6 +674,12 @@ fn insert_groups<'a>(shape: &Shape, rows: &[&'a Row]) -> Vec<Vec<&'a Row>> {
         }
     }
     groups
+}
+
+/// Whether an UPDATE cannot carry `change`, as it gives an identity column a new value.
+fn reassigns_identity(shape: &Shape, change: &RowChange) -> bool {
+    let (Some(before), Some(after)) = (&change.before, &change.after) else { return false };
+    shape.identity_always.iter().zip(before.iter().zip(after)).any(|(always, (old, new))| *always && old != new)
 }
 
 /// One UPDATE or DELETE carrying a change to the parent.
@@ -767,7 +775,15 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(Pending { sql: statement(t, change)?, table: t, old: Some(change), rows: Vec::new() });
+                let mut p = Pending { sql: String::new(), table: t, old: Some(change), rows: Vec::new() };
+                p.sql = if reassigns_identity(&t.shape, change) {
+                    // Delete and insert the row in one statement, keeping references to it valid.
+                    replace_together(std::slice::from_ref(&p))
+                        .ok_or_else(|| PgError::internal("changed row cannot be replaced"))?
+                } else {
+                    statement(t, change)?
+                };
+                pending.push(p);
                 if pass == 0 { report.deleted += 1; } else { report.updated += 1; }
             }
         }
