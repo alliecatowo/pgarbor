@@ -634,3 +634,24 @@ fn reindex_concurrently_rebuilds_temporary_exclusion_indexes() {
     execute(&mut s,"CREATE TABLE kept(k int, CONSTRAINT kept_ex EXCLUDE USING btree (k WITH =))");
     assert_eq!(s.simple_query("REINDEX INDEX CONCURRENTLY kept_ex").expect_err("permanent").sqlstate.code(),"0A000");
 }
+
+#[test]
+fn trigger_toggles_do_not_block_readers() {
+    let (db, mut s) = setup();
+    let mut reader = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut reader, "BEGIN");
+    execute(&mut reader, "SELECT * FROM t");
+    execute(&mut s, "SET lock_timeout = '100ms'");
+    for command in ["DISABLE TRIGGER USER", "ENABLE TRIGGER ALL", "DISABLE TRIGGER USER, ENABLE TRIGGER USER"] {
+        execute(&mut s, &format!("ALTER TABLE t {command}"));
+    }
+    // A stronger command of the same statement still decides its lock.
+    let error = s.simple_query("ALTER TABLE t DISABLE TRIGGER USER, ADD COLUMN b int").expect_err("stronger");
+    assert_eq!(error.sqlstate.code(), "55P03");
+    // Writers are kept out.
+    execute(&mut reader, "INSERT INTO t VALUES (1)");
+    let error = s.simple_query("ALTER TABLE t DISABLE TRIGGER USER").expect_err("writer");
+    assert_eq!(error.sqlstate.code(), "55P03");
+    execute(&mut reader, "ROLLBACK");
+}
