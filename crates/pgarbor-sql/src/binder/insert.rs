@@ -65,7 +65,7 @@ use crate::diag;
 use crate::ir::{
     AccessNeeded, BoundExpr, BoundInsert, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, ExprKind, FromItem,
     GroupBy, InsertSource, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, TargetColumn,
-    TargetEntry, TargetTable, ConflictAction, WcoKind, BoundValues,
+    TargetEntry, TargetTable, ConflictAction, WcoKind, BoundValues, WrittenInsert,
 };
 use pgarbor_catalog::model::RelKind;
 use pgarbor_types::{registry, TypeId};
@@ -199,6 +199,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
     // sqlparser 0.63 has no OVERRIDING clause in its `Insert` node; the parser strips it and passes it here.
     let overriding: Option<Overriding> = b.overriding.take();
 
+    let mut written_rows = Vec::new();
     let (source, columns, source_coercion) = match ins.source.as_deref() {
         None => {
             if explicit.is_some() {
@@ -211,9 +212,13 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
                 Some(list) => list.clone(),
                 None => implicit_column_list(&target).into_iter().map(InsertCol::whole).collect(),
             };
-            bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding)?
+            bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding, &mut written_rows)?
         }
     };
+
+    let written = explicit.as_ref().filter(|list| list.iter().any(|e| !e.path.is_empty())).map(|list| {
+        Box::new(WrittenInsert { targets: list.iter().map(InsertCol::written).collect(), rows: written_rows })
+    });
 
     // The target is visible again for ON CONFLICT and RETURNING (the source hid it).
     set_entry_visible(b, target_rt, true)?;
@@ -250,6 +255,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         returning: returning.items,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
+        written,
     })
 }
 
@@ -290,6 +296,7 @@ fn bind_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
+    written_rows: &mut Vec<Vec<BoundExpr>>,
 ) -> Result<(InsertSource, Vec<i16>, bool)> {
     let plain = query.with.is_none()
         && query.order_by.is_none()
@@ -312,7 +319,7 @@ fn bind_source(
                 ns.cols_visible = false;
             }
         }
-        let r = bind_values_source(b, vals, target, cols, explicit, overriding);
+        let r = bind_values_source(b, vals, target, cols, explicit, overriding, written_rows);
         for (i, rv, cv) in saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
@@ -335,6 +342,7 @@ fn bind_values_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
+    written_rows: &mut Vec<Vec<BoundExpr>>,
 ) -> Result<(InsertSource, Vec<i16>)> {
     let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(cols.len());
     let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
@@ -356,6 +364,9 @@ fn bind_values_source(
         let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
         for (cell, entry) in row.into_iter().zip(used.iter()) {
             cells.push(bind_entry_cell(target, entry, cell, overriding)?);
+        }
+        if used.iter().any(|e| !e.path.is_empty()) {
+            written_rows.push(cells.clone());
         }
         slots.push(cells);
     }

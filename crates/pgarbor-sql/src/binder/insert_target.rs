@@ -18,7 +18,7 @@ use super::values::{Indirect, IndirectKind};
 use crate::diag;
 use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
-    TargetColumn, TargetTable,
+    TargetColumn, TargetStep, TargetTable, WrittenTarget,
 };
 use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
 
@@ -51,6 +51,15 @@ impl InsertCol {
     /// A whole-column entry (no indirection).
     pub(super) fn whole(attnum: i16) -> InsertCol {
         InsertCol { attnum, pos: None, path: Vec::new() }
+    }
+
+    /// The entry as written, for the deparser.
+    pub(super) fn written(&self) -> WrittenTarget {
+        let path = self.path.iter().map(|step| match step {
+            Step::Field { name, .. } => TargetStep::Field(name.clone()),
+            Step::Subscript { items, is_slice, .. } => TargetStep::Subscript { items: items.clone(), is_slice: *is_slice },
+        });
+        WrittenTarget { attnum: self.attnum, path: path.collect() }
     }
 
     /// The type the entry's source value must have: the step's type, or the column type when whole.

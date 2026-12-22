@@ -119,3 +119,23 @@ fn replacing_a_function_compares_effective_output_names() {
     let e=s.simple_query(&create("OUT column2 integer, OUT label text")).unwrap_err();
     assert_eq!(e.sqlstate.code(), "42P13");
 }
+
+#[test]
+fn routine_bodies_keep_insert_target_selectors() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TYPE ct AS (x int, y int[]); CREATE TABLE t(a int[], b int, c ct)");
+    execute(&mut s,"CREATE FUNCTION f(v int) RETURNS void LANGUAGE sql BEGIN ATOMIC
+        INSERT INTO t(a[v], b, a[3]) VALUES (1,2,3);
+        INSERT INTO t(c.x, c.y[1]) VALUES (4,5), (6,7);
+        INSERT INTO t(a[1:2], b) SELECT '{8,9}'::int[], 10;
+    END");
+    let def=rows(&mut s,"SELECT pg_get_functiondef('f'::regproc)");
+    let Datum::Text(def)=&def[0][0] else { panic!("text expected") };
+    for target in ["(a[f.v], b, a[3])","(c.x, c.y[1])","(a[1:2], b)"] {
+        assert!(def.contains(&format!("INSERT INTO t {target}")), "{def}");
+    }
+    execute(&mut s,def);
+    execute(&mut s,"SELECT f(2)");
+    assert_eq!(rows(&mut s,"SELECT a::text, b, c::text FROM t ORDER BY b, c::text").len(), 4);
+}

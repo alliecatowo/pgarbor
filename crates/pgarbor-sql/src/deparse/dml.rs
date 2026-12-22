@@ -13,7 +13,7 @@ use pgarbor_catalog::model::StoredCast;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
     BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
-    TargetTable,
+    TargetStep, TargetTable, WrittenTarget,
 };
 
 /// The outermost level of a routine body: parameters only.
@@ -170,21 +170,25 @@ impl<'e> Printer<'e> {
         self.buf.push_str("INSERT INTO ");
         self.dml_target(&ins.range_table, 1, scope, true)?;
         self.buf.push(' ');
-        if !ins.columns.is_empty() {
+        if let Some(written) = &ins.written {
+            self.push_written_targets(&ins.target, &written.targets, scope)?;
+            self.buf.push(' ');
+        } else if !ins.columns.is_empty() {
             self.push_target_columns(&ins.target, &ins.columns)?;
             self.buf.push(' ');
         }
         self.push_overriding(ins.overriding);
         match &ins.source {
             InsertSource::DefaultValues => self.buf.push_str("DEFAULT VALUES"),
-            InsertSource::Values(rows) => match rows.as_slice() {
+            InsertSource::Values(folded) => match ins.written.as_ref().map_or(folded, |w| &w.rows).as_slice() {
                 [row] => {
                     self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
                     self.expr_list(row, scope)?;
                     self.buf.push(')');
                 }
-                _ => {
-                    let values = BoundValues { rows: rows.clone(), types: ins.columns.iter().map(|_| TypeId::UNKNOWN).collect() };
+                rows => {
+                    let width = rows.first().map_or(0, Vec::len);
+                    let values = BoundValues { rows: rows.to_vec(), types: vec![TypeId::UNKNOWN; width] };
                     self.values_rows(&values, scope)?;
                 }
             },
@@ -270,6 +274,42 @@ impl<'e> Printer<'e> {
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
         let names = attnums.iter().map(|a| target_column(target, *a)).collect::<Result<Vec<String>>>()?;
         self.push_col_list(&names)
+    }
+
+    /// PG `processIndirection`: each column name followed by its field and subscript selectors.
+    fn push_written_targets(&mut self, target: &TargetTable, entries: &[WrittenTarget], scope: &ScopeNamer<'_>) -> Result<()> {
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut name = quote_identifier(&target_column(target, entry.attnum)?)?;
+            for step in &entry.path {
+                match step {
+                    TargetStep::Field(field) => {
+                        name.push('.');
+                        name.push_str(&quote_identifier(field)?);
+                    }
+                    TargetStep::Subscript { items, is_slice } => {
+                        for item in items {
+                            name.push('[');
+                            if let Some(lower) = &item.lower {
+                                name.push_str(&self.expr(scope, lower)?);
+                            }
+                            if *is_slice {
+                                name.push(':');
+                                if let Some(upper) = &item.upper {
+                                    name.push_str(&self.expr(scope, upper)?);
+                                }
+                            }
+                            name.push(']');
+                        }
+                    }
+                }
+            }
+            names.push(name);
+        }
+        self.buf.push('(');
+        self.buf.push_str(&names.join(", "));
+        self.buf.push(')');
+        Ok(())
     }
 
     fn push_overriding(&mut self, overriding: Option<Overriding>) {

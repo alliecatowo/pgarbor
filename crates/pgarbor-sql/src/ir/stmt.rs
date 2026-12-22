@@ -242,6 +242,9 @@ pub struct BoundInsert {
     /// Range entries of the `old` and `new` rows; 0 unless `returning` reads one of them. Never scanned.
     pub old_rt: u32,
     pub new_rt: u32,
+    /// The column list as written, kept only when an entry has a subscript or field selector:
+    /// `source` holds one folded value per column, which the deparser cannot print back.
+    pub written: Option<Box<WrittenInsert>>,
 }
 
 /// A rule command (`binder::rule_ddl`), executed by the catalog writer.
@@ -1271,4 +1274,29 @@ fn drop_kind_word(k: DropKind) -> &'static str {
         DropKind::Aggregate => "AGGREGATE",
         DropKind::Role => "ROLE",
     }
+}
+
+/// The unfolded form of an INSERT with indirected column targets.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenInsert {
+    /// One per column-list entry, in written order.
+    pub targets: Vec<WrittenTarget>,
+    /// One value per target in each `VALUES` row; empty for a query source, whose outputs already
+    /// follow `targets`.
+    pub rows: Vec<Vec<BoundExpr>>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenTarget {
+    pub attnum: i16,
+    pub path: Vec<TargetStep>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetStep {
+    Field(String),
+    Subscript { items: Vec<crate::ir::SubscriptItem>, is_slice: bool },
 }
