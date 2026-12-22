@@ -24,3 +24,11 @@ fn the_statement_clock_has_microsecond_resolution() {
     let whole = "DO $$ BEGIN ASSERT extract(microseconds from now())::bigint % 1000 <> 0; END $$";
     assert!((0..20).any(|_| session.simple_query(whole).is_ok()));
 }
+
+#[test]
+fn interval_week_fields_come_from_the_broken_down_fields() {
+    run("DO $$ BEGIN
+           ASSERT to_char(interval '0', 'IW IYYY IDDD') = '48 -001 331';
+           ASSERT to_char(interval '14 mons -500 days', 'IW IYYY IDDD WW') = '-14 0000 -105 -10';
+         END $$");
+}
