@@ -825,6 +825,25 @@ pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawSta
     Ok(out.statement)
 }
 
+/// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
+pub(crate) fn reprint_body(
+    b: &mut Binder<'_>,
+    new: &CatalogEnv,
+    f: &Function,
+    body: &StoredExpr,
+) -> Result<String> {
+    let (form, source) = crate::parser::parse_routine_body_form(&body.sql)?;
+    let (atomic, written) = match &form {
+        RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
+        RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
+    };
+    let mut stmts = Vec::with_capacity(written.len());
+    for w in written {
+        stmts.push((bind_body_statement(b, f, &w.to_raw(&source), true)?, w.is_return));
+    }
+    deparse_routine_body(new, atomic, &stmts)
+}
+
 /// PG `check_sql_fn_statements`.
 fn check_body_calls(env: &CatalogEnv, stmts: &[BoundStatement]) -> Result<()> {
     for stmt in stmts {

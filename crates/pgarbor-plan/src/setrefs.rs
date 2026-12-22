@@ -441,6 +441,7 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
             for k in n.bounds.eq.iter_mut() {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => f(e, Scope::NoRow)?,
+                    KeyEq::IsNull => {}
                 }
             }
             if let Some(r) = n.bounds.lower.as_mut() {
@@ -651,6 +652,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
             for k in &n.bounds.eq {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => out.push(e),
+                    KeyEq::IsNull => {}
                 }
             }
             if let Some(r) = &n.bounds.lower {

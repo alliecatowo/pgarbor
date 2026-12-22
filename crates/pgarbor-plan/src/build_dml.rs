@@ -119,14 +119,8 @@ pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) ->
     for (out, col) in root.out.iter_mut().zip(ctas.table.columns.iter()) {
         out.name = col.name.clone();
     }
-    if ctas.with_data {
-        return Ok(root);
-    }
-    // WITH NO DATA: the query is planned (for its output shape) but never runs; the root yields no rows.
-    let exprs: Vec<BoundExpr> = root.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
-    let out = root.out.clone();
-    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
-    Ok(st.new_node(kind, out))
+    // WITH NO DATA has the same plan (EXPLAIN shows it); the executor fetches no rows from it.
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -257,6 +251,9 @@ fn from_slot(c: &ColumnRef, from_vars: &[BoundExpr], from_base: u32) -> Result<u
     }
     match from_vars.iter().position(|v| matches!(&v.kind, ExprKind::Column(vc) if vc == c)) {
         Some(k) => Ok(from_base + k as u32),
+        None if c.attnum == planner::CTID_ATTNUM => {
+            Err(PgError::unimplemented("PLN-17", "ctid of a FROM item in a SET or RETURNING expression"))
+        }
         None => Err(PgError::internal("column reference not found in the DML input")),
     }
 }
@@ -619,6 +616,9 @@ fn dml_input(
     };
     let scan = build::build_range_scan(st, entries, target_rt, true)?;
     let target_lp = build::scan_to_plan(st, entries, scan)?;
+    let where_quals: Vec<&BoundExpr> = where_.into_iter().collect();
+    let ctids = build::ctid_refs(entries, from, &where_quals)?;
+    build::check_ctid_scans(st, &target_lp, &ctids)?;
     let quals = match where_ {
         Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
         None => Vec::new(),
@@ -634,7 +634,9 @@ fn dml_input(
     }
     let mut items = Vec::with_capacity(from.len());
     for item in from {
-        items.push(build::build_from_item(st, entries, item, &[])?);
+        let item = build::build_from_item(st, entries, item, &ctids)?;
+        build::check_ctid_scans(st, &item, &ctids)?;
+        items.push(item);
     }
     let (from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
     let from_vars = from_lp.vars.clone();
@@ -668,11 +670,11 @@ fn dml_input(
     }
     // The join planner may put the FROM side first: restore `target row ++ rowid ++ FROM columns`.
     let mut expected = target_vars;
-    expected.push(BoundExpr::column(0, target_rt, -1, TypeId::INT8));
+    expected.push(BoundExpr::column(0, target_rt, planner::CTID_ATTNUM, TypeId::TID));
     expected.extend(from_vars.iter().cloned());
     if node.vars != expected && expected.iter().all(|e| node.vars.contains(e)) {
         let mut out = target_out;
-        out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+        out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
         for v in &from_vars {
             let i = node.vars.iter().position(|x| x == v).unwrap_or(0);
             out.push(node.out.get(i).cloned().unwrap_or(OutCol { name: "?column?".to_string(), ty: v.ty }));
@@ -768,9 +770,6 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let on_conflict = match &ins.on_conflict {
         None => None,
         Some(oc) => {
-            if oc.arbiter.index_predicate.is_some() {
-                return Err(PgError::unimplemented("PLN-17", "ON CONFLICT with an arbiter index predicate"));
-            }
             let action = match &oc.action {
                 ConflictAction::DoNothing => ConflictPlanAction::DoNothing,
                 ConflictAction::DoUpdate { assignments, where_ } => {

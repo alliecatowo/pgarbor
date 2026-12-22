@@ -373,7 +373,7 @@ impl Engine {
     }
 
     /// Forced: terminate the sessions and wake their lock waits. Nothing waits for them.
-    fn terminate_sessions(&self, sessions: &[Arc<SessionShared>]) {
+    pub(crate) fn terminate_sessions(&self, sessions: &[Arc<SessionShared>]) {
         for s in sessions {
             s.interrupts.request_terminate();
             // A failed wake only delays the waiter noticing the flag until its next poll.

@@ -547,12 +547,6 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            if let Some(b) = &f.sql_body {
-                if let Some(ne) = rw(b)? {
-                    let target = nf.get_or_insert_with(|| f.clone());
-                    target.sql_body = Some(ne);
-                }
-            }
             if let Some(n) = nf {
                 updated.push(CatalogObject::Function(n));
             }
@@ -1027,6 +1021,15 @@ impl<'a> CatalogTxn<'a> {
     /// RENAME TO for table/view/matview/sequence/index/composite type relations.
     // CONTRACT
     pub fn rename_relation(&mut self, rel: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let before = self.env()?;
+        self.rename_relation_entry(rel, new_name, rewriter)?;
+        match before.snapshot().class_identity(rel) {
+            Some((_, old, _)) => self.rewrite_statement_texts(&before, old, rewriter),
+            None => Ok(()),
+        }
+    }
+
+    fn rename_relation_entry(&mut self, rel: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let (ns, old_name, kind) = match snap.class_identity(rel) {
             Some((n, s, k)) => (n, s.to_string(), k),
@@ -1044,10 +1047,6 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::alter_action_not_supported("RENAME", &old_name, kind_plural(kind)));
         }
         self.require_schema_create(ns)?;
-        if let Some(schema) = snap.namespace(ns) {
-            self.require_no_rule_names(super::rule::Renamed::Relation { schema: &schema.name, name: &old_name })?;
-        }
-
         if kind.has_rowtype() {
             // pg_class clash (42P07) and the rowtype name in pg_type (an auto array type is moved aside).
             self.check_new_relation_name(ns, new_name, false)?;
@@ -1103,6 +1102,15 @@ impl<'a> CatalogTxn<'a> {
     /// SET SCHEMA.
     // CONTRACT
     pub fn set_relation_schema(&mut self, rel: Oid, new_schema: Oid, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let before = self.env()?;
+        self.move_relation_entry(rel, new_schema, rewriter)?;
+        match before.snapshot().class_identity(rel) {
+            Some((_, name, _)) => self.rewrite_statement_texts(&before, name, rewriter),
+            None => Ok(()),
+        }
+    }
+
+    fn move_relation_entry(&mut self, rel: Oid, new_schema: Oid, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let (old_ns, name, kind) = match snap.class_identity(rel) {
             Some((n, s, k)) => (n, s.to_string(), k),
@@ -1111,9 +1119,6 @@ impl<'a> CatalogTxn<'a> {
         self.require_owner(&ObjectAddress::relation(rel))?;
         if rel < FIRST_NORMAL_OID {
             return Err(errors::system_catalog_permission(&name));
-        }
-        if let Some(schema) = snap.namespace(old_ns).filter(|_| old_ns != new_schema) {
-            self.require_no_rule_names(super::rule::Renamed::Relation { schema: &schema.name, name: &name })?;
         }
         match kind {
             RelKind::Toast => {

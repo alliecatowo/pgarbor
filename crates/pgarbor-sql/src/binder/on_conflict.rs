@@ -13,7 +13,7 @@
 //!   the target's scope and compared with the stored key expressions. A COLLATE element is 0A000 SQL-27.
 //!   `WHERE index_predicate` (not representable in sqlparser 0.63's `ConflictTarget::Columns`) reaches
 //!   this module as a trailing [`CONFLICT_WHERE_MARKER`] identifier; a partial index qualifies only when
-//!   its bound predicate equals the written one (PG uses implication). `ConflictTarget::OnConstraint(name)` ->
+//!   the written predicate implies its predicate. `ConflictTarget::OnConstraint(name)` ->
 //!   the named unique/PK constraint's backing index (42704 `constraint "x" for table "t" does not
 //!   exist`, oracle; a CHECK constraint name: 42809 `constraint in ON CONFLICT clause has no associated
 //!   index`). No target: only legal with `DO NOTHING`
@@ -32,6 +32,7 @@
 //! * Runtime errors the executor raises (documented here for the bind side): 21000 `ON CONFLICT DO
 //!   UPDATE command cannot affect row a second time` HINT `Ensure that no rows proposed for insertion
 //!   within the same command have duplicate constrained values.`
+use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
@@ -212,10 +213,10 @@ pub(super) fn match_arbiters(
             Some(cols) if cols == attnums => {}
             _ => continue,
         }
-        if let (Some(stored), Some(want)) = (&idx.predicate, predicate) {
-            // A partial index arbitrates only when the written predicate is the index predicate.
+        if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
+            // A partial index arbitrates when the written predicate implies the index predicate.
             let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
-            if &have != want {
+            if !implied_by(std::slice::from_ref(want), &have) {
                 continue;
             }
         }

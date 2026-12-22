@@ -169,6 +169,24 @@ pub fn call_set(proc_oid: Oid, args: &[Datum], ctx: &FuncCtx) -> Result<SetIter>
 
 /// Large-object functions need the transaction, so the executor implements them. `lo_import` and
 /// `lo_export` (server files) are not supported.
+/// The SQL/XML mapping functions, which run queries and so belong to the executor.
+pub const XML_MAPPING_PROCS: &[&str] = &[
+    "table_to_xml",
+    "table_to_xmlschema",
+    "table_to_xml_and_xmlschema",
+    "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "schema_to_xml",
+    "schema_to_xmlschema",
+    "schema_to_xml_and_xmlschema",
+    "database_to_xml",
+    "database_to_xmlschema",
+    "database_to_xml_and_xmlschema",
+];
+
 const LARGE_OBJECT_PROCS: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
@@ -219,6 +237,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::Window => Some(FuncImpl::Window),
         ImplModule::External => Some(FuncImpl::External),
         ImplModule::Unsupported => text::encoding::lookup(p)
+            .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))

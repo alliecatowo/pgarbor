@@ -17,7 +17,7 @@ use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
 use crate::cost;
-use crate::index::strip_relabel;
+use pgarbor_sql::predicate::strip_relabel;
 
 /// Pages assumed for a table without statistics.
 const DEFAULT_PAGES: f64 = 10.0;

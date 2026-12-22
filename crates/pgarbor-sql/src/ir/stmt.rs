@@ -383,8 +383,11 @@ pub struct BoundCreateTableAs {
     /// `WITH NO DATA` = false.
     pub with_data: bool,
     /// `AS EXECUTE`: the session replaces `query` and the table's columns with those of the prepared
-    /// statement before planning.
+    /// statement before planning, which takes this and sets `from_execute`.
     pub execute: Option<Box<(BoundExecute, Vec<String>)>>,
+    /// `query` came from a prepared statement. PG starts such a query even `WITH NO DATA`
+    /// (`ExecuteQuery` with a zero row count), so it is planned, checked and tagged `SELECT 0`.
+    pub from_execute: bool,
 }
 
 /// CREATE [MATERIALIZED] VIEW.
@@ -716,14 +719,19 @@ pub struct BoundDrop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateDatabase {
     pub name: String,
-    pub owner: Oid,
+    /// `OWNER` role name; `None` is the current user.
+    pub owner: Option<String>,
     pub template: Option<String>,
     pub encoding: Option<String>,
+    /// `LOCALE`; `lc_collate` and `lc_ctype` override it.
     pub locale: Option<String>,
+    pub lc_collate: Option<String>,
+    pub lc_ctype: Option<String>,
     pub connection_limit: i32,
     pub is_template: bool,
     pub allow_connections: bool,
-    pub if_not_exists: bool,
+    pub tablespace: Option<String>,
+    pub oid: Option<Oid>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1350,6 +1358,15 @@ impl BoundStatement {
                 | BoundStatement::Merge(_)
                 | BoundStatement::CreateTableAs(_)
         )
+    }
+
+    /// Plannable statements whose query is started when the statement runs. `CREATE TABLE AS query
+    /// WITH NO DATA` only takes the query's columns: PG neither plans it nor checks its privileges.
+    pub fn starts_query(&self) -> bool {
+        match self {
+            BoundStatement::CreateTableAs(ctas) => ctas.with_data || ctas.from_execute,
+            _ => self.is_plannable(),
+        }
     }
 }
 

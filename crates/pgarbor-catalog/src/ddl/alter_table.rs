@@ -548,6 +548,12 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE/VIEW/TYPE RENAME COLUMN (module docs).
     // CONTRACT
     pub fn rename_column(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let before = self.env()?;
+        self.rename_column_entry(rel, old, new, rewriter)?;
+        self.rewrite_statement_texts(&before, old, rewriter)
+    }
+
+    fn rename_column_entry(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let class = snap.class(rel).ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
         if matches!(class, ClassRef::Index(_)) {
@@ -595,7 +601,6 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::column_conflicts_with_system_column(new));
         }
 
-        self.require_no_rule_names(super::rule::Renamed::Column { table: rel, attnum })?;
 
         let idx = (attnum - 1) as usize;
         let new_name = new.to_string();
@@ -700,16 +705,6 @@ impl<'a> CatalogTxn<'a> {
                 ni.predicate = Some(n);
             }
             puts.push(CatalogObject::Index(ni));
-        }
-
-        for f in self.data.functions.values() {
-            if let Some(b) = &f.sql_body {
-                if let Some(n) = rewrite_if(b, false, &addr, &change, rewriter, &env)? {
-                    let mut nf = f.clone();
-                    nf.sql_body = Some(n);
-                    puts.push(CatalogObject::Function(nf));
-                }
-            }
         }
 
         for o in puts {

@@ -596,12 +596,12 @@ fn hash_bytes_state(k: &[u8], seed: u64, seeded: bool) -> (u32, u32, u32) {
 }
 
 /// PG `hash_bytes`.
-fn hash_bytes(k: &[u8]) -> u32 {
+pub(crate) fn hash_bytes(k: &[u8]) -> u32 {
     hash_bytes_state(k, 0, false).2
 }
 
 /// PG `hash_bytes_extended`.
-fn hash_bytes_ext(k: &[u8], seed: u64) -> u64 {
+pub(crate) fn hash_bytes_ext(k: &[u8], seed: u64) -> u64 {
     let (_, b, c) = hash_bytes_state(k, seed, true);
     (u64::from(b) << 32) | u64::from(c)
 }

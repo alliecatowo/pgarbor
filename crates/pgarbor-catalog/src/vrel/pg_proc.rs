@@ -26,7 +26,7 @@
 //!
 //! ## pg_aggregate
 //! `BuiltinAggregate`: `aggfnoid` (regproc = proc OID `oid`), `aggkind` ('n','o','h'),
-//! `aggnumdirectargs` 0 (1 for hypothetical/ordered-set with direct args: 0 gap), `aggtransfn` =
+//! `aggnumdirectargs` = `num_direct_args()`, `aggtransfn` =
 //! `regproc_oid(transfn)`, `aggfinalfn` = `regproc_oid(finalfn)` (0 for "-"), `aggcombinefn`,
 //! `aggserialfn`, `aggdeserialfn`, `aggmtransfn`, `aggminvtransfn`, `aggmfinalfn` = 0 (not recorded
 //! in `BuiltinAggregate`; gap), `aggfinalextra`/`aggmfinalextra` false, `aggfinalmodify`/
@@ -331,7 +331,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
     let procost = if is_sql { SQL_PROC_COST } else { DEFAULT_PROC_COST };
     let prorows = if p.retset { SRF_PROC_ROWS } else { 0.0 };
     let prosrc = if p.prosrc.is_empty() && is_sql { p.name } else { p.prosrc };
-    let acl = builtin::proc_acl::builtin_proc_acl(p.oid);
+    let acl = snap.builtin_routine_acl(p.oid);
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(p.oid))
         .set("proname", d::name(p.name))
@@ -432,7 +432,7 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
     let mut b = RowBuilder::new(schema);
     b.set("aggfnoid", d::oid(a.oid))
         .set("aggkind", d::char_(agg_kind_char(a.kind)))
-        .set("aggnumdirectargs", d::int2(0))
+        .set("aggnumdirectargs", d::int2(a.num_direct_args()))
         .set("aggtransfn", d::oid(regproc_oid(a.transfn)))
         .set("aggfinalfn", d::oid(regproc_oid(a.finalfn)))
         .set("aggcombinefn", d::oid(0))

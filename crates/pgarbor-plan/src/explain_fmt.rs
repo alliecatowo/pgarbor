@@ -661,6 +661,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             for k in &n.bounds.eq {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => v.push(e),
+                    KeyEq::IsNull => {}
                 }
             }
             if let Some(r) = &n.bounds.lower {

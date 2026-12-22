@@ -869,7 +869,7 @@ mod tests {
             extra: CreateTableExtra {
                 partition_key: (kind == RelKind::PartitionedTable).then(|| PartitionKeySpec {
                     strategy: b'r',
-                    items: vec![PartitionKeyItemSpec { column: Some("a".to_string()), expr: None, expr_type: None, collation: None }],
+                    items: vec![PartitionKeyItemSpec::column("a".to_string())],
                 }),
                 ..Default::default()
             },

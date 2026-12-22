@@ -57,6 +57,7 @@ pub mod tsearch;
 pub mod text;
 pub mod tuple;
 pub mod tslex;
+pub mod tid;
 pub mod txid_snapshot;
 pub mod typmod;
 pub mod uuid;

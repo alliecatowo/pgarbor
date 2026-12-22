@@ -3,7 +3,7 @@
 //! `ExecCrossPartitionUpdate`, `ExecDelete`), `execMain.c` (`ExecPartitionCheck`).
 //!
 //! The planner (`pgarbor_plan::inherit`) feeds the ModifyTable the PARENT's row layout; the rowid
-//! slot of a row read from member `m` (not the target itself) holds `ROW(m, rowid)`. Here:
+//! slot of a row read from member `m` (not the target itself) holds `ROW(m, ctid)`. Here:
 //! * the old member row is locked and read, assignments are evaluated over the parent-layout input
 //!   row exactly as for the target, and the new values are mapped onto the member's columns by name;
 //! * a partition whose new row violates its partition constraint moves: when the target is a
@@ -16,7 +16,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{ModifyTarget, UpdateSpec};
-use pgarbor_types::Datum;
+use pgarbor_types::{tid, Datum};
 
 use crate::dml_delete;
 use crate::dml_insert;
@@ -27,18 +27,18 @@ use crate::rowstore::{self, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, TableDesc};
 
-/// `(relation, rowid)` of an UPDATE/DELETE input row: a plain int8 rowid belongs to `target`,
-/// `ROW(oid, rowid)` to an inheritance member. `Ok(None)` for a NULL slot (no target row).
+/// `(relation, rowid)` of an UPDATE/DELETE input row: a plain `ctid` belongs to `target`,
+/// `ROW(oid, ctid)` to an inheritance member. `Ok(None)` for a NULL slot (no target row).
 pub fn row_identity(input: &[Datum], slot: Option<u32>, target: Oid) -> Result<Option<(Oid, u64)>> {
     let slot = slot.ok_or_else(|| PgError::internal("ModifyTable: missing rowid slot"))? as usize;
     match input.get(slot) {
-        Some(Datum::Int8(v)) => Ok(Some((target, *v as u64))),
+        Some(d @ Datum::Int8(_)) => Ok(Some((target, tid::to_rowid(d)?))),
         Some(Datum::Record(fields)) => match fields.as_slice() {
-            [Datum::Oid(m), Datum::Int8(r)] => Ok(Some((*m, *r as u64))),
+            [Datum::Oid(m), d @ Datum::Int8(_)] => Ok(Some((*m, tid::to_rowid(d)?))),
             _ => Err(PgError::internal("ModifyTable: malformed member row identity")),
         },
         Some(Datum::Null) => Ok(None),
-        Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not int8")),
+        Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not a tid")),
         None => Err(PgError::internal("ModifyTable: rowid slot out of range")),
     }
 }

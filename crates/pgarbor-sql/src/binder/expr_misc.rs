@@ -491,8 +491,23 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
     Ok(out)
 }
 
+/// What the operand of a `COLLATE` clause is used for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CollateUse {
+    /// `LIKE` and `NOT LIKE`.
+    Like,
+    /// `ILIKE`, `SIMILAR TO` and the regular expression operators.
+    Match,
+    Other,
+}
+
 /// `Expr::Collate`.
 pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+    bind_collate_for(b, e, ec, CollateUse::Other)
+}
+
+/// [`bind_collate`] for an operand of a known kind of operator.
+pub(super) fn bind_collate_for(b: &mut Binder, e: &Expr, ec: ExprCtx, usage: CollateUse) -> Result<BoundExpr> {
     let Expr::Collate { expr, collation } = e else {
         return Err(PgError::internal("bind_collate: not a COLLATE expression"));
     };
@@ -526,9 +541,15 @@ pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> 
         return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), clause_pos));
     }
     // Comparison is code-point order only: ICU-provider user collations and nondeterministic ones
-    // would silently give wrong answers.
+    // would silently give wrong answers. The matching operators honor (or, as in PG, reject) nondeterministic
+    // ones, and LIKE under a deterministic collation compares characters.
     if let Some(info) = b.env.collation_info(oid) {
-        if !info.builtin && (!info.deterministic || info.provider == b'i') {
+        let honored = match usage {
+            CollateUse::Like => true,
+            CollateUse::Match => !info.deterministic,
+            CollateUse::Other => false,
+        };
+        if !honored && !info.builtin && (!info.deterministic || info.provider == b'i') {
             return Err(PgError::unimplemented("SQL-14", "ICU and nondeterministic collations in expressions"));
         }
     }
