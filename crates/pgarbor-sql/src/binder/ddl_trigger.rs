@@ -45,6 +45,7 @@ pub fn bind_trigger_statement(b: &mut Binder, stmt: &TriggerStmt) -> Result<Boun
         TriggerStmt::DependsOnExtension { name, table, extension, remove } => {
             let relation = found(b, table)?;
             existing_trigger(b, relation, name)?;
+            require_relation_owner(b, relation)?;
             let q = b.qual(table)?;
             let object = ExtObjRef::Trigger { name: b.ident(name), table: QName { schema: q.schema, name: q.name } };
             let extension = b.ident(extension);

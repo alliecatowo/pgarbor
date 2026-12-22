@@ -131,20 +131,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
         arg_types.push(a.ty);
     }
     let _guard = crate::plfunc::DepthGuard::enter()?;
-    let outs: Vec<(String, TypeId)> = f
-        .args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
-        .map(|(i, a)| {
-            let ty = if pgarbor_types::registry::is_polymorphic(a.type_oid) {
-                arg_types.get(i).copied().unwrap_or(TypeId::of(a.type_oid))
-            } else {
-                TypeId::of(a.type_oid)
-            };
-            (if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() }, ty)
-        })
-        .collect();
+    let outs = &c.columns;
     let values: Vec<Datum> = crate::plfunc::with_function_context(cx, &f, |cx| Ok(match f.language {
         crate::plfunc::LANG_PLPGSQL => crate::plpgsql::call_procedure(cx, &f, args, arg_types.clone(), nonatomic)?,
         crate::plfunc::LANG_SQL => {
@@ -185,7 +172,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     }
     let desc: Vec<pgarbor_plan::plan::ColumnDesc> = outs
         .iter()
-        .map(|(n, t)| pgarbor_plan::plan::ColumnDesc { name: n.clone(), type_id: *t, table_oid: 0, column_attnum: 0 })
+        .map(|c| pgarbor_plan::plan::ColumnDesc { name: c.name.clone(), type_id: c.ty, table_oid: 0, column_attnum: 0 })
         .collect();
     Ok(ExecResult::Rows { desc, rows: vec![values], tag: "CALL".to_string() })
 }
@@ -579,7 +566,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         cx.stmt.nonatomic = true;
-        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new(), outputs: Vec::new() };
+        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new(), outputs: Vec::new(), columns: Vec::new() };
         assert!(exec_call(&mut cx, &call).is_err());
         assert!(!cx.stmt.nonatomic);
     }

@@ -41,7 +41,7 @@ use super::types::resolve_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
 use super::expr_func::{is_variadic_marker, variadic_call};
 use crate::diag;
-use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind};
+use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind, OutputColumn};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -1392,7 +1392,21 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             },
         }
     }
-    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args, outputs })))
+    let columns = target
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
+        .map(|(i, a)| {
+            let resolved_type = all_args.get(i).filter(|_| is_polymorphic(a.type_oid)).map(|e| e.ty);
+            OutputColumn {
+                name: if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() },
+                ty: resolved_type.unwrap_or(TypeId::of(a.type_oid)),
+                origin: None,
+            }
+        })
+        .collect();
+    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args, outputs, columns })))
 }
 
 #[cfg(test)]
