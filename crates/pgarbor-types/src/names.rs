@@ -244,7 +244,7 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     }
     let oid = match oid {
         Some(o) => o,
-        None => env.type_by_name(tn.schema.as_deref(), name).ok_or_else(|| not_exist(tn, false))?,
+        None => env.type_by_name_checked(tn.schema.as_deref(), name)?.ok_or_else(|| not_exist(tn, false))?,
     };
 
     let typmod_v = if oid == oids::INTERVAL {
