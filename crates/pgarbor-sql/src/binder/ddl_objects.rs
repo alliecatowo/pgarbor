@@ -773,7 +773,7 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
     };
     let pos = obj_pos(b, &dom.name);
     let (schema, name, qpos) = target_name(b, &dom.name)?;
-    let namespace = creation_namespace(b, schema.as_deref(), &name, qpos)?;
+    let namespace = b.env.object_creation_namespace_for(schema.as_deref(), &name).map_err(|e| diag::with_position(e, qpos))?;
     // PG reports type errors of CREATE DOMAIN at the base type name, not at the domain name.
     let type_pos = domain_type_pos(b, &dom.name).or(pos);
     let base = types::resolve_data_type(b, &dom.data_type, type_pos)?;

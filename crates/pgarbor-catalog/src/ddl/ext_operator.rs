@@ -335,7 +335,7 @@ impl<'a> CatalogTxn<'a> {
     /// CREATE OPERATOR (`DefineOperator` + `OperatorCreate`).
     pub fn create_operator(&mut self, name: &QName, defs: &[DefItem]) -> Result<Oid> {
         let env = self.env()?;
-        let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
+        let ns = env.object_creation_namespace_for(name.schema.as_deref(), &name.name)?;
         let cur = self.current_user();
         self.require_schema_create_for(cur, ns)?;
 
@@ -508,7 +508,7 @@ impl<'a> CatalogTxn<'a> {
         if let Some(o) = env.lookup_operator(other.schema.as_deref(), &other.name, other_left, other_right)? {
             return Ok(o);
         }
-        let other_ns = env.creation_namespace_for(other.schema.as_deref(), &other.name)?;
+        let other_ns = env.object_creation_namespace_for(other.schema.as_deref(), &other.name)?;
         if other.name == op_name && other_ns == op_ns && other_left == left && other_right == right {
             return Ok(0);
         }
