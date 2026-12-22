@@ -136,7 +136,9 @@ impl<'a> CatalogTxn<'a> {
                 cspec.default_is_volatile = true;
             }
             if let Some(g) = cspec.generated.as_mut() {
-                g.expr = remap_expr(&g.expr, parent, child, &names);
+                let parent_expr = pcol.default.as_ref()
+                    .ok_or_else(|| PgError::internal("generated parent column missing expression"))?;
+                g.expr = remap_expr(&parent_expr.expr, parent, child, &names);
             }
             let Some(attnum) = self.add_column(child, &cspec, false)? else { continue };
             self.update_relation(child, |r| {

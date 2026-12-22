@@ -94,7 +94,19 @@ fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> 
     // Renaming changes nothing a pending event refers to.
     let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
     if !alter.commands.iter().all(renames) {
-        check_no_pending_events(cx, cx.se.env.snapshot(), table, "ALTER TABLE")?;
+        let snap = cx.se.env.snapshot();
+        check_no_pending_events(cx, snap, table, "ALTER TABLE")?;
+        if !alter.only && alter.commands.iter().any(|cmd| matches!(cmd,
+            AlterTableCmd::AlterColumnType { .. } | AlterTableCmd::AddColumn { .. } |
+            AlterTableCmd::DropColumn { .. } | AlterTableCmd::SetDefault { .. } |
+            AlterTableCmd::SetNotNull { .. } | AlterTableCmd::DropNotNull { .. } |
+            AlterTableCmd::AddConstraint(_) | AlterTableCmd::DropConstraint { .. } |
+            AlterTableCmd::ValidateConstraint { .. } | AlterTableCmd::EnableTrigger { .. }
+        )) {
+            for child in snap.inheritance_tree(table).into_iter().skip(1) {
+                check_no_pending_events(cx, snap, child, "ALTER TABLE")?;
+            }
+        }
     }
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
     let env = cx.se.env.clone();

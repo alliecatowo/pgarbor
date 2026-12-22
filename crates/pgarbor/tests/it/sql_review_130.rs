@@ -174,3 +174,28 @@ fn routed_insert_generates_tableoid_of_storage_partition() {
     assert_eq!(rows(&mut s, "SELECT generated = tableoid FROM p ORDER BY a"),
         vec![vec![Datum::Bool(true)], vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn inherited_generation_dependencies_refer_to_immediate_storage_relation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p); CREATE TABLE g() INHERITS (c);
+        ALTER TABLE p ADD COLUMN gen int GENERATED ALWAYS AS (a+1) STORED");
+    assert_eq!(rows(&mut s, "SELECT ad.adrelid = d.refobjid FROM pg_depend d JOIN pg_attrdef ad ON d.objid=ad.oid
+        WHERE d.classid='pg_attrdef'::regclass AND d.refclassid='pg_class'::regclass AND d.refobjsubid=1
+        AND ad.adrelid IN ('p'::regclass,'c'::regclass,'g'::regclass)"),
+        vec![vec![Datum::Bool(true)],vec![Datum::Bool(true)],vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn recursive_alter_rejects_pending_child_trigger_events() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
+        CREATE TABLE referenced(id int PRIMARY KEY);
+        ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES referenced(id) DEFERRABLE INITIALLY DEFERRED");
+    execute(&mut s, "BEGIN; INSERT INTO c VALUES (1)");
+    fails(&mut s, "ALTER TABLE p ALTER COLUMN a TYPE bigint", "55006",
+        "cannot ALTER TABLE \"c\" because it has pending trigger events");
+    execute(&mut s, "ROLLBACK");
+}

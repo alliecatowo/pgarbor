@@ -180,3 +180,38 @@ fn copy_skips_routed_rows_suppressed_by_leaf_trigger() {
     assert_eq!(read.results[0].rows.len(), 1);
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn copy_ignore_preserves_domain_check_expression_errors() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create domain danger as int check(1/value > 0);
+        create table d(a danger)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy d from stdin (on_error ignore)")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"0\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"EZ".to_vec());
+    assert!(messages[0].1.windows(5).any(|w| w == b"22012"));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_header_match_does_not_apply_force_null() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table h(id text)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy h from stdin (format csv, header match, null 'id', force_null (id))")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"\"id\"\nfoo\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    assert_eq!(messages[0].1, b"COPY 1\0".to_vec());
+    server.shutdown().expect("shutdown");
+}

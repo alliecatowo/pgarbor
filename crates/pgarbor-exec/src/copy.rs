@@ -1190,7 +1190,7 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
     for (i, (f, a)) in fields.iter().zip(attnums).enumerate() {
         let expected = &col_of(td, *a)?.name;
         let n = i + 1;
-        if field_is_null(fmt, *a, f) {
+        if f.null_candidate && !f.quoted {
             return Err(bad_format(format!(
                 "column name mismatch in header line field {n}: got null value (\"{}\"), expected \"{expected}\"",
                 fmt.opts.null_string
@@ -1245,11 +1245,12 @@ impl CopyFrom<'_> {
             let raw = if is_null { Ok(Datum::Null) } else { field_datum(&ex.se().io_ctx(), self.fmt, col.ty, f) };
             let converted = match raw {
                 Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
-                Err(e) => Err(e),
+                Err(e) if is_soft_input_error(&e) => Err(eval_cast::DomainCheckError::Soft(e)),
+                Err(e) => Err(eval_cast::DomainCheckError::Hard(e)),
             };
             match converted {
                 Ok(v) => values.push(v),
-                Err(e) if opts.on_error_ignore && is_soft_input_error(&e) => {
+                Err(eval_cast::DomainCheckError::Soft(_)) if opts.on_error_ignore => {
                     self.skipped += 1;
                     if opts.log_verbosity == CopyLogVerbosity::Verbose {
                         let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&f.bytes)) };
@@ -1268,7 +1269,7 @@ impl CopyFrom<'_> {
                     }
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
             place.column = None;
         }
