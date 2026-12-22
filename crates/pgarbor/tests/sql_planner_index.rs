@@ -90,7 +90,13 @@ fn user_equality_any_is_a_filter_not_an_index_probe() {
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query("CREATE FUNCTION not_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 <> $2'; CREATE OPERATOR public.= (FUNCTION=not_equal,LEFTARG=int,RIGHTARG=int); CREATE TABLE t(a int PRIMARY KEY); INSERT INTO t VALUES (1),(2); SET search_path=public,pg_catalog; SET enable_seqscan=off; SET enable_bitmapscan=off").expect("setup");
     s.simple_query("PREPARE p(int[]) AS SELECT a FROM t WHERE a = ANY ($1)").expect("prepare");
-    // The custom operator is currently unsupported in scalar-array evaluation. It must reach
-    // that evaluator, rather than silently using native equality index probes.
-    assert_eq!(s.simple_query("EXECUTE p(ARRAY[1])").expect_err("custom ANY evaluation").sqlstate.code(), "0A000");
+    assert_eq!(ints(&mut s, "EXECUTE p(ARRAY[1])"), [2]);
+    s.simple_query("PREPARE qualified(int[]) AS SELECT a FROM t WHERE a OPERATOR(public.=) ANY ($1)").expect("qualified prepare");
+    assert_eq!(ints(&mut s, "EXECUTE qualified(ARRAY[1])"), [2]);
+    assert_eq!(ints(&mut s, "SELECT a FROM t WHERE a OPERATOR(pg_catalog.=) ANY(ARRAY[1])"), [1]);
+    s.simple_query("CREATE FUNCTION null_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE AS 'SELECT $1 IS NOT DISTINCT FROM $2'; CREATE OPERATOR public.=== (FUNCTION=null_equal,LEFTARG=int,RIGHTARG=int)").expect("non-strict operator");
+    assert_eq!(rows(&mut s, "SELECT NULL::int === SOME(ARRAY[1,NULL]), NULL::int OPERATOR(public.===) ALL(ARRAY[NULL::int]), 2 === ALL(ARRAY[2,NULL])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(false)]]);
+    assert_eq!(rows(&mut s, "SELECT 2 OPERATOR(public.=) ANY(ARRAY[1,NULL]), 1 OPERATOR(public.=) ALL(ARRAY[1,NULL]), 2 OPERATOR(public.=) ALL(ARRAY[1,NULL]), NULL::int OPERATOR(public.=) ANY(ARRAY[]::int[]), NULL::int OPERATOR(public.=) ALL(ARRAY[]::int[])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(false), Datum::Null, Datum::Bool(false), Datum::Bool(true)]]);
 }

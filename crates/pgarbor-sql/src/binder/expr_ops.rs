@@ -1023,21 +1023,17 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let (compare_op, right, op_pos) = match (compare_op, right) {
-        (BinaryOperator::PGRegexMatch, Expr::Tuple(items))
-            if matches!(items.first(), Some(Expr::Identifier(id))
-                if id.value == crate::parser::QUANTIFIED_MULTIPLY_MARKER) =>
-        {
-            match items.as_slice() {
-                [marker, operand] => (&BinaryOperator::Multiply, operand, b.pos(marker).or(op_pos)),
-                _ => return Err(diag::syntax_error_near(",", op_pos)),
-            }
-        }
-        _ => (compare_op, right, op_pos),
+    let marked = match (compare_op, right) {
+        (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) => match items.as_slice() {
+            [marker @ Expr::Identifier(id), operand] => id.value.strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)
+                .map(|name| (name, operand, b.pos(marker).or(op_pos))),
+            _ => None,
+        },
+        _ => None,
     };
-    let name = match binary_op_name(compare_op) {
-        Some(n) => n,
-        None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
+    let (name, right, op_pos) = match marked {
+        Some(marked) => marked,
+        None => (binary_op_name(compare_op).ok_or_else(|| diag::syntax_error_near(&compare_op.to_string(), op_pos))?, right, op_pos),
     };
     let l = bind_operand(b, left, ec)?;
     let r = bind_operand(b, right, ec)?;

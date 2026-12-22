@@ -266,14 +266,13 @@ fn any_all_values(
     if left.is_null() && op.strict {
         return Ok(Datum::Null);
     }
-    let handle = resolve_handle(ex, op.proc, &op.name)?;
     let types = [left_ty, TypeId::of(arr.elem)];
     let mut saw_null = false;
     let mut ticks: u32 = 0;
     for item in arr.items.iter() {
         ex.tick(&mut ticks)?;
         let args = [left.clone(), item.clone()];
-        match invoke(ex, &handle, op.strict, &args, &types, TypeId::BOOL)? {
+        match call_operator(ex, op, &args, &types, TypeId::BOOL)? {
             // ANY: first TRUE decides. ALL: first FALSE decides.
             Datum::Bool(b) => {
                 if b == use_or {

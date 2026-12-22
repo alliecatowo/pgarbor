@@ -4247,48 +4247,83 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
+pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator\0";
 
-/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects multiplication.
-/// Use a regex token to reach that parser and carry the original operator and its location to
-/// the scalar-array binder in a marked tuple.
-fn mark_quantified_multiply(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Read the operator syntax in `OPERATOR([schema.]op)`, including a quoted schema identifier.
+/// Returns the name used by the binder and the index of the closing parenthesis.
+fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usize) -> Option<(String, usize)> {
+    let open = next_significant(toks, i + 1)?;
+    if !matches!(toks[open].token, Token::LParen) {
+        return None;
+    }
+    let first = next_significant(toks, open + 1)?;
+    let next = next_significant(toks, first + 1)?;
+    let (schema, op, close) = if matches!(toks[next].token, Token::Period) {
+        let schema = ident_text(&toks[first].token)?;
+        let op = next_significant(toks, next + 1)?;
+        (Some(schema), op, next_significant(toks, op + 1)?)
+    } else {
+        (None, first, next)
+    };
+    if !matches!(toks[close].token, Token::RParen) || !operator_symbol(&toks[op], src) {
+        return None;
+    }
+    let name = toks[op].token.to_string();
+    Some((schema.map_or_else(|| name.clone(), |schema| format!("{schema}.{name}")), close))
+}
+
+/// sqlparser 0.63's quantified expression parser accepts a limited set of comparison operators.
+/// Use a regex token to reach that parser for multiplication and custom operators, carrying the
+/// original operator name and location to the scalar-array binder in a marked tuple.
+fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren = None;
+    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
-        match t.token {
-            Token::Mul => {
-                if let Some(paren) = next_significant(toks, i + 1)
-                    .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
-                    .and_then(|j| next_significant(toks, j + 1))
-                    .filter(|&j| matches!(toks[j].token, Token::LParen))
-                {
-                    // Leave quantified subqueries on the existing parser path.
-                    let mut rhs = next_significant(toks, paren + 1);
-                    while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
-                        rhs = next_significant(toks, j + 1);
-                    }
-                    if rhs.is_some_and(|j| {
-                        !matches!(toks[j].token, Token::RParen | Token::EOF)
-                            && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                    }) {
-                        marked_paren = Some((paren, t.span));
-                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                        continue;
-                    }
+        if skip_through.is_some_and(|end| i <= end) {
+            continue;
+        }
+        let candidate = match &t.token {
+            Token::Mul => Some(("*".to_string(), i)),
+            Token::CustomBinaryOperator(name) => Some((name.clone(), i)),
+            token if bare_word(token).as_deref() == Some("OPERATOR") => quantified_qualified_operator(toks, src, i),
+            _ => None,
+        };
+        if let Some((name, end)) = candidate {
+            if let Some(paren) = next_significant(toks, end + 1)
+                .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
+                .and_then(|j| next_significant(toks, j + 1))
+                .filter(|&j| matches!(toks[j].token, Token::LParen))
+            {
+                // Leave quantified subqueries on the existing parser path.
+                let mut rhs = next_significant(toks, paren + 1);
+                while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
+                    rhs = next_significant(toks, j + 1);
+                }
+                if rhs.is_some_and(|j| {
+                    !matches!(toks[j].token, Token::RParen | Token::EOF)
+                        && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+                }) {
+                    marked_paren = Some((paren, t.span, name));
+                    skip_through = Some(end);
+                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                    continue;
                 }
             }
+        }
+        match t.token {
             Token::LParen => {
-                let marker_span = marked_paren.filter(|&(paren, _)| paren == i).map(|(_, span)| span);
-                open.push(marker_span.is_some());
-                if let Some(span) = marker_span {
-                    marked_paren = None;
-                    out.push(t.clone());
-                    out.push(TokenWithSpan::new(Token::LParen, t.span));
-                    out.push(marker_word(QUANTIFIED_MULTIPLY_MARKER, span));
-                    out.push(TokenWithSpan::new(Token::Comma, t.span));
-                    continue;
+                let marked = marked_paren.as_ref().is_some_and(|(paren, _, _)| *paren == i);
+                open.push(marked);
+                if marked {
+                    if let Some((_, span, name)) = marked_paren.take() {
+                        out.push(t.clone());
+                        out.push(TokenWithSpan::new(Token::LParen, t.span));
+                        out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
+                        out.push(TokenWithSpan::new(Token::Comma, t.span));
+                        continue;
+                    }
                 }
             }
             Token::RParen => {
@@ -5731,7 +5766,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_array_constructor_subscript(&toks, src)?;
     reject_constraint_storage_params(&toks, src)?;
     let toks = values_quantified_operand(&toks);
-    let toks = mark_quantified_multiply(&toks);
+    let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
     reject_table_command_clauses(&toks, src)?;
@@ -5845,7 +5880,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_multiply(&tokens);
+    let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
