@@ -324,8 +324,13 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::JsonCtor(j) => super::json::constructor(ctx, j, e.ty, out),
         ExprKind::JsonTable(j) => super::json::table(ctx, j, super::query::layout(), out),
         ExprKind::Param(n) => {
-            out.push('$');
-            out.push_str(&n.to_string());
+            match ctx.namer.param(*n, false) {
+                Some(text) => out.push_str(&text),
+                None => {
+                    out.push('$');
+                    out.push_str(&n.to_string());
+                }
+            }
             Ok(())
         }
         ExprKind::Column(c) => push_named(out, ctx.namer.column(c)),
@@ -460,6 +465,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         // Only an UPDATE target list holds this, and it has no expression form.
         ExprKind::SubscriptAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing element assignment")),
+        ExprKind::FieldAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing field assignment")),
         ExprKind::ScalarArrayOp(s) => {
             out.push('(');
             expr(ctx, &s.left, out)?;

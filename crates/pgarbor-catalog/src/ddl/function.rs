@@ -291,17 +291,19 @@ impl<'a> CatalogTxn<'a> {
         let cur_user = self.current_user();
         match f.language {
             LANG_SQL | LANG_PLPGSQL => {}
-            LANG_INTERNAL | LANG_C => {
-                let lang = if f.language == LANG_INTERNAL { "internal" } else { "c" };
+            LANG_INTERNAL => {
                 if !self.is_superuser(cur_user)? {
-                    return Err(errors::permission_denied_for("language", lang));
+                    return Err(errors::permission_denied_for("language", "internal"));
                 }
-                if f.language == LANG_C {
-                    return Err(PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("language \"{lang}\" functions cannot be loaded: PGArbor has no loadable code"),
-                    ));
+            }
+            LANG_C => {
+                if !self.is_superuser(cur_user)? {
+                    return Err(errors::permission_denied_for("language", "c"));
                 }
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
+                ));
             }
             other => return Err(PgError::internal(format!("cache lookup failed for language {other}"))),
         }
@@ -478,6 +480,14 @@ impl<'a> CatalogTxn<'a> {
                 oid
             }
         };
+        // PG `fmgr_internal_validator`: it runs after the row checks and ignores
+        // `check_function_bodies`. An error aborts the statement, so the row above is discarded.
+        if f.language == LANG_INTERNAL && pgarbor_types::catalog_data::procs_with_prosrc(&f.body).next().is_none() {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("there is no built-in function named \"{}\"", f.body),
+            ));
+        }
         Ok(oid)
     }
 
@@ -536,6 +546,18 @@ impl<'a> CatalogTxn<'a> {
                 Some(slot) => *slot = entry.clone(),
                 None => f.config.push(entry.clone()),
             }
+        }
+        self.put(CatalogObject::Function(f))
+    }
+
+    /// ALTER FUNCTION ... [NO] DEPENDS ON EXTENSION (PG `ExecAlterObjectDependsStmt`). Repeating either form
+    /// changes nothing.
+    pub fn function_depends_on_extension(&mut self, func: Oid, extension: Oid, remove: bool) -> Result<()> {
+        let mut f = self.function_or_err(func)?;
+        self.require_owner(&ObjectAddress::proc(func))?;
+        f.extensions.retain(|e| *e != extension);
+        if !remove {
+            f.extensions.push(extension);
         }
         self.put(CatalogObject::Function(f))
     }
@@ -772,6 +794,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

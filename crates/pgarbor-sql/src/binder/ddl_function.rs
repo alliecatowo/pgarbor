@@ -1,58 +1,17 @@
-//! CREATE FUNCTION / PROCEDURE and CALL / DO (SQL-37). PG references: `functioncmds.c`
-//! (`CreateFunction`, `compute_function_attributes`, `interpret_function_parameter_list`,
-//! `ExecuteCallStmt`, `ExecuteDoStmt`), `gram.y` (`CreateFunctionStmt`, `func_args`, `createfunc_opt_item`).
-//!
-//! PGArbor stores function definitions in the catalog (v1) but cannot execute user-defined
-//! function bodies yet (later work: SQL-language and PL/pgSQL). The binder still validates and
-//! records them so ORMs/migration tools that create functions succeed and `\df`/`pg_proc` work.
-//!
-//! `bind_create_function(b, stmt)` (`Statement::CreateFunction(CreateFunction { or_replace, name, args,
-//! return_type, function_body, behavior, called_on_null, parallel, language, determinism_specifier, ..
-//! })` and `Statement::CreateProcedure { or_alter, name, params, body, .. }`) ->
-//! `BoundStatement::CreateFunction(BoundCreateFunction { function: Function{oid: 0, ..}, or_replace })`:
-//! * Parameters: mode (`IN` default, `OUT`, `INOUT`, `VARIADIC`), optional name, type, `DEFAULT expr`
-//!   (bound with `ExprCtx::column_default()` and stored as canonical text); `RETURNS type`,
-//!   `RETURNS TABLE(..)`, `RETURNS SETOF type`, `RETURNS void`; OUT parameters determine the return type
-//!   (one OUT -> its type; several -> `record`). 42P13 `function result type must be X because of OUT
-//!   parameters`, `only the last parameter can be variadic`, `input parameters after one with a default
-//!   value must also have defaults`, 42P13 `procedures cannot have OUT arguments`? (PG 14+ allows OUT for
-//!   procedures; INOUT too).
-//! * Body: `AS 'text'` / `AS $$text$$` -> `body`; `LANGUAGE sql|plpgsql|c|internal`: `sql` (language OID
-//!   14) and `plpgsql` (13647?? use `builtin::LANGUAGES` lookup by name) accepted; others 42704 `language
-//!   "x" does not exist` (or 0A000 for `c`/`internal` user functions); `BEGIN ATOMIC ... END` bodies and
-//!   `RETURN expr` -> `sql_body: Some(StoredExpr)` (deparsed) when binding succeeds.
-//!   SQL-language `AS` bodies are checked at creation (`check_function_bodies` is `on` in PG): the text is
-//!   parsed with `parser::parse` (42601 syntax errors) and each query statement is bound with the input
-//!   parameters in scope (`check_sql_body`). Non-query statements are not bound yet. The final statement
-//!   must match a scalar declared result (`check_sql_result`: 42P13 `return type mismatch ...` with
-//!   DETAIL `Final statement must return exactly one column.` / `Actual return type is X.` / the empty-body
-//!   detail); the check is skipped for void, composite and polymorphic-argument functions.
-//!   The check runs after the duplicate / `OR REPLACE` checks, as PG's validator does. `check_function_bodies
-//!   = off` is not visible to the binder yet, so the check always runs (known gap).
-//! * Attributes: `IMMUTABLE|STABLE|VOLATILE` (default volatile), `[NOT] LEAKPROOF`, `STRICT|RETURNS NULL
-//!   ON NULL INPUT|CALLED ON NULL INPUT`, `SECURITY DEFINER|INVOKER`, `PARALLEL UNSAFE|RESTRICTED|SAFE`,
-//!   `COST n`, `ROWS n` (SRFs only), `SET guc = v` -> `config`, `WINDOW`, `TRANSFORM`: 0A000.
-//! * `kind`: `FuncKind::Function` or `Procedure` (CREATE PROCEDURE; no RETURNS).
-//! * Namespace and owner like tables. Dependencies: argument/return types.
+//! CALL and DO, and the compile-time checks of a PL/pgSQL body (functioncmds.c `ExecuteCallStmt`,
+//! `ExecuteDoStmt`; pl_comp.c). `CREATE FUNCTION | PROCEDURE` is in [`super::routine`].
 //!
 //! `bind_call(b, stmt)` (`Statement::Call(FunctionCall)`): resolve a PROCEDURE by name + argument types
 //! (`resolve_function` with kind Procedure; 42883 `procedure p(integer) does not exist`; a function
 //! called with CALL: 42809 `f(integer) is not a procedure` HINT `To call a function, use SELECT.`) ->
 //! `BoundStatement::Call(BoundCall{procedure, name, args})`, args coerced; OUT args as NULL placeholders.
+//! `CALL` resolves against procedure candidates first (`resolve_function`); a matching non-procedure
+//! gives 42809, otherwise 42883 / 42725 are re-worded as `procedure ...`. OUT parameters are supplied
+//! by the caller as placeholders (positional calls): they are dropped for matching and re-inserted as
+//! NULL in the bound argument list.
+//!
 //! `bind_do(b, ..)`: `DO [LANGUAGE l] 'code'` -> `BoundStatement::Do(BoundDo{language, code})`
 //! (`language` defaults to `plpgsql`; unknown language 42704).
-//!
-//! ## Implementation notes (SQL-37)
-//! * Validation of the parameter list is a pure function ([`check_param_list`]) over normalized
-//!   [`ParamSpec`]s, mirroring `interpret_function_parameter_list` (functioncmds.c). Defaults are bound
-//!   afterwards in an empty table scope (so column references fail cleanly) and coerced with
-//!   `coerce_to_specific(.., "DEFAULT")` like `coerce_to_specific_type`.
-//! * `CREATE OR REPLACE` checks follow `ProcedureCreate` (pg_proc.c): routine kind, return type,
-//!   input parameter names, removed defaults.
-//! * `CALL` resolves against procedure candidates first (`resolve_function`); a matching non-procedure
-//!   gives 42809, otherwise 42883 / 42725 are re-worded as `procedure ...`. OUT parameters are supplied
-//!   by the caller as placeholders (positional calls): they are dropped for matching and re-inserted as
-//!   NULL in the bound argument list.
 use pgarbor_catalog::builtin::{self, BuiltinLanguage};
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
@@ -72,7 +31,7 @@ use sqlparser::ast::{
 };
 
 use super::coerce::{coerce_strict, coerce_to_specific};
-use super::dispatch::CREATE_PROCEDURE_KEY;
+use super::routine::{find_language, reject_user_language, BodySource};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_expr};
 use super::params::ParamTable;
@@ -89,18 +48,7 @@ const LANG_C: Oid = 13;
 const LANG_SQL: Oid = 14;
 
 /// SQLSTATE 42P13 `invalid_function_definition`.
-const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
-
-/// CREATE FUNCTION / PROCEDURE.
-pub fn bind_create_function(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    match stmt {
-        Statement::CreateFunction(cf) => create_function(b, cf),
-        Statement::CreateProcedure { or_alter, name, params, language, .. } => {
-            create_procedure(b, *or_alter, name, params.as_deref(), language.as_ref())
-        }
-        _ => Err(PgError::internal("bind_create_function: statement is not CREATE FUNCTION or PROCEDURE")),
-    }
-}
+pub(super) const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
 
 /// CALL.
 pub fn bind_call(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
@@ -116,6 +64,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
+    reject_user_language(b, &name)?;
     let lang = find_language(&name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
@@ -129,7 +78,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
 
 // ---------------------------------------------------------------- small helpers
 
-fn invalid_fn_def(msg: impl Into<String>) -> PgError {
+pub(super) fn invalid_fn_def(msg: impl Into<String>) -> PgError {
     PgError::new(INVALID_FUNCTION_DEFINITION, msg)
 }
 
@@ -145,142 +94,13 @@ fn at(mut e: PgError, pos: Option<u32>) -> PgError {
     e
 }
 
-/// `builtin::LANGUAGES` lookup by (folded) name: 42704 `language "x" does not exist`.
-fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
-    builtin::LANGUAGES
-        .iter()
-        .find(|l| l.name == name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
-}
-
-/// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
-fn resolve_language(name: &str) -> Result<&'static BuiltinLanguage> {
-    let lang = find_language(name)?;
-    if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
-        return Err(unsupported(&format!("{} language functions", lang.name)));
-    }
-    Ok(lang)
-}
-
-fn map_mode(m: Option<&SqlArgMode>) -> ArgMode {
-    match m {
-        None | Some(SqlArgMode::In) => ArgMode::In,
-        Some(SqlArgMode::Out) => ArgMode::Out,
-        Some(SqlArgMode::InOut) => ArgMode::InOut,
-        Some(SqlArgMode::Variadic) => ArgMode::Variadic,
-    }
-}
-
-/// Parameter type of an argument or a procedure parameter. PG prints an unknown argument type
-/// unquoted (`type nosuch does not exist`), unlike RETURNS (quoted); `resolve_data_type` quotes.
-fn arg_type(b: &mut Binder<'_>, dt: &DataType) -> Result<Oid> {
-    match resolve_data_type(b, dt, None) {
-        Ok(r) => Ok(r.id.oid),
-        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => {
-            Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("type {dt} does not exist")))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// One declared parameter, normalized from `OperateFunctionArg` or `ProcedureParam`.
-struct ParamSpec<'a> {
-    /// Empty when unnamed.
-    name: String,
-    mode: ArgMode,
-    type_oid: Oid,
-    pos: Option<u32>,
-    default: Option<&'a Expr>,
-}
-
-impl ParamSpec<'_> {
-    /// IN, INOUT and VARIADIC parameters (PG `isinput`, the `proargtypes` members).
-    fn is_input(&self) -> bool {
-        matches!(self.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic)
-    }
-}
-
-/// PG `interpret_function_parameter_list` checks that need only modes, names, types and defaults.
-/// Returns `requiredResultType` (the type implied by OUT parameters, `None` when there are none).
-/// `is_array` tells whether a type OID is an array type (VARIADIC parameters must be arrays).
-fn check_param_list(params: &[ParamSpec<'_>], is_procedure: bool, is_array: &dyn Fn(Oid) -> bool) -> Result<Option<Oid>> {
-    let mut out_count = 0usize;
-    let mut var_count = 0usize;
-    let mut required: Option<Oid> = None;
-    let mut have_defaults = false;
-    for (i, p) in params.iter().enumerate() {
-        let input = p.is_input();
-        if input && var_count > 0 {
-            return Err(at(invalid_fn_def("VARIADIC parameter must be the last input parameter"), p.pos));
-        }
-        if !matches!(p.mode, ArgMode::In | ArgMode::Variadic) {
-            if is_procedure {
-                if var_count > 0 {
-                    return Err(at(invalid_fn_def("VARIADIC parameter must be the last parameter"), p.pos));
-                }
-                // Procedures with output parameters always return RECORD.
-                required = Some(oids::RECORD);
-            } else if out_count == 0 {
-                required = Some(p.type_oid);
-            }
-            out_count += 1;
-        }
-        if p.mode == ArgMode::Variadic {
-            var_count += 1;
-            let polymorphic_array = matches!(p.type_oid, oids::ANY | oids::ANYARRAY | oids::ANYCOMPATIBLEARRAY);
-            if !polymorphic_array && !is_array(p.type_oid) {
-                return Err(at(invalid_fn_def("VARIADIC parameter must be an array"), p.pos));
-            }
-        }
-        if !p.name.is_empty() && params[..i].iter().any(|q| q.name == p.name) {
-            return Err(at(invalid_fn_def(format!("parameter name \"{}\" used more than once", p.name)), p.pos));
-        }
-        match p.default {
-            Some(_) => {
-                if !input {
-                    return Err(at(invalid_fn_def("only input parameters can have default values"), p.pos));
-                }
-                have_defaults = true;
-            }
-            None => {
-                if input && have_defaults {
-                    return Err(at(
-                        invalid_fn_def("input parameters after one with a default value must also have defaults"),
-                        p.pos,
-                    ));
-                }
-                if is_procedure && have_defaults {
-                    return Err(at(
-                        invalid_fn_def("procedure OUT parameters cannot appear after one with a default value"),
-                        p.pos,
-                    ));
-                }
-            }
-        }
-    }
-    if out_count > 1 {
-        required = Some(oids::RECORD);
-    }
-    Ok(required)
-}
-
 /// Run `f` with an empty table scope pushed, so column references fail with the normal errors
 /// instead of XX000 `no open query scope`. The scope is popped on every path.
-fn with_empty_scope<T>(b: &mut Binder<'_>, f: impl FnOnce(&mut Binder<'_>) -> Result<T>) -> Result<T> {
+pub(super) fn with_empty_scope<T>(b: &mut Binder<'_>, f: impl FnOnce(&mut Binder<'_>) -> Result<T>) -> Result<T> {
     table_expr_scope(b, "", &[])?;
     let r = f(b);
     b.scopes.pop();
     r
-}
-
-/// Bind a `DEFAULT` of a CREATE FUNCTION parameter to canonical stored text.
-fn bind_create_default(b: &mut Binder<'_>, e: &Expr, ty: Oid, pos: Option<u32>) -> Result<StoredExpr> {
-    with_empty_scope(b, |b| {
-        let bound = bind_expr(b, e, ExprCtx::column_default())?;
-        let bound = coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")?;
-        let no_names = |_: i16| -> Option<String> { None };
-        store_expr(b, &bound, None, &no_names)
-    })
 }
 
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
@@ -291,51 +111,6 @@ fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<B
         let bound = bind_expr(b, &e, ExprCtx::column_default())?;
         coerce_strict(b, &BoundArg::new(bound, None), TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
     })
-}
-
-/// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
-/// of a family that can deduce it. 42P13 `cannot determine result data type` with the PG DETAIL text.
-fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
-    match undetermined_result_detail(ret, in_types) {
-        None => Ok(()),
-        Some(detail) => {
-            Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(detail))
-        }
-    }
-}
-
-/// PG `ProcedureCreate` / `sql_validator`: a SQL-language function cannot take a pseudo-type argument,
-/// except the polymorphic ones (42P13 `SQL functions cannot have arguments of type X`).
-fn check_sql_arg_types(b: &Binder<'_>, specs: &[ParamSpec<'_>]) -> Result<()> {
-    for p in specs.iter().filter(|p| p.is_input()) {
-        if is_polymorphic(p.type_oid) {
-            continue;
-        }
-        let typtype = pgarbor_types::registry::type_info(b.env, p.type_oid)?.typtype;
-        if typtype == b'p' {
-            return Err(PgError::new(
-                INVALID_FUNCTION_DEFINITION,
-                format!("SQL functions cannot have arguments of type {}", b.type_name(TypeId::of(p.type_oid))),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Text of an `AS` item: `'...'` or `$$...$$`. A second item (C link symbol) is 42P13 for SQL / PL/pgSQL.
-fn as_string_body(b: &Binder<'_>, e: &Expr, has_link: bool, lang: &BuiltinLanguage) -> Result<String> {
-    if has_link {
-        return Err(invalid_fn_def(format!("only one AS item needed for language \"{}\"", lang.name)));
-    }
-    let text = match e {
-        Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => s.clone(),
-            Value::DollarQuotedString(d) => d.value.clone(),
-            _ => return Err(syntax_error_near(&e.to_string(), b.pos(e))),
-        },
-        _ => return Err(syntax_error_near(&e.to_string(), b.pos(e))),
-    };
-    Ok(text)
 }
 
 /// One token of a PL/pgSQL body, as far as the FETCH check needs it. Comments are dropped; quoted strings
@@ -476,21 +251,6 @@ fn plpgsql_multi_row_fetch(text: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Statement position of char `idx` of the body `text` of the `AS` item `e`. The body starts after the
-/// opening quote or `$tag$`; a single-quoted body with any quote in it is not mapped (doubled quotes).
-fn plpgsql_body_position(b: &Binder<'_>, e: &Expr, text: &str, idx: usize) -> Option<u32> {
-    let prefix: u32 = match e {
-        Expr::Value(v) => match &v.value {
-            Value::DollarQuotedString(d) => 2 + d.tag.as_ref().map_or(0, |t| t.chars().count() as u32),
-            Value::SingleQuotedString(_) if !text.contains('\'') => 1,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let start = b.pos(e)? + prefix;
-    Some(start + idx as u32)
 }
 
 /// Name of a top-level DECLARE item `name CONSTANT ...` (pl_gram.y `decl_statement`), if it is one.
@@ -1128,19 +888,14 @@ fn plpgsql_unterminated_comment(text: &str) -> Option<usize> {
 /// PL/pgSQL compile of a body (`check_plpgsql_compile`), after the lexical check of PG scan.l: an unterminated block
 /// comment is raised when the scanner reaches it, so only the text before it is compiled first, and the comment's
 /// `unterminated /* comment` 42601 error follows if none of those checks fail.
-fn check_plpgsql_body(
-    b: &Binder<'_>,
-    e: &Expr,
-    text: &str,
-    lang: &BuiltinLanguage,
-    params: &[ParamSpec<'_>],
-) -> Result<()> {
+pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource, lang: &BuiltinLanguage) -> Result<()> {
     if lang.name != "plpgsql" {
         return Ok(());
     }
+    let text = src.text.as_str();
+    let names: Vec<&str> = f.args.iter().map(|a| a.name.as_str()).collect();
     let Some(open) = plpgsql_unterminated_comment(text) else {
-        check_plpgsql_compile(b, e, text, lang, params)?;
-        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        check_plpgsql_compile(src, text, &names)?;
     // The real parser has the last word (EXIT / CONTINUE label rules and whatever the scans above miss).
     let parsed = crate::plpgsql::parse_body(text);
     if let Ok(f) = &parsed {
@@ -1153,18 +908,18 @@ fn check_plpgsql_body(
         err.internal_query = None;
         if let Some(off) = pe.offset {
             let idx = text.get(..off.min(text.len())).map_or(0, |s| s.chars().count());
-            err.position = plpgsql_body_position(b, e, text, idx);
+            err.position = src.position(idx);
         }
         return Err(err);
     }
         return Ok(());
     };
     let before: String = text.chars().take(open).collect();
-    check_plpgsql_compile(b, e, &before, lang, params)?;
+    check_plpgsql_compile(src, &before, &names)?;
     let near: String = text.chars().skip(open).collect();
     Err(PgError::syntax(
         format!("unterminated /* comment at or near \"{near}\""),
-        plpgsql_body_position(b, e, text, open),
+        src.position(open),
     ))
 }
 
@@ -1173,40 +928,30 @@ fn check_plpgsql_body(
 /// the statement syntax and RETURN expression rules, the FETCH direction rule, the CONSTANT assignment rule and the
 /// top-level set-operation rule are enforced; other
 /// bodies are stored unchecked). The earliest error in the body is reported, as PG compiles in order.
-fn check_plpgsql_compile(
-    b: &Binder<'_>,
-    e: &Expr,
-    text: &str,
-    lang: &BuiltinLanguage,
-    params: &[ParamSpec<'_>],
-) -> Result<()> {
-    if lang.name != "plpgsql" {
-        return Ok(());
-    }
+fn check_plpgsql_compile(src: &BodySource, text: &str, names: &[&str]) -> Result<()> {
     // pl_gram.y `pl_block`: a `;` right after the opening BEGIN is a syntax error. No earlier token can fail, so
     // this is the first body error whenever it is present.
     if let Some(idx) = plpgsql_begin_semicolon(text) {
-        return Err(syntax_error_near(";", plpgsql_body_position(b, e, text, idx)));
+        return Err(syntax_error_near(";", src.position(idx)));
     }
     // Declarations compile before the body, so the NOT NULL and duplicate rules are checked first, in order.
     let not_null = plpgsql_not_null_without_default(text);
     if let Some((idx, name)) = plpgsql_duplicate_declaration(text).filter(|(d, _)| not_null.as_ref().map_or(true, |(n, _)| d < n)) {
         let mut err = PgError::new(SqlState::SYNTAX_ERROR, format!("duplicate declaration at or near \"{name}\""));
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     if let Some((idx, name)) = not_null {
         let msg = format!("variable \"{name}\" must have a default value, since it's declared NOT NULL");
         let mut err = PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, msg);
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     let fetch = plpgsql_multi_row_fetch(text);
     let before_fetch = |idx: usize| fetch.map_or(true, |f| idx < f);
     // An undeclared assignment is raised when its statement compiles, so it is the earliest body error when it
     // comes first (the other checks below are filtered against it).
-    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-    let undeclared = plpgsql_undeclared_assignment(text, &names);
+    let undeclared = plpgsql_undeclared_assignment(text, names);
     let before_undeclared = |idx: usize| undeclared.as_ref().map_or(true, |(u, _)| idx < *u);
     // A statement syntax error, or a wrong subblock END label, is raised when its statement is parsed, so the checks
     // after it are not reported.
@@ -1230,7 +975,7 @@ fn check_plpgsql_compile(
     });
     if let Some((idx, len)) = set_op {
         let token: String = text.chars().skip(idx).take(len).collect();
-        return Err(syntax_error_near(&token, plpgsql_body_position(b, e, text, idx)));
+        return Err(syntax_error_near(&token, src.position(idx)));
     }
     if let Some((idx, name)) = undeclared.filter(|(u, _)| {
         before_fetch(*u)
@@ -1239,21 +984,21 @@ fn check_plpgsql_compile(
             && set_op.map_or(true, |(s, _)| *u < s)
     }) {
         let mut err = PgError::new(SqlState::SYNTAX_ERROR, format!("\"{name}\" is not a known variable"));
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     if let Some((idx, name)) = constant {
         let mut err = PgError::new(ERROR_IN_ASSIGNMENT, format!("variable \"{name}\" is declared CONSTANT"));
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     if let Some(idx) = fetch.filter(|f| before_syntax(*f)) {
         let mut err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "FETCH statement cannot return multiple rows");
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     if let Some((idx, mut err)) = syntax {
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     // check_labels runs when the outermost block's END is parsed, after every statement of the body.
@@ -1263,7 +1008,7 @@ fn check_plpgsql_compile(
             None => format!("end label \"{label}\" specified for unlabeled block"),
         };
         let mut err = PgError::new(SqlState::SYNTAX_ERROR, msg);
-        err.position = plpgsql_body_position(b, e, text, idx);
+        err.position = src.position(idx);
         return Err(err);
     }
     Ok(())
@@ -1306,617 +1051,6 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
         }
     }
     Ok(())
-}
-
-/// `check_function_bodies` for a SQL-language `AS` body (PG `prosqlvalidator` -> `check_sql_fn_statements`
-/// and `check_sql_fn_retval`). Errors are repositioned from the body text to the statement text
-/// (single-line bodies; the literal's first character is `e`'s position, plus the opening delimiter).
-fn check_sql_body(
-    b: &mut Binder<'_>,
-    fname: &str,
-    specs: &[ParamSpec<'_>],
-    e: &Expr,
-    text: &str,
-    lang: &BuiltinLanguage,
-    ret: Oid,
-) -> Result<()> {
-    if lang.oid != LANG_SQL {
-        return Ok(());
-    }
-    let prefix: u32 = match e {
-        Expr::Value(v) => match &v.value {
-            Value::DollarQuotedString(d) => 2 + d.tag.as_ref().map_or(0, |t| t.chars().count() as u32),
-            _ => 1,
-        },
-        _ => 1,
-    };
-    let body_start = b.pos(e).map(|q| q + prefix);
-    check_sql_statements(b, fname, specs, text, ret).map_err(|mut err| {
-        err.position = match (err.position, body_start) {
-            (Some(p), Some(start)) if p >= 1 && !text.contains('\n') => Some(start + (p - 1)),
-            _ => None,
-        };
-        err
-    })
-}
-
-/// Parse the body text and bind its query statements in a scope of the input parameters (by name and
-/// as `$n`). The outer statement's dependencies and parameter table are restored afterwards.
-fn check_sql_statements(
-    b: &mut Binder<'_>,
-    fname: &str,
-    specs: &[ParamSpec<'_>],
-    text: &str,
-    ret: Oid,
-) -> Result<()> {
-    let stmts = parse(text)?;
-    // PG `haspolyarg`: with a polymorphic input the body is only parsed, never analyzed or checked.
-    if specs.iter().any(|p| p.is_input() && is_polymorphic(p.type_oid)) {
-        return Ok(());
-    }
-    let cols: Vec<(String, TypeId)> = specs
-        .iter()
-        .filter(|p| p.is_input() && !p.name.is_empty())
-        .map(|p| (p.name.clone(), TypeId::of(p.type_oid)))
-        .collect();
-    let in_types: Vec<TypeId> = specs.iter().filter(|p| p.is_input()).map(|p| TypeId::of(p.type_oid)).collect();
-    let saved_params = std::mem::replace(&mut b.params, ParamTable::new(&in_types));
-    let deps_mark = b.deps.len();
-    let r = match table_expr_scope(b, fname, &cols) {
-        Ok(()) => {
-            let r = bind_body_statements(b, &stmts);
-            b.scopes.pop();
-            r
-        }
-        Err(e) => Err(e),
-    };
-    b.params = saved_params;
-    b.deps.truncate(deps_mark);
-    check_sql_result(b, ret, &r?)
-}
-
-/// The last statement of a SQL function body, as far as the binder checks it (PG looks only at the
-/// last statement: `check_sql_fn_retval`).
-enum BodyTail {
-    /// No statement at all (`AS ''`).
-    Empty,
-    /// A query; the output column type OIDs in order.
-    Query(Vec<Oid>),
-    /// Any other statement kind (not checked yet).
-    Other,
-}
-
-/// Bind each query statement of a SQL function body and report the shape of the last statement.
-/// Other statement kinds are not bound yet.
-fn bind_body_statements(b: &mut Binder<'_>, stmts: &[RawStatement]) -> Result<BodyTail> {
-    let mut tail = BodyTail::Empty;
-    for raw in stmts {
-        tail = BodyTail::Other;
-        if let Parsed::Ast(stmt) = &raw.parsed {
-            if let Statement::Query(q) = &**stmt {
-                let ctx = QueryCtx { column_aliases: Vec::new(), top_level: true, keep_unknown_outputs: false };
-                let bound = bind_query(b, q, &ctx)?;
-                tail = BodyTail::Query(bound.output.iter().map(|c| c.ty.oid).collect());
-            } else if matches!(&**stmt, Statement::Call(_)) {
-                // PG `init_execution_state`: a nested CALL of a procedure with OUT/INOUT arguments is
-                // rejected while the SQL body is validated.
-                if let BoundStatement::Call(call) = bind_call(b, stmt)? {
-                    let has_out = b.env.snapshot().function(call.procedure).is_some_and(|f| {
-                        f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
-                    });
-                    if has_out {
-                        return Err(PgError::new(
-                            SqlState::FEATURE_NOT_SUPPORTED,
-                            "calling procedures with output arguments is not supported in SQL functions",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(tail)
-}
-
-/// PG `check_sql_fn_retval` for a scalar declared result (base, domain, enum, range, multirange):
-/// the final statement must be a query returning exactly one column that is assignment-coercible
-/// to `ret`. Void, composite, pseudo-type and other statement results are not checked yet.
-fn check_sql_result(b: &Binder<'_>, ret: Oid, tail: &BodyTail) -> Result<()> {
-    if ret == oids::VOID {
-        return Ok(());
-    }
-    let typtype = pgarbor_types::registry::type_info(b.env, ret)?.typtype;
-    if !matches!(typtype, b'b' | b'd' | b'e' | b'r' | b'm') {
-        return Ok(());
-    }
-    let mismatch = |detail: String| {
-        PgError::new(
-            INVALID_FUNCTION_DEFINITION,
-            format!("return type mismatch in function declared to return {}", b.type_name(TypeId::of(ret))),
-        )
-        .with_detail(detail)
-    };
-    let cols = match tail {
-        BodyTail::Other => return Ok(()),
-        BodyTail::Empty => {
-            return Err(mismatch(
-                "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".to_string(),
-            ))
-        }
-        BodyTail::Query(cols) => cols,
-    };
-    if cols.len() != 1 {
-        return Err(mismatch("Final statement must return exactly one column.".to_string()));
-    }
-    let actual = cols[0];
-    if !can_coerce_type(b.env, &[actual], &[ret], CastContext::Assignment)? {
-        return Err(mismatch(format!("Actual return type is {}.", b.type_name(TypeId::of(actual)))));
-    }
-    Ok(())
-}
-
-/// `RETURN expr` / `AS RETURN expr`: bind in a scope of the named input parameters, coerce to the
-/// return type, and keep the canonical deparsed text.
-fn sql_return_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], e: &Expr, ret: Oid) -> Result<StoredExpr> {
-    let cols: Vec<(String, TypeId)> = specs
-        .iter()
-        .filter(|p| p.is_input() && !p.name.is_empty())
-        .map(|p| (p.name.clone(), TypeId::of(p.type_oid)))
-        .collect();
-    table_expr_scope(b, fname, &cols)?;
-    // The parameters are the scope's columns (attnum = 1-based position), so the stored text names them
-    // by their declared names (PG `deparse` of the body shows parameter names).
-    let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
-    let column_names = move |attnum: i16| -> Option<String> {
-        let idx = usize::try_from(attnum).ok()?.checked_sub(1)?;
-        names.get(idx).cloned()
-    };
-    let r = bind_ddl_expr(b, e, ExprCtx::check(), Some(TypeId::of(ret)), None, &mut Vec::new(), &column_names)
-        .map(|(_, stored)| stored);
-    b.scopes.pop();
-    r
-}
-
-/// `COST`, `ROWS` and `[NOT] LEAKPROOF` of a CREATE FUNCTION, carried by the parser as marker `SET`
-/// parameters (`parser::FN_ATTR_COST` and friends).
-#[derive(Default)]
-struct FnAttrs {
-    cost: Option<f32>,
-    rows: Option<f32>,
-    leakproof: Option<bool>,
-}
-
-/// Split the attribute markers off `items`: returns the genuine `SET` parameters and the attributes.
-/// A repeated attribute is 42601 `conflicting or redundant options`.
-fn take_attr_markers(items: &[FunctionDefinitionSetParam]) -> Result<(Vec<FunctionDefinitionSetParam>, FnAttrs)> {
-    let mut rest = Vec::with_capacity(items.len());
-    let mut attrs = FnAttrs::default();
-    for item in items {
-        let marker = match item.name.0.as_slice() {
-            [ObjectNamePart::Identifier(id)] => Some(id.value.as_str()),
-            _ => None,
-        };
-        let number = match &item.value {
-            FunctionSetValue::Values(vals) => match vals.as_slice() {
-                [Expr::Value(vs)] => match &vs.value {
-                    Value::Number(n, _) => n.parse::<f64>().ok(),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
-        let conflict = || PgError::new(SqlState::SYNTAX_ERROR, "conflicting or redundant options");
-        match (marker, number) {
-            (Some(crate::parser::FN_ATTR_COST), Some(n)) => {
-                if attrs.cost.replace(n as f32).is_some() {
-                    return Err(conflict());
-                }
-            }
-            (Some(crate::parser::FN_ATTR_ROWS), Some(n)) => {
-                if attrs.rows.replace(n as f32).is_some() {
-                    return Err(conflict());
-                }
-            }
-            (Some(crate::parser::FN_ATTR_LEAKPROOF), Some(n)) => {
-                if attrs.leakproof.replace(n != 0.0).is_some() {
-                    return Err(conflict());
-                }
-            }
-            _ => rest.push(item.clone()),
-        }
-    }
-    Ok((rest, attrs))
-}
-
-/// `SET name = value, ...` -> `name=value` (`proconfig`).
-fn set_config(b: &mut Binder<'_>, items: &[FunctionDefinitionSetParam]) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let mut segs: Vec<String> = Vec::new();
-        for part in item.name.0.iter() {
-            match part {
-                ObjectNamePart::Identifier(id) => segs.push(b.ident(id)),
-                ObjectNamePart::Function(_) => return Err(unsupported("function syntax in a SET name")),
-            }
-        }
-        let name = segs.join(".");
-        // PG `GUC_NO_RESET` parameters (guc.c set_config_option, GUC_ACTION_SAVE): a function cannot SET them.
-        if matches!(name.to_ascii_lowercase().as_str(), "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("parameter \"{}\" cannot be set locally in functions", name.to_ascii_lowercase()),
-            ));
-        }
-        let value = match &item.value {
-            FunctionSetValue::Values(vals) => set_values_text(vals)?,
-            FunctionSetValue::Default => return Err(unsupported("SET ... = DEFAULT in CREATE FUNCTION")),
-            FunctionSetValue::FromCurrent => return Err(unsupported("SET ... FROM CURRENT in CREATE FUNCTION")),
-        };
-        out.push(format!("{name}={value}"));
-    }
-    Ok(out)
-}
-
-fn set_values_text(vals: &[Expr]) -> Result<String> {
-    let mut parts: Vec<String> = Vec::with_capacity(vals.len());
-    for v in vals {
-        let s = match v {
-            Expr::Identifier(id) => id.value.clone(),
-            Expr::Value(vs) => match &vs.value {
-                Value::SingleQuotedString(s) => s.clone(),
-                Value::DollarQuotedString(d) => d.value.clone(),
-                Value::Number(n, _) => n.to_string(),
-                Value::Boolean(t) => t.to_string(),
-                _ => return Err(unsupported("this SET value in CREATE FUNCTION")),
-            },
-            _ => return Err(unsupported("this SET value in CREATE FUNCTION")),
-        };
-        parts.push(s);
-    }
-    Ok(parts.join(", "))
-}
-
-/// PG `ProcedureCreate` checks for `CREATE OR REPLACE` of an existing routine with the same identity.
-#[allow(clippy::too_many_arguments)]
-fn check_replace(
-    env: &CatalogEnv,
-    old: &Function,
-    kind: FuncKind,
-    ret: Oid,
-    retset: bool,
-    specs: &[ParamSpec<'_>],
-    in_types: &[Oid],
-    n_defaults: usize,
-    name: &str,
-    is_procedure: bool,
-) -> Result<()> {
-    if old.kind != kind {
-        let detail = match old.kind {
-            FuncKind::Aggregate => format!("\"{name}\" is an aggregate function."),
-            FuncKind::Procedure => format!("\"{name}\" is a procedure."),
-            FuncKind::Window => format!("\"{name}\" is a window function."),
-            FuncKind::Function => format!("\"{name}\" is a function."),
-        };
-        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
-    }
-    let drop_word = if is_procedure { "PROCEDURE" } else { "FUNCTION" };
-    let sig = signature_string(env, name, in_types)?;
-    let hint = format!("Use DROP {drop_word} {sig} first.");
-    if old.ret != ret || old.retset != retset {
-        return Err(invalid_fn_def("cannot change return type of existing function").with_hint(hint));
-    }
-    let old_in: Vec<&FuncArg> = old
-        .args
-        .iter()
-        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
-        .collect();
-    for (o, n) in old_in.iter().zip(specs.iter().filter(|p| p.is_input())) {
-        if !o.name.is_empty() && o.name != n.name {
-            return Err(invalid_fn_def(format!("cannot change name of input parameter \"{}\"", o.name))
-                .with_hint(hint));
-        }
-    }
-    if old.n_defaults() as usize > n_defaults {
-        return Err(invalid_fn_def("cannot remove parameter defaults from existing function").with_hint(hint));
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------- CREATE FUNCTION
-
-fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundStatement> {
-    if cf.temporary {
-        return Err(unsupported("CREATE TEMPORARY FUNCTION"));
-    }
-    if cf.if_not_exists {
-        return Err(unsupported("CREATE FUNCTION IF NOT EXISTS"));
-    }
-    if cf.or_alter {
-        return Err(unsupported("CREATE OR ALTER FUNCTION"));
-    }
-    if cf.using.is_some() {
-        return Err(unsupported("CREATE FUNCTION ... USING"));
-    }
-    if cf.options.is_some() {
-        return Err(unsupported("CREATE FUNCTION ... OPTIONS"));
-    }
-    if cf.remote_connection.is_some() {
-        return Err(unsupported("CREATE FUNCTION ... REMOTE WITH CONNECTION"));
-    }
-    if cf.determinism_specifier.is_some() {
-        return Err(unsupported("DETERMINISTIC / NOT DETERMINISTIC"));
-    }
-    // CREATE PROCEDURE (`CREATE_PROCEDURE_KEY`) takes the function grammar without RETURNS (PG gram.y
-    // `CreateProcedureStmt`); its result is VOID, or RECORD with OUT parameters.
-    let is_procedure = b.scratch.contains_key(CREATE_PROCEDURE_KEY);
-    if is_procedure && cf.return_type.is_some() {
-        return Err(syntax_error_near("RETURNS", None));
-    }
-    let env: &CatalogEnv = b.env;
-    let qn = b.qual(&cf.name)?;
-
-    // Parameters (types resolved; the list checks run once all are known).
-    let mut specs: Vec<ParamSpec<'_>> = Vec::new();
-    for a in cf.args.as_deref().unwrap_or(&[]) {
-        specs.push(operate_arg_spec(b, a)?);
-    }
-    let required = check_param_list(&specs, is_procedure, &|oid: Oid| is_array_type(env, oid))?;
-
-    // LANGUAGE (RETURN bodies default to SQL).
-    let inline_body = matches!(
-        cf.function_body,
-        Some(CreateFunctionBody::Return(_)) | Some(CreateFunctionBody::AsReturnExpr(_))
-    );
-    if is_procedure && inline_body {
-        return Err(syntax_error_near("RETURN", None));
-    }
-    let lang_name = match &cf.language {
-        Some(id) => b.ident(id),
-        None if inline_body => "sql".to_string(),
-        None => return Err(invalid_fn_def("no language specified")),
-    };
-    let lang = resolve_language(&lang_name)?;
-
-    // Result type: RETURNS, else the OUT parameters' type.
-    let declared_ret: Option<(Oid, bool)> = match &cf.return_type {
-        None => None,
-        Some(FunctionReturnType::DataType(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, false)),
-        Some(FunctionReturnType::SetOf(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, true)),
-    };
-    let (ret, retset) = match (required, declared_ret) {
-        (Some(req), Some((r, set))) => {
-            if r != req {
-                return Err(invalid_fn_def(format!(
-                    "function result type must be {} because of OUT parameters",
-                    b.type_name(TypeId::of(req))
-                )));
-            }
-            (r, set)
-        }
-        (Some(req), None) => (req, false),
-        (None, Some((r, set))) => (r, set),
-        (None, None) if is_procedure => (oids::VOID, false),
-        (None, None) => return Err(invalid_fn_def("function result type must be specified")),
-    };
-
-    // Body. A SQL-language `AS` body is validated after the name/replace checks (PG runs the validator
-    // after `ProcedureCreate`), so a duplicate function still reports 42723 first.
-    let mut sql_check: Option<(&Expr, String)> = None;
-    let (body, sql_body) = match &cf.function_body {
-        None => return Err(invalid_fn_def("no function body specified")),
-        Some(CreateFunctionBody::AsBeforeOptions { body: e, link_symbol }) => {
-            let text = as_string_body(b, e, link_symbol.is_some(), lang)?;
-            sql_check = Some((e, text.clone()));
-            (text, None)
-        }
-        Some(CreateFunctionBody::AsAfterOptions(e)) => {
-            let text = as_string_body(b, e, false, lang)?;
-            sql_check = Some((e, text.clone()));
-            (text, None)
-        }
-        Some(CreateFunctionBody::Return(e)) | Some(CreateFunctionBody::AsReturnExpr(e)) => {
-            if lang.oid != LANG_SQL {
-                return Err(invalid_fn_def("inline SQL function body only valid for language SQL"));
-            }
-            let stored = sql_return_body(b, &qn.name, &specs, e, ret)?;
-            (String::new(), Some(stored))
-        }
-        Some(CreateFunctionBody::AsBeginEnd(_)) => {
-            return Err(PgError::unimplemented("SQL-37", "BEGIN ... END function bodies (ddl_function)"));
-        }
-        Some(CreateFunctionBody::AsReturnSelect(_)) => {
-            return Err(PgError::unimplemented("SQL-37", "AS RETURN (SELECT ...) function bodies (ddl_function)"));
-        }
-    };
-
-    // Attributes (compute_function_attributes). A procedure takes none of the volatility, null-input or
-    // parallel attributes (PG `compute_common_attribute`).
-    let (set_params, attrs) = take_attr_markers(&cf.set_params)?;
-    if is_procedure
-        && (cf.behavior.is_some()
-            || cf.called_on_null.is_some()
-            || cf.parallel.is_some()
-            || attrs.cost.is_some()
-            || attrs.rows.is_some()
-            || attrs.leakproof.is_some())
-    {
-        return Err(invalid_fn_def("invalid attribute in procedure definition"));
-    }
-    if attrs.cost.is_some_and(|c| c <= 0.0) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "COST must be positive"));
-    }
-    if attrs.rows.is_some_and(|r| r <= 0.0) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
-    }
-    if attrs.leakproof == Some(true) {
-        return Err(PgError::unimplemented("SQL-37", "CREATE FUNCTION ... LEAKPROOF"));
-    }
-    let volatility = match cf.behavior {
-        None | Some(FunctionBehavior::Volatile) => FuncVolatility::Volatile,
-        Some(FunctionBehavior::Immutable) => FuncVolatility::Immutable,
-        Some(FunctionBehavior::Stable) => FuncVolatility::Stable,
-    };
-    let strict = matches!(
-        cf.called_on_null,
-        Some(FunctionCalledOnNull::Strict) | Some(FunctionCalledOnNull::ReturnsNullOnNullInput)
-    );
-    let parallel = match cf.parallel {
-        None | Some(FunctionParallel::Unsafe) => b'u',
-        Some(FunctionParallel::Restricted) => b'r',
-        Some(FunctionParallel::Safe) => b's',
-    };
-    // SECURITY INVOKER is the default (security_definer = false).
-    let security_definer = matches!(cf.security, Some(FunctionSecurity::Definer));
-    let config = set_config(b, &set_params)?;
-    // PG ProcedureCreate inputs (functioncmds.c `CreateFunction`): ROWS needs a set-returning function.
-    if attrs.rows.is_some() && !retset {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "ROWS is not applicable when function does not return a set",
-        ));
-    }
-    let rows = match attrs.rows {
-        Some(r) => r,
-        None if retset => 1000.0f32,
-        None => 0.0f32,
-    };
-    let cost = attrs.cost.unwrap_or(100.0f32);
-
-    // Parameter defaults and the catalog argument list.
-    let mut args: Vec<FuncArg> = Vec::with_capacity(specs.len());
-    for p in specs.iter() {
-        let default = match p.default {
-            Some(e) => {
-                let pos = b.pos(e);
-                Some(bind_create_default(b, e, p.type_oid, pos)?)
-            }
-            None => None,
-        };
-        args.push(FuncArg { name: p.name.clone(), type_oid: p.type_oid, mode: p.mode, default });
-    }
-
-    // Identity: (namespace, name, IN argument types).
-    let ns = env.creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
-    let kind = if is_procedure { FuncKind::Procedure } else { FuncKind::Function };
-    let in_types: Vec<Oid> = specs.iter().filter(|p| p.is_input()).map(|p| p.type_oid).collect();
-    let n_defaults = specs.iter().filter(|p| p.default.is_some()).count();
-    // PG ProcedureCreate: a polymorphic result must be deducible from the inputs (before the duplicate check).
-    check_polymorphic_result(ret, &in_types)?;
-    let existing = env
-        .snapshot()
-        .functions_in_namespace(ns, &qn.name)
-        .into_iter()
-        .find(|f| f.in_arg_types() == in_types);
-    if let Some(old) = existing {
-        if !cf.or_replace {
-            return Err(PgError::new(
-                SqlState::DUPLICATE_FUNCTION,
-                format!("function \"{}\" already exists with same argument types", qn.name),
-            ));
-        }
-        check_replace(env, old, kind, ret, retset, &specs, &in_types, n_defaults, &qn.name, is_procedure)?;
-    }
-    // Language validators reject invalid trigger signatures before checking the body.
-    if lang.oid == LANG_SQL {
-        if ret == oids::TRIGGER {
-            return Err(invalid_fn_def("SQL functions cannot return type trigger"));
-        }
-        if ret == oids::EVENT_TRIGGER {
-            return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
-        }
-        check_sql_arg_types(b, &specs)?;
-    }
-    if lang.name == "plpgsql" && ret == oids::TRIGGER && !in_types.is_empty() {
-        return Err(invalid_fn_def("trigger functions cannot have declared arguments")
-            .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
-            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
-    }
-    if lang.name == "plpgsql" && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
-        return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
-            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
-    }
-    if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {
-        check_sql_body(b, &qn.name, &specs, e, text, lang, ret)?;
-        check_plpgsql_body(b, e, text, lang, &specs)?;
-    }
-
-    let function = Function {
-        oid: 0,
-        name: qn.name.clone(),
-        namespace: ns,
-        owner: env.current_user(),
-        kind,
-        language: lang.oid,
-        args,
-        ret,
-        retset,
-        volatility,
-        strict,
-        security_definer,
-        leakproof: false,
-        parallel,
-        cost,
-        rows,
-        body,
-        sql_body,
-        config,
-        acl: None,
-        depends_on: Vec::new(),
-    };
-    Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction { function, or_replace: cf.or_replace })))
-}
-
-fn operate_arg_spec<'a>(b: &mut Binder<'_>, a: &'a OperateFunctionArg) -> Result<ParamSpec<'a>> {
-    // An unnamed CREATE PROCEDURE parameter carries the parser's marker name (`parser::UNNAMED_PARAM_MARKER`).
-    let name = match &a.name {
-        Some(id) if id.value != UNNAMED_PARAM_MARKER => b.ident(id),
-        _ => String::new(),
-    };
-    let type_oid = arg_type(b, &a.data_type)?;
-    Ok(ParamSpec { name, mode: map_mode(a.mode.as_ref()), type_oid, pos: None, default: a.default_expr.as_ref() })
-}
-
-// ---------------------------------------------------------------- CREATE PROCEDURE
-
-/// CREATE PROCEDURE: the parameter list and language are validated. The body is not bound: the
-/// sqlparser AST carries `ConditionalStatements` (MsSql-style statements), not the dollar-quoted text
-/// PostgreSQL stores in `prosrc`, so a procedure body cannot be recorded faithfully yet.
-fn create_procedure(
-    b: &mut Binder<'_>,
-    or_alter: bool,
-    name: &ObjectName,
-    params: Option<&[ProcedureParam]>,
-    language: Option<&Ident>,
-) -> Result<BoundStatement> {
-    if or_alter {
-        return Err(unsupported("CREATE OR ALTER PROCEDURE"));
-    }
-    let env: &CatalogEnv = b.env;
-    let _ = b.qual(name)?;
-    let mut specs: Vec<ParamSpec<'_>> = Vec::new();
-    for p in params.unwrap_or(&[]) {
-        // An unnamed parameter carries the parser's marker name (`parser::UNNAMED_PARAM_MARKER`).
-        let pname = if p.name.value == UNNAMED_PARAM_MARKER { String::new() } else { b.ident(&p.name) };
-        let type_oid = arg_type(b, &p.data_type)?;
-        let pos = b.pos_span(p.name.span);
-        specs.push(ParamSpec {
-            name: pname,
-            mode: map_mode(p.mode.as_ref()),
-            type_oid,
-            pos,
-            default: p.default.as_ref(),
-        });
-    }
-    check_param_list(&specs, true, &|oid: Oid| is_array_type(env, oid))?;
-    let lang_name = match language {
-        Some(id) => b.ident(id),
-        None => return Err(invalid_fn_def("no language specified")),
-    };
-    resolve_language(&lang_name)?;
-    Err(PgError::unimplemented(
-        "SQL-37",
-        "CREATE PROCEDURE body: sqlparser keeps ConditionalStatements, not the procedure body text",
-    ))
 }
 
 // ---------------------------------------------------------------- CALL
@@ -2177,90 +1311,6 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::Ident as SqlIdent;
-
-    fn spec<'a>(name: &str, mode: ArgMode, ty: Oid, default: Option<&'a Expr>) -> ParamSpec<'a> {
-        ParamSpec { name: name.to_string(), mode, type_oid: ty, pos: None, default }
-    }
-
-    fn no_arrays(_: Oid) -> bool {
-        false
-    }
-
-    fn marker() -> Expr {
-        Expr::Identifier(SqlIdent::new("d"))
-    }
-
-    #[test]
-    fn single_out_sets_required_type() {
-        let r = check_param_list(&[spec("x", ArgMode::Out, oids::INT4, None)], false, &no_arrays);
-        assert_eq!(r.unwrap(), Some(oids::INT4));
-    }
-
-    #[test]
-    fn several_outs_require_record() {
-        let ps = [spec("x", ArgMode::Out, oids::INT4, None), spec("y", ArgMode::Out, oids::TEXT, None)];
-        assert_eq!(check_param_list(&ps, false, &no_arrays).unwrap(), Some(oids::RECORD));
-    }
-
-    #[test]
-    fn no_out_gives_no_required_type() {
-        let ps = [spec("a", ArgMode::In, oids::INT4, None)];
-        assert_eq!(check_param_list(&ps, false, &no_arrays).unwrap(), None);
-    }
-
-    #[test]
-    fn procedure_out_always_record() {
-        let ps = [spec("x", ArgMode::Out, oids::INT4, None)];
-        assert_eq!(check_param_list(&ps, true, &no_arrays).unwrap(), Some(oids::RECORD));
-    }
-
-    #[test]
-    fn duplicate_parameter_name_is_42p13() {
-        let ps = [spec("a", ArgMode::In, oids::INT4, None), spec("a", ArgMode::In, oids::INT4, None)];
-        let e = check_param_list(&ps, false, &no_arrays).unwrap_err();
-        assert_eq!(e.sqlstate.code(), "42P13");
-        assert_eq!(e.message, "parameter name \"a\" used more than once");
-    }
-
-    #[test]
-    fn input_after_default_needs_default() {
-        let d = marker();
-        let ps = [spec("a", ArgMode::In, oids::INT4, Some(&d)), spec("b", ArgMode::In, oids::INT4, None)];
-        let e = check_param_list(&ps, false, &no_arrays).unwrap_err();
-        assert_eq!(e.message, "input parameters after one with a default value must also have defaults");
-    }
-
-    #[test]
-    fn out_parameter_cannot_have_default() {
-        let d = marker();
-        let ps = [spec("x", ArgMode::Out, oids::INT4, Some(&d))];
-        let e = check_param_list(&ps, false, &no_arrays).unwrap_err();
-        assert_eq!(e.message, "only input parameters can have default values");
-    }
-
-    #[test]
-    fn procedure_out_after_default_rejected() {
-        let d = marker();
-        let ps = [spec("a", ArgMode::In, oids::INT4, Some(&d)), spec("b", ArgMode::Out, oids::INT4, None)];
-        let e = check_param_list(&ps, true, &no_arrays).unwrap_err();
-        assert_eq!(e.message, "procedure OUT parameters cannot appear after one with a default value");
-    }
-
-    #[test]
-    fn variadic_must_be_last_input() {
-        let ps = [spec("v", ArgMode::Variadic, oids::INT4_ARRAY, None), spec("a", ArgMode::In, oids::INT4, None)];
-        let arr = |oid: Oid| oid == oids::INT4_ARRAY;
-        let e = check_param_list(&ps, false, &arr).unwrap_err();
-        assert_eq!(e.message, "VARIADIC parameter must be the last input parameter");
-    }
-
-    #[test]
-    fn variadic_must_be_array() {
-        let ps = [spec("v", ArgMode::Variadic, oids::INT4, None)];
-        let e = check_param_list(&ps, false, &no_arrays).unwrap_err();
-        assert_eq!(e.message, "VARIADIC parameter must be an array");
-    }
 
     #[test]
     fn plpgsql_statement_and_return_syntax() {
@@ -2313,13 +1363,6 @@ mod tests {
         ] {
             assert_eq!(plpgsql_not_null_without_default(ok), None, "{ok}");
         }
-    }
-
-    #[test]
-    fn mode_mapping_defaults_to_in() {
-        assert_eq!(map_mode(None), ArgMode::In);
-        assert_eq!(map_mode(Some(&SqlArgMode::Out)), ArgMode::Out);
-        assert_eq!(map_mode(Some(&SqlArgMode::InOut)), ArgMode::InOut);
     }
 
     #[test]
@@ -2451,18 +1494,5 @@ mod tests {
         ] {
             assert_eq!(plpgsql_nested_end_label(ok).map(|(i, _)| i), None, "{ok}");
         }
-    }
-
-    #[test]
-    fn language_lookup() {
-        let sql = find_language("sql").unwrap();
-        assert_eq!(sql.oid, LANG_SQL);
-        assert_eq!(sql.inline_handler, 0);
-        let plpgsql = find_language("plpgsql").unwrap();
-        assert_ne!(plpgsql.inline_handler, 0);
-        let e = find_language("nosuch").unwrap_err();
-        assert_eq!(e.sqlstate.code(), "42704");
-        assert_eq!(e.message, "language \"nosuch\" does not exist");
-        assert!(resolve_language("c").is_err());
     }
 }

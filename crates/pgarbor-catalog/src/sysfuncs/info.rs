@@ -118,7 +118,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_functiondef" => func_text(args, |o| deparse::functiondef(env, o)),
         "pg_get_function_sqlbody" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(opt_text(env.snapshot().function(oid).and_then(|f| f.sql_body.as_ref()).map(|b| b.sql.clone())))
+            let body = env.snapshot().function(oid).and_then(|f| f.sql_body.as_ref().map(|b| (f, b)));
+            Ok(opt_text(body.map(|(f, b)| deparse::routine_body_display(f, &b.sql)).transpose()?))
         }
         "pg_get_function_arg_default" => {
             let (Some(oid), Some(nth)) = (arg_oid(args, 0), arg_int(args, 1)) else { return Ok(Datum::Null) };

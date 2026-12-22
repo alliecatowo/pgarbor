@@ -63,6 +63,7 @@ pub mod fk;
 pub mod index_key;
 pub mod large_object;
 pub mod index_maint;
+mod internal_fn;
 pub mod index_method;
 pub mod memtxn;
 pub mod modify;

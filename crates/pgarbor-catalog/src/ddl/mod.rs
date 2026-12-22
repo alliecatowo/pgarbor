@@ -57,6 +57,7 @@ pub mod ext_spec;
 pub mod function;
 pub mod grant;
 pub mod index;
+mod partition_index;
 pub mod inherit;
 pub mod partitioned;
 pub mod policy;

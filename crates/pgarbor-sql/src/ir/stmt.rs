@@ -177,7 +177,24 @@ pub struct Arbiter {
     pub any_unique: bool,
     /// `ON CONFLICT (cols) WHERE pred` partial-index predicate (over the target columns).
     pub index_predicate: Option<BoundExpr>,
+    /// The clause as written, for printing a stored definition.
+    pub spec: ArbiterSpec,
 }
+
+/// What was written after `ON CONFLICT` (amendment pgarbor-sql-routine-statements).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArbiterSpec {
+    /// No target.
+    Any,
+    /// `ON CONSTRAINT name`.
+    Constraint(String),
+    /// `(elements) [WHERE predicate]`, over the target's columns, in written order.
+    Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr> },
+}
+
+/// Range-table alias of a query source inside the projection that converts its columns to the types of the
+/// INSERT target.
+pub const COERCED_SOURCE_ALIAS: &str = "*SELECT*";
 
 /// The `DO NOTHING` / `DO UPDATE` action.
 // CONTRACT
@@ -536,7 +553,10 @@ pub enum AlterAction {
     /// `validate_domain_constraint(domain, name)`.
     ValidateDomainConstraint { domain: Oid, name: String },
     /// `alter_function_attrs(func, &changes)`.
-    FunctionAttrs { func: Oid, changes: FunctionChanges },
+    /// `config` holds the SET / RESET clauses; the executor adds their result to `changes`.
+    FunctionAttrs { func: Oid, changes: FunctionChanges, config: Vec<ConfigChange> },
+    /// `function_depends_on_extension(func, extension, remove)`: `[NO] DEPENDS ON EXTENSION`.
+    FunctionExtension { func: Oid, extension: Oid, remove: bool },
     /// `rename_function(func, new_name, rewriter)`.
     RenameFunction { func: Oid, new_name: String },
     /// `set_function_schema(func, new_schema, rewriter)`.
@@ -600,7 +620,8 @@ impl AlterAction {
             AlterAction::FunctionAttrs { .. }
             | AlterAction::RenameFunction { .. }
             | AlterAction::SetFunctionSchema { .. }
-            | AlterAction::FunctionOwner { .. } => "ALTER FUNCTION",
+            | AlterAction::FunctionOwner { .. }
+            | AlterAction::FunctionExtension { .. } => "ALTER FUNCTION",
             AlterAction::Role { .. } | AlterAction::RenameRole { .. } | AlterAction::RoleConfig { .. } => "ALTER ROLE",
             AlterAction::RenameDatabase { .. }
             | AlterAction::DatabaseOwner { .. }
@@ -612,13 +633,27 @@ impl AlterAction {
     }
 }
 
-/// CREATE FUNCTION / PROCEDURE (definition stored, execution later).
+/// CREATE FUNCTION / PROCEDURE.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateFunction {
-    /// `oid` is 0; the catalog allocates it.
+    /// `oid` is 0; the catalog allocates it. `config` is empty: the executor fills it from `config` below.
     pub function: Function,
     pub or_replace: bool,
+    /// `SET` clauses in written order (amendment pgarbor-sql-routine-statements).
+    pub config: Vec<ConfigChange>,
+}
+
+/// One `SET` / `RESET` clause of a routine. Applying it needs the session settings (current values,
+/// canonical names, validation), so the executor turns the list into `proconfig` entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    /// The items of the value list, not yet joined.
+    Set { name: String, values: Vec<String> },
+    FromCurrent { name: String },
+    /// `RESET name` / `SET name TO DEFAULT`: drops an earlier entry.
+    Reset { name: String },
+    ResetAll,
 }
 
 /// DROP [IF EXISTS] kind names [CASCADE|RESTRICT] (`DropKind::Role` included).

@@ -214,6 +214,13 @@ struct FkParams<'a> {
     delete_set_columns: &'a [String],
 }
 
+fn reject_partitioned(rel: &Relation) -> Result<()> {
+    if rel.kind == RelKind::PartitionedTable {
+        return Err(PgError::unimplemented("CAT-12", "constraints on a partitioned table"));
+    }
+    Ok(())
+}
+
 impl<'a> CatalogTxn<'a> {
     // ------------------------------------------------------------------ private helpers
 
@@ -230,10 +237,7 @@ impl<'a> CatalogTxn<'a> {
     fn con_check_target(&mut self, table: Oid, action: &str) -> Result<Relation> {
         let rel = self.con_rel(table)?;
         self.require_owner(&ObjectAddress::relation(table))?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::unimplemented("CAT-12", "constraints on a partitioned table"));
-        }
-        if rel.kind != RelKind::Table {
+        if rel.kind != RelKind::Table && rel.kind != RelKind::PartitionedTable {
             return Err(errors::alter_action_not_supported(action, &rel.name, kind_plural(rel.kind)));
         }
         if rel.is_virtual() {
@@ -458,8 +462,13 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Constraint(con))?;
         self.con_record_index_created(index);
         self.record_created(ObjectAddress::constraint(coid));
+        // While CREATE TABLE runs, the partition key is stored (and checked) later.
         if !creating {
-            self.follow_up(FollowUp::BuildIndex { index, table });
+            if rel.kind == RelKind::PartitionedTable {
+                self.propagate_index(index)?;
+            } else {
+                self.follow_up(FollowUp::BuildIndex { index, table });
+            }
         }
         created.push(coid);
         Ok(created)
@@ -860,7 +869,10 @@ impl<'a> CatalogTxn<'a> {
     /// (PK: the NOT NULL constraints it created, then the PK constraint).
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
-        self.con_check_target(table, "ADD CONSTRAINT")?;
+        let rel = self.con_check_target(table, "ADD CONSTRAINT")?;
+        if !matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. }) {
+            reject_partitioned(&rel)?;
+        }
         self.con_add(table, spec, false)
     }
 
@@ -966,12 +978,16 @@ impl<'a> CatalogTxn<'a> {
     pub fn drop_constraint(&mut self, table: Oid, name: &str, behavior: DropBehavior, missing_ok: bool) -> Result<bool> {
         let rel = self.con_check_target(table, "DROP CONSTRAINT")?;
         let Some(con) = self.con_find(table, name) else {
+            reject_partitioned(&rel)?;
             if missing_ok {
                 self.notice(errors::constraint_does_not_exist_skipping(name, &rel.name));
                 return Ok(false);
             }
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
+        if !matches!(con.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+            reject_partitioned(&rel)?;
+        }
 
         if con.kind == ConstraintKind::NotNull {
             if let Some(&attnum) = con.columns.first() {
@@ -1005,6 +1021,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_constraint(&mut self, table: Oid, old_name: &str, new_name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "RENAME CONSTRAINT")?;
+        reject_partitioned(&rel)?;
         let Some(con) = self.con_find(table, old_name) else {
             return Err(PgError::new(
                 SqlState::UNDEFINED_OBJECT,
@@ -1045,6 +1062,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
+        reject_partitioned(&rel)?;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1085,6 +1103,7 @@ impl<'a> CatalogTxn<'a> {
         enforced: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
+        reject_partitioned(&rel)?;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1504,6 +1523,7 @@ mod tests {
             constraint: None,
             options: Vec::new(),
             persistence: Persistence::Permanent,
+            parent: 0,
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

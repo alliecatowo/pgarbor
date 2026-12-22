@@ -54,8 +54,10 @@ pub use pgarbor_sql::ir::CopyDirection;
 pub use simple_query::copy_in_multi_statement;
 pub use guc::{GucScope, GucSource, GucTable};
 pub use session::Session;
+pub use pgarbor_branches::DiffBase;
+pub use pgarbor_catalog::diff::{render_diff, ChangeKind, SchemaChange};
 pub use types::{
-    BranchInfo, CancelToken, ColumnInfo, Datum, EncodedRow, FormatCode, Notification, OpenOptions, Oid, PgError, PortalOutput,
+    BranchDiff, BranchInfo, CancelToken, ColumnInfo, Datum, EncodedRow, FormatCode, Notification, OpenOptions, Oid, PgError, PortalOutput,
     PortalStatus, Result, RoleAuth, SessionOptions, Severity, SimpleQueryOutput, SqlState, StatementDescription,
     StatementOutput, StatementResult, SyncMode, TxnStatus, TypeId, VerifyLevel,
 };

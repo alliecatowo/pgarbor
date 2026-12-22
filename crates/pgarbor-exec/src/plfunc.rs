@@ -141,7 +141,8 @@ pub(crate) fn call_checked_function(
         let out = match f.language {
             LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
             LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
-            LANG_INTERNAL | LANG_C => Err(PgError::unimplemented("EXE-06", "internal language functions")),
+            LANG_INTERNAL => crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set),
+            LANG_C => Err(PgError::unimplemented("EXE-06", "C language functions")),
             _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
         };
         cx.stmt.view = caller_view;
@@ -413,10 +414,11 @@ pub fn call_sql_function(
     result_type: TypeId,
     want_set: bool,
 ) -> Result<CallOutput> {
-    if f.sql_body.is_some() && f.body.trim().is_empty() {
-        return Err(PgError::unimplemented("EXE-06", "SQL-standard function bodies (BEGIN ATOMIC / RETURN)"));
+    let stmts = match &f.sql_body {
+        Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
+        None => spi::parse(&f.body),
     }
-    let stmts = spi::parse(&f.body).map_err(|e| sql_fn_context(e, f, 0, None))?;
+    .map_err(|e| sql_fn_context(e, f, 0, None))?;
     let inline = inlinable(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });

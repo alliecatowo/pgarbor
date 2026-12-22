@@ -40,7 +40,7 @@
 //!    For a query source the check applies to the column list (columns named in the list that are
 //!    GENERATED ALWAYS identity or generated: same 428C9 error unless overriding).
 //! 5. `ON CONFLICT`: `on_conflict::bind_on_conflict` (needs the target and column list).
-//! 6. `RETURNING`: `update_delete::bind_returning` (columns of the target, plus `excluded` is NOT visible).
+//! 6. `RETURNING`: `returning::bind_returning` (columns of the target, plus `excluded` is NOT visible).
 //! 7. Pop the scope; result `BoundStatement::Insert(Box<BoundInsert { target, range_table, ctes,
 //!    columns, source, overriding, on_conflict, returning }>)`. `WITH` on the INSERT (`ins.source`'s
 //!    own `with`, or the statement-level WITH in sqlparser's `Query` wrapping): `cte::bind_with` with
@@ -48,7 +48,7 @@
 //! Privileges: `access.insert_cols` = target columns written; `select` for ON CONFLICT/RETURNING refs.
 use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{Insert, ObjectName, ObjectNamePart, OnInsert, Query, SetExpr, TableObject, Values};
+use sqlparser::ast::{Insert, ObjectName, OnInsert, Query, SetExpr, TableObject, Values};
 
 use super::context::{BoundArg, Binder};
 use super::coerce;
@@ -57,6 +57,7 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::select::{self, QueryCtx};
 use super::setop;
 use super::target_table::{self, DmlKind};
+use super::insert_target::{self, InsertCol};
 use super::returning::bind_returning;
 use super::values::{self, InsertTargetCol};
 use crate::diag;
@@ -78,6 +79,9 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     let mut bound = bound?;
     let scope = scope.ok_or_else(|| PgError::internal("binder: INSERT scope missing"))?;
     bound.range_table = scope.range_table;
+    if b.storing_definition {
+        return Ok(BoundStatement::Insert(Box::new(bound)));
+    }
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Insert));
@@ -184,7 +188,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
     let (target, target_rt) = target_table::open_target_table(b, name, alias, DmlKind::Insert, true)?;
 
     // Explicit column list (attnum, position of the name), or None for the implicit list.
-    let explicit: Option<Vec<(i16, Option<u32>)>> = if ins.columns.is_empty() {
+    let explicit: Option<Vec<InsertCol>> = if ins.columns.is_empty() {
         None
     } else {
         Some(resolve_column_list(b, &ins.columns, &target)?)
@@ -200,9 +204,9 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
             (InsertSource::DefaultValues, Vec::new())
         }
         Some(query) => {
-            let cols: Vec<(i16, Option<u32>)> = match &explicit {
+            let cols: Vec<InsertCol> = match &explicit {
                 Some(list) => list.clone(),
-                None => implicit_column_list(&target).into_iter().map(|a| (a, None)).collect(),
+                None => implicit_column_list(&target).into_iter().map(InsertCol::whole).collect(),
             };
             bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding)?
         }
@@ -245,29 +249,20 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
     })
 }
 
-/// Explicit INSERT column list (PG `checkInsertTargets`): each name must be a live column (42703),
-/// no duplicates (42701), and no subscript/field forms (0A000).
-pub(super) fn resolve_column_list(b: &mut Binder, names: &[ObjectName], target: &TargetTable) -> Result<Vec<(i16, Option<u32>)>> {
-    let mut out: Vec<(i16, Option<u32>)> = Vec::with_capacity(names.len());
+/// Explicit INSERT column list (PG `checkInsertTargets`): each entry names a live column (42703). A
+/// whole column may be named once and not together with a part of it (42701); parts of one column may
+/// repeat. An entry with subscripts or fields is bound by `insert_target`.
+pub(super) fn resolve_column_list(b: &mut Binder, names: &[ObjectName], target: &TargetTable) -> Result<Vec<InsertCol>> {
+    let mut out: Vec<InsertCol> = Vec::with_capacity(names.len());
     for obj in names {
-        let pos = b.pos(obj);
-        let name: String = match obj.0.as_slice() {
-            [ObjectNamePart::Identifier(id)] if id.value != crate::parser::SUBSCRIPT_TARGET_MARKER => b.ident(id),
-            _ => {
-                return Err(diag::unsupported_construct(
-                    "assignment to a field or subscript of a column in INSERT",
-                    pos,
-                ))
+        let entry = insert_target::bind_entry(b, target, obj)?;
+        if let Some(prev) = out.iter().find(|p| p.attnum == entry.attnum) {
+            if prev.path.is_empty() || entry.path.is_empty() {
+                let name = col_of(target, entry.attnum)?.name.clone();
+                return Err(diag::column_specified_twice(&name, entry.pos));
             }
-        };
-        let attnum = match target.live_columns().find(|c| c.name == name) {
-            Some(c) => c.attnum,
-            None => return Err(diag::column_of_relation_missing(&name, &target.name, pos)),
-        };
-        if out.iter().any(|(a, _)| *a == attnum) {
-            return Err(diag::column_specified_twice(&name, pos));
         }
-        out.push((attnum, pos));
+        out.push(entry);
     }
     Ok(out)
 }
@@ -288,7 +283,7 @@ fn bind_source(
     query: &Query,
     target: &TargetTable,
     target_rt: u32,
-    cols: &[(i16, Option<u32>)],
+    cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>)> {
@@ -325,45 +320,92 @@ fn bind_source(
     bind_query_source(b, query, target, target_rt, cols, explicit, overriding)
 }
 
-/// VALUES source: cells are assignment-coerced by `values::bind_values_body`; here the identity and
-/// generated rules are applied per cell.
+/// VALUES source: cells are assignment-coerced by `values::bind_values_body` (indirected entries with
+/// the part's type); here the identity and generated rules are applied per cell, and the cells of
+/// one target column fold into one value (`insert_target::fold`).
 fn bind_values_source(
     b: &mut Binder,
     vals: &Values,
     target: &TargetTable,
-    cols: &[(i16, Option<u32>)],
+    cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>)> {
     let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(cols.len());
-    let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
-    let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
-    let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
-    for &attnum in &attnums {
-        let col = col_of(target, attnum)?;
-        targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty });
+    let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
+    let attnums = insert_target::distinct_attnums(used);
+    let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(used.len());
+    for entry in used {
+        let col = col_of(target, entry.attnum)?;
+        targets.push(InsertTargetCol {
+            attnum: entry.attnum,
+            name: col.name.clone(),
+            ty: entry.value_ty(col.ty),
+            indirect: entry.indirect(),
+        });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(bound.rows.len());
     for row in bound.rows {
-        let mut out: Vec<BoundExpr> = Vec::with_capacity(row.len());
-        for (cell, &attnum) in row.into_iter().zip(attnums.iter()) {
-            out.push(bind_value_cell(target, attnum, cell, overriding)?);
+        let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
+        for (cell, entry) in row.into_iter().zip(used.iter()) {
+            cells.push(bind_entry_cell(target, entry, cell, overriding)?);
         }
-        rows.push(out);
+        rows.push(fold_cells(b, target, used, &attnums, &cells)?);
     }
     Ok((InsertSource::Values(rows), attnums))
 }
 
+/// One source cell of an entry. A whole column takes the usual identity and generated rules; a part
+/// of a column cannot be DEFAULT (PG `transformAssignedExpr`).
+fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, overriding: Option<Overriding>) -> Result<BoundExpr> {
+    if entry.path.is_empty() {
+        return bind_value_cell(target, entry.attnum, cell, overriding);
+    }
+    if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
+        return Err(insert_target::default_error(entry));
+    }
+    let bound = bind_value_cell(target, entry.attnum, cell, overriding)?;
+    if matches!(bound.kind, ExprKind::SetToDefault { .. }) {
+        return Err(PgError::unimplemented("SQL-28", "subscript or field assignment with OVERRIDING USER VALUE"));
+    }
+    Ok(bound)
+}
+
+/// The cells of one row, one per distinct target column: the indirected entries of a column fold into
+/// one value; a whole column keeps its cell.
+fn fold_cells(
+    b: &mut Binder,
+    target: &TargetTable,
+    used: &[InsertCol],
+    attnums: &[i16],
+    cells: &[BoundExpr],
+) -> Result<Vec<BoundExpr>> {
+    let mut out: Vec<BoundExpr> = Vec::with_capacity(attnums.len());
+    for &attnum in attnums {
+        let col = col_of(target, attnum)?;
+        let group: Vec<usize> = (0..used.len()).filter(|&i| used[i].attnum == attnum).collect();
+        if let [i] = group.as_slice() {
+            if used[*i].path.is_empty() {
+                out.push(cells[*i].clone());
+                continue;
+            }
+        }
+        let parts: Vec<(&InsertCol, BoundExpr)> = group.iter().map(|&i| (&used[i], cells[i].clone())).collect();
+        out.push(insert_target::fold(b, col, parts)?);
+    }
+    Ok(out)
+}
+
 /// Query source (`INSERT .. SELECT`, VALUES with extra clauses): the target is hidden from the
-/// sub-select; unknown literal outputs take the target column type; other type differences are
-/// bridged by a coercing projection.
+/// sub-select; unknown literal outputs take the entry's type; other type differences are bridged by
+/// a coercing projection, which also folds indirected entries into their columns.
 fn bind_query_source(
     b: &mut Binder,
     query: &Query,
     target: &TargetTable,
     target_rt: u32,
-    cols: &[(i16, Option<u32>)],
+    cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>)> {
@@ -378,17 +420,20 @@ fn bind_query_source(
         return Err(diag::insert_too_many_expressions(None));
     }
     if width < cols.len() && explicit {
-        return Err(diag::insert_too_many_columns(cols[width].1));
+        return Err(diag::insert_too_many_columns(cols[width].pos));
     }
-    let used: &[(i16, Option<u32>)] = &cols[..width];
-    let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
+    let used: &[InsertCol] = &cols[..width];
+    let attnums = insert_target::distinct_attnums(used);
     // Source positions of the output columns, for errors raised by the per-column coercions.
     let positions = setop::column_positions(b, &*query.body, width);
-    for &attnum in &attnums {
+    for entry in used {
         // Query rows cannot say DEFAULT: identity ALWAYS / generated columns are errors unless
         // overridden (with OVERRIDING USER VALUE the executor ignores the supplied value).
-        let col = col_of(target, attnum)?;
-        supplied_fate(col, overriding)?;
+        let col = col_of(target, entry.attnum)?;
+        let fate = supplied_fate(col, overriding)?;
+        if matches!(fate, SuppliedFate::UseDefault) && !entry.path.is_empty() {
+            return Err(PgError::unimplemented("SQL-28", "subscript or field assignment with OVERRIDING USER VALUE"));
+        }
     }
 
     {
@@ -399,14 +444,11 @@ fn bind_query_source(
                 if te.junk {
                     continue;
                 }
-                let attnum = match attnums.get(k) {
-                    Some(a) => *a,
-                    None => break,
-                };
+                let Some(entry) = used.get(k) else { break };
                 if te.expr.ty.oid == pgarbor_types::oids::UNKNOWN {
-                    let col = col_of(target, attnum)?;
+                    let col = col_of(target, entry.attnum)?;
                     let arg = BoundArg::new(te.expr.clone(), positions.get(k).copied().flatten());
-                    te.expr = coerce::coerce_assignment(b, &arg, &col.name, col.ty)?;
+                    te.expr = coerce::coerce_assignment(b, &arg, &col.name, entry.value_ty(col.ty))?;
                     if let Some(o) = output.get_mut(k) {
                         o.ty = te.expr.ty;
                     }
@@ -416,23 +458,27 @@ fn bind_query_source(
         }
     }
 
-    let mut needs_wrap = false;
-    for (i, &attnum) in attnums.iter().enumerate() {
-        let col = col_of(target, attnum)?;
+    let mut needs_wrap = used.iter().any(|e| !e.path.is_empty());
+    for (i, entry) in used.iter().enumerate() {
+        if !entry.path.is_empty() {
+            continue;
+        }
+        let col = col_of(target, entry.attnum)?;
         if q.output.get(i).map(|o| o.ty) != Some(col.ty) {
             needs_wrap = true;
         }
     }
-    let q = if needs_wrap { coercing_projection(b, q, target, &attnums, &positions)? } else { q };
+    let q = if needs_wrap { coercing_projection(b, q, target, used, &attnums, &positions)? } else { q };
     Ok((InsertSource::Query(Box::new(q)), attnums))
 }
 
-/// Wrap `inner` in `SELECT <col1 cast>, <col2 cast>, ... FROM (inner)` so that each output has its
-/// target column type (assignment casts). The wrapper's range entry is the only one.
+/// Projection over a query source with one output per target column (`attnums`). Each source output
+/// is coerced to its entry's type and the entries of one column fold into its value.
 fn coercing_projection(
     b: &mut Binder,
     inner: BoundQuery,
     target: &TargetTable,
+    used: &[InsertCol],
     attnums: &[i16],
     positions: &[Option<u32>],
 ) -> Result<BoundQuery> {
@@ -442,22 +488,35 @@ fn coercing_projection(
     }
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(attnums.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(attnums.len());
-    for (i, &attnum) in attnums.iter().enumerate() {
+    for &attnum in attnums {
         let col = col_of(target, attnum)?;
-        let src_out = inner.output.get(i).ok_or_else(|| PgError::internal("INSERT: projection width mismatch"))?;
-        let src = BoundExpr::column(0, 1, (i + 1) as i16, src_out.ty);
-        let expr = if src_out.ty == col.ty {
-            src
-        } else {
-            let pos = positions.get(i).copied().flatten();
-            coerce::coerce_assignment(b, &BoundArg::new(src, pos), &col.name, col.ty)?
-        };
-        output.push(OutputColumn { name: src_out.name.clone(), ty: expr.ty, origin: None });
-        target_list.push(TargetEntry { expr, name: src_out.name.clone(), junk: false, origin: None });
+        let group: Vec<usize> = (0..used.len()).filter(|&i| used[i].attnum == attnum).collect();
+        let mut parts: Vec<(&InsertCol, BoundExpr)> = Vec::with_capacity(group.len());
+        for &i in &group {
+            let entry = &used[i];
+            let src_out = inner.output.get(i).ok_or_else(|| PgError::internal("INSERT: projection width mismatch"))?;
+            let src = BoundExpr::column(0, 1, (i + 1) as i16, src_out.ty);
+            let value_ty = entry.value_ty(col.ty);
+            let expr = if src_out.ty == value_ty {
+                src
+            } else {
+                let arg = BoundArg::new(src, positions.get(i).copied().flatten());
+                match entry.indirect() {
+                    None => coerce::coerce_assignment(b, &arg, &col.name, col.ty)?,
+                    Some(kind) => insert_target::coerce_indirect(b, &arg, &col.name, value_ty, &kind)?,
+                }
+            };
+            parts.push((entry, expr));
+        }
+        let first = *group.first().ok_or_else(|| PgError::internal("INSERT: column without a source"))?;
+        let name = inner.output.get(first).ok_or_else(|| PgError::internal("INSERT: projection width mismatch"))?.name.clone();
+        let expr = insert_target::fold(b, col, parts)?;
+        output.push(OutputColumn { name: name.clone(), ty: expr.ty, origin: None });
+        target_list.push(TargetEntry { expr, name, junk: false, origin: None });
     }
     let entry = RangeEntry {
         kind: RangeKind::Subquery { query: Box::new(inner) },
-        alias: "*SELECT*".to_string(),
+        alias: crate::ir::COERCED_SOURCE_ALIAS.to_string(),
         columns: range_columns,
         lateral: false,
         visible: true,
