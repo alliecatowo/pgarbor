@@ -25,7 +25,8 @@ use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
-    Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, DistinctSpec,
+    ArbiterSpec, Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, ConflictAction,
+    DistinctSpec, PseudoRelation,
     ExprKind, FromItem, InsertSource, QueryBody, RangeKind, TargetTable, TargetWco, WcoKind,
 };
 use crate::parser;
@@ -546,6 +547,84 @@ fn map_defaults(info: &ViewInfo, e: BoundExpr) -> Result<BoundExpr> {
     })
 }
 
+/// What an `ON CONFLICT DO UPDATE` writes.
+struct Arbitration {
+    assigned: Vec<i16>,
+}
+
+fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
+    match &ins.on_conflict.as_ref()?.action {
+        ConflictAction::DoUpdate { assignments, .. } => Some(Arbitration {
+            assigned: assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect(),
+        }),
+        ConflictAction::DoNothing => None,
+    }
+}
+
+/// Move `ON CONFLICT` of an INSERT through a view onto the base table (PG `rewriteTargetView`): the
+/// inference columns, the SET targets and the `excluded` references name view columns. References to the
+/// existing row are already bound to base columns.
+fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins: &mut BoundInsert) -> Result<()> {
+    let Some(oc) = ins.on_conflict.as_mut() else { return Ok(()) };
+    if let ArbiterSpec::Inferred { elements, predicate } = &mut oc.arbiter.spec {
+        let mut attnums: Vec<i16> = Vec::with_capacity(elements.len());
+        for element in elements.iter_mut() {
+            let (view_attnum, ty) = match &element.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.attnum >= 1 && predicate.is_none() => (c.attnum, element.ty),
+                _ => {
+                    return Err(PgError::unimplemented(
+                        "SQL-25",
+                        "ON CONFLICT inference expressions and predicates on a view",
+                    ))
+                }
+            };
+            let Some(attnum) = info.base_attnum(view_attnum) else {
+                return Err(PgError::unimplemented("SQL-25", "ON CONFLICT inference on a computed view column"));
+            };
+            *element = BoundExpr::column(0, 1, attnum, ty);
+            if !attnums.contains(&attnum) {
+                attnums.push(attnum);
+            }
+        }
+        attnums.sort_unstable();
+        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &[], None)?;
+    }
+    let excluded_rt = oc.excluded_rt;
+    let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };
+    let to_base = |e: BoundExpr| -> Result<BoundExpr> {
+        if e.contains_sublink() {
+            return Err(PgError::unimplemented("SQL-25", "sub-queries in ON CONFLICT DO UPDATE on a view"));
+        }
+        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match &x.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == excluded_rt => match info.base_attnum(c.attnum) {
+                    Some(attnum) => Ok(BoundExpr::column(0, excluded_rt, attnum, x.ty)),
+                    None => Err(PgError::unimplemented("SQL-25", "this excluded column of a view")),
+                },
+                _ => Ok(x),
+            }
+        })
+    };
+    for a in assignments.iter_mut() {
+        let v = std::mem::replace(&mut a.value, BoundExpr::bool_const(false));
+        a.value = to_base(v)?;
+    }
+    map_assignments(info, assignments)?;
+    if let Some(w) = where_.take() {
+        *where_ = Some(to_base(w)?);
+    }
+    // `excluded` holds a proposed base-table row.
+    let env = b.env;
+    let rel = env.snapshot().relation(base.oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
+    let mut entry = relation_range_entry(b, rel, Some("excluded"), false)?;
+    if let RangeKind::Relation { pseudo, .. } = &mut entry.kind {
+        *pseudo = Some(PseudoRelation::Excluded);
+    }
+    let slot = (excluded_rt as usize).checked_sub(1).and_then(|i| ins.range_table.get_mut(i));
+    *slot.ok_or_else(|| PgError::internal("binder: excluded range entry missing"))? = entry;
+    Ok(())
+}
+
 /// INSERT into a view (module docs).
 pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     let view = view_relation(b, ins.target.oid)?.clone();
@@ -558,12 +637,15 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
             modified.push(c.attnum);
         }
     }
-    check_updatable(&info, &[DmlKind::Insert], false, &modified)?;
-    if ins.on_conflict.is_some() {
-        return Err(PgError::unimplemented("SQL-25", "INSERT ... ON CONFLICT on a view"));
+    let mut kinds = vec![DmlKind::Insert];
+    if let Some(Arbitration { assigned, .. }) = arbitration(ins) {
+        kinds.push(DmlKind::Update);
+        modified.extend(assigned);
     }
+    check_updatable(&info, &kinds, false, &modified)?;
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);
+    rewrite_on_conflict(b, &info, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
         cols.push(map_attnum(&info, *a)?);
