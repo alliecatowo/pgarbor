@@ -15,7 +15,7 @@
 //!
 //! Choice among several matching indexes (there are no statistics): entries per value (GIN, hash) beat
 //! range summaries (BRIN), then more conditions beat fewer, then the first index by OID.
-use pgarbor_sql::predicate::strip_relabel;
+use crate::index::strip_collate;
 use std::ops::Range;
 
 use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
@@ -340,11 +340,19 @@ struct Hit {
     per_element: bool,
 }
 
+/// Whether an operator finds the same rows in entries kept in code point order: an ICU collation changes the
+/// order, and a nondeterministic one what is equal.
+fn reads_code_point_order(env: &CatalogEnv, op: &OpRef) -> bool {
+    op.collation == 0
+        || (!matches!(op.name.as_str(), "<" | "<=" | ">" | ">=")
+            && env.collation_info(op.collation).is_some_and(|c| c.deterministic))
+}
+
 /// The search of key `k` that qual `q` asks for.
 fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
-    let is_key = |e: &BoundExpr| strip_relabel(e) == strip_relabel(&k.expr);
+    let is_key = |e: &BoundExpr| strip_collate(e) == strip_collate(&k.expr);
     match &q.kind {
-        ExprKind::Op(o) if o.args.len() == 2 => {
+        ExprKind::Op(o) if o.args.len() == 2 && reads_code_point_order(env, &o.op) => {
             let (op, key, value) = if is_key(&o.args[0]) {
                 (o.op.clone(), &o.args[0], &o.args[1])
             } else if is_key(&o.args[1]) {
@@ -364,7 +372,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
                 per_element: false,
             })
         }
-        ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) => any_probe(env, k, s, rt).map(|test| Hit {
+        ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) && reads_code_point_order(env, &s.op) => any_probe(env, k, s, rt).map(|test| Hit {
             test,
             cond: q.clone(),
             per_element: k.rule != KeyRule::MinMax,

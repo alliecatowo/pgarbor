@@ -163,6 +163,25 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// REINDEX writes every entry again, so the index takes the order its collations ask for now: entries
+    /// from before ICU ordering are in code point order. Returns whether the order changes.
+    // CONTRACT
+    pub fn refresh_entry_order(&mut self, index: Oid) -> Result<bool> {
+        let env = self.env()?;
+        let keys = &self.data.indexes.get(&index).ok_or_else(|| errors::cache_lookup_failed("index", index))?.keys;
+        let fresh: Vec<Oid> = keys.iter().map(|k| entry_collation(&env, k.collation, k.opclass)).collect();
+        let changed = keys.iter().zip(&fresh).any(|(k, c)| k.entry_collation != *c);
+        if changed {
+            self.update_index(index, |ix| {
+                for (k, c) in ix.keys.iter_mut().zip(&fresh) {
+                    k.entry_collation = *c;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(changed)
+    }
+
     /// Lower-level index creation shared with constraints: `spec` is a fully validated
     /// `IndexSpec` whose `name` is `Some`; `constraint` links the owning constraint OID;
     /// `primary` marks `indisprimary`; `immediate` is `indimmediate`. Performs the key resolution

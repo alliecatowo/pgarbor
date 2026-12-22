@@ -166,6 +166,15 @@ fn key_serves(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: 
     key.collation == 0 || q.collation.or(column_collation).is_none_or(|c| c == key.collation)
 }
 
+/// `e` without the relabels and `COLLATE` clauses around it, which do not change its value.
+pub(crate) fn strip_collate(e: &BoundExpr) -> &BoundExpr {
+    let e = strip_relabel(e);
+    match &e.kind {
+        ExprKind::Collate(c) => strip_collate(&c.arg),
+        _ => e,
+    }
+}
+
 fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
     match &strip_relabel(e).kind {
         ExprKind::Collate(c) => Some(c.collation),
@@ -295,7 +304,7 @@ type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(i16, TypeId)> + 'a;
 
 /// `(attnum, type)` when `e` is a plain attribute of this scan (level 0, range-table index `rt`).
 fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
-    let inner = strip_relabel(e);
+    let inner = strip_collate(e);
     match &inner.kind {
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum > 0 => Some((c.attnum, inner.ty)),
         _ => None,
@@ -357,7 +366,7 @@ fn classify(
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let icu_collation = if pattern_op { 0 } else { o.op.collation };
-                let collation = explicit_collation(r);
+                let collation = explicit_collation(l).or(explicit_collation(r));
                 return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone(), pattern_op, collation, icu_collation });
             }
             if let Some((attnum, key_ty)) = key_of(r) {
@@ -366,7 +375,7 @@ fn classify(
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let icu_collation = if pattern_op { 0 } else { o.op.collation };
-                let collation = explicit_collation(l);
+                let collation = explicit_collation(r).or(explicit_collation(l));
                 return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone(), pattern_op, collation, icu_collation });
             }
             None
@@ -537,8 +546,8 @@ fn build_match(
     for (expr, id) in usable.exprs.iter().zip(&ids) {
         let Some(expr) = expr else { continue };
         let key_of = |e: &BoundExpr| {
-            let inner = strip_relabel(e);
-            (inner == strip_relabel(expr)).then_some((*id, inner.ty))
+            let inner = strip_collate(e);
+            (inner == strip_collate(expr)).then_some((*id, inner.ty))
         };
         infos.extend(quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)));
     }
@@ -555,8 +564,8 @@ fn build_match(
         let attnum = ids[k];
         match &usable.exprs[k] {
             Some(expr) => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
-                let inner = strip_relabel(e);
-                (inner == strip_relabel(expr)).then_some((attnum, inner.ty))
+                let inner = strip_collate(e);
+                (inner == strip_collate(expr)).then_some((attnum, inner.ty))
             }),
             None => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
                 scan_column(e, rt).filter(|(a, _)| *a == attnum)

@@ -730,6 +730,14 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
         for index_oid in revive {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.set_index_valid(index_oid, true))?;
         }
+        for &index_oid in &indexes {
+            let env = &ex.cx.se.env;
+            let icu = |c| env.collation_info(c).is_some_and(|c| c.provider == b'i');
+            let keys = env.snapshot().index(index_oid).map_or(&[][..], |i| &i.keys);
+            if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && icu(k.collation)) {
+                crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index_oid))?;
+            }
+        }
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
         let mut built = Vec::with_capacity(item.indexes.len());
         for &index_oid in &indexes {
