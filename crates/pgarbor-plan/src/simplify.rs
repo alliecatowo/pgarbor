@@ -152,7 +152,12 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                 return Ok(BoundExpr::constant(d, ty));
             }
             if let ExprKind::FuncCall(call) = &e.kind {
-                if let Some(value) = crate::inline::simplify_call(ctx, call, ty)? {
+                if let Some(value) = crate::inline::simplify_call(ctx, call, ty, e.collation)? {
+                    return Ok(value);
+                }
+            }
+            if let ExprKind::Op(op) = &e.kind {
+                if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
                     return Ok(value);
                 }
             }

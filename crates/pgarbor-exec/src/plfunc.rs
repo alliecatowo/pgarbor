@@ -179,6 +179,12 @@ pub(crate) fn call_checked_function(
     want_set: bool,
     const_args: bool,
 ) -> Result<CallOutput> {
+    // Calls in the body have their own.
+    let collation = match std::mem::take(&mut cx.stmt.call_collation) {
+        // Arguments that conflict give the call none.
+        pgarbor_types::oids::INDETERMINATE_COLLATION => 0,
+        c => c,
+    };
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
@@ -196,7 +202,9 @@ pub(crate) fn call_checked_function(
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
-            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args),
+            Some(LanguageEngine::Sql) => {
+                call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
+            }
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
@@ -321,9 +329,14 @@ struct SqlFnHook {
     fname: String,
     names: Vec<String>,
     types: Vec<TypeId>,
+    /// Collation of the call, or 0.
+    collation: Oid,
 }
 
 impl PlVarHook for SqlFnHook {
+    fn call_collation(&self) -> Oid {
+        self.collation
+    }
     fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let matches_qual = match qualifier {
             [] => true,
@@ -493,6 +506,7 @@ pub fn call_sql_function(
     args: &[Datum],
     arg_types: &[TypeId],
     result_type: TypeId,
+    collation: Oid,
     want_set: bool,
     const_args: bool,
 ) -> Result<CallOutput> {
@@ -509,7 +523,7 @@ pub fn call_sql_function(
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
-    let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
+    let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
     let n = stmts.len();
     let mut inline = false;
     let mut last: Option<spi::SpiResult> = None;
@@ -625,7 +639,7 @@ fn check_record_columns(cx: &ExecContext, f: &Function, stmt: usize, actual: &[T
 /// CALL of a SQL procedure: `result_type` is `record` when it has OUT / INOUT parameters (their
 /// values come from the final statement's first row), else `void`.
 pub fn call_sql_function_for_call(cx: &mut ExecContext, f: &Function, args: &[Datum], arg_types: &[TypeId], result_type: TypeId) -> Result<Datum> {
-    Ok(call_sql_function(cx, f, args, arg_types, result_type, false, false)?.into_scalar())
+    Ok(call_sql_function(cx, f, args, arg_types, result_type, 0, false, false)?.into_scalar())
 }
 
 /// Turn one row of the final statement into the function's result value (PG `check_sql_fn_retval`).

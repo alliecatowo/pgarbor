@@ -224,6 +224,10 @@ impl Assign<'_, '_> {
             }
         }
         let state = match &mut e.kind {
+            ExprKind::Param(_) if own != 0 => State::implicit(match super::plhook::call_collation(self.b.src) {
+                0 => own,
+                call => call,
+            }),
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::SqlValue(_)
@@ -324,7 +328,11 @@ impl Assign<'_, '_> {
             }
             ExprKind::FuncCall(f) => {
                 let inputs = self.all(&mut f.args)?;
-                self.check_routine(f.func, inputs)?;
+                // The body of a SQL function is analyzed for each call, with the collation of the call.
+                let analyzed = |r: &pgarbor_catalog::model::Function| r.language == super::inline::LANG_SQL && !r.retset;
+                if !self.b.env.snapshot().function(f.func).is_some_and(analyzed) {
+                    self.check_routine(f.func, inputs)?;
+                }
                 match self.input_collation(f.func, inputs) {
                     0 => {}
                     c => f.input_collation = c,

@@ -20,15 +20,14 @@ pub(crate) enum Fired {
 impl Fired {
     /// The name PostgreSQL gives the trigger. The triggers of a table fire and are listed by it.
     pub(crate) fn name(self, snap: &CatalogSnapshot) -> String {
+        let internal = |constraint: Oid, nth: usize| snap.constraint(constraint).map(|c| c.trigger_name(nth));
         match self {
-            Fired::Trigger(oid) => snap.trigger(oid).map(|t| t.name.clone()).unwrap_or_default(),
-            Fired::FkAction { fk, .. } => format!("RI_ConstraintTrigger_a_{fk}"),
-            Fired::FkCheck { fk, .. } => format!("RI_ConstraintTrigger_c_{fk}"),
-            Fired::Unique(constraint) => {
-                let primary = snap.constraint(constraint).is_some_and(|c| c.kind == ConstraintKind::PrimaryKey);
-                format!("{}_ConstraintTrigger_{constraint}", if primary { "PK" } else { "Unique" })
-            }
+            Fired::Trigger(oid) => snap.trigger(oid).map(|t| t.name.clone()),
+            Fired::FkAction { fk, update } => internal(fk, usize::from(update)),
+            Fired::FkCheck { fk, update } => internal(fk, 2 + usize::from(update)),
+            Fired::Unique(constraint) => internal(constraint, 0),
         }
+        .unwrap_or_default()
     }
 
     /// The constraint it enforces, that of `CREATE CONSTRAINT TRIGGER` included.
@@ -40,62 +39,136 @@ impl Fired {
         };
         snap.constraint(oid).map(|c| c.name.clone())
     }
+}
 
-    /// The trigger for UPDATE is the younger one of two with the same name here.
-    fn is_update(self) -> bool {
-        matches!(self, Fired::FkAction { update: true, .. } | Fired::FkCheck { update: true, .. })
-    }
+/// Which of the result relations of a table a call belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FiredFor {
+    /// The table the running part of the statement names.
+    Statement,
+    /// The table whose row it is about to change.
+    Row,
+    /// AFTER triggers run when all parts are done, for the first part that changes the table.
+    After,
 }
 
 #[derive(Debug)]
 struct Calls {
-    table: Oid,
     trigger: Fired,
     calls: u64,
     time: Duration,
 }
 
+/// PG `ResultRelInfo`.
+#[derive(Debug)]
+struct ResultTable {
+    table: Oid,
+    /// The part of the statement that changes it, by the number its operator has ([`changes`]).
+    part: usize,
+    /// It is reached through the table above it that the statement names (PG `ri_RootResultRelInfo`).
+    below: bool,
+    calls: Vec<Calls>,
+}
+
+impl ResultTable {
+    fn new(table: Oid, part: usize, below: bool) -> ResultTable {
+        ResultTable { table, part, below, calls: Vec::new() }
+    }
+}
+
 /// The triggers one query has fired.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerStats {
-    calls: Vec<Calls>,
-    /// The partitions its rows were routed to.
-    routed: Vec<Oid>,
+    /// The tables its parts change, in the order PostgreSQL opens them.
+    opened: Vec<ResultTable>,
+    /// The partitions rows were routed to.
+    routed: Vec<ResultTable>,
+    /// Tables only AFTER triggers have asked for: those referential actions changed, and those below a named table.
+    targets: Vec<ResultTable>,
+    /// The part that runs now.
+    part: usize,
 }
 
 impl TriggerStats {
-    pub(crate) fn count(&mut self, table: Oid, trigger: Fired, time: Duration) {
-        match self.calls.iter_mut().find(|c| c.table == table && c.trigger == trigger) {
+    pub(crate) fn new(snap: &CatalogSnapshot, plan: &Plan) -> TriggerStats {
+        let mut parts: Vec<(usize, &ModifyTableNode)> = changes(plan).enumerate().collect();
+        // Data-modifying CTEs are opened before the statement they belong to.
+        if modify_node(&plan.root).is_some() {
+            parts.rotate_left(1);
+        }
+        let mut opened = Vec::new();
+        for (part, node) in parts {
+            let target = node.target.table.oid;
+            opened.push(ResultTable::new(target, part, false));
+            if node.op == ModifyOp::Insert {
+                continue;
+            }
+            let mut scanned = Vec::new();
+            add_scanned(&node.input, &mut scanned);
+            let mut tree = result_tables(snap, target);
+            tree.retain(|t| *t == target || scanned.contains(t));
+            // PostgreSQL knows the children also if `WHERE false` leaves nothing to scan, unless they are partitions.
+            let no_scan = scanned.is_empty() && !snap.is_partitioned(target) && !snap.ordered_children(target).is_empty();
+            if tree.iter().any(|t| *t != target) || no_scan {
+                opened.extend(tree.into_iter().map(|t| ResultTable::new(t, part, true)));
+            }
+        }
+        TriggerStats { opened, ..TriggerStats::default() }
+    }
+
+    /// Part `part` of the statement runs from now on. Returns the one that ran.
+    pub(crate) fn enter(&mut self, part: usize) -> usize {
+        std::mem::replace(&mut self.part, part)
+    }
+
+    pub(crate) fn count(&mut self, table: Oid, trigger: Fired, fired_for: FiredFor, time: Duration) {
+        let calls = &mut self.result_table(table, fired_for).calls;
+        match calls.iter_mut().find(|c| c.trigger == trigger) {
             Some(found) => {
                 found.calls += 1;
                 found.time += time;
             }
-            None => self.calls.push(Calls { table, trigger, calls: 1, time }),
+            None => calls.push(Calls { trigger, calls: 1, time }),
         }
     }
 
+    /// The running part sent a row to partition `table`.
     pub(crate) fn routed_to(&mut self, table: Oid) {
-        if !self.routed.contains(&table) {
-            self.routed.push(table);
-        }
+        self.result_table(table, FiredFor::Row);
     }
 
-    /// The triggers that were called: those of the tables `plan` changes, then of the partitions rows were routed to,
-    /// then of the tables referential actions changed.
-    pub(crate) fn report(&self, snap: &CatalogSnapshot, plan: &Plan) -> TriggerReport {
-        let mut tables = changed_tables(snap, plan);
-        for table in self.routed.iter().copied().chain(self.calls.iter().map(|c| c.table)) {
-            if !tables.contains(&table) {
-                tables.push(table);
-            }
+    fn result_table(&mut self, table: Oid, fired_for: FiredFor) -> &mut ResultTable {
+        let part = self.part;
+        let is_it = |r: &ResultTable| match fired_for {
+            FiredFor::Statement => r.part == part && !r.below && r.table == table,
+            FiredFor::Row => r.part == part && r.table == table,
+            FiredFor::After => !r.below && r.table == table,
+        };
+        // A table that is also one of the tables below itself comes after itself there.
+        let opened = match fired_for {
+            FiredFor::Row => self.opened.iter().rposition(is_it),
+            FiredFor::Statement | FiredFor::After => self.opened.iter().position(is_it),
+        };
+        if let Some(i) = opened {
+            return &mut self.opened[i];
         }
-        let name_tables = tables.len() > 1;
+        let others = if fired_for == FiredFor::After { &mut self.targets } else { &mut self.routed };
+        let i = others.iter().position(is_it).unwrap_or_else(|| {
+            others.push(ResultTable::new(table, part, fired_for == FiredFor::Row));
+            others.len() - 1
+        });
+        &mut others[i]
+    }
+
+    /// The triggers that were called: those of the tables the plan changes, then of the partitions rows were routed to,
+    /// then of the other tables of AFTER triggers.
+    pub(crate) fn report(&self, snap: &CatalogSnapshot) -> TriggerReport {
+        let name_tables = self.opened.len() > 1 || !self.routed.is_empty() || !self.targets.is_empty();
         let mut triggers = Vec::new();
-        for (_, table) in tables.iter().enumerate().filter(|(i, t)| !tables[..*i].contains(t)) {
-            let Some(relation) = snap.relation(*table) else { continue };
-            let mut calls: Vec<(String, &Calls)> =
-                self.calls.iter().filter(|c| c.table == *table).map(|c| (c.trigger.name(snap), c)).collect();
-            calls.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.trigger.is_update().cmp(&y.trigger.is_update())));
+        for result in self.opened.iter().chain(&self.routed).chain(&self.targets) {
+            let Some(relation) = snap.relation(result.table) else { continue };
+            let mut calls: Vec<(String, &Calls)> = result.calls.iter().map(|c| (c.trigger.name(snap), c)).collect();
+            calls.sort_by(|(a, _), (b, _)| a.cmp(b));
             triggers.extend(calls.into_iter().map(|(name, c)| TriggerActual {
                 name,
                 constraint: c.trigger.constraint(snap),
@@ -108,23 +181,13 @@ impl TriggerStats {
     }
 }
 
-/// The result tables of the plan as PostgreSQL opens them: data-modifying CTEs first. A table two of them change is
-/// there twice.
-fn changed_tables(snap: &CatalogSnapshot, plan: &Plan) -> Vec<Oid> {
+/// The parts of `plan` that change a table, in the order their operators are built: the statement itself, then its CTEs.
+fn changes(plan: &Plan) -> impl Iterator<Item = &ModifyTableNode> {
     let bodies = plan.ctes.iter().filter_map(|c| match &c.body {
         CteBodyPlan::Modify(node) => modify_node(node),
         CteBodyPlan::Query(_) | CteBodyPlan::Recursive { .. } => None,
     });
-    let mut tables = Vec::new();
-    for node in bodies.chain(modify_node(&plan.root)) {
-        let target = node.target.table.oid;
-        if node.op == ModifyOp::Insert {
-            tables.push(target);
-        } else {
-            add_tree(snap, target, &mut tables);
-        }
-    }
-    tables
+    modify_node(&plan.root).into_iter().chain(bodies)
 }
 
 fn modify_node(node: &PlanNode) -> Option<&ModifyTableNode> {
@@ -134,14 +197,23 @@ fn modify_node(node: &PlanNode) -> Option<&ModifyTableNode> {
     }
 }
 
-/// `table` and the tables below it whose rows an UPDATE or DELETE of it reaches, in the order they are planned.
-fn add_tree(snap: &CatalogSnapshot, table: Oid, out: &mut Vec<Oid>) {
-    if snap.relation(table).is_some_and(|r| r.partition_key.is_none()) {
-        out.extend(snap.inheritance_tree(table));
-        return;
+/// The tables that hold the rows of `table`, itself or those below it, in the order they are planned.
+fn result_tables(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
+    if !snap.is_partitioned(table) {
+        return snap.inheritance_tree(table);
     }
-    out.push(table);
-    for child in snap.ordered_children(table) {
-        add_tree(snap, child, out);
+    snap.ordered_children(table).into_iter().flat_map(|child| result_tables(snap, child)).collect()
+}
+
+/// The tables `node` and its inputs scan. Pruned ones are not there.
+fn add_scanned(node: &PlanNode, out: &mut Vec<Oid>) {
+    out.extend(match &node.kind {
+        NodeKind::SeqScan(n) => Some(n.table.oid),
+        NodeKind::IndexScan(n) => Some(n.table.oid),
+        NodeKind::BitmapHeapScan(n) => Some(n.table.oid),
+        _ => None,
+    });
+    for child in node.children() {
+        add_scanned(child, out);
     }
 }

@@ -419,6 +419,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             ScanSource::Subquery(build_query(st, query)?)
         }
         RangeKind::Function { funcs, with_ordinality } => {
+            let body = if *with_ordinality { None } else { crate::inline::plan_range_function(st, funcs)? };
             let mut items: Vec<FunctionItem> = Vec::with_capacity(funcs.len());
             for f in funcs {
                 let mut called: Vec<Oid> = Vec::new();
@@ -439,9 +440,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                     names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });
             }
-            ScanSource::Function {
-                funcs: items,
-                with_ordinality: *with_ordinality,
+            match body {
+                Some(query) => ScanSource::Subquery(query),
+                None => ScanSource::Function { funcs: items, with_ordinality: *with_ordinality },
             }
         }
         RangeKind::Values { values } => ScanSource::Values {

@@ -52,8 +52,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_plan::cost::estimate_distinct;
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
+use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
@@ -440,7 +441,7 @@ struct AggregateOp {
     // Sorted (streaming) mode.
     input_done: bool,
     cur: Option<Group>,
-    /// Memory of the hash table, when statistics are collected and it is known.
+    /// Memory of the hash tables, when statistics are collected and it is known. PostgreSQL has none for the empty set.
     memory: Option<HashMemory>,
     /// Groups HAVING rejected.
     removed: u64,
@@ -483,8 +484,18 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         }
         calls.push(rt);
     }
-    let measured = b.stats.is_some() && !grouping && matches!(n.strategy, AggStrategy::Hashed);
-    let memory = if measured { HashMemory::new(b.cx, node.est.rows, &n.aggs) } else { None };
+    let memory = if b.stats.is_some() && matches!(n.strategy, AggStrategy::Hashed) {
+        let mut hashed = Vec::with_capacity(sets.len());
+        for set in sets.iter().filter(|s| !s.members.is_empty()) {
+            let keys = set.members.len();
+            hashed.push((keys, estimate_distinct(n.input.est.rows, keys)?));
+        }
+        let aggs: Vec<AggCall> = calls.iter().map(|c| c.call.clone()).collect();
+        let stored: Vec<bool> = aggs.iter().map(|a| a.args.first().is_some_and(|e| is_stored(&n.input, e))).collect();
+        HashMemory::new(b.cx, &hashed, &aggs, &stored)
+    } else {
+        None
+    };
     let input = b.child(&n.input)?;
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
@@ -617,9 +628,45 @@ fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Resul
     Ok(out)
 }
 
-/// Feed one input row to every aggregate call of a group (FILTER, DISTINCT and ORDER BY handling).
-fn feed_row(ex: &mut Executor, calls: &[AggCallRt], insts: &mut [AggInstance], row: &[Datum]) -> Result<()> {
-    for (c, inst) in calls.iter().zip(insts.iter_mut()) {
+/// The transition value of an aggregate call.
+fn state_value(ex: &Executor, c: &AggCallRt, inst: &AggInstance) -> Result<Datum> {
+    match &inst.state {
+        GroupState::Builtin(state) => {
+            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
+        }
+        GroupState::Catalog { value, .. } => Ok(value.clone()),
+    }
+}
+
+/// Whether the value of `expr` comes as it is out of a row that is stored: in a table, in a sort or in a hash table.
+fn is_stored(input: &PlanNode, expr: &BoundExpr) -> bool {
+    let pgarbor_sql::ir::ExprKind::InputRef(slot) = &expr.kind else { return false };
+    match &input.kind {
+        NodeKind::SeqScan(_)
+        | NodeKind::IndexScan(_)
+        | NodeKind::BitmapHeapScan(_)
+        | NodeKind::Sort(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::CteScan(_) => true,
+        NodeKind::Project(n) => n.exprs.get(*slot as usize).is_some_and(|e| is_stored(&n.input, e)),
+        NodeKind::Filter(n) => is_stored(&n.input, expr),
+        NodeKind::Limit(n) => is_stored(&n.input, expr),
+        // The inner rows are those of the hash table.
+        NodeKind::HashJoin(n) => (*slot as usize) >= n.outer.out.len() || is_stored(&n.outer, expr),
+        _ => false,
+    }
+}
+
+/// Feed one input row to every aggregate call of a group (FILTER, DISTINCT and ORDER BY handling). `memory`: where its
+/// memory is followed, with the table and group there.
+fn feed_row(
+    ex: &mut Executor,
+    calls: &[AggCallRt],
+    insts: &mut [AggInstance],
+    row: &[Datum],
+    mut memory: Option<(&mut HashMemory, usize, usize)>,
+) -> Result<()> {
+    for (i, (c, inst)) in calls.iter().zip(insts.iter_mut()).enumerate() {
         if let Some(filter) = &c.call.filter {
             if !eval_qual(ex, filter, row)? {
                 continue;
@@ -634,6 +681,9 @@ fn feed_row(ex: &mut Executor, calls: &[AggCallRt], insts: &mut [AggInstance], r
         }
         if c.sort_keys.is_empty() {
             inst.transition(ex, c, &args)?;
+            if let Some((memory, table, group)) = &mut memory {
+                memory.transition(ex.cx, (*table, *group, i), &args, || state_value(ex, c, inst))?;
+            }
         } else {
             let mut keyvals = Vec::with_capacity(c.order_exprs.len());
             for source in &c.order_exprs {
@@ -763,10 +813,27 @@ impl AggregateOp {
         while let Some(row) = self.input.next(ex)? {
             ex.tick(&mut self.ticks)?;
             let kv = eval_exprs(ex, &self.keys, &row)?;
+            let mut hashed = 0;
             for si in 0..self.sets.len() {
+                let known = self.tables[si].groups.len();
                 let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
                 let group = &mut self.tables[si].groups[gi];
-                feed_row(ex, &self.calls, &mut group.insts, &row)?;
+                if self.sets[si].members.is_empty() {
+                    feed_row(ex, &self.calls, &mut group.insts, &row, None)?;
+                    continue;
+                }
+                if gi == known && self.memory.is_some() {
+                    let members = &self.sets[si].members;
+                    let types: Vec<TypeId> = members.iter().map(|m| self.key_types[*m].0).collect();
+                    let keys: Vec<Datum> = members.iter().map(|m| group.keys[*m].clone()).collect();
+                    let sized = self.memory.as_mut().and_then(|m| m.add_group(ex.cx, hashed, &types, &keys));
+                    if sized.is_none() {
+                        self.memory = None;
+                    }
+                }
+                let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
+                feed_row(ex, &self.calls, &mut group.insts, &row, memory)?;
+                hashed += 1;
             }
         }
         // An empty grouping set always yields its one group, even for empty input.
@@ -775,12 +842,6 @@ impl AggregateOp {
         for si in 0..self.sets.len() {
             if self.sets[si].members.is_empty() && self.tables[si].groups.is_empty() {
                 find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &nulls, &empty)?;
-            }
-        }
-        if let (Some(memory), Some(table)) = (&mut self.memory, self.tables.first()) {
-            let types: Vec<TypeId> = self.key_types.iter().map(|(ty, _)| *ty).collect();
-            for group in &table.groups {
-                memory.add_group(ex.cx, &types, &group.keys)?;
             }
         }
         Ok(())
@@ -837,12 +898,12 @@ impl AggregateOp {
             };
             if same {
                 if let Some(g) = self.cur.as_mut() {
-                    feed_row(ex, &self.calls, &mut g.insts, &row)?;
+                    feed_row(ex, &self.calls, &mut g.insts, &row, None)?;
                 }
                 continue;
             }
             let mut fresh = Group { keys: kv, insts: new_instances(ex, &self.calls, &row)? };
-            feed_row(ex, &self.calls, &mut fresh.insts, &row)?;
+            feed_row(ex, &self.calls, &mut fresh.insts, &row, None)?;
             if let Some(mut finished) = self.cur.replace(fresh) {
                 if let Some(out) = emit_group(ex, &self.calls, &self.sets[0], false, &mut finished, &self.having)? {
                     return Ok(Some(out));

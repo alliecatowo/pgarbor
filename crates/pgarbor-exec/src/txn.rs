@@ -126,6 +126,10 @@ pub trait ExecTxn: KvWrite {
     fn write_xid(&mut self) -> u64 {
         self.txn_id()
     }
+    /// Whether `xid` is this transaction or a subtransaction of it.
+    fn is_own_xid(&self, xid: u64) -> bool {
+        xid == self.txn_id()
+    }
     /// Command id of a statement that writes or locks rows; every call gives a new one.
     fn next_command(&mut self) -> Result<u32> {
         Ok(0)
@@ -467,6 +471,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn write_xid(&mut self) -> u64 {
         self.txn_mut().write_xid()
+    }
+    fn is_own_xid(&self, xid: u64) -> bool {
+        self.txn().is_own_xid(xid)
     }
     fn next_command(&mut self) -> Result<u32> {
         self.txn_mut().next_command()

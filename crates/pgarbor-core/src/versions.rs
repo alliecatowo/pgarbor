@@ -99,6 +99,12 @@ impl Txn {
         xid
     }
 
+    /// Whether `xid` is this transaction or a subtransaction of it (PG `TransactionIdIsCurrentTransactionId`). A row
+    /// version with the id of a rolled-back subtransaction is not one that can be seen.
+    pub fn is_own_xid(&self, xid: u64) -> bool {
+        self.versions.own.contains(&xid)
+    }
+
     /// Command id for a statement that writes or locks rows. Each caller gets its own: a statement
     /// nested in another (a trigger's, a function's) comes after it.
     pub fn next_command(&mut self) -> Result<u32> {

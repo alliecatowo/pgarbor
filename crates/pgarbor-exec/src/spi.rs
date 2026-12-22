@@ -182,7 +182,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_hashagg: on("enable_hashagg"),
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
-        work_mem: g.get("work_mem").and_then(|v| crate::hash_memory::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
+        work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
         ..standard
     }
 }
