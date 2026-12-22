@@ -919,9 +919,8 @@ impl Interp {
     fn exec_dynexecute(&mut self, cx: &mut ExecContext, query: &PlSql, into: Option<&(bool, Vec<PlTarget>)>, using: &[PlSql]) -> Result<Flow> {
         let text = self.eval_query_string(cx, query)?;
         let args = self.eval_using(cx, using)?;
-        // A dynamic CALL / DO keeps this frame's right to control transactions.
-        let first = text.split_whitespace().next().unwrap_or("");
-        cx.stmt.nonatomic = !self.atomic && (first.eq_ignore_ascii_case("call") || first.eq_ignore_ascii_case("do"));
+        // Unlike a CALL or DO written in the routine, a dynamic one runs atomically (PG `exec_stmt_dynexecute`).
+        cx.stmt.nonatomic = false;
         let r = self.run_dynamic(cx, &text, &args, &|stmt| {
             if let BoundStatement::Transaction(_) = stmt {
                 return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "EXECUTE of transaction commands is not implemented"));
