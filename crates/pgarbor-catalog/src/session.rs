@@ -12,6 +12,7 @@
 //! engine state to be truthful (`settings`, `sequence_state`) are required.
 //!
 //! Fully implemented, frozen (v1).
+use crate::StoredExpr;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;
 
@@ -223,6 +224,13 @@ pub trait SessionInfo {
     fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
         let _ = (env, table, rule);
         Err(PgError::unimplemented("SQL-43", "pretty-printed rule definitions in this session"))
+    }
+    /// The stored expression(s) over `table`, or over the value of `domain`, printed without
+    /// redundant parentheses, for the pretty forms of the definition functions. Without a binder, or
+    /// for text that does not bind again, the stored text is the definition.
+    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr) -> String {
+        let _ = (env, table, domain);
+        expr.sql.clone()
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
