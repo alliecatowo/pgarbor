@@ -16,6 +16,19 @@ fn parser_path_and_number_boundaries() {
 }
 
 #[test]
+fn parser_url_paths_take_brackets_and_quotes() {
+    assert_eq!(
+        tokens("https://example.com/?tags[]=a"),
+        "14:[https://] 5:[example.com/?tags[]=a] 6:[example.com] 18:[/?tags[]=a]"
+    );
+    assert_eq!(tokens("x.io/a'[b"), "5:[x.io/a'[b] 6:[x.io] 18:[/a'[b]");
+    for stop in ['"', '<', '>', '\\', '^', '`', '{', '|', '}'] {
+        let parsed = tokens(&format!("x.io/a{stop}b"));
+        assert!(parsed.starts_with("5:[x.io/a] 6:[x.io] 18:[/a] "), "{parsed}");
+    }
+}
+
+#[test]
 fn parser_does_not_index_script_and_style_bodies() {
     assert_eq!(
         tokens("<script>a &amp; -1 http://x.com/y <1 b<i>c"),

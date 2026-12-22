@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use crate::tslex::parser::{is_alpha, is_mark};
+use crate::tslex::parser::{is_alpha, is_mark, is_url_char};
 
 pub const ASCIIWORD: u8 = 1;
 pub const WORD: u8 = 2;
@@ -199,7 +199,7 @@ impl<'a> Text<'a> {
 
     /// End of the URL path that starts at `i`, if there is one.
     fn url_path(&self, i: usize) -> Option<usize> {
-        let part = |c: u8| c.is_ascii_graphic() && !b"<>|^`{}[]\\'\"".contains(&c);
+        let part = |c: u8| is_url_char(char::from(c));
         (self.at(i) == b'/' && part(self.at(i + 1))).then(|| self.run(i + 1, part))
     }
 
