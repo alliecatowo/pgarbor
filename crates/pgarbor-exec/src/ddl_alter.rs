@@ -605,12 +605,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             }
         }
         if changed_any {
-            for idx in &td.indexes {
-                rowstore::delete_relation_data(&mut ex, idx.oid)?;
-            }
-            for idx in &td.indexes {
-                index_maint::build_index(&mut ex, &td, idx)?;
-            }
+            index_maint::rebuild_all(&mut ex, &td)?;
         }
     }
     Ok(())

@@ -129,9 +129,8 @@ fn index_row(rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<
         .set("indisvalid", d::bool_(idx.valid))
         .set("indcheckxmin", d::bool_(false))
         // A partitioned index is invalid while a partition lacks its counterpart; inserts still maintain it.
-        // Any other is so after a failed concurrent build, and gets no entries.
-        .set("indisready", d::bool_(idx.valid || partitioned))
-        .set("indislive", d::bool_(true))
+        .set("indisready", d::bool_(idx.is_ready() || partitioned))
+        .set("indislive", d::bool_(idx.is_live()))
         .set("indisreplident", d::bool_(idx.replident))
         .set("indkey", d::int2vector(&idx.indkey()))
         .set("indcollation", d::oidvector(&collations))

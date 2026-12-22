@@ -280,7 +280,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
             rowstore::delete_relation_data_latest(&mut ex, relation)?;
-            for idx in &td.indexes {
+            for idx in td.indexes.iter().chain(&td.unfinished) {
                 rowstore::delete_relation_data_latest(&mut ex, idx.oid)?;
             }
         }
