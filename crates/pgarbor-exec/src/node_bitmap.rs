@@ -15,7 +15,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
-use crate::node_scan::{assign_cast, lock_scan_relation, needed_attnums, needed_mask, require_scannable};
+use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable};
 use crate::perm;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Row, RowSource};
@@ -218,7 +218,7 @@ impl RowSource for BitmapHeapSource {
 }
 
 pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
+    perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
