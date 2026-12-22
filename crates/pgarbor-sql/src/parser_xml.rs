@@ -339,6 +339,13 @@ impl Rewriter<'_> {
         parser.parse_expr().is_ok() && parser.peek_token().token == Token::EOF
     }
 
+    /// The position of the clause keyword `name`. A column may be spelled like it (`d.passing`), so
+    /// it is the first such word that follows a complete operand.
+    fn clause(name: &str, toks: &[TokenWithSpan], operand: &dyn Fn(&[TokenWithSpan]) -> bool) -> Option<usize> {
+        let found = top_level(toks, |t| word(t).as_deref() == Some(name));
+        found.iter().copied().find(|&k| operand(&toks[..k])).or_else(|| found.first().copied())
+    }
+
     /// `a_expr [AS ColLabel]`; an absent label is recorded as empty.
     fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
         let mut expr = part;
@@ -439,16 +446,10 @@ impl Rewriter<'_> {
     /// namespaces and their names, then per column its name and option letters; the arguments are the
     /// namespace URIs, the row path, the document and per column a typed NULL, path and default.
     fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
-        // A column may be spelled like the clause keyword (`d.columns`), so the keyword is the first
-        // such word that follows a complete expression.
-        let clause = |name: &str, toks: &[TokenWithSpan], operand: &dyn Fn(&[TokenWithSpan]) -> bool| {
-            let found = top_level(toks, |t| word(t).as_deref() == Some(name));
-            found.iter().copied().find(|&k| operand(&toks[..k])).or_else(|| found.first().copied())
-        };
         let row_ends = |prefix: &[TokenWithSpan]| {
             split_commas(prefix).last().is_some_and(|row| self.complete_expr(row, close, depth))
         };
-        let passing = clause("PASSING", body, &row_ends).ok_or_else(|| self.syntax(close))?;
+        let passing = Self::clause("PASSING", body, &row_ends).ok_or_else(|| self.syntax(close))?;
         let head = split_commas(&body[..passing]);
         let (namespaces, row) = match head.as_slice() {
             [row] => (None, *row),
@@ -496,7 +497,7 @@ impl Rewriter<'_> {
             document.to_vec()
         };
         let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(&strip(prefix), close, depth);
-        let columns = clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
+        let columns = Self::clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
         let document = strip(&rest[..columns]);
         call.args.push(self.expr(&document, close, depth)?);
         for column in split_commas(&rest[columns + 1..]) {
@@ -594,9 +595,8 @@ impl Rewriter<'_> {
         depth: u32,
         out: &mut Vec<TokenWithSpan>,
     ) -> Result<()> {
-        let Some(&passing) = top_level(body, |t| word(t).as_deref() == Some("PASSING")).first() else {
-            return Err(self.syntax(close));
-        };
+        let path = |prefix: &[TokenWithSpan]| self.complete_expr(prefix, close, depth);
+        let passing = Self::clause("PASSING", body, &path).ok_or_else(|| self.syntax(close))?;
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
                 && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
