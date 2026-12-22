@@ -366,4 +366,3 @@ fn detach_drops_inherited_identity_from_the_whole_subtree() {
     assert_eq!(rows(s, identities), vec![vec![Datum::Int8(0)]]);
     fails(s, "INSERT INTO leaf(k) VALUES (1)", "23502", "null value in column \"id\" of relation \"leaf\" violates not-null constraint");
 }
-

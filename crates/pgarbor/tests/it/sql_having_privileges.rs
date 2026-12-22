@@ -67,4 +67,3 @@ fn having_privilege_walk_visits_each_cte_once() {
     execute(&mut s, "SET ROLE r");
     execute(&mut s, &sql);
 }
-
