@@ -353,19 +353,22 @@ pub struct GroupBy {
     /// CUBE expanded to explicit sets; each set lists indexes into `exprs`. `GROUP BY ()` is
     /// `Some(vec![vec![]])`.
     pub sets: Option<Vec<Vec<usize>>>,
-    /// With `sets`: the items as written, which the deparser prints. Empty otherwise.
-    pub written: Vec<GroupingNode>,
+    /// With `sets`: the clause as it was written, for the text of a stored query.
+    pub written: Vec<GroupingItem>,
+    /// `GROUP BY DISTINCT`: `sets` holds no set twice.
+    pub distinct: bool,
 }
 
-/// One item of a GROUP BY that has grouping sets. Members index into `GroupBy::exprs`.
+/// One item of a `GROUP BY` with grouping sets; the numbers are indexes into `GroupBy::exprs`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GroupingNode {
-    /// One expression or a parenthesized list; `()` when empty.
-    Simple(Vec<usize>),
+pub enum GroupingItem {
+    /// Plain keys; inside `Sets` one set (`()` is empty).
+    Keys(Vec<usize>),
     Rollup(Vec<Vec<usize>>),
     Cube(Vec<Vec<usize>>),
-    Sets(Vec<GroupingNode>),
+    /// Never holds another `Sets`: PostgreSQL merges a nested list into the one around it.
+    Sets(Vec<GroupingItem>),
 }
 
 /// SELECT DISTINCT forms.

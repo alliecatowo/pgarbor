@@ -51,6 +51,8 @@ pub const PG_DATABASE_OWNER: Oid = 6171;
 pub const POSTGRES_DATABASE: Oid = 5;
 /// `pg_default` tablespace.
 pub const DEFAULT_TABLESPACE: Oid = 1663;
+/// `pg_global` tablespace.
+pub const GLOBAL_TABLESPACE: Oid = 1664;
 /// Languages.
 pub const LANG_INTERNAL: Oid = 12;
 pub const LANG_C: Oid = 13;
@@ -237,6 +239,39 @@ pub fn system_rel(oid: Oid) -> Option<&'static SystemRel> {
     SYSTEM_RELS.binary_search_by_key(&oid, |r| r.oid).ok().map(|i| &SYSTEM_RELS[i])
 }
 
+/// The table of a system index. The name of such an index begins with the name of its table.
+pub fn table_of_index(index: &SystemRel) -> Option<Oid> {
+    let of = |r: &&SystemRel| {
+        r.kind == b'r'
+            && r.namespace == index.namespace
+            && index.name.strip_prefix(r.name).is_some_and(|rest| rest.starts_with('_'))
+    };
+    SYSTEM_RELS.iter().filter(of).max_by_key(|r| r.name.len()).map(|r| r.oid)
+}
+
+/// `oid` when it is a system index, and for a system table its index with the lowest OID.
+pub fn first_index_of(oid: Oid) -> Option<Oid> {
+    if system_rel(oid)?.kind == b'i' {
+        return Some(oid);
+    }
+    SYSTEM_RELS.iter().find(|r| r.kind == b'i' && table_of_index(r) == Some(oid)).map(|r| r.oid)
+}
+
+/// The shared catalogs and their indexes, by OID.
+pub fn is_shared_relation(oid: Oid) -> bool {
+    static SHARED: std::sync::OnceLock<Vec<Oid>> = std::sync::OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        let catalogs = crate::vrel::pg_class::SHARED_CATALOGS;
+        let is_shared = |r: &&SystemRel| match r.kind {
+            b'r' => catalogs.contains(&r.oid),
+            b'i' => table_of_index(r).is_some_and(|table| catalogs.contains(&table)),
+            _ => false,
+        };
+        SYSTEM_RELS.iter().filter(is_shared).map(|r| r.oid).collect()
+    });
+    shared.binary_search(&oid).is_ok()
+}
+
 /// System relation (any kind) by namespace OID and exact name.
 pub fn system_rel_by_name(namespace: Oid, name: &str) -> Option<&'static SystemRel> {
     static MAP: OnceLock<HashMap<(Oid, &'static str), usize>> = OnceLock::new();
@@ -276,6 +311,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                 let array_type = pgarbor_types::registry::lookup_type(r.rowtype).map(|t| t.array).unwrap_or(0);
                 let kind = if r.kind == b'v' { RelKind::View } else { RelKind::Table };
                 Relation { filenode: 0,
+    tablespace: if is_shared_relation(r.oid) { GLOBAL_TABLESPACE } else { 0 },
     had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
                     oid: r.oid,
                     name: r.name.to_string(),

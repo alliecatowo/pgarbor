@@ -93,19 +93,19 @@ fn the_hash_node_shows_its_table() {
     );
     shows(
         &mut s,
-        "SELECT * FROM es a LEFT JOIN small b ON a.i = b.i WHERE a.i < 0",
+        "SELECT * FROM es a JOIN small b ON a.i = b.i WHERE a.i < 0",
         &["->  Hash (never executed)", "->  Seq Scan on small b (never executed)"],
     );
     s.simple_query("SET work_mem = '64kB'").expect("set");
     shows(
         &mut s,
-        "SELECT * FROM es a JOIN es b ON a.i = b.i",
-        &["->  Hash (actual rows=10000.00 loops=1)", "Buckets: 2048  Batches: 8  Memory Usage: 92kB"],
+        "SELECT count(*) FROM es a JOIN es b ON a.i = b.i",
+        &["->  Hash (actual rows=10000.00 loops=1)", "Buckets: 4096  Batches: 8  Memory Usage: 75kB"],
     );
     shows(
         &mut s,
-        "SELECT * FROM es a LEFT JOIN (SELECT * FROM es WHERE i % 2 = 0) b ON a.i = b.i",
-        &["Buckets: 2048 (originally 1024)  Batches: 4 (originally 1)  Memory Usage: 113kB"],
+        "SELECT count(*) FROM es a LEFT JOIN (SELECT i FROM es WHERE i % 2 = 0) b ON a.i = b.i",
+        &["Buckets: 4096 (originally 1024)  Batches: 2 (originally 1)  Memory Usage: 121kB"],
     );
 }
 
@@ -188,6 +188,8 @@ fn a_window_keeps_the_rows_in_reach() {
         ("sum(i) OVER (PARTITION BY q)", 59),
         ("sum(i) OVER (ORDER BY i ROWS BETWEEN 5 PRECEDING AND 7 FOLLOWING)", 23),
         ("sum(i) OVER (ORDER BY p GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)", 34),
+        ("lag(i, 30) OVER (ORDER BY i)", 30),
+        ("lead(i, 30) OVER (ORDER BY i)", 30),
         ("lag(i, p) OVER (PARTITION BY q ORDER BY i)", 59),
         ("rank() OVER (ORDER BY p)", 17),
         ("ntile(3) OVER (PARTITION BY q ORDER BY p)", 59),
@@ -198,6 +200,4 @@ fn a_window_keeps_the_rows_in_reach() {
     ] {
         shows(&mut s, &format!("SELECT t, {call} FROM w"), &[&format!("Storage: Memory  Maximum Storage: {kilobytes}kB")]);
     }
-    // All columns are read here: what is kept of a row is not yet cut down to the columns the query names.
-    shows(&mut s, "SELECT i, p, q, t, lag(i, 30) OVER (ORDER BY i) FROM w", &["Storage: Memory  Maximum Storage: 31kB"]);
 }

@@ -1006,8 +1006,7 @@ impl Vacuumed {
     }
 }
 
-/// `relation` (a table or an index) is getting new storage. `latest`: also forget what other transactions
-/// committed since the statement's snapshot.
+/// `relation` (a table or an index) is getting new storage.
 pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Result<()> {
     cx.txn.note_new_storage(relation, false);
     let (start, end) = record_range(relation);

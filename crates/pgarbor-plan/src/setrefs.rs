@@ -16,7 +16,7 @@
 //!   `InputRef(i)`. Scan nodes carry no rt_index: rt indexes restart in every sub-query, CTE and sub-plan
 //!   and self-joins reuse one table OID, so NEVER key anything by rt_index across nodes. Whole-row
 //!   `attnum 0` -> `Row` of the scan's column `InputRef`s; `tableoid` -> constant table OID; other system
-//!   columns 0A000. Scan `needed` masks are NOT computed in v1: leave every entry `true`.
+//!   columns 0A000. `narrow` has set the `needed` masks before.
 //! * **Project/ProjectSet/Filter/Sort/Limit/Distinct/Aggregate(input exprs)/WindowAgg/Materialize/LockRows/
 //!   ModifyTable input exprs**: each `Column` or non-trivial subtree equal (`PartialEq`, ignoring
 //!   `ColumnRef::pos`) to `child.vars[i]` becomes `InputRef(i)` (search the WHOLE subtree first, then
@@ -54,6 +54,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CaseArm, CaseExpr, ColumnRef, ExprKind, FrameBound, GroupingExpr, NullTest, RowExpr};
 use pgarbor_types::{Datum, TypeId};
 
+use crate::agg::grouping_mask;
 use crate::plan::{
     AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
     ProjectNode, TableRef,
@@ -192,7 +193,7 @@ impl<'a> Ctx<'a> {
 
 /// Which row an expression slot of a node is evaluated over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
     /// The node's own output row (scan quals, HAVING).
     Own,
     /// The child row (or `outer ++ inner` for joins).
@@ -236,6 +237,8 @@ fn aggregate_mode(a: &AggregateNode) -> GroupingMode {
 /// nodes down to an Aggregate.
 fn grouping_mode(node: &PlanNode) -> GroupingMode {
     match &node.kind {
+        // A projection puts the mask where its var is ([`mode_of`]).
+        NodeKind::Project(n) if grouping_mode(&n.input) == GroupingMode::Zero => GroupingMode::Zero,
         NodeKind::Aggregate(a) => aggregate_mode(a),
         NodeKind::Filter(n) => grouping_mode(&n.input),
         NodeKind::Sort(n) => grouping_mode(&n.input),
@@ -247,6 +250,12 @@ fn grouping_mode(node: &PlanNode) -> GroupingMode {
         NodeKind::WindowAgg(n) => grouping_mode(&n.input),
         _ => GroupingMode::Absent,
     }
+}
+
+/// `mode` of a row whose columns are `vars`: the mask column is where its var is.
+fn mode_of(vars: &[BoundExpr], mode: GroupingMode) -> GroupingMode {
+    let mask = grouping_mask();
+    vars.iter().position(|v| *v == mask).map_or(mode, |slot| GroupingMode::Slot(slot as u32))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -402,7 +411,7 @@ fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
 // Expression enumeration (every expression field of every node kind)
 // ---------------------------------------------------------------------------------------------
 
-type ExprFn<'f> = dyn FnMut(&mut BoundExpr, Scope) -> Result<()> + 'f;
+pub(crate) type ExprFn<'f> = dyn FnMut(&mut BoundExpr, Scope) -> Result<()> + 'f;
 
 fn each_opt(e: &mut Option<BoundExpr>, scope: Scope, f: &mut ExprFn<'_>) -> Result<()> {
     match e {
@@ -427,7 +436,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 
 /// Visit every expression field of `kind` (exhaustive over `NodeKind`), tagged with the row it is
 /// evaluated over. Children nodes are not entered.
-fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
+pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
@@ -553,6 +562,7 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
                 f(&mut k.expr, Scope::Input)?;
             }
         }
+        NodeKind::Memoize(n) => each_vec(&mut n.keys, Scope::NoRow, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -765,6 +775,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 out.push(&k.expr);
             }
         }
+        NodeKind::Memoize(n) => out.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -839,7 +850,7 @@ fn frame_bound_ref<'a>(b: &'a FrameBound, out: &mut Vec<&'a BoundExpr>) {
 /// Derive the output slots of a node the planner left without them (PG `set_upper_references` builds
 /// the target list types from the expressions). Idempotent; recurses into the input only where the
 /// output of a WindowAgg is the input row followed by the window results.
-fn ensure_out(node: &mut PlanNode) -> Result<()> {
+pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
     if !node.out.is_empty() {
         return Ok(());
     }
@@ -876,7 +887,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     ensure_out(node)?;
     let own_vars: Vec<BoundExpr> = std::mem::take(&mut node.vars);
     let own_mode = match &node.kind {
-        NodeKind::Aggregate(a) => aggregate_mode(a),
+        NodeKind::Aggregate(a) => mode_of(&own_vars, aggregate_mode(a)),
         _ => GroupingMode::Absent,
     };
     let scan = match &node.kind {
@@ -899,7 +910,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     let mut child_modes: Vec<GroupingMode> = Vec::new();
     for child in node.children_mut() {
         ensure_out(child)?;
-        child_modes.push(grouping_mode(child));
+        child_modes.push(mode_of(&child.vars, grouping_mode(child)));
         child_widths.push(child.width() as u32);
         child_vars.push(std::mem::take(&mut child.vars));
     }
@@ -1152,6 +1163,7 @@ mod tests {
         let qual = BoundExpr::and_all(vec![col(1, 1), col(2, 1)]);
         let mut j = PlanNode::new(
             NodeKind::NestedLoop(Box::new(NestedLoopNode {
+                inner_unique: false,
                 join_type: JoinType::Inner,
                 outer,
                 inner,
@@ -1203,6 +1215,7 @@ mod tests {
                     arg_types: vec![TypeId::INT4],
                 }],
                 grouping_sets: Some(vec![vec![0]]),
+                expected_groups: vec![1.0],
                 having: Some(agg_expr.clone()),
             })),
             outs(3),

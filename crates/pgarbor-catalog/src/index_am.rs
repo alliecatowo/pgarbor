@@ -507,6 +507,42 @@ pub fn strategy_operator(env: &CatalogEnv, opclass: Oid, strategy: i16) -> Optio
         .map(|o| o.operator)
 }
 
+/// What a temporal key asks of an operator class (PG `CompareType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Equal,
+    Overlap,
+    ContainedBy,
+}
+
+/// PG `GetOperatorFromCompareType` for a GiST operator class over its input type.
+pub fn compare_operator(env: &CatalogEnv, opclass: Oid, compare: Compare) -> Result<Oid> {
+    // The function that translates a comparison into a strategy is registered for the type "any".
+    const TRANSLATE_CMPTYPE: i16 = 12;
+    const ANY: Oid = 2276;
+    let (number, strategy, what) = match compare {
+        Compare::Equal => (3, 18, "an equality"),
+        Compare::Overlap => (7, 3, "an overlaps"),
+        Compare::ContainedBy => (8, 8, "a contained-by"),
+    };
+    let procs = opclass_family(env, opclass).map(|f| env.family_procs(f)).unwrap_or_default();
+    let translates = procs.iter().any(|p| p.lefttype == ANY && p.righttype == ANY && p.procnum == TRANSLATE_CMPTYPE);
+    let operator = translates.then(|| strategy_operator(env, opclass, strategy)).flatten();
+    if let Some(operator) = operator {
+        return Ok(operator);
+    }
+    let input = opclass_input_type(env, opclass).unwrap_or(0);
+    let ty = env.type_info(input).map_or_else(|| input.to_string(), |t| t.name.to_string());
+    let family = opclass_family(env, opclass).and_then(|f| env.opfamily_info(f)).map_or_else(|| "?".to_string(), |f| f.name);
+    let detail = match translates {
+        true => format!("There is no suitable operator in operator family \"{family}\" for access method \"gist\"."),
+        false => format!(
+            "Could not translate compare type {number} for operator family \"{family}\" of access method \"gist\"."
+        ),
+    };
+    Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not identify {what} operator for type {ty}")).with_detail(detail))
+}
+
 /// The equality operator of a btree or hash operator class over its input type
 /// (PG `get_opfamily_member_for_cmptype` with `COMPARE_EQ`).
 pub fn equality_operator(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {

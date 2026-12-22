@@ -79,13 +79,13 @@ pub(crate) fn create(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResul
 
 /// REINDEX CONCURRENTLY of the indexes `indexes` of one table. Their copies take their place, and an
 /// error leaves whatever there is of the copies and originals by then.
-pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<()> {
+pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>) -> Result<()> {
     let mut held = SessionLocks::default();
-    let rebuilt = rebuild_under(cx, table, indexes, &mut held);
+    let rebuilt = rebuild_under(cx, table, indexes, space, &mut held);
     held.release(cx).and(rebuilt)
 }
 
-fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], held: &mut SessionLocks) -> Result<()> {
+fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>, held: &mut SessionLocks) -> Result<()> {
     for &oid in [table].iter().chain(indexes) {
         held.lock(cx, oid)?;
     }
@@ -94,6 +94,9 @@ fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], held: &mut S
         for &index in indexes {
             let copy = ddl.copy_index(index)?;
             ddl.refresh_entry_order(copy)?;
+            if let Some(space) = space {
+                ddl.set_relation_tablespace(copy, space)?;
+            }
             copies.push(copy);
         }
         Ok(copies)

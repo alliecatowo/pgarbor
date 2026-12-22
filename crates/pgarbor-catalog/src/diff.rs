@@ -15,11 +15,11 @@
 //! - `Modified`: same identity in both with differences; `details` lists them in a stable order, e.g.
 //!   `type integer -> bigint`, `NOT NULL added`, `default (none) -> 0`, `owner postgres -> app`,
 //!   `renamed`-style changes are NOT detected (a rename is Removed + Added).
-//! Comparison inputs per kind: Relation (kind, persistence, owner, options, view query text,
+//! Comparison inputs per kind: Relation (kind, persistence, owner, options, tablespace, view query text,
 //! columns via the column rules, `acl`), Column (type + typmod via `format_type`, not-null, default
 //! text, identity/generated kind, collation name), Constraint (kind, columns by NAME, check text,
 //! fk target by name and actions, deferrability), Index (method, uniqueness, key texts, predicate,
-//! options), Sequence (all parameters), Type (enum labels in order / domain base+checks), Function
+//! options, tablespace), Sequence (all parameters), Type (enum labels in order / domain base+checks), Function
 //! (everything but the OID), Role (attributes except password hash: only whether a password is set),
 //! Schema (owner). Descriptions (comments) are compared as `comment` details.
 //!
@@ -295,6 +295,11 @@ fn acl_text(snap: &CatalogSnapshot, acl: Option<&Acl>) -> String {
             format!("{{{}}}", parts.join(","))
         }
     }
+}
+
+/// The name of a relation's tablespace; `(default)` without one of its own.
+fn tablespace_text(side: Side, oid: Oid) -> String {
+    side.snap.tablespace(oid).map_or_else(|| "(default)".to_string(), |t| t.name.clone())
 }
 
 fn persistence_word(p: Persistence) -> &'static str {
@@ -657,6 +662,7 @@ fn diff_relations(sa: Side, sb: Side, out: &mut Vec<Entry>) -> Result<()> {
         change(&mut d, "persistence", persistence_word(ra.persistence), persistence_word(rb.persistence));
         owner_change(&mut d, sa, ra.owner, sb, rb.owner);
         change(&mut d, "options", list_text(&ra.options), list_text(&rb.options));
+        change(&mut d, "tablespace", tablespace_text(sa, ra.tablespace), tablespace_text(sb, rb.tablespace));
         if let (Some(fa), Some(fb)) = (&ra.foreign, &rb.foreign) {
             let server = |s: Side, f: &ForeignTable| s.snap.foreign_server(f.server).map(|x| x.name.clone()).unwrap_or_default();
             change(&mut d, "server", server(sa, fa), server(sb, fb));
@@ -780,6 +786,7 @@ fn diff_indexes(sa: Side, sb: Side, out: &mut Vec<Entry>) {
         change(&mut d, "keys", index_keys_text(sa, x), index_keys_text(sb, y));
         change(&mut d, "predicate", expr_text(x.predicate.as_ref()), expr_text(y.predicate.as_ref()));
         change(&mut d, "options", list_text(&x.options), list_text(&y.options));
+        change(&mut d, "tablespace", tablespace_text(sa, x.tablespace), tablespace_text(sb, y.tablespace));
         let ca = comment_at(sa, class_oid::PG_CLASS, x.oid, 0);
         let cb = comment_at(sb, class_oid::PG_CLASS, y.oid, 0);
         comment_change(&mut d, ca.as_deref(), cb.as_deref());
@@ -996,6 +1003,7 @@ mod tests {
 
     fn table(oid: Oid, name: &str, columns: Vec<Column>) -> Relation {
         Relation { filenode: 0,
+            tablespace: 0,
             had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),

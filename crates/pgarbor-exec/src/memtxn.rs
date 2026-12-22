@@ -169,7 +169,7 @@ impl ExecTxn for MemTxn {
         self.relation_locks += 1;
         Ok(true)
     }
-    fn ensure_rewrite_snapshot(&self) -> Result<()> { Ok(()) }
+    fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> { Ok(()) }
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }
@@ -179,6 +179,14 @@ impl ExecTxn for MemTxn {
 
     fn other_database_session_users(&self, _oid: Oid) -> Vec<String> {
         Vec::new()
+    }
+
+    fn require_unused_database(&self, _oid: Oid, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn committed_database(&self, _oid: Oid) -> Result<Option<Box<dyn KvRead>>> {
+        Ok(None)
     }
 
     fn drop_database(&mut self, _oid: Oid, _name: &str, _force: bool) -> Result<()> {

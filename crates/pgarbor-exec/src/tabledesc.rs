@@ -93,7 +93,11 @@ pub struct IndexDesc {
     pub name: String,
     /// Queries use it; otherwise a concurrent build is not done with it (`index_unfinished`).
     pub valid: bool,
+    /// Equal keys are the same key of the index. Not set for `WITHOUT OVERLAPS`, whose operators are in
+    /// `exclusion`.
     pub unique: bool,
+    /// The constraint is a key with `WITHOUT OVERLAPS`.
+    pub without_overlaps: bool,
     pub primary: bool,
     /// Backs a DEFERRABLE constraint: a duplicate key is accepted and rechecked later
     /// (`index_maint`, "Deferrable unique indexes").
@@ -172,6 +176,8 @@ pub struct FkDesc {
     pub validated: bool,
     /// `ON DELETE SET NULL/DEFAULT (cols)`: subset of `cols` to reset (empty = all).
     pub delete_set_columns: Vec<i16>,
+    /// The last column of either side is a `PERIOD`: the referenced rows together cover it.
+    pub period: bool,
 }
 
 /// Everything DML needs to know about a table (module docs).
@@ -267,7 +273,7 @@ impl TableDesc {
     }
 
     pub fn unique_indexes(&self) -> impl Iterator<Item = &IndexDesc> {
-        self.indexes.iter().filter(|i| i.unique)
+        self.indexes.iter().filter(|i| i.unique || i.without_overlaps)
     }
     pub fn primary_index(&self) -> Option<&IndexDesc> {
         self.indexes.iter().find(|i| i.primary)
@@ -629,7 +635,8 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         oid: i.oid,
         name: i.name.clone(),
         valid: i.valid,
-        unique: i.unique,
+        unique: i.unique && !i.exclusion,
+        without_overlaps: i.unique && i.exclusion,
         primary: i.primary,
         deferrable: !i.immediate,
         nulls_not_distinct: i.nulls_not_distinct,
@@ -746,6 +753,7 @@ fn fk_desc(snap: &CatalogSnapshot, c: &Constraint) -> Result<FkDesc> {
         initially_deferred: c.initially_deferred,
         validated: c.validated,
         delete_set_columns: fk.delete_set_columns.clone(),
+        period: c.period,
     })
 }
 

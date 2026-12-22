@@ -33,7 +33,7 @@
 //! garbage past the committed end (recovery truncates them; the next txn overwrites them).
 use crate::batch::WriteBatch;
 use crate::btree;
-use crate::btree::read::RangeIter;
+use crate::btree::long_key::{self, KeyIter};
 use crate::container::handle::{ContainerInner, WriterState};
 use crate::container::tree_writer::TreeWriter;
 #[allow(unused_imports)]
@@ -142,21 +142,23 @@ impl<'c> WriteTxn<'c> {
 
     /// Point lookup in any tree visible to this txn (committed or built in this txn).
     pub fn get(&self, root: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        btree::read::get(self, root, key)
+        long_key::get(self, root, key)
     }
     /// Range scan in a tree visible to this txn.
     pub fn scan<'a>(&'a self, root: PageId, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        Ok(Box::new(RangeIter::new(self, root, lower, upper)?))
+        Ok(Box::new(KeyIter::new(self, root, lower, upper)?))
     }
     /// Insert/replace; returns the tree's new root.
     pub fn put(&mut self, root: PageId, key: &[u8], value: &[u8]) -> Result<btree::PutResult> {
-        let r = btree::insert::put(self, root, key, value)?;
+        let mut long = false;
+        let r = long_key::put(self, root, key, value, &mut long)?;
+        self.note_long_key(long);
         self.maybe_spill()?;
         Ok(r)
     }
     /// Delete; returns the tree's new root.
     pub fn delete(&mut self, root: PageId, key: &[u8]) -> Result<btree::DeleteResult> {
-        let r = btree::delete::delete(self, root, key)?;
+        let r = long_key::delete(self, root, key)?;
         self.maybe_spill()?;
         Ok(r)
     }
@@ -167,25 +169,36 @@ impl<'c> WriteTxn<'c> {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<btree::RangeDeleteResult> {
-        let r = btree::delete::delete_range(self, root, lower, upper)?;
+        let r = long_key::delete_range(self, root, lower, upper)?;
         self.maybe_spill()?;
         Ok(r)
     }
     /// Apply an overlay/batch to a tree (pgarbor-core commit path).
     pub fn apply(&mut self, root: PageId, batch: &WriteBatch) -> Result<PageId> {
-        let r = btree::bulk::apply_batch(self, root, batch)?;
+        let mut long = false;
+        let r = long_key::apply_batch(self, root, batch, &mut long)?;
+        self.note_long_key(long);
         self.maybe_spill()?;
         Ok(r)
     }
     /// Bulk-build a new tree from strictly ascending pairs (e.g. CREATE INDEX).
     pub fn build_tree(&mut self, items: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>) -> Result<PageId> {
-        let r = btree::bulk::build_from_sorted(self, items)?;
+        let mut long = false;
+        let r = long_key::build(self, items, &mut long)?;
+        self.note_long_key(long);
         self.maybe_spill()?;
         Ok(r)
     }
     /// `KvRead + KvWrite` view of one tree.
     pub fn tree<'t>(&'t mut self, root: PageId) -> TreeWriter<'t, 'c> {
         TreeWriter::new(self, root)
+    }
+
+    /// A build that does not know [`long_key`] must not open the file.
+    fn note_long_key(&self, long: bool) {
+        if long {
+            self.inner.required_features.fetch_or(crate::format::consts::FEATURE_LONG_KEYS, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn maybe_spill(&mut self) -> Result<()> {

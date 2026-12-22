@@ -303,7 +303,12 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterIndexColumnStatistics { if_exists, name, column, target } => {
             ddl_alter::bind_alter_index_column_statistics(b, *if_exists, name, column, *target)
         }
-        ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
+        ExtraStatement::AlterAllInTablespace { kind, from, owners, to, nowait } => {
+            ddl_alter_other::bind_alter_all_in_tablespace(b, *kind, from, owners, to, *nowait)
+        }
+        ExtraStatement::CreateTablespace { .. }
+        | ExtraStatement::DropTablespace { .. }
+        | ExtraStatement::AlterTablespace { .. } => ddl_alter_other::bind_tablespace(b, stmt),
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
         }

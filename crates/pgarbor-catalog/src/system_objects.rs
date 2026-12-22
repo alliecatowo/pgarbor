@@ -66,6 +66,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                 options: Vec::new(),
                 persistence: Persistence::default(),
                 parent: 0,
+                tablespace: if crate::builtin::is_shared_relation(system.table) { crate::builtin::GLOBAL_TABLESPACE } else { 0 },
             })
         })
         .collect()

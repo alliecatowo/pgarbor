@@ -75,6 +75,15 @@ impl QualName {
     }
 }
 
+/// Takes the name part starting with `prefix`, which the parser added to carry a clause, out of `name`: the rest
+/// of that part.
+pub fn take_marked(name: &mut ObjectName, prefix: &str) -> Option<String> {
+    let marked = |p: &ObjectNamePart| p.as_ident().and_then(|i| i.value.strip_prefix(prefix)).map(str::to_string);
+    let (at, value) = name.0.iter().enumerate().find_map(|(at, p)| marked(p).map(|value| (at, value)))?;
+    name.0.remove(at);
+    Some(value)
+}
+
 /// The relation name was written `ONLY name` (`parser_hier` marker as first part).
 pub fn is_only_marked(name: &ObjectName) -> bool {
     matches!(name.0.first(), Some(ObjectNamePart::Identifier(i)) if i.value == crate::parser_hier::ONLY_MARKER)

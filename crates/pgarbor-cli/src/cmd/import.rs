@@ -11,7 +11,7 @@ use crate::exit::Exit;
 use crate::open::{self, OpenSpec};
 use crate::paths;
 use crate::reports::{ImportReport, ScriptErrorJson};
-use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter};
+use crate::sql_script::{ItemKind, RestrictedMode, ScriptItem, ScriptSplitter};
 
 pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
     if args.single_transaction && args.continue_on_error {
@@ -74,15 +74,29 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
     }
 
     let mut script_controls_transaction = false;
+    let mut restricted = RestrictedMode::default();
     let mut process = |item: ScriptItem, session: &mut pgarbor::Session, ctx: &mut Ctx,
                        statements_run: &mut u64, copy_rows: &mut u64, errors: &mut Vec<ScriptErrorJson>,
                        failed: &mut bool| -> CliResult<bool> {
         match item.kind {
             ItemKind::Meta => {
-                if !matches!(item.text.trim(), "\\." | "\\connect" | "\\c" | "\\restrict" | "\\unrestrict") {
-                    ctx.info(&format!("ignoring psql meta-command {}", item.text));
+                if item.text.trim() == "\\." { return Ok(true); }
+                match restricted.command(&item.text) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        if !matches!(item.text.trim(), "\\connect" | "\\c") {
+                            ctx.info(&format!("ignoring psql meta-command {}", item.text));
+                        }
+                        Ok(true)
+                    }
+                    Err(message) => {
+                        if !ctx.json { let _ = writeln!(ctx.err, "{message}"); }
+                        errors.push(ScriptErrorJson { statement: item.index, line: item.line,
+                            sqlstate: pgarbor::SqlState::SYNTAX_ERROR.code().to_string(), message, context: None });
+                        *failed = true;
+                        Ok(args.continue_on_error)
+                    }
                 }
-                Ok(true)
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
                 let copy = crate::copy_io::install(session, &item);

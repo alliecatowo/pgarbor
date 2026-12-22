@@ -112,7 +112,7 @@ pub(crate) fn of_statement(
             default_privileges(spec.kind).map(|objects| vec![Command::DefaultPrivileges { objects }])
         }
         S::RefreshMatView { view, .. } => one(Some(ObjectAddress::relation(*view))),
-        S::Maintenance { kind, targets } => reindex(*kind, targets, before, after)
+        S::Maintenance { kind, targets, .. } => reindex(*kind, targets, before, after)
             .map(|indexes| indexes.into_iter().map(|i| object(ObjectAddress::relation(i))).collect()),
         S::DropOwned { .. } => Some(
             changes

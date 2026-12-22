@@ -183,6 +183,8 @@ pub enum ObjKind {
     Trigger,
     /// Planner statistics; the key OID is the relation's (amendment pgarbor-catalog-statistics).
     Stats,
+    /// pg_tablespace row (amendment pgarbor-catalog-tablespaces).
+    Tablespace,
     /// pg_parameter_acl row (amendment pgarbor-catalog-parameter-acl).
     ParameterAcl,
 }
@@ -205,6 +207,7 @@ impl ObjKind {
             ObjKind::Ext => b'x',
             ObjKind::Trigger => b'g',
             ObjKind::Stats => b's',
+            ObjKind::Tablespace => b'T',
             ObjKind::ParameterAcl => b'p',
         }
     }
@@ -224,12 +227,13 @@ impl ObjKind {
             b'x' => ObjKind::Ext,
             b'g' => ObjKind::Trigger,
             b's' => ObjKind::Stats,
+            b'T' => ObjKind::Tablespace,
             b'p' => ObjKind::ParameterAcl,
             _ => return None,
         })
     }
     /// All OID-keyed kinds (everything but Description).
-    pub const OID_KINDS: [ObjKind; 14] = [
+    pub const OID_KINDS: [ObjKind; 15] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -243,6 +247,7 @@ impl ObjKind {
         ObjKind::Ext,
         ObjKind::Trigger,
         ObjKind::Stats,
+        ObjKind::Tablespace,
         ObjKind::ParameterAcl,
     ];
 }
@@ -276,6 +281,7 @@ pub enum CatalogObject {
     Trigger(Trigger),
     /// Shared: a DDL statement copies the catalog data, and collected statistics can be large.
     Stats(std::sync::Arc<RelationStats>),
+    Tablespace(Tablespace),
     ParameterAcl(ParameterAcl),
 }
 
@@ -292,6 +298,7 @@ impl CatalogObject {
             CatalogObject::Function(f) => ObjectAddress::proc(f.oid),
             CatalogObject::Role(r) => ObjectAddress::new(ObjClass::Role, r.oid),
             CatalogObject::Database(d) => ObjectAddress::new(ObjClass::Database, d.oid),
+            CatalogObject::Tablespace(t) => ObjectAddress::new(ObjClass::Tablespace, t.oid),
             CatalogObject::Ext(e) => return e.address(),
             CatalogObject::Trigger(t) => ObjectAddress::new(ObjClass::Trigger, t.oid),
             CatalogObject::RoleMembership(_) | CatalogObject::Stats(_) | CatalogObject::ParameterAcl(_) => return None,
@@ -312,6 +319,7 @@ impl CatalogObject {
             CatalogObject::Trigger(_) => ObjKind::Trigger,
             CatalogObject::Stats(_) => ObjKind::Stats,
             CatalogObject::Ext(_) => ObjKind::Ext,
+            CatalogObject::Tablespace(_) => ObjKind::Tablespace,
             CatalogObject::ParameterAcl(_) => ObjKind::ParameterAcl,
         }
     }
@@ -330,6 +338,7 @@ impl CatalogObject {
             CatalogObject::Trigger(o) => o.oid,
             CatalogObject::Stats(o) => o.relation,
             CatalogObject::Ext(o) => o.oid(),
+            CatalogObject::Tablespace(o) => o.oid,
             CatalogObject::ParameterAcl(o) => o.oid,
         }
     }

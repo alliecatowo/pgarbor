@@ -38,6 +38,7 @@ use crate::oids;
 use crate::tuple;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// PG `FirstGenbkiObjectId`: type OIDs below this are built-in.
 const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
@@ -536,8 +537,9 @@ fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result
 }
 
 /// `record_eq` semantics. Named composites use the column equality operators via `compare::sql_eq`.
-/// Anonymous records: columns are compared in order up to the first NULL; a NULL column has no
-/// known type, so reaching one gives 42883 (PG's lookup of the unknown column's equality operator).
+/// Anonymous records without declared column types: columns are compared in order up to the first NULL; a
+/// NULL column has no known type, so reaching one gives 42883 (PG's lookup of the unknown column's
+/// equality operator).
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     let ty = rec_type(ctx);
     if ty.oid != oids::RECORD {

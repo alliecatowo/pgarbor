@@ -173,7 +173,7 @@ impl<'a> RelEstimate<'a> {
         self.column(attnum).and_then(|c| c.slot(KIND_CORRELATION)).and_then(|s| s.numbers.first()).map_or(0.0, |c| f64::from(*c))
     }
 
-    fn column(&self, attnum: i16) -> Option<&'a ColumnStats> {
+    pub(crate) fn column(&self, attnum: i16) -> Option<&'a ColumnStats> {
         self.stats?.column(attnum, false)
     }
 
@@ -330,7 +330,7 @@ impl<'a> RelEstimate<'a> {
     }
 
     /// `get_variable_numdistinct`.
-    fn distinct(&self, attnum: i16) -> f64 {
+    pub(crate) fn distinct(&self, attnum: i16) -> f64 {
         let whole = self.tuples.max(1.0);
         if self.is_unique(attnum) {
             return whole;
@@ -348,7 +348,7 @@ impl<'a> RelEstimate<'a> {
         known.then(|| self.distinct(attnum))
     }
 
-    fn is_unique(&self, attnum: i16) -> bool {
+    pub(crate) fn is_unique(&self, attnum: i16) -> bool {
         attnum == CTID_ATTNUM || self.env.snapshot().indexes_of(self.table).iter().any(|i| {
             i.unique && i.predicate.is_none() && matches!(i.key_columns(), [k] if k.column == Some(attnum))
         })
@@ -446,6 +446,11 @@ impl<'a> RelEstimate<'a> {
         let others = (distinct - mcv.numbers.len() as f64).max(1.0);
         let least = mcv.numbers.last().map_or(1.0, |f| f64::from(*f));
         ((present - common).max(0.0) / others).min(least)
+    }
+
+    /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
+    pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
+        self.inequality(&ColumnTest { attnum, op, value })
     }
 
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.
@@ -615,7 +620,7 @@ fn scalar(d: &Datum) -> Option<f64> {
     })
 }
 
-fn order(a: &Datum, b: &Datum) -> Option<Ordering> {
+pub(crate) fn order(a: &Datum, b: &Datum) -> Option<Ordering> {
     match (scalar(a), scalar(b)) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => match (a.as_str(), b.as_str()) {

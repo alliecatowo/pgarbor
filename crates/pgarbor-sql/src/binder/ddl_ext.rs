@@ -330,6 +330,11 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .language_by_name(&q.name)
                     .map(|l| ObjectAddress::new(ObjClass::Language, l.oid))
                     .ok_or_else(|| undefined(format!("language \"{shown}\" does not exist"))),
+                "TABLESPACE" => env
+                    .snapshot()
+                    .tablespace_by_name(&q.name)
+                    .map(|t| ObjectAddress::new(ObjClass::Tablespace, t.oid))
+                    .ok_or_else(|| pgarbor_catalog::errors::tablespace_does_not_exist(&q.name)),
                 "SERVER" => env
                     .snapshot()
                     .foreign_server_by_name(&q.name)

@@ -43,11 +43,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use pgarbor_catalog::{CatalogEnv, CatalogVersion};
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse_client;
+use pgarbor_sql::{parse_client, RawStatement};
 use pgarbor_types::io;
 use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
@@ -55,7 +57,7 @@ use pgarbor_types::text::encoding::TextCodec;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
 use crate::guc_derive;
-use crate::run_stmt::ParamValues;
+use crate::run_stmt::{ParamValues, MAX_CATALOG_ATTEMPTS};
 use crate::session::Session;
 use crate::types::{
     ColumnInfo, EncodedRow, FormatCode, PortalOutput, PortalStatus, StatementOutput, StatementResult,
@@ -88,6 +90,12 @@ pub struct Portal {
     pub state: PortalState,
     /// Number of savepoints open when the portal was bound.
     pub(crate) depth: usize,
+    /// The parsed statement, to bind it again when the catalog changes before the first Execute.
+    pub(crate) raw: Option<RawStatement>,
+    /// The statement is the query of a SQL PREPARE, which `raw` holds whole.
+    pub(crate) from_sql: bool,
+    /// Version of the catalog that `plan` was made with.
+    pub(crate) catalog_version: CatalogVersion,
 }
 
 /// Open portals by name (`""` = unnamed).
@@ -297,6 +305,7 @@ impl Session {
             column_formats(columns.len(), &result_formats)?;
         }
         let plan = self.plan_for(&ps, &params.values)?;
+        let catalog_version = ps.catalog_version;
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
@@ -309,6 +318,9 @@ impl Session {
             columns,
             state: PortalState::Ready,
             depth: self.portals.cursor_savepoints.len(),
+            raw: ps.raw,
+            from_sql: ps.from_sql,
+            catalog_version,
         };
         self.portals.insert(portal);
         Ok(())
@@ -407,7 +419,7 @@ impl Session {
     /// The state machine of module docs. Returns the next state and this Execute's output.
     fn advance_portal(
         &mut self,
-        portal: &Portal,
+        portal: &mut Portal,
         state: PortalState,
         max_rows: u32,
     ) -> Result<(PortalState, PortalOutput)> {
@@ -429,27 +441,66 @@ impl Session {
             PortalState::Buffered { rows, tag } => self.serve_buffered(portal, rows, tag, limit, notices, Vec::new()),
             PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
-                (Some(plan), Some(BoundStatement::Query(_))) => {
-                    let mut notices = notices;
-                    let stream = self.open_stream(portal, plan, limit.is_some(), &mut notices)?;
-                    self.fetch_stream(portal, stream, limit, notices, Vec::new())
-                }
+                (Some(_), Some(BoundStatement::Query(_))) => self.start_stream(portal, limit, notices),
                 _ => self.run_once(portal, limit, notices),
             },
         }
     }
 
+    /// Run a query's plan up to the first `limit` rows. Like any other statement of a READ COMMITTED
+    /// transaction it starts again, bound to the new catalog, when it had to wait for DDL or finds that
+    /// DDL committed after the portal was bound. No row has been sent then.
+    fn start_stream(
+        &mut self,
+        portal: &mut Portal,
+        limit: Option<usize>,
+        notices: Vec<PgError>,
+    ) -> Result<(PortalState, PortalOutput)> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut raised = notices.clone();
+            let run = self
+                .open_stream(portal, limit.is_some(), &mut raised)
+                .and_then(|stream| self.fetch_stream(portal, stream, limit, raised, Vec::new()));
+            match run {
+                Err(e)
+                    if attempt < MAX_CATALOG_ATTEMPTS
+                        && is_catalog_retry(&e)
+                        && self.read_committed()
+                        && !self.mid_statement_commit => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// Bind and plan the statement of `portal` again if the catalog is not the one it was planned with.
+    fn replan_portal(&mut self, portal: &mut Portal, env: &CatalogEnv) -> Result<()> {
+        let version = env.snapshot().version();
+        let Some(raw) = portal.raw.as_ref().filter(|_| portal.catalog_version != version) else { return Ok(()) };
+        let types = portal.params.types.clone();
+        let (statement, columns) = self.rebind(env, raw, types.clone(), portal.from_sql, portal.columns.as_deref())?;
+        let values = Some(portal.params.values.clone()).filter(|values| !values.is_empty());
+        portal.plan = Some(self.build_plan(&statement.statement, types, values)?.plan);
+        portal.statement = Some(statement.statement);
+        portal.columns = columns;
+        portal.catalog_version = version;
+        Ok(())
+    }
+
     /// Start the plan of `portal`. `suspendable`: other statements may run before its last row is read.
     fn open_stream(
         &mut self,
-        portal: &Portal,
-        plan: &Plan,
+        portal: &mut Portal,
         suspendable: bool,
         notices: &mut Vec<PgError>,
     ) -> Result<PlanStream> {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
         let env = self.refresh_env()?;
+        self.replan_portal(portal, &env)?;
+        let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
+        let plan = plan.as_ref();
         let (stream, side) = self.with_exec(
             plan_command(plan.kind),
             &env,
@@ -494,8 +545,7 @@ impl Session {
         let mut stream = match std::mem::replace(&mut portal.state, PortalState::Ready) {
             PortalState::Streaming(stream) => stream,
             PortalState::Ready => {
-                let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
-                self.open_stream(&portal, &plan, false, &mut notices)?
+                self.open_stream(&mut portal, false, &mut notices)?
             }
             _ => return Err(PgError::internal("the portal does not stream rows")),
         };
@@ -560,8 +610,8 @@ impl Session {
                 let mut stream = match state {
                     PortalState::Streaming(stream) => stream,
                     _ => match (portal.plan.clone(), portal.statement.as_ref()) {
-                        (Some(plan), Some(BoundStatement::Query(_))) => {
-                            self.open_stream(portal, &plan, true, &mut notices)?
+                        (Some(_), Some(BoundStatement::Query(_))) => {
+                            self.open_stream(portal, true, &mut notices)?
                         }
                         _ => {
                             return Err(PgError::unimplemented(

@@ -325,6 +325,7 @@ pub(crate) fn store_update(
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
+    constraints::check_rls_wco(ex, td, &new_row, WcoKind::ViewCheck)?;
     Ok(new_row)
 }
 

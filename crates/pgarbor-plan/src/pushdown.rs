@@ -363,6 +363,7 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
         right,
         quals: own,
         lateral,
+        above,
     } = j;
     let lrels = left.rels.clone();
     let rrels = right.rels.clone();
@@ -427,6 +428,7 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
             right,
             quals: keep,
             lateral,
+            above,
         },
         residual,
     ))
@@ -672,6 +674,7 @@ mod tests {
                 right: r,
                 quals,
                 lateral: false,
+                above: None,
             })),
             vars,
             out,

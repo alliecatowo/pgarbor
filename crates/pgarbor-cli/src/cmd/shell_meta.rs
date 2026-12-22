@@ -5,6 +5,7 @@ use std::{io::Write, time::Instant};
 use pgarbor::Session;
 
 use crate::ctx::{CliError, Ctx};
+use crate::sql_script::RestrictedMode;
 
 /// What the shell loop should do next.
 // CONTRACT
@@ -20,6 +21,7 @@ pub enum MetaOutcome {
 pub struct ShellSettings {
     pub timing: bool,
     pub expanded: bool,
+    pub restricted: RestrictedMode,
 }
 
 /// Run one backslash line (`line` starts with `\\`, no trailing newline).
@@ -30,6 +32,11 @@ pub fn run_meta(
     branch: &str,
     line: &str,
 ) -> Result<MetaOutcome, CliError> {
+    match settings.restricted.command(line) {
+        Ok(true) => return Ok(MetaOutcome::Continue),
+        Ok(false) => {}
+        Err(message) => { write_diagnostic(ctx, &message); return Ok(MetaOutcome::Continue); }
+    }
     let (command, plus, arg) = parse_command(line);
     let arg = arg.trim();
     match command.as_str() {

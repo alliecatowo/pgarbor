@@ -437,6 +437,7 @@ fn stage_tokens(
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
+    let toks = not_before_exists(toks);
 
     let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
     let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
@@ -487,7 +488,8 @@ fn stage_tokens(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(parenthesize_frame_strings(mark_group_quantifier(rewrite_fetch_expression(toks))));
         let toks = create_table_oids(toks);
-        let toks = flatten_nested_grouping_sets(toks);
+        let toks = crate::temporal_keys::mark(toks, src)?;
+        let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = unwrap_left_joins(toks);
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
@@ -899,16 +901,10 @@ fn gs_split_commas(s: &[TokenWithSpan], from: usize, to: usize) -> Vec<(usize, u
     ranges
 }
 
-/// Function names that stand for a `ROLLUP (..)` / `CUBE (..)` element of `GROUPING SETS`; each argument
-/// is one unit, in parentheses (read back by `binder::group`).
-pub(crate) const ROLLUP_MARKER: &str = "\0pgarbor rollup";
-pub(crate) const CUBE_MARKER: &str = "\0pgarbor cube";
-
-/// Rewrite the elements of the `GROUPING SETS (...)` body `s[from..to]` into `out`: a nested
-/// `GROUPING SETS (..)` contributes its own elements, `CUBE`/`ROLLUP` become marker calls (gram.y
-/// `group_by_item`). Returns false when the body is not of that shape (the caller keeps the tokens).
+/// Expand the elements of the `GROUPING SETS (...)` body `s[from..to]` into `out`: a nested
+/// `GROUPING SETS (..)` contributes its own elements (gram.y `group_by_item`). Returns false when the body
+/// is not of that shape (the caller keeps the tokens).
 fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<TokenWithSpan>>, changed: &mut bool) -> bool {
-    let mk = |t: Token| TokenWithSpan::new(t, Span::empty());
     let word = |k: usize| s.get(k).and_then(|t| bare_word(&t.token));
     for (a, b) in gs_split_commas(s, from, to) {
         if a >= b {
@@ -919,45 +915,10 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
             && word(a + 1).as_deref() == Some("SETS")
             && matches!(s.get(a + 2).map(|t| &t.token), Some(Token::LParen))
             && closes_at_end(a + 2);
-        let cube_or_rollup = match word(a).as_deref() {
-            Some("CUBE") => Some(true),
-            Some("ROLLUP") => Some(false),
-            _ => None,
-        };
         if is_gs {
             if a + 3 >= b - 1 || !gs_expand(s, a + 3, b - 1, out, changed) {
                 return false;
             }
-            *changed = true;
-        } else if let (Some(is_cube), true) = (
-            cube_or_rollup,
-            matches!(s.get(a + 1).map(|t| &t.token), Some(Token::LParen)) && closes_at_end(a + 1),
-        ) {
-            if a + 2 >= b - 1 {
-                return false;
-            }
-            // Units: one expression or a parenthesized list each.
-            let mut units: Vec<Vec<TokenWithSpan>> = Vec::new();
-            for (ua, ub) in gs_split_commas(s, a + 2, b - 1) {
-                if ua >= ub {
-                    return false;
-                }
-                let wrapped = matches!(s[ua].token, Token::LParen) && gs_matching_paren(s, ua) == Some(ub - 1);
-                units.push(if wrapped { s[ua + 1..ub - 1].to_vec() } else { s[ua..ub].to_vec() });
-            }
-            let span = s[a].span;
-            let name = if is_cube { CUBE_MARKER } else { ROLLUP_MARKER };
-            let mut e = vec![marker_word(name, span), mk(Token::LParen)];
-            for (i, unit) in units.into_iter().enumerate() {
-                if i > 0 {
-                    e.push(mk(Token::Comma));
-                }
-                e.push(mk(Token::LParen));
-                e.extend(unit);
-                e.push(mk(Token::RParen));
-            }
-            e.push(mk(Token::RParen));
-            out.push(e);
             *changed = true;
         } else {
             out.push(s[a..b].to_vec());
@@ -1015,9 +976,9 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// `GROUP BY GROUPING SETS (a, GROUPING SETS (b, CUBE (c)), ROLLUP (d, e))`: sqlparser 0.63 reads only
-/// plain expressions and tuples as grouping-set elements. A nested `GROUPING SETS` merges into the outer
-/// list (PG `flatten_grouping_sets`); `CUBE` and `ROLLUP` elements become marker calls. Statements
-/// without such an element are returned unchanged.
+/// plain expressions and tuples as grouping-set elements. The elements of a nested `GROUPING SETS` are put
+/// into the list around it, as PostgreSQL does; a nested `CUBE` or `ROLLUP` parses as a function call, which
+/// the binder reads (`binder::group`). Statements without a nested list are returned unchanged.
 fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let has_gs = toks.windows(1).any(|w| bare_word(&w[0].token).as_deref() == Some("SETS"));
     if !has_gs {
@@ -1997,7 +1958,7 @@ fn public_before_grantees(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     toks
 }
 
-fn bare_word(t: &Token) -> Option<String> {
+pub(crate) fn bare_word(t: &Token) -> Option<String> {
     match t {
         Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
         _ => None,
@@ -2294,6 +2255,81 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
         Some(last) => matches!(bare_word(&last.token).as_deref(), Some("OPERATOR" | "EXISTS")),
         None => false,
     }
+}
+
+/// `NOT EXISTS (...) IS NULL` is `NOT (EXISTS (...) IS NULL)`: every operator but `AND` and `OR` binds tighter
+/// than `NOT` (gram.y). sqlparser takes `NOT EXISTS (...)` as one operand, so an `EXISTS` with such an operator
+/// behind it goes in parentheses, which hide it from that rule.
+fn not_before_exists(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize| bare_word(&toks[i].token);
+    let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let mut groups = Vec::new();
+    for (at, w) in significant.windows(3).enumerate() {
+        let exists = word(w[1]).as_deref() == Some("EXISTS") && matches!(toks[w[2]].token, Token::LParen);
+        if !exists || word(w[0]).as_deref() != Some("NOT") {
+            continue;
+        }
+        // `IF NOT EXISTS` is no expression.
+        if at > 0 && word(significant[at - 1]).as_deref() == Some("IF") {
+            continue;
+        }
+        let Some(close) = closing_paren(&toks, w[2]) else { continue };
+        let operator = match next_significant(&toks, close + 1).map(|next| (&toks[next].token, word(next))) {
+            Some((Token::Word(_), Some(next))) => matches!(
+                next.as_str(),
+                "IS" | "ISNULL" | "NOTNULL" | "NOT" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" | "BETWEEN" | "COLLATE" | "AT"
+                    | "OPERATOR"
+            ),
+            Some((Token::Word(_), None) | (Token::EOF | Token::RParen | Token::RBracket | Token::Comma, _)) => false,
+            Some((Token::SemiColon | Token::Colon, _)) | None => false,
+            Some(_) => true,
+        };
+        if operator {
+            groups.push((w[1], close));
+        }
+    }
+    in_parens(toks, &groups)
+}
+
+/// `toks` with a pair of parentheses around the tokens from the first to the second index of each group.
+fn in_parens(toks: Vec<TokenWithSpan>, groups: &[(usize, usize)]) -> Vec<TokenWithSpan> {
+    if groups.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * groups.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        let span = t.span;
+        out.extend(groups.iter().filter(|g| g.0 == i).map(|_| synth(Token::LParen, span)));
+        out.push(t);
+        out.extend(groups.iter().filter(|g| g.1 == i).map(|_| synth(Token::RParen, span)));
+    }
+    out
+}
+
+/// An element of `CUBE`, `ROLLUP` or `GROUPING SETS` that begins with a parenthesis but goes on after it,
+/// `ROLLUP ((a) + 1)`, or that is a sub-select goes in parentheses: sqlparser reads the first ones as the
+/// list of the element's expressions.
+fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut groups = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("CUBE" | "ROLLUP" | "SETS")) {
+            continue;
+        }
+        let Some(open) = next_significant(&toks, i + 1).filter(|&k| matches!(toks[k].token, Token::LParen)) else { continue };
+        let Some(close) = closing_paren(&toks, open) else { continue };
+        for (from, to) in gs_split_commas(&toks, open + 1, close) {
+            let Some(first) = next_significant(&toks, from).filter(|&k| k < to) else { continue };
+            let last = (first..to).rfind(|&k| !matches!(toks[k].token, Token::Whitespace(_)));
+            if let (Token::LParen, Some(last)) = (&toks[first].token, last) {
+                let select = next_significant(&toks, first + 1).and_then(|k| bare_word(&toks[k].token));
+                let select = matches!(select.as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                if select || closing_paren(&toks, first).is_some_and(|end| end != last) {
+                    groups.push((first, last));
+                }
+            }
+        }
+    }
+    in_parens(toks, &groups)
 }
 
 /// `(VALUES ...)` written where an expression is expected is a subquery (gram.y `select_with_parens`),
@@ -3172,12 +3208,10 @@ fn ident_text(t: &Token) -> Option<String> {
 }
 
 /// The `USING access_method` and `TABLESPACE name` clauses of `CREATE TABLE [AS]` and `CREATE MATERIALIZED
-/// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements. PGArbor
-/// has the built-in access methods only (`heap` for tables, the index methods for indexes) and the
-/// `pg_default` tablespace, so the clauses are validated here (PG `get_table_am_oid`, `get_tablespace_oid`)
-/// and removed when they name the defaults: 55000 `access method "btree" is not of type TABLE`, 42704 for
-/// unknown names, and the `pg_global` rejection of `DefineRelation`.
-fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+/// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements, so they are
+/// removed, and the names travel as leading parts of the table name. The built-in index methods are refused
+/// here: 55000 `access method "btree" is not of type TABLE`.
+fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().take(8).map(|&i| bare_word(&toks[i].token).unwrap_or_default()).collect();
     let mut k = 1;
@@ -3195,6 +3229,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     let mut depth = 0usize;
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
+    let mut tablespace: Option<String> = None;
     let mut n = 0;
     while n < sig.len() {
         let i = sig[n];
@@ -3219,25 +3254,13 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                                 _ => user_am = Some(name.clone()),
                             }
                         } else {
-                            match name.as_str() {
-                                "pg_default" => {}
-                                "pg_global" => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                                        "only shared relations can be placed in pg_global tablespace",
-                                    ));
-                                }
-                                _ => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::UNDEFINED_OBJECT,
-                                        format!("tablespace \"{name}\" does not exist"),
-                                    ));
-                                }
-                            }
+                            tablespace = Some(name);
                         }
                         remove.push(i);
                         remove.push(sig[n + 1]);
                         n += 1;
+                    } else if let (true, Some(&at)) = (n > k + 1, sig.get(n + 1)) {
+                        return Err(unexpected_token(toks, at, src));
                     }
                 }
                 _ => {}
@@ -3251,26 +3274,71 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     }
     let mut out: Vec<TokenWithSpan> =
         toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
-    if let Some(am) = user_am {
-        // `MATERIALIZED VIEW` is one word longer than `TABLE`.
-        let name_at = if is_matview { k + 2 } else { k + 1 };
-        let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
-        if let Some(&at) = sig.get(after) {
-            let marker = Word {
-                value: format!("{TABLE_AM_MARKER}{am}"),
-                quote_style: Some('"'),
-                keyword: Keyword::NoKeyword,
-            };
-            let span = toks[at].span;
-            // Nothing is removed before the name, so its index is unchanged.
-            out.splice(
-                at..at,
-                [TokenWithSpan::new(Token::Word(marker), span), TokenWithSpan::new(Token::Period, span)],
-            );
+    let markers = [(TABLE_AM_MARKER, user_am), (TABLESPACE_MARKER, tablespace)];
+    // `MATERIALIZED VIEW` is one word longer than `TABLE`.
+    let name_at = if is_matview { k + 2 } else { k + 1 };
+    let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
+    if let Some(&at) = sig.get(after) {
+        // Nothing is removed before the name, so its index is unchanged.
+        for (marker, name) in markers {
+            if let Some(name) = name {
+                insert_name_part(&mut out, at, &format!("{marker}{name}"));
+            }
         }
     }
     Ok(out)
 }
+
+/// Puts `part` in front of the name that starts at token `at`.
+fn insert_name_part(toks: &mut Vec<TokenWithSpan>, at: usize, part: &str) {
+    let Some(span) = toks.get(at).map(|t| t.span) else { return };
+    let part = Token::make_word(part, Some('"'));
+    toks.splice(at..at, [TokenWithSpan::new(part, span), TokenWithSpan::new(Token::Period, span)]);
+}
+
+/// The `TABLESPACE name` of `CREATE INDEX`, which sqlparser does not read: removed, and carried as a part of the
+/// table name.
+fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
+    if word(0).as_deref() != Some("CREATE") || word(index_at).as_deref() != Some("INDEX") {
+        return Ok(toks);
+    }
+    let Some(on) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return Ok(toks) };
+    let table = if word(on + 1).as_deref() == Some("ONLY") { on + 2 } else { on + 1 };
+    let mut k = table;
+    let mut seen_keys = false;
+    while k < sig.len() {
+        if matches!(toks[sig[k]].token, Token::LParen) {
+            seen_keys = true;
+            let next = after_group(&toks, &sig, k);
+            if next == k {
+                break;
+            }
+            k = next;
+            continue;
+        }
+        match word(k).as_deref() {
+            Some("WHERE") if seen_keys => break,
+            Some("TABLESPACE") if seen_keys => {
+                let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
+                    return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
+                };
+                let mut out = toks.clone();
+                out.drain(sig[k]..=sig[k + 1]);
+                insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
+                return Ok(out);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Ok(toks)
+}
+
+/// Prefix of the marker name part that carries the `TABLESPACE name` clause of a CREATE statement.
+pub const TABLESPACE_MARKER: &str = "\0pgarbor tablespace ";
 
 /// Prefix of the marker name part that carries `CREATE TABLE ... USING <user access method>`.
 pub const TABLE_AM_MARKER: &str = "\0pgarbor table am ";
@@ -7196,7 +7264,7 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
 }
 
 /// 42601 at a token, or at the end of the text.
-fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgError {
+pub(crate) fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgError {
     if matches!(toks[at].token, Token::EOF) {
         return PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, "syntax error at end of input");
     }
@@ -7513,27 +7581,36 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
 /// (see [`mark_set_access_method`]). The method name follows; nothing follows for `DEFAULT`.
 pub const SET_ACCESS_METHOD_MARKER: &str = "\0pgarbor set access method:";
 
-/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`). sqlparser lacks it,
-/// so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
-fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// The same for `SET TABLESPACE`; the tablespace name follows.
+pub const SET_TABLESPACE_MARKER: &str = "\0pgarbor set tablespace:";
+
+/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`) and `SET TABLESPACE name`.
+/// sqlparser lacks them, so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
+fn mark_set_access_method(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
-        return toks;
+        return Ok(toks);
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0usize;
     for k in 2..sig.len() {
         // A method named `set` belongs to the clause before it and starts no clause of its own.
-        if sig[k] < copied
-            || word(k).as_deref() != Some("SET")
-            || word(k + 1).as_deref() != Some("ACCESS")
-            || word(k + 2).as_deref() != Some("METHOD")
-        {
+        if sig[k] < copied || word(k).as_deref() != Some("SET") {
             continue;
         }
-        let Some(&name_at) = sig.get(k + 3) else { continue };
-        let name = if word(k + 3).as_deref() == Some("DEFAULT") {
+        let (marker, name_k) = match (word(k + 1).as_deref(), word(k + 2).as_deref()) {
+            (Some("ACCESS"), Some("METHOD")) => (SET_ACCESS_METHOD_MARKER, k + 3),
+            (Some("TABLESPACE"), _) => (SET_TABLESPACE_MARKER, k + 2),
+            _ => continue,
+        };
+        let Some(&name_at) = sig.get(name_k) else {
+            if marker == SET_TABLESPACE_MARKER {
+                return Err(unexpected_token(&toks, toks.len() - 1, src));
+            }
+            continue;
+        };
+        let name = if marker == SET_ACCESS_METHOD_MARKER && word(name_k).as_deref() == Some("DEFAULT") {
             String::new()
         } else {
             match ident_text(&toks[name_at].token) {
@@ -7547,11 +7624,11 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
         out.push(TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span));
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
-        out.push(TokenWithSpan::new(Token::make_word(&format!("{SET_ACCESS_METHOD_MARKER}{name}"), Some('"')), toks[name_at].span));
+        out.push(TokenWithSpan::new(Token::make_word(&format!("{marker}{name}"), Some('"')), toks[name_at].span));
         copied = name_at + 1;
     }
     out.extend_from_slice(&toks[copied..]);
-    out
+    Ok(out)
 }
 
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
@@ -8055,7 +8132,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
     let toks = notify_dollar_payload(&toks);
-    let toks = table_storage_clauses(&toks)?;
+    let toks = index_tablespace_clause(table_storage_clauses(&toks, src)?, src)?;
     let toks = alter_column_type_collation(toks);
     let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);
@@ -8117,7 +8194,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
     let toks = mark_table_not_null(toks);
-    let toks = mark_set_access_method(toks);
+    let toks = mark_set_access_method(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_parenthesized_set_operand(&toks);

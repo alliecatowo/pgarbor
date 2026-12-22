@@ -1332,7 +1332,7 @@ fn index_only(st: &PlannerState, scan: &LogicalScan, idx: &Index, predicate: &[B
 
 /// Attribute number of the variable that stands for column `attnum` where an index-only scan leaves it
 /// NULL. No expression names it, so a use of the column that the planner did not foresee is an error.
-fn unread_attnum(attnum: i16) -> i16 {
+pub(crate) fn unread_attnum(attnum: i16) -> i16 {
     i16::MIN.saturating_add(attnum)
 }
 
@@ -1686,6 +1686,7 @@ mod tests {
                 include: Vec::new(),
                 predicate: None,
                 options: Vec::new(),
+                tablespace: None,
                 if_not_exists: false,
                 concurrently: false,
                 only: false,

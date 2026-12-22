@@ -458,6 +458,26 @@ pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>],
     toast(env, columns, row).map(|(size, _)| size)
 }
 
+/// A value of an index entry is compressed when it is longer than this (`TOAST_INDEX_TARGET`).
+const TOAST_INDEX_TARGET: usize = (PAGE_SIZE - max_align(PAGE_HEADER + LINE_POINTER)) / 16;
+
+/// Length of the index tuple with these values (`index_form_tuple`).
+pub fn index_tuple_size(env: &dyn TypeEnv, columns: &[StoredColumn], values: &[Datum]) -> Result<usize> {
+    let mut attrs = measure(env, columns, values)?;
+    for (attr, value) in attrs.iter_mut().zip(values) {
+        if let Some(attr) = attr {
+            if attr.shape.len == -1 && attr.size > TOAST_INDEX_TARGET && matches!(attr.shape.storage, b'x' | b'm') {
+                attr.compress(env, value)?;
+            }
+        }
+    }
+    // The bitmap has room for INDEX_MAX_KEYS columns whatever the index has.
+    const INDEX_TUPLE_HEADER: usize = 8;
+    const BITMAP: usize = 4;
+    let header = if values.iter().any(Datum::is_null) { INDEX_TUPLE_HEADER + BITMAP } else { INDEX_TUPLE_HEADER };
+    Ok(max_align(max_align(header) + data_size(&attrs)))
+}
+
 /// [`tuple_size`] of one row, and the bytes in the TOAST table of each value moved out of it.
 pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, Vec<usize>)> {
     let (size, attrs) = toast(env, columns, row)?;
