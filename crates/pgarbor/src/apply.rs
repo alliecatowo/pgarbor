@@ -586,21 +586,22 @@ fn statement(t: &TableChanges, change: &RowChange) -> String {
     }
 }
 
-/// Run all row changes, deletes first. A statement that violates a constraint is retried after the
+/// Run all row changes, deletes last: ON DELETE CASCADE must not reach a row the branch moved to
+/// another parent row before it deleted the old one. A statement that violates a constraint is retried after the
 /// others, so that rows referring to each other can go in any order; the error is reported when a
 /// whole pass makes no progress.
 fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
     let mut pending = Vec::new();
     let order: [fn(&RowChange) -> bool; 3] =
-        [|c| c.after.is_none(), |c| c.before.is_some() && c.after.is_some(), |c| c.before.is_none()];
+        [|c| c.before.is_none(), |c| c.before.is_some() && c.after.is_some(), |c| c.after.is_none()];
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
                 pending.push(statement(t, change));
                 match pass {
-                    0 => report.deleted += 1,
+                    0 => report.inserted += 1,
                     1 => report.updated += 1,
-                    _ => report.inserted += 1,
+                    _ => report.deleted += 1,
                 }
             }
         }
