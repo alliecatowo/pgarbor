@@ -6,7 +6,7 @@ use pgarbor_types::oids;
 use pgarbor_types::xml::{map_name, Standalone};
 use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Value};
 
-use super::coerce;
+use super::{coerce, diag};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
 use crate::ir::{BoundExpr, ExprKind, XmlExpr, XmlOp};
@@ -47,9 +47,10 @@ fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Resu
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 
-fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+/// An argument of any type, with its cursor position.
+fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
     let arg = bind_arg(b, e, ec)?;
-    coerce::resolve_unknown_output(b, &arg)
+    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
 }
 
 /// The XML name of a labelled value: the label, else the name of the column it references.
@@ -85,23 +86,25 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
             let count: usize = field(2)?.parse().map_err(|_| broken())?;
             let mut attributes: Vec<String> = Vec::with_capacity(count);
             for (i, a) in args.iter().enumerate() {
+                let (value, pos) = any(b, a, ec)?;
                 if i < count {
-                    let name = value_name(field(3 + i)?, a, "attribute")?;
+                    let name = value_name(field(3 + i)?, a, "attribute").map_err(|e| diag::with_position(e, pos))?;
                     if attributes.contains(&name) {
                         let message = format!("XML attribute name \"{name}\" appears more than once");
-                        return Err(PgError::new(SqlState::SYNTAX_ERROR, message));
+                        return Err(diag::with_position(PgError::new(SqlState::SYNTAX_ERROR, message), pos));
                     }
                     attributes.push(name);
                 }
-                bound.push(any(b, a, ec)?);
+                bound.push(value);
             }
             XmlOp::Element { name: map_name(field(1)?, false, false), attributes }
         }
         "xmlforest" => {
             let mut names = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                names.push(value_name(field(1 + i)?, a, "element")?);
-                bound.push(any(b, a, ec)?);
+                let (value, pos) = any(b, a, ec)?;
+                names.push(value_name(field(1 + i)?, a, "element").map_err(|e| diag::with_position(e, pos))?);
+                bound.push(value);
             }
             XmlOp::Forest { names }
         }

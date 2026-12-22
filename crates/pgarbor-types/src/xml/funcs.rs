@@ -1,7 +1,7 @@
 //! The builtin xml functions and `xmlagg` (PG `utils/adt/xml.c`).
 use pgarbor_common::{PgError, Result, SqlState};
 
-use super::parser::{Doc, Kind};
+use super::parser::{self, Doc, Kind, Options};
 use super::xpath::{self, Evaluator, NodeRef, Value};
 use super::{comment, concat, escape_text, parse_value, serialize};
 use crate::array::Array;
@@ -34,11 +34,15 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "xpath" => xpath_values,
         "xmlexists" | "xpath_exists" => exists,
         // The two-argument forms are SQL-language wrappers that pass no namespaces.
-        _ if proc.oid == 2932 => xpath_values,
-        _ if proc.oid == 3050 => exists,
+        _ if proc.oid == 2932 => |args, ctx| xpath_values(args, ctx).map_err(|e| in_wrapper(e, "xpath")),
+        _ if proc.oid == 3050 => |args, ctx| exists(args, ctx).map_err(|e| in_wrapper(e, "xpath_exists")),
         _ => return None,
     };
     Some(FuncImpl::Scalar(function))
+}
+
+fn in_wrapper(e: PgError, name: &str) -> PgError {
+    e.with_context_line(format!("SQL function \"{name}\" statement 1"))
 }
 
 fn xpath_values(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
@@ -64,7 +68,7 @@ fn namespace_pairs(value: Option<&Datum>) -> Result<Vec<(String, String)>> {
     }
     if array.dims.len() != 2 || array.dims.get(1).is_none_or(|d| d.0 != 2) {
         return Err(PgError::new(SqlState(*b"22000"), "invalid array for XML namespace mapping").with_detail(
-            "The array must be two-dimensional with the length of the second axis equal to 2.",
+            "The array must be two-dimensional with length of the second axis equal to 2.",
         ));
     }
     let mut out = Vec::new();
@@ -101,8 +105,12 @@ fn evaluate(
         return Err(PgError::new(SqlState(*b"10608"), "empty XPath expression"));
     }
     let data = text(args, 1)?;
-    let doc = match parse_value(data, true, false) {
-        Ok(parsed) => parsed.doc,
+    // Namespace errors, which `xml_in` accepts, are fatal here.
+    let options = Options { document: true, drop_blanks: false, strict_namespaces: true };
+    let doc = match parse_value(data, true, false).and_then(|_| {
+        parser::parse(data, options).map_err(|detail| PgError::internal("namespace error").with_detail(detail))
+    }) {
+        Ok(doc) => doc,
         Err(e) => {
             let mut out = PgError::new(SqlState(*b"2200M"), "could not parse XML document");
             out.detail = e.detail;
