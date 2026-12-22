@@ -18,11 +18,10 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 
 Complete parity (100%) is not reached yet.
 
-Of the 5,837 cases, 5,604 run through the embedded API and 208 over the wire, against a server: those with several
-sessions, protocol steps or a restart. 5,810 of these 5,812 pass, and the result of the other 2 depends on the machine.
-The remaining 25 are invalid as recorded and do not run. Each needs something that one scratch database on the
-reference server does not have, such as another role, a standby or a foreign server; the `quarantine` entry in its file
-says what. All 27 count as open.
+Of the 5,837 cases, 5,817 pass, through the embedded API or over the wire against a server (those with several
+sessions, protocol steps or a restart). 9 are quarantined as invalid as recorded and do not run: each needs something
+that one scratch database on the reference server does not have, and the `quarantine` entry in its file says what.
+All 20 cases that do not pass count as open.
 
 ## How work lands
 
