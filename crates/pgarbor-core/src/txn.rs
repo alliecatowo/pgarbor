@@ -205,6 +205,7 @@ pub struct Txn {
     /// Private sequence states after [`Txn::detach_sequences`].
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
+    pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -272,6 +273,7 @@ impl Txn {
             detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
+            new_storage: Default::default(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),

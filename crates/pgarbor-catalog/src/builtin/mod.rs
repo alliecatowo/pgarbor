@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 pub mod descriptions;
 pub mod objects;
 pub mod proc_acl;
+pub mod proc_support;
 pub mod ext_rows;
 pub mod system_rels;
 
@@ -58,10 +59,6 @@ pub const PLPGSQL_VALIDATOR: Oid = 13646;
 pub const PLPGSQL_HANDLERS: [Oid; 3] = [PLPGSQL_CALL_HANDLER, PLPGSQL_INLINE_HANDLER, PLPGSQL_VALIDATOR];
 /// The preinstalled extension `plpgsql`.
 pub const EXTENSION_PLPGSQL: Oid = 13643;
-/// `fmgr_internal_validator(oid)`, `fmgr_c_validator(oid)`, `fmgr_sql_validator(oid)`.
-pub const INTERNAL_VALIDATOR: Oid = 2246;
-pub const C_VALIDATOR: Oid = 2247;
-pub const SQL_VALIDATOR: Oid = 2248;
 /// PG `FirstUnpinnedObjectId`: initdb creates later objects like any user object.
 pub const FIRST_UNPINNED_OID: Oid = 12000;
 /// Collations.
@@ -292,8 +289,10 @@ pub fn builtin_relations() -> &'static [Relation] {
                     },
                     row_security: false,
                     force_row_security: false,
+                    toast: None,
                     policies: Vec::new(),
                     rules: Vec::new(),
+                    foreign: None,
                     view: system_view_def(r.oid).map(|d| ViewDef {
                         query: StoredExpr::new(d),
                         check_option: None,

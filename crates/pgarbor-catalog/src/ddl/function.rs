@@ -86,6 +86,7 @@ pub struct FunctionChanges {
     pub parallel: Option<u8>,
     pub cost: Option<f32>,
     pub rows: Option<f32>,
+    pub support: Option<Oid>,
     /// `SET name = value` entries (`name=value`) to add/replace.
     pub set_config: Vec<String>,
     /// `RESET name` names to remove (`RESET ALL` = every entry: pass `reset_all`).
@@ -537,6 +538,9 @@ impl<'a> CatalogTxn<'a> {
             }
             f.rows = r;
         }
+        if let Some(support) = changes.support {
+            f.support = support;
+        }
         if let Some(v) = changes.volatility {
             f.volatility = v;
         }
@@ -826,6 +830,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }
     }
 

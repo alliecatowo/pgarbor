@@ -377,8 +377,10 @@ impl<'a> CatalogTxn<'a> {
             replica_identity: if spec.materialized { ReplicaIdentity::Default } else { ReplicaIdentity::Nothing },
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: Some(ViewDef {
                 query: Self::bind_self_deps(&spec.query, oid),
                 check_option,
@@ -394,6 +396,7 @@ impl<'a> CatalogTxn<'a> {
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(relation))?;
+        self.ensure_toast(oid)?;
         if spec.materialized && spec.populated {
             self.follow_up(FollowUp::PopulateMatView { relation: oid });
         }

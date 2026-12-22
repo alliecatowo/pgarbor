@@ -8,7 +8,7 @@
 //! same in two steps: [`like_columns`] while the column list is built, [`like_objects`] once the final
 //! column positions are known. Expressions are the catalog's stored text; only their column dependencies are
 //! moved to the new table.
-use pgarbor_catalog::ddl::inherit::remap_expr;
+use pgarbor_catalog::ddl::inherit::{reads_whole_row, remap_expr};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, ConstraintSpecKind, GeneratedSpec, IdentitySpec, IndexKeySpec, IndexSpec, LikeComment,
     LikeObjectSource, LikeObject, SeqBound, SequenceOptions, SELF_REL,
@@ -54,7 +54,7 @@ pub(super) fn open_source<'r>(b: &mut Binder<'r>, like: &LikeClause) -> Result<L
 
 /// 0A000 when an expression copied from `rel` uses its whole row (PG `map_variable_attnos`).
 fn reject_whole_row(e: &StoredExpr, rel: &Relation, what: impl FnOnce() -> String) -> Result<()> {
-    if e.depends_on.iter().any(|d| d.class == ObjClass::Relation && d.oid == rel.oid && d.sub_id == 0) {
+    if reads_whole_row(e, rel.oid) {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
             .with_detail(what()));
     }
@@ -253,6 +253,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         unique: ix.unique,
         nulls_not_distinct: ix.nulls_not_distinct,
         method: ix.method,
+        user_am: ix.user_am,
         keys,
         include,
         predicate,

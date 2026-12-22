@@ -186,6 +186,8 @@ pub enum ConstraintSpecKind {
     /// `EXCLUDE [USING method] (key WITH op, ...)`.
     Exclusion {
         method: IndexMethod,
+        /// `IndexSpec::user_am`.
+        user_am: Oid,
         keys: Vec<IndexKeySpec>,
         /// Operator OIDs, parallel to `keys`.
         operators: Vec<Oid>,
@@ -327,6 +329,16 @@ pub struct CreateTableExtra {
     pub like_objects: Vec<LikeObject>,
     /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
     pub comments: Vec<LikeComment>,
+    /// `SERVER` and `OPTIONS` of CREATE FOREIGN TABLE.
+    pub foreign: Option<ForeignTableSpec>,
+}
+
+/// The clauses only CREATE FOREIGN TABLE has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignTableSpec {
+    pub server: String,
+    pub options: Vec<crate::ddl::foreign::OptionChange>,
+    pub columns: Vec<(String, Vec<crate::ddl::foreign::OptionChange>)>,
 }
 
 /// A CHECK constraint or index copied by a LIKE clause (amendment pgarbor-catalog-10-like-and-typed-tables).
@@ -414,6 +426,8 @@ pub struct IndexSpec {
     pub unique: bool,
     pub nulls_not_distinct: bool,
     pub method: IndexMethod,
+    /// OID of the user access method named by USING, else 0 (`Index::user_am`).
+    pub user_am: Oid,
     pub keys: Vec<IndexKeySpec>,
     /// `INCLUDE (cols)`.
     pub include: Vec<String>,
@@ -421,7 +435,7 @@ pub struct IndexSpec {
     pub predicate: Option<StoredExpr>,
     pub options: Vec<String>,
     pub if_not_exists: bool,
-    /// Accepted and ignored (`CREATE INDEX CONCURRENTLY` behaves as a plain build).
+    /// Refused for partitioned tables; the executor commits the index before it builds it.
     pub concurrently: bool,
     /// `ON ONLY table`: do not create the index on the partitions of a partitioned table.
     pub only: bool,

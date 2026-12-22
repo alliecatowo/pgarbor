@@ -69,12 +69,19 @@ pub struct PlanContext<'a> {
     pub notices: std::cell::RefCell<Vec<pgarbor_common::PgError>>,
 }
 
+/// First range index that stands for an aggregate of an enclosing query (see
+/// [`PlannerState::outer_aggs`]). Range tables never come near it.
+pub const OUTER_AGG_RT: u32 = 1 << 30;
+
 /// One WITH list visible to a query level: the bound CTEs and the first `CteDef` id reserved for its
 /// materialized members.
 #[derive(Debug)]
 pub struct CteScope {
     pub ctes: Vec<BoundCte>,
     pub base: u32,
+    /// Query level around the query that owns the WITH list: what an outer reference of a member's body
+    /// refers to first, wherever the member is used.
+    pub parent_level: Option<u32>,
 }
 
 /// Mutable state threaded through the planner modules for one statement.
@@ -100,6 +107,12 @@ pub struct PlannerState<'a> {
     pub range_names: Vec<Vec<(String, Vec<String>)>>,
     /// Parent query level for resolving correlated references across derived-table boundaries.
     pub level_parents: Vec<Option<u32>>,
+    /// Levels of set operations. The binder opens no scope for them: an arm's `levels_up` count skips
+    /// the level and goes on to the one around it.
+    pub setop_levels: Vec<u32>,
+    /// Aggregates of a query that are written inside its sub-selects, in the owning query's terms
+    /// (`agg::lift_outer_aggregates`); a reference is `Column{rt_index: OUTER_AGG_RT + index}`.
+    pub outer_aggs: Vec<pgarbor_sql::ir::BoundExpr>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -129,6 +142,8 @@ impl<'a> PlannerState<'a> {
             dep_functions: Vec::new(),
             range_names: Vec::new(),
             level_parents: Vec::new(),
+            setop_levels: Vec::new(),
+            outer_aggs: Vec::new(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),
@@ -149,6 +164,33 @@ impl<'a> PlannerState<'a> {
         self.level_stack.push(id);
         id
     }
+    /// The level `levels_up` query levels out of `level`, counted as the binder counts scopes.
+    pub fn level_above(&self, level: u32, levels_up: u32) -> Option<u32> {
+        let mut at = level;
+        for _ in 0..levels_up {
+            at = self.level_parent(at)?;
+        }
+        Some(at)
+    }
+    /// How many levels `level` is below `root` (`None` when it is not below it).
+    pub fn levels_below(&self, level: u32, root: u32) -> Option<u32> {
+        let (mut at, mut depth) = (level, 0);
+        while at != root {
+            let parent = self.level_parents.get(at as usize).copied().flatten()?;
+            if !self.setop_levels.contains(&parent) {
+                depth += 1;
+            }
+            at = parent;
+        }
+        Some(depth)
+    }
+    fn level_parent(&self, level: u32) -> Option<u32> {
+        let mut parent = self.level_parents.get(level as usize).copied().flatten()?;
+        while self.setop_levels.contains(&parent) {
+            parent = self.level_parents.get(parent as usize).copied().flatten()?;
+        }
+        Some(parent)
+    }
     /// Leave the innermost query level (the names stay registered).
     pub fn leave_level(&mut self) {
         self.level_stack.pop();
@@ -164,7 +206,18 @@ impl<'a> PlannerState<'a> {
         n
     }
     /// Record a relation dependency (dedup).
-    pub fn note_relation(&mut self, oid: Oid) {
+    ///
+    /// 55000 `foreign-data wrapper "x" has no handler` for a foreign table: planning needs its wrapper.
+    pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
+        let snap = self.ctx.env.snapshot();
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
+        self.note_dependency(oid);
+        Ok(())
+    }
+    /// Record a relation an expression names, without opening it.
+    pub fn note_dependency(&mut self, oid: Oid) {
         if !self.dep_relations.contains(&oid) {
             self.dep_relations.push(oid);
         }

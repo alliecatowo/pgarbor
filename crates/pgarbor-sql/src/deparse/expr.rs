@@ -64,6 +64,7 @@
 //!
 //! The function is total over `ExprKind`: every variant either has a rule above or returns
 //! `PgError::unimplemented("SQL-43", "deparse of <variant>")` — never a silent fallback.
+use pgarbor_catalog::index_am;
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::{self, AggKind};
@@ -321,7 +322,8 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
             out.push_str(", ");
         }
         sort_key(ctx, &s.expr, out)?;
-        if let Some(op) = &s.using_op {
+        let default = index_am::user_sort_operator(ctx.catalog, s.expr.ty.oid, s.descending);
+        if let Some(op) = s.using_op.as_ref().filter(|o| Some(o.op) != default) {
             out.push_str(" USING ");
             out.push_str(&op_name(ctx, op)?);
         } else if s.descending {
@@ -990,7 +992,7 @@ mod tests {
     /// Runs `f` against a bootstrapped catalog whose single table has the given column names.
     fn with_ctx<F: FnOnce(&DeparseCtx) -> Result<()>>(names: &[&str], f: F) -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let namer = TableColumns { names: names.iter().map(|s| s.to_string()).collect() };
+        let namer = TableColumns { names: names.iter().map(|s| s.to_string()).collect(), ..TableColumns::default() };
         let ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default() };
         f(&ctx)
     }

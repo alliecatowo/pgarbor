@@ -334,7 +334,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 return crate::inherit::plan_inherited_scan(st, lp, &inherited, table);
             }
             if !is_virtual {
-                st.note_relation(table.oid);
+                st.note_relation(table.oid)?;
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let scan_with_quals = LogicalScan {
@@ -473,7 +473,19 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     node.est = est;
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
-    let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+    // The filter carries the sub-query's level, so its outer references count from there.
+    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
+    let mut quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+    for q in &mut quals {
+        *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {
+            if let ExprKind::Column(c) = &mut e.kind {
+                if c.levels_up > 0 {
+                    c.levels_up += below;
+                }
+            }
+            Ok(e)
+        })?;
+    }
     let predicate = match simplify::make_and(quals) {
         Some(p) => p,
         None => return Ok(node),

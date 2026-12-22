@@ -195,6 +195,8 @@ pub enum ExtStmt {
     CreateAccessMethod { name: Ident, index: bool, handler: ObjectName },
     /// `DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropAccessMethod { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    /// FOREIGN DATA WRAPPER, SERVER and USER MAPPING statements.
+    Foreign(ForeignStmt),
     CreateCollation { if_not_exists: bool, name: ObjectName, from: Option<ObjectName>, defs: Vec<DefElem> },
     AlterCollation { name: ObjectName, action: Option<AlterAct> },
     DropCollation { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
@@ -310,4 +312,44 @@ pub enum TsMappingAst {
     Drop { if_exists: bool },
     Set { overwrite: bool, dictionaries: Vec<ObjectName> },
     Replace { old: ObjectName, new: ObjectName },
+}
+
+/// One element of `OPTIONS (...)`; `value` is empty for DROP.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionElem {
+    pub action: pgarbor_catalog::ddl::foreign::OptionAction,
+    pub name: Ident,
+    pub value: String,
+}
+
+/// `HANDLER f | NO HANDLER | VALIDATOR f | NO VALIDATOR`, with its cursor position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrapperFunction {
+    pub validator: bool,
+    /// `None` for the NO forms.
+    pub function: Option<ObjectName>,
+    pub pos: Option<u32>,
+}
+
+/// Statements on foreign data objects. `user` is a role name, `CURRENT_USER` or the like.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForeignStmt {
+    Wrapper { create: bool, name: Ident, functions: Vec<WrapperFunction>, options: Vec<OptionElem> },
+    CreateServer {
+        if_not_exists: bool,
+        name: Ident,
+        server_type: Option<String>,
+        version: Option<String>,
+        wrapper: Ident,
+        options: Vec<OptionElem>,
+    },
+    /// `version` is `Some(None)` for `VERSION NULL`.
+    AlterServer { name: Ident, version: Option<Option<String>>, options: Vec<OptionElem> },
+    CreateMapping { if_not_exists: bool, user: Ident, server: Ident, options: Vec<OptionElem> },
+    AlterMapping { user: Ident, server: Ident, options: Vec<OptionElem> },
+    DropMapping { if_exists: bool, user: Ident, server: Ident },
+    Alter { server: bool, name: Ident, action: AlterAct },
+    Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
+    /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
+    TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
 }

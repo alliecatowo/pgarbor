@@ -211,6 +211,8 @@ pub struct Binder<'a> {
     pub depth: u32,
     /// > 0 while binding the arguments of an aggregate (nested aggregate detection).
     pub agg_depth: u32,
+    /// `(owning scope index, position)` of every aggregate bound for an enclosing query level.
+    pub outer_agg_pos: Vec<(usize, Option<u32>)>,
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
@@ -280,6 +282,7 @@ impl<'a> Binder<'a> {
             cte_frames: Vec::new(),
             depth: 0,
             agg_depth: 0,
+            outer_agg_pos: Vec::new(),
             expanding_views: Vec::new(),
             agg_window_pos: None,
             stored_src: None,

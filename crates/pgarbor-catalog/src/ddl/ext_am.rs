@@ -4,8 +4,9 @@
 //! (TYPE TABLE) or `index_am_handler` (TYPE INDEX). Names are unique across the database and both
 //! types, built-in names included. Only superusers may create one. The new row is an
 //! `ExtObject::AccessMethod`, so it is transactional like the other extensibility objects.
-//! Storage is not affected: PGArbor's table and index storage is fixed, so a user access method
-//! only changes what `pg_am` reports and which name `USING` accepts.
+//! A table access method does not affect storage: it only changes what `pg_am` reports and which name
+//! `USING` accepts. An index access method works as the builtin method its handler implements
+//! (`index_am::method_of`), with the operator classes that were made for it.
 use crate::ddl::ext_operator::{func_rettype, lookup_func_exact};
 use crate::builtin;
 use crate::ddl::ext_spec::QName;

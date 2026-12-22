@@ -61,18 +61,6 @@ impl SortKeyRt {
 /// A key vector paired with its row, the unit that sorting moves around.
 type KeyedRow = (Vec<Datum>, Row);
 
-/// `ORDER BY ... USING op` accepts only btree `<` and `>` (PG parse_clause.c, 42809).
-fn check_ordering_op(name: &str) -> Result<()> {
-    if name == "<" || name == ">" {
-        return Ok(());
-    }
-    Err(PgError::new(
-        SqlState::WRONG_OBJECT_TYPE,
-        format!("operator {name} is not a valid ordering operator"),
-    )
-    .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."))
-}
-
 /// Evaluate `op(a, b)` and report whether it is TRUE (NULL counts as not true).
 fn operator_is_true(ex: &mut Executor, op: &OpRef, ty: TypeId, a: &Datum, b: &Datum) -> Result<bool> {
     let args = [a.clone(), b.clone()];
@@ -110,7 +98,6 @@ pub fn compare_keys(ex: &mut Executor, keys: &[SortKeyRt], a: &[Datum], b: &[Dat
                 cmp_sort(env, key.ty, x, y, key.descending, key.nulls_first)
             })?,
             Some(op) => {
-                check_ordering_op(&op.name)?;
                 using_compare(ex, op, key.ty, x, y, key.nulls_first)?
             }
         };
@@ -375,10 +362,4 @@ mod tests {
         })
     }
 
-    #[test]
-    fn ordering_operator_must_be_lt_or_gt() {
-        assert!(check_ordering_op("<").is_ok());
-        assert!(check_ordering_op(">").is_ok());
-        assert!(check_ordering_op("~~").is_err());
-    }
 }

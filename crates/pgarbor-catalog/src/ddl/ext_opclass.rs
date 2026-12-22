@@ -42,6 +42,15 @@ fn am_props(am: Oid) -> Option<AmProps> {
     })
 }
 
+/// The builtin access method `am` works as: a user method is the one its handler implements.
+fn base_am(env: &CatalogEnv, am: Oid) -> Oid {
+    crate::index_am::method_of(env, am).map_or(am, |m| m.am_oid())
+}
+
+fn props_of(env: &CatalogEnv, am: Oid) -> Option<AmProps> {
+    am_props(base_am(env, am))
+}
+
 /// One pending pg_amop / pg_amproc member (PG `OpFamilyMember`).
 #[derive(Clone, Debug)]
 struct Member {
@@ -105,7 +114,7 @@ fn assign_oper_types(env: &CatalogEnv, m: &mut Member, am: Oid, props: &AmProps)
         if !props.can_order_by_op {
             return Err(invalid_def(format!(
                 "access method \"{}\" does not support ordering operators",
-                env.access_method_name(am).unwrap_or("?")
+                env.access_method_display_name(am).unwrap_or_default()
             )));
         }
     } else if info.result != oids::BOOL {
@@ -408,12 +417,13 @@ impl<'a> CatalogTxn<'a> {
     /// `btadjustmembers` / `hashadjustmembers`: which members are tied to an opclass.
     fn adjust_members(&mut self, am: Oid, family: Oid, opclass: Oid, members: &mut [Member]) -> Result<()> {
         let env = self.env()?;
+        let base = base_am(&env, am);
         for m in members.iter_mut() {
             m.opclass = opclass;
-            if am != BTREE && am != HASH {
+            if base != BTREE && base != HASH {
                 continue;
             }
-            let required_proc = if am == BTREE { 1 } else { 1 };
+            let required_proc = if base == BTREE { 1 } else { 1 };
             if (m.is_func && m.number != required_proc) || m.lefttype != m.righttype {
                 m.opclass = 0;
                 continue;
@@ -554,7 +564,7 @@ impl<'a> CatalogTxn<'a> {
         let cur = self.current_user();
         self.require_schema_create_for(cur, ns)?;
         let am = self.index_am(method)?;
-        let props = am_props(am).ok_or_else(|| access_method_does_not_exist(method))?;
+        let props = props_of(&env, am).ok_or_else(|| access_method_does_not_exist(method))?;
         self.require_superuser_for("create an operator class")?;
         let typeoid = resolve_tn(&env, for_type)?;
         let family_oid = match family {
@@ -619,7 +629,7 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER OPERATOR FAMILY ... ADD (`AlterOpFamily` + `AlterOpFamilyAdd`).
     pub fn alter_opfamily_add(&mut self, name: &QName, method: &str, items: &[OpClassItemSpec]) -> Result<()> {
         let am = self.index_am(method)?;
-        let props = am_props(am).ok_or_else(|| access_method_does_not_exist(method))?;
+        let props = props_of(&self.env()?, am).ok_or_else(|| access_method_does_not_exist(method))?;
         let family = self.opfamily_oid(am, method, name)?;
         self.require_superuser_for("alter an operator family")?;
         let mut storage = 0;
@@ -632,7 +642,7 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER OPERATOR FAMILY ... DROP (`AlterOpFamilyDrop`).
     pub fn alter_opfamily_drop(&mut self, name: &QName, method: &str, items: &[OpFamilyDropSpec]) -> Result<()> {
         let am = self.index_am(method)?;
-        let props = am_props(am).ok_or_else(|| access_method_does_not_exist(method))?;
+        let props = props_of(&self.env()?, am).ok_or_else(|| access_method_does_not_exist(method))?;
         let family = self.opfamily_oid(am, method, name)?;
         self.require_superuser_for("alter an operator family")?;
         let env = self.env()?;

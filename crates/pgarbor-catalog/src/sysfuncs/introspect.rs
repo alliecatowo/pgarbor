@@ -397,7 +397,7 @@ fn index_am(ctx: &CatalogCallCtx, oid: Oid) -> Option<Oid> {
     if kind.as_char() != b'i' {
         return None;
     }
-    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.method.am_oid()))
+    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.am_oid()))
 }
 
 fn indexam_has_property(args: &[Datum]) -> Result<Datum> {
@@ -642,13 +642,9 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         't' => AclObject::Tablespace,
         'L' => AclObject::LargeObject,
         'T' => AclObject::Type,
+        'F' => AclObject::ForeignDataWrapper,
+        'S' => AclObject::ForeignServer,
         'p' => AclObject::Parameter,
-        // Foreign-data wrappers and foreign servers: USAGE for the owner.
-        'F' | 'S' => {
-            let item = AclItem { grantee: owner, grantor: owner, privileges: crate::model::acl_mode::USAGE, grant_options: 0 };
-            let items = vec![Datum::Text(aclitem_text(&item))];
-            return Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)));
-        }
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
     let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();

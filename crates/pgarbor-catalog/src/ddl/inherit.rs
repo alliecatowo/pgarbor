@@ -43,6 +43,11 @@ pub(crate) struct Merged {
     pub parents: Vec<Oid>,
 }
 
+/// Does a stored expression of table `rel` read the table's whole row?
+pub fn reads_whole_row(expr: &StoredExpr, rel: Oid) -> bool {
+    expr.depends_on.iter().any(|d| d.class == ObjClass::Relation && d.oid == rel && d.sub_id == 0)
+}
+
 /// Rewrite column dependencies of `expr` on relation `from` through `map` and retarget them to `to`.
 pub fn remap_expr(expr: &StoredExpr, from: Oid, to: Oid, map: &dyn Fn(i16) -> Option<i16>) -> StoredExpr {
     let mut e = expr.clone();
@@ -249,6 +254,14 @@ impl<'a> CatalogTxn<'a> {
             };
             for c in parent_checks {
                 let Some(expr) = &c.check else { continue };
+                if reads_whole_row(expr, *parent) {
+                    let table = self.data().relations.get(parent).map(|r| r.name.clone()).unwrap_or_default();
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
+                        .with_detail(format!(
+                            "Constraint \"{}\" contains a whole-row reference to table \"{}\".",
+                            c.name, table
+                        )));
+                }
                 let expr = remap_expr(expr, *parent, SELF_REL, &map);
                 let columns: Vec<i16> = c.columns.iter().filter_map(|a| map(*a)).collect();
                 match checks.iter_mut().find(|k| k.name == c.name) {
@@ -674,7 +687,7 @@ impl<'a> CatalogTxn<'a> {
             None => return Err(errors::cache_lookup_failed("relation", oid)),
         };
         self.require_owner(&ObjectAddress::relation(oid))?;
-        if oid < FIRST_NORMAL_OID {
+        if self.is_system_class(oid) {
             return Err(errors::system_catalog_permission(&name));
         }
         match snap.relation(oid) {

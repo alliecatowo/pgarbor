@@ -333,7 +333,7 @@ impl Session {
             BoundStatement::Vacuum(v) if v.vacuum => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently { .. }, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
@@ -644,6 +644,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::CreateTableAs(_) => "CREATE TABLE AS",
         S::Truncate(_) => "TRUNCATE",
         S::CreateSchema { .. } => "CREATE SCHEMA",
+        S::CreateTable(t) if t.kind == pgarbor_catalog::model::RelKind::ForeignTable => "CREATE FOREIGN TABLE",
         S::CreateTable(_) => "CREATE TABLE",
         S::CreateIndex(_) => "CREATE INDEX",
         S::CreateView(_) => "CREATE VIEW",
@@ -700,7 +701,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently { .. } | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
         MaintenanceKind::Cluster { .. } => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }

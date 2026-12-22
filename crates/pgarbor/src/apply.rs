@@ -784,6 +784,9 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::Transform(_) => ObjClass::Transform,
         ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
         ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+        ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
+        ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
+        ExtObject::UserMapping(_) => ObjClass::UserMapping,
         ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
     };
     Some(ObjectAddress::new(class, object.oid()))

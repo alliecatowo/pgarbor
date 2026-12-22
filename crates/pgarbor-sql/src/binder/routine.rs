@@ -18,9 +18,9 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use pgarbor_catalog::builtin::{INTERNAL_VALIDATOR, PLPGSQL_VALIDATOR, SQL_VALIDATOR};
 use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
@@ -255,18 +255,31 @@ impl<'a> Attributes<'a> {
         }
     }
 
-    /// PG `interpret_func_support`: the function must be `name(internal)`.
-    pub(super) fn check_support(&self, b: &mut Binder<'_>) -> Result<()> {
-        let Some(name) = self.support else { return Ok(()) };
+    /// PG `interpret_func_support`: the function must be `name(internal)` returning `internal`.
+    pub(super) fn support_function(&self, b: &mut Binder<'_>) -> Result<Option<Oid>> {
+        let Some(name) = self.support else { return Ok(None) };
         let qn = b.qual(name)?;
         let candidates = b.env.function_candidates(qn.schema.as_deref(), &qn.name)?;
-        if !candidates.iter().any(|c| c.arg_types == [oids::INTERNAL]) {
+        let support = candidates.iter().find(|c| c.arg_types == [oids::INTERNAL]).map(|c| c.oid).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {}(internal) does not exist", qn.display()))
+        })?;
+        let ret = match pgarbor_types::catalog_data::builtin_proc(support) {
+            Some(p) => p.ret,
+            None => b.env.snapshot().function(support).map_or(0, |f| f.ret),
+        };
+        if ret != oids::INTERNAL {
             return Err(PgError::new(
-                SqlState::UNDEFINED_FUNCTION,
-                format!("function {}(internal) does not exist", qn.display()),
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("support function {} must return type internal", qn.display()),
             ));
         }
-        Err(PgError::unimplemented("SQL-37", "planner support functions (SUPPORT)"))
+        if !RoleGraph::build(b.env.snapshot(), b.env.database())?.is_superuser(b.env.current_user()) {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                "must be superuser to specify a support function",
+            ));
+        }
+        Ok(Some(support))
     }
 }
 
@@ -589,7 +602,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     let attrs = Attributes::collect(&cr.options, cr.is_procedure)?;
     let config = attrs.config()?;
     let (cost, rows) = attrs.estimates()?;
-    attrs.check_support(b)?;
+    let support = attrs.support_function(b)?.unwrap_or(0);
     let parallel = attrs.parallel_code(b)?.unwrap_or(b'u');
 
     let lang_name = match attrs.language {
@@ -650,6 +663,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         config: Vec::new(),
         acl: None,
         depends_on: Vec::new(),
+        support,
     };
 
     let mut analyzed = None;
@@ -715,7 +729,38 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
     }
     validate(b, &function, &lang, source.as_ref(), analyzed)?;
-    Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction { function, or_replace: cr.or_replace, config })))
+    let validator = Some(lang.validator).filter(|v| *v != 0 && Validator::of(b.env, *v) == Validator::User);
+    Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction {
+        function,
+        or_replace: cr.or_replace,
+        config,
+        validator,
+    })))
+}
+
+/// What `pg_language.lanvalidator` names. PostgreSQL calls that function whatever the handler is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Validator {
+    Internal,
+    C,
+    Sql,
+    PlPgSql,
+    /// A function made with CREATE FUNCTION in a language PGArbor runs.
+    User,
+}
+
+impl Validator {
+    fn of(env: &CatalogEnv, validator: Oid) -> Validator {
+        if validator == PLPGSQL_VALIDATOR {
+            return Validator::PlPgSql;
+        }
+        match env.internal_symbol(validator) {
+            Some("fmgr_internal_validator") => Validator::Internal,
+            Some("fmgr_c_validator") => Validator::C,
+            Some("fmgr_sql_validator") => Validator::Sql,
+            _ => Validator::User,
+        }
+    }
 }
 
 /// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`), chosen
@@ -728,21 +773,29 @@ fn validate(
     source: Option<&BodySource>,
     analyzed: Option<Vec<BoundStatement>>,
 ) -> Result<()> {
-    match lang.validator {
-        // `ProcedureCreate` checks nothing for a `NO VALIDATOR` language.
-        0 => return Ok(()),
-        INTERNAL_VALIDATOR => {
-            if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
-                return Err(PgError::new(
-                    SqlState::UNDEFINED_FUNCTION,
-                    format!("there is no built-in function named \"{}\"", f.body),
-                ));
-            }
-            return Ok(());
+    // `ProcedureCreate` checks nothing for a `NO VALIDATOR` language.
+    if lang.validator == 0 {
+        return Ok(());
+    }
+    let validator = Validator::of(b.env, lang.validator);
+    if validator == Validator::Internal {
+        if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("there is no built-in function named \"{}\"", f.body),
+            ));
         }
-        SQL_VALIDATOR => return validate_sql(b, f, source, analyzed),
-        PLPGSQL_VALIDATOR => {}
-        other => return Err(PgError::unimplemented("SQL-37", format!("language validator function with OID {other}"))),
+        return Ok(());
+    }
+    if validator == Validator::Sql {
+        return validate_sql(b, f, source, analyzed);
+    }
+    // The executor calls a user function, once the new routine is in the catalog.
+    if validator == Validator::User {
+        return Ok(());
+    }
+    if validator == Validator::C {
+        return Err(PgError::unimplemented("SQL-37", "C language functions"));
     }
     let Some(source) = source else { return Ok(()) };
     // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.

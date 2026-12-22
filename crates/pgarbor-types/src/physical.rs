@@ -79,8 +79,6 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
         Datum::Bytea(b) => b.len(),
         Datum::Bits(b) => 4 + (b.len() as usize).div_ceil(8),
         Datum::Numeric(n) => numeric_payload(n),
-        // `path` and `polygon`, the variable-length geometry; `datum_size` counts the 4-byte header.
-        Datum::Geo(g) => g.datum_size() - 4,
         Datum::Jsonb(j) => jsonb_payload(j),
         Datum::Array(a) => {
             let elem = shape(env, a.elem)?;
@@ -97,14 +95,20 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             size - 4
         }
         Datum::Record(fields) => {
-            let types: Vec<TypeId> = match env.composite_fields(ty) {
+            // A domain over a composite type has the fields of that type.
+            let mut base = ty;
+            while let Some(info) = env.type_info(base).filter(|i| i.basetype != 0) {
+                base = info.basetype;
+            }
+            let types: Vec<TypeId> = match env.composite_fields(base) {
                 Some(f) => f.iter().map(|c| c.type_id).collect(),
                 None => Vec::new(),
             };
-            if types.len() != fields.len() {
+            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type.
+            let Some(types) = types.get(..fields.len()) else {
                 return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
-            }
-            tuple_size_untoasted(env, &types, fields)? - 4
+            };
+            tuple_size_untoasted(env, types, fields)? - 4
         }
         // RangeType: length word, range type, the finite bounds, one flag byte.
         Datum::Range(r) => {
@@ -237,6 +241,19 @@ fn header_size(row: &[Datum]) -> usize {
     max_align(TUPLE_HEADER + bitmap)
 }
 
+/// A column as rows are stored: its type and `attstorage`, `None` for the `typstorage` of the type.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredColumn {
+    pub ty: TypeId,
+    pub storage: Option<u8>,
+}
+
+impl From<TypeId> for StoredColumn {
+    fn from(ty: TypeId) -> StoredColumn {
+        StoredColumn { ty, storage: None }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MeasuredAttr {
     shape: Shape,
@@ -265,13 +282,16 @@ fn data_size(attrs: &[Option<MeasuredAttr>]) -> usize {
     })
 }
 
-fn measure(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<Vec<Option<MeasuredAttr>>> {
-    types.iter().zip(row).map(|(ty, d)| match d {
+fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<Vec<Option<MeasuredAttr>>> {
+    columns.iter().zip(row).map(|(column, d)| match d {
         Datum::Null => Ok(None),
         d => {
-            let shape = shape(env, ty.oid)?;
+            let StoredColumn { ty, storage } = (*column).into();
+            let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
+            // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
+            shape.storage = storage.unwrap_or(shape.storage);
             Ok(Some(MeasuredAttr { shape, size, packed }))
         }
     }).collect()
@@ -372,29 +392,30 @@ fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usi
     chunks
 }
 
-fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
-    Ok(header_size(row) + data_size(&measure(env, types, row)?))
+fn tuple_size_untoasted(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
+    Ok(header_size(row) + data_size(&measure(env, columns, row)?))
 }
 
 /// Whether a table of these columns gets a TOAST table: a row could exceed the TOAST threshold and has
 /// a column that can be stored out of line.
-pub fn needs_toast_table(env: &dyn TypeEnv, types: &[TypeId]) -> Result<bool> {
+pub fn needs_toast_table(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>]) -> Result<bool> {
     let mut length = 0;
     let (mut toastable, mut unbounded) = (false, false);
-    for ty in types {
+    for column in columns {
+        let StoredColumn { ty, storage } = (*column).into();
         let s = shape(env, ty.oid)?;
         length = align_up(length, s.align);
         if let Ok(fixed) = usize::try_from(s.len) {
             length += fixed;
             continue;
         }
-        match max_varlena_size(*ty) {
+        match max_varlena_size(ty) {
             Some(max) => length += max,
             None => unbounded = true,
         }
-        toastable |= s.len == -1 && s.storage != b'p';
+        toastable |= s.len == -1 && storage.unwrap_or(s.storage) != b'p';
     }
-    Ok(toastable && (unbounded || max_align(TUPLE_HEADER + types.len().div_ceil(8)) + max_align(length) > TOAST_THRESHOLD))
+    Ok(toastable && (unbounded || max_align(TUPLE_HEADER + columns.len().div_ceil(8)) + max_align(length) > TOAST_THRESHOLD))
 }
 
 /// Widest value a type modifier allows, in the UTF-8 database encoding; `None` without a limit.
@@ -435,11 +456,6 @@ pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>)
     u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
 }
 
-/// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
-pub fn toast_chunks(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<u64> {
-    toast(env, types, row).map(|(_, chunks)| chunks)
-}
-
 /// Pages of a TOAST table and its index holding `chunks` chunks (four to a page).
 pub fn toast_pages(chunks: u64) -> u32 {
     let heap = u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
@@ -448,14 +464,19 @@ pub fn toast_pages(chunks: u64) -> u32 {
 
 /// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
-pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
-    toast(env, types, row).map(|(size, _)| size)
+pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
+    toast(env, columns, row).map(|(size, _)| size)
+}
+
+/// [`tuple_size`] of one row, and the TOAST chunks of the values moved out of it.
+pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, u64)> {
+    toast(env, columns, row)
 }
 
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
-fn toast(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
+fn toast(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<(usize, u64)> {
     let mut chunks = 0;
-    let mut attrs = measure(env, types, row)?;
+    let mut attrs = measure(env, columns, row)?;
     let header = header_size(row);
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression

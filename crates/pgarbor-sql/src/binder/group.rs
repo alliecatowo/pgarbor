@@ -613,8 +613,9 @@ impl<'a> Checker<'a> {
 
     fn query(&mut self, q: &BoundQuery, d: u32) -> Result<()> {
         for cte in &q.ctes {
+            // A WITH query opens one scope, like the query's own body; so do set-operation arms.
             if let CteBody::Query(body) = &cte.body {
-                self.query(body, d + 1)?;
+                self.query(body, d)?;
             }
         }
         match &q.body {
@@ -627,8 +628,8 @@ impl<'a> Checker<'a> {
                 }
             }
             QueryBody::SetOp(op) => {
-                self.query(&op.left, d + 1)?;
-                self.query(&op.right, d + 1)?;
+                self.query(&op.left, d)?;
+                self.query(&op.right, d)?;
             }
         }
         if let Some(limit) = &q.limit {

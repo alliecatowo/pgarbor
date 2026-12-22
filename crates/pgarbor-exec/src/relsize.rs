@@ -1,25 +1,25 @@
 //! Relation and database sizes (PG `utils/adt/dbsize.c`).
 //!
 //! PGArbor keeps rows in its own tree, shared between branches, so a relation has no file of its own to
-//! measure. The size reported is the one PostgreSQL's pages would need for the rows the statement sees
-//! (`pgarbor_types::physical`): what `VACUUM FULL` would leave behind. Space of deleted rows and the
-//! free-space and visibility maps are therefore never counted.
+//! measure. The size reported is the one PostgreSQL's pages would have for the rows the statement sees
+//! (`pgarbor_types::physical`), with the space of dead rows and the pages VACUUM emptied
+//! ([`crate::heap_space`]). The free-space and visibility maps are not counted.
 //!
 //! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
 //! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
 //! materialized.
 use pgarbor_catalog::errors::database_does_not_exist;
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{GeneratedKind, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::physical::{
-    btree_pages, needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout, PAGE_SIZE,
-};
+use pgarbor_types::physical::{needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::eval;
 use crate::exec_session::ExecSessionInfo;
+use crate::context::SessionEnv;
+use crate::heap_space::{stored_columns, Survey};
 use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
 use crate::tabledesc::{self, TableDesc};
@@ -31,12 +31,17 @@ pub(crate) const NAMES: &[&str] =
 #[derive(Clone, Default)]
 struct Pages {
     heap: u32,
-    toast: u32,
+    /// The TOAST table and its index.
+    toast: (u32, u32),
     /// By index OID, in catalog order.
     indexes: Vec<(Oid, u32)>,
 }
 
 impl Pages {
+    fn toast_total(&self) -> u32 {
+        self.toast.0.saturating_add(self.toast.1)
+    }
+
     fn index_total(&self) -> u32 {
         self.indexes.iter().fold(0, |sum, (_, pages)| sum.saturating_add(*pages))
     }
@@ -69,9 +74,17 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let t = table_pages(ex, oid)?;
             match name {
                 "pg_relation_size" => t.heap,
-                "pg_table_size" => t.heap.saturating_add(t.toast),
+                "pg_table_size" => t.heap.saturating_add(t.toast_total()),
                 "pg_indexes_size" => t.index_total(),
-                _ => t.heap.saturating_add(t.toast).saturating_add(t.index_total()),
+                _ => t.heap.saturating_add(t.toast_total()).saturating_add(t.index_total()),
+            }
+        }
+        RelKind::Toast => {
+            let (table, index) = toast_owner_pages(ex, oid)?;
+            match name {
+                "pg_relation_size" | "pg_table_size" => table,
+                "pg_indexes_size" => index,
+                _ => table.saturating_add(index),
             }
         }
         _ => 0,
@@ -84,9 +97,16 @@ fn bytes(pages: u64) -> Datum {
 }
 
 fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
-    let Some(table) = ex.cx.se.env.snapshot().index(oid).map(|i| i.table) else {
+    let Some((table, valid)) = ex.cx.se.env.snapshot().index(oid).map(|i| (i.table, i.valid)) else {
         return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
     };
+    if !valid {
+        // A failed concurrent build leaves an empty file.
+        return Ok(0);
+    }
+    if ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::Toast) {
+        return Ok(toast_owner_pages(ex, table)?.1);
+    }
     let pages = table_pages(ex, table)?;
     pages
         .indexes
@@ -95,41 +115,54 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
         .ok_or_else(|| PgError::internal(format!("index {oid} is missing from its table")))
 }
 
+/// Pages of the TOAST table `toast` and of its index.
+fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
+    let owner = ex.cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid);
+    let owner = owner.ok_or_else(|| PgError::internal(format!("TOAST table {toast} has no owner")))?;
+    Ok(table_pages(ex, owner)?.toast)
+}
+
+/// Whether the table has a TOAST table. One made before those were recorded, or a temporary one, still
+/// has its space.
+pub(crate) fn has_toast_table(se: &SessionEnv, td: &TableDesc) -> Result<bool> {
+    if se.env.snapshot().relation(td.oid).is_some_and(|r| r.toast.is_some()) {
+        return Ok(true);
+    }
+    let live = td.live_cols().filter(|c| c.generated != Some(GeneratedKind::Virtual));
+    needs_toast_table(&se.env, &live.map(StoredColumn::from).collect::<Vec<_>>())
+}
+
 fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
         return catalog_pages(ex, oid);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let live: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
-    let has_toast = needs_toast_table(&ex.se().env, &live)?;
-    let fillfactor = ex.se().env.snapshot().relation(oid).map_or(100, |r| fillfactor(&r.options));
-    let mut layout = HeapLayout::new(fillfactor);
-    let mut chunks = 0;
+    let columns = stored_columns(&td);
+    let has_toast = has_toast_table(ex.se(), &td)?;
+    let mut survey = Survey::open(ex.cx, &td)?;
     // Entries and total key bytes of each index.
     let mut keys = vec![(0u64, 0u64); td.indexes.len()];
     let mut cursor = HeapCursor::new(oid);
     let mut ticks = 0u32;
-    while let Some((_, row)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(tuple_size(&ex.se().env, &types, &row)?);
-        if has_toast {
-            chunks += toast_chunks(&ex.se().env, &types, &row)?;
-        }
+        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
+        survey.row(ex.cx, rowid, size, chunks)?;
         for (i, total) in keys.iter_mut().enumerate() {
             if let Some(size) = entry_size(ex, &td, i, &row)? {
                 *total = (total.0 + 1, total.1 + size);
             }
         }
     }
+    let space = survey.finish(ex.cx)?;
     let indexes = td.indexes.iter().zip(&keys).map(|(idx, (entries, size))| {
         let average = usize::try_from(size / (*entries).max(1)).unwrap_or(usize::MAX);
-        (idx.oid, btree_pages(*entries, average))
+        Ok((idx.oid, space.index_pages(ex.cx, idx, *entries, average)?))
     });
     Ok(Pages {
-        heap: layout.pages(),
-        toast: if has_toast { toast_pages(chunks) } else { 0 },
-        indexes: indexes.collect(),
+        heap: space.pages,
+        toast: if has_toast { space.toast_pages() } else { (0, 0) },
+        indexes: indexes.collect::<Result<_>>()?,
     })
 }
 
@@ -155,10 +188,6 @@ fn entry_size(ex: &mut Executor, td: &TableDesc, i: usize, row: &[Datum]) -> Res
         }
     }
     Ok(Some(size))
-}
-
-fn fillfactor(options: &[String]) -> u32 {
-    options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
 }
 
 /// A system catalog, whose rows are produced on demand. One that PGArbor has no rows for is empty.
@@ -210,7 +239,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
         let t = table_pages(ex, oid)?;
-        total += u64::from(t.heap) + u64::from(t.toast) + u64::from(t.index_total());
+        total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
     }
     Ok(bytes(total))
 }

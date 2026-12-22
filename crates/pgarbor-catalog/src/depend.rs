@@ -248,6 +248,11 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 continue;
             }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
+            ExtObject::ForeignDataWrapper(w) => (ObjClass::ForeignDataWrapper, w.oid, w.owner, w.acl.as_ref()),
+            ExtObject::ForeignServer(s) => (ObjClass::ForeignServer, s.oid, s.owner, s.acl.as_ref()),
+            // The mapping of PUBLIC (user 0) belongs to no role.
+            ExtObject::UserMapping(m) if m.user == 0 => continue,
+            ExtObject::UserMapping(m) => (ObjClass::UserMapping, m.oid, m.user, None),
             ExtObject::DroppedBuiltin(_) => continue,
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
@@ -293,6 +298,9 @@ fn push_expr_normal(out: &mut Vec<DepEntry>, dependent: ObjectAddress, expr: &St
 fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::relation(r.oid);
     push(out, me, ObjectAddress::namespace(r.namespace), DepType::Normal);
+    if let Some(f) = &r.foreign {
+        push(out, me, ObjectAddress::new(ObjClass::ForeignServer, f.server), DepType::Normal);
+    }
 
     if r.rowtype != 0 && r.kind.has_rowtype() {
         let rt = ObjectAddress::type_(r.rowtype);
@@ -589,6 +597,9 @@ fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEn
         push(out, me, ObjectAddress::type_(f.ret), DepType::Normal);
     }
     push(out, me, ObjectAddress::new(ObjClass::Language, f.language), DepType::Normal);
+    if f.support != 0 {
+        push(out, me, ObjectAddress::proc(f.support), DepType::Normal);
+    }
     for d in &f.depends_on {
         push(out, me, *d, DepType::Normal);
     }
@@ -658,6 +669,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         }
         ExtObject::OpFamily(f) => {
             let me = ObjectAddress::new(ObjClass::OpFamily, f.oid);
+            push(out, me, ObjectAddress::new(ObjClass::AccessMethod, f.method), DepType::Auto);
             push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
             for m in &f.operators {
                 let dep = ObjectAddress::new(ObjClass::AmOp, m.oid);
@@ -719,6 +731,22 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         // Removed with the relation (`CatalogTxn::remove`).
         ExtObject::TypeAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
+        ExtObject::ForeignDataWrapper(w) => {
+            let me = ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid);
+            for f in [w.handler, w.validator] {
+                if f != 0 {
+                    push(out, me, proc(f), DepType::Normal);
+                }
+            }
+        }
+        ExtObject::ForeignServer(s) => {
+            let me = ObjectAddress::new(ObjClass::ForeignServer, s.oid);
+            push(out, me, ObjectAddress::new(ObjClass::ForeignDataWrapper, s.wrapper), DepType::Normal);
+        }
+        ExtObject::UserMapping(m) => {
+            let me = ObjectAddress::new(ObjClass::UserMapping, m.oid);
+            push(out, me, ObjectAddress::new(ObjClass::ForeignServer, m.server), DepType::Normal);
+        }
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
             push(out, me, proc(a.handler), DepType::Normal);
@@ -853,8 +881,10 @@ mod derive_tests {
             replica_identity: ReplicaIdentity::Default,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
@@ -952,6 +982,7 @@ mod derive_tests {
                 table: T,
                 owner: 16384,
                 method: IndexMethod::Btree,
+                user_am: 0,
                 keys: vec![IndexKey {
                     column: Some(1),
                     expr: None,

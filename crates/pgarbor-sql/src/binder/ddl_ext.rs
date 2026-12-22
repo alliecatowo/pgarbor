@@ -5,6 +5,7 @@
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::ext_aggregate::lookup_aggregate;
 use pgarbor_catalog::ddl::ext_spec::*;
+use pgarbor_catalog::ddl::foreign::{ForeignDdl, ForeignKind, MappingUser, OptionChange};
 use pgarbor_catalog::ddl::statistics::wrong_relation_kind;
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
@@ -133,6 +134,93 @@ fn alter_ext(b: &mut Binder, a: &AlterAct) -> Result<AlterExt> {
     })
 }
 
+pub(super) fn option_changes(b: &mut Binder, options: &[OptionElem]) -> Vec<OptionChange> {
+    options.iter().map(|o| OptionChange { action: o.action, name: b.ident(&o.name), value: o.value.clone() }).collect()
+}
+
+/// The role of a user mapping. An unknown role is an error unless `missing_ok`.
+fn mapping_user(b: &mut Binder, user: &Ident, missing_ok: bool) -> Result<MappingUser> {
+    let name = b.ident(user);
+    if name == "public" {
+        return Ok(MappingUser::Public);
+    }
+    match role(b, user) {
+        Ok(oid) => Ok(MappingUser::Role(oid)),
+        Err(e) if missing_ok && e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(MappingUser::Missing(name)),
+        Err(e) => Err(e),
+    }
+}
+
+fn foreign(b: &mut Binder, stmt: &ForeignStmt) -> Result<ForeignDdl> {
+    let kind = |server: bool| if server { ForeignKind::Server } else { ForeignKind::Wrapper };
+    Ok(match stmt {
+        ForeignStmt::Wrapper { create, name, functions, options } => {
+            let mut handler = None;
+            let mut validator = None;
+            for f in functions {
+                let slot = if f.validator { &mut validator } else { &mut handler };
+                if slot.is_some() {
+                    return Err(crate::diag::syntax("conflicting or redundant options", f.pos));
+                }
+                *slot = Some(match &f.function {
+                    Some(name) => Some(qname(b, name)?),
+                    None => None,
+                });
+            }
+            let (name, options) = (b.ident(name), option_changes(b, options));
+            if *create {
+                ForeignDdl::CreateWrapper { name, handler: handler.flatten(), validator: validator.flatten(), options }
+            } else {
+                ForeignDdl::AlterWrapper { name, handler, validator, options }
+            }
+        }
+        ForeignStmt::CreateServer { if_not_exists, name, server_type, version, wrapper, options } => {
+            ForeignDdl::CreateServer {
+                if_not_exists: *if_not_exists,
+                name: b.ident(name),
+                server_type: server_type.clone(),
+                version: version.clone(),
+                wrapper: b.ident(wrapper),
+                options: option_changes(b, options),
+            }
+        }
+        ForeignStmt::AlterServer { name, version, options } => {
+            ForeignDdl::AlterServer { name: b.ident(name), version: version.clone(), options: option_changes(b, options) }
+        }
+        ForeignStmt::CreateMapping { if_not_exists, user, server, options } => ForeignDdl::CreateMapping {
+            if_not_exists: *if_not_exists,
+            user: mapping_user(b, user, false)?,
+            server: b.ident(server),
+            options: option_changes(b, options),
+        },
+        ForeignStmt::AlterMapping { user, server, options } => ForeignDdl::AlterMapping {
+            user: mapping_user(b, user, false)?,
+            server: b.ident(server),
+            options: option_changes(b, options),
+        },
+        ForeignStmt::DropMapping { if_exists, user, server } => ForeignDdl::DropMapping {
+            if_exists: *if_exists,
+            user: mapping_user(b, user, *if_exists)?,
+            server: b.ident(server),
+        },
+        ForeignStmt::Alter { server, name, action } => {
+            ForeignDdl::Alter { kind: kind(*server), name: b.ident(name), action: alter_ext(b, action)? }
+        }
+        ForeignStmt::TableOptions { foreign, if_exists, table, actions } => ForeignDdl::TableOptions {
+            foreign: *foreign,
+            if_exists: *if_exists,
+            table: qname(b, table)?,
+            changes: actions.iter().map(|(c, o)| (c.as_ref().map(|c| b.ident(c)), option_changes(b, o))).collect(),
+        },
+        ForeignStmt::Drop { server, if_exists, names, cascade } => ForeignDdl::Drop {
+            kind: kind(*server),
+            if_exists: *if_exists,
+            names: names.iter().map(|n| b.ident(n)).collect(),
+            cascade: *cascade,
+        },
+    })
+}
+
 fn func_ref(b: &mut Binder, name: &ObjectName, args: &Option<Vec<OperateFunctionArg>>) -> Result<FuncRef> {
     let n = qname(b, name)?;
     let args = match args {
@@ -237,9 +325,16 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .language_by_name(&q.name)
                     .map(|l| ObjectAddress::new(ObjClass::Language, l.oid))
                     .ok_or_else(|| undefined(format!("language \"{shown}\" does not exist"))),
-                // PGArbor cannot create these, so none exists.
-                "SERVER" => Err(undefined(format!("server \"{shown}\" does not exist"))),
-                "FOREIGN DATA WRAPPER" => Err(undefined(format!("foreign-data wrapper \"{shown}\" does not exist"))),
+                "SERVER" => env
+                    .snapshot()
+                    .foreign_server_by_name(&q.name)
+                    .map(|s| ObjectAddress::new(ObjClass::ForeignServer, s.oid))
+                    .ok_or_else(|| pgarbor_catalog::ddl::foreign::server_does_not_exist(&shown)),
+                "FOREIGN DATA WRAPPER" => env
+                    .snapshot()
+                    .foreign_wrapper_by_name(&q.name)
+                    .map(|w| ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid))
+                    .ok_or_else(|| pgarbor_catalog::ddl::foreign::wrapper_does_not_exist(&shown)),
                 _ => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
             }
         }
@@ -659,6 +754,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }
             Ok(ext(ExtDdl::DropConversions { if_exists: *if_exists, names: v, cascade: *cascade }))
         }
+        ExtStmt::Foreign(stmt) => Ok(ext(ExtDdl::Foreign(foreign(b, stmt)?))),
         ExtStmt::DropAccessMethod { if_exists, names, cascade } => {
             let names = names.iter().map(|name| b.ident(name)).collect();
             Ok(ext(ExtDdl::DropAccessMethod { if_exists: *if_exists, names, cascade: *cascade }))
