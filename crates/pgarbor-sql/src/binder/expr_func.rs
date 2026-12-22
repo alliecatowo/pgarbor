@@ -492,6 +492,7 @@ pub fn build_call(
                 volatility: info.volatility,
                 strict: info.strict,
                 is_cast_call,
+                sql_extract: false,
             })),
             resolved.ret,
         ));
@@ -587,6 +588,7 @@ pub fn build_call(
             volatility: info.volatility,
             strict: info.strict,
             is_cast_call,
+            sql_extract: false,
         })),
         resolved.ret,
     ))
@@ -624,6 +626,14 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
 }
 
+/// Marks the `extract` call of `EXTRACT(field FROM src)` so the deparser keeps the SQL syntax.
+fn mark_sql_extract(mut e: BoundExpr) -> BoundExpr {
+    if let ExprKind::FuncCall(f) = &mut e.kind {
+        f.sql_extract = true;
+    }
+    e
+}
+
 /// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
 /// the word before the `(` and blanks that precede the operand's first token.
 fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
@@ -647,7 +657,8 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 pos,
             );
             let src = bind_arg(b, expr, ec)?;
-            pg_call(b, "extract", vec![field_arg, src], pos, ec)
+            let call = pg_call(b, "extract", vec![field_arg, src], pos, ec)?;
+            Ok(mark_sql_extract(call))
         }
         Expr::Substring { expr, substring_from, substring_for, shorthand, .. } => {
             let mut args = vec![bind_arg(b, expr, ec)?];

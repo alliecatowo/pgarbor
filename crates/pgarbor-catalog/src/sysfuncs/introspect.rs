@@ -91,7 +91,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_index_has_property" => index_has_property(ctx, args),
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
         "_pg_index_position" => index_position(ctx, args),
-        "pg_collation_actual_version" => collation_actual_version(args),
+        "pg_collation_actual_version" => collation_actual_version(ctx, args),
         "pg_input_is_valid" => input_is_valid(ctx, args),
         "pg_input_error_info" => input_error_info(ctx, args),
         "_pg_truetypid" => {
@@ -504,16 +504,22 @@ fn index_position(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 
 // ---------------------------------------------------------------- collations
 
-/// `pg_collation_actual_version(oid)`: every collation of PGArbor uses the builtin provider, which has
-/// no version (NULL). Unknown collation OIDs raise 42704.
-fn collation_actual_version(args: &[Datum]) -> Result<Datum> {
+/// `pg_collation_actual_version(oid)`: the version the collation's provider reports now (the same
+/// value CREATE COLLATION records). Builtin collations report NULL. Unknown OIDs raise 42704.
+fn collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Some(oid) = oid_arg(args, 0) else {
         return Ok(Datum::Null);
     };
     if oid == DEFAULT_COLLATION_OID || crate::builtin::builtin_collation(oid).is_some() {
         return Ok(Datum::Null);
     }
-    Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist")))
+    match ctx.env.collation_info(oid) {
+        Some(c) => {
+            let version = crate::ddl::ext_misc::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+            Ok(version.map_or(Datum::Null, Datum::Text))
+        }
+        None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
+    }
 }
 
 // ---------------------------------------------------------------- input validation

@@ -17,7 +17,7 @@
 //! | [`bind_alter_role`] | `ALTER ROLE|USER r WITH options` -> `Role{changes: RoleChanges}` (SUPERUSER, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, BYPASSRLS, CONNECTION LIMIT n, [ENCRYPTED] PASSWORD 'x'|NULL, VALID UNTIL 'ts' parsed with `io::input` as timestamptz -> µs); `RENAME TO` -> `RenameRole`; `SET guc = v|TO DEFAULT|FROM CURRENT`, `RESET guc` -> `RoleConfig`; `IN DATABASE` 0A000 |
 //! | extras: [`bind_alter_sequence`] | `ALTER SEQUENCE [IF EXISTS] s <options>` -> `Sequence{options: SequenceOptions, owned_by}` (value range checks as `CREATE SEQUENCE`: 22023 `MINVALUE (5) must be less than MAXVALUE (3)`, `START value (0) cannot be less than MINVALUE (1)`, `RESTART value (0) cannot be less than MINVALUE (1)`, `INCREMENT must not be zero`; `AS type` changes bounds); `RENAME TO`/`OWNER TO`/`SET SCHEMA`/`SET LOGGED|UNLOGGED` -> relation actions with `keyword = Sequence`; `OWNED BY t.c|NONE` (42809 `sequence must be in same schema as table it is linked to`, 55000 `sequence must have same owner as table it is linked to`) |
 //! | extras: [`bind_alter_domain`] | `ALTER DOMAIN d SET DEFAULT e|DROP DEFAULT|SET NOT NULL|DROP NOT NULL|ADD CONSTRAINT c CHECK (..) [NOT VALID]|DROP CONSTRAINT [IF EXISTS] c|RENAME CONSTRAINT|VALIDATE CONSTRAINT|RENAME TO|OWNER TO|SET SCHEMA` -> the matching `AlterAction::Domain*` |
-//! | extras: [`bind_alter_database`] | `ALTER DATABASE d RENAME TO|OWNER TO|WITH (ALLOW_CONNECTIONS, CONNECTION LIMIT, IS_TEMPLATE)|SET guc|RESET guc` -> `RenameDatabase`/`DatabaseOwner`/`DatabaseOptions`/`DatabaseConfig` |
+//! | extras: [`bind_alter_database`] | `ALTER DATABASE d RENAME TO|OWNER TO|WITH (ALLOW_CONNECTIONS, CONNECTION LIMIT, IS_TEMPLATE)|SET guc|SET guc FROM CURRENT|RESET guc|RESET ALL|SET TABLESPACE t` -> `RenameDatabase`/`DatabaseOwner`/`DatabaseOptions`/`DatabaseConfig`/`DatabaseConfigFromCurrent`/`DatabaseResetAll`/`DatabaseTablespace` |
 //! | extras: [`bind_alter_matview`] | `ALTER MATERIALIZED VIEW m RENAME TO|SET SCHEMA|OWNER TO|RENAME COLUMN` |
 //!
 //! Role references (`OWNER TO r`, `CURRENT_USER`, `SESSION_USER`, `CURRENT_ROLE`) resolve with
@@ -27,6 +27,7 @@
 //! `schema "s" does not exist` 3F000, `sequence "s" does not exist`? -> 42P01 `relation`).
 use crate::extra_stmt::LargeObjectAction;
 use crate::ir::LargeObjectChange;
+use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
@@ -51,8 +52,8 @@ use super::stored;
 use super::types::resolve_data_type;
 use crate::diag;
 use crate::extra_stmt::{
-    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, RoleOptionAst, RoleOptionItem,
-    SequenceOptionAst,
+    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ColumnAttrAction, MatViewCmd,
+    RelOptionAction, RoleOptionAst, RoleOptionItem, SequenceOptionAst,
 };
 use crate::ir::{AlterAction, AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, BoundStatement};
 use crate::names::QualName;
@@ -539,10 +540,17 @@ pub fn bind_alter_type_rename_attribute(
 pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseAction) -> Result<BoundStatement> {
     let env = b.env;
     let db = b.ident(name);
-    if env.snapshot().database_by_name(&db).is_none() {
+    // SET TABLESPACE checks the transaction block before the database lookup (executor), so it is
+    // bound without the lookup here.
+    if !matches!(action, AlterDatabaseAction::SetTablespace(_)) && env.snapshot().database_by_name(&db).is_none() {
         return Err(errors::database_does_not_exist(&db));
     }
     match action {
+        AlterDatabaseAction::SetTablespace(id) => {
+            let tablespace = b.ident(id);
+            Ok(alter(AlterAction::DatabaseTablespace { name: db, tablespace }))
+        }
+        AlterDatabaseAction::ResetAll => Ok(alter(AlterAction::DatabaseResetAll { name: db })),
         AlterDatabaseAction::RenameTo(id) => {
             let new_name = b.ident(id);
             if db == b.ctx.session.database {
@@ -576,7 +584,7 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
                 return Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }));
             }
             match value {
-                None => Err(unsupported("ALTER DATABASE ... SET ... FROM CURRENT")),
+                None => Ok(alter(AlterAction::DatabaseConfigFromCurrent { name: db, guc })),
                 // `TO DEFAULT` removes the setting, as RESET does.
                 Some(vals) if vals.len() == 1 && vals[0].eq_ignore_ascii_case("default") => {
                     Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }))
@@ -595,24 +603,9 @@ pub fn bind_alter_matview(
     action: &AlterMatViewAction,
 ) -> Result<BoundStatement> {
     let env = b.env;
-    let qn = bind_name(b, name)?;
-    let schema = qn.schema_str();
-    let rel = match env.lookup_class(schema, &qn.name)? {
-        Some(ClassRef::Relation(oid)) => {
-            let r = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-            if !matches!(r.kind, RelKind::MatView) {
-                return Err(errors::not_a(&qn.name, "materialized view"));
-            }
-            oid
-        }
-        Some(_) => return Err(errors::not_a(&qn.name, "materialized view")),
-        None if if_exists => {
-            return Ok(noop(
-                "ALTER MATERIALIZED VIEW",
-                errors::kind_does_not_exist_skipping("relation", None, &qn.name),
-            ))
-        }
-        None => return Err(env.missing_relation(schema, &qn.name)),
+    let rel = match lookup_matview(b, if_exists, name)? {
+        Ok(oid) => oid,
+        Err(skipped) => return Ok(skipped),
     };
     let keyword = AlterRelKeyword::MaterializedView;
     match action {
@@ -640,6 +633,143 @@ pub fn bind_alter_matview(
             })))
         }
     }
+}
+
+/// `ExtraStatement::AlterMaterializedViewCmds`: `ALTER MATERIALIZED VIEW [IF EXISTS] m cmd [, cmd ...]`.
+/// Every command is checked against the catalog state before the statement runs, so a failing command
+/// applies none of them (the executor runs the whole `BoundAlterTable` in one catalog transaction).
+/// Storage-parameter and CLUSTER commands are the ones `ALTER TABLE` uses; PG `ATPrepCmd` allows them
+/// for materialized views, so they bind with keyword `MaterializedView`.
+pub fn bind_alter_matview_cmds(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    cmds: &[MatViewCmd],
+) -> Result<BoundStatement> {
+    let rel = match lookup_matview(b, if_exists, name)? {
+        Ok(oid) => oid,
+        Err(skipped) => return Ok(skipped),
+    };
+    let env = b.env;
+    let rel_name = bind_name(b, name)?.name;
+    let mut commands = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        match cmd {
+            MatViewCmd::Options(RelOptionAction::SetOptions(opts)) => {
+                commands.push(AlterTableCmd::SetOptions { set: opts.clone(), reset: Vec::new() });
+            }
+            MatViewCmd::Options(RelOptionAction::ResetOptions(names)) => {
+                commands.push(AlterTableCmd::SetOptions { set: Vec::new(), reset: names.clone() });
+            }
+            MatViewCmd::Options(RelOptionAction::SetTablespace(_)) => {
+                return Err(unsupported("ALTER MATERIALIZED VIEW ... SET TABLESPACE"));
+            }
+            MatViewCmd::ClusterOn(index) => {
+                let target = match index {
+                    None => None,
+                    Some(id) => {
+                        let idx_name = b.ident(id);
+                        let found = env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name);
+                        match found {
+                            Some(i) => Some(i.oid),
+                            None => {
+                                return Err(PgError::new(
+                                    SqlState::UNDEFINED_OBJECT,
+                                    format!("index \"{idx_name}\" for table \"{rel_name}\" does not exist"),
+                                ))
+                            }
+                        }
+                    }
+                };
+                commands.push(AlterTableCmd::ClusterOn { index: target });
+            }
+            MatViewCmd::Column { column, action } => {
+                let col = b.ident(column);
+                if matches!(col.as_str(), "tableoid" | "xmin" | "cmin" | "xmax" | "cmax" | "ctid") {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("cannot alter system column \"{col}\""),
+                    ));
+                }
+                let exists = env.snapshot().relation(rel).is_some_and(|r| r.column_by_name(&col).is_some());
+                if !exists {
+                    return Err(errors::column_of_relation_does_not_exist(&col, &rel_name));
+                }
+                let attr = column_attribute(b, action)?;
+                commands.push(AlterTableCmd::SetColumnAttribute { column: col, attr });
+            }
+        }
+    }
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: rel,
+        keyword: AlterRelKeyword::MaterializedView,
+        commands,
+        only: false,
+    })))
+}
+
+/// Target of an `ALTER MATERIALIZED VIEW`: the relation OID, or the `IF EXISTS` notice for a missing
+/// name (`Err` carries the no-op statement). Other kinds are 42809 `"x" is not a materialized view`.
+fn lookup_matview(b: &mut Binder, if_exists: bool, name: &ObjectName) -> Result<std::result::Result<Oid, BoundStatement>> {
+    let env = b.env;
+    let qn = bind_name(b, name)?;
+    let schema = qn.schema_str();
+    match env.lookup_class(schema, &qn.name)? {
+        Some(ClassRef::Relation(oid)) => {
+            let r = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            if !matches!(r.kind, RelKind::MatView) {
+                return Err(errors::not_a(&qn.name, "materialized view"));
+            }
+            Ok(Ok(oid))
+        }
+        Some(_) => Err(errors::not_a(&qn.name, "materialized view")),
+        None if if_exists => Ok(Err(noop(
+            "ALTER MATERIALIZED VIEW",
+            errors::kind_does_not_exist_skipping("relation", None, &qn.name),
+        ))),
+        None => Err(env.missing_relation(schema, &qn.name)),
+    }
+}
+
+/// `ColumnAttribute` of one `ALTER MATERIALIZED VIEW ... ALTER COLUMN` subcommand. STORAGE and
+/// COMPRESSION names are checked here (22023 with the written name); the catalog checks the rest.
+fn column_attribute(b: &mut Binder, action: &ColumnAttrAction) -> Result<ColumnAttribute> {
+    Ok(match action {
+        ColumnAttrAction::Statistics(n) => ColumnAttribute::Statistics(*n),
+        ColumnAttrAction::Storage(id) => {
+            let name = b.ident(id);
+            let code = match name.as_str() {
+                "plain" => b'p',
+                "external" => b'e',
+                "main" => b'm',
+                "extended" => b'x',
+                _ => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid storage type \"{name}\""),
+                    ))
+                }
+            };
+            ColumnAttribute::Storage(code)
+        }
+        ColumnAttrAction::Compression(id) => {
+            let name = b.ident(id);
+            let code = match name.as_str() {
+                "pglz" => b'p',
+                "lz4" => b'l',
+                "default" => 0,
+                _ => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid compression method \"{name}\""),
+                    ))
+                }
+            };
+            ColumnAttribute::Compression(code)
+        }
+        ColumnAttrAction::Options(opts) => ColumnAttribute::Options(opts.clone()),
+        ColumnAttrAction::ResetOptions(names) => ColumnAttribute::ResetOptions(names.clone()),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -56,6 +56,17 @@ fn missing_relation(oid: Oid) -> PgError {
 /// if `mode` contains column-level bits (`acl_mode::ALL_COLUMN`) and column attnums were given, every
 /// listed column must carry one of those bits in its own ACL. Otherwise the whole-table 42501 error.
 pub fn require_relation_privilege(se: &SessionEnv, rel: Oid, mode: u32, columns: &[i16]) -> Result<()> {
+    require_relation_privilege_as(se, rel, mode, columns, None)
+}
+
+/// [`require_relation_privilege`] for role `check_as` when given (PG `checkAsUser`).
+pub(crate) fn require_relation_privilege_as(
+    se: &SessionEnv,
+    rel: Oid,
+    mode: u32,
+    columns: &[i16],
+    check_as: Option<Oid>,
+) -> Result<()> {
     if mode == 0 {
         return Ok(());
     }
@@ -64,14 +75,14 @@ pub fn require_relation_privilege(se: &SessionEnv, rel: Oid, mode: u32, columns:
         return Ok(());
     }
     let snap = se.env.snapshot();
-    let user = se.env.current_user();
+    let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
     if graph.is_superuser(user) {
         return Ok(());
     }
     if snap.relation(rel).is_none() && snap.sequence(rel).is_some() {
         // `SELECT * FROM seq`: the sequence's own ACL decides.
-        return require_sequence_privilege(se, rel, mode);
+        return require_sequence_privilege_as(se, rel, mode, user);
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
@@ -107,11 +118,14 @@ pub fn require_relation_privilege(se: &SessionEnv, rel: Oid, mode: u32, columns:
 /// Superusers pass; otherwise the sequence's ACL (`acldefault(Sequence)` when `Sequence::acl` is None)
 /// must grant one of `mode` to the role, directly, via PUBLIC or through inherited memberships.
 pub fn require_sequence_privilege(se: &SessionEnv, seq: Oid, mode: u32) -> Result<()> {
+    require_sequence_privilege_as(se, seq, mode, se.env.current_user())
+}
+
+fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid) -> Result<()> {
     if mode == 0 {
         return Ok(());
     }
     let snap = se.env.snapshot();
-    let user = se.env.current_user();
     let graph = RoleGraph::build(snap, se.env.database())?;
     if graph.is_superuser(user) {
         return Ok(());

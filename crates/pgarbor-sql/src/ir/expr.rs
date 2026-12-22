@@ -133,6 +133,9 @@ pub struct FuncCallExpr {
     pub strict: bool,
     /// Display form: `true` when the user wrote a cast-like call (`int4(x)`), printed `x::integer`.
     pub is_cast_call: bool,
+    /// PG `COERCE_SQL_SYNTAX` `EXTRACT(field FROM src)` (`date_part`/`extract` with a text field
+    /// constant as first arg): deparsed as `EXTRACT(field FROM src)`, not as a function call.
+    pub sql_extract: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.

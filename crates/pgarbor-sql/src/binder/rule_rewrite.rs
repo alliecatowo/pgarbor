@@ -4,7 +4,7 @@
 //! PG merges the statement's range table into every action. Here the statement becomes a derived table
 //! with one row per affected row, holding the OLD columns followed by the NEW columns; each action
 //! joins it and reads OLD and NEW from it.
-use pgarbor_catalog::model::{RelKind, Relation, Rule};
+use pgarbor_catalog::model::{acl_mode, RelKind, Relation, Rule};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -15,7 +15,8 @@ use super::target_table::DmlKind;
 use crate::ir::{
     AccessNeeded, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
     BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, ExprKind, FromItem, InsertSource,
-    MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, TargetEntry, TargetTable,
+    MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RulePrivilege,
+    TargetEntry, TargetTable,
 };
 
 /// Placeholders for the OLD / NEW level while a condition or action is restructured.
@@ -109,12 +110,26 @@ pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
         DmlKind::Insert | DmlKind::Copy => "INSERT 0 0",
     };
     let mut stack = Vec::new();
-    let (queries, tag_query) = rewrite_one(b, stmt, &mut stack)?;
-    Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag })))
+    let mut requires = Vec::new();
+    let (queries, tag_query) = rewrite_one(b, stmt, &mut stack, &mut requires)?;
+    Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag, requires })))
+}
+
+/// Refuse to update a view automatically when it has rules for `kind` that are not an
+/// unconditional INSTEAD (those never get here).
+pub(super) fn check_auto_update(rel: &Relation, kind: DmlKind) -> Result<()> {
+    let rules = firing(rel, kind);
+    if rules.iter().any(|r| r.instead) {
+        return Err(super::view_dml::view_error(kind, false, &rel.name, "Views with conditional DO INSTEAD rules are not automatically updatable."));
+    }
+    if !rules.is_empty() {
+        return Err(unsupported("DO ALSO rules on an automatically updatable view"));
+    }
+    Ok(())
 }
 
 /// PG refuses a MERGE action whose kind a rule applies to.
-fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
+pub(super) fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(merge.target.oid) else { return Ok(()) };
     let ruled = merge.whens.iter().any(|w| {
         let kind = match w.action {
@@ -155,7 +170,50 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result
     }
 }
 
-fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKind)>) -> Result<Queries> {
+/// What `stmt` itself needs on its target, whatever its rules replace it with. PG keeps the original
+/// range table in every query it produces, so these checks stay with the invoking role.
+fn privileges_of(stmt: &BoundStatement) -> Result<Vec<RulePrivilege>> {
+    let Some((target, _)) = target_of(stmt) else { return Ok(Vec::new()) };
+    let need = |mode, columns| RulePrivilege { table: target.oid, mode, columns, check_as: target.check_as };
+    Ok(match stmt {
+        BoundStatement::Insert(i) => {
+            let mut needs = vec![need(acl_mode::INSERT, i.columns.clone())];
+            // UPDATE and DELETE read the target to find their rows; INSERT only through RETURNING.
+            let mut read: Vec<i16> = Vec::new();
+            for t in &i.returning {
+                walk_expr(&mut t.expr.clone(), 0, &mut |e, depth| {
+                    if let ExprKind::Column(c) = &e.kind {
+                        if c.levels_up == depth {
+                            read.push(c.attnum);
+                        }
+                    }
+                    Ok(false)
+                })?;
+            }
+            if !read.is_empty() {
+                // A whole-row or system column takes the table-level privilege.
+                if read.iter().any(|a| *a <= 0) {
+                    read.clear();
+                }
+                needs.push(need(acl_mode::SELECT, read));
+            }
+            needs
+        }
+        BoundStatement::Update(u) => {
+            let assigned = u.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
+            vec![need(acl_mode::UPDATE, assigned)]
+        }
+        BoundStatement::Delete(_) => vec![need(acl_mode::DELETE, Vec::new())],
+        _ => Vec::new(),
+    })
+}
+
+fn rewrite_one(
+    b: &mut Binder,
+    stmt: BoundStatement,
+    stack: &mut Vec<(Oid, DmlKind)>,
+    requires: &mut Vec<RulePrivilege>,
+) -> Result<Queries> {
     let Some((target, kind)) = target_of(&stmt) else { return Ok((vec![stmt], None)) };
     let env = b.env;
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
@@ -185,8 +243,11 @@ fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKi
         _ => {}
     }
 
-    // The stored text is fully qualified, so it binds under an empty search path.
-    let bare = env.with_current_user(env.current_user(), &SearchPath { items: Vec::new() })?;
+    // The rule text is fully qualified, so it binds under an empty search path. The stored text it
+    // reaches (defaults, CHECKs, views) was not necessarily written that way: a stored-text env
+    // resolves each of those by its own recorded dependencies. Its relations, and their row
+    // security, are the rule owner's to use.
+    let bare = env.with_current_user(rel.owner, &SearchPath { items: Vec::new() })?.for_stored_text("", &[]);
     let ctx = BindContext {
         env: &bare,
         session: b.ctx.session.clone(),
@@ -195,6 +256,7 @@ fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKi
         declared_params: Vec::new(),
     };
 
+    let needs = privileges_of(&stmt)?;
     let source = Source::of(b, &stmt, rel)?;
     let unconditional = rules.iter().any(|r| r.instead && r.qual.is_none());
     let mut conditions: Vec<BoundExpr> = Vec::new();
@@ -267,13 +329,17 @@ fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKi
     let mut rewritten: Vec<BoundStatement> = Vec::new();
     let mut tag_query: Option<usize> = None;
     for (i, product) in products.into_iter().enumerate() {
-        let (queries, inner) = rewrite_one(b, product, stack)?;
+        let (queries, inner) = rewrite_one(b, product, stack, requires)?;
         if instead_of_kind == Some(i) {
             tag_query = inner.map(|n| rewritten.len() + n);
         }
         rewritten.extend(queries);
     }
     stack.pop();
+    // A statement replaced by nothing at all is not checked.
+    if !rewritten.is_empty() || !unconditional {
+        requires.extend(needs);
+    }
 
     if unconditional {
         return Ok((rewritten, tag_query));
@@ -448,7 +514,10 @@ fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Rela
     entry.access.update = false;
     entry.access.delete = false;
     if rel.kind == RelKind::View {
-        let query = super::view_dml::bind_view_query(b, rel)?;
+        let outer = std::mem::replace(&mut b.check_as, entry.access.check_as);
+        let query = super::view_dml::bind_view_query(b, rel);
+        b.check_as = outer;
+        let query = query?;
         entry.kind = RangeKind::Subquery { query: Box::new(query) };
     }
     Ok(range_table)

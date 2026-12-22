@@ -122,6 +122,7 @@ pub fn bind_qual(ctx: &BindContext, rel: &Relation, event: Option<RuleEvent>, te
     };
     let expr = expr.ok_or_else(|| PgError::new(SqlState::SYNTAX_ERROR, "syntax error in rule WHERE condition"))?;
     let mut b = Binder::new(ctx, &raw.source);
+    b.check_as = Some(rel.owner);
     // Unqualified columns in the condition resolve against the rows the event has.
     push_old_new(&mut b, rel, event)?;
     let bound = bind_boolean(&mut b, &expr, ExprCtx::where_(), "WHERE");
@@ -136,6 +137,7 @@ pub fn bind_action(ctx: &BindContext, rel: &Relation, text: &str) -> Result<Boun
     let mut b = Binder::new(ctx, &raw.source);
     b.identity_groups = raw.identity_groups.iter().cloned().collect();
     b.overriding = raw.overriding;
+    b.check_as = Some(rel.owner);
     let ast = match &raw.parsed {
         Parsed::Ast(ast) => ast,
         Parsed::Extra(_) => return Err(PgError::unimplemented("SQL-28", "this rule action")),

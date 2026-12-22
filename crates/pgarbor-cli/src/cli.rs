@@ -68,6 +68,7 @@ pub struct TargetFlags {
 // CONTRACT
 #[derive(Args, Debug, Clone, Default)]
 pub struct DbFlag {
+    /// Master database file.
     #[arg(long = "db", value_name = "FILE")]
     pub db: Option<PathBuf>,
 }
@@ -85,8 +86,10 @@ pub struct ServeOpts {
     /// Also listen on a Unix socket `<DIR>/.s.PGSQL.<port>` (unix only).
     #[arg(long, value_name = "DIR")]
     pub socket_dir: Option<PathBuf>,
+    /// Client authentication method.
     #[arg(long, value_enum, default_value_t = AuthArg::Auto)]
     pub auth: AuthArg,
+    /// Maximum number of simultaneous sessions.
     #[arg(long, default_value_t = 100)]
     pub max_connections: usize,
     /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
@@ -108,32 +111,46 @@ pub struct ServeOpts {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthArg {
+    /// Passwords for roles that have one; otherwise trust local connections only.
     Auto,
+    /// Accept every connection without a password.
     Trust,
+    /// Cleartext password.
     Password,
+    /// MD5 password challenge.
     Md5,
+    /// SCRAM-SHA-256 password exchange.
     #[value(name = "scram-sha-256")]
     ScramSha256,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelArg {
+    /// Superblock checks only.
     None,
+    /// Also verify the directory root page.
     Roots,
+    /// Verify every reachable page.
     Full,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrategyArg {
+    /// Reflink clone, falling back to a copy.
     Auto,
+    /// Require a filesystem reflink clone.
     Reflink,
+    /// Streaming copy.
     Copy,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatArg {
+    /// Aligned text table.
     Table,
+    /// Comma-separated values.
     Csv,
+    /// JSON.
     Json,
 }
 
@@ -174,6 +191,7 @@ pub enum Command {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct InitArgs {
+    /// Database file to create.
     pub file: PathBuf,
     /// Name of the first branch.
     #[arg(long, default_value = "main")]
@@ -189,6 +207,7 @@ pub struct InitArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct ServeArgs {
+    /// Database file to serve (may be given with --db or --handle instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
@@ -200,12 +219,15 @@ pub struct ServeArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct ShellArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub target: TargetFlags,
+    /// Role to run the session as.
     #[arg(long, default_value = "postgres")]
     pub user: String,
+    /// Database name the session reports.
     #[arg(long, default_value = "postgres")]
     pub database: String,
     /// Run this SQL and exit (like psql -c).
@@ -214,6 +236,7 @@ pub struct ShellArgs {
     /// Run this script file and exit (like psql -f).
     #[arg(short = 'f', long, value_name = "FILE")]
     pub script: Option<PathBuf>,
+    /// Open the database read-only.
     #[arg(long)]
     pub read_only: bool,
 }
@@ -221,16 +244,21 @@ pub struct ShellArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct ExecArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub target: TargetFlags,
+    /// Role to run the session as.
     #[arg(long, default_value = "postgres")]
     pub user: String,
+    /// Database name the session reports.
     #[arg(long, default_value = "postgres")]
     pub database: String,
+    /// SQL to run (like psql -c).
     #[arg(short = 'c', long, value_name = "SQL")]
     pub command: Option<String>,
+    /// Script file to run (like psql -f).
     #[arg(short = 'f', long, value_name = "FILE")]
     pub script: Option<PathBuf>,
     /// Keep going after an error (exit status is still 1 at the end).
@@ -239,8 +267,10 @@ pub struct ExecArgs {
     /// Wrap the whole script in BEGIN/COMMIT.
     #[arg(long)]
     pub single_transaction: bool,
+    /// Output format of results.
     #[arg(long, value_enum, default_value_t = FormatArg::Table)]
     pub format: FormatArg,
+    /// Open the database read-only.
     #[arg(long)]
     pub read_only: bool,
 }
@@ -248,6 +278,7 @@ pub struct ExecArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct FileArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
@@ -257,6 +288,7 @@ pub struct FileArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct InspectArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
@@ -272,10 +304,12 @@ pub struct InspectArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct VerifyArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub db: DbFlag,
+    /// How much of the file to check.
     #[arg(long, value_enum, default_value_t = LevelArg::Full)]
     pub level: LevelArg,
 }
@@ -283,6 +317,7 @@ pub struct VerifyArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct CompactArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
@@ -292,6 +327,7 @@ pub struct CompactArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct DumpArgs {
+    /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
     #[command(flatten)]
@@ -299,8 +335,10 @@ pub struct DumpArgs {
     /// Output file (default stdout).
     #[arg(short = 'o', long, value_name = "FILE")]
     pub output: Option<PathBuf>,
+    /// Dump only object definitions, no data.
     #[arg(long, conflicts_with = "data_only")]
     pub schema_only: bool,
+    /// Dump only data, no object definitions.
     #[arg(long)]
     pub data_only: bool,
     /// Emit data as `COPY ... FROM stdin` blocks instead of INSERT statements.
@@ -318,6 +356,7 @@ pub struct ImportArgs {
     /// Create the database file if it does not exist.
     #[arg(long)]
     pub create: bool,
+    /// Keep going after an error.
     #[arg(long)]
     pub continue_on_error: bool,
     /// Run everything in one transaction (all or nothing).
@@ -351,6 +390,8 @@ pub enum BranchCommand {
     Compare(BranchCompareArgs),
     /// Show the schema changes of a branch since its fork point (table rows are not compared).
     Diff(BranchDiffArgs),
+    /// Apply a branch's row changes to the branch it was forked from, unless both changed the same.
+    Apply(BranchApplyArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     ReleaseFork(BranchReleaseForkArgs),
     /// Produce an independent standalone `.pga` for a branch (reflink when possible).
@@ -371,6 +412,7 @@ pub enum BranchCommand {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchCreateArgs {
+    /// Name of the new branch.
     pub name: String,
     /// Source branch (default: the default branch).
     #[arg(long)]
@@ -378,6 +420,7 @@ pub struct BranchCreateArgs {
     /// Create from this named snapshot of the source branch.
     #[arg(long, value_name = "LABEL")]
     pub snapshot: Option<String>,
+    /// Copy the source branch's named snapshots to the new branch.
     #[arg(long)]
     pub copy_snapshots: bool,
     #[command(flatten)]
@@ -400,9 +443,11 @@ pub struct BranchListArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchLinkArgs {
+    /// Branch the handle points to.
     pub branch: String,
     /// Handle file to write (conventionally `*.pgabranch`).
     pub handle: PathBuf,
+    /// Replace the handle file if it already exists.
     #[arg(long)]
     pub overwrite: bool,
     /// Store an absolute path to the master database in the handle.
@@ -415,6 +460,7 @@ pub struct BranchLinkArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchResolveArgs {
+    /// Handle file to validate.
     pub handle: PathBuf,
     /// Look for the master database here (overrides the handle's hint).
     #[command(flatten)]
@@ -431,8 +477,10 @@ pub struct BranchExecArgs {
     pub branch: Option<String>,
     #[command(flatten)]
     pub target: BranchTarget,
+    /// Role put in the connection URL.
     #[arg(long, default_value = "postgres")]
     pub user: String,
+    /// Database name put in the connection URL.
     #[arg(long, default_value = "postgres")]
     pub database: String,
     /// Name of the environment variable to set.
@@ -453,8 +501,10 @@ pub struct BranchExecArgs {
 // CONTRACT
 #[derive(Args, Debug, Clone, Default)]
 pub struct BranchTarget {
+    /// Master database file.
     #[arg(long = "db", value_name = "FILE")]
     pub db: Option<PathBuf>,
+    /// A `.pgabranch` handle naming the master database and branch.
     #[arg(long, value_name = "HANDLE")]
     pub handle: Option<PathBuf>,
 }
@@ -462,6 +512,7 @@ pub struct BranchTarget {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchServeArgs {
+    /// Branch to serve (omit when --handle is given).
     pub branch: Option<String>,
     #[command(flatten)]
     pub target: BranchTarget,
@@ -472,7 +523,9 @@ pub struct BranchServeArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchRenameArgs {
+    /// Current branch name.
     pub old: String,
+    /// New branch name.
     pub new: String,
     #[command(flatten)]
     pub db: DbFlag,
@@ -481,10 +534,12 @@ pub struct BranchRenameArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchDeleteArgs {
+    /// Branch to delete.
     pub name: String,
     /// Do not retain the data for `restore` (space is reclaimed by `compact`).
     #[arg(long)]
     pub purge: bool,
+    /// Delete the default branch (not supported yet).
     #[arg(long)]
     pub allow_default: bool,
     /// Also end sessions currently using the branch.
@@ -500,11 +555,15 @@ pub struct BranchDeleteArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchResetArgs {
+    /// Branch to reset.
     pub name: String,
+    /// Reset to this named snapshot of the branch.
     #[arg(long, value_name = "LABEL")]
     pub to_snapshot: Option<String>,
+    /// Reset to the head of this branch.
     #[arg(long, value_name = "BRANCH")]
     pub to_branch: Option<String>,
+    /// Reset to the head of the parent branch.
     #[arg(long)]
     pub to_parent: bool,
     /// Undo this branch's own changes: go back to the state it was forked from.
@@ -513,8 +572,10 @@ pub struct BranchResetArgs {
     /// Save the current head under this snapshot label first.
     #[arg(long, value_name = "LABEL")]
     pub recovery_snapshot: Option<String>,
+    /// Also end sessions currently using the branch.
     #[arg(long)]
     pub force: bool,
+    /// Do not ask for confirmation (required when stdin is not a terminal).
     #[arg(short = 'y', long)]
     pub yes: bool,
     #[command(flatten)]
@@ -522,7 +583,20 @@ pub struct BranchResetArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct BranchApplyArgs {
+    /// Branch whose changes are applied to the branch it was forked from.
+    pub name: String,
+    /// Check the changes against the parent and roll them back.
+    #[arg(long)]
+    pub dry_run: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+// CONTRACT
+#[derive(Args, Debug)]
 pub struct BranchDiffArgs {
+    /// Branch whose schema changes to show.
     pub name: String,
     /// Compare with the head of this branch instead of the fork point.
     #[arg(long, value_name = "BRANCH", conflicts_with = "snapshot")]
@@ -537,10 +611,14 @@ pub struct BranchDiffArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchCompareArgs {
+    /// First branch.
     pub a: String,
+    /// Second branch.
     pub b: String,
+    /// Stop counting after this many differing keys.
     #[arg(long, default_value_t = 10_000_000)]
     pub max_differences: u64,
+    /// Example differing keys to keep per table or index.
     #[arg(long, default_value_t = 5)]
     pub samples: usize,
     /// Skip the page-level shared/exclusive trace (faster on large files).
@@ -556,7 +634,9 @@ pub struct BranchCompareArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchReleaseForkArgs {
+    /// Branch whose retained fork point to release.
     pub name: String,
+    /// Do not ask for confirmation (required when stdin is not a terminal).
     #[arg(short = 'y', long)]
     pub yes: bool,
     #[command(flatten)]
@@ -566,16 +646,21 @@ pub struct BranchReleaseForkArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchDetachArgs {
+    /// Branch to move out.
     pub name: String,
+    /// Write the new database file here.
     #[arg(long, value_name = "FILE")]
     pub out: PathBuf,
+    /// How to produce the new file.
     #[arg(long, value_enum, default_value_t = StrategyArg::Auto)]
     pub strategy: StrategyArg,
     /// Branch name inside the new file.
     #[arg(long, default_value = "main")]
     pub target_name: String,
+    /// Also carry over the branch's named snapshots.
     #[arg(long)]
     pub include_snapshots: bool,
+    /// Replace the output file if it already exists.
     #[arg(long)]
     pub overwrite: bool,
     #[command(flatten)]
@@ -585,13 +670,18 @@ pub struct BranchDetachArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchExportArgs {
+    /// Branch to copy.
     pub name: String,
+    /// Write the new database file here.
     #[arg(long, value_name = "FILE")]
     pub out: PathBuf,
+    /// Branch name inside the new file.
     #[arg(long, default_value = "main")]
     pub target_name: String,
+    /// Also carry over the branch's named snapshots.
     #[arg(long)]
     pub include_snapshots: bool,
+    /// Replace the output file if it already exists.
     #[arg(long)]
     pub overwrite: bool,
     #[command(flatten)]
@@ -603,11 +693,11 @@ pub struct BranchExportArgs {
 #[derive(Subcommand, Debug)]
 pub enum SnapshotCommand {
     /// Record a named snapshot of a branch's current state.
-    Create { branch: String, label: String, #[command(flatten)] db: DbFlag },
+    Create { #[doc = "Branch that owns the snapshots."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
     /// List the named snapshots of a branch.
-    List { branch: String, #[command(flatten)] db: DbFlag },
+    List { #[doc = "Branch that owns the snapshots."] branch: String, #[command(flatten)] db: DbFlag },
     /// Remove a named snapshot of a branch.
-    Drop { branch: String, label: String, #[command(flatten)] db: DbFlag },
+    Drop { #[doc = "Branch that owns the snapshots."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
 }
 
 // CONTRACT
@@ -615,6 +705,7 @@ pub enum SnapshotCommand {
 pub struct BranchRestoreArgs {
     /// Branch name or id of a deleted branch.
     pub name_or_id: String,
+    /// Restore under this name instead of the old one.
     #[arg(long)]
     pub as_name: Option<String>,
     #[command(flatten)]
@@ -624,6 +715,7 @@ pub struct BranchRestoreArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchPurgeArgs {
+    /// Do not ask for confirmation (required when stdin is not a terminal).
     #[arg(short = 'y', long)]
     pub yes: bool,
     #[command(flatten)]
@@ -633,6 +725,7 @@ pub struct BranchPurgeArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchSetDefaultArgs {
+    /// Branch to make the default.
     pub name: String,
     #[command(flatten)]
     pub db: DbFlag,

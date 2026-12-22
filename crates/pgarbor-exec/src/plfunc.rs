@@ -15,6 +15,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
@@ -138,12 +139,18 @@ pub(crate) fn call_checked_function(
         if f.volatility == FuncVolatility::Volatile {
             cx.stmt.view = None;
         }
-        let out = match f.language {
-            LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
-            LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
-            LANG_INTERNAL => crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set),
-            LANG_C => Err(PgError::unimplemented("EXE-06", "C language functions")),
-            _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
+        // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
+        let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
+        let out = match engine {
+            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
+            Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            Some(LanguageEngine::Internal) => {
+                crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
+            }
+            Some(LanguageEngine::C) => Err(PgError::unimplemented("EXE-06", "C language functions")),
+            Some(LanguageEngine::Unknown) | None => {
+                Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
+            }
         };
         cx.stmt.view = caller_view;
         out
@@ -197,8 +204,11 @@ fn with_proconfig<T>(
 ) -> Result<T> {
     let config = apply_proconfig(cx, f)?;
     let out = body(cx);
+    // A plain SET made by the body outlives the SET clause when the call succeeds; when the call
+    // fails, the statement's rollback puts the caller's value back.
+    let keep_session = out.is_ok();
     // The body's own error wins over one from putting the settings back.
-    let restored = restore_proconfig(cx, config);
+    let restored = restore_proconfig(cx, config, keep_session);
     out.and_then(|v| restored.map(|()| v))
 }
 
@@ -214,7 +224,7 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSettin
         let user = cx.se.env.current_user();
         if let Err(e) = spi::set_setting(cx, name, value, true) {
             // Put back what was already applied: a handler may carry on after this error.
-            let _ = restore_proconfig(cx, saved);
+            let _ = restore_proconfig(cx, saved, false);
             return Err(e);
         }
         saved.push((name.to_string(), old, user));
@@ -222,10 +232,13 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSettin
     Ok(saved)
 }
 
-fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>) -> Result<()> {
+fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>, keep_session: bool) -> Result<()> {
     let mut restored = Ok(());
     for (name, old, user) in saved.into_iter().rev() {
         let Some(v) = old else { continue };
+        if keep_session && cx.se.guc.set_outlives_local(&name) {
+            continue;
+        }
         // The caller's role was authorized when it was set: it is not checked again. Every other
         // setting is put back even if one fails.
         let result = if name.eq_ignore_ascii_case("role") {
@@ -405,6 +418,15 @@ fn inlinable(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
     !text.contains(" from ") && !text.contains(" where ") && !text.contains("(select")
 }
 
+/// CONTEXT for an analysis error of an inlinable body: PG reports it as `during inlining`.
+fn inlining_context(mut e: PgError, f: &Function) -> PgError {
+    if let Some(p) = e.position.take() {
+        e.internal_position = Some(p);
+        e.internal_query = Some(f.body.clone());
+    }
+    e.with_context_line(format!("SQL function \"{}\" during inlining", f.name))
+}
+
 /// Run a SQL-language function (module docs).
 pub fn call_sql_function(
     cx: &mut ExecContext,
@@ -425,12 +447,17 @@ pub fn call_sql_function(
     let n = stmts.len();
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
+        // Analysis errors (bind, checks, plan) of an inlinable body are raised while PG inlines it into the
+        // caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
+        let analysis = |e: PgError| if inline { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?;
-            check_sql_statement(f, &bound.statement)?;
+            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?;
+            check_sql_statement(f, &bound.statement).map_err(analysis)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
-            let plan = spi::plan(cx, &bound.statement, &ptypes)?;
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args)
+            let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
+            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
+                if inline { e } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) }
+            })
         })();
         match step {
             Ok(r) => {
@@ -438,9 +465,7 @@ pub fn call_sql_function(
                     last = Some(r);
                 }
             }
-            Err(e) => {
-                return Err(if inline { e } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) });
-            }
+            Err(e) => return Err(e),
         }
     }
     if result_type.oid == oids::VOID || (f.kind == FuncKind::Procedure && result_type.oid != oids::RECORD) {

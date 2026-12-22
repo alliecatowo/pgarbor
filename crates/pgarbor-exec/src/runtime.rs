@@ -65,6 +65,11 @@ pub trait RowSource {
     fn affected_rows(&self) -> Option<u64> {
         None
     }
+    /// Tuples the scan's own qual rejected so far (EXPLAIN ANALYZE `Rows Removed by Filter`). `None`
+    /// for operators that do not report it, and for scans without a qual.
+    fn removed_by_filter(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Cached result of an uncorrelated (`is_initplan`) sub-plan, or of a hashed ANY sub-plan.
@@ -297,6 +302,7 @@ impl RowSource for Instrumented {
             if r.is_some() {
                 a.rows += 1.0;
             }
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
         }
         Ok(r)
     }
@@ -306,6 +312,9 @@ impl RowSource for Instrumented {
     }
     fn affected_rows(&self) -> Option<u64> {
         self.inner.affected_rows()
+    }
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.inner.removed_by_filter()
     }
 }
 
