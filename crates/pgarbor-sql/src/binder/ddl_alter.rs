@@ -289,12 +289,10 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
     })
 }
 
-/// 42P01 `relation "x" does not exist` with the statement position.
+/// 42P01 `relation "x" does not exist`. PostgreSQL resolves the ALTER target with
+/// `RangeVarGetRelidExtended`, which raises this error without a cursor position.
 fn missing_relation(qn: &QualName) -> PgError {
-    diag::with_position(
-        errors::relation_does_not_exist(qn.schema_str(), &qn.name),
-        qn.pos,
-    )
+    errors::relation_does_not_exist(qn.schema_str(), &qn.name)
 }
 
 /// Syntax error at a token (generic message when the token is not known).
