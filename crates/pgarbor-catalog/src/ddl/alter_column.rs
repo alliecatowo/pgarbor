@@ -1238,6 +1238,13 @@ impl<'a> CatalogTxn<'a> {
     /// OWNER TO.
     // CONTRACT
     pub fn alter_relation_owner(&mut self, rel: Oid, new_owner: Oid) -> Result<()> {
+        self.change_relation_owner(rel, new_owner, true)
+    }
+
+    /// OWNER TO with the schema CREATE check made explicit. `schema_create` is false for REASSIGN
+    /// OWNED: PG's shared-dependency reassignment does not require the new owner to hold CREATE on the
+    /// object's schema (plain ALTER ... OWNER TO does, 42501 `permission denied for schema s`).
+    pub(crate) fn change_relation_owner(&mut self, rel: Oid, new_owner: Oid, schema_create: bool) -> Result<()> {
         let snap = self.snapshot()?;
         let (ns, name, kind) = match snap.class_identity(rel) {
             Some((n, s, k)) => (n, s.to_string(), k),
@@ -1323,7 +1330,7 @@ impl<'a> CatalogTxn<'a> {
             }
             let nsobj = snap.namespace(ns).ok_or_else(|| errors::cache_lookup_failed("schema", ns))?;
             let eff = acl::effective_acl(acl::AclObject::Schema, nsobj.owner, nsobj.acl.as_ref())?;
-            if !acl::has_privilege(&graph, new_owner, nsobj.owner, &eff, acl_mode::CREATE)? {
+            if schema_create && !acl::has_privilege(&graph, new_owner, nsobj.owner, &eff, acl_mode::CREATE)? {
                 return Err(errors::permission_denied_for("schema", &nsobj.name));
             }
         }

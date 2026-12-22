@@ -586,10 +586,12 @@ pub struct MembershipSpec {
     pub role: Oid,
     pub member: Oid,
     pub grantor: Oid,
-    pub admin_option: bool,
+    /// None = ADMIN not specified (a new row gets false; an existing row keeps its value).
+    pub admin_option: Option<bool>,
     /// None = default (inherit = the member's `rolinherit`).
     pub inherit_option: Option<bool>,
-    pub set_option: bool,
+    /// None = SET not specified (a new row gets true; an existing row keeps its value).
+    pub set_option: Option<bool>,
 }
 
 /// What to do about stored data, reported to the executor after DDL (`DdlOutcome::follow_ups`).
