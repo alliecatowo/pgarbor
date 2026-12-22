@@ -295,6 +295,8 @@ pub struct CreateTableExtra {
     pub on_commit: OnCommitAction,
     /// `OF type`: OID of the composite type (`Relation::of_type`).
     pub of_type: Option<Oid>,
+    /// `USING name` (or `default_table_access_method`) naming a user-defined table access method.
+    pub access_method: Option<String>,
     /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
     /// table's own indexes and before its foreign keys.
     pub like_objects: Vec<LikeObject>,

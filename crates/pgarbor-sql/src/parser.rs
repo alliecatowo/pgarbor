@@ -2309,6 +2309,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     }
     let mut depth = 0usize;
     let mut remove: Vec<usize> = Vec::new();
+    let mut user_am: Option<String> = None;
     let mut n = 0;
     while n < sig.len() {
         let i = sig[n];
@@ -2328,6 +2329,9 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                                         format!("access method \"{name}\" is not of type TABLE"),
                                     ));
                                 }
+                                // A user-defined method is resolved by the catalog: its name
+                                // travels as a leading part of the table name.
+                                _ if is_table => user_am = Some(name.clone()),
                                 _ => {
                                     return Err(PgError::new(
                                         pgarbor_common::SqlState::UNDEFINED_OBJECT,
@@ -2366,8 +2370,29 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     if remove.is_empty() {
         return Ok(toks.to_vec());
     }
-    Ok(toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect())
+    let mut out: Vec<TokenWithSpan> =
+        toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
+    if let Some(am) = user_am {
+        let after = if words.get(k + 1).map(String::as_str) == Some("IF") { k + 4 } else { k + 1 };
+        if let Some(&at) = sig.get(after) {
+            let marker = Word {
+                value: format!("{TABLE_AM_MARKER}{am}"),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
+            let span = toks[at].span;
+            // Nothing is removed before the name, so its index is unchanged.
+            out.splice(
+                at..at,
+                [TokenWithSpan::new(Token::Word(marker), span), TokenWithSpan::new(Token::Period, span)],
+            );
+        }
+    }
+    Ok(out)
 }
+
+/// Prefix of the marker name part that carries `CREATE TABLE ... USING <user access method>`.
+pub const TABLE_AM_MARKER: &str = "\0pgarbor table am ";
 
 /// Name of the marker role that stands for the `MAINTAIN` privilege (PG 17+) in a GRANT/REVOKE privilege
 /// list: sqlparser 0.63 has no such action, so [`maintain_privilege_marker`] rewrites it into the action

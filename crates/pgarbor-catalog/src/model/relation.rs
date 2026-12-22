@@ -411,6 +411,9 @@ pub struct Relation {
     /// pgarbor-catalog-10-like-and-typed-tables.
     #[serde(default)]
     pub of_type: Option<Oid>,
+    /// `relam` of a user-defined table access method; 0 = the built-in `heap`.
+    #[serde(default)]
+    pub access_method: Oid,
     /// Row-level security policies (`pg_policy` rows), in creation order (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub policies: Vec<Policy>,

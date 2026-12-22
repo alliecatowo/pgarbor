@@ -328,6 +328,10 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
             push(out, me, ObjectAddress::relation(p), DepType::Auto);
         }
     }
+    if r.access_method != 0 {
+        let am = ObjectAddress::new(ObjClass::AccessMethod, r.access_method);
+        push(out, ObjectAddress::relation(r.oid), am, DepType::Normal);
+    }
     if let Some(t) = r.of_type {
         push(out, me, ObjectAddress::new(ObjClass::Type, t), DepType::Normal);
     }
@@ -790,6 +794,7 @@ mod derive_tests {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: vec![],
         }
     }
