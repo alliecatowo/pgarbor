@@ -29,3 +29,16 @@ fn binary_coercible_array_cast_changes_the_element_type() {
     );
     assert_eq!(got, vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Text("{a,b}".into())]]);
 }
+
+#[test]
+fn websearch_reads_or_after_operator_punctuation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let got = rows(
+        &mut s,
+        "select websearch_to_tsquery('cat & or dog')::text, websearch_to_tsquery('simple', 'cat <or dog')::text, \
+         websearch_to_tsquery('simple', 'cat & or')::text",
+    );
+    let text = |t: &str| Datum::Text(t.into());
+    assert_eq!(got, vec![vec![text("'cat' | 'dog'"), text("'cat' | 'dog'"), text("'cat' & 'or'")]]);
+}
