@@ -214,7 +214,7 @@ EXTERNAL = [
     r'^pg_my_temp_schema$', r'^pg_is_other_temp_schema$', r'^row_security_active', r'^pg_has_role',
     r'^pg_postmaster_start_time$', r'^pg_conf_load_time$', r'^pg_current_xact_id', r'^pg_xact_status$',
     r'^pg_sleep$', r'^pg_notify$', r'^pg_advisory', r'^pg_try_advisory', r'^pg_cancel_backend$',
-    r'^pg_terminate_backend$', r'^pg_is_in_recovery$', r'^pg_trigger_depth$', r'^pg_listening_channels$',
+    r'^pg_terminate_backend$', r'^pg_is_in_recovery$', r'^pg_trigger_depth$', r'^pg_listening_channels$', r'^pg_notification_queue_usage$',
     r'^pg_sequence_last_value$', r'^pg_sequence_parameters$', r'^pg_cursor$', r'^pg_prepared_statement$',
     r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$',
     r'^pg_relation_is_updatable$', r'^pg_column_is_updatable$', r'^pg_partition_', r'^pg_describe_object$',
