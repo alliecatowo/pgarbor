@@ -570,6 +570,12 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
+                    let holders: Vec<Extension> =
+                        self.snapshot()?.user_extensions().filter(|e| e.auto_dependents.contains(&a)).cloned().collect();
+                    for mut e in holders {
+                        e.auto_dependents.retain(|m| *m != a);
+                        self.put_ext(ExtObject::Extension(e))?;
+                    }
                     true
                 }
                 ObjClass::AccessMethod | ObjClass::Tablespace => {

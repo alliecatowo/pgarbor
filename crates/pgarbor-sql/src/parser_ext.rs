@@ -42,6 +42,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
+    if is_depends_on_extension(tokens) {
+        return true;
+    }
     if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
         return true;
     }
@@ -88,6 +91,31 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     false
 }
 
+/// `ALTER ... DEPENDS ON EXTENSION`, for every object kind that has it.
+fn is_depends_on_extension(tokens: &[TokenWithSpan]) -> bool {
+    let words: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    words.first().is_some_and(|t| is_word(t, "ALTER"))
+        && words.windows(3).any(|w| is_word(w[0], "DEPENDS") && is_word(w[1], "ON") && is_word(w[2], "EXTENSION"))
+}
+
+fn parse_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    cx.expect_word("ALTER")?;
+    let object = if cx.word("TRIGGER") {
+        let name = cx.ident()?;
+        cx.expect_word("ON")?;
+        ObjectRef::Trigger { name, table: cx.object_name()? }
+    } else {
+        object_ref(cx)?
+    };
+    let no = cx.word("NO");
+    cx.expect_word("DEPENDS")?;
+    cx.expect_word("ON")?;
+    cx.expect_word("EXTENSION")?;
+    let extension = cx.ident()?;
+    cx.finish()?;
+    Ok(ExtStmt::DependsOnExtension { object, no, extension })
+}
+
 /// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
 fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
     let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).skip(3).peekable();
@@ -105,6 +133,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     if at(0, "COMMENT") {
         return parse_comment(cx);
+    }
+    if is_depends_on_extension(&cx.tokens) {
+        return parse_depends_on_extension(cx);
     }
     if at(0, "SECURITY") {
         return parse_security_label(cx);

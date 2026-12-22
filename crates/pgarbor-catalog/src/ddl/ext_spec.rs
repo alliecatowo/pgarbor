@@ -140,6 +140,7 @@ pub enum ExtObjRef {
     Schema(String),
     /// FUNCTION, PROCEDURE or ROUTINE.
     Routine { keyword: String, func: FuncRef },
+    Trigger { name: String, table: QName },
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }
@@ -197,6 +198,7 @@ pub enum ExtDdl {
     AlterExtensionUpdate { name: String, version: Option<String> },
     AlterExtensionSchema { name: String, schema: String },
     AlterExtensionMember { name: String, add: bool, object: ExtObjRef, kind_word: String },
+    DependsOnExtension { object: ExtObjRef, no: bool, extension: String, tag: &'static str },
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     CreateLanguage {
@@ -296,6 +298,7 @@ impl ExtDdl {
             DropCollations { .. } => "DROP COLLATION",
             CreateExtension { .. } => "CREATE EXTENSION",
             AlterExtensionUpdate { .. } | AlterExtensionSchema { .. } | AlterExtensionMember { .. } => "ALTER EXTENSION",
+            DependsOnExtension { tag, .. } => tag,
             DropExtensions { .. } => "DROP EXTENSION",
             CreateLanguage { .. } => "CREATE LANGUAGE",
             AlterLanguage { .. } => "ALTER LANGUAGE",

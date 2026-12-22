@@ -91,6 +91,7 @@ impl<'a> CatalogTxn<'a> {
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
             AlterExtensionMember { name, add, object, .. } => self.alter_extension_member(name, *add, object),
+            DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
@@ -192,6 +193,17 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                 return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{shown}\" is not a domain")));
             }
             Ok(Some(ObjectAddress::type_(oid)))
+        }
+        ExtObjRef::Trigger { name, table } => {
+            let relation = env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
+            let found = env.snapshot().data().triggers.values().find(|t| t.relation == relation && t.name == *name);
+            match found {
+                Some(t) => Ok(Some(ObjectAddress::new(ObjClass::Trigger, t.oid))),
+                None => Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("trigger \"{name}\" for table \"{}\" does not exist", table.name),
+                )),
+            }
         }
         ExtObjRef::Schema(name) => Ok(Some(ObjectAddress::new(ObjClass::Namespace, env.namespace_oid(name)?))),
         ExtObjRef::Routine { keyword, func } => resolve_routine_member(env, keyword, func).map(Some),

@@ -826,6 +826,34 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::Extension(extension))
     }
 
+    /// ALTER ... [NO] DEPENDS ON EXTENSION: dropping the extension then drops the object.
+    pub fn alter_depends_on_extension(&mut self, object: &ExtObjRef, no: bool, name: &str) -> Result<()> {
+        let env = self.env()?;
+        let target = resolve_ext_object(&env, object, false)?
+            .ok_or_else(|| PgError::internal("DEPENDS ON EXTENSION target not resolved"))?;
+        match object {
+            // A trigger belongs to its table's owner.
+            ExtObjRef::Trigger { table, .. } => {
+                let relation = env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
+                self.require_owner(&ObjectAddress::relation(relation))?;
+            }
+            _ => self.require_owner(&target)?,
+        }
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        let mut extension = self
+            .snapshot()?
+            .user_extension(oid)
+            .cloned()
+            .ok_or_else(|| PgError::unimplemented("CAT-EXT-08", "DEPENDS ON EXTENSION with the built-in plpgsql"))?;
+        extension.auto_dependents.retain(|m| *m != target);
+        if !no {
+            extension.auto_dependents.push(target);
+        }
+        self.put_ext(ExtObject::Extension(extension))
+    }
+
     /// DROP EXTENSION.
     pub fn drop_extensions(&mut self, if_exists: bool, names: &[String], cascade: bool) -> Result<()> {
         let env = self.env()?;
