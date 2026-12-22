@@ -86,6 +86,7 @@
 //! Divergence from the prose above, taken from `performMultipleDeletions` (`origObject` is NULL unless
 //! there is exactly one target): with SEVERAL targets the RESTRICT title is `cannot drop desired
 //! object(s) because other objects depend on them`.
+use pgarbor_types::TypeEnv;
 use crate::depend::{DepEntry, DepGraph};
 use crate::describe::{describe, describe_existing};
 use crate::env::CatalogEnv;
@@ -697,6 +698,18 @@ impl<'a> CatalogTxn<'a> {
         if rel_set.contains(&rel) {
             return Ok(false);
         }
+        let env = self.env()?;
+        let layout = env
+            .snapshot()
+            .relation(rel)
+            .and_then(|r| r.column(attnum))
+            .filter(|c| !c.dropped)
+            .map(|c| {
+                env.type_info(c.type_id.oid)
+                    .map(|t| (t.len, t.byval, t.align, c.storage.unwrap_or(t.storage)))
+                    .ok_or_else(|| errors::cache_lookup_failed("type", c.type_id.oid))
+            })
+            .transpose()?;
         self.update_relation(rel, |r| {
             let relid = r.oid;
             let Some(c) = col_mut(r, attnum) else {
@@ -706,7 +719,7 @@ impl<'a> CatalogTxn<'a> {
                 return Ok(());
             }
             c.name = Column::dropped_name(attnum);
-            c.type_id = TypeId::new(0, -1);
+            c.type_id = TypeId::new(0, c.type_id.typmod);
             c.not_null = false;
             c.default = None;
             c.identity = None;
@@ -715,7 +728,7 @@ impl<'a> CatalogTxn<'a> {
             c.options.clear();
             c.acl = None;
             c.stat_target = None;
-            c.collation = 0;
+            c.dropped_layout = layout;
             c.dropped = true;
             Ok(())
         })?;
@@ -792,7 +805,7 @@ mod tests {
             .map(|i| Column::new(i, if i == 1 { "a" } else { "b" }, TypeId::INT4, 0))
             .collect::<Vec<_>>();
         Relation {
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.to_string(),
             namespace: NS,
@@ -845,6 +858,7 @@ mod tests {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,

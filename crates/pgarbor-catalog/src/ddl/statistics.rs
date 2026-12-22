@@ -5,6 +5,7 @@
 //! The binder resolves the table, folds names and binds expressions; everything else happens here, in
 //! PG's order: relation kind, ownership, schema, existing name, number of columns, columns and
 //! expressions, statistics kinds, minimum width, duplicates.
+use crate::deparse::ExprPrinter;
 use crate::data::CatalogData;
 use crate::ddl::ext_spec::{AlterExt, ExtObjRef, QName, StatisticsKey, StatisticsSpec};
 use crate::env::CatalogEnv;
@@ -295,6 +296,44 @@ impl CatalogTxn<'_> {
         Ok(())
     }
 
+    /// The copy of a statistics object made by `LIKE ... INCLUDING STATISTICS`, under a generated name
+    /// (PG `generateClonedExtStatsStmt`).
+    pub(crate) fn create_like_statistics(
+        &mut self,
+        table: Oid,
+        kinds: &[u8],
+        columns: &[String],
+        exprs: &[StoredExpr],
+    ) -> Result<ObjectAddress> {
+        let snap = self.snapshot()?;
+        let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+        let mut keys = Vec::with_capacity(columns.len());
+        for name in columns {
+            let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;
+            keys.push(col.attnum);
+        }
+        keys.sort_unstable();
+        let parts: Vec<String> =
+            columns.iter().cloned().chain(exprs.iter().map(|_| "expr".to_string())).collect();
+        let name = naming::choose_statistics_name(&snap, rel.namespace, &rel.name, &parts);
+        self.require_schema_create(rel.namespace)?;
+        let oid = self.new_oid()?;
+        let owner = self.current_user();
+        self.put_ext(ExtObject::Statistic(StatisticExt {
+            oid,
+            name,
+            namespace: rel.namespace,
+            owner,
+            relation: table,
+            keys,
+            kinds: kinds.to_vec(),
+            exprs: exprs.to_vec(),
+            target: None,
+        }))?;
+        self.record_created(address(oid));
+        Ok(address(oid))
+    }
+
     /// ALTER STATISTICS ... RENAME TO / OWNER TO / SET SCHEMA.
     pub fn alter_statistics(&mut self, name: &QName, action: &AlterExt) -> Result<()> {
         let oid = self.env()?.lookup_statistic(name)?.ok_or_else(|| missing(name))?;
@@ -449,6 +488,8 @@ impl CatalogTxn<'_> {
             }
         }
         updated.exprs = exprs.into_iter().map(|(e, _)| e).collect();
+        // The object is made again from its definition, which carries no statistics target.
+        updated.target = None;
         self.put_ext(ExtObject::Statistic(updated))
     }
 
@@ -596,7 +637,12 @@ fn oid_cell(row: &[Option<&str>], col: usize) -> Option<Oid> {
 }
 
 /// `pg_get_statisticsobjdef(oid)`; `columns_only` = `pg_get_statisticsobjdef_columns`.
-pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> Result<Option<String>> {
+pub fn statistics_definition(
+    env: &CatalogEnv,
+    oid: Oid,
+    columns_only: bool,
+    printer: ExprPrinter,
+) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(s) = snap.statistic_ext(oid) else { return Ok(None) };
     let rel = snap.relation(s.relation).ok_or_else(|| errors::cache_lookup_failed("relation", s.relation))?;
@@ -605,7 +651,9 @@ pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> 
         let name = rel.column(*key).map(|c| c.name.as_str()).unwrap_or_default();
         items.push(quote_identifier(name)?);
     }
-    items.extend(s.exprs.iter().map(|e| expression_item(&e.sql)));
+    for e in &s.exprs {
+        items.push(expression_item(&printer(s.relation, e)?));
+    }
     let items = items.join(", ");
     if columns_only {
         return Ok(Some(items));

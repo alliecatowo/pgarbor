@@ -43,7 +43,10 @@ use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress, StoredE
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_catalog::model::stats::StatisticExt;
 use pgarbor_plan::inherit::{attribute_map, map_columns};
+use pgarbor_sql::binder::context::ExprCtx;
 use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
+use pgarbor_sql::binder::stored::bind_stored_default;
+use std::borrow::Cow;
 use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
@@ -136,6 +139,11 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
             }
         }
     }
+    let mut evaluated = Vec::with_capacity(commands.len());
+    for &(table, cmd) in &commands {
+        evaluated.push((table, with_missing_value(cx, table, cmd)?));
+    }
+    let commands: Vec<(Oid, &AlterTableCmd)> = evaluated.iter().map(|(t, c)| (*t, c.as_ref())).collect();
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
     let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
     let ((), outcome) = run_ddl(cx, |ddl| {
@@ -411,6 +419,31 @@ fn add_column_rewrite(spec: &ColumnSpec, attnum: i16) -> Option<ColumnRewrite> {
     } else {
         None
     }
+}
+
+/// `ADD COLUMN` with a stable default, its value computed: existing rows read it as the column's missing
+/// value (PG `ATExecAddColumn`). Other commands are returned as they are.
+fn with_missing_value<'c>(cx: &mut ExecContext, table: Oid, cmd: &'c AlterTableCmd) -> Result<Cow<'c, AlterTableCmd>> {
+    let AlterTableCmd::AddColumn { spec, if_not_exists } = cmd else { return Ok(Cow::Borrowed(cmd)) };
+    let Some(stored) = spec.default.as_ref().filter(|_| spec.default_is_stable) else { return Ok(Cow::Borrowed(cmd)) };
+    let expr = {
+        let env = cx.se.stored_text_env();
+        let bctx = BindContext {
+            env: &env,
+            session: BindSession { database: cx.se.services.database_name() },
+            io_config: cx.se.io.clone(),
+            statement_timestamp: cx.se.statement_ts,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = SourceMap::new(&stored.sql);
+        let mut b = Binder::new(&bctx, &src);
+        bind_stored_default(&mut b, stored, table, ExprCtx::column_default(), &spec.name, spec.type_id)?
+    };
+    let value = crate::eval::eval_standalone(cx, &expr, &[])?;
+    let mut spec = spec.clone();
+    spec.fast_default = pgarbor_types::io::output_opt(&cx.se.io_ctx(), spec.type_id, &value)?;
+    Ok(Cow::Owned(AlterTableCmd::AddColumn { spec, if_not_exists: *if_not_exists }))
 }
 
 /// Apply one ALTER TABLE sub-command to the open catalog statement (module docs).

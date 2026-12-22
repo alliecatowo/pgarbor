@@ -66,6 +66,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr, T
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::registry;
 use pgarbor_types::cast::apply_cast;
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
@@ -849,7 +850,14 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     )
                 })?;
                 reject_regrole_constants(&bound)?;
-                let (fast, volatile) = fast_default_of(b, &bound)?;
+                let (fast, mut volatile) = fast_default_of(b, &bound)?;
+                // A value the binder cannot compute, such as `current_user`, is computed when the
+                // statement runs. A domain's constraints make PostgreSQL rewrite the table instead.
+                if volatile && bound.volatility() != Volatility::Volatile {
+                    let is_domain = registry::type_info(b.env, ty.oid)?.is_domain();
+                    spec.default_is_stable = !is_domain;
+                    volatile = is_domain;
+                }
                 spec.default = Some(stored);
                 spec.fast_default = fast;
                 spec.default_is_volatile = volatile;

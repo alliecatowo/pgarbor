@@ -80,7 +80,7 @@ impl VirtualRelation for PgTables {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
-            let has_indexes = !snap.indexes_of(rel.oid).is_empty();
+            let has_indexes = rel.had_index || !snap.indexes_of(rel.oid).is_empty();
             let mut b = RowBuilder::new(schema);
             // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))
@@ -88,7 +88,7 @@ impl VirtualRelation for PgTables {
                 .set("tableowner", d::name(&owner_name(snap, rel.owner)))
                 .set("hasindexes", d::bool_(has_indexes))
                 .set("hasrules", d::bool_(false))
-                .set("hastriggers", d::bool_(snap.has_triggers(rel.oid)))
+                .set("hastriggers", d::bool_(rel.had_trigger || snap.has_triggers(rel.oid)))
                 .set("rowsecurity", d::bool_(rel.row_security));
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }
@@ -144,7 +144,7 @@ impl VirtualRelation for PgMatviews {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
-            let has_indexes = !snap.indexes_of(rel.oid).is_empty();
+            let has_indexes = rel.had_index || !snap.indexes_of(rel.oid).is_empty();
             // `relispopulated` is recorded on the view metadata (WITH NO DATA -> false).
             let populated = rel.view.as_ref().map_or(true, |v| v.populated);
             let definition = required_definition(deparse::viewdef(ctx.env, rel.oid, false)?, rel.oid)?;

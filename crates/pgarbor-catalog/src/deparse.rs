@@ -400,6 +400,7 @@ fn build_indexdef(
     colno: usize,
     pretty: bool,
     exclusion_ops: Option<&[Oid]>,
+    printer: Option<ExprPrinter>,
 ) -> Result<String> {
     let snap = env.snapshot();
     let rel = snap.relation(idx.table);
@@ -475,7 +476,7 @@ fn build_indexdef(
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    buf.push_str(&index_expr_key_text(&e.sql));
+                    buf.push_str(&index_expr_key_text(&print_stored(printer, idx.table, e)?));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
@@ -527,24 +528,43 @@ fn build_indexdef(
             buf.push(')');
         }
         if let Some(p) = &idx.predicate {
+            let text = print_stored(printer, idx.table, p)?;
             if exclusion_ops.is_some() {
                 buf.push_str(" WHERE (");
-                buf.push_str(&p.sql);
+                buf.push_str(&text);
                 buf.push(')');
             } else {
                 buf.push_str(" WHERE ");
-                buf.push_str(if pretty { pretty_top_level(&p.sql) } else { &p.sql });
+                buf.push_str(&text);
             }
         }
     }
     Ok(buf)
 }
 
+/// Prints a stored expression of a relation without redundant parentheses. It takes the binder.
+pub type ExprPrinter<'a> = &'a dyn Fn(Oid, &StoredExpr) -> Result<String>;
+
+fn print_stored(printer: Option<ExprPrinter>, relation: Oid, e: &StoredExpr) -> Result<String> {
+    match printer {
+        Some(print) => print(relation, e),
+        None => Ok(e.sql.clone()),
+    }
+}
+
+/// `pg_get_indexdef(index, column, true)`: [`indexdef`] with its expressions printed by `printer`.
+pub fn indexdef_pretty(env: &CatalogEnv, index: Oid, column: Option<usize>, printer: ExprPrinter) -> Result<Option<String>> {
+    match env.snapshot().index(index) {
+        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), true, None, Some(printer)).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// `pg_get_indexdef` (module docs). `Ok(None)` for an unknown OID.
 // CONTRACT
 pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: bool) -> Result<Option<String>> {
     match env.snapshot().index(index) {
-        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None).map(Some),
+        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None, None).map(Some),
         None => Ok(None),
     }
 }
@@ -555,6 +575,20 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
 // CONTRACT
 #[allow(unused_variables)]
 pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<Option<String>> {
+    build_constraintdef(env, constraint, pretty, None)
+}
+
+/// `pg_get_constraintdef(constraint, true)`: [`constraintdef`] with its expressions printed by `printer`.
+pub fn constraintdef_pretty(env: &CatalogEnv, constraint: Oid, printer: ExprPrinter) -> Result<Option<String>> {
+    build_constraintdef(env, constraint, true, Some(printer))
+}
+
+fn build_constraintdef(
+    env: &CatalogEnv,
+    constraint: Oid,
+    pretty: bool,
+    printer: Option<ExprPrinter>,
+) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(c) = snap.constraint(constraint) else {
         return Ok(None);
@@ -624,7 +658,10 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
                 .as_ref()
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
-            buf.push_str(if pretty { pretty_top_level(&e.sql) } else { &e.sql });
+            match printer.filter(|_| c.table != 0) {
+                Some(print) => buf.push_str(&print(c.table, e)?),
+                None => buf.push_str(if pretty { pretty_top_level(&e.sql) } else { &e.sql }),
+            }
             buf.push(')');
             if c.no_inherit {
                 buf.push_str(" NO INHERIT");
@@ -649,7 +686,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         ConstraintKind::Trigger => buf.push_str("TRIGGER"),
         ConstraintKind::Exclusion => {
             let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
-            buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops))?);
+            buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops), printer)?);
         }
     }
     if c.deferrable {
@@ -1229,7 +1266,7 @@ pub fn serial_sequence(env: &CatalogEnv, table: Oid, column: &str) -> Result<Opt
 /// (used by `diff.rs` and tests).
 // CONTRACT
 pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
-    build_indexdef(env, index, 0, false, None)
+    build_indexdef(env, index, 0, false, None, None)
 }
 
 #[cfg(test)]
@@ -1432,7 +1469,7 @@ mod tests {
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
         Relation {
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.into(),
             namespace,

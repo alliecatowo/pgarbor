@@ -92,13 +92,24 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
     match proc.name {
         "pg_get_constraintdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(opt_text(deparse::constraintdef(env, oid, pretty_arg(args, 1))?))
+            let def = if pretty_arg(args, 1) {
+                deparse::constraintdef_pretty(env, oid, &|table, e| ctx.session.pretty_expr(env, table, e))?
+            } else {
+                deparse::constraintdef(env, oid, false)?
+            };
+            Ok(opt_text(def))
         }
         "pg_get_indexdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             if args.len() >= 3 {
                 let col = arg_int(args, 1).unwrap_or(0).max(0) as usize;
-                Ok(opt_text(deparse::indexdef(env, oid, Some(col), pretty_arg(args, 2))?))
+                let def = if pretty_arg(args, 2) {
+                    let print = |table, e: &crate::StoredExpr| ctx.session.pretty_expr(env, table, e);
+                    deparse::indexdef_pretty(env, oid, Some(col), &print)?
+                } else {
+                    deparse::indexdef(env, oid, Some(col), false)?
+                };
+                Ok(opt_text(def))
             } else {
                 Ok(opt_text(deparse::indexdef(env, oid, None, false)?))
             }
@@ -165,7 +176,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             let columns_only = proc.name == "pg_get_statisticsobjdef_columns";
-            Ok(opt_text(crate::ddl::statistics::statistics_definition(env, oid, columns_only)?))
+            let print = |table, e: &crate::StoredExpr| ctx.session.pretty_expr(env, table, e);
+            Ok(opt_text(crate::ddl::statistics::statistics_definition(env, oid, columns_only, &print)?))
         }
         "pg_get_statisticsobjdef_expressions" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };

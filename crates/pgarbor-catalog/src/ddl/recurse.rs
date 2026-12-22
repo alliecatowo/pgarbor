@@ -259,6 +259,16 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_set_not_null(&mut self, table: Oid, column: &str, only: bool) -> Result<()> {
         self.not_null_recursing(table, column, only, true, |ddl| {
             ddl.set_not_null(table, column)?;
+            let inherited = match ddl.rec_relation_attnum(table, column)? {
+                Some(a) => ddl.rec_not_null(table, a)?.filter(|c| !c.is_local),
+                None => None,
+            };
+            if let Some(con) = inherited {
+                ddl.update_constraint(con.oid, |c| {
+                    c.is_local = true;
+                    Ok(())
+                })?;
+            }
             // SET NOT NULL validates an existing NOT VALID constraint.
             let attnum = ddl.rec_relation_attnum(table, column)?;
             if let Some(con) = match attnum {

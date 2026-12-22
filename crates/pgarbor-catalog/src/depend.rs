@@ -910,7 +910,7 @@ mod derive_tests {
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation {
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.into(),
             namespace: NS,
@@ -965,6 +965,7 @@ mod derive_tests {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,

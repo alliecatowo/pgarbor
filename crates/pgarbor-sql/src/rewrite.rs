@@ -809,6 +809,23 @@ pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
     reprint_rule(env, env, table, rule, opts)
 }
 
+/// The stored expression `expr` of relation `table` printed without redundant parentheses.
+pub fn pretty_expr(env: &CatalogEnv, table: Oid, expr: &pgarbor_catalog::StoredExpr) -> Result<String> {
+    let ctx = BindContext {
+        env,
+        session: BindSession { database: String::new() },
+        io_config: IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let src = SourceMap::new(&expr.sql);
+    let mut b = Binder::new(&ctx, &src);
+    b.keep_virtual_columns = true;
+    let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
+    crate::binder::stored::print_stored_expr(&mut b, expr, table, opts)
+}
+
 /// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored
 /// query of view `rel` printed without redundant parentheses. `None` when `rel` is not a stored view.
 pub fn pretty_viewdef(env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {

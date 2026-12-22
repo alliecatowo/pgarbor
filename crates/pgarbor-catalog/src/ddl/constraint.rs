@@ -249,6 +249,34 @@ struct FkParams<'a> {
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// The operators of exclusion constraints keyed on a column that now has type `type_oid`. PostgreSQL
+    /// makes the constraint again from its definition, so the operator name is looked up for the new type.
+    pub(super) fn retype_exclusion_operators(&mut self, table: Oid, attnum: i16, type_oid: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let env = self.env()?;
+        for con in snap.constraints_of(table) {
+            if con.kind != ConstraintKind::Exclusion || !con.columns.contains(&attnum) {
+                continue;
+            }
+            let index = snap.index(con.index).ok_or_else(|| errors::cache_lookup_failed("index", con.index))?;
+            let mut operators = con.exclusion_ops.clone();
+            for ((column, op), key) in con.columns.iter().zip(operators.iter_mut()).zip(index.key_columns()) {
+                if *column != attnum {
+                    continue;
+                }
+                let old = env.operator_info(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
+                let candidates = env.operator_candidates(None, &old.name)?;
+                *op = pgarbor_types::ops::resolve_operator(&env, &old.name, Some(type_oid), type_oid, &candidates)?.oid;
+                check_exclusion_operator(&env, key.opclass, *op)?;
+            }
+            self.update_constraint(con.oid, move |c| {
+                c.exclusion_ops = operators;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ private helpers
 
     /// Current relation row (user or builtin) by OID.
@@ -379,6 +407,13 @@ impl<'a> CatalogTxn<'a> {
                             ),
                         )
                         .with_detail(format!("A not-null constraint named \"{}\" already exists for this column.", con.name)));
+                    }
+                    // Declared on this table too, an inherited constraint becomes a local one as well.
+                    if !con.is_local {
+                        self.update_constraint(con.oid, |c| {
+                            c.is_local = true;
+                            Ok(())
+                        })?;
                     }
                 }
                 let (oid, created) =
@@ -661,6 +696,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -770,6 +806,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: p.operators.to_vec(),
+            detached: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -855,6 +892,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit,
             period: false,
             fk: None,
@@ -1108,6 +1146,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: Some(ForeignKey {
@@ -1287,6 +1326,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,
