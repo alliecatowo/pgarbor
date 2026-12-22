@@ -368,4 +368,3 @@ fn add_pseudo_entry(b: &mut Binder, alias: &str, columns: Vec<RangeColumn>) -> R
     };
     super::scope::add_range_entry(b, entry)
 }
-
