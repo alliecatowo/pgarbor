@@ -165,6 +165,8 @@ fn prepare_parameter_type_errors_point_past_comments() {
         "PREPARE p(int, -- c, (\n  /* a /* nested */ , */ nonexistent_type) AS SELECT $1",
         "PREPARE /* (x, */ p(nonexistent_type) AS SELECT $1",
         "PREPARE \"(,\"(numeric(4, 2), nonexistent_type) AS SELECT $1",
+        // The body has an operator that a comment ends, with a quote inside the comment.
+        "PREPARE p(nonexistent_type) AS SELECT ~/*'*/ 1",
     ] {
         let error = s.simple_query(sql).expect_err(sql);
         let at = sql.find("nonexistent_type").expect("type") as u32 + 1;
