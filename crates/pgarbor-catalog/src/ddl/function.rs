@@ -633,10 +633,11 @@ impl<'a> CatalogTxn<'a> {
         if !self.is_superuser(cur)? {
             let env = self.env()?;
             let graph = RoleGraph::build(&snap, env.database())?;
-            if !graph.is_member_of_role(cur, new_owner)? {
+            // PG 16+ `AlterFunctionOwner_internal` uses `check_can_set_role`, not membership.
+            if !graph.can_set_role(cur, new_owner)? {
                 return Err(PgError::new(
                     SqlState::INSUFFICIENT_PRIVILEGE,
-                    format!("must be member of role \"{new_owner_name}\""),
+                    format!("must be able to SET ROLE \"{new_owner_name}\""),
                 ));
             }
         }
