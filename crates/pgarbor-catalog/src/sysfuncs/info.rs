@@ -102,7 +102,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 Ok(opt_text(deparse::indexdef(env, oid, None, false)?))
             }
         }
-        "pg_get_viewdef" => viewdef_call(env, args),
+        "pg_get_viewdef" => viewdef_call(ctx, args),
         "pg_get_ruledef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(ruledef(env, oid, pretty_arg(args, 1))?))
@@ -436,21 +436,27 @@ fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> 
 
 // ------------------------------------------------------------------ view / rule / serial
 
-fn viewdef_call(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
-    let (rel, pretty) = match args.first() {
-        Some(Datum::Text(name)) => (resolve_relation_text(env, name)?.0, pretty_arg(args, 1)),
-        _ => {
-            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            // (oid, int) is the wrap-column form, which PG prints pretty; (oid, bool) is explicit.
-            let pretty = match args.get(1) {
-                Some(Datum::Bool(b)) => *b,
-                Some(Datum::Null) | None => false,
-                Some(_) => true,
-            };
-            (oid, pretty)
-        }
+fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let env = ctx.env;
+    let rel = match args.first() {
+        Some(Datum::Text(name)) => resolve_relation_text(env, name)?.0,
+        _ => match arg_oid(args, 0) {
+            Some(oid) => oid,
+            None => return Ok(Datum::Null),
+        },
     };
-    Ok(opt_text(viewdef_checked(env, rel, pretty)?))
+    // (.., int) is the wrap-column form, which PG prints pretty; a negative column never wraps.
+    let wrap = match args.get(1) {
+        Some(Datum::Int4(column)) => Some(usize::try_from(*column).unwrap_or(usize::MAX)),
+        Some(Datum::Bool(true)) => Some(0),
+        _ => None,
+    };
+    if let (Some(wrap), Some(r)) = (wrap, env.snapshot().relation(rel)) {
+        if r.view.is_some() && matches!(r.kind, RelKind::View | RelKind::MatView) {
+            return Ok(opt_text(ctx.session.pretty_viewdef(env, rel, wrap)?));
+        }
+    }
+    Ok(opt_text(viewdef_checked(env, rel, wrap.is_some())?))
 }
 
 /// PG returns NULL for unknown OIDs and for relations without a `_RETURN` rule.

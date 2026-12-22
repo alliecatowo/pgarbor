@@ -15,6 +15,8 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;
 
+use crate::env::CatalogEnv;
+
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -209,6 +211,13 @@ pub trait SessionInfo {
     fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
         let _ = (oid, kind);
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "relation sizes are not available in this session"))
+    }
+    /// `pg_get_viewdef(rel, true)` / `pg_get_viewdef(rel, wrap_column)` of a stored view. The catalog
+    /// keeps the fully parenthesized text only; printing it pretty takes the binder, which the engine
+    /// supplies.
+    fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+        let _ = (env, rel, wrap_column);
+        Err(PgError::unimplemented("SQL-43", "pretty-printed view definitions in this session"))
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
