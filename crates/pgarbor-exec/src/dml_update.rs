@@ -52,6 +52,18 @@ pub struct EpqPolicy {
     pub quals: Option<Vec<BoundExpr>>,
 }
 
+/// The row-lock mode an UPDATE of `spec` takes on its target row: `ForUpdate` when a BEFORE ROW trigger
+/// or a key column is involved, else `ForNoKeyUpdate`.
+pub fn update_lock_mode(ex: &Executor, td: &TableDesc, spec: &UpdateSpec) -> LockMode {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let assigned = assigned_attnums(spec);
+    if crate::triggers::has_row_before(ex.cx, td.oid, event) || touches_key(td, &assigned) {
+        LockMode::ForUpdate
+    } else {
+        LockMode::ForNoKeyUpdate
+    }
+}
+
 pub fn update_one(
     ex: &mut Executor,
     td: &TableDesc,
@@ -62,10 +74,7 @@ pub fn update_one(
     rowid: u64,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let n = td.ncols();
-    let assigned = assigned_attnums(spec);
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
-    let mode = if has_trigger || touches_key(td, &assigned) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
+    let mode = update_lock_mode(ex, td, spec);
 
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
@@ -104,7 +113,25 @@ pub fn update_one(
         Some(v) => v.as_slice(),
         None => input,
     };
-    let new_row = build_new_row(ex, td, target, spec, &old_row, eval_row)?;
+    update_locked(ex, td, target, spec, eval_row, rowid, old_row)
+}
+
+/// UPDATE of a row this statement has already locked: `old_row` is its current image. Evaluates the
+/// assignments over `input`, runs BEFORE ROW triggers, and stores the new version. Returns
+/// `(old image, stored new image)`, or `None` when a BEFORE ROW trigger skipped the row.
+pub fn update_locked(
+    ex: &mut Executor,
+    td: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    input: &[Datum],
+    rowid: u64,
+    old_row: Vec<Datum>,
+) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
+    let assigned = assigned_attnums(spec);
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
+    let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
     let updated = trigger_columns(spec)?;
     let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(&old_row), new_row, &updated)? else {
         return Ok(None);
