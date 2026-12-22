@@ -752,7 +752,6 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
                 match s.range_table.iter().position(|entry| entry.alias == name) {
                     Some(idx) => {
                         let what = match s.range_table[idx].kind {
-                            RangeKind::Values { .. } => Some("VALUES"),
                             RangeKind::Cte { .. } => Some("a WITH query"),
                             RangeKind::Transition { .. } => Some("a named tuplestore"),
                             RangeKind::Function { .. } => Some("a function"),

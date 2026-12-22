@@ -885,6 +885,9 @@ fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Resul
             let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
             let entry = secured.as_ref().unwrap_or(entry);
             if let RangeKind::Relation { oid, .. } = &entry.kind {
+                if *oid < FIRST_NORMAL_OID {
+                    return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a system catalog"));
+                }
                 let (strength, wait, check_as) = (clause.strength, clause.wait, entry.access.check_as);
                 tables.push(LockedTable { table: *oid, rt_index, strength, wait, check_as });
             }

@@ -144,3 +144,4 @@ mod builtin_schema_acl;
 mod outer_with_queries;
 mod lock_partitioned_rows;
 mod secured_system_columns;
+mod lock_sub_selects;
