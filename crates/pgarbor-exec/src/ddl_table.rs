@@ -52,9 +52,6 @@ use crate::result::ExecResult;
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
     crate::temp::check_temp_creation(cx, spec.persistence)?;
-    for &source in &spec.extra.like.sources {
-        require_like_source_privilege(cx, source)?;
-    }
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
