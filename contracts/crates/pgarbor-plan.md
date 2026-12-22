@@ -43,7 +43,8 @@ BoundStatement
    `InsertSpec`/`UpdateSpec`.
 3. **Parameterized rescans use `OuterRef`**: index nested loops and correlated sub-plans pass values through
    `inner_params` / `SubPlanRef::args`; uncorrelated sub-plans (`is_initplan`) run once.
-4. **No index-only scans**: memcomparable index keys are not decodable.
+4. **An index-only scan fills only the slots its index holds** (`IndexScan::index_only`, amendment
+   `pgarbor-plan-index-only-scan`); the others are NULL, and an expression that reads one fails in `setrefs`.
 5. **Semantics before speed**: every optimization is optional; the unoptimized plan (seq scans, nested loops,
    sorts) must be correct. Volatile expressions are never moved or folded.
 6. **Planner scratch fields** (`PlanNode::vars`, `ordering`, `level`) exist only between construction and `setrefs`.

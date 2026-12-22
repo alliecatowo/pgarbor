@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use pgarbor_catalog::model::stats::{
     ColumnStats, RelationStats, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCV,
 };
-use pgarbor_catalog::CatalogEnv;
+use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::Oid;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::physical::rows_per_page;
@@ -17,6 +17,7 @@ use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
 use crate::cost;
+use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
 /// Pages assumed for a table without statistics.
@@ -32,6 +33,8 @@ pub(crate) struct RelEstimate<'a> {
     table: Oid,
     pub pages: f64,
     pub tuples: f64,
+    /// Share of the pages that VACUUM found to hold only visible rows (PG `allvisfrac`).
+    pub visible: f64,
     stats: Option<&'a RelationStats>,
 }
 
@@ -55,13 +58,21 @@ impl<'a> RelEstimate<'a> {
             (None, Some(s)) => (f64::from(s.pages.max(0)), f64::from(s.tuples)),
             (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page()),
         };
-        Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, stats })
+        let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
+        let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
+        Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, stats })
     }
 
-    /// Pages and entries of an index; `None` when nothing has counted them since it was built.
-    pub fn index_size(&self, index: Oid) -> Option<(f64, f64)> {
-        let s = self.stats?.index(index).filter(|s| s.tuples >= 0.0)?;
-        Some((f64::from(s.pages.max(1)), f64::from(s.tuples)))
+    /// Pages and entries of an index whose predicate selects the share `selected` of the rows.
+    pub fn index_size(&self, idx: &Index, selected: f64) -> (f64, f64) {
+        let counted = self.stats.and_then(|s| s.index(idx.oid)).filter(|s| s.tuples >= 0.0);
+        let pages = counted.map_or(SMALL_INDEX_PAGES, |s| f64::from(s.pages.max(1)));
+        // A full index has an entry for every row.
+        let entries = match counted.filter(|_| idx.predicate.is_some()) {
+            Some(s) => f64::from(s.tuples),
+            None => clamp_rows(self.tuples * selected),
+        };
+        (pages, entries)
     }
 
     /// Rows passing every condition, at least one.

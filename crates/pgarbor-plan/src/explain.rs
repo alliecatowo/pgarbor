@@ -121,7 +121,7 @@ use pgarbor_types::TypeId;
 use crate::context::PlannerState;
 use crate::plan::{
     AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
-    HashJoinNode, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection,
+    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection,
     SetOpCmd, SortKeySpec, TableRef, WindowAggNode,
 };
 
@@ -199,6 +199,11 @@ fn join_word(join_type: JoinType) -> Option<&'static str> {
     }
 }
 
+/// The variables of an index-only scan in the order of the index, the target list PostgreSQL gives it.
+fn entry_columns(vars: &[BoundExpr], columns: &[i16]) -> Vec<BoundExpr> {
+    columns.iter().filter_map(|a| vars.get(usize::try_from(a - 1).ok()?).cloned()).collect()
+}
+
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Result(_) => "Result".to_string(),
@@ -207,11 +212,12 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             format!("{kind} on {}", rel_display(&s.table, verbose)?)
         }
         NodeKind::IndexScan(s) => {
-            let head = match s.direction {
-                ScanDirection::Forward => "Index Scan",
-                ScanDirection::Backward => "Index Scan Backward",
+            let head = if s.index_only.is_some() { "Index Only Scan" } else { "Index Scan" };
+            let way = match s.direction {
+                ScanDirection::Forward => "",
+                ScanDirection::Backward => " Backward",
             };
-            format!("{head} using {} on {}", s.index.name, rel_display(&s.table, verbose)?)
+            format!("{head}{way} using {} on {}", s.index.name, rel_display(&s.table, verbose)?)
         }
         NodeKind::BitmapHeapScan(s) => format!("Bitmap Heap Scan on {}", rel_display(&s.table, verbose)?),
         NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
@@ -940,6 +946,7 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
     let sc_up = Scope { level, qualify: up, outer };
     let mut props: Vec<Prop> = Vec::new();
     if verbose {
+        let in_index: Vec<BoundExpr>;
         let src: Option<(&[BoundExpr], u32)> = match &pend.output {
             Some((exprs, lvl)) => Some((exprs.as_slice(), *lvl)),
             None => match &node.kind {
@@ -947,6 +954,10 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
                 NodeKind::ProjectSet(p) => Some((p.exprs.as_slice(), level)),
                 // A bitmap has no target list; its `vars` only name the columns of `Index Cond`.
                 NodeKind::BitmapIndexScan(_) => None,
+                NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {
+                    in_index = entry_columns(&node.vars, &only.columns);
+                    Some((in_index.as_slice(), level))
+                }
                 _ if node.vars.is_empty() => None,
                 _ => Some((node.vars.as_slice(), level)),
             },
@@ -957,7 +968,7 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             let mut windows = Vec::new();
             window_texts(st, node, scope, true, &mut windows)?;
             let mut items = Vec::with_capacity(exprs.len());
-            for e in exprs {
+            for e in exprs.iter().filter(|e| !crate::index::is_unread(e)) {
                 items.push(render_with_windows(st, e, scope, windows.clone())?);
             }
             if !items.is_empty() {
@@ -1004,8 +1015,11 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::BitmapIndexScan(s) => {
-            let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
-            props.push(prop_text("Index Cond", text));
+            // A partial index can be searched for its predicate alone.
+            if !s.index_cond.is_empty() {
+                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
+                props.push(prop_text("Index Cond", text));
+            }
         }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
@@ -1176,6 +1190,7 @@ mod tests {
             direction,
             with_rowid: false, system: Vec::new(),
             needed: vec![true],
+            index_only: None,
         };
         PlanNode::new(NodeKind::IndexScan(scan), Vec::new())
     }

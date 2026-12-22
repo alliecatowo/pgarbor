@@ -29,6 +29,7 @@ mod hash_record_array;
 mod large_objects;
 mod explain_plan_shapes;
 mod explain_settings;
+mod index_only_scan;
 mod pretty_viewdef;
 mod relation_size;
 mod toast_catalog;

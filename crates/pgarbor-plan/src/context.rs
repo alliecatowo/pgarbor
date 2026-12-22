@@ -14,6 +14,7 @@ use crate::plan::{CteDef, SubPlanDef};
 pub struct PlanOptions {
     pub enable_seqscan: bool,
     pub enable_indexscan: bool,
+    pub enable_indexonlyscan: bool,
     pub enable_bitmapscan: bool,
     pub enable_hashjoin: bool,
     pub enable_mergejoin: bool,
@@ -38,6 +39,7 @@ impl Default for PlanOptions {
         PlanOptions {
             enable_seqscan: true,
             enable_indexscan: true,
+            enable_indexonlyscan: true,
             enable_bitmapscan: true,
             enable_hashjoin: true,
             enable_mergejoin: true,

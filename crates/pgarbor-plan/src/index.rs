@@ -36,17 +36,14 @@
 //! * Partial indexes (`Index::predicate`): usable when the quals imply the predicate (`crate::predicate`).
 //! * Only `valid` btree indexes.
 //!
-//! ### Choice (no statistics available; rule based)
-//! 1. If `options.enable_indexscan` is off or no usable index: `SeqScan`.
-//! 2. Candidates = every index with at least one matching qual, or whose key order satisfies
-//!    `wanted_order` (prefix match incl. direction/NULLS; a fully reversed order uses `Backward`).
-//! 3. Score: unique index fully covered by equality quals = best (1 row); else number of consumed
-//!    equality columns (more is better) then presence of a range; an index that only provides ordering
-//!    ranks last and is chosen over seq scan only when `wanted_order` is set AND a LIMIT is present above
-//!    (planner passes `want_ordered_scan_for_limit`).
-//! 4. An index scan with no bounds at all and no ordering benefit is never chosen.
-//! 5. Estimated rows: unique full match 1; equality prefix on non-unique index `table_rows * 0.005 ^
-//!    cols`; range `1/3`; see `cost`.
+//! ### Choice
+//! 1. [`candidates`]: every index with a matching qual, one whose predicate the quals imply, one that holds
+//!    every column the scan needs ([`index_only`]), and for a cursor one that gives the wanted order.
+//! 2. [`cheapest`] compares their costs (`crate::scan_cost`), as a plain, index-only or bitmap scan, with each
+//!    other and with a sequential scan. A way that is switched off is used for want of another.
+//! 3. A cursor takes the wanted order from the best index that has it. The inner side of a nested loop, whose
+//!    cost per loop nobody computes, takes the index with the best [`Score`].
+//! 4. An index of another method that answers a qual (`crate::bitmap`) is used if no btree bounds the scan.
 //!
 //! ## Output node details
 //! `IndexScan.index_cond` lists the consumed conjuncts (EXPLAIN `Index Cond`), `filter` the rest;
@@ -57,7 +54,7 @@ use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::predicate::{implied_by, strip_relabel};
-use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpExpr, OpRef, SubLinkKind};
+use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, SubLinkKind};
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
 use pgarbor_types::registry::element_type_of;
@@ -68,7 +65,7 @@ use crate::context::{PlanOptions, PlannerState};
 use crate::cost;
 use crate::logical::{LogicalScan, ScanSource};
 use crate::plan::{
-    BitmapHeapScan, BitmapIndexScan, Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
+    BitmapHeapScan, BitmapIndexScan, Estimate, IndexBounds, IndexKeyRef, IndexOnly, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
 };
 use crate::relstats::RelEstimate;
@@ -815,6 +812,10 @@ fn wanted_direction(
 fn index_ordering(env: &CatalogEnv, keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, table: &TableRef) -> Vec<SortKeySpec> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys.iter().skip(skip) {
+        if PATTERN_OPCLASSES.contains(&k.opclass) {
+            // The order of `~<~`, which no sort asks for.
+            break;
+        }
         let attnum = match k.column {
             Some(a) => a,
             None => break,
@@ -959,6 +960,7 @@ fn index_scan_node(
     idx: &Index,
     m: Option<IndexMatch>,
     dir: Option<ScanDirection>,
+    index_only: Option<IndexOnly>,
     out: Vec<OutCol>,
     vars: Vec<BoundExpr>,
     base: f64,
@@ -991,9 +993,11 @@ fn index_scan_node(
         with_rowid: scan.with_rowid,
         system: scan.system.clone(),
         needed: vec![true; ncols],
+        index_only,
     };
     let mut n = st.new_node(NodeKind::IndexScan(node), out);
     n.vars = vars;
+    mark_unread(&mut n, scan.rt_index);
     n.ordering = ordering;
     n.est = estimate(rows, rows * (RANDOM_PAGE_COST + CPU_INDEX_TUPLE_COST), width);
     n
@@ -1030,34 +1034,176 @@ pub(crate) fn choose_lookup(st: &mut PlannerState, scan: &LogicalScan) -> Result
     choose(st, scan, None, false, true)
 }
 
-/// The ways to read a table that a btree index bounds.
-#[derive(Clone, Copy, PartialEq)]
+/// Ranks indexes without knowing their costs: 3 for a single row, 2 for bounds, 1 for the wanted order
+/// only, 0 for neither; then equality columns, a range, the wanted order, a partial index.
+type Score = (u8, usize, bool, bool, bool);
+
+/// A btree index that can serve one scan.
+struct Candidate<'c> {
+    idx: &'c Index,
+    /// Conjuncts of the partial index predicate, which the quals imply.
+    predicate: Vec<BoundExpr>,
+    /// `None` when the whole index has to be read.
+    m: Option<IndexMatch>,
+    /// Direction in which the index gives the wanted order.
+    dir: Option<ScanDirection>,
+    /// The index holds everything the scan reads.
+    only: Option<IndexOnly>,
+    score: Score,
+}
+
+impl Candidate<'_> {
+    fn bounded(&self) -> bool {
+        self.m.is_some()
+    }
+
+    /// The conditions a scan of the index still has to test. The partial predicate guarantees some.
+    fn left<'q>(&'q self, quals: &'q [BoundExpr]) -> impl Iterator<Item = &'q BoundExpr> {
+        let left = self.m.as_ref().map_or(quals, |m| &m.remaining);
+        left.iter().filter(|q| !implied_by(&self.predicate, q))
+    }
+}
+
+/// The btree indexes worth a look for `scan`, newest first: PostgreSQL's order, which decides between
+/// equally good ones.
+fn candidates<'c>(
+    st: &mut PlannerState<'c>,
+    scan: &LogicalScan,
+    table: Oid,
+    wanted_order: Option<&[SortKeySpec]>,
+    order_for_limit: bool,
+) -> Result<Vec<Candidate<'c>>> {
+    let env: &'c CatalogEnv = st.ctx.env;
+    let rt = scan.rt_index;
+    let infos = collect_infos(env, &scan.quals, rt, false);
+    let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table).into_iter().collect();
+    indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
+    let mut out = Vec::new();
+    for idx in indexes {
+        if idx.key_columns().iter().any(|k| index_am::is_extension_btree(env, k.opclass)) {
+            continue;
+        }
+        let Some(usable) = index_usable(st, idx, table, rt, &scan.quals)? else { continue };
+        let keys = plain_key_columns(idx);
+        let m = build_match(env, idx, &usable, &scan.quals, &infos, rt, false);
+        let eq: &[KeyEq] = m.as_ref().map_or(&[], |m| &m.eq);
+        // A pattern operator class does not order rows as the sort operators do.
+        let dir = wanted_direction(env, keys, eq, rt, wanted_order)
+            .filter(|_| !keys.iter().any(|k| PATTERN_OPCLASSES.contains(&k.opclass)));
+        let only = index_only(st, scan, idx, &usable.predicate);
+        let rank = match &m {
+            Some(m) if m.unique_point => 3,
+            Some(_) => 2,
+            None if dir.is_some() && order_for_limit && st.ctx.options.enable_indexscan => 1,
+            None if only.is_some() || !usable.predicate.is_empty() => 0,
+            None => continue,
+        };
+        let (eq_cols, ranged) = m.as_ref().map_or((0, false), |m| (m.eq_cols, m.lower.is_some() || m.upper.is_some()));
+        let score = (rank, eq_cols, ranged, dir.is_some(), !usable.predicate.is_empty());
+        out.push(Candidate { idx, predicate: usable.predicate, m, dir, only, score });
+    }
+    Ok(out)
+}
+
+/// What an index-only scan of `idx` would read, when that is all `scan` needs (PG `check_index_only`).
+/// A column needed only for a condition that the partial `predicate` guarantees does not count.
+fn index_only(st: &PlannerState, scan: &LogicalScan, idx: &Index, predicate: &[BoundExpr]) -> Option<IndexOnly> {
+    if !st.ctx.options.enable_indexonlyscan || scan.with_rowid || !scan.system.is_empty() {
+        return None;
+    }
+    let reads = scan.reads.as_ref()?;
+    // Entries ordered by a function of the user are not laid out like the others.
+    if idx.key_columns().iter().any(|k| index_am::key_rule(st.ctx.env, k.opclass) != Some(KeyRule::Ordered)) {
+        return None;
+    }
+    let columns = idx.referenced_columns();
+    let tested_here = !predicate.is_empty() && reads.tested_by.iter().all(|q| scan.quals.contains(q));
+    let mut tested: Vec<ColumnRef> = Vec::new();
+    for q in scan.quals.iter().filter(|q| !implied_by(predicate, q)) {
+        q.collect_columns(0, &mut tested);
+    }
+    let read = reads.columns.iter().filter(|a| !(tested_here && reads.only_tested.contains(a)));
+    let tested = tested.iter().filter(|c| c.rt_index == scan.rt_index).map(|c| &c.attnum);
+    let covered = read.chain(tested).all(|a| columns.contains(a));
+    covered.then_some(IndexOnly { columns })
+}
+
+/// Attribute number of the variable that stands for column `attnum` where an index-only scan leaves it
+/// NULL. No expression names it, so a use of the column that the planner did not foresee is an error.
+fn unread_attnum(attnum: i16) -> i16 {
+    i16::MIN.saturating_add(attnum)
+}
+
+/// Whether `e` is a slot an index-only scan does not fill.
+pub(crate) fn is_unread(e: &BoundExpr) -> bool {
+    matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < i16::MIN / 2)
+}
+
+/// Give the slots that `node`, a scan of range entry `rt`, does not fill their stand-ins.
+pub(crate) fn mark_unread(node: &mut PlanNode, rt: u32) {
+    let NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) = &node.kind else { return };
+    for (attnum, var) in (1i16..).zip(node.vars.iter_mut()) {
+        if !only.columns.contains(&attnum) {
+            *var = BoundExpr::column(0, rt, unread_attnum(attnum), var.ty);
+        }
+    }
+}
+
+/// Make `exprs`, which pass on a whole row, name the unfilled slots of the input `vars` as it does.
+pub(crate) fn name_unread(exprs: &mut [BoundExpr], vars: &[BoundExpr]) {
+    let unread: Vec<(u32, i16)> = vars.iter().filter(|v| is_unread(v)).filter_map(column_of).collect();
+    if unread.is_empty() {
+        return;
+    }
+    for e in exprs {
+        let ExprKind::Column(c) = &e.kind else { continue };
+        let slot = unread_attnum(c.attnum);
+        if c.levels_up == 0 && c.attnum > 0 && unread.contains(&(c.rt_index, slot)) {
+            *e = BoundExpr::column(0, c.rt_index, slot, e.ty);
+        }
+    }
+}
+
+fn column_of(e: &BoundExpr) -> Option<(u32, i16)> {
+    if let ExprKind::Column(c) = &e.kind { Some((c.rt_index, c.attnum)) } else { None }
+}
+
+/// The ways to read a table.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
     Seq,
     Index,
     Bitmap,
 }
 
-/// The cheapest way that is not switched off. A scan in index order saves the sort that `ordered` says
-/// the others need.
-///
-/// A sequential scan competes only when index scans are off. The recorded size is as old as the last ANALYZE
-/// or index build and nothing tells how much the table has grown since, so reading all of a table that
-/// was small then could take arbitrarily long; an index that bounds the scan never does.
-fn cheapest(options: &PlanOptions, rel: &RelEstimate, search: &IndexSearch, m: &IndexMatch, quals: &[BoundExpr], ordered: bool) -> Way {
+/// The cheapest way to read the table and the index it uses (PG `add_path`, `choose_bitmap_and`). One that is
+/// switched off is the last resort. A scan in index order saves the sort that `ordered` says the others
+/// need.
+fn cheapest(options: &PlanOptions, rel: &RelEstimate, all: &[Candidate], quals: &[BoundExpr], ordered: bool) -> (Way, usize) {
     let rows = rel.rows(quals);
     let sort = |c: Cost| if ordered { c.sorted(rows) } else { c };
-    let bitmap = sort(scan_cost::bitmap_scan(rel, search, quals));
-    if options.enable_indexscan {
-        let index = scan_cost::index_scan(rel, search, &m.remaining);
-        return if options.enable_bitmapscan && bitmap.beats(index) { Way::Bitmap } else { Way::Index };
+    let mut best = (!options.enable_seqscan, sort(scan_cost::sequential(rel, quals)), Way::Seq, 0);
+    let mut offer = |disabled: bool, cost: Cost, way: Way, i: usize| {
+        if disabled < best.0 || (disabled == best.0 && cost.replaces(best.1)) {
+            best = (disabled, cost, way, i);
+        }
+    };
+    let mut bitmap: Option<(Cost, usize)> = None;
+    for (i, c) in all.iter().enumerate() {
+        let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
+        let index = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
+        offer(!options.enable_indexscan, if c.dir.is_some() { index } else { sort(index) }, Way::Index, i);
+        if c.bounded() || !c.predicate.is_empty() {
+            let cost = scan_cost::bitmap_scan(rel, &search, quals);
+            if bitmap.is_none_or(|(least, _)| cost.total < least.total) {
+                bitmap = Some((cost, i));
+            }
+        }
     }
-    let seq = sort(scan_cost::sequential(rel, quals));
-    if options.enable_bitmapscan && (!options.enable_seqscan || bitmap.beats(seq)) {
-        Way::Bitmap
-    } else {
-        Way::Seq
+    if let Some((cost, i)) = bitmap {
+        offer(!options.enable_bitmapscan, sort(cost), Way::Bitmap, i);
     }
+    (best.2, best.3)
 }
 
 /// Bitmap scan over the range of a btree index: the rowids first, then the rows in physical order.
@@ -1164,97 +1310,49 @@ fn choose(
         return Ok(n);
     }
 
-    let env: &CatalogEnv = st.ctx.env;
-    let infos = collect_infos(env, quals, rt, false);
-
-    // Score: (rank, equality columns, has range, provides order, is partial). Rank 3 unique point, 2 bounds,
-    // 1 ordering only (only when the planner asks for an ordered scan for a LIMIT).
-    type Score = (u8, usize, bool, bool, bool);
-    let mut best: Option<(Score, &Index, Vec<BoundExpr>, Option<IndexMatch>, Option<ScanDirection>)> = None;
-    for idx in env.snapshot().indexes_of(table.oid) {
-        if idx.key_columns().iter().any(|k| pgarbor_catalog::index_am::is_extension_btree(env, k.opclass)) {
-            continue;
-        }
-        let Some(usable) = index_usable(st, idx, table.oid, rt, quals)? else { continue };
-        let keys = plain_key_columns(idx);
-        let m = build_match(env, idx, &usable, quals, &infos, rt, false);
-        let eq: &[KeyEq] = match &m {
-            Some(x) => &x.eq,
-            None => &[],
-        };
-        // A pattern operator class does not order rows as the sort operators do.
-        let dir = wanted_direction(env, keys, eq, rt, wanted_order)
-            .filter(|_| !keys.iter().any(|k| PATTERN_OPCLASSES.contains(&k.opclass)));
-        let rank: u8 = match &m {
-            Some(x) if x.unique_point => 3,
-            Some(_) => 2,
-            None if dir.is_some() && want_ordered_scan_for_limit && st.ctx.options.enable_indexscan => 1,
-            None => continue,
-        };
-        let (eq_cols, ranged) = match &m {
-            Some(x) => (x.eq_cols, x.lower.is_some() || x.upper.is_some()),
-            None => (0, false),
-        };
-        let score: Score = (rank, eq_cols, ranged, dir.is_some(), !usable.predicate.is_empty());
-        let better = match &best {
-            None => true,
-            Some((s, ..)) => score > *s,
-        };
-        if better {
-            best = Some((score, idx, usable.predicate, m, dir));
-        }
-    }
-
+    let mut all = candidates(st, scan, table.oid, wanted_order, want_ordered_scan_for_limit)?;
     // A btree that bounds the scan wins; one that would only provide the order does not.
-    if best.as_ref().is_none_or(|((rank, ..), ..)| *rank < 2) {
+    if !all.iter().any(Candidate::bounded) {
         if let Some(n) = bitmap_path(st, scan, table, &out, &vars, base)? {
             return Ok(n);
         }
     }
-    match best {
-        Some((_, idx, predicate, m, dir)) => {
-            let rel = RelEstimate::of(st, table.oid);
-            let search = rel.as_ref().map(|r| scan_cost::btree_search(r, idx, &predicate, m.as_ref()));
-            let options = &st.ctx.options;
-            let way = match (&rel, &search, &m) {
-                (Some(rel), Some(search), Some(m)) if !lookup => {
-                    if dir.is_some() && want_ordered_scan_for_limit && options.enable_indexscan {
-                        Way::Index
-                    } else {
-                        cheapest(options, rel, search, m, quals, dir.is_some())
-                    }
-                }
-                _ if options.enable_indexscan || m.is_none() => Way::Index,
-                _ => Way::Seq,
-            };
-            match (way, &rel, &search, m.clone()) {
-                (Way::Seq, ..) => return seq_scan_node(st, scan, table, out, vars, base),
-                (Way::Bitmap, Some(rel), Some(search), Some(m)) => {
-                    return Ok(btree_bitmap_node(st, scan, table, idx, &predicate, m, out, vars, (rel, search)));
-                }
-                _ => {}
-            }
-            // A condition the partial predicate already guarantees needs no filter. Rows that will be
-            // locked or changed keep it, since it is rechecked against newer row versions.
-            let mut m = m;
-            let mut scan = scan.clone();
-            if !scan.with_rowid && !predicate.is_empty() {
-                match &mut m {
-                    Some(m) => m.remaining.retain(|q| !implied_by(&predicate, q)),
-                    None => scan.quals.retain(|q| !implied_by(&predicate, q)),
-                }
-            }
-            let left: Vec<BoundExpr> = m.as_ref().map_or_else(|| scan.quals.clone(), |m| m.remaining.clone());
-            let rows = cost::estimate_scan_rows(st, &scan)?;
-            let mut n = index_scan_node(st, &scan, table, idx, m, dir, out, vars, base);
-            if let (Some(rel), Some(search), false) = (&rel, &search, lookup) {
-                let c = scan_cost::index_scan(rel, search, &left);
-                n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
-            }
-            Ok(n)
-        }
-        None => seq_scan_node(st, scan, table, out, vars, base),
+    let options = &st.ctx.options;
+    let rel = RelEstimate::of(st, table.oid).filter(|_| !lookup);
+    let by_score = (0..all.len()).rev().max_by_key(|&i| all[i].score).filter(|&i| all[i].score.0 > 0);
+    let (way, i) = match (&rel, by_score) {
+        // The rows are wanted early.
+        (Some(_), Some(i)) if want_ordered_scan_for_limit && options.enable_indexscan && all[i].dir.is_some() => (Way::Index, i),
+        (Some(rel), _) if !all.is_empty() => cheapest(options, rel, &all, quals, wanted_order.is_some_and(|w| !w.is_empty())),
+        (None, Some(i)) if options.enable_indexscan => (Way::Index, i),
+        _ => (Way::Seq, 0),
+    };
+    if way == Way::Seq || i >= all.len() {
+        return seq_scan_node(st, scan, table, out, vars, base);
     }
+    let c = all.swap_remove(i);
+    let search = rel.as_ref().map(|r| scan_cost::btree_search(r, c.idx, &c.predicate, c.m.as_ref()));
+    if let (Way::Bitmap, Some(rel), Some(search)) = (way, &rel, &search) {
+        let m = c.m.unwrap_or_else(|| IndexMatch::whole(c.idx, quals));
+        return Ok(btree_bitmap_node(st, scan, table, c.idx, &c.predicate, m, out, vars, (rel, search)));
+    }
+    let cost = rel.as_ref().zip(search.as_ref()).map(|(rel, search)| scan_cost::index_scan(rel, search, c.left(quals), c.only.is_some()));
+    // A condition the partial predicate already guarantees needs no filter. Rows that will be locked or
+    // changed keep it, since it is rechecked against newer row versions.
+    let Candidate { idx, predicate, mut m, dir, only, .. } = c;
+    let mut scan = scan.clone();
+    if !scan.with_rowid && !predicate.is_empty() {
+        match &mut m {
+            Some(m) => m.remaining.retain(|q| !implied_by(&predicate, q)),
+            None => scan.quals.retain(|q| !implied_by(&predicate, q)),
+        }
+    }
+    let rows = cost::estimate_scan_rows(st, &scan)?;
+    let mut n = index_scan_node(st, &scan, table, idx, m, dir, only, out, vars, base);
+    if let Some(c) = cost {
+        n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
+    }
+    Ok(n)
 }
 
 /// Result of matching quals against one index (exposed for the join planner's parameterized
@@ -1275,6 +1373,22 @@ pub struct IndexMatch {
     pub unique_point: bool,
     /// Number of equality-covered key columns.
     pub eq_cols: usize,
+}
+
+impl IndexMatch {
+    /// The whole of `idx`, with every condition left to test.
+    fn whole(idx: &Index, quals: &[BoundExpr]) -> IndexMatch {
+        IndexMatch {
+            index_oid: idx.oid,
+            eq: Vec::new(),
+            lower: None,
+            upper: None,
+            consumed: Vec::new(),
+            remaining: quals.to_vec(),
+            unique_point: false,
+            eq_cols: 0,
+        }
+    }
 }
 
 /// Match `quals` against index `index_oid` of table `table_oid` for range-table entry `rt_index`.
@@ -1468,7 +1582,7 @@ mod tests {
                 is_virtual: false,
             },
             quals,
-            with_rowid: false, system: Vec::new(),
+            with_rowid: false, system: Vec::new(), reads: None,
         }
     }
 

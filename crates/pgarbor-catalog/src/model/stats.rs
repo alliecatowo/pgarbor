@@ -87,6 +87,10 @@ pub struct RelationStats {
     pub tuples: f32,
     #[serde(default)]
     pub all_visible: i32,
+    /// Rows with a lower row id were on all-visible pages when VACUUM last ran; 0 without a VACUUM since the
+    /// table got its storage.
+    #[serde(default)]
+    pub visible_below: u64,
     #[serde(default)]
     pub indexes: Vec<IndexStats>,
     #[serde(default)]

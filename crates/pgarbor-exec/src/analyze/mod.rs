@@ -19,7 +19,7 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{Cleanup, HeapSpace, Survey, Vacuumed};
+use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
 use crate::index_method::brin;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
@@ -181,17 +181,7 @@ fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
 }
 
 fn read_rows(ex: &mut Executor, td: &TableDesc, rows: &mut Vec<Vec<Datum>>) -> Result<HeapSpace> {
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let mut survey = Survey::open(ex.cx, td)?;
-    let mut cursor = HeapCursor::new(td.oid);
-    let mut ticks = 0u32;
-    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
-        ex.tick(&mut ticks)?;
-        let (size, chunks) = stored_row(&ex.se().env, &types, &row)?;
-        survey.row(ex.cx, rowid, size, chunks)?;
-        rows.push(row);
-    }
-    survey.finish(ex.cx)
+    heap_space::survey(ex, td, |row| rows.push(row))
 }
 
 /// The rows of `td` alone.
@@ -641,6 +631,7 @@ fn collect(
         let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
         let (mut indexes, index_sizes) = index_stats(cx, &td, &own, expression_target)?;
         dead_rows = own.dead_rows;
+        stats.all_visible = own.space.as_ref().map_or(0, |s| i32::try_from(s.visible_pages()).unwrap_or(i32::MAX));
         if let Some(space) = own.space.take().filter(|_| v.vacuum) {
             if v.full && v.process_main {
                 // The new TOAST table has not been counted.
@@ -648,7 +639,7 @@ fn collect(
                 own.pages = space.compact_pages;
                 dead_rows = 0;
                 // The new heap has no visibility map yet.
-                stats.all_visible = 0;
+                (stats.all_visible, stats.visible_below) = (0, 0);
                 for (index, size) in indexes.iter_mut().zip(&index_sizes) {
                     index.pages = i32::try_from(size.2).unwrap_or(i32::MAX);
                 }
@@ -666,6 +657,7 @@ fn collect(
                     own.pages = outcome.pages;
                     dead_rows = outcome.dead_rows;
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
+                    stats.visible_below = space.horizon;
                 }
                 change = SpaceChange::Vacuumed(outcome, index_sizes);
             }

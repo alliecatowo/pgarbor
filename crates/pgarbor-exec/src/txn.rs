@@ -152,6 +152,11 @@ pub trait ExecTxn: KvWrite {
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         Ok(None)
     }
+    /// The value of `key` counts as read although nobody fetched it (an index-only scan and its row):
+    /// writers of the key conflict with a serializable transaction.
+    fn note_read(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
     /// `get` that does not see writes made after `view` was opened. For query scans only:
     /// constraint checks and row locks must keep reading the latest version.
     fn view_get(&self, _view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -433,6 +438,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         TxnKv::open_pinned_view(self).map(Some)
+    }
+    fn note_read(&self, key: &[u8]) -> Result<()> {
+        TxnKv::note_read(self, key)
     }
     fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         TxnKv::get_in(self, view, key)

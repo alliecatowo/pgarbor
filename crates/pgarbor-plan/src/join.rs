@@ -426,6 +426,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
     out.extend(j.right.out.iter().cloned());
     let mut exprs = j.left.vars.clone();
     exprs.extend(j.right.vars.iter().cloned());
+    index::name_unread(&mut exprs, &node.vars);
     // Physical children may carry slots the logical vars do not list (a DML target's rowid): use
     // the children's own layouts, left child first.
     if node.vars.len() > exprs.len() && node.vars.len() == node.out.len() {
@@ -433,7 +434,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
         // its range entries) and the rest, keeping each side's physical order.
         let in_left = |v: &BoundExpr| {
             j.left.vars.contains(v)
-                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::planner::ROWID_ATTNUM && j.left.rels.contains(&c.rt_index))
+                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.attnum == crate::planner::ROWID_ATTNUM || index::is_unread(v)) && j.left.rels.contains(&c.rt_index))
         };
         let (mut lv, mut lo, mut rv, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (v, o) in node.vars.iter().zip(node.out.iter()) {
@@ -1060,7 +1061,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: Vec::new(),
             out: Vec::new(),
@@ -1086,7 +1087,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Table { table, is_virtual: false },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
             out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),

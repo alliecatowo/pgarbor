@@ -115,7 +115,7 @@ fn put_built(stats: &mut RelationStats, b: &BuiltIndex, origin: Origin) {
 }
 
 fn forget_table_size(stats: &mut RelationStats) {
-    (stats.pages, stats.tuples, stats.all_visible) = (0, -1.0, 0);
+    (stats.pages, stats.tuples, stats.all_visible, stats.visible_below) = (0, -1.0, 0, 0);
 }
 
 /// Change the recorded sizes of `table`. The catalog is written only when they differ.

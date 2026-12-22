@@ -649,7 +649,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Values { rows: Vec::new() },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: vec![col(rt, 1), col(rt, 2), col(rt, 3)],
             out,

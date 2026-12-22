@@ -62,7 +62,7 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
+use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanReads, ScanSource};
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::setop;
@@ -110,8 +110,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         sel
     };
     let locked = rowid_range_indexes(sel, q);
-    let (refs, system) = row_identity_refs(sel)?;
-    let extras = ScanExtras { rowid: locked.clone(), system };
+    let (refs, extras) = row_identity_refs(sel)?;
+    let extras = ScanExtras { rowid: locked.clone(), columns_known: true, ..extras };
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, sel, &refs, &locked, false)?;
     if let Some(where_expr) = &sel.where_ {
@@ -119,6 +119,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if !quals.is_empty() {
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
+        note_columns_only_tested(st, &mut plan, sel)?;
     }
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
@@ -150,12 +151,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
 /// `(rt_index, attnum, from a sub-query)`, and those to the system columns of a row version, as
 /// `(rt_index, attnum)`. Sublinks and LATERAL items see the same rows as the level itself, so their
 /// outer references count too.
-#[allow(clippy::type_complexity)]
-fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, Vec<(u32, i16)>)> {
+///
+/// The second part lists those system columns, and every column `sel` reads.
+fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanExtras)> {
     let mut refs = Vec::new();
     let mut extras = ScanExtras::default();
     if sel.from.is_empty() {
-        return Ok((refs, extras.system));
+        return Ok((refs, extras));
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
@@ -166,7 +168,23 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, Vec<(u
         extras.note(e, depth);
         Ok(false)
     })?;
-    Ok((refs, extras.system))
+    Ok((refs, extras))
+}
+
+/// For a query of one table, all of whose conditions its scan `plan` tests: note which columns nothing
+/// else in `sel` reads ([`ScanReads::only_tested`]). Only a partial index can make use of that.
+fn note_columns_only_tested(st: &PlannerState, plan: &mut LogicalPlan, sel: &BoundSelect) -> Result<()> {
+    let LogicalNode::Scan(scan) = &mut plan.node else { return Ok(()) };
+    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return Ok(()) };
+    let Some(reads) = &mut scan.reads else { return Ok(()) };
+    if !st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| i.predicate.is_some()) {
+        return Ok(());
+    }
+    let (_, elsewhere) = row_identity_refs(&BoundSelect { where_: None, ..sel.clone() })?;
+    let elsewhere = elsewhere.columns_of(scan.rt_index);
+    reads.only_tested = reads.columns.iter().copied().filter(|c| !elsewhere.contains(c)).collect();
+    reads.tested_by = scan.quals.clone();
+    Ok(())
 }
 
 /// What the scans of a statement produce besides the columns of their tables, by range entry.
@@ -176,20 +194,30 @@ pub struct ScanExtras {
     pub rowid: Vec<u32>,
     /// System columns the statement reads.
     pub system: Vec<(u32, i16)>,
+    /// All columns the statement reads. Complete if `columns_known`.
+    pub columns: Vec<(u32, i16)>,
+    pub columns_known: bool,
 }
 
 impl ScanExtras {
     /// System columns of range entry `rt`, in the order its scan produces them.
     pub fn system_of(&self, rt: u32) -> Vec<i16> {
-        let mut attrs: Vec<i16> = self.system.iter().filter(|r| r.0 == rt).map(|r| r.1).collect();
-        attrs.sort_unstable();
-        attrs.dedup();
-        attrs
+        attrs_of(&self.system, rt)
     }
 
-    /// Note the system columns `e` reads, `depth` levels below the statement. The operand of
-    /// `CURRENT OF` (int8) is the row identity, not a `ctid`.
+    /// Columns of range entry `rt`, ascending.
+    fn columns_of(&self, rt: u32) -> Vec<i16> {
+        attrs_of(&self.columns, rt)
+    }
+
+    /// Note the columns `e` reads, `depth` levels below the statement. The operand of `CURRENT OF`
+    /// (int8) is the row identity, not a `ctid`.
     fn note(&mut self, e: &BoundExpr, depth: u32) {
+        if let ExprKind::Column(c) = &e.kind
+            && c.levels_up == depth
+        {
+            self.columns.push((c.rt_index, c.attnum));
+        }
         if let ExprKind::Column(c) = &e.kind
             && c.levels_up == depth
             && is_stored_system_column(c.attnum)
@@ -198,6 +226,14 @@ impl ScanExtras {
             self.system.push((c.rt_index, c.attnum));
         }
     }
+}
+
+/// The attributes `refs` names of range entry `rt`, ascending.
+fn attrs_of(refs: &[(u32, i16)], rt: u32) -> Vec<i16> {
+    let mut attrs: Vec<i16> = refs.iter().filter(|r| r.0 == rt).map(|r| r.1).collect();
+    attrs.sort_unstable();
+    attrs.dedup();
+    attrs
 }
 
 /// `ctid`, `xmin`, `cmin`, `xmax` or `cmax`: read from the row's version, unlike `tableoid`.
@@ -324,7 +360,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         is_virtual: true,
                     },
                     quals: Vec::new(),
-                    with_rowid: false, system: Vec::new(),
+                    with_rowid: false, system: Vec::new(), reads: None,
                 });
             }
             let rel = env
@@ -429,6 +465,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         quals: Vec::new(),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
+        reads: extras.columns_known.then(|| ScanReads { columns: extras.columns_of(rt_index), ..ScanReads::default() }),
     })
 }
 
@@ -552,7 +589,7 @@ fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -
             rt_index: 0,
             source: ScanSource::Values { rows },
             quals: Vec::new(),
-            with_rowid: false, system: Vec::new(),
+            with_rowid: false, system: Vec::new(), reads: None,
         };
         let plan = LogicalPlan {
             node: LogicalNode::Scan(Box::new(scan)),
@@ -616,7 +653,7 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
                 rt_index: 0,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             };
             scan_to_plan(st, &sel.range_table, scan)
         }
@@ -929,7 +966,7 @@ mod tests {
             rt_index: 0,
             source: ScanSource::OneRow,
             quals: Vec::new(),
-            with_rowid: false, system: Vec::new(),
+            with_rowid: false, system: Vec::new(), reads: None,
         };
         let plan = scan_to_plan(&mut st, &[], scan)?;
         assert!(plan.vars.is_empty());
