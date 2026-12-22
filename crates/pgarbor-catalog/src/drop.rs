@@ -337,6 +337,20 @@ pub fn plan_drop(env: &CatalogEnv, targets: &[ObjectAddress], behavior: DropBeha
 }
 
 /// `plan_drop` over an explicit graph (unit tests inject hand-built edges).
+/// Description of a DROP target in dependency errors. PG drops a composite type through its
+/// pg_type address (`type fc`), so a composite relation reached that way is described by its
+/// rowtype; the relation is still what gets removed.
+fn describe_drop_target(env: &CatalogEnv, addr: &ObjectAddress) -> Result<String> {
+    if addr.class == ObjClass::Relation && addr.sub_id == 0 {
+        if let Some(rel) = env.snapshot().relation(addr.oid) {
+            if rel.kind == RelKind::CompositeType && rel.rowtype != 0 {
+                return describe_existing(env, &ObjectAddress::type_(rel.rowtype));
+            }
+        }
+    }
+    describe_existing(env, addr)
+}
+
 fn plan_with_graph(
     env: &CatalogEnv,
     graph: &DepGraph,
@@ -388,7 +402,7 @@ fn plan_with_graph(
         }
     }
     if !ok {
-        let mut e = errors::dependent_objects_still_exist(&describe_existing(env, &targets[0])?, &lines);
+        let mut e = errors::dependent_objects_still_exist(&describe_drop_target(env, &targets[0])?, &lines);
         if targets.len() != 1 {
             e.message = "cannot drop desired object(s) because other objects depend on them".to_string();
         }
