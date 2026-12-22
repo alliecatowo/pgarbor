@@ -199,3 +199,19 @@ fn search_and_cycle_find_the_self_reference_inside_a_parenthesized_join() {
         .expect_err("self reference in a sub-query");
     assert_eq!(error.sqlstate.code(), "0A000");
 }
+
+#[test]
+fn search_and_cycle_columns_are_not_distinct_keys_of_the_recursive_term() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for clause in ["SEARCH DEPTH FIRST BY n SET o", "SEARCH BREADTH FIRST BY n SET o", "CYCLE n SET c USING p"] {
+        for select in ["DISTINCT 3", "DISTINCT ON (1) 3", "ALL 3"] {
+            let sql = format!(
+                "WITH RECURSIVE t(n) AS (SELECT n FROM (VALUES (1), (2)) AS seed(n) \
+                 UNION ALL SELECT {select} FROM t WHERE n < 3) {clause} SELECT count(*) FROM t WHERE n = 3"
+            );
+            let expected = if select == "ALL 3" { 2 } else { 1 };
+            assert_eq!(rows(&mut s, &sql), [[Datum::Int8(expected)]], "{sql}");
+        }
+    }
+}

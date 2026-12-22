@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{With,
-    BinaryOperator, Cte, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -357,6 +357,13 @@ impl Clauses {
             stop = Some(format!("SELECT {}.{mark} OPERATOR(pg_catalog.<>) {to}", quote(&alias)));
         }
         inner_columns.extend(hidden);
+        // DISTINCT must not compare the previous values: PG adds them as columns outside its keys. Make
+        // the keys the term's own columns.
+        if matches!(select.distinct, Some(Distinct::Distinct)) {
+            let keys = (1..=columns.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let mut q = parse_query(&format!("SELECT DISTINCT ON ({keys}) 1"))?;
+            select.distinct = select_of(&mut q)?.distinct.take();
+        }
         for sql in previous {
             let mut q = parse_query(&sql)?;
             select.projection.append(&mut select_of(&mut q)?.projection);
