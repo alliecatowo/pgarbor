@@ -457,6 +457,10 @@ impl<'a> CatalogTxn<'a> {
             self.finish_inheritance(table_oid, m, spec)?;
         }
         self.finish_partitioning(table_oid, spec)?;
+        if let Some(p) = &spec.extra.partition_of {
+            self.clone_row_triggers_to_partition(p.parent, table_oid)?;
+        }
+
         self.apply_like_comments(table_oid, &spec.extra.comments)?;
 
         // 7. result

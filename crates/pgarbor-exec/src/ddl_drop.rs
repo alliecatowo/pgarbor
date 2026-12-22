@@ -27,6 +27,7 @@ use pgarbor_catalog::model::IndexMethod;
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
+use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -197,6 +198,10 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         check_fk_restrict(snap, &rels)?;
     }
 
+    for &oid in &rels {
+        crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
+    }
+
     // 3. RESTART IDENTITY: every sequence owned by a column of a truncated table goes back to its
     //    START value (PG `ResetSequence`; `ExecTxn::seq_restart` sets the next nextval result).
     if t.restart_identity {
@@ -213,6 +218,10 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
     truncate_storage(cx, snap, &rels)?;
+    for &oid in &rels {
+        crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
+    }
+    crate::after::finish_query(cx)?;
     Ok(ExecResult::command(TAG))
 }
 

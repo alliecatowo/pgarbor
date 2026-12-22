@@ -593,6 +593,74 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
     Ok(Some(buf))
 }
 
+/// PG `generate_function_name` for a function called without declared arguments.
+fn function_name(env: &CatalogEnv, func: Oid) -> Result<String> {
+    let (namespace, name) = match env.snapshot().function(func) {
+        Some(f) => (f.namespace, f.name.as_str()),
+        None => match builtin_proc(func) {
+            Some(p) => (p.namespace, p.name),
+            None => return Err(errors::cache_lookup_failed("function", func)),
+        },
+    };
+    if env.function_is_visible(func)? {
+        quote_identifier(name)
+    } else {
+        quote_qualified(&namespace_name(env, namespace)?, name)
+    }
+}
+
+/// `pg_get_triggerdef(oid)`.
+pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option<String>> {
+    let Some(t) = env.snapshot().trigger(trigger) else { return Ok(None) };
+    let constraint = t.constraint != 0;
+    let mut buf = format!(
+        "CREATE {}TRIGGER {} {}",
+        if constraint { "CONSTRAINT " } else { "" },
+        quote_identifier(&t.name)?,
+        t.timing.sql()
+    );
+    let mut events = t.events.clone();
+    events.sort();
+    for (i, e) in events.iter().enumerate() {
+        buf.push_str(if i == 0 { " " } else { " OR " });
+        buf.push_str(e.sql());
+        if *e == TriggerEvent::Update && !t.columns.is_empty() {
+            buf.push_str(" OF ");
+            decompile_columns(env, t.relation, &t.columns, false, &mut buf)?;
+        }
+    }
+    let on = if pretty { env.qualified_class_name(t.relation)? } else { qualified_relation_name(env, t.relation)? };
+    buf.push_str(&format!(" ON {on} "));
+    if constraint {
+        if t.constraint_relation != 0 {
+            buf.push_str(&format!("FROM {} ", env.qualified_class_name(t.constraint_relation)?));
+        }
+        buf.push_str(if t.deferrable { "DEFERRABLE INITIALLY " } else { "NOT DEFERRABLE INITIALLY " });
+        buf.push_str(if t.initially_deferred { "DEFERRED " } else { "IMMEDIATE " });
+    }
+    if t.old_table.is_some() || t.new_table.is_some() {
+        buf.push_str("REFERENCING ");
+        for (what, name) in [("OLD", &t.old_table), ("NEW", &t.new_table)] {
+            if let Some(name) = name {
+                buf.push_str(&format!("{what} TABLE AS {} ", quote_identifier(name)?));
+            }
+        }
+    }
+    buf.push_str(if t.row { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
+    if let Some(w) = &t.when {
+        buf.push_str(&format!("WHEN ({}) ", w.sql));
+    }
+    buf.push_str(&format!("EXECUTE FUNCTION {}(", function_name(env, t.function)?));
+    for (i, a) in t.args.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        simple_quote_literal(&mut buf, a);
+    }
+    buf.push(')');
+    Ok(Some(buf))
+}
+
 /// `pg_get_viewdef(oid)`.
 // CONTRACT
 #[allow(unused_variables)]
@@ -1038,38 +1106,6 @@ fn restore_param_names(routine: &str, params: &[&str], sql: &str) -> Result<Stri
 
 // ---------------------------------------------------------------- misc
 
-/// PG `pg_get_triggerdef_worker`. The binder only creates `BEFORE ... FOR EACH ROW EXECUTE FUNCTION f()`
-/// triggers with no arguments, so that is the one shape rendered here. Events are listed in PostgreSQL's
-/// fixed order (INSERT, DELETE, UPDATE). `pretty` has no effect on this text, as in PostgreSQL.
-pub fn triggerdef(env: &CatalogEnv, trigger: Oid) -> Result<Option<String>> {
-    let snap = env.snapshot();
-    let Some(t) = snap.data().triggers.get(&trigger) else { return Ok(None) };
-    let (ns, func_name) = if let Some(f) = snap.function(t.function) {
-        (f.namespace, f.name.clone())
-    } else if let Some(p) = builtin_proc(t.function) {
-        (p.namespace, p.name.to_string())
-    } else {
-        return Err(errors::cache_lookup_failed("function", t.function));
-    };
-    let func = if env.function_is_visible(t.function)? {
-        quote_identifier(&func_name)?
-    } else {
-        quote_qualified(&namespace_name(env, ns)?, &func_name)?
-    };
-    use crate::model::object::TriggerEvent;
-    let events: Vec<&str> = [(TriggerEvent::Insert, "INSERT"), (TriggerEvent::Delete, "DELETE"), (TriggerEvent::Update, "UPDATE")]
-        .into_iter()
-        .filter(|(event, _)| t.events.contains(event))
-        .map(|(_, word)| word)
-        .collect();
-    Ok(Some(format!(
-        "CREATE TRIGGER {} BEFORE {} ON {} FOR EACH ROW EXECUTE FUNCTION {func}()",
-        quote_identifier(&t.name)?,
-        events.join(" OR "),
-        env.qualified_class_name(t.relation)?
-    )))
-}
-
 /// `pg_get_serial_sequence`: the sequence owned by `table.column`.
 // CONTRACT
 pub fn serial_sequence(env: &CatalogEnv, table: Oid, column: &str) -> Result<Option<String>> {
@@ -1251,14 +1287,27 @@ mod tests {
             function: 50020,
             name: "Tg 2".into(),
             events: vec![TriggerEvent::Update, TriggerEvent::Insert],
+            timing: crate::model::object::TriggerTiming::Before,
+            row: true,
+            columns: Vec::new(),
+            args: Vec::new(),
+            when: None,
+            old_table: None,
+            new_table: None,
+            constraint: 0,
+            constraint_relation: 0,
+            enabled: Default::default(),
+            parent: 0,
+            deferrable: false,
+            initially_deferred: false,
         }));
         let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
         let env = CatalogEnv::with_default_path(snap);
         assert_eq!(
-            triggerdef(&env, 50030).unwrap().as_deref(),
+            triggerdef(&env, 50030, false).unwrap().as_deref(),
             Some("CREATE TRIGGER \"Tg 2\" BEFORE INSERT OR UPDATE ON zz_cat.t FOR EACH ROW EXECUTE FUNCTION f()")
         );
-        assert_eq!(triggerdef(&env, 99999999).unwrap(), None);
+        assert_eq!(triggerdef(&env, 99999999, false).unwrap(), None);
     }
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {

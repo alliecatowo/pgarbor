@@ -799,6 +799,8 @@ impl<'a> CatalogTxn<'a> {
                 pf_eq_ops: pf_ops,
                 pp_eq_ops: pp_ops,
                 ff_eq_ops: ff_ops,
+                check_triggers: TriggerEnabled::Origin,
+                action_triggers: TriggerEnabled::Origin,
             }),
             check: None,
             parent: 0,
@@ -868,7 +870,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
         let rel = self.con_check_target(table, "ADD CONSTRAINT")?;
-        if !matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. }) {
+        if matches!(spec.kind, ConstraintSpecKind::Exclusion) {
             reject_partitioned(&rel)?;
         }
         self.con_add(table, spec, false)
@@ -976,14 +978,13 @@ impl<'a> CatalogTxn<'a> {
     pub fn drop_constraint(&mut self, table: Oid, name: &str, behavior: DropBehavior, missing_ok: bool) -> Result<bool> {
         let rel = self.con_check_target(table, "DROP CONSTRAINT")?;
         let Some(con) = self.con_find(table, name) else {
-            reject_partitioned(&rel)?;
             if missing_ok {
                 self.notice(errors::constraint_does_not_exist_skipping(name, &rel.name));
                 return Ok(false);
             }
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
-        if !matches!(con.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+        if matches!(con.kind, ConstraintKind::Exclusion) {
             reject_partitioned(&rel)?;
         }
 
@@ -1019,7 +1020,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_constraint(&mut self, table: Oid, old_name: &str, new_name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "RENAME CONSTRAINT")?;
-        reject_partitioned(&rel)?;
         let Some(con) = self.con_find(table, old_name) else {
             return Err(PgError::new(
                 SqlState::UNDEFINED_OBJECT,
@@ -1060,7 +1060,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
-        reject_partitioned(&rel)?;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1101,7 +1100,9 @@ impl<'a> CatalogTxn<'a> {
         enforced: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
-        reject_partitioned(&rel)?;
+        if self.con_find(table, name).is_none_or(|c| c.kind != ConstraintKind::ForeignKey) {
+            reject_partitioned(&rel)?;
+        }
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };

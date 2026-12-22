@@ -553,7 +553,7 @@ impl<'a> CatalogTxn<'a> {
         for o in updated {
             self.put(o)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&hits, change, rewriter, &env)
     }
 
     /// SET DEFAULT `expr` / DROP DEFAULT (`None`). See module docs.

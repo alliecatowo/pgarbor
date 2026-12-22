@@ -631,6 +631,7 @@ mod tests {
                 kind: SubLinkKind::Scalar,
                 test: None,
                 ops: Vec::new(),
+                eq_ops: Vec::new(),
                 args: Vec::new(),
                 use_hash: false,
             })),

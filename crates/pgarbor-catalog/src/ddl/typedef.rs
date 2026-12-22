@@ -500,7 +500,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&hit, change, rewriter, &env)
     }
 
     // -----------------------------------------------------------------------------------------

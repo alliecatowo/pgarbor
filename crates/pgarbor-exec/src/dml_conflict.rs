@@ -138,7 +138,9 @@ fn resolve_conflict(
         .filter_map(|attnum| root.cols.iter().find(|c| c.attnum == attnum))
         .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
         .collect();
-    let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+        return Ok(ConflictOutcome::Skipped);
+    };
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
 }

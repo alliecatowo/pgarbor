@@ -18,7 +18,7 @@
 //! event stays in the queue, marked, until no level can bring it back.
 use std::collections::HashMap;
 
-use pgarbor_catalog::model::{Constraint, FkAction};
+use pgarbor_catalog::model::{Constraint, FkAction, TriggerEvent};
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::ConstraintsSet;
@@ -43,12 +43,15 @@ pub enum AfterEvent {
     /// Row `rowid` was stored in unique index `index` of deferrable `constraint` although another row
     /// may have the same key (`unique_key_recheck`).
     UniqueRecheck { constraint: Oid, index: Oid, table: Oid, rowid: u64 },
+    /// An AFTER trigger with the row images of the change that queued it.
+    Trigger { trigger: Oid, table: Oid, event: TriggerEvent, old: Option<Vec<Datum>>, new: Option<Vec<Datum>> },
 }
 
 impl AfterEvent {
-    /// The constraint the event enforces.
+    /// The constraint the event enforces; 0 for a trigger, whose constraint is found by `is_deferred`.
     fn constraint(&self) -> Oid {
         match self {
+            AfterEvent::Trigger { .. } => 0,
             AfterEvent::FkCheck { fk, .. } | AfterEvent::FkAction { fk, .. } => *fk,
             AfterEvent::UniqueRecheck { constraint, .. } => *constraint,
         }
@@ -57,7 +60,10 @@ impl AfterEvent {
     /// The table whose modification caused the event.
     fn table(&self) -> Oid {
         match self {
-            AfterEvent::FkCheck { table, .. } | AfterEvent::FkAction { table, .. } | AfterEvent::UniqueRecheck { table, .. } => *table,
+            AfterEvent::FkCheck { table, .. }
+            | AfterEvent::FkAction { table, .. }
+            | AfterEvent::UniqueRecheck { table, .. }
+            | AfterEvent::Trigger { table, .. } => *table,
         }
     }
 }
@@ -226,9 +232,12 @@ pub fn queue_row_events(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
     rechecks: &[Oid],
+    updated: &[i16],
 ) -> Result<()> {
     queue_rechecks(ex, td, rowid, rechecks, true);
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, true)?;
     fk::queue_events(ex, td, rowid, old, new)?;
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, false)?;
     queue_rechecks(ex, td, rowid, rechecks, false);
     Ok(())
 }
@@ -252,7 +261,13 @@ fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid
 /// Is `event` deferred under `modes`? Only checks can be: a referential action that changes rows, and
 /// RESTRICT, always run with their statement.
 fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> bool {
-    let Some(c) = snap.constraint(event.constraint()) else { return false };
+    let constraint = match event {
+        AfterEvent::Trigger { trigger, table, .. } => {
+            snap.triggers_of(*table).find(|t| t.oid == *trigger).map_or(0, |t| t.constraint)
+        }
+        _ => event.constraint(),
+    };
+    let Some(c) = snap.constraint(constraint) else { return false };
     if let (AfterEvent::FkAction { new_key, .. }, Some(f)) = (event, &c.fk) {
         let action = if new_key.is_some() { f.on_update } else { f.on_delete };
         if action != FkAction::NoAction {
@@ -263,13 +278,16 @@ fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> boo
 }
 
 fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
-    if ex.cx.se.env.snapshot().constraint(event.constraint()).is_none() {
+    if !matches!(event, AfterEvent::Trigger { .. }) && ex.cx.se.env.snapshot().constraint(event.constraint()).is_none() {
         // Dropped since (with the other table of a foreign key): there is nothing left to enforce.
         return Ok(());
     }
     match event {
-        AfterEvent::FkCheck { fk, rowid, .. } => fk::fire_check(ex, fk, rowid),
-        AfterEvent::FkAction { fk, old_key, new_key, .. } => fk::fire_action(ex, fk, &old_key, new_key.as_deref()),
+        AfterEvent::Trigger { trigger, table, event, old, new } => {
+            crate::triggers::fire_after(ex.cx, trigger, table, event, old.as_deref(), new.as_deref())
+        }
+        AfterEvent::FkCheck { fk, table, rowid } => fk::fire_check(ex, table, fk, rowid),
+        AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),
         AfterEvent::UniqueRecheck { index, table, rowid, .. } => index_maint::fire_unique_recheck(ex, table, index, rowid),
     }
 }

@@ -75,6 +75,8 @@ pub struct SnapshotIndexes {
     pub indexes_by_table: HashMap<Oid, Vec<Oid>>,
     /// table OID → its constraints (sorted by OID).
     pub constraints_by_table: HashMap<Oid, Vec<Oid>>,
+    /// table OID → its triggers, in name order (the order they fire in).
+    pub triggers_by_table: HashMap<Oid, Vec<Oid>>,
     /// domain type OID → its constraints (sorted by OID).
     pub constraints_by_domain: HashMap<Oid, Vec<Oid>>,
     /// referenced table OID → FK constraints pointing at it (sorted by OID).
@@ -284,6 +286,23 @@ impl CatalogSnapshot {
             .get(&domain)
             .map(|v| v.iter().filter_map(|o| self.constraint(*o)).collect())
             .unwrap_or_default()
+    }
+    pub fn trigger(&self, oid: Oid) -> Option<&Trigger> {
+        self.inner.data.triggers.get(&oid)
+    }
+    /// Triggers of a relation in name order (the order PostgreSQL fires them in).
+    pub fn triggers_of(&self, relation: Oid) -> impl Iterator<Item = &Trigger> {
+        self.inner.idx.triggers_by_table.get(&relation).into_iter().flatten().filter_map(|o| self.trigger(*o))
+    }
+    pub fn trigger_by_name(&self, relation: Oid, name: &str) -> Option<&Trigger> {
+        self.triggers_of(relation).find(|t| t.name == name)
+    }
+    /// `pg_class.relhastriggers`: user triggers, or the referential-integrity triggers a foreign key
+    /// puts on both of its tables.
+    pub fn has_triggers(&self, relation: Oid) -> bool {
+        self.triggers_of(relation).next().is_some()
+            || self.constraints_of(relation).iter().any(|c| c.kind == ConstraintKind::ForeignKey)
+            || !self.foreign_keys_referencing(relation).is_empty()
     }
     /// FK constraints referencing `table`.
     pub fn foreign_keys_referencing(&self, table: Oid) -> Vec<&Constraint> {

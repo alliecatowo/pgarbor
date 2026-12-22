@@ -169,10 +169,10 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::EventTrigger => "event trigger",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
-        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -431,7 +431,10 @@ impl<'a> CatalogTxn<'a> {
                 Some(d) => Ok(d.owner),
                 None => builtin_or_missing_owner(oid, "database"),
             },
-            ObjClass::Trigger => Err(errors::cache_lookup_failed("trigger", oid)),
+            ObjClass::Trigger => match snap.trigger(oid) {
+                Some(t) => relation_owner(&snap, t.relation),
+                None => Err(errors::cache_lookup_failed("trigger", oid)),
+            },
             ObjClass::Operator
             | ObjClass::OpClass
             | ObjClass::OpFamily
@@ -441,6 +444,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
+            | ObjClass::Language
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
@@ -498,6 +502,11 @@ impl<'a> CatalogTxn<'a> {
                 }
                 None => ("function", oid.to_string()),
             },
+            // aclcheck_error words an object without an owner of its own by its relation.
+            ObjClass::Trigger => match snap.trigger(oid) {
+                Some(t) => ("relation", relation_name(snap, t.relation)),
+                None => return Err(errors::cache_lookup_failed("trigger", oid)),
+            },
             ObjClass::Role => ("role", name_or_oid(snap.role(oid).map(|r| r.name.as_str()), oid)),
             ObjClass::Database => ("database", name_or_oid(snap.database(oid).map(|d| d.name.as_str()), oid)),
             ObjClass::Operator
@@ -509,6 +518,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
+            | ObjClass::Language
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),

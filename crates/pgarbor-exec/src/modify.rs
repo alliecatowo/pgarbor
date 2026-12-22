@@ -35,7 +35,7 @@
 //! directly over a `latest` image.
 use std::collections::{HashSet, VecDeque};
 
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::{acl_mode, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -162,6 +162,32 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 }
 
 impl ModifyTableOp {
+    /// The events whose statement triggers this command fires, in BEFORE order (AFTER is reversed),
+    /// with the columns each UPDATE assigns.
+    fn statement_events(&self, ex: &Executor, oid: pgarbor_common::Oid) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
+        Ok(match self.op {
+            ModifyOp::Insert => {
+                let mut events = vec![(TriggerEvent::Insert, Vec::new())];
+                let conflict = self.insert.as_ref().and_then(|s| s.on_conflict.as_ref());
+                if let Some(ConflictPlanAction::DoUpdate { assignments, .. }) = conflict.map(|c| &c.action) {
+                    events.push((TriggerEvent::Update, assignments.iter().map(|(a, _)| *a).collect()));
+                }
+                events
+            }
+            ModifyOp::Update => {
+                let updated = self.update.as_ref().map(dml_update::trigger_columns).transpose()?.unwrap_or_default();
+                vec![(TriggerEvent::Update, updated)]
+            }
+            ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
+            ModifyOp::Merge => {
+                if crate::triggers::has_statement_triggers(ex.cx, oid) {
+                    return Err(crate::ddl_objects::unsupported_trigger("statement triggers with MERGE"));
+                }
+                Vec::new()
+            }
+        })
+    }
+
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     fn run(&mut self, ex: &mut Executor) -> Result<()> {
         let oid = self.target.table.oid;
@@ -170,6 +196,14 @@ impl ModifyTableOp {
             return Err(error::relation_lock_not_available(&self.target.table.name));
         }
         let td = table_desc(&*ex.cx, oid)?;
+
+        let events = self.statement_events(ex, oid)?;
+        for (event, updated) in &events {
+            if !ex.rt.before_statement_fired.contains(&(oid, *event)) {
+                ex.rt.before_statement_fired.push((oid, *event));
+                crate::triggers::before_statement(ex.cx, oid, *event, updated)?;
+            }
+        }
 
         // Halloween protection: nothing is written before the whole input has been read.
         let mut input_rows: Vec<Row> = Vec::new();
@@ -287,6 +321,10 @@ impl ModifyTableOp {
         if self.op == ModifyOp::Merge {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
+        }
+
+        for (event, updated) in events.iter().rev() {
+            crate::triggers::queue_after_statement(ex.cx, oid, *event, updated)?;
         }
 
         for row in &kept {
