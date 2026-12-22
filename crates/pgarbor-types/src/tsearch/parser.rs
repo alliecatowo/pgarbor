@@ -2,6 +2,8 @@
 
 use std::cell::Cell;
 
+use crate::tslex::parser::{is_alpha, is_mark};
+
 pub const ASCIIWORD: u8 = 1;
 pub const WORD: u8 = 2;
 pub const NUMWORD: u8 = 3;
@@ -59,39 +61,18 @@ pub struct Token<'a> {
     pub text: &'a str,
 }
 
-/// PostgreSQL counts non-ASCII decimal digits as letters: they join words but do not make a
-/// word a `numword`. First code point of each run of ten (Unicode `Nd`).
-const DIGIT_BLOCKS: &[u32] = &[
-    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
-    0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90, 0x1B50, 0x1BB0,
-    0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
-];
-
-/// Combining marks and zero-width characters, which stay inside a word.
-const ZERO_WIDTH: &[(u32, u32)] = &[
-    (0x0300, 0x036F),
-    (0x0483, 0x0489),
-    (0x0591, 0x05C7),
-    (0x0610, 0x061A),
-    (0x064B, 0x065F),
-    (0x0900, 0x0903),
-    (0x093A, 0x094F),
-    (0x0951, 0x0957),
-    (0x200B, 0x200F),
-    (0x20D0, 0x20FF),
-    (0xFE00, 0xFE0F),
-    (0xFE20, 0xFE2F),
-];
-
+/// Digits other than ASCII ones count as letters here: they join words but do not make a word a
+/// `numword`.
 fn is_digit(c: char) -> bool {
     c.is_ascii_digit()
 }
 
+fn is_word_start(c: char) -> bool {
+    c.is_ascii_digit() || is_alpha(c)
+}
+
 fn is_word_char(c: char) -> bool {
-    let u = u32::from(c);
-    c.is_alphanumeric() && (c.is_alphabetic() || is_digit(c))
-        || DIGIT_BLOCKS.iter().any(|b| (*b..*b + 10).contains(&u))
-        || ZERO_WIDTH.iter().any(|(a, b)| (*a..=*b).contains(&u))
+    is_word_start(c) || is_mark(c)
 }
 
 /// Byte-level lookahead over the input. All multi-character token forms are ASCII.
@@ -146,7 +127,11 @@ impl<'a> Text<'a> {
     fn alnum(&self, i: usize) -> usize {
         self.run(i, |c| c.is_ascii_alphanumeric())
     }
+    /// The end of the word at `i`, or `i` when none starts there.
     fn word_end(&self, mut i: usize) -> usize {
+        if !self.char_at(i).is_some_and(is_word_start) {
+            return i;
+        }
         while let Some(c) = self.char_at(i).filter(|c| is_word_char(*c)) {
             i += c.len_utf8();
         }
@@ -470,7 +455,7 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
         return end;
     }
     let Some(first) = t.char_at(i) else { return input.len() };
-    if is_word_char(first) {
+    if is_word_start(first) {
         let end = t.word_end(i);
         let has_letter = |from: usize, to: usize| input[from..to].chars().any(|c| !is_digit(c));
         let mut parts = vec![(i, end)];
@@ -526,7 +511,7 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
     // A run of everything that cannot start another token.
     let mut end = i + first.len_utf8();
     while let Some(c) = t.char_at(end) {
-        if is_word_char(c) || matches!(c, '<' | '-' | '+' | '&' | '/') {
+        if is_word_start(c) || matches!(c, '<' | '-' | '+' | '&' | '/') {
             break;
         }
         end += c.len_utf8();

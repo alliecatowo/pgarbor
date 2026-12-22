@@ -186,3 +186,19 @@ fn unclosed_comment_openers_are_scanned_once() {
     let input = format!("<script>{}", "<!--".repeat(openers));
     assert_eq!(parse(&input).len(), 1 + openers);
 }
+
+#[test]
+fn non_ascii_word_characters_follow_the_server_locale() {
+    // A supplementary-plane digit joins a word without making it a `numword`.
+    assert_eq!(tokens("x\u{104A0}y"), "2:[x\u{104A0}y]");
+    assert_eq!(tokens("\u{1D7CE}"), "2:[\u{1D7CE}]");
+    assert_eq!(tokens("12\u{104A0}"), "3:[12\u{104A0}]");
+    assert_eq!(
+        tokens("\u{104A0}-\u{104A0}"),
+        "17:[\u{104A0}-\u{104A0}] 10:[\u{104A0}] 12:[-] 10:[\u{104A0}]"
+    );
+    // A combining mark continues a word but starts neither a word nor a hyphenated part.
+    assert_eq!(tokens("\u{300}ab"), "12:[\u{300}] 1:[ab]");
+    assert_eq!(tokens("ab-\u{300}cd"), "1:[ab] 12:[-\u{300}] 1:[cd]");
+    assert_eq!(tokens("12\u{300}"), "3:[12\u{300}]");
+}
