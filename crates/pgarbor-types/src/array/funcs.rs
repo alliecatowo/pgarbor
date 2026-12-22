@@ -507,6 +507,28 @@ fn hash_base_type(env: &dyn TypeEnv, mut oid: Oid) -> Oid {
     oid
 }
 
+/// Built-in types with no hash operator class in PostgreSQL 18 (`hash_array` and `hash_record` raise
+/// 42883 `could not identify a hash function for type ...` for them, as the `json` type does).
+pub(crate) fn lacks_hash_opclass(oid: Oid) -> bool {
+    matches!(
+        oid,
+        oids::JSON
+            | oids::XML
+            | oids::VARBIT
+            | oids::MONEY
+            | oids::POINT
+            | oids::LSEG
+            | oids::PATH
+            | oids::BOX
+            | oids::POLYGON
+            | oids::LINE
+            | oids::CIRCLE
+            | oids::TSVECTOR
+            | oids::TSQUERY
+            | oids::TXID_SNAPSHOT
+    )
+}
+
 /// Element hash support. Errors are raised before any element is hashed, as PG does at lookup time.
 fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
     let base = hash_base_type(env, elem);
@@ -535,7 +557,7 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
         oids::BYTEA => HashKind::Bytea,
         oids::UUID => HashKind::Uuid,
         oids::NUMERIC => HashKind::Numeric,
-        oids::JSON => {
+        _ if lacks_hash_opclass(base) => {
             return Err(PgError::new(
                 SqlState::UNDEFINED_FUNCTION,
                 format!("could not identify a hash function for type {}", display_name(env, elem)),

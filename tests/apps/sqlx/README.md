@@ -37,3 +37,8 @@ sqlx 0.8.6 (=pinned; features runtime-tokio, postgres, migrate, macros, chrono, 
 json, rust_decimal; no TLS), tokio 1, chrono 0.4, uuid 1, rust_decimal 1, serde_json 1;
 all transitive versions fixed by the committed `Cargo.lock`. Rust toolchain used for
 validation: cargo 1.97.0. Validated against PostgreSQL 18.6.
+
+## Against PGArbor
+
+`bash scripts/app-fixtures.sh sqlx` (from the repository root) starts `pgarbor serve` on a fresh file, runs this
+fixture against its `postgres` database, and prints the `FIXTURE_RESULT` line.

@@ -84,6 +84,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) dirty: bool,
     pub(crate) base_version: CatalogVersion,
     pub(crate) changed: bool,
+    /// A role, membership, database or one of their comments changed.
+    pub(crate) changed_shared: bool,
     pub(crate) outcome: DdlOutcome,
 }
 
@@ -101,6 +103,7 @@ impl<'a> CatalogTxn<'a> {
             dirty: false,
             base_version: cur,
             changed: false,
+            changed_shared: false,
             outcome: DdlOutcome::default(),
         })
     }
@@ -155,6 +158,8 @@ impl<'a> CatalogTxn<'a> {
     /// Insert or replace an object (write-through).
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
         persist::put_object(&mut *self.store, &obj)?;
+        let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
+        self.changed_shared |= shared;
         self.data.insert(obj);
         self.dirty = true;
         self.changed = true;
@@ -167,6 +172,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
         persist::delete_object(&mut *self.store, kind, oid)?;
+        self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(kind, oid));
         self.dirty = true;
         self.changed = true;
         Ok(())
@@ -184,6 +190,7 @@ impl<'a> CatalogTxn<'a> {
                 self.data.descriptions.remove(&key);
             }
         }
+        self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::description_key(&key));
         self.dirty = true;
         self.changed = true;
         Ok(())
@@ -304,7 +311,10 @@ impl<'a> CatalogTxn<'a> {
 
     /// Finish the statement (module docs, step 5).
     pub fn finish_statement(self, stamp: u64) -> Result<DdlResult> {
-        let CatalogTxn { store, data, outcome, changed, base_version, .. } = self;
+        let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
+        if changed_shared {
+            persist::bump_shared_version(&mut *store, stamp)?;
+        }
         let version = if changed { persist::bump_version(&mut *store, stamp)? } else { base_version };
         let snapshot = CatalogSnapshot::build(version, data)?;
         Ok(DdlResult { outcome, version, snapshot, changed })
