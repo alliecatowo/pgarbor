@@ -115,6 +115,9 @@ pub struct RawStatement {
     /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
     /// for every other statement.
     pub schema_elements: Vec<RawStatement>,
+    /// The `EXECUTE` of a `CREATE TABLE ... AS EXECUTE`; `parsed` then holds the CREATE TABLE over a
+    /// placeholder query, which only the session can replace (it owns the prepared statements).
+    pub ctas_execute: Option<Box<Statement>>,
     /// Byte range of `text` inside `source.text()`.
     pub byte_start: usize,
     pub byte_end: usize,
@@ -128,6 +131,34 @@ pub struct RawStatement {
 }
 
 impl RawStatement {
+    /// For `CREATE TABLE ... AS EXECUTE`: the `EXECUTE`, the CREATE TABLE over its placeholder query,
+    /// and whether that CREATE TABLE names its columns. `None` for every other statement.
+    pub fn ctas_execute_parts(&self) -> Option<(RawStatement, RawStatement, bool)> {
+        let execute = self.ctas_execute.as_deref()?;
+        let mut create = self.clone();
+        create.ctas_execute = None;
+        let mut call = create.clone();
+        call.parsed = Parsed::Ast(Box::new(execute.clone()));
+        let named = matches!(create.as_ast(), Some(Statement::CreateTable(ct)) if !ct.columns.is_empty());
+        Some((call, create, named))
+    }
+
+    /// This CREATE TABLE AS over the query of `prepared` (a query, or the SQL `PREPARE` of one).
+    pub fn with_query_of(mut self, prepared: &RawStatement) -> Option<RawStatement> {
+        let query = match prepared.as_ast()? {
+            Statement::Query(query) => query.clone(),
+            Statement::Prepare { statement, .. } => match statement.as_ref() {
+                Statement::Query(query) => query.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Parsed::Ast(ast) = &mut self.parsed else { return None };
+        let Statement::CreateTable(create) = ast.as_mut() else { return None };
+        create.query = Some(query);
+        Some(self)
+    }
+
     /// The sqlparser DROP AST cannot represent CONCURRENTLY. Recover the modifier
     /// from this statement alone for the pre-bind transaction check.
     pub fn drops_index_concurrently(&self) -> Result<bool> {
@@ -313,6 +344,7 @@ fn stage_tokens(
             view_trailer: None,
             overriding: None,
             table_layout: None,
+            ctas_execute: None,
             schema_elements: Vec::new(),
             text: src.slice(byte_start, byte_end).to_string(),
             byte_start,
@@ -349,6 +381,14 @@ fn stage_tokens(
     let mut view_trailer = None;
     let mut overriding = None;
     let mut table_layout = None;
+    let mut ctas_execute = None;
+    let toks = match parser_extra::split_ctas_execute(&toks) {
+        Some((create, execute)) => {
+            ctas_execute = Some(Box::new(parse_ast_chunk(&execute, src)?));
+            create
+        }
+        None => toks,
+    };
     let parsed = if parser_extra::routine::is_create_routine(&toks) {
         Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
     } else if parser_extra::routine::is_alter_routine(&toks) {
@@ -416,6 +456,7 @@ fn stage_tokens(
         view_trailer,
         overriding,
         table_layout,
+        ctas_execute,
         schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
@@ -481,6 +522,7 @@ pub(crate) struct Staged {
     view_trailer: Option<ViewTrailer>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
     table_layout: Option<TableLayout>,
+    ctas_execute: Option<Box<Statement>>,
     schema_elements: Vec<Staged>,
     pub(crate) text: String,
     pub(crate) byte_start: usize,
@@ -499,6 +541,7 @@ impl Staged {
             view_trailer: self.view_trailer,
             overriding: self.overriding,
             table_layout: self.table_layout,
+            ctas_execute: self.ctas_execute,
             schema_elements: self
                 .schema_elements
                 .into_iter()

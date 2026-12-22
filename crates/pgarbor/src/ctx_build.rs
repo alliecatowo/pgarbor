@@ -280,6 +280,15 @@ impl Session {
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
             let read_only = txn.is_read_only();
+            if read_only {
+                if let Some(temp) = env.existing_temp_namespace() {
+                    let snap = env.snapshot();
+                    let relations = snap.user_relations().filter(|r| r.namespace == temp);
+                    txn.set_temp_relations(relations.flat_map(|r| {
+                        std::iter::once(r.oid).chain(snap.indexes_of(r.oid).into_iter().map(|i| i.oid))
+                    }));
+                }
+            }
             let mut kv = txn.kv(command);
             kv.set_no_key_update(false);
 

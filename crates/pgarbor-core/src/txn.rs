@@ -55,7 +55,7 @@ use crate::types::{
 };
 use pgarbor_common::{BranchId, CommitSeq, KvIter, KvRead, Oid, RelId, Result, TxnId};
 use pgarbor_storage::TreeSnapshot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -114,6 +114,8 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// Temporary relations (tables, indexes, sequences) a read-only transaction may still write.
+    temp_relations: HashSet<Oid>,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -173,6 +175,7 @@ impl Txn {
             kind: opts.kind,
             isolation: opts.isolation,
             read_only,
+            temp_relations: HashSet::new(),
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -278,6 +281,15 @@ impl Txn {
             TxnState::Failed => Err(error::in_failed_transaction()),
             _ => Ok(()),
         }
+    }
+    /// Name the session's temporary relations. PostgreSQL lets a read-only transaction change their
+    /// contents (not their definitions), so writes to their data are exempt from 25006.
+    pub fn set_temp_relations(&mut self, relations: impl IntoIterator<Item = Oid>) {
+        self.temp_relations = relations.into_iter().collect();
+    }
+    /// Whether `relid` was named by [`Txn::set_temp_relations`].
+    pub fn is_temp_relation(&self, relid: Oid) -> bool {
+        self.temp_relations.contains(&relid)
     }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {
