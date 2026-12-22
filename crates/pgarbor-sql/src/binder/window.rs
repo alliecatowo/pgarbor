@@ -259,6 +259,13 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
     Ok(())
 }
 
+/// The frame rules of the grammar for an `OVER (...)`, which hold ahead of any analysis error.
+pub fn check_inline_frame(b: &Binder, over: &WindowType, call: Span) -> Result<()> {
+    let WindowType::WindowSpec(spec) = over else { return Ok(()) };
+    let Some(f) = spec.window_frame.as_ref() else { return Ok(()) };
+    check_frame_shape(&f.start_bound, f.end_bound.as_ref()).map_err(|e| frame_err(b, SpecSite::Over(call), e))
+}
+
 /// Bind one `OVER` specification; returns its index in `QueryScope::windows`.
 ///
 /// `OVER w` returns the index of the named definition. An inline `OVER (...)` is merged and
