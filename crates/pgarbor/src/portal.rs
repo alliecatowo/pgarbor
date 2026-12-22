@@ -140,6 +140,14 @@ fn status_for(tag: &str) -> PortalStatus {
     }
 }
 
+/// The command tag of a run that returns no rows: a trailing row count becomes 0.
+fn no_rows_tag(tag: &str) -> String {
+    match tag.rsplit_once(' ') {
+        Some((command, count)) if count.parse::<u64>().is_ok() => format!("{command} 0"),
+        _ => tag.to_string(),
+    }
+}
+
 /// Command name used in 25006 read-only errors for a streamed plan (`PG CommandCounterIncrement` style
 /// names as the executor prints them).
 fn plan_command(kind: PlanKind) -> &'static str {
@@ -409,10 +417,18 @@ impl Session {
         let limit: Option<usize> = if max_rows == 0 { None } else { Some(max_rows as usize) };
         let notices: Vec<PgError> = std::mem::take(&mut self.pending_notices);
         match state {
-            PortalState::Done { tag } => Ok((
-                PortalState::Done { tag: tag.clone() },
-                portal_output(Vec::new(), status_for(&tag), notices, Vec::new()),
-            )),
+            // PG `PortalRun`: only a portal that returns rows can be run again, finding none left;
+            // any other finished command is done for good (an empty query answers as before).
+            PortalState::Done { tag } => {
+                if portal.columns.is_none() && !tag.is_empty() {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("portal \"{}\" cannot be run", portal.name),
+                    ));
+                }
+                let output = portal_output(Vec::new(), status_for(&no_rows_tag(&tag)), notices, Vec::new());
+                Ok((PortalState::Done { tag }, output))
+            }
             PortalState::Buffered { rows, tag } => self.serve_buffered(portal, rows, tag, limit, notices, Vec::new()),
             PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {

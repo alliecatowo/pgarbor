@@ -58,7 +58,8 @@
 //!   no warning in `ImplicitBlock`/`InBlock`. Tag `SET`.
 //! * `SET SESSION CHARACTERISTICS AS TRANSACTION modes`: updates `default_transaction_isolation`,
 //!   `default_transaction_read_only`, `default_transaction_deferrable` (session scope). Tag `SET`.
-//! `SET LOCAL` warns (25P01) only in state `Started`. `LOCK`/`SAVEPOINT` use `require_transaction_block`,
+//! `SET LOCAL` warns (25P01) only in state `Started`. `LOCK`/`DECLARE` use `require_transaction_block`,
+//! the savepoint commands `require_explicit_block`,
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
@@ -464,7 +465,7 @@ impl Session {
 
     /// `SAVEPOINT name` (module docs).
     fn savepoint_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_transaction_block("SAVEPOINT")?;
+        self.require_explicit_block("SAVEPOINT")?;
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
         self.deferred.savepoint(name);
@@ -475,7 +476,7 @@ impl Session {
 
     /// `RELEASE [SAVEPOINT] name` (module docs).
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_transaction_block("RELEASE SAVEPOINT")?;
+        self.require_explicit_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
         self.portals.unwind_cursors(name, false);
         self.deferred.release_savepoint(name);
@@ -486,7 +487,7 @@ impl Session {
 
     /// `ROLLBACK TO [SAVEPOINT] name` (module docs). A failed block becomes `InBlock` again.
     fn rollback_to_statement(&mut self, name: &str) -> Result<StatementResult> {
-        self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
+        self.require_explicit_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.portals.unwind_cursors(name, true);
@@ -629,17 +630,26 @@ impl Session {
         }
     }
 
-    /// 25P01 `{what} can only be used in transaction blocks` unless the state is `InBlock`/`Failed`
-    /// (PG `RequireTransactionBlock`: LOCK TABLE, SAVEPOINT, DECLARE, ...). `ImplicitBlock` counts as NOT
-    /// a block here (oracle: `lock table t; select 1` in one Query string fails).
+    /// 25P01 `{what} can only be used in transaction blocks` when the statement has a transaction of
+    /// its own (PG `RequireTransactionBlock`: LOCK TABLE, DECLARE). `ImplicitBlock` counts as a block:
+    /// the statements of one Query string, and of a pipeline after its first, share a transaction.
     pub(crate) fn require_transaction_block(&self, what: &str) -> Result<()> {
         match self.block {
-            BlockState::InBlock | BlockState::Failed => Ok(()),
-            _ => Err(PgError::new(
-                SqlState::NO_ACTIVE_SQL_TRANSACTION,
-                format!("{what} can only be used in transaction blocks"),
-            )),
+            BlockState::ImplicitBlock | BlockState::InBlock | BlockState::Failed => Ok(()),
+            BlockState::Idle | BlockState::Started => Err(Self::no_transaction_block(what)),
         }
+    }
+
+    /// The savepoint commands also refuse `ImplicitBlock` (PG `DefineSavepoint` and its siblings).
+    pub(crate) fn require_explicit_block(&self, what: &str) -> Result<()> {
+        match self.block {
+            BlockState::InBlock | BlockState::Failed => Ok(()),
+            _ => Err(Self::no_transaction_block(what)),
+        }
+    }
+
+    fn no_transaction_block(what: &str) -> PgError {
+        PgError::new(SqlState::NO_ACTIVE_SQL_TRANSACTION, format!("{what} can only be used in transaction blocks"))
     }
 
     /// WARNING 25P01 `{what} can only be used in transaction blocks` for a statement whose effect ends
@@ -717,7 +727,8 @@ mod tests {
         assert!(s.require_transaction_block("SAVEPOINT").is_err());
         assert!(s.prevent_in_transaction_block("VACUUM").is_ok());
         s.block = BlockState::ImplicitBlock;
-        assert!(s.require_transaction_block("LOCK TABLE").is_err());
+        assert!(s.require_transaction_block("LOCK TABLE").is_ok());
+        assert!(s.require_explicit_block("SAVEPOINT").is_err());
         assert_eq!(s.prevent_in_transaction_block("VACUUM").err().map(|e| e.sqlstate.code().to_string()).as_deref(), Some("25001"));
         s.block = BlockState::InBlock;
         assert!(s.require_transaction_block("SAVEPOINT").is_ok());

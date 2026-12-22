@@ -86,6 +86,11 @@ const BUILTIN_PROC_ACL: &[(Oid, &[Oid])] = &[
     (6400, WITH_MONITOR),
 ];
 
+/// The builtin routines whose `proacl` is not NULL.
+pub fn builtin_proc_acl_oids() -> impl Iterator<Item = Oid> {
+    BUILTIN_PROC_ACL.iter().map(|(oid, _)| *oid)
+}
+
 /// The non-default ACL of a builtin routine; `None` means NULL `proacl`.
 pub fn builtin_proc_acl(oid: Oid) -> Option<Acl> {
     let (_, grantees) = BUILTIN_PROC_ACL.iter().find(|(o, _)| *o == oid)?;

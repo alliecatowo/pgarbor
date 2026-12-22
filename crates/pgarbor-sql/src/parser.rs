@@ -2643,6 +2643,133 @@ fn routine_grant_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Stands for the empty signature `f()` of a GRANT or REVOKE, which sqlparser's list of argument types
+/// cannot tell from a name written without one.
+pub const NO_ARGUMENTS_TYPE: &str = "pgarbor no arguments";
+
+/// `GRANT | REVOKE ... ON FUNCTION | PROCEDURE | ROUTINE f([argmode] [argname] type, ...)`: only the
+/// types of the input arguments identify a routine (gram.y `function_with_argtypes`), and sqlparser
+/// reads nothing but types, so modes, names and OUT arguments are removed.
+fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return toks.to_vec();
+    }
+    let Some(on) = (1..sig.len()).find(|&k| {
+        word(k).as_deref() == Some("ON") && matches!(word(k + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE"))
+    }) else {
+        return toks.to_vec();
+    };
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0;
+    let mut k = on + 2;
+    while k < sig.len() && !matches!(word(k).as_deref(), Some("TO" | "FROM")) {
+        if toks[sig[k]].token != Token::LParen {
+            k += 1;
+            continue;
+        }
+        let Some(close) = closing_paren(toks, sig[k]) else { break };
+        out.extend_from_slice(&toks[copied..=sig[k]]);
+        let mut kept = 0;
+        let mut depth = 0usize;
+        let mut start = sig[k] + 1;
+        for i in sig[k] + 1..=close {
+            match toks[i].token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket if i < close => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if i < close && !(depth == 0 && toks[i].token == Token::Comma) {
+                continue;
+            }
+            if let Some(arg) = signature_type(&toks[start..i]) {
+                if kept > 0 {
+                    out.push(TokenWithSpan::new(Token::Comma, toks[start].span));
+                }
+                out.extend_from_slice(arg);
+                kept += 1;
+            }
+            start = i + 1;
+        }
+        if kept == 0 {
+            out.push(TokenWithSpan::new(Token::make_word(NO_ARGUMENTS_TYPE, Some('"')), toks[close].span));
+        }
+        copied = close;
+        k = sig.partition_point(|&i| i <= close);
+    }
+    out.extend_from_slice(&toks[copied..]);
+    out
+}
+
+/// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
+fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
+    fn skip_space(mut t: &[TokenWithSpan]) -> &[TokenWithSpan] {
+        while t.first().is_some_and(|t| matches!(t.token, Token::Whitespace(_))) {
+            t = &t[1..];
+        }
+        t
+    }
+    fn is_type(t: &[TokenWithSpan]) -> bool {
+        let dialect = PostgreSqlDialect {};
+        let mut parser = Parser::new(&dialect).with_tokens_with_locations(t.to_vec());
+        parser.parse_data_type().is_ok() && parser.peek_token().token == Token::EOF
+    }
+    let mut out = false;
+    let mut named = false;
+    loop {
+        arg = skip_space(arg);
+        let first = arg.first()?;
+        match bare_word(&first.token).as_deref() {
+            Some("OUT") => out = true,
+            Some("IN" | "INOUT" | "VARIADIC") => {}
+            // A second word that is not part of the type makes the first the argument's name.
+            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => named = true,
+            _ => break,
+        }
+        arg = &arg[1..];
+    }
+    (!out).then_some(arg)
+}
+
+/// Joins schema and name in the one identifier sqlparser allows after `CREATE DOMAIN ... COLLATE`.
+pub const COLLATION_QUALIFIER: char = '\u{1}';
+
+/// `CREATE DOMAIN d AS t COLLATE schema.name`: sqlparser takes a bare identifier there, so the two
+/// parts become one quoted identifier that the binder splits at [`COLLATION_QUALIFIER`].
+fn qualified_domain_collation(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("CREATE") || word(1).as_deref() != Some("DOMAIN") {
+        return toks.to_vec();
+    }
+    let part = |k: usize| match &toks[sig[k]].token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        Token::Word(w) => Some(w.value.clone()),
+        _ => None,
+    };
+    let mut depth = 0usize;
+    for k in 2..sig.len().saturating_sub(3) {
+        match toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        // The domain's own COLLATE, not one inside a CHECK or DEFAULT expression.
+        if depth != 0 || word(k).as_deref() != Some("COLLATE") || toks[sig[k + 2]].token != Token::Period {
+            continue;
+        }
+        let (Some(schema), Some(name)) = (part(k + 1), part(k + 3)) else { continue };
+        let joined = format!("{schema}{COLLATION_QUALIFIER}{name}");
+        let span = Span::new(toks[sig[k + 1]].span.start, toks[sig[k + 3]].span.end);
+        let mut out = toks[..sig[k + 1]].to_vec();
+        out.push(TokenWithSpan::new(Token::make_word(&joined, Some('"')), span));
+        out.extend_from_slice(&toks[sig[k + 3] + 1..]);
+        return out;
+    }
+    toks.to_vec()
+}
+
 /// The routine object keyword of a GRANT/REVOKE statement text: `"routine"` for `ON ROUTINE`,
 /// `"all routines"` for `ALL ROUTINES IN SCHEMA`, `None` for every other statement.
 pub fn grant_routine_text(text: &str) -> Option<&'static str> {
@@ -7462,6 +7589,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = substring_similar_args(&toks);
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
+    let toks = grant_signature_types(&toks);
     let toks = mark_variadic_args(&toks);
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
@@ -7472,6 +7600,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = alter_procedure_as_function(&toks);
     let toks = drop_routine_as_function(&toks);
     let toks = routine_grant_as_function(&toks);
+    let toks = qualified_domain_collation(&toks);
     let toks = maintain_privilege_marker(&toks);
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
