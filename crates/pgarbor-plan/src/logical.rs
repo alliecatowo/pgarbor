@@ -63,6 +63,8 @@ pub enum LogicalNode {
     Distinct(Box<LogicalDistinct>),
     SetOp(Box<LogicalSetOp>),
     LockRows(Box<LogicalLockRows>),
+    /// The root of a query that starts WITH queries when it starts.
+    Starts(Box<LogicalStarts>),
 }
 
 /// What a leaf scan reads.
@@ -252,6 +254,13 @@ pub struct LogicalSetOp {
 pub enum LogicalSetKind {
     UnionAll,
     Setop(SetOpCmd),
+}
+
+/// See [`crate::plan::PlanNode::starts`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalStarts {
+    pub input: LogicalPlan,
+    pub starts: Vec<crate::plan::CteStart>,
 }
 
 /// Row locking above a join tree (`FOR UPDATE`).

@@ -65,7 +65,7 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
+use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalStarts, Policy, ScanReads, ScanSource};
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
@@ -88,9 +88,7 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();
-    if has_with {
-        cte::register_ctes(st, &q.ctes)?;
-    }
+    let starts = if has_with { cte::register_ctes(st, &q.ctes)? } else { Vec::new() };
     let result = match &q.body {
         QueryBody::Select(sel) => build_select_block(st, sel, q),
         QueryBody::Values(bv) => build_values_block(st, bv, q),
@@ -99,7 +97,13 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     if has_with {
         cte::unregister_ctes(st);
     }
-    result
+    let plan = result?;
+    if starts.is_empty() {
+        return Ok(plan);
+    }
+    let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
+    let node = LogicalNode::Starts(Box::new(LogicalStarts { input: plan, starts }));
+    Ok(LogicalPlan { node, vars, out, rels, level })
 }
 
 /// Build the part of a SELECT block below ORDER BY/LIMIT (steps 1-6). Runs inside the query level

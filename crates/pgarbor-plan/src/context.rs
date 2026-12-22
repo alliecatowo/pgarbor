@@ -122,6 +122,8 @@ pub struct PlannerState<'a> {
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
+    /// Ids of those that a query starts ([`crate::plan::CteStart`]).
+    pub started_ctes: Vec<u32>,
     /// Bound CTE definitions of each enclosing query level (innermost last), for CteScan planning.
     pub cte_scopes: Vec<std::sync::Arc<CteScope>>,
     /// `cte_scopes` as it stood when each query level (index = level id) was entered. Sub-links and
@@ -167,6 +169,7 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             ctes: Vec::new(),
+            started_ctes: Vec::new(),
             wanted: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),

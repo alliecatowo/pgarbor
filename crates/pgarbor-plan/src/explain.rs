@@ -779,7 +779,10 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     let mut outer: Vec<Vec<String>> = Vec::new();
     ann(st, root, Pending::default(), &mut outer, &mut visited)?;
     for i in 0..st.ctes.len() {
-        ann_cte_body(st, i, &mut outer, &mut visited)?;
+        // A started one was done with the node that starts it.
+        if !st.started_ctes.contains(&(i as u32)) {
+            ann_cte_body(st, i, &mut outer, &mut visited)?;
+        }
     }
     for i in 0..n {
         if !visited.get(i).copied().unwrap_or(true) {
@@ -872,6 +875,10 @@ fn ann(
     visited: &mut [bool],
 ) -> Result<()> {
     let level = node.level;
+    for start in &node.starts {
+        let args = render_all(st, &start.args, Scope { level, qualify: true, outer: outer.as_slice() })?;
+        ann_cte_body(st, start.cte_id as usize, &mut vec![args], visited)?;
+    }
     for sp in owned_subplan_refs(node) {
         ann_owned_subplan(st, &sp, level, outer, visited)?;
     }

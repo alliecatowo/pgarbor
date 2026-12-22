@@ -198,12 +198,15 @@ pub struct PlanNode {
     /// node's expressions (`PlannerState::range_names[level]`). Needed by `explain::annotate_plan`, which
     /// runs after the whole tree is built. Reset to 0 by `setrefs`.
     pub level: u32,
+    /// WITH queries to start when this node starts: on the root of a query, those of its WITH list that read
+    /// columns of the queries around it.
+    pub starts: Vec<CteStart>,
 }
 
 impl PlanNode {
     /// Node with no properties/vars and default estimate.
     pub fn new(kind: NodeKind, out: Vec<OutCol>) -> PlanNode {
-        PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), vars: Vec::new(), ordering: Vec::new(), level: 0 }
+        PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), vars: Vec::new(), ordering: Vec::new(), level: 0, starts: Vec::new() }
     }
     /// Number of produced slots.
     pub fn width(&self) -> usize {
@@ -1252,6 +1255,20 @@ pub struct SubPlanDef {
     /// Uncorrelated (`n_params == 0` and no `OuterRef`): execute once, cache the result (PG InitPlan).
     pub is_initplan: bool,
     pub volatility: Volatility,
+    /// Started WITH queries ([`CteStart`]) it reads: its cached result is good until one of them starts again.
+    pub reads: Vec<u32>,
+}
+
+/// A WITH query whose result depends on the queries around its WITH list (PG: a CTE sub-plan with an
+/// `extParam`). The root node of the query that owns the list starts it. It runs again whenever a parameter
+/// it reads has been set since, even to the same value, or a WITH query it reads has started again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteStart {
+    pub cte_id: u32,
+    /// Evaluated over no row when the node starts; the body reads them as `OuterRef{levels_up: 0, index}`.
+    pub args: Vec<BoundExpr>,
+    /// Other started WITH queries the body reads.
+    pub reads: Vec<u32>,
 }
 
 /// CTE body.
@@ -1273,6 +1290,22 @@ pub enum CteBodyPlan {
     /// Data-modifying CTE (`INSERT/UPDATE/DELETE ... RETURNING`): executed exactly once, EAGERLY at
     /// statement start (even if unreferenced); its RETURNING rows are buffered for `CteScan`s.
     Modify(PlanNode),
+}
+
+impl CteBodyPlan {
+    pub fn roots(&self) -> Vec<&PlanNode> {
+        match self {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => vec![n],
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => vec![non_recursive, recursive],
+        }
+    }
+
+    pub fn roots_mut(&mut self) -> Vec<&mut PlanNode> {
+        match self {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => vec![n],
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => vec![non_recursive, recursive],
+        }
+    }
 }
 
 /// One CTE of the plan.

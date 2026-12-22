@@ -103,7 +103,8 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     let mut root = planner::plan_query_share(&mut *st, &subquery, fraction)?;
     let root_level = root.level;
     // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
-    let mut corr = correlate_body(&mut root, &|level| st.levels_below(level, root_level).unwrap_or(0))?;
+    let mut corr = Correlation::default();
+    correlate_body(&mut root, &|level| st.levels_below(level, root_level).unwrap_or(0), 1, &mut corr)?;
     // An aggregate this level evaluates for the sub-query is a result of its Aggregate node.
     for arg in &mut corr.args {
         let ExprKind::Column(c) = &arg.kind else { continue };
@@ -119,6 +120,7 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
     // Reserve the id after the body is planned: sub-plans created while planning the body come first.
     let id = st.subplans.len() as u32;
+    let reads = started_ctes(st, &[&root]);
     st.subplans.push(SubPlanDef {
         id,
         kind,
@@ -126,6 +128,7 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
         n_params,
         is_initplan,
         volatility: corr.volatility,
+        reads,
     });
     let sub = SubPlanRef { plan_id: id, kind, test, ops, eq_ops, args: corr.args, use_hash };
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
@@ -167,31 +170,82 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
 // ---------------------------------------------------------------------------------------------
 
 /// Result of rewriting the references of one sub-plan body.
-struct Correlation {
+pub(crate) struct Correlation {
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
-    args: Vec<BoundExpr>,
+    pub args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
     volatility: Volatility,
+    /// `(levels_up, rt_index, attnum)` of each value, seen from the root of the body.
+    keys: Vec<(u32, u32, i16)>,
+}
+
+impl Default for Correlation {
+    fn default() -> Correlation {
+        Correlation { args: Vec::new(), volatility: Volatility::Immutable, keys: Vec::new() }
+    }
+}
+
+/// The started WITH queries whose rows the trees `roots` read, themselves or in their sub-plans, except those
+/// that are started in there.
+pub(crate) fn started_ctes(st: &PlannerState, roots: &[&PlanNode]) -> Vec<u32> {
+    fn walk(st: &PlannerState, node: &PlanNode, reads: &mut Vec<u32>, started: &mut Vec<u32>) {
+        if let NodeKind::CteScan(scan) = &node.kind {
+            reads.push(scan.cte_id);
+        }
+        for start in &node.starts {
+            started.push(start.cte_id);
+            reads.extend(&start.reads);
+        }
+        let mut plans = Vec::new();
+        for e in crate::setrefs::node_exprs(node) {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    plans.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        for plan in plans.iter().filter_map(|id| st.subplans.get(*id as usize)) {
+            reads.extend(&plan.reads);
+        }
+        for child in node.children() {
+            walk(st, child, reads, started);
+        }
+    }
+    let (mut reads, mut started) = (Vec::new(), Vec::new());
+    if st.started_ctes.is_empty() {
+        return reads;
+    }
+    for root in roots {
+        walk(st, root, &mut reads, &mut started);
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    reads.retain(|id| st.started_ctes.contains(id) && !started.contains(id));
+    reads
 }
 
 /// Rewrite every outer `Column` of the sub-plan tree `root` into a parameter (module docs, step 2).
-/// `below` tells how many query levels a node's level is under the root's.
-fn correlate_body(root: &mut PlanNode, below: &dyn Fn(u32) -> u32) -> Result<Correlation> {
-    let mut keys: Vec<(u32, u32, i16)> = Vec::new();
-    let mut args: Vec<BoundExpr> = Vec::new();
-    let mut volatility = Volatility::Immutable;
+/// `below` tells how many query levels a node's level is under the root's, `owner` how many the level that
+/// evaluates the parameters is above it.
+pub(crate) fn correlate_body(
+    root: &mut PlanNode,
+    below: &dyn Fn(u32) -> u32,
+    owner: u32,
+    found: &mut Correlation,
+) -> Result<()> {
+    let Correlation { args, volatility, keys } = found;
     visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
         let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, &mut keys, &mut args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, owner, keys, args) })?;
         let v = rewritten.volatility();
-        if v > volatility {
-            volatility = v;
+        if v > *volatility {
+            *volatility = v;
         }
         *x = rewritten;
         Ok(())
-    })?;
-    Ok(Correlation { args, volatility })
+    })
 }
 
 /// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
@@ -201,6 +255,7 @@ fn correlate_column(
     n: BoundExpr,
     below: u32,
     loops: u32,
+    owner: u32,
     keys: &mut Vec<(u32, u32, i16)>,
     args: &mut Vec<BoundExpr>,
 ) -> Result<BoundExpr> {
@@ -217,7 +272,7 @@ fn correlate_column(
         Some(i) => i,
         None => {
             keys.push(key);
-            args.push(BoundExpr::column(key.0 - 1, c.rt_index, c.attnum, n.ty));
+            args.push(BoundExpr::column(key.0 - owner, c.rt_index, c.attnum, n.ty));
             keys.len() - 1
         }
     };
@@ -242,6 +297,9 @@ fn visit_node_exprs_mut(
     let own = &mut |e: &mut BoundExpr| f(e, level, loops);
     visit_kind_exprs_mut(&mut node.kind, own)?;
     visit_vec(&mut node.vars, own)?;
+    for start in &mut node.starts {
+        visit_vec(&mut start.args, own)?;
+    }
     for k in node.ordering.iter_mut() {
         own(&mut k.expr)?;
     }
