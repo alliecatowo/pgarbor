@@ -288,3 +288,21 @@ fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("p_ref_fkey_1"));
     execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1");
 }
+
+#[test]
+fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY);
+        CREATE TABLE p(a int REFERENCES r, b int) PARTITION BY LIST (b);
+        CREATE TABLE c1(a int, b int, CONSTRAINT own FOREIGN KEY (a) REFERENCES r) PARTITION BY LIST (b);
+        CREATE TABLE c11 PARTITION OF c1 FOR VALUES IN (1);
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1)");
+    let row = |name: &str, table: &str| vec![Datum::text(name), Datum::text(table)];
+    assert_eq!(
+        rows(s, "SELECT conname::text, conrelid::regclass::text FROM pg_constraint
+            WHERE contype = 'f' ORDER BY 2"),
+        vec![row("own", "c1"), row("own", "c11"), row("p_a_fkey", "p")]
+    );
+}
