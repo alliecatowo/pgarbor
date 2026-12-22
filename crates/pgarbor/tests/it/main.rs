@@ -89,6 +89,7 @@ mod sql_where_current_of;
 mod sql_typed_tables;
 mod sql_user_casts;
 mod column_size_compressed;
+mod deallocate_in_function;
 mod whole_row_star_operand;
 mod sql_variadic_any_contract;
 mod sql_variadic_contract;

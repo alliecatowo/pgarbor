@@ -272,6 +272,10 @@ pub trait EngineServices {
     fn prepare_statement(&self, _prepare: pgarbor_sql::ir::BoundPrepare) -> Result<()> {
         Err(PgError::unimplemented("EXE-06", "PREPARE inside a function"))
     }
+    /// `DEALLOCATE` run by a function; `None` is `ALL`. 26000 if no statement has the name.
+    fn deallocate_statement(&self, _name: Option<&str>) -> Result<()> {
+        Err(PgError::unimplemented("EXE-06", "DEALLOCATE inside a function"))
+    }
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0

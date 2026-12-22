@@ -222,7 +222,7 @@ impl EngineServices for SessionServices<'_> {
         self.prepared.plpgsql.borrow_mut().retain(|key, _| key.function != function);
     }
     fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
-        if let Some(ps) = self.prepared.get(name) {
+        if let Some(ps) = self.prepared.get(name).filter(|_| !self.prepared.dropped.borrow().contains(name)) {
             return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone() });
         }
         let queued = self.prepared.queued.borrow();
@@ -234,6 +234,25 @@ impl EngineServices for SessionServices<'_> {
             return Err(crate::prepared::duplicate_statement(&prepare.name));
         }
         self.prepared.queued.borrow_mut().push(prepare);
+        Ok(())
+    }
+    fn deallocate_statement(&self, name: Option<&str>) -> Result<()> {
+        let mut queued = self.prepared.queued.borrow_mut();
+        let mut dropped = self.prepared.dropped.borrow_mut();
+        match name {
+            None => {
+                queued.clear();
+                dropped.extend(self.prepared.names());
+            }
+            Some(name) => {
+                let before = queued.len();
+                queued.retain(|p| p.name != name);
+                let stored = self.prepared.get(name).is_some() && dropped.insert(name.to_string());
+                if queued.len() == before && !stored {
+                    return Err(crate::prepared::missing_statement(name));
+                }
+            }
+        }
         Ok(())
     }
     fn backend_pid(&self) -> i32 {
@@ -252,7 +271,8 @@ impl EngineServices for SessionServices<'_> {
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         let mut rows = Vec::new();
         // Named statements only: the unnamed statement is not listed by pg_prepared_statements.
-        for name in self.prepared.names() {
+        let dropped = self.prepared.dropped.borrow();
+        for name in self.prepared.names().into_iter().filter(|name| !dropped.contains(name)) {
             if let Some(ps) = self.prepared.get(&name) {
                 rows.push(prepared_row(ps));
             }
