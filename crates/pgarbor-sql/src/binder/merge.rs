@@ -310,9 +310,9 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
             let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { &cols };
             let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
             let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
-            for &attnum in &attnums {
+            for (attnum, pos) in used.iter().copied() {
                 let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None });
+                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None, pos });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();

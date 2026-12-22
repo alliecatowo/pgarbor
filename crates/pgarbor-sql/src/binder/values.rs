@@ -32,6 +32,8 @@ pub struct InsertTargetCol {
     pub attnum: i16,
     pub name: String,
     pub ty: TypeId,
+    /// Source position of the column name in the INSERT column list (`None` for an implicit list).
+    pub pos: Option<u32>,
     /// `Some` when the cell assigns into a part of the column (`INSERT (a[1]) ..`): it is coerced with
     /// the subscript/field wording (see `insert_target::coerce_indirect`). `ty` is then the part's type.
     pub indirect: Option<Indirect>,
@@ -172,7 +174,9 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
             return Err(diag::insert_too_many_expressions(pos));
         }
         if cells.len() < targets.len() {
-            return Err(diag::insert_too_many_columns(None));
+            // Position = first target column without an expression (PG `exprLocation` of the
+            // unmatched column in the INSERT column list).
+            return Err(diag::insert_too_many_columns(targets.get(cells.len()).and_then(|t| t.pos)));
         }
         let mut out: Vec<BoundExpr> = Vec::with_capacity(cells.len());
         for (cell, target) in cells.into_iter().zip(targets.iter()) {
@@ -232,8 +236,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None, pos: None },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None, pos: None },
         ]
     }
 
@@ -257,6 +261,7 @@ mod tests {
         let targets = int_text_targets();
         let err = bind("values (default)", Some(&targets[..])).err().expect("too few cells");
         assert_eq!(err.message, "INSERT has more target columns than expressions");
+        assert_eq!(err.position, Some(12));
     }
 
     #[test]
