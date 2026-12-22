@@ -113,6 +113,13 @@ mod tests {
     }
 
     #[test]
+    fn calls_are_found_outside_literals_and_comments() {
+        assert_eq!(called_names(r#"CHECK ((pg_catalog."nextval" /* a /* b */ ' */ ('s''(') > Random ()))"#),
+            ["check", "nextval", "random"]);
+        assert!(called_names("x <> E'\\' random(' -- random(").is_empty());
+    }
+
+    #[test]
     fn refusal_names_every_blocker_and_keeps_unsupported_exit() {
         let blockers = vec!["public.items_id_seq (sequence)".to_owned(), "public.item_view (view)".to_owned()];
         let err = refuse(&blockers);
@@ -200,6 +207,59 @@ fn sequence_position(s: &mut pgarbor::Session, sequence: &SequenceDef) -> CliRes
     let row=state.first().ok_or_else(||CliError::internal("missing sequence state"))?;
     let is_called=if required(row,1)?=="t" {"true"} else {"false"};
     Ok(format!("SELECT pg_catalog.setval({}, {}, {is_called});\n",quote_literal(&sequence.qualified)?,required(row,0)?))
+}
+
+/// The names that `sql` calls as functions: every word or quoted identifier before a `(`, outside
+/// string literals and comments. Keywords and type names are among them.
+fn called_names(sql: &str) -> Vec<String> {
+    let mut chars = sql.chars().peekable();
+    let (mut names, mut word) = (Vec::new(), None::<String>);
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                // A doubled quote reads as two adjacent literals.
+                let escapes = word.take().is_some_and(|w| w == "e");
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' if escapes => { chars.next(); }
+                        '\'' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '"' => {
+                let mut name = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '"' && chars.next_if_eq(&'"').is_none() { break; }
+                    name.push(c);
+                }
+                word = Some(name);
+            }
+            '-' if chars.next_if_eq(&'-').is_some() => { chars.find(|&c| c == '\n'); }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let (mut depth, mut last) = (1, ' ');
+                for c in chars.by_ref() {
+                    match (last, c) {
+                        ('*', '/') => { depth -= 1; last = ' '; }
+                        ('/', '*') => { depth += 1; last = ' '; }
+                        _ => last = c,
+                    }
+                    if depth == 0 { break; }
+                }
+            }
+            '(' => names.extend(word.take()),
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut name = c.to_ascii_lowercase().to_string();
+                while let Some(c) = chars.next_if(|&c| c.is_alphanumeric() || c == '_' || c == '$') {
+                    name.push(c.to_ascii_lowercase());
+                }
+                word = Some(name);
+            }
+            c if c.is_whitespace() => {}
+            _ => word = None,
+        }
+    }
+    names
 }
 
 // The supported inventory is deliberately checked before publishing any bytes. A database
@@ -316,6 +376,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             None=>blockers.push(format!("object oid {oid} (comment)")),
         }
     }
+    let volatile: std::collections::HashSet<String> = text_rows(s,"SELECT proname FROM pg_proc WHERE provolatile = 'v'")?
+        .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
     for (sql,what) in [
         ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
@@ -426,6 +488,15 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             let contype=required(&c,5)?;
             if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" || required(&c,6)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is deferrable, not enforced or not validated",quote_ident(required(&c,0)?)?));continue;}
             if contype=="n" {continue;}
+            // A reload checks the rows again, before sequences have their positions back, and a
+            // volatile function need not answer as it did when the row was accepted.
+            if contype=="c" && !args.schema_only {
+                if let Some(function)=called_names(required(&c,1)?).into_iter().find(|n|volatile.contains(n)) {
+                    if text_rows(s,&format!("SELECT 1 FROM ONLY {qualified} LIMIT 1"))?.len()==1 {
+                        blockers.push(format!("{qualified} (table): constraint {} calls volatile function {function}, so its rows may not reload",quote_ident(required(&c,0)?)?));continue;
+                    }
+                }
+            }
             let ddl=format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?);
             match contype {
                 "f"=>foreign_keys.push(ddl),
@@ -453,8 +524,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
     // Foreign keys go last so forward, self and mutual references find their target unique index.
     if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
-    // Positions are restored after everything else: validating a CHECK constraint may call
-    // nextval, which must neither move a restored sequence nor exhaust it first.
+    // Positions are restored after everything else, so that nothing moves a restored sequence.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     Ok((text,tables.len(),rows))
 }

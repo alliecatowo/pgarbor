@@ -261,19 +261,31 @@ fn dump_creates_tables_whole_so_generated_columns_can_read_later_columns() {
 }
 
 #[test]
-fn dump_restores_sequence_positions_after_constraint_validation() {
+fn dump_refuses_rows_under_a_volatile_check_without_publishing() {
     let c=Cli::new(); c.init();
     json_ok(c.sql("main", concat!(
-        "CREATE SEQUENCE s MAXVALUE 2;",
-        "CREATE TABLE t(x int CHECK (nextval('s') > 0));",
-        "INSERT INTO t VALUES (1),(2);"
+        "CREATE SEQUENCE s;",
+        "SELECT setval('s', 20);",
+        "CREATE TABLE t(x int CHECK (/* isn't */ pg_catalog . \"nextval\" ('s') > 10));",
+        "INSERT INTO t VALUES (1);"
     )));
     let dump=c.dir.path().join("check_sequence.sql");
+    for extra in [&[][..], &["--data-only"][..]] {
+        let mut args=vec!["dump",path(&c.db),"--output",path(&dump)];
+        args.extend(extra);
+        let out=c.run(&args);
+        let stderr=String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && stderr.contains("volatile function nextval"), "{stderr}");
+        assert!(!dump.exists());
+    }
+    // No row is checked again without data, and a volatile name in a literal calls nothing.
+    ok(c.run(&["dump",path(&c.db),"--schema-only","--output",path(&dump)]));
+    json_ok(c.sql("main", "DROP TABLE t; CREATE TABLE t(x text CHECK (x <> 'random()')); INSERT INTO t VALUES ('a')"));
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("restored.pga");
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
     let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
-    assert_eq!(rows("SELECT last_value,is_called FROM s"),json!([[2,true]]));
+    assert_eq!(rows("SELECT last_value,is_called FROM s"),json!([[21,true]]));
 }
 
 #[test]
