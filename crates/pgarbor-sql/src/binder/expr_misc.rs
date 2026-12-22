@@ -303,7 +303,12 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
             (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => {
                 let pos = b.pos(&**inner);
                 let name = b.ident(id);
-                (!super::scope::names_column(b, &name, pos)?).then_some((id, pos))
+                // A routine parameter or variable of that name is an ordinary value to select from.
+                let is_column = super::scope::names_column(b, &name, pos)?;
+                let is_variable = !super::scope::names_relation(b, &name, pos)?
+                    && super::plhook::resolve_with_hook(b.src, &[], &name, pos, || Ok(None))?
+                        .is_some_and(|v| v.ty.oid != oids::RECORD);
+                (!is_column && !is_variable).then_some((id, pos))
             }
             _ => None,
         },
@@ -377,15 +382,19 @@ fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
     if !b.expanding_views.is_empty() {
         return;
     }
-    let env: &dyn TypeEnv = b.env;
-    let base = registry::base_type(env, type_oid);
-    let Some(relid) = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID) else {
+    let Some(dep) = field_dependency(b.env, type_oid, field) else {
         return;
     };
-    let dep = ObjectAddress::column(relid, field);
     if !b.deps.contains(&dep) {
         b.deps.push(dep);
     }
+}
+
+/// The composite column that selecting field `field` of a `type_oid` value reads.
+pub(crate) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
+    let base = registry::base_type(env, type_oid);
+    let relid = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID)?;
+    Some(ObjectAddress::column(relid, field))
 }
 
 /// `(composite_expr).*` -> (field name, FieldSelect) pairs; used by `target`.

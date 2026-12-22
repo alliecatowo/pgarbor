@@ -16,6 +16,9 @@ Rules:
 
 * Superuser or owner of the current database, else 42501. A branch holds every database of the file,
   so a database owner can change other databases' data through reset and delete.
+* Roles are per branch, so the same role name must also be superuser or database owner in every
+  other branch the call changes (reset, delete, rename, snapshot) or copies from (create, reset
+  source), else 42501. `SessionControl::branch_admin` takes that role name for the check.
 * None can be rolled back: 25001 inside a transaction block (also a multi-statement query), 25006 in
   a read-only transaction. A statement that fails later keeps the changes already made.
 * 55006 to delete or reset the session's own branch, or one other sessions are connected to. There is

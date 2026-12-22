@@ -252,6 +252,10 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
         LogicalNode::Project(p) => {
             let mut node = plan_project(st, p)?;
             set_names(&mut node, lp)?;
+            // A presence marker is known upwards by its identity column, not by its constant.
+            if matches!(lp.vars.last().map(|v| &v.kind), Some(ExprKind::Column(c)) if c.attnum == -6) {
+                node.vars = lp.vars.clone();
+            }
             Ok(node)
         }
         LogicalNode::Sort(s) => {

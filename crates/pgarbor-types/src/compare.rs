@@ -35,6 +35,7 @@
 use crate::array::Array;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
+use crate::anon_record;
 use crate::enum_type;
 use crate::json::ops::compare_jsonb;
 use crate::json::Jsonb;
@@ -87,6 +88,8 @@ enum Kind {
     Range,
     /// Anonymous `record`: field types are inferred from the runtime values.
     Record,
+    /// Anonymous `record` whose field types are known from binding.
+    Row(Vec<Kind>),
     Unsupported(String),
 }
 
@@ -118,11 +121,20 @@ impl Kind {
             Kind::Oid => "Oid",
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
-            Kind::Composite(_) | Kind::Record => "Record",
+            Kind::Composite(_) | Kind::Record | Kind::Row(_) => "Record",
             Kind::Range => "Range",
             Kind::Unsupported(_) => "unsupported",
         }
     }
+}
+
+/// The kind of a value of type `ty`. A text datum does not say whether it is an enum label or a
+/// blank-padded string, so an anonymous record takes its field kinds from its registered shape.
+fn kind_of(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
+    Ok(match anon_record::comparable_field_types(env, ty) {
+        Some(fields) => Kind::Row(fields.iter().map(|f| kind_of(env, *f)).collect::<Result<_>>()?),
+        None => classify(env, ty.oid)?,
+    })
 }
 
 fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
@@ -476,8 +488,10 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             continue;
         }
         check_similar_columns(a, b, column)?;
-        let k = infer_kind(env, if a.is_null() { b } else { a })?;
-        let o = cmp_nullable(env, &k, a, b, eq)?;
+        let o = match kind {
+            Kind::Row(kinds) if kinds.len() == x.len() => cmp_nullable(env, &kinds[column], a, b, eq)?,
+            _ => cmp_nullable(env, &infer_kind(env, if a.is_null() { b } else { a })?, a, b, eq)?,
+        };
         if o != Ordering::Equal {
             return Ok(o);
         }
@@ -494,7 +508,7 @@ pub fn cmp_datums(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result
         (false, true) => return Ok(Ordering::Less),
         (false, false) => {}
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = kind_of(env, ty)?;
     cmp_kind(env, &kind, a, b, false)
 }
 
@@ -519,7 +533,7 @@ pub fn sql_eq(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result<Opt
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = kind_of(env, ty)?;
     Ok(Some(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal))
 }
 
@@ -531,7 +545,7 @@ pub fn not_distinct(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Resu
         (true, false) | (false, true) => return Ok(false),
         (false, false) => {}
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = kind_of(env, ty)?;
     Ok(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal)
 }
 
@@ -691,7 +705,13 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
                     hash_nullable(env, &k, v, state)?;
                 }
             }
-            Kind::Record => {
+            Kind::Row(kinds) if kinds.len() == vals.len() => {
+                state.write_usize(vals.len());
+                for (k, v) in kinds.iter().zip(vals) {
+                    hash_nullable(env, k, v, state)?;
+                }
+            }
+            Kind::Record | Kind::Row(_) => {
                 state.write_usize(vals.len());
                 for v in vals {
                     if v.is_null() {
@@ -735,7 +755,7 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
         state.write_u8(0);
         return Ok(());
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = kind_of(env, ty)?;
     state.write_u8(1);
     hash_kind(env, &kind, d, state)
 }
@@ -763,7 +783,7 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
 /// True if values of `ty` can be ordered (default btree opclass exists: false for json, xml, point...).
 // CONTRACT
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    let kind = classify(env, ty.oid)?;
+    let kind = kind_of(env, ty)?;
     kind_orderable(env, &kind)
 }
 
@@ -1027,6 +1047,14 @@ mod tests {
         let a = Datum::Jsonb(Jsonb::Null);
         let b = Datum::Jsonb(Jsonb::Bool(false));
         assert_eq!(cmp_datums(env(), TypeId::JSONB, &a, &b).unwrap(), Ordering::Less);
+    }
+
+    #[test]
+    fn anonymous_records_compare_by_their_shape() {
+        let env = crate::registry::builtin_env();
+        let ty = anon_record::record_type(env, [TypeId::of(oids::BPCHAR)]).unwrap();
+        let row = |s: &str| Datum::Record(vec![Datum::Text(s.into())]);
+        assert_eq!(cmp_datums(env, ty, &row("a "), &row("a")).unwrap(), Ordering::Equal);
     }
 
     #[test]

@@ -40,6 +40,9 @@ use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::{Datum, TypeId};
 
+/// The system column number of `tableoid`.
+const TABLEOID_ATTNUM: i16 = -6;
+
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;
 
@@ -171,6 +174,9 @@ pub struct TableDesc {
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
     pub virtual_not_null: Vec<(usize, BoundExpr)>,
+    /// STORED generated columns as (attnum, generation expression over the full row), in attnum
+    /// order, for rows the planner did not compute them for.
+    pub stored_generated: Vec<(i16, BoundExpr)>,
     /// FKs where this table is the referencing side.
     pub fks_out: Vec<FkDesc>,
     /// FKs where this table is the referenced side.
@@ -274,6 +280,17 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
+    let mut stored_generated: Vec<(i16, BoundExpr)> = Vec::new();
+    for c in &rel.columns {
+        if c.dropped || c.generated != Some(GeneratedKind::Stored) {
+            continue;
+        }
+        if let Some(d) = c.default.as_ref() {
+            let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
+            let g = resolve_own_tableoid(expand_virtual_columns(se, snap, oid, g)?, oid)?;
+            stored_generated.push((c.attnum, columns_to_input_refs(g)?));
+        }
+    }
     let fks_out = if partitioned { Vec::new() } else { outgoing_fks(snap, oid)? };
     let fks_in = incoming_fks(snap, oid)?;
     Ok(TableDesc {
@@ -285,6 +302,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         indexes,
         checks,
         virtual_not_null,
+        stored_generated,
         fks_out,
         fks_in,
     })
@@ -679,6 +697,18 @@ fn bind_stored_text_as(
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
         }
     }
+}
+
+/// `tableoid` in an expression over the rows of relation `oid` itself is that constant.
+fn resolve_own_tableoid(expr: BoundExpr, oid: Oid) -> Result<BoundExpr> {
+    expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+        match &node.kind {
+            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM => {
+                Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(oid)), node.ty))
+            }
+            _ => Ok(node),
+        }
+    })
 }
 
 /// Rewrite bind-time `Column{levels_up: 0, rt_index: 1, attnum}` into `InputRef(attnum - 1)` (uses

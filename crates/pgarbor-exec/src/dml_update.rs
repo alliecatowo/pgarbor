@@ -106,7 +106,7 @@ pub fn update_one(
     };
     let new_row = build_new_row(ex, td, target, spec, &old_row, eval_row)?;
     let updated = trigger_columns(spec)?;
-    let Some(new_row) = before_row_stored(ex, td, event, Some(&old_row), new_row, &updated, &spec.generated)? else {
+    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(&old_row), new_row, &updated)? else {
         return Ok(None);
     };
     let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
@@ -154,32 +154,6 @@ pub fn recompute_generated(ex: &mut Executor, generated: &[(i16, BoundExpr)], ro
     Ok(())
 }
 
-/// BEFORE ROW triggers for a row whose stored generated columns `generated` the caller computes. PG
-/// hands the triggers a NEW row whose stored generated columns are NULL, then computes them again from
-/// the row the triggers return, so a value a trigger assigns to one of them never survives.
-pub(crate) fn before_row_stored(
-    ex: &mut Executor,
-    td: &TableDesc,
-    event: pgarbor_catalog::model::object::TriggerEvent,
-    old: Option<&[Datum]>,
-    mut row: Vec<Datum>,
-    updated: &[i16],
-    generated: &[(i16, BoundExpr)],
-) -> Result<Option<Vec<Datum>>> {
-    if generated.is_empty() || !crate::triggers::has_row_before(ex.cx, td.oid, event) {
-        return crate::triggers::before_row(ex.cx, td, event, old, row, updated);
-    }
-    for (attnum, _) in generated.iter() {
-        let idx = slot(*attnum, row.len())?;
-        row[idx] = Datum::Null;
-    }
-    let Some(mut row) = crate::triggers::before_row(ex.cx, td, event, old, row, updated)? else {
-        return Ok(None);
-    };
-    recompute_generated(ex, generated, &mut row)?;
-    Ok(Some(row))
-}
-
 /// Low-level in-place update used by ON CONFLICT DO UPDATE and foreign-key actions (`None`: a BEFORE
 /// trigger skipped the row) (module
 /// docs step 4). `modified_cols`: assigned attnums when known (index maintenance hint).
@@ -200,8 +174,15 @@ pub fn apply_update(
     let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, updated)? else {
         return Ok(None);
     };
+    let mut new_row = new_row;
+    // A foreign-key action changes columns that generated ones may be computed from.
+    if !has_trigger {
+        crate::triggers::recompute_stored(ex.cx, td, &mut new_row)?;
+    }
+    let generated = td.cols.iter().filter(|c| c.generated.is_some()).map(|c| c.attnum);
+    let with_generated: Option<Vec<i16>> = modified_cols.map(|cols| cols.iter().copied().chain(generated).collect());
     // A trigger may have changed any column.
-    let hint = if has_trigger { None } else { modified_cols };
+    let hint = if has_trigger { None } else { with_generated.as_deref() };
     store_update(ex, td, rowid, old_row, new_row, hint, updated).map(Some)
 }
 

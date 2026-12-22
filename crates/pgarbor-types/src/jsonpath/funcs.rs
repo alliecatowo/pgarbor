@@ -1,6 +1,6 @@
 //! `jsonb_path_*` functions, the `@?` / `@@` operator functions and binary I/O of `jsonpath`.
 use super::datetime::Zone;
-use super::exec::{execute, Found, Item, Vars};
+use super::exec::{execute, execute_exists, Found, Item, Vars};
 use super::parse;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
@@ -32,7 +32,7 @@ pub fn send(d: &Datum) -> Result<Vec<u8>> {
 }
 
 /// Evaluate with the arguments `(target, path [, vars, silent])` and hand the result to `use_it`.
-fn run<T>(args: &[Datum], ctx: &FuncCtx, use_tz: bool, silent: bool, use_it: impl FnOnce(bool, Found) -> Result<T>) -> Result<T> {
+fn run<T>(args: &[Datum], ctx: &FuncCtx, use_tz: bool, silent: bool, exists_only: bool, use_it: impl FnOnce(bool, Found) -> Result<T>) -> Result<T> {
     let jsonb = |i: usize| match args.get(i) {
         Some(Datum::Jsonb(j)) => Ok(j),
         other => Err(type_mismatch("jsonb", other.unwrap_or(&Datum::Null))),
@@ -44,7 +44,8 @@ fn run<T>(args: &[Datum], ctx: &FuncCtx, use_tz: bool, silent: bool, use_it: imp
     };
     let vars = if args.len() > 2 { Vars::from_object(jsonb(2)?)? } else { Vars::default() };
     let zone = Zone { io: ctx.io, use_tz };
-    let found = execute(&path, Item::Json(Cow::Borrowed(target)), &vars, zone, silent)?;
+    let evaluate = if exists_only { execute_exists } else { execute };
+    let found = evaluate(&path, Item::Json(Cow::Borrowed(target)), &vars, zone, silent)?;
     use_it(path.strict, found)
 }
 
@@ -53,8 +54,8 @@ fn silent_arg(args: &[Datum]) -> bool {
 }
 
 fn exists(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datum> {
-    run(args, ctx, tz, silent, |strict, found| {
-        // Lax mode stops at the first item, so a later error does not count.
+    run(args, ctx, tz, silent, true, |strict, found| {
+        // Strict mode reads the whole sequence, so an error after an item still counts.
         Ok(if found.suppressed && (strict || found.items.is_empty()) {
             Datum::Null
         } else {
@@ -64,7 +65,7 @@ fn exists(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datum
 }
 
 fn matches(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datum> {
-    run(args, ctx, tz, silent, |_, found| {
+    run(args, ctx, tz, silent, false, |_, found| {
         if !found.suppressed {
             if let [Item::Json(j)] = found.items.as_slice() {
                 match j.as_ref() {
@@ -82,7 +83,7 @@ fn matches(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datu
 }
 
 fn items(args: &[Datum], ctx: &FuncCtx, tz: bool) -> Result<Vec<Jsonb>> {
-    run(args, ctx, tz, silent_arg(args), |_, found| found.items.iter().map(Item::to_jsonb).collect())
+    run(args, ctx, tz, silent_arg(args), false, |_, found| found.items.iter().map(Item::to_jsonb).collect())
 }
 
 fn query(args: &[Datum], ctx: &FuncCtx, tz: bool) -> Result<SetIter> {

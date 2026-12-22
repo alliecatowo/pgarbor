@@ -126,6 +126,16 @@ fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
+/// Whether `name (...)` closed at `end` declares a CTE and its columns: `AS (` or `AS [NOT]
+/// MATERIALIZED` follows, which no expression can be followed by.
+fn names_cte(toks: &[TokenWithSpan], end: usize) -> bool {
+    let next = |k: usize| toks.get(end + k);
+    next(1).and_then(word).as_deref() == Some("AS")
+        && next(2).is_some_and(|t| {
+            matches!(t.token, Token::LParen) || matches!(word(t).as_deref(), Some("MATERIALIZED" | "NOT"))
+        })
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut out = Vec::new();
     let mut c = Cursor { toks, at: 0 };
@@ -241,8 +251,11 @@ impl Rewriter<'_> {
                 }
             }
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
-            let call = !qualified && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
-            if let (true, Some(name), Some(end)) = (call, w.as_deref(), close_of(toks, i + 1)) {
+            // `AS name(...)` is an alias, not a call.
+            let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
+            let call = !qualified && !alias && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            let end = if call { close_of(toks, i + 1).filter(|&end| !names_cte(toks, end)) } else { None };
+            if let (Some(name), Some(end)) = (w.as_deref(), end) {
                 let inner = &toks[i + 2..end];
                 let replaced = match name {
                     "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {
@@ -264,7 +277,8 @@ impl Rewriter<'_> {
                     "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
                         let inner = self.expand(inner)?;
                         let mut call = vec![t.clone(), toks[i + 1].clone()];
-                        call.extend(format_as_cast(&inner));
+                        let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
+                        call.extend(format_as_cast(&inner, object));
                         call.push(toks[end].clone());
                         Some(call)
                     }
@@ -596,6 +610,9 @@ impl Rewriter<'_> {
         if list.is_empty() {
             return Err(self.near(c, name));
         }
+        if matches!(body.last().map(|t| &t.token), Some(Token::Comma)) {
+            return Err(self.near(&Cursor { toks: c.toks, at: end }, name));
+        }
         Ok(Jsonb::Array(list))
     }
 
@@ -610,6 +627,15 @@ impl Rewriter<'_> {
         array.push(synth(Token::RParen, name));
         let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
         pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
+        // Rows that are arrays or composites cannot be collected into one SQL array, so the
+        // binder aggregates those directly.
+        let mut agg = vec![synth(Token::LParen, name), keyword("SELECT", name), keyword("json_agg_strict", name)];
+        agg.extend([synth(Token::LParen, name), keyword("q", name), synth(Token::Period, name), keyword("a", name)]);
+        agg.extend([synth(Token::RParen, name), keyword("FROM", name), synth(Token::LParen, name)]);
+        agg.extend_from_slice(query);
+        agg.extend([synth(Token::RParen, name), keyword("AS", name), keyword("q", name)]);
+        agg.extend([synth(Token::LParen, name), keyword("a", name), synth(Token::RParen, name), synth(Token::RParen, name)]);
+        pairs.push(("agg", self.expr_arg(&mut args, &agg, name)?));
         if c.eat("RETURNING") {
             let ty = c.until(|c| c.is(0, "FORMAT") && c.is(1, "JSON"));
             pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
@@ -647,22 +673,41 @@ impl Rewriter<'_> {
     }
 }
 
-/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `value::json`.
-fn format_as_cast(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(toks.len());
+/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `CAST(value AS json)`, where
+/// `value` is the whole argument. `object` says that `:` and `VALUE` separate a key from its value.
+fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut c = Cursor { toks, at: 0 };
+    let mut depth = 0usize;
+    // Where the current argument starts in `out`.
+    let mut start = 0;
     while let Some(t) = toks.get(c.at) {
         // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
         let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
-        if eat_format(&mut c) {
+        if depth == 0 && eat_format(&mut c) {
             if !after_returning {
-                out.push(synth(Token::DoubleColon, t));
-                out.push(keyword("JSON", t));
+                let value = out.split_off(start);
+                out.extend([keyword("CAST", t), synth(Token::LParen, t)]);
+                out.extend(value);
+                out.extend([keyword("AS", t), keyword("JSON", t), synth(Token::RParen, t)]);
             }
             continue;
         }
+        let value_keyword = object
+            && out.len() > start
+            && word(t).as_deref() == Some("VALUE")
+            && !matches!(toks[c.at - 1].token, Token::Period)
+            && !c.is(1, "FORMAT");
         out.push(t.clone());
         c.at += 1;
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => start = out.len(),
+            Token::Colon if depth == 0 && object => start = out.len(),
+            _ if depth == 0 && value_keyword => start = out.len(),
+            _ => {}
+        }
     }
     out
 }

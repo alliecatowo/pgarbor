@@ -182,7 +182,7 @@ impl CatalogTxn<'_> {
         self.put_ext(ExtObject::EventTrigger(trigger))
     }
 
-    fn set_event_trigger_owner(&mut self, trigger: &mut EventTrigger, owner: Oid) -> Result<()> {
+    pub(super) fn set_event_trigger_owner(&mut self, trigger: &mut EventTrigger, owner: Oid) -> Result<()> {
         if trigger.owner != owner && !self.is_superuser(owner)? {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,

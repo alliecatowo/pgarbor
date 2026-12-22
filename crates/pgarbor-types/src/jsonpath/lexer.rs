@@ -1,4 +1,5 @@
 //! jsonpath tokens (PG `jsonpath_scan.l`).
+use crate::numeric::io::{format_numeric, parse_numeric};
 use pgarbor_common::{PgError, Result, SqlState};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,10 +184,12 @@ impl<'a> Cursor<'a> {
             self.bump();
             self.bump();
             if self.digits(radix, &mut out) {
-                let v = u128::from_str_radix(&out, radix).map_err(|_| {
-                    PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format")
-                })?;
-                out = v.to_string();
+                let prefix = match radix {
+                    16 => "0x",
+                    8 => "0o",
+                    _ => "0b",
+                };
+                out = format_numeric(&parse_numeric(&format!("{prefix}{out}"))?)?;
                 return self.no_junk(start, out);
             }
             return self.junk(start);

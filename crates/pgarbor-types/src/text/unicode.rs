@@ -82,13 +82,27 @@ fn fold(c: char) -> char {
     }
 }
 
-pub(super) fn casefold(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(text(args, 0)?.chars().map(fold).collect()))
+pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Text(fold_str(text(args, 0)?, ctx.collation)))
+}
+
+fn fold_str(s: &str, collation: u32) -> String {
+    if super::funcs::ascii_ctype(collation) {
+        s.to_ascii_lowercase()
+    } else {
+        s.chars().map(fold).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_collation_folds_ascii_only() {
+        assert_eq!(fold_str("\u{3a3}A\u{c9}", 950), "\u{3a3}a\u{c9}");
+        assert_eq!(fold_str("\u{3a3}A", 0), "\u{3c3}a");
+    }
 
     #[test]
     fn normalizes_around_unassigned_code_points() {

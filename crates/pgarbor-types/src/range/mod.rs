@@ -219,6 +219,12 @@ pub fn range_of_multirange(env: &dyn TypeEnv, multirange: Oid) -> Result<Oid> {
 }
 
 /// Subtype of a range type or a domain over one; `None` for other types.
+pub fn range_subtype_of(env: &dyn TypeEnv, oid: Oid) -> Option<Oid> {
+    let range = range_of_multirange(env, oid).unwrap_or(oid);
+    env.range_info(range).map(|r| r.subtype)
+}
+
+/// The subtype of a range type or of a domain over one; None for every other type.
 pub fn range_subtype(env: &dyn TypeEnv, oid: Oid) -> Option<Oid> {
     env.range_info(registry::base_type(env, oid)).map(|r| r.subtype)
 }

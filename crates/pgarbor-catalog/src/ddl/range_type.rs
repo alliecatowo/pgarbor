@@ -243,7 +243,9 @@ impl<'a> CatalogTxn<'a> {
                 "subtype" => subtype = resolve_tn(&env, &def_typename(d)?.0)?,
                 "multirange_type_name" => {
                     let q = def_qname(d)?;
-                    multirange_name = Some((env.creation_namespace_for(q.schema.as_deref(), &q.name)?, q.name));
+                    let multi_ns = env.creation_namespace_for(q.schema.as_deref(), &q.name)?;
+                    self.require_schema_create(multi_ns)?;
+                    multirange_name = Some((multi_ns, q.name));
                 }
                 _ => {
                     def_qname(d)?;

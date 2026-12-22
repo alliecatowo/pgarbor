@@ -119,6 +119,21 @@ pub fn rollback_to(pid: i32, name: &str) {
     unwind(pid, name, true);
 }
 
+/// The level of a PL/pgSQL exception block; SQL cannot spell an empty savepoint name.
+const BLOCK_LEVEL: &str = "";
+
+pub(crate) fn begin_block(pid: i32) {
+    savepoint(pid, BLOCK_LEVEL);
+}
+
+/// Leave the innermost block level, closing what it opened when it rolled back.
+pub(crate) fn end_block(pid: i32, rolled_back: bool) {
+    if rolled_back {
+        rollback_to(pid, BLOCK_LEVEL);
+    }
+    release(pid, BLOCK_LEVEL);
+}
+
 pub fn end_transaction(pid: i32) {
     BACKENDS.with(|b| b.borrow_mut().remove(&pid));
 }

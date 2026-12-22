@@ -78,7 +78,10 @@ impl Interp {
         // Settings, the role among them, roll back with the subtransaction.
         cx.se.guc.push_nest()?;
         let level = cx.stmt.deferred.begin_level();
+        let pid = cx.se.services.backend_pid();
+        crate::large_object::begin_block(pid);
         let body = self.exec_stmts(cx, &block.body);
+        crate::large_object::end_block(pid, body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;

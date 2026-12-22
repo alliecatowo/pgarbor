@@ -83,8 +83,9 @@ fn a_row_is_modified_once_per_statement() {
         "WITH u AS (UPDATE t SET v = v + 1 WHERE id = 1 RETURNING id) \
          DELETE FROM t WHERE id IN (SELECT 1 UNION ALL SELECT 2) RETURNING id",
     );
-    assert_eq!(out, vec![vec![2]]);
-    assert_eq!(ints(&mut s, "SELECT id, v FROM t"), vec![vec![1, 101]]);
+    // The unread CTE runs after the DELETE, which leaves it no row to update.
+    assert_eq!(out, vec![vec![1], vec![2]]);
+    assert!(ints(&mut s, "SELECT id, v FROM t").is_empty());
 }
 
 #[test]
