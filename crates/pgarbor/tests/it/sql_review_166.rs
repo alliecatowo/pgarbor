@@ -313,3 +313,22 @@ fn xmltable_column_type_may_be_named_path() {
     let error=s.simple_query("SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS p DEFAULT NULL)").expect_err("missing type");
     assert_eq!(error.sqlstate.code(),"42601");
 }
+
+#[test]
+fn xpath_rejects_an_empty_namespace_prefix_even_when_unused() {
+    let (_db,mut s)=setup();
+    for function in ["xpath","xpath_exists"] {
+        let error=s.simple_query(&format!("SELECT {function}('/r','<r/>'::xml,ARRAY[['','urn:example']])")).expect_err("empty prefix");
+        assert_eq!(error.sqlstate.code(),"XX000");
+        assert_eq!(error.message,"could not register XML namespace with name \"\" and URI \"urn:example\"");
+    }
+    for (sql,state) in [
+        ("SELECT xpath('','<r/>'::xml,ARRAY[['','u']])","10608"),
+        ("SELECT xpath('/r[','<r/>'::xml,ARRAY[['','u']])","XX000"),
+        ("SELECT xpath('/r','<r/>'::xml,ARRAY[['','u'],[NULL,'v']])","XX000"),
+        ("SELECT xpath('/r','<r/>'::xml,ARRAY[[NULL,'u'],['','v']])","22004"),
+        ("SELECT xpath('','<r/>'::xml,ARRAY[[NULL,'u']])","10608"),
+    ] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),state,"{sql}");
+    }
+}

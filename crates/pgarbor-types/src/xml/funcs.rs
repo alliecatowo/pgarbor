@@ -60,21 +60,32 @@ fn exists(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
     })
 }
 
-/// The `(prefix, URI)` pairs of the namespace array, `ARRAY[ARRAY[p, u], ..]`.
-fn namespace_pairs(value: Option<&Datum>) -> Result<Vec<(String, String)>> {
-    let Some(Datum::Array(array)) = value else { return Ok(Vec::new()) };
+/// The `[prefix, URI]` elements of the namespace array, `ARRAY[ARRAY[p, u], ..]`.
+fn namespace_array(value: Option<&Datum>) -> Result<&[Datum]> {
+    let Some(Datum::Array(array)) = value else { return Ok(&[]) };
     if array.items.is_empty() {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     if array.dims.len() != 2 || array.dims.get(1).is_none_or(|d| d.0 != 2) {
         return Err(PgError::new(SqlState(*b"22000"), "invalid array for XML namespace mapping").with_detail(
             "The array must be two-dimensional with length of the second axis equal to 2.",
         ));
     }
+    Ok(&array.items)
+}
+
+/// Check the mappings in order, as PostgreSQL does when it registers them, used or not.
+fn register_namespaces(items: &[Datum]) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    for pair in array.items.chunks(2) {
+    for pair in items.chunks(2) {
         match pair {
             [p, u] => match (p.as_str(), u.as_str()) {
+                // libxml2 refuses to register an empty prefix.
+                (Some(""), Some(u)) => {
+                    return Err(PgError::internal(format!(
+                        "could not register XML namespace with name \"\" and URI \"{u}\""
+                    )));
+                }
                 (Some(p), Some(u)) => out.push((p.to_string(), u.to_string())),
                 _ => {
                     return Err(PgError::new(SqlState(*b"22004"), "neither namespace name nor URI may be null"));
@@ -100,12 +111,13 @@ fn evaluate(
     finish: impl FnOnce(&Doc, Value) -> Result<Datum>,
 ) -> Result<Datum> {
     let expression = text(args, 0)?;
-    let namespaces = namespace_pairs(args.get(2))?;
+    let mappings = namespace_array(args.get(2))?;
     if expression.is_empty() {
         return Err(PgError::new(SqlState(*b"10608"), "empty XPath expression"));
     }
     let data = text(args, 1)?;
     let doc = parse_document(data)?;
+    let namespaces = register_namespaces(mappings)?;
     let path = xpath::compile(expression).map_err(xpath_error)?;
     let evaluator = Evaluator { doc: &doc, namespaces: &namespaces };
     let value = evaluator.evaluate(&path, NodeRef::node(0)).map_err(xpath_error)?;
