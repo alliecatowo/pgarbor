@@ -87,8 +87,8 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     if b.storing_definition {
         return Ok(BoundStatement::Insert(Box::new(bound)));
     }
+    let env = b.env;
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
-        let env = b.env;
         let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Insert));
         if !by_rule {
             super::view_dml::rewrite_insert(b, &mut bound)?;
@@ -96,22 +96,23 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
             // The view stays the target, and a view has no index to arbitrate with.
             return Err(on_conflict::no_arbiter_error());
         }
-    } else {
-        let env = b.env;
-        if let Some(rel) = env.snapshot().relation(bound.target.oid) {
-            // PG requires SELECT on the target once ON CONFLICT names an arbiter, so the proposed row
-            // must then pass the SELECT policies too.
-            let do_update = bound.on_conflict.as_ref().is_some_and(|c| matches!(c.action, ConflictAction::DoUpdate { .. }));
-            let reads = do_update
-                || bound.range_table.first().is_some_and(|e| e.access.select || !e.access.select_cols.is_empty());
+    }
+    target_table::require_reads(&mut bound.target, bound.range_table.first());
+    if let Some(rel) = env.snapshot().relation(bound.target.oid) {
+        // PG requires SELECT on the target once ON CONFLICT names an arbiter, so the proposed row
+        // must then pass the SELECT policies too.
+        let do_update = bound.on_conflict.as_ref().is_some_and(|c| matches!(c.action, ConflictAction::DoUpdate { .. }));
+        let reads = do_update || bound.range_table.first().is_some_and(|e| e.access.select);
+        let wco = b.with_check_as(bound.target.check_as, |b| {
             let mut wco = super::rls::target_wcos(b, rel, super::rls::RlsCmd::Insert, reads)?;
             if do_update {
                 let cmd = super::rls::RlsCmd::Update;
                 wco.extend(super::rls::existing_row_checks(b, rel, cmd, WcoKind::RlsConflict, true)?);
                 wco.extend(super::rls::target_wcos(b, rel, cmd, true)?);
             }
-            bound.target.wco.extend(wco);
-        }
+            Ok(wco)
+        })?;
+        bound.target.wco.splice(0..0, wco);
     }
     Ok(BoundStatement::Insert(Box::new(bound)))
 }
@@ -238,6 +239,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         _ => None,
     };
     if let Some(bound_oc) = &on_conflict {
+        on_conflict::mark_reads(b, bound_oc, target_rt)?;
         if bound_oc.excluded_rt != 0 {
             // `excluded` is visible in ON CONFLICT only, not in RETURNING (PG drops it from the
             // namespace after transformOnConflictClause): hide the entry and its namespace item.
@@ -802,6 +804,7 @@ mod tests {
             checks: Vec::new(),
             wco: Vec::new(),
             check_as: None,
+            requires: Vec::new(),
         }
     }
 

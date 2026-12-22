@@ -414,6 +414,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         }
         None => (entry, Vec::new()),
     };
+    crate::unscanned::require_lock(st, entry);
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;

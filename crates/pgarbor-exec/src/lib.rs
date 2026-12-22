@@ -118,6 +118,7 @@ pub mod subplan;
 pub mod tabledesc;
 pub mod txn;
 pub mod utility;
+mod visible;
 pub mod window_funcs;
 
 pub use analyze::{vacuum_relation, vacuum_work_list, VacuumWork};

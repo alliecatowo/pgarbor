@@ -135,6 +135,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         output,
         param_types: ctx.param_types.clone(),
         view_access: std::mem::take(&mut st.view_access),
+        depends_on_role: st.depends_on_role,
         deps,
         unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),
@@ -626,6 +627,7 @@ fn has_row_identity(node: &PlanNode) -> bool {
 /// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
 /// node's output layout, so the nodes above resolve their columns as before.
 fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
+    crate::unscanned::require_scans(st, &node);
     let exprs: Vec<BoundExpr> = node.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
     let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
     let mut dummy = st.new_node(kind, node.out);

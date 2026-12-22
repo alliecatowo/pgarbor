@@ -238,6 +238,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
     // A referential action is not checked against the running statement's WITH CHECK OPTIONs.
     let outer_wco = std::mem::take(&mut ex.cx.stmt.wco);
+    let outer_written = std::mem::take(&mut ex.cx.stmt.written);
     let result = crate::plpgsql::at_trigger_depth(|| {
         // PG runs the action as one statement on the table that declares the key, so that table's
         // statement triggers fire, whether or not a row matches.
@@ -257,6 +258,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
         }
     });
     ex.cx.stmt.wco = outer_wco;
+    ex.cx.stmt.written = outer_written;
     result
 }
 
@@ -534,10 +536,16 @@ fn find_fk(ex: &mut Executor, table: Oid, fk_oid: Oid) -> Result<(Rc<TableDesc>,
     Ok((td, fk))
 }
 
+/// Stands for `Key (a)=(1)` when the current user may not read the key.
+const HIDDEN_KEY: &str = "Key";
+
 fn missing_parent_error(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Datum]) -> Result<PgError> {
     let names = col_names(fk_td, &fk.cols)?;
     let types = col_types(fk_td, &fk.cols)?;
-    let desc = key_description(&ex.cx.se.io_ctx(), &names, &types, key)?;
+    let desc = match crate::visible::key(ex, fk_td.oid, fk.cols.iter().map(|c| Some(*c)))? {
+        true => key_description(&ex.cx.se.io_ctx(), &names, &types, key)?,
+        false => HIDDEN_KEY.to_string(),
+    };
     Ok(fk_missing_parent(&fk.fk_schema, &fk.fk_table_name, &fk.name, &desc, &fk.ref_table_name))
 }
 
@@ -554,7 +562,10 @@ fn parent_reference_error(
 ) -> Result<PgError> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let names = col_names(&ref_td, &fk.ref_cols)?;
-    let desc = key_description(&ex.cx.se.io_ctx(), &names, ref_types, ref_key)?;
+    let desc = match crate::visible::key(ex, fk.ref_table, fk.ref_cols.iter().map(|c| Some(*c)))? {
+        true => key_description(&ex.cx.se.io_ctx(), &names, ref_types, ref_key)?,
+        false => HIDDEN_KEY.to_string(),
+    };
     Ok(parent_reference_diagnostic(fk, &desc, action))
 }
 

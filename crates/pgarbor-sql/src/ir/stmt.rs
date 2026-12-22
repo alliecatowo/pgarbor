@@ -83,6 +83,9 @@ pub struct TargetTable {
     pub wco: Vec<TargetWco>,
     /// As [`crate::ir::AccessNeeded::check_as`], for the write itself.
     pub check_as: Option<Oid>,
+    /// Privileges the statement needs besides the write: `SELECT` on the target's columns it reads, and
+    /// everything on the views it was retargeted through (amendment pgarbor-sql-view-write-privileges).
+    pub requires: Vec<RulePrivilege>,
 }
 
 /// Kind of a [`TargetWco`] (PG `WCOKind`).
@@ -1014,6 +1017,8 @@ pub struct BoundPrepare {
     /// Parameter types after inference (declared types first, the rest inferred).
     pub param_types: Vec<TypeId>,
     pub statement: Box<BoundStatement>,
+    /// As `BindOutput::depends_on_role`, for the inner statement.
+    pub depends_on_role: bool,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
     /// The whole submitted string, which `pg_prepared_statements.statement` shows.

@@ -123,10 +123,12 @@ pub(super) fn with_empty_scope<T>(b: &mut Binder<'_>, f: impl FnOnce(&mut Binder
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
 fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<BoundExpr> {
     let _names = b.env.enter_stored(&sd.sql, &sd.depends_on);
-    with_empty_scope(b, |b| {
-        let e = parse_expr_text(&sd.sql)?;
-        let bound = bind_expr(b, &e, ExprCtx::column_default())?;
-        coerce_strict(b, &BoundArg::new(bound, None), TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
+    b.in_stored_text(|b| {
+        with_empty_scope(b, |b| {
+            let e = parse_expr_text(&sd.sql)?;
+            let bound = bind_expr(b, &e, ExprCtx::column_default())?;
+            coerce_strict(b, &BoundArg::new(bound, None), TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
+        })
     })
 }
 

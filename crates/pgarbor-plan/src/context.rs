@@ -132,6 +132,8 @@ pub struct PlannerState<'a> {
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// See `Plan::depends_on_role`.
+    pub depends_on_role: bool,
     pub dep_relations: Vec<Oid>,
     pub dep_types: Vec<Oid>,
     pub dep_functions: Vec<Oid>,
@@ -172,6 +174,7 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             unscanned: Vec::new(),
             view_access: Vec::new(),
+            depends_on_role: false,
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
             dep_functions: Vec::new(),

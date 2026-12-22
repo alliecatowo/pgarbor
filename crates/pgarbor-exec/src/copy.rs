@@ -140,7 +140,7 @@ pub fn execute_copy(
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
     for need in &c.requires {
-        perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)?;
+        perm::require(&cx.se, need)?;
     }
     match c.direction {
         CopyDirection::To => exec_copy_to(cx, c, plan, chan),
@@ -1195,7 +1195,9 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     // A COPY run by a function is not part of the query that called it.
     let outer_changes = std::mem::take(&mut cx.stmt.changes);
     let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
+    cx.stmt.written.push((td.oid, attnums.clone()));
     let copied = copy.run(cx, input, !matches!(c.endpoint, CopyEndpoint::File(_)));
+    cx.stmt.written.pop();
     cx.stmt.changes = outer_changes;
     cx.stmt.requeued_after = outer_requeued;
     let count = copied?;

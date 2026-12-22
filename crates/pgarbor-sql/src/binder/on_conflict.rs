@@ -44,11 +44,10 @@ use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
 use super::expr::bind_arg;
 use super::from::relation_range_entry;
-use super::scope::{add_namespace_for_range, add_range_entry};
+use super::scope::{add_namespace_for_range, add_range_entry, mark_access, AccessKind};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use super::scope::{mark_access, AccessKind};
 use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
@@ -66,7 +65,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             reject_catalog_target(b, target)?;
             // PG transformOnConflictArbiter: arbiter first, then the (absent) action.
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, false)?;
-            select_arbiter_columns(b, &arbiter)?;
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoNothing, excluded_rt: 0 })
         }
         OnConflictAction::DoUpdate(du) => {
@@ -89,7 +87,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, true)?;
-            select_arbiter_columns(b, &arbiter)?;
             let excluded_rt = bind_excluded(b, target)?;
             ensure_target_visible(b)?;
             let assignments = bind_assignments(b, &du.assignments, target, TARGET_RT)?;
@@ -103,26 +100,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoUpdate { assignments, where_ }, excluded_rt })
         }
     }
-}
-
-/// PG `transformOnConflictArbiter`: naming an arbiter requires `SELECT` on its columns.
-fn select_arbiter_columns(b: &mut Binder, arbiter: &Arbiter) -> Result<()> {
-    let snap = b.env.snapshot();
-    let columns: Vec<i16> = arbiter
-        .indexes
-        .iter()
-        .filter_map(|oid| snap.index(*oid))
-        .flat_map(|index| index.keys.iter().take(usize::from(index.n_key_columns)).filter_map(|k| k.column))
-        .collect();
-    if arbiter.any_unique {
-        return Ok(());
-    }
-    if let Some(entry) = b.scope_mut()?.range_table.get_mut(TARGET_RT as usize - 1) {
-        for attnum in columns {
-            mark_access(&mut entry.access, AccessKind::Select, attnum);
-        }
-    }
-    Ok(())
 }
 
 /// PG 42P10 raised by `infer_arbiter_indexes` (plancat.c) when no index matches.
@@ -494,6 +471,36 @@ fn bind_excluded(b: &mut Binder, target: &TargetTable) -> Result<u32> {
     let rt = add_range_entry(b, entry)?;
     add_namespace_for_range(b, rt, true, true)?;
     Ok(rt)
+}
+
+/// `SELECT` on the target that ON CONFLICT needs besides what its expressions read: the arbiter's columns
+/// (PG `transformOnConflictArbiter`) and those read of `excluded`, which has no privileges of its own.
+pub(super) fn mark_reads(b: &mut Binder, on_conflict: &BoundOnConflict, target_rt: u32) -> Result<()> {
+    let mut read: Vec<i16> = Vec::new();
+    match &on_conflict.arbiter.spec {
+        ArbiterSpec::Any => {}
+        ArbiterSpec::Constraint { oid, .. } => {
+            read.extend(b.env.snapshot().constraint(*oid).into_iter().flat_map(|c| c.columns.iter().copied()));
+        }
+        ArbiterSpec::Inferred { elements, predicate, .. } => {
+            let mut refs = Vec::new();
+            for e in elements.iter().chain(predicate) {
+                e.collect_columns(0, &mut refs);
+            }
+            read.extend(refs.iter().map(|c| c.attnum));
+        }
+    }
+    let scope = b.scope_mut()?;
+    let index = |rt: u32| (rt as usize).wrapping_sub(1);
+    if let Some(excluded) = scope.range_table.get_mut(index(on_conflict.excluded_rt)) {
+        read.extend(std::mem::take(&mut excluded.access.select_cols));
+    }
+    if let Some(target) = scope.range_table.get_mut(index(target_rt)) {
+        for attnum in read {
+            mark_access(&mut target.access, AccessKind::Select, attnum);
+        }
+    }
+    Ok(())
 }
 
 /// Make sure the target (rt 1) is visible in the namespace for the SET and WHERE expressions.

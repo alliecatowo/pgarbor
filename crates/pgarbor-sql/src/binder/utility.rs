@@ -248,6 +248,7 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
         name: prepared_name,
         param_types,
         statement: Box::new(bound_inner),
+        depends_on_role: b.depends_on_role.get(),
         text: stmt_text.to_string(),
         query_string: b.scratch.get(PREPARE_SOURCE_KEY).cloned().unwrap_or_else(|| stmt_text.to_string()),
     })))

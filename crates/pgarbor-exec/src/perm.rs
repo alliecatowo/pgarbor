@@ -11,8 +11,8 @@
 //!   query references; if the table-level privilege is missing PG falls back to requiring `SELECT` on
 //!   EVERY referenced column, or on ANY column when it references none);
 //! * `modify::build_modify_table`: `INSERT` (columns = supplied attnums), `UPDATE` (columns = assigned
-//!   attnums), `DELETE`; additionally `SELECT` on columns read by WHERE/RETURNING is checked by the SCAN
-//!   nodes below it;
+//!   attnums), `DELETE`; before them `modify::require_target` checks what the statement needs besides: `SELECT`
+//!   on the target columns it reads and the privileges on views it writes through (`TargetTable::requires`);
 //! * `ddl_drop::exec_truncate`: `TRUNCATE`; `utility::exec_lock`: `UPDATE`/`DELETE`/`TRUNCATE` (any for
 //!   `ACCESS EXCLUSIVE`) or `SELECT` for `ACCESS SHARE`; `copy::execute_copy`: `SELECT` (TO) / `INSERT` (FROM);
 //! * `session_fns`: `nextval` needs `USAGE` or `UPDATE` on the sequence, `currval` `SELECT` or `USAGE`,
@@ -22,7 +22,8 @@
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
 //! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
-//! `check_as` = the view owner, unless the view is `security_invoker`.
+//! `check_as` = the view owner, unless the view is `security_invoker`; the view itself is checked against
+//! the caller (`Plan::view_access`, `TargetTable::requires`).
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -33,6 +34,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
 use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
+use pgarbor_sql::ir::RulePrivilege;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -105,6 +107,10 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
+            // No grant names a system column.
+            if attnum < 0 {
+                return Err(permission_denied_for(relation_word(r.kind), &r.name));
+            }
             let col = r.columns.iter().find(|c| c.attnum == attnum).ok_or_else(|| {
                 PgError::new(
                     SqlState::UNDEFINED_COLUMN,
@@ -124,18 +130,29 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes.
+/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
+/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)
 }
 
-/// `SELECT` on the columns a statement references. A query that reads rows but no column
-/// (`count(*)`) needs `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
-pub(crate) fn require_select(se: &SessionEnv, rel: Oid, referenced: &[i16], check_as: Option<Oid>) -> Result<()> {
-    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, check_as);
-    if !referenced.is_empty() || rel < FIRST_NORMAL_OID {
-        return check(referenced);
+/// `SELECT` on `rel` for the referenced `columns` (empty: the table or any one column).
+pub(crate) fn require_select(se: &SessionEnv, rel: Oid, columns: &[i16], check_as: Option<Oid>) -> Result<()> {
+    require_columns(se, rel, acl_mode::SELECT, columns, check_as)
+}
+
+/// A privilege a statement recorded while it was bound.
+pub(crate) fn require(se: &SessionEnv, need: &RulePrivilege) -> Result<()> {
+    require_columns(se, need.table, need.mode, &need.columns, need.check_as)
+}
+
+/// `mode` on `rel` for `columns`. A statement that names no column (`count(*)`, `INSERT ... DEFAULT VALUES`)
+/// needs a column privilege on the relation or on any one column (PG `ExecCheckOneRelPerms`).
+pub(crate) fn require_columns(se: &SessionEnv, rel: Oid, mode: u32, columns: &[i16], check_as: Option<Oid>) -> Result<()> {
+    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, mode, columns, check_as);
+    if !columns.is_empty() || rel < FIRST_NORMAL_OID || mode & acl_mode::ALL_COLUMN == 0 {
+        return check(columns);
     }
     let Err(denied) = check(&[]) else { return Ok(()) };
     let columns = se.env.snapshot().relation(rel).map(|r| r.columns.iter().filter(|c| !c.dropped));

@@ -31,3 +31,28 @@ pub fn seed(s: &mut Session) {
     execute(s, "CREATE TABLE t(id int primary key)");
     execute(s, "INSERT INTO t VALUES (1),(2)");
 }
+
+/// What `sql` shows: its rows as `a|b; c|d`, nothing for a command, or `SQLSTATE message` when it fails.
+pub fn seen(s: &mut Session, sql: &str) -> String {
+    let output = match s.simple_query(sql) {
+        Ok(output) => output,
+        Err(e) => return format!("{} {}", e.sqlstate.code(), e.message),
+    };
+    let cell = |d: &Datum| match d {
+        Datum::Null => "NULL".to_string(),
+        Datum::Bool(b) => if *b { "t" } else { "f" }.to_string(),
+        Datum::Int4(n) => n.to_string(),
+        Datum::Int8(n) => n.to_string(),
+        Datum::Text(t) => t.to_string(),
+        other => format!("{other:?}"),
+    };
+    let row = |r: &Vec<Datum>| r.iter().map(cell).collect::<Vec<_>>().join("|");
+    output
+        .iter()
+        .filter_map(|o| match &o.result {
+            StatementResult::Rows { rows, .. } => Some(rows.iter().map(row).collect::<Vec<_>>().join("; ")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

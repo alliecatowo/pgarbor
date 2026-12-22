@@ -72,6 +72,7 @@ use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IdxKeyDesc, IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, LatestRead};
+use crate::visible;
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
 // CONTRACT
@@ -97,9 +98,18 @@ pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Resu
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
 /// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
 /// The 23505 for a key another row of `idx` holds.
-fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+pub(crate) fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
     let desc = key_desc(ex, idx, values)?;
-    Ok(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
+    let e = error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc);
+    let shown = visible::key(ex, td.oid, idx.keys.iter().map(|k| k.column))?;
+    Ok(if shown { e } else { visible::with_detail(e, None) })
+}
+
+/// The 23505 for a key that two rows have while unique index `idx` is built.
+pub(crate) fn duplicate_key(ex: &Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+    let e = error::unique_build_violation(&td.schema, &td.name, &idx.name, &key_desc(ex, idx, values)?);
+    let shown = visible::key(ex, td.oid, idx.keys.iter().map(|k| k.column))?;
+    Ok(if shown { e } else { e.with_detail("Duplicate keys exist.") })
 }
 
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
@@ -188,8 +198,7 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
     if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
-        let desc = key_desc(ex, idx, &e.values)?;
-        return Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc));
+        return Err(taken_key(ex, &td, idx, &e.values)?);
     }
     ex.txn().delete(&own)?;
     ex.txn().put(&e.key, &e.value)
@@ -647,8 +656,7 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
                     Some(row) => index_key::make_entry(ex, idx, first, row)?,
                     None => None,
                 };
-                let desc = key_desc(ex, idx, &first_entry.as_ref().unwrap_or(&e).values)?;
-                return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
+                return Err(duplicate_key(ex, td, idx, &first_entry.as_ref().unwrap_or(&e).values)?);
             }
         }
         if fresh {

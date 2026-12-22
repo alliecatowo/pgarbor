@@ -313,53 +313,19 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<(Boun
 
 /// What `stmt` itself needs on its target, whatever its rules replace it with. PG keeps the original
 /// range table in every query it produces, so these checks stay with the invoking role.
-fn privileges_of(stmt: &BoundStatement) -> Result<Vec<RulePrivilege>> {
-    let Some((target, _)) = target_of(stmt) else { return Ok(Vec::new()) };
-    let need = |mode, columns| RulePrivilege { table: target.oid, mode, columns, check_as: target.check_as };
-    Ok(match stmt {
-        BoundStatement::Insert(i) => {
-            let mut needs = vec![need(acl_mode::INSERT, i.columns.clone())];
-            // UPDATE and DELETE read the target to find their rows; INSERT only through RETURNING.
-            let mut read: Vec<i16> = Vec::new();
-            for t in &i.returning {
-                walk_expr(&mut t.expr.clone(), 0, &mut |e, depth| {
-                    if let ExprKind::Column(c) = &e.kind {
-                        if c.levels_up == depth {
-                            read.push(c.attnum);
-                        }
-                    }
-                    Ok(false)
-                })?;
-            }
-            if !read.is_empty() {
-                // A whole-row or system column takes the table-level privilege.
-                if read.iter().any(|a| *a <= 0) {
-                    read.clear();
-                }
-                needs.push(need(acl_mode::SELECT, read));
-            }
-            needs
-        }
+fn privileges_of(stmt: &BoundStatement) -> Vec<RulePrivilege> {
+    let (target, mode, columns) = match stmt {
+        BoundStatement::Insert(i) => (&i.target, acl_mode::INSERT, i.columns.clone()),
         BoundStatement::Update(u) => {
             let assigned = u.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
-            let mut needs = vec![need(acl_mode::UPDATE, assigned)];
-            needs.extend(view_read(target, &u.range_table, u.target_rt).map(|cols| need(acl_mode::SELECT, cols)));
-            needs
+            (&u.target, acl_mode::UPDATE, assigned)
         }
-        BoundStatement::Delete(d) => {
-            let mut needs = vec![need(acl_mode::DELETE, Vec::new())];
-            needs.extend(view_read(target, &d.range_table, d.target_rt).map(|cols| need(acl_mode::SELECT, cols)));
-            needs
-        }
-        _ => Vec::new(),
-    })
-}
-
-/// The columns an UPDATE or DELETE reads from a target that is a view. Reading a table is checked by the
-/// scan; a view is expanded, so nothing else checks it.
-fn view_read(target: &TargetTable, range_table: &[RangeEntry], target_rt: u32) -> Option<Vec<i16>> {
-    let access = (target_rt as usize).checked_sub(1).and_then(|i| range_table.get(i)).map(|e| &e.access)?;
-    (target.kind == RelKind::View && access.select).then(|| access.select_cols.clone())
+        BoundStatement::Delete(d) => (&d.target, acl_mode::DELETE, Vec::new()),
+        _ => return Vec::new(),
+    };
+    let mut needs = target.requires.clone();
+    needs.push(RulePrivilege { table: target.oid, mode, columns, check_as: target.check_as });
+    needs
 }
 
 /// ON CONFLICT cannot be combined with an `INSERT` rule that produces a statement, nor with any `UPDATE`
@@ -405,7 +371,7 @@ fn rewrite_one(
         Some(next) if rules.is_empty() => {
             let result = rewrite_one(b, next, stack, requires)?;
             if !result.0.is_empty() {
-                requires.splice(requires_at..requires_at, privileges_of(&stmt)?);
+                requires.splice(requires_at..requires_at, privileges_of(&stmt));
             }
             return Ok(result);
         }
@@ -439,7 +405,7 @@ fn rewrite_one(
         transform_null_equals: false,
     };
 
-    let needs = privileges_of(&stmt)?;
+    let needs = privileges_of(&stmt);
     let mut source = Source::of(b, &stmt, rel)?;
     let unconditional = rules.iter().any(|r| r.instead && r.qual.is_none());
     let mut conditions: Vec<BoundExpr> = Vec::new();
@@ -855,14 +821,10 @@ fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Rela
         .checked_sub(1)
         .and_then(|i| range_table.get_mut(i))
         .ok_or_else(|| PgError::internal("DML target range entry missing"))?;
-    entry.access.select = true;
-    entry.access.update = false;
-    entry.access.delete = false;
+    // `privileges_of` covers what the statement needs on its target; the rows read for the rules need nothing.
+    entry.access = AccessNeeded { check_as: entry.access.check_as, ..AccessNeeded::default() };
     if rel.kind == RelKind::View {
-        let outer = std::mem::replace(&mut b.check_as, entry.access.check_as);
-        let query = super::view_dml::bind_view_query(b, rel);
-        b.check_as = outer;
-        let query = query?;
+        let query = super::view_dml::bind_view_query(b, rel)?;
         entry.kind = RangeKind::Subquery { query: Box::new(query) };
     }
     Ok(range_table)

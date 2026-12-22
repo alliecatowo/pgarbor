@@ -2,8 +2,8 @@
 //! PL/pgSQL `plpgsql_pre_column_ref` / `plpgsql_post_column_ref` and SQL functions `sql_fn_post_column_ref`).
 //!
 //! A statement bound with [`bind_with_hook`] consults the hook for every column reference of THAT
-//! statement (statements bound internally while expanding views or stored expressions use their own
-//! source text and are not affected). The hook answers whether `qualifier.name` names a variable of the
+//! statement (text bound internally while expanding views or stored expressions is not affected, see
+//! [`suspend`]). The hook answers whether `qualifier.name` names a variable of the
 //! calling routine and, if so, the expression standing for it (normally `$n` of the variable's type).
 //!
 //! Resolution order (`PlConflict`):
@@ -63,8 +63,9 @@ pub trait PlVarHook {
 }
 
 struct Active {
+    /// The statement the hook serves; null while no statement has one ([`suspend`]).
     src: *const SourceMap,
-    hook: Rc<dyn PlVarHook>,
+    hook: Option<Rc<dyn PlVarHook>>,
 }
 
 thread_local! {
@@ -72,7 +73,8 @@ thread_local! {
 }
 
 /// Pops the hook frame even when binding fails.
-struct Guard;
+#[must_use]
+pub(super) struct Guard;
 
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -85,7 +87,7 @@ impl Drop for Guard {
 /// Bind `stmt` (like [`super::bind`]) with `hook` resolving variable references (module docs).
 pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVarHook>) -> Result<BindOutput> {
     // `src` is only compared by address, never dereferenced.
-    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &*stmt.source as *const SourceMap, hook }));
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &*stmt.source as *const SourceMap, hook: Some(hook) }));
     let _guard = Guard;
     super::dispatch::bind_statement(stmt, ctx)
 }
@@ -93,20 +95,21 @@ pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVar
 /// Bind `f` with no variables in scope: the arguments of an `EXECUTE` inside a utility statement, which
 /// PL/pgSQL does not substitute into.
 pub(crate) fn without_hook<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(Vec<Active>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
-        }
-    }
-    let _restore = Restore(ACTIVE.with(|a| std::mem::take(&mut *a.borrow_mut())));
+    let _guard = suspend();
     f()
+}
+
+/// No name is a variable until the result is dropped: stored text is being bound
+/// ([`super::context::Binder::in_stored_text`]).
+pub(super) fn suspend() -> Guard {
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src: std::ptr::null(), hook: None }));
+    Guard
 }
 
 /// Run `f` with the hook active for the statement whose source is `src`, if any.
 fn with_hook<T>(src: &SourceMap, f: impl FnOnce(&dyn PlVarHook) -> Result<Option<T>>) -> Result<Option<T>> {
     let hook = ACTIVE.with(|a| {
-        a.borrow().last().filter(|act| std::ptr::eq(act.src, src as *const SourceMap)).map(|act| Rc::clone(&act.hook))
+        a.borrow().last().filter(|act| std::ptr::eq(act.src, src as *const SourceMap)).and_then(|act| act.hook.clone())
     });
     match hook {
         Some(h) => f(&*h),

@@ -242,9 +242,8 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
         super::rule_rewrite::read_triggered_view(b, upd.target.oid, DmlKind::Update, &mut upd.range_table, upd.target_rt)?;
-    } else {
-        upd.policies = apply_rls(b, upd.target.oid, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update, Some(&mut upd.target))?;
     }
+    upd.policies = apply_rls(b, &mut upd.target, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update)?;
     Ok(BoundStatement::Update(Box::new(upd)))
 }
 
@@ -271,9 +270,8 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
         super::rule_rewrite::read_triggered_view(b, del.target.oid, DmlKind::Delete, &mut del.range_table, del.target_rt)?;
-    } else {
-        del.policies = apply_rls(b, del.target.oid, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete, None)?;
     }
+    del.policies = apply_rls(b, &mut del.target, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete)?;
     Ok(BoundStatement::Delete(Box::new(del)))
 }
 
@@ -292,25 +290,26 @@ pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
     })
 }
 
-/// Row-level security for an UPDATE/DELETE target (binder::rls): the policy quals, one for each security
-/// level; UPDATE also gets its WITH CHECK options.
+/// Privileges on what an UPDATE/DELETE reads of its target, and its row-level security (binder::rls): the
+/// policy quals, one for each security level; UPDATE also gets its WITH CHECK options.
 fn apply_rls(
     b: &mut Binder,
-    table: pgarbor_common::Oid,
+    target: &mut TargetTable,
     target_rt: u32,
     range_table: &[RangeEntry],
     cmd: super::rls::RlsCmd,
-    target: Option<&mut TargetTable>,
 ) -> Result<Vec<BoundExpr>> {
+    let entry = range_table.get((target_rt as usize).saturating_sub(1));
+    super::target_table::require_reads(target, entry);
     let env = b.env;
-    let Some(rel) = env.snapshot().relation(table) else { return Ok(Vec::new()) };
-    let reads = range_table
-        .get((target_rt as usize).saturating_sub(1))
-        .is_some_and(|e| e.access.select || !e.access.select_cols.is_empty());
-    let quals = super::rls::target_quals(b, rel, cmd, reads)?;
-    if let Some(t) = target {
-        t.wco.extend(super::rls::target_wcos(b, rel, cmd, reads)?);
-    }
+    let Some(rel) = env.snapshot().relation(target.oid) else { return Ok(Vec::new()) };
+    let reads = entry.is_some_and(|e| e.access.select);
+    let (quals, wco) = b.with_check_as(target.check_as, |b| {
+        let quals = super::rls::target_quals(b, rel, cmd, reads)?;
+        let wco = if cmd == super::rls::RlsCmd::Update { super::rls::target_wcos(b, rel, cmd, reads)? } else { Vec::new() };
+        Ok((quals, wco))
+    })?;
+    target.wco.splice(0..0, wco);
     quals.into_iter().map(|q| over_target(q, target_rt)).collect()
 }
 

@@ -10,8 +10,8 @@
 //! * INSERT/UPDATE targets get `WITH CHECK` options ([`target_wcos`]) enforced by the executor.
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{Policy, RelKind};
-use pgarbor_catalog::Relation;
-use pgarbor_common::{PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_catalog::{CatalogEnv, Relation};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};
@@ -39,24 +39,19 @@ impl RlsCmd {
     }
 }
 
-/// PG `check_enable_rls`: true when policies apply to `rel` for the current user. With
-/// `row_security = off` a relation that would be affected raises 42501.
+/// PG `check_enable_rls`: true when policies apply to `rel` for the current user (or the role relations are
+/// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
-    if rel.oid < FIRST_NORMAL_OID || !rel.row_security || !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
-        return Ok(false);
-    }
     let env = b.env;
-    let snap = env.snapshot();
-    let user = b.check_as.unwrap_or_else(|| env.current_user());
-    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
-        return Ok(false);
+    if secured(rel) {
+        b.depends_on_role.set(true);
     }
-    let graph = RoleGraph::build(snap, env.database())?;
-    let owner = graph.has_privs_of_role(user, rel.owner)?;
-    if owner && !rel.force_row_security {
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
+    if !enabled(env, rel, user)? {
         return Ok(false);
     }
     if !env.row_security() {
+        let owner = RoleGraph::build(env.snapshot(), env.database())?.has_privs_of_role(user, rel.owner)?;
         let mut e = PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("query would be affected by row-level security policy for table \"{}\"", rel.name),
@@ -67,6 +62,24 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
         return Err(e);
     }
     Ok(true)
+}
+
+/// `rel` has row-level security, for the roles it applies to.
+fn secured(rel: &Relation) -> bool {
+    rel.oid >= FIRST_NORMAL_OID && rel.row_security && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable)
+}
+
+/// Whether policies apply to `rel` for role `user`, whatever `row_security` says.
+pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
+    if !secured(rel) {
+        return Ok(false);
+    }
+    let snap = env.snapshot();
+    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    let owner = RoleGraph::build(snap, env.database())?.has_privs_of_role(user, rel.owner)?;
+    Ok(!owner || rel.force_row_security)
 }
 
 /// Policies of `rel` for `cmd` that apply to the current user, split (permissive, restrictive), each
@@ -219,11 +232,16 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
         if let RangeKind::Relation { oid, .. } = &inner.kind {
             let env = b.env;
             let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
-            if !rls_active(b, rel)? {
-                return Ok(());
-            }
-            let mut quals = Vec::new();
-            security_quals(b, rel, RlsCmd::Update, &mut quals)?;
+            // Below a view the policies are those of the view's owner.
+            let quals = b.with_check_as(inner.access.check_as, |b| {
+                let mut quals = Vec::new();
+                let active = rls_active(b, rel)?;
+                if active {
+                    security_quals(b, rel, RlsCmd::Update, &mut quals)?;
+                }
+                Ok(active.then_some(quals))
+            })?;
+            let Some(mut quals) = quals else { return Ok(()) };
             // PostgreSQL adds a condition that is already there only once (`list_append_unique`).
             for qual in sel.where_.take().map(security_levels).unwrap_or_default() {
                 if !quals.contains(&qual) {

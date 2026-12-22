@@ -16,7 +16,7 @@ use sqlparser::ast::{SelectItem, Spanned};
 
 use super::context::{Binder, ExprCtx};
 use super::rule_walk::walk_expr;
-use super::scope::add_range_entry;
+use super::scope::{add_range_entry, mark_access, AccessKind};
 use super::target::bind_target_list;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -141,17 +141,15 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
     Ok(rt)
 }
 
-/// What the list reads of the row versions `rts`, sub-queries included.
-fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<AccessNeeded> {
-    let mut read = AccessNeeded::default();
+/// Whether the list reads the row versions `rts`, sub-queries included. The columns are recorded on their
+/// range entries as they are bound.
+fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<bool> {
+    let mut read = false;
     for item in items {
         walk_expr(&mut item.expr, 0, &mut |e, depth| {
             if let ExprKind::Column(c) = &e.kind {
                 if c.levels_up == depth && c.rt_index != 0 && rts.contains(&c.rt_index) {
-                    read.select = true;
-                    if c.attnum > 0 {
-                        read.select_cols.push(c.attnum);
-                    }
+                    read = true;
                 }
             }
             Ok(false)
@@ -176,15 +174,10 @@ pub(super) fn null_unless_row(expr: BoundExpr, rt: u32) -> BoundExpr {
 
 /// Take the row versions out of the namespace once the list is bound, and out of the range table when nothing
 /// reads them. What was read of them counts as read from the target. Returns whether they are kept: read, or `declared` under other names.
-fn close_row_versions(
-    b: &mut Binder,
-    target_rt: u32,
-    rts: &[u32],
-    mut read: AccessNeeded,
-    declared: bool,
-) -> Result<bool> {
+fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32], mut read: bool, declared: bool) -> Result<bool> {
     let scope = b.scope_mut()?;
     scope.namespace.retain(|item| !item.rt_index.is_some_and(|rt| rts.contains(&rt)));
+    let mut columns = Vec::new();
     let added = rts.iter().filter(|rt| **rt != 0).count();
     for rt in rts.iter().filter(|rt| **rt != 0) {
         let entry = scope
@@ -192,10 +185,10 @@ fn close_row_versions(
             .get_mut(*rt as usize - 1)
             .ok_or_else(|| PgError::internal("binder: RETURNING row version vanished"))?;
         let access = std::mem::take(&mut entry.access);
-        read.select |= access.select;
-        read.select_cols.extend(access.select_cols);
+        read |= access.select;
+        columns.extend(access.select_cols);
     }
-    if !read.select {
+    if !read {
         if declared {
             return Ok(true);
         }
@@ -205,12 +198,9 @@ fn close_row_versions(
     }
     if let Some(target) = scope.range_table.get_mut((target_rt as usize).saturating_sub(1)) {
         target.access.select = true;
-        for attnum in read.select_cols {
-            if !target.access.select_cols.contains(&attnum) {
-                target.access.select_cols.push(attnum);
-            }
+        for attnum in columns {
+            mark_access(&mut target.access, AccessKind::Select, attnum);
         }
-        target.access.select_cols.sort_unstable();
     }
     Ok(true)
 }

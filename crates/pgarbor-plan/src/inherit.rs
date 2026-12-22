@@ -168,6 +168,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
     }
     match children.len() {
         0 => {
+            crate::unscanned::require_scan(st, parent);
             let exprs: Vec<BoundExpr> = out_cols.iter().map(|c| BoundExpr::null(c.ty)).collect();
             let mut node = st.new_node(
                 NodeKind::Result(ResultNode {
