@@ -261,3 +261,23 @@ fn a_pruned_case_keeps_its_indeterminate_collation() {
     }
     assert_eq!(lines(&mut s, "SELECT CASE WHEN true THEN a ELSE b END FROM p"), ["b", "a", "c"]);
 }
+
+#[test]
+fn user_operators_reject_an_icu_collation_in_every_comparison_form() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        CREATE FUNCTION same(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2';
+        CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, FUNCTION = same)");
+    // PostgreSQL answers true: the body of the function compares under the collation of the call.
+    for test in [
+        "'A' COLLATE ci === 'a'",
+        "'A' COLLATE ci === ANY (ARRAY['a'])",
+        "'A' COLLATE ci === ALL (ARRAY['a'])",
+        "'A' COLLATE ci === ANY (SELECT 'a'::text)",
+    ] {
+        let refused = s.simple_query(&format!("SELECT {test}"));
+        assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"), "{test}");
+    }
+    assert_eq!(rows(&mut s, "SELECT 'a' === ANY (ARRAY['a'])"), [[Datum::Bool(true)]]);
+}

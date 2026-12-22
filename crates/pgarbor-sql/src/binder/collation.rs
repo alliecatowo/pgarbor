@@ -189,8 +189,10 @@ impl Assign<'_, '_> {
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
     }
 
-    fn operator(&self, op: &mut OpRef, inputs: State) {
+    fn operator(&self, op: &mut OpRef, inputs: State) -> Result<()> {
+        self.check_routine(op.proc, inputs)?;
         op.collation = self.stored(inputs);
+        Ok(())
     }
 
     /// PG `assign_collations_walker`.
@@ -250,7 +252,7 @@ impl Assign<'_, '_> {
                 for (i, (left, right)) in r.left.iter_mut().zip(&mut r.right).enumerate() {
                     let inputs = self.all([left, right])?;
                     for op in [r.ops.get_mut(i), r.eq_ops.get_mut(i)].into_iter().flatten() {
-                        self.operator(op, inputs);
+                        self.operator(op, inputs)?;
                     }
                 }
                 State::None
@@ -321,23 +323,22 @@ impl Assign<'_, '_> {
             }
             ExprKind::Op(o) => {
                 let inputs = self.all(&mut o.args)?;
-                self.check_routine(o.op.proc, inputs)?;
-                self.operator(&mut o.op, inputs);
+                self.operator(&mut o.op, inputs)?;
                 inputs.result(own)
             }
             ExprKind::ScalarArrayOp(o) => {
                 let inputs = self.all([&mut o.left, &mut o.right])?;
-                self.operator(&mut o.op, inputs);
+                self.operator(&mut o.op, inputs)?;
                 State::None
             }
             ExprKind::DistinctFrom(d) => {
                 let inputs = self.all([&mut d.left, &mut d.right])?;
-                self.operator(&mut d.eq, inputs);
+                self.operator(&mut d.eq, inputs)?;
                 State::None
             }
             ExprKind::NullIf(n) => {
                 let inputs = self.all([&mut n.left, &mut n.right])?;
-                self.operator(&mut n.eq, inputs);
+                self.operator(&mut n.eq, inputs)?;
                 inputs.result(own)
             }
             _ => {
@@ -377,7 +378,7 @@ impl Assign<'_, '_> {
         for (i, (field, column)) in fields.into_iter().zip(columns).enumerate() {
             let inputs = self.merge(field, column)?;
             for op in [link.ops.get_mut(i), link.eq_ops.get_mut(i)].into_iter().flatten() {
-                self.operator(op, inputs);
+                self.operator(op, inputs)?;
             }
         }
         Ok(State::None)
