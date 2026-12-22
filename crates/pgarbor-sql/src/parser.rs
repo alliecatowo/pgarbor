@@ -267,6 +267,7 @@ fn stage_statement(
             overriding = merge_ov;
         }
         strict_check::check(&toks, src)?;
+        index_if_not_exists_needs_name(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
@@ -833,6 +834,41 @@ fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
 /// `DROP INDEX CONCURRENTLY [IF EXISTS] name`: sqlparser 0.63 has no `CONCURRENTLY` here. The keyword is
 /// removed (the drop itself is the same operation). PG's `DropCommand` rejects the multi-name and
 /// `CASCADE` forms with 0A000, which is raised here from the tokens.
+/// gram.y `IndexStmt`: the name is optional only without `IF NOT EXISTS`, so `CREATE [UNIQUE] INDEX
+/// [CONCURRENTLY] IF NOT EXISTS ON ...` is a syntax error at `ON`. sqlparser reads `ON` as the index name
+/// in that form and reports a later token, so the error is raised here at the `ON` token.
+fn index_if_not_exists_needs_name(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|t| bare_word(&t.token));
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let mut k = 1;
+    if word(k).as_deref() == Some("UNIQUE") {
+        k += 1;
+    }
+    if word(k).as_deref() != Some("INDEX") {
+        return Ok(());
+    }
+    k += 1;
+    if word(k).as_deref() == Some("CONCURRENTLY") {
+        k += 1;
+    }
+    let if_not_exists = word(k).as_deref() == Some("IF")
+        && word(k + 1).as_deref() == Some("NOT")
+        && word(k + 2).as_deref() == Some("EXISTS");
+    if !if_not_exists {
+        return Ok(());
+    }
+    k += 3;
+    match sig.get(k) {
+        Some(on) if word(k).as_deref() == Some("ON") => {
+            Err(diag::syntax_error_near("ON", src.pos_of_span(on.span.clone())))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn strip_drop_index_concurrently(toks: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>> {
     if !is_concurrent_index_drop(&toks) {
         return Ok(toks);
@@ -5941,6 +5977,14 @@ mod tests {
     }
 
     /// `COLLATION FOR (expr)` becomes the call `pg_collation_for(expr)`; other `COLLATION` uses are untouched.
+    #[test]
+    fn index_if_not_exists_requires_name() {
+        let e = parse("CREATE INDEX IF NOT EXISTS ON t (a)").err().expect("syntax error");
+        assert_eq!(e.message, "syntax error at or near \"ON\"");
+        assert_eq!(e.position, Some(28));
+        assert!(parse("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a)").is_ok());
+    }
+
     #[test]
     fn collation_for_rewrites_to_function_name() {
         let lex = |sql: &str| {
