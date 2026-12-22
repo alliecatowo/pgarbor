@@ -955,3 +955,17 @@ fn leading_only_before_an_xml_keyword_is_a_syntax_error() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
     }
 }
+
+/// An XML keyword may be the bare alias of a function scan `WITH ORDINALITY`.
+#[test]
+fn xml_keyword_aliases_a_scan_with_ordinality() {
+    let (_db,mut s)=setup();
+    let one=vec![vec![Datum::Int4(1),Datum::Int8(1)]];
+    for sql in [
+        "SELECT * FROM generate_series(1,1) WITH ORDINALITY xmlconcat(value, n)",
+        "SELECT value, n FROM ROWS FROM (generate_series(1,1)) WITH ORDINALITY xmlforest(value, n)",
+        "SELECT * FROM pg_catalog.generate_series(1,1) WITH ORDINALITY xmlelement(value, n)",
+    ] {
+        assert_eq!(rows(&mut s,sql),one,"{sql}");
+    }
+}

@@ -173,7 +173,11 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
     // or ends in a parenthesis.
     let bare_alias = || {
         let identifier = |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.quote_style.is_some() || w.keyword == Keyword::NoKeyword);
-        let Some(mut i) = index.checked_sub(1) else { return false };
+        // `function(..) WITH ORDINALITY name (columns)`: the item ends before `WITH`.
+        let ordinality = at(1).as_deref() == Some("ORDINALITY")
+            && at(2).as_deref() == Some("WITH")
+            && index.checked_sub(3).is_some_and(|k| toks[k].token == Token::RParen);
+        let Some(mut i) = index.checked_sub(if ordinality { 3 } else { 1 }) else { return false };
         if toks[i].token == Token::RParen {
             let mut depth = 0usize;
             loop {
