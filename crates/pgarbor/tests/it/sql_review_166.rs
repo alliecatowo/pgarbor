@@ -588,6 +588,42 @@ fn exclusion_on_conflict_arbitrates_again_after_the_insert_would_wait() {
 }
 
 #[test]
+fn recursive_lock_table_covers_a_child_committed_while_it_waited() {
+    for (create, lock) in [
+        ("CREATE TABLE c() INHERITS (p)", "LOCK TABLE p"),
+        ("CREATE TABLE c() INHERITS (child)", "LOCK TABLE p"),
+        ("CREATE TABLE c() INHERITS (p)", "LOCK TABLE v"),
+    ] {
+        let (db, mut a) = setup();
+        execute(&mut a, "CREATE TABLE p(i int)");
+        execute(&mut a, "CREATE TABLE child() INHERITS (p)");
+        execute(&mut a, "CREATE VIEW v AS SELECT * FROM p");
+        execute(&mut a, "BEGIN");
+        execute(&mut a, create);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let mut b = session(db, "main");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, lock);
+                locked.send(()).expect("locked");
+                // Holds the lock until the writer has been refused.
+                let _ = released.recv();
+            });
+            assert!(is_locked.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "{create}: {lock} did not wait");
+            execute(&mut a, "COMMIT");
+            is_locked.recv().expect("lock thread");
+            execute(&mut a, "SET lock_timeout = '50ms'");
+            let error = a.simple_query("INSERT INTO c VALUES (1)").expect_err(create);
+            assert_eq!(error.sqlstate.code(), "55P03", "{create}: {lock}");
+            drop(release);
+        });
+    }
+}
+
+#[test]
 fn reindex_concurrently_rebuilds_temporary_exclusion_indexes() {
     let (_db,mut s)=setup();
     execute(&mut s,"CREATE TEMP TABLE t(k int, CONSTRAINT t_ex EXCLUDE USING btree (k WITH =))");

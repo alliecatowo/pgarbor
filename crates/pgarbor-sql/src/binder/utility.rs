@@ -662,17 +662,6 @@ fn lock_mode_of(mode: &LockTableMode) -> LockMode {
     }
 }
 
-/// Add every inheritance descendant of `table` to `out`.
-fn push_descendants(env: &CatalogEnv, table: Oid, out: &mut Vec<Oid>) {
-    let mut pending = env.snapshot().inheritance_children(table);
-    while let Some(child) = pending.pop() {
-        if !out.contains(&child) {
-            out.push(child);
-            pending.extend(env.snapshot().inheritance_children(child));
-        }
-    }
-}
-
 /// LOCK TABLE. `ONLY` leaves out the named table's inheritance children; a view's sources follow the
 /// `ONLY` written in its own query (PG `LockViewRecurse`).
 pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
@@ -684,7 +673,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         Some(m) => lock_mode_of(m),
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
-    let mut descendants: Vec<Oid> = Vec::new();
+    let mut recursive: Vec<Oid> = Vec::new();
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -726,17 +715,15 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
                         Err(e) if e.sqlstate != SqlState::INVALID_OBJECT_DEFINITION => return Err(e),
                         _ => {}
                     }
-                    for source in std::mem::take(&mut b.inherited) {
-                        push_descendants(b.env, source, &mut descendants);
-                    }
+                    recursive.append(&mut b.inherited);
                 } else if !target.only {
-                    push_descendants(env, rel.oid, &mut descendants);
+                    recursive.push(rel.oid);
                 }
             }
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, descendants, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, recursive, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------
