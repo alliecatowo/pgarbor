@@ -311,3 +311,27 @@ fn oid_alias_values_keep_their_oid_when_the_parent_renames_the_object() {
     assert!(report.applied, "{:?}", report.conflicts);
     assert_eq!(rows(&mut main, stored), expected);
 }
+
+#[test]
+fn deletes_run_before_the_set_default_of_each_other_rewrites_their_keys() {
+    // The second case holds the deletes back behind an insert that needs one of them.
+    for on_branch in ["", "; INSERT INTO a_parent VALUES (3, 10)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+        let mut main = session(&db, "main");
+        execute(&mut main, "CREATE TABLE a_parent(id int PRIMARY KEY, u int UNIQUE); \
+            CREATE TABLE b_child(id int DEFAULT 2 PRIMARY KEY REFERENCES a_parent ON DELETE SET DEFAULT); \
+            INSERT INTO a_parent VALUES (1, 10), (2, 20); INSERT INTO b_child VALUES (1)");
+        db.create_branch("feat", "main").unwrap();
+        execute(&mut session(&db, "feat"), &format!("DELETE FROM b_child WHERE id = 1; DELETE FROM a_parent WHERE id = 1{on_branch}"));
+        for dry_run in [true, false] {
+            let report = db.apply_branch("feat", dry_run).unwrap();
+            assert!(report.conflicts.is_empty(), "{on_branch}: {:?}", report.conflicts);
+            assert_eq!(report.deleted, 2, "{on_branch}");
+        }
+        assert!(rows(&mut main, "SELECT id FROM b_child").is_empty(), "{on_branch}");
+        let parents = rows(&mut main, "SELECT id FROM a_parent ORDER BY id");
+        assert_eq!(parents[0], vec![Datum::Int4(2)], "{on_branch}");
+        assert_eq!(parents.len(), if on_branch.is_empty() { 1 } else { 2 }, "{on_branch}");
+    }
+}

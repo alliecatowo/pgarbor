@@ -920,7 +920,8 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     }
     while !pending.is_empty() || !held.is_empty() {
         if pending.is_empty() {
-            pending.append(&mut held);
+            release(target, &mut held, &mut pending)?;
+            continue;
         }
         let before = pending.len();
         let mut failed = Vec::new();
@@ -970,10 +971,11 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     Ok(())
 }
 
-/// Let some of the `held` deletes run, as the `pending` statements are stuck. First only those
-/// whose referential actions leave every row still to be updated as it is: what they free can be
-/// enough for that row to move away before the other deletes run. Without such a delete, all of the
-/// held ones join `pending`.
+/// Let some of the `held` deletes run, as the `pending` statements are stuck or done. Only deletes
+/// whose referential actions leave every row still to be updated as it is run here: what they free
+/// can be enough for that row to move away before the other deletes run. They run as one statement
+/// if possible, so that no referential action can rewrite the key of a row another of them has yet
+/// to delete, and one by one otherwise. Without such a delete, all of the held ones join `pending`.
 fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut Vec<Pending<'a>>) -> Result<()> {
     let mut waiting: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
     for p in pending.iter() {
@@ -993,19 +995,31 @@ fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut 
         let held_values = scalar(target, &read)?;
         unmoved.push((read, held_values));
     }
-    let before = held.len();
-    let mut kept = Vec::new();
-    for delete in std::mem::take(held) {
+    // Run `sql`, and undo it unless it succeeds and leaves the waiting rows alone.
+    let run_safely = |target: &mut Session, sql: &str| -> Result<bool> {
         target.simple_query("SAVEPOINT pgarbor_release")?;
-        let mut safe = attempt(target, &delete.sql)?.is_ok();
+        let mut safe = attempt(target, sql)?.is_ok();
         for (read, values) in &unmoved {
             safe = safe && scalar(target, read)? == *values;
         }
         if !safe {
             target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_release")?;
-            kept.push(delete);
         }
         target.simple_query("RELEASE SAVEPOINT pgarbor_release")?;
+        Ok(safe)
+    };
+    if let Some(together) = replace_together(held) {
+        if run_safely(target, &together)? {
+            held.clear();
+            return Ok(());
+        }
+    }
+    let before = held.len();
+    let mut kept = Vec::new();
+    for delete in std::mem::take(held) {
+        if !run_safely(target, &delete.sql)? {
+            kept.push(delete);
+        }
     }
     if kept.len() == before {
         pending.append(&mut kept);
