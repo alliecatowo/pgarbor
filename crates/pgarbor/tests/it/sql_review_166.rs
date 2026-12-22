@@ -300,3 +300,16 @@ fn xmltable_operands_may_be_columns_named_like_its_clause_keywords() {
         assert_eq!(got, vec![vec![Datum::Int4(1)]], "{sql}");
     }
 }
+
+#[test]
+fn xmltable_column_type_may_be_named_path() {
+    let (_db,mut s)=setup();
+    let doc="'<r><p>(1,2),(3,4)</p></r>'::xml";
+    for column in ["p path","p path PATH 'p'","x path PATH 'p' NOT NULL","p pg_catalog.path"] {
+        let got=rows(&mut s,&format!("SELECT x::text FROM XMLTABLE('/r' PASSING ({doc}) COLUMNS {column}) t(x)"));
+        assert_eq!(got,vec![vec![Datum::Text("((1,2),(3,4))".into())]],"{column}");
+    }
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS p path NULL)"),vec![vec![Datum::Null]]);
+    let error=s.simple_query("SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS p DEFAULT NULL)").expect_err("missing type");
+    assert_eq!(error.sqlstate.code(),"42601");
+}
