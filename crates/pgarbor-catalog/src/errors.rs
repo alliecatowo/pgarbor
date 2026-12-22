@@ -871,4 +871,11 @@ mod tests {
         assert_eq!(w.hint.as_deref(), Some("Use DROP INDEX to remove an index."));
         assert_eq!(kind_does_not_exist("index", None, "x").sqlstate.code(), "42704");
     }
+
+    #[test]
+    fn not_an_enum_has_no_quotes() {
+        let e = not_an_enum("compfoo");
+        assert_eq!(e.message, "compfoo is not an enum");
+        assert_eq!(e.sqlstate.code(), "42809");
+    }
 }
