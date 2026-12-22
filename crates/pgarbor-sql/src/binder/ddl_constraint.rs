@@ -35,26 +35,27 @@
 //!   referenced table "t"`) and privilege checks are performed by the CATALOG (`add_constraint`).
 //! * **NOT NULL** table-level / column-level named (`CONSTRAINT n NOT NULL`) -> `ColumnSpec.not_null`
 //!   / `ConstraintSpecKind::NotNull`.
-//! * `EXCLUDE` constraints: 0A000 (`ConstraintSpecKind::Exclusion` unsupported). `TableConstraint::Index`,
+//! * `EXCLUDE` constraints: `ConstraintSpecKind::Exclusion` (plain column elements). `TableConstraint::Index`,
 //!   `FulltextOrSpatial` (MySQL): 42601.
 //! * Characteristics (`ConstraintCharacteristics { deferrable, initially, enforced }`): `DEFERRABLE`,
 //!   `NOT DEFERRABLE`, `INITIALLY DEFERRED|IMMEDIATE` (INITIALLY DEFERRED implies DEFERRABLE; `NOT
 //!   DEFERRABLE INITIALLY DEFERRED` is 42601 `constraint declared INITIALLY DEFERRED must be
 //!   DEFERRABLE`), only valid for PK/UNIQUE/FK. CHECK + DEFERRABLE or a contradictory repeat is 42601
 //!   `misplaced DEFERRABLE clause`, positioned at the clause (oracle).
-use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind, SELF_REL};
-use pgarbor_catalog::model::{FkAction, FkMatch};
+use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind, IndexKeySpec, SELF_REL};
+use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod};
 use pgarbor_catalog::StoredExpr;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{
-    ColumnOption, ConstraintCharacteristics, ConstraintReferenceMatchKind, DeferrableInitial, Expr,
+    ColumnOption, ConstraintCharacteristics, ExcludeConstraint, ExcludeConstraintOperator, ConstraintReferenceMatchKind, DeferrableInitial, Expr,
     ForeignKeyConstraint, Ident, IndexColumn, NullsDistinctOption, OrderBySort, ReferentialAction, TableConstraint,
 };
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
+use crate::ir::ExprKind;
 use super::stored;
-use crate::diag;
+use crate::diag::{self, ExprClause};
 
 /// Context of the table being defined/altered, needed to resolve names inside constraints.
 // CONTRACT
@@ -103,10 +104,7 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
             SqlState::FEATURE_NOT_SUPPORTED,
             "UNIQUE USING INDEX is not supported by PGArbor yet",
         )),
-        TableConstraint::Exclude(_) => Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "exclusion constraints are not supported by PGArbor yet",
-        )),
+        TableConstraint::Exclude(x) => exclusion_spec(b, x, tctx),
         TableConstraint::Index(c) => {
             let token = if c.display_as_key { "KEY" } else { "INDEX" };
             Err(diag::syntax_error_near(token, None))
@@ -116,6 +114,90 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
             Err(diag::syntax_error_near(token, None))
         }
     }
+}
+
+fn exclusion_spec(b: &mut Binder, x: &ExcludeConstraint, tctx: &ConstraintTableCtx) -> Result<ConstraintSpec> {
+    let name = opt_name(b, x.name.as_ref());
+    let method = match &x.index_method {
+        None => IndexMethod::Btree,
+        Some(m) => {
+            let m = b.ident(m);
+            IndexMethod::from_name(&m).ok_or_else(|| {
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist"))
+            })?
+        }
+    };
+    reject_key_enforced("EXCLUDE", x.characteristics.as_ref())?;
+    let (deferrable, initially_deferred) = key_deferrability(x.characteristics.as_ref())?;
+    stored::table_expr_scope(b, &tctx.table_name, &tctx.columns)?;
+    let parts = exclusion_parts(b, x, tctx, method);
+    b.scopes.pop();
+    let (keys, operators, predicate) = parts?;
+    let include = ident_list(b, &x.include);
+    let mut spec =
+        ConstraintSpec::new(ConstraintSpecKind::Exclusion { method, keys, operators, include, predicate });
+    spec.name = name;
+    spec.deferrable = deferrable;
+    spec.initially_deferred = initially_deferred;
+    Ok(spec)
+}
+
+/// Keys, operators and predicate of an EXCLUDE constraint (the caller has pushed the table scope).
+fn exclusion_parts(
+    b: &mut Binder,
+    x: &ExcludeConstraint,
+    tctx: &ConstraintTableCtx,
+    method: IndexMethod,
+) -> Result<(Vec<IndexKeySpec>, Vec<Oid>, Option<StoredExpr>)> {
+    let mut keys = Vec::with_capacity(x.elements.len());
+    let mut operators = Vec::with_capacity(x.elements.len());
+    for element in &x.elements {
+        let base = &element.column.column.expr;
+        let Expr::Identifier(id) = base else {
+            return Err(PgError::unimplemented("SQL-16", "expressions in exclusion constraints"));
+        };
+        let column = b.ident(id);
+        let Some(ty) = tctx.columns.iter().find(|c| c.0 == column).map(|c| c.1) else {
+            return Err(diag::undefined_column(None, &column, None));
+        };
+        let opclass = match &element.column.operator_class {
+            Some(n) => Some(super::ddl_index::resolve_table_opclass(b, n, ty.oid, method)?),
+            None => None,
+        };
+        let op_name = match &element.operator {
+            ExcludeConstraintOperator::Token(t) => t.clone(),
+            ExcludeConstraintOperator::PGOperator(parts) => parts.last().cloned().unwrap_or_default(),
+        };
+        let left = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);
+        let right = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);
+        let applied = super::expr_ops::make_op(b, &op_name, Some(left), right, None)?;
+        let ExprKind::Op(applied) = applied.kind else {
+            return Err(PgError::unimplemented("SQL-16", format!("operator {op_name} in an exclusion constraint")));
+        };
+        let options = &element.column.column.options;
+        keys.push(IndexKeySpec {
+            column: Some(column),
+            expr: None,
+            expr_func_name: None,
+            expr_type: None,
+            opclass,
+            collation: None,
+            descending: matches!(options.sort, Some(OrderBySort::Desc)),
+            nulls_first: options.nulls_first,
+        });
+        operators.push(applied.op.op);
+    }
+    let predicate = match &x.where_clause {
+        Some(e) => {
+            let names = |attnum: i16| -> Option<String> { column_name_of(tctx, attnum) };
+            let mut attnums: Vec<i16> = Vec::new();
+            let ec = ExprCtx { clause: ExprClause::IndexPredicate, ..ExprCtx::index_expr() };
+            let (_, stored_expr) = stored::bind_ddl_expr(b, e, ec, None, tctx.table_oid, &mut attnums, &names)?;
+            Some(stored_expr)
+        }
+        None => None,
+    };
+    Ok((keys, operators, predicate))
 }
 
 /// Bind a column-level PRIMARY KEY / UNIQUE / REFERENCES / CHECK option of column `column` into a

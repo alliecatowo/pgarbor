@@ -129,7 +129,7 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
                 }
             }
             ConstraintSpecKind::Check { .. } => {}
-            ConstraintSpecKind::Exclusion => {}
+            ConstraintSpecKind::Exclusion { .. } => {}
         }
         if let Some(n) = &c.name {
             if !names.insert(n.as_str()) {
@@ -423,7 +423,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         for c in &spec.constraints {
-            if matches!(c.kind, ConstraintSpecKind::ForeignKey { .. } | ConstraintSpecKind::Exclusion) {
+            if matches!(c.kind, ConstraintSpecKind::ForeignKey { .. } | ConstraintSpecKind::Exclusion { .. }) {
                 specs.push(c.clone());
             }
         }

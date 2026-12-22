@@ -753,6 +753,7 @@ mod tests {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,

@@ -340,6 +340,19 @@ impl Txn {
         }
     }
 
+    /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
+    /// whatever the statement snapshot is.
+    pub fn scan_latest(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let head = fresh_head(self)?;
+        let base = head.tree.scan(lower, upper)?;
+        crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
+    }
+
     /// Lock a data-tree key (module docs).
     pub fn lock_key(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LockOutcome> {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));

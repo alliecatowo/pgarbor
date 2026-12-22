@@ -51,6 +51,7 @@ pub mod dml_update;
 pub mod error;
 mod event_trigger;
 pub mod eval;
+pub(crate) mod exclusion;
 pub mod eval_call;
 pub mod eval_cast;
 pub mod eval_json;
