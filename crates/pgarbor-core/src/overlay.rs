@@ -57,6 +57,8 @@ pub struct ReadView {
     images: Arc<Mutex<BeforeImages>>,
     /// The committed tree the view reads; `None` = the transaction's current snapshot.
     pub(crate) base: Option<Arc<TxnSnapshot>>,
+    /// Tells other sessions that the snapshot is still in use.
+    pub(crate) mark: Option<Arc<crate::session::CursorMark>>,
 }
 
 impl ReadView {
@@ -130,7 +132,7 @@ impl Overlay {
     fn preserve(&mut self, key: &[u8], undo: bool) {
         let map = &self.map;
         self.views.retain(|weak| {
-            let Some(view) = weak.upgrade().map(|images| ReadView { images, base: None }) else { return false };
+            let Some(view) = weak.upgrade().map(|images| ReadView { images, base: None, mark: None }) else { return false };
             let mut images = view.before();
             let before = images
                 .entry(key.to_vec())

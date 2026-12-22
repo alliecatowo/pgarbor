@@ -2,7 +2,8 @@
 //!
 //! Every tag carries the branch AND the logical database: two branches (or two databases of one
 //! branch) never contend, matching PG where lock tags include the database OID.
-use pgarbor_common::{BranchId, Oid, RelId, Result};
+use crate::types::SessionId;
+use pgarbor_common::{BranchId, Oid, RelId, Result, TxnId};
 
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -17,6 +18,9 @@ pub enum LockTag {
     Advisory { branch: BranchId, database: Oid, key1: u32, key2: u32, field4: u16 },
     /// Non-relation catalog object (schema, type, ...) for DDL serialization (PG LOCKTAG_OBJECT).
     Object { branch: BranchId, database: Oid, classid: Oid, objid: Oid, objsubid: i32 },
+    /// A running transaction (PG LOCKTAG_VIRTUALTRANSACTION), held Exclusive by itself. It gets an entry
+    /// only once somebody waits for it (`LockManager::wait_for_transaction`).
+    VirtualTransaction { branch: BranchId, database: Oid, session: SessionId, txn: TxnId },
 }
 
 impl LockTag {
@@ -25,7 +29,8 @@ impl LockTag {
             LockTag::Relation { branch, .. }
             | LockTag::Key { branch, .. }
             | LockTag::Advisory { branch, .. }
-            | LockTag::Object { branch, .. } => *branch,
+            | LockTag::Object { branch, .. }
+            | LockTag::VirtualTransaction { branch, .. } => *branch,
         }
     }
 
@@ -34,7 +39,8 @@ impl LockTag {
             LockTag::Relation { database, .. }
             | LockTag::Key { database, .. }
             | LockTag::Advisory { database, .. }
-            | LockTag::Object { database, .. } => *database,
+            | LockTag::Object { database, .. }
+            | LockTag::VirtualTransaction { database, .. } => *database,
         }
     }
 
@@ -52,13 +58,14 @@ impl LockTag {
     }
 
     /// `pg_locks.locktype`: Relation → `relation`, Key → `tuple`, Advisory → `advisory`,
-    /// Object → `object`.
+    /// Object → `object`, VirtualTransaction → `virtualxid`.
     pub fn locktype(&self) -> Result<&'static str> {
         Ok(match self {
             LockTag::Relation { .. } => "relation",
             LockTag::Key { .. } => "tuple",
             LockTag::Advisory { .. } => "advisory",
             LockTag::Object { .. } => "object",
+            LockTag::VirtualTransaction { .. } => "virtualxid",
         })
     }
 
@@ -66,6 +73,7 @@ impl LockTag {
     /// Relation → `relation <relid> of database <db>`;
     /// Advisory → `advisory lock [<db>,<key1>,<key2>,<field4>]`;
     /// Object → `object <objid> of class <classid> of database <db>`;
+    /// VirtualTransaction → `virtual transaction <pid>/<txn>`, the `virtualxid` of `pg_locks`;
     /// Key → `tuple of relation <relid> of database <db>` (we have no ctid). NOTE: waits on Key
     /// tags are REPORTED as `ShareLock on transaction <holder txn id>` by the deadlock module, the
     /// way PostgreSQL reports row-lock waits; this description is used only for pg_locks/debug.
@@ -85,6 +93,7 @@ impl LockTag {
             LockTag::Object { database, classid, objid, .. } => {
                 format!("object {objid} of class {classid} of database {database}")
             }
+            LockTag::VirtualTransaction { session, txn, .. } => format!("virtual transaction {}/{}", session.0, txn.0),
         })
     }
 
@@ -96,6 +105,7 @@ impl LockTag {
             LockTag::Key { .. } => "transactionid",
             LockTag::Advisory { .. } => "advisory",
             LockTag::Object { .. } => "object",
+            LockTag::VirtualTransaction { .. } => "virtualxid",
         })
     }
 }

@@ -147,6 +147,12 @@ pub fn with_rowid(probe: &[u8], rowid: u64) -> Vec<u8> {
 /// posting list, which a backward scan returns in ascending row order.
 const BUILT: u8 = 0x80;
 
+/// Whether two values of one key of `idx` say the same, however they got there.
+pub(crate) fn same_entry(idx: &IndexDesc, a: &[u8], b: &[u8]) -> bool {
+    let marked = !crate::index_method::handles(idx);
+    a == b || marked && a.get(1..) == b.get(1..) && a.first().map(|x| x & !BUILT) == b.first().map(|x| x & !BUILT)
+}
+
 /// Marks the value of an entry written by an index build.
 pub fn mark_built(value: &mut [u8]) {
     if let Some(first) = value.first_mut() {
@@ -692,6 +698,7 @@ mod tests {
 
     fn int4_index(unique: bool, nulls_not_distinct: bool) -> IndexDesc {
         IndexDesc {
+            valid: true,
             oid: 16401,
             name: "t_a_idx".to_string(),
             unique,

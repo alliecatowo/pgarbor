@@ -38,6 +38,8 @@ mod hash_join_space;
 mod gist_order;
 mod hash_memory;
 mod heap_space;
+mod concurrent_index;
+mod index_unfinished;
 mod row_order;
 mod catalog_update;
 pub mod constraints;

@@ -5,7 +5,8 @@
 //! `access/index/genam.c` (`BuildIndexValueDescription`).
 //!
 //! ## Rules
-//! * Indexes are maintained for every `IndexDesc` of the table (`td.indexes`, PRIMARY KEY first).
+//! * Indexes are maintained for every `IndexDesc` of the table (`td.indexes`, PRIMARY KEY first), then
+//!   those a concurrent build is not done with (`td.unfinished`), by the rules of `index_unfinished`.
 //! * **Unique check** of entry `e` with `e.probe = Some(p)`: `ExecTxn::lock_and_read_latest(p,
 //!   ForUpdate, Block)` (waits for a concurrent inserter/deleter of the same key, then reports the
 //!   latest committed value merged with own writes). `Locked{value: Some(_)}` = a live conflicting
@@ -68,6 +69,7 @@ use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
 use crate::index_method::{self, compared};
+use crate::index_unfinished;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IdxKeyDesc, IndexDesc, TableDesc};
@@ -97,7 +99,7 @@ pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Resu
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
 /// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
 /// The 23505 for a key another row of `idx` holds.
-fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+pub(crate) fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
     let desc = key_desc(ex, idx, values)?;
     Ok(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
 }
@@ -159,15 +161,29 @@ fn stored_key(ex: &mut Executor, idx: &IndexDesc, e: EntryKey, rowid: u64) -> Re
 /// unique index `index`, must be the only one with its key (module docs, "Deferrable unique indexes").
 pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64) -> Result<()> {
     let td = table_desc(&*ex.cx, table)?;
-    let idx = td.index(index).ok_or_else(|| PgError::internal(format!("cache lookup failed for index {index}")))?;
     let Some(row) = rowstore::get_row(ex, &td, rowid)? else { return Ok(()) };
+    match td.index(index) {
+        Some(idx) => recheck(ex, &td, idx, rowid, &row)?,
+        // REINDEX CONCURRENTLY has given the constraint its new index since.
+        None if index_unfinished::is_unfinished(&td, index) => {
+            for idx in td.indexes.iter().filter(|i| i.deferrable) {
+                recheck(ex, &td, idx, rowid, &row)?;
+            }
+        }
+        None => return Err(PgError::internal(format!("cache lookup failed for index {index}"))),
+    }
+    index_unfinished::settle(ex, &td, rowid, &row)
+}
+
+/// [`fire_unique_recheck`] in one finished index, for the stored image `row`.
+fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     if !idx.exclusion.is_empty() {
-        return crate::exclusion::check(ex, &td, idx, rowid, &row);
+        return crate::exclusion::check(ex, td, idx, rowid, row);
     }
     if idx.is_compared() {
-        return compared::check_unique(ex, &td, idx, rowid, &row);
+        return compared::check_unique(ex, td, idx, rowid, row);
     }
-    let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
+    let Some(e) = index_key::make_entry(ex, idx, rowid, row)? else { return Ok(()) };
     let Some(probe) = &e.probe else { return Ok(()) };
     let own = index_key::with_rowid(probe, rowid);
     if ex.txn().get(&own)?.is_none() {
@@ -210,6 +226,7 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
         }
         check_exclusion(ex, td, idx, rowid, row, &mut rechecks)?;
     }
+    index_unfinished::row_changed(ex, td, rowid, None, Some(row))?;
     Ok(rechecks)
 }
 
@@ -250,7 +267,7 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
             ex.txn().delete_without_existence_read(&key)?;
         }
     }
-    Ok(())
+    index_unfinished::row_changed(ex, td, rowid, Some(old_row), None)
 }
 
 /// Whether an UPDATE assigning `cols` can change the entries of `idx`. Conservative: expression
@@ -322,6 +339,7 @@ pub fn update_entries(
         }
         check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
     }
+    index_unfinished::row_changed(ex, td, rowid, Some(old_row), Some(new_row))?;
     Ok(rechecks)
 }
 
@@ -342,7 +360,22 @@ pub fn find_conflict(
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
-        let blocker = match probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)? {
+        let mut probe = probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)?;
+        if matches!(probe, Probe::Done(None)) && arbiters.is_none() {
+            probe = match index_unfinished::look(ex, td, row)? {
+                index_unfinished::Look::Clear => probe,
+                index_unfinished::Look::Wait(writer) => Probe::Wait(writer),
+                index_unfinished::Look::Conflict(idx, rowid) => {
+                    crate::exclusion::release_all(ex, td)?;
+                    Probe::Done(Some(if lock_row {
+                        conflicting_row(ex, td, idx, rowid)?
+                    } else {
+                        ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false }
+                    }))
+                }
+            };
+        }
+        let blocker = match probe {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
                 Some(blocker) => blocker,
                 None => return Ok(None),
@@ -692,7 +725,9 @@ mod tests {
                 storage: None,
             compression: None,
             }],
+            unfinished: Vec::new(),
             indexes: vec![IndexDesc {
+                valid: true,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,

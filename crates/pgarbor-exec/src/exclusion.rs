@@ -341,6 +341,7 @@ mod tests {
             kind: RelKind::Table,
             cols: Vec::new(),
             indexes: Vec::new(),
+            unfinished: Vec::new(),
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
