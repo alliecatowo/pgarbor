@@ -270,6 +270,11 @@ impl Txn {
         self.begin_statement()
     }
 
+    /// Forget a snapshot nothing has used; the next [`Txn::begin_statement`] takes another.
+    pub fn release_snapshot(&mut self) {
+        self.snapshot = None;
+    }
+
     pub fn id(&self) -> TxnId {
         self.id
     }

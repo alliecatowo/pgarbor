@@ -518,7 +518,13 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o)),
+        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o).map(|mut dep| {
+            // The table being created names itself: the catalog fills in its OID.
+            if dep.oid == pgarbor_catalog::pending::PENDING_RELATION {
+                dep.oid = pgarbor_catalog::ddl::spec::SELF_REL;
+            }
+            dep
+        })),
         ExprKind::SubLink(sl) => {
             for dep in sublink_dependencies(&sl.subquery, table)? {
                 push_dep(out, dep);

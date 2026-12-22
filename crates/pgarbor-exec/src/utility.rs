@@ -205,6 +205,7 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
+    cx.stmt.snapshot_unused = true;
     let guc = cx.se.guc;
     let services = cx.se.services;
     cx.txn.end_and_restart(commit, &mut |committed| {

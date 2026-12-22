@@ -1,4 +1,5 @@
 //! Statement execution (PG `exec_stmt_*`).
+use std::cell::Cell;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::Function;
@@ -31,6 +32,14 @@ fn condition_matches(c: &PlCondition, e: &PgError) -> bool {
             }
             s.ends_with("000") && s[..2] == code[..2]
         }
+    }
+}
+
+/// Whether `stmt` is anything but a query without data-changing `WITH` parts.
+fn modifies(stmt: &BoundStatement) -> bool {
+    match stmt {
+        BoundStatement::Query(q) => q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_))),
+        _ => true,
     }
 }
 
@@ -300,15 +309,12 @@ impl Interp {
                 self.exec_fori(cx, label, var, *reverse, lower, upper, step.as_ref(), body)
             }
             PlStmtKind::ForQuery { label, targets, query, body } => {
-                let rows = self.open_query(cx, query)?;
+                // The loop's portal cannot be carried across a commit unless it is a SELECT that
+                // changes nothing (PG `PORTAL_ONE_SELECT`).
+                let writes = Cell::new(false);
+                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
                 self.flush_notices(cx);
-                // The loop's portal of a data-changing query cannot be carried across a commit.
-                let text = match query {
-                    PlQuery::Static(sql) => &sql.text,
-                    PlQuery::Execute { query, .. } => &query.text,
-                };
-                let first = text.split_whitespace().next().unwrap_or("");
-                let writes = ["insert", "update", "delete", "merge"].iter().any(|w| first.eq_ignore_ascii_case(w));
+                let writes = writes.get();
                 cx.stmt.writable_loops += u32::from(writes);
                 let flow = self.loop_over_rows(cx, label, targets, rows, body);
                 cx.stmt.writable_loops -= u32::from(writes);
@@ -640,8 +646,19 @@ impl Interp {
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
     pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
+        self.open_query_observed(cx, q, &|_| {})
+    }
+
+    /// [`Self::open_query`], showing the bound statement to `observe` before it runs.
+    fn open_query_observed(
+        &mut self,
+        cx: &mut ExecContext,
+        q: &PlQuery,
+        observe: &dyn Fn(&BoundStatement),
+    ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, &|stmt| {
+                observe(stmt);
                 if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
                 }
@@ -650,7 +667,10 @@ impl Interp {
             PlQuery::Execute { query, using } => {
                 let text = self.eval_query_string(cx, query)?;
                 let args = self.eval_using(cx, using)?;
-                self.run_dynamic(cx, &text, &args, &|_| Ok(()))
+                self.run_dynamic(cx, &text, &args, &|stmt| {
+                    observe(stmt);
+                    Ok(())
+                })
             }
         }
     }
