@@ -90,9 +90,9 @@ pub fn update_member(
             }
         }
     }
-    let updated: Vec<i16> = modified.clone();
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
+    let updated = dml_update::updated_columns(&modified, &mtd.stored_generated, has_trigger);
     let Some(new_member) = crate::triggers::before_row(ex.cx, &mtd, event, Some(&old_member), new_member, &updated)? else {
         return Ok(None);
     };
@@ -111,7 +111,7 @@ pub fn update_member(
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
-    let hint = if has_trigger { None } else { Some(modified.as_slice()) };
+    let hint = if has_trigger { None } else { Some(updated.as_slice()) };
     let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated, "updated")?;
     Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
