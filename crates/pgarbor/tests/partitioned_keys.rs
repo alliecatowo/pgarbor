@@ -68,3 +68,29 @@ fn root_index_adopts_existing_leaf_with_different_sort_order() {
     execute(&mut s, "CREATE INDEX root_idx ON p(a ASC NULLS FIRST)");
     assert_eq!(rows(&mut s,"SELECT count(*) FROM pg_index WHERE indrelid='c'::regclass"),vec![vec![Datum::Int8(1)]]);
 }
+
+#[test]
+fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE p (gone int, id int, a text, b text) PARTITION BY RANGE (id)",
+        "ALTER TABLE p DROP COLUMN gone",
+        // The partition has no dropped slot, so its column numbers differ from the parent's.
+        "CREATE TABLE l PARTITION OF p FOR VALUES FROM (0) TO (100)",
+        "CREATE UNIQUE INDEX ON p (id)",
+        "INSERT INTO p VALUES (1, 'a', 'b')",
+    ] {
+        execute(&mut s, sql);
+    }
+    let row = |a: &str, b: &str| vec![vec![pgarbor_types::Datum::Int4(1), pgarbor_types::Datum::Text(a.into()), pgarbor_types::Datum::Text(b.into())]];
+    assert_eq!(rows(&mut s, "INSERT INTO p VALUES (1, 'A', 'B') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING *"), row("A", "b"));
+    assert_eq!(
+        rows(&mut s, 
+            "INSERT INTO p VALUES (1, 'A2', 'B2') ON CONFLICT (id) DO UPDATE SET b = p.a || EXCLUDED.b \
+             WHERE p.b = 'b' AND EXCLUDED.a = 'A2' RETURNING *"
+        ),
+        row("A", "AB2")
+    );
+    assert_eq!(rows(&mut s, "SELECT id, a, b FROM l"), row("A", "AB2"));
+}
