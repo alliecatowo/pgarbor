@@ -473,6 +473,19 @@ fn legacy_strings_decode_backslashes_in_plain_literals() {
 }
 
 #[test]
+fn legacy_strings_check_a_continued_literal_as_a_whole() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    execute(&mut s, "SET escape_string_warning = off");
+    let got = rows(&mut s, "SELECT '\\303'\n'\\251', 'a\\303'\n'\\251' -- c\n'b', N'\\303'\n'\\251'");
+    assert_eq!(got, [[Datum::text("é"), Datum::text("aéb"), Datum::text("é")]]);
+    for sql in ["SELECT '\\303' ''", "SELECT '\\303'\n'x'"] {
+        assert_eq!(s.simple_query(sql).unwrap_err().sqlstate.code(), "22021", "{sql}");
+    }
+}
+
+#[test]
 fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
