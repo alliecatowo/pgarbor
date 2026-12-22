@@ -32,3 +32,16 @@ fn interval_week_fields_come_from_the_broken_down_fields() {
            ASSERT to_char(interval '14 mons -500 days', 'IW IYYY IDDD WW') = '-14 0000 -105 -10';
          END $$");
 }
+
+#[test]
+fn update_assigns_through_fields_and_subscripts() {
+    run("CREATE TYPE ct1 AS (tags text[], z int);
+         CREATE TABLE u1(c ct1, l ct1[]);
+         INSERT INTO u1 VALUES (NULL, NULL);
+         UPDATE u1 SET c.tags[2] = 'z';
+         UPDATE u1 SET l[1].z = 3;
+         DO $$ BEGIN
+           ASSERT (SELECT c::text FROM u1) = '([2:2]={z},)';
+           ASSERT (SELECT l::text FROM u1) = '{\"(,3)\"}';
+         END $$");
+}
