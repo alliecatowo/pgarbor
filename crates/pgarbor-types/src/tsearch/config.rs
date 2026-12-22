@@ -1,13 +1,13 @@
 //! Text search configurations and dictionaries, and the builtin ones.
 use super::parser;
-use pgarbor_common::Oid;
+use crate::tslex::{DictOption, Dictionary, OptionValue, Template};
+use pgarbor_common::{Oid, PgError, Result};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const DEFAULT_PARSER: Oid = 3722;
 pub const SIMPLE_CONFIG: Oid = 3748;
 pub const SIMPLE_DICT: Oid = 3765;
-pub const SIMPLE_TEMPLATE: Oid = 3727;
-pub const SNOWBALL_TEMPLATE: Oid = 13234;
 const FIRST_SNOWBALL_DICT: Oid = 13235;
 const ENGLISH_DICT: Oid = 13247;
 
@@ -24,13 +24,6 @@ pub const LANGUAGES: [&str; 29] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDef {
     pub mappings: BTreeMap<i32, Vec<Oid>>,
-}
-
-/// A dictionary: its template and `name = value` options.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DictDef {
-    pub template: Oid,
-    pub options: Vec<(String, String)>,
 }
 
 /// The builtin configuration with this OID.
@@ -62,16 +55,26 @@ pub fn builtin_config(oid: Oid) -> Option<ConfigDef> {
     Some(ConfigDef { mappings })
 }
 
-/// The builtin dictionary with this OID.
-pub fn builtin_dictionary(oid: Oid) -> Option<DictDef> {
-    if oid == SIMPLE_DICT {
-        return Some(DictDef { template: SIMPLE_TEMPLATE, options: Vec::new() });
-    }
-    let offset = oid.checked_sub(FIRST_SNOWBALL_DICT)?;
-    let language = *LANGUAGES.get(offset as usize / 2).filter(|_| offset % 2 == 0)?;
-    let mut options = vec![("language".to_string(), language.to_string())];
-    if super::build::stopword_list(language).is_some() {
-        options.push(("stopwords".to_string(), language.to_string()));
-    }
-    Some(DictDef { template: SNOWBALL_TEMPLATE, options })
+/// The builtin dictionary with this OID, initialized.
+pub fn builtin_dictionary(oid: Oid) -> Result<Option<Arc<Dictionary>>> {
+    let text = |name: &str, value: &str| DictOption {
+        name: name.to_string(),
+        value: Some(OptionValue::Text(value.to_string())),
+    };
+    let (template, options) = if oid == SIMPLE_DICT {
+        (Template::Simple, Vec::new())
+    } else {
+        let Some(offset) = oid.checked_sub(FIRST_SNOWBALL_DICT) else { return Ok(None) };
+        let Some(&language) = LANGUAGES.get(offset as usize / 2).filter(|_| offset % 2 == 0) else {
+            return Ok(None);
+        };
+        let mut options = vec![text("language", language)];
+        if crate::tslex::has_stop_words(language) {
+            options.push(text("stopwords", language));
+        }
+        (Template::Snowball, options)
+    };
+    let dictionary =
+        Dictionary::build(template, &options, &|_| Err(PgError::internal("unexpected subdictionary")))?;
+    Ok(Some(Arc::new(dictionary)))
 }

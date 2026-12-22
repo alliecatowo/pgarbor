@@ -57,8 +57,7 @@
 //! `format_type` names joined by `,` (no space, PG `format_procedure`); `Oper` → oprname;
 //! `Operator` → `+(integer,integer)`; `Namespace`/`Role`/`Collation` → quoted name (collation
 //! `"default"` is printed quoted as PG does). `Ok(None)` when the OID does not exist.
-use pgarbor_types::tsearch::{ConfigDef, DictDef};
-use pgarbor_types::tslex::{deserialize_options, OptionValue};
+use pgarbor_types::tsearch::ConfigDef;
 use crate::env::CatalogEnv;
 use crate::model::{Column, RangeTypeDef, Relation, StoredCast, TypeDef, TypeObj};
 use crate::snapshot::UserTypeRef;
@@ -889,24 +888,12 @@ impl TypeEnv for CatalogEnv {
     fn ts_config(&self, oid: Oid) -> Option<ConfigDef> {
         self.ts_config_by_oid(oid).map(|c| ConfigDef { mappings: c.mappings })
     }
-    fn ts_dictionary(&self, oid: Oid) -> Option<DictDef> {
-        let dict = self.ts_dict_by_oid(oid)?;
-        // The stored option text was written by `serialize_options`, so it parses back.
-        let options = match &dict.options {
-            Some(text) => deserialize_options(text).ok()?,
-            None => Vec::new(),
-        };
-        let options = options
-            .into_iter()
-            .map(|o| {
-                let value = match o.value {
-                    Some(OptionValue::Text(v) | OptionValue::Number(v)) => v,
-                    None => "true".to_string(),
-                };
-                (o.name, value)
-            })
-            .collect();
-        Some(DictDef { template: dict.template, options })
+    fn ts_dictionary(&self, oid: Oid) -> Result<Option<std::sync::Arc<pgarbor_types::tslex::Dictionary>>> {
+        if self.ts_dict_by_oid(oid).is_none() {
+            return Ok(None);
+        }
+        // The inherent method of the same name initializes the catalog row.
+        self.ts_dictionary(oid).map(Some)
     }
     fn user_cast_function(&self, func: Oid) -> Option<(u8, pgarbor_types::catalog_data::Volatility)> {
         let f = self.snapshot().function(func)?;

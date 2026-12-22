@@ -126,7 +126,7 @@ pub trait TypeEnv {
         crate::tsearch::config::builtin_config(oid)
     }
     /// The text search dictionary with this OID. The default knows the builtin ones.
-    fn ts_dictionary(&self, oid: Oid) -> Option<crate::tsearch::DictDef> {
+    fn ts_dictionary(&self, oid: Oid) -> Result<Option<std::sync::Arc<crate::tslex::Dictionary>>> {
         crate::tsearch::config::builtin_dictionary(oid)
     }
 }
