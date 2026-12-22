@@ -117,6 +117,7 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let ((), outcome) = run_ddl(cx, |ddl| {
         for (cmd, &table) in alter.commands.iter().flat_map(|cmd| tables.iter().map(move |table| (cmd, table))) {
@@ -330,6 +331,7 @@ fn alter_column_type_tree(
                         io_config: bind.io_config.clone(),
                         statement_timestamp: bind.statement_timestamp,
                         declared_params: Vec::new(),
+                        transform_null_equals: false,
                     };
                     let source = SourceMap::new(&default.expr.sql);
                     let mut binder = Binder::new(&ctx, &source);
