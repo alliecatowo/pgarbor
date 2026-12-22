@@ -870,7 +870,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let Some(col) = col else { return Ok(None) };
             Ok(Some(Ident {
                 schema: Some(nsname(env, ns)),
-                name: None,
+                name: Some(name.clone()),
                 identity: format!("{rel}.{}", qi(&col.name)?),
                 names: vec![schema, name, col.name.clone()],
                 args: Vec::new(),

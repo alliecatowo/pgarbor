@@ -156,6 +156,10 @@ fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident:
 /// PG names the session's temporary schema by its `pg_temp` alias in `schema_name`.
 fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Result<Option<(ObjectIdentity, bool)>> {
     let Some(mut ident) = object_identity(env, addr)? else { return Ok(None) };
+    // PG names only whole objects here; `pg_identify_object` also names a column after its relation.
+    if addr.sub_id != 0 {
+        ident.name = None;
+    }
     // PG `EventTriggerSQLDropAddObject`: a dropped trigger, policy or column default reports the schema
     // of its table, which leads its address names.
     if dropped && matches!(addr.class, ObjClass::Trigger | ObjClass::Policy | ObjClass::AttrDefault) {
