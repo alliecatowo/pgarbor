@@ -124,8 +124,8 @@ impl<'e> Printer<'e> {
         let saved_level = self.level;
         let scope = ScopeNamer {
             outer,
-            names: make_names(range_table, enclosing),
-            cols: range_table.iter().map(entry_cols).collect(),
+            names: make_names(self.env, range_table, enclosing),
+            cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
             qualify: true,
             transparent: false,
             has_range_table: true,
@@ -160,9 +160,10 @@ impl<'e> Printer<'e> {
         if *only {
             self.buf.push_str("ONLY ");
         }
-        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(name)? };
+        let now = current_name(self.env, *oid, name).to_string();
+        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(&now)? };
         self.buf.push_str(&rel);
-        if refname != name {
+        if *refname != now {
             if as_word {
                 self.buf.push_str(" AS");
             }
@@ -196,7 +197,7 @@ impl<'e> Printer<'e> {
             InsertSource::Query(q) => self.query_def(uncoerced_source(q), Some(scope), enc, true, None, false)?,
         }
         if let Some(oc) = &ins.on_conflict {
-            self.on_conflict(oc, scope)?;
+            self.on_conflict(&ins.target, oc, scope)?;
         }
         self.returning(&ins.range_table, &ins.returning, scope)
     }
@@ -205,7 +206,7 @@ impl<'e> Printer<'e> {
         self.buf.push_str("UPDATE ");
         self.dml_target(&u.range_table, u.target_rt, scope, false)?;
         self.buf.push_str(" SET ");
-        self.assignments(&u.assignments, scope)?;
+        self.assignments(&u.target, &u.assignments, scope)?;
         self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
         self.where_clause(u.where_.as_ref(), scope)?;
         self.returning(&u.range_table, &u.returning, scope)
@@ -244,7 +245,7 @@ impl<'e> Printer<'e> {
             match &when.action {
                 MergeActionKind::Update { assignments } => {
                     self.buf.push_str("UPDATE SET ");
-                    self.assignments(assignments, scope)?;
+                    self.assignments(&m.target, assignments, scope)?;
                 }
                 MergeActionKind::Delete => self.buf.push_str("DELETE"),
                 MergeActionKind::DoNothing => self.buf.push_str("DO NOTHING"),
@@ -273,7 +274,10 @@ impl<'e> Printer<'e> {
     }
 
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
-        let names = attnums.iter().map(|a| target_column(target, *a)).collect::<Result<Vec<String>>>()?;
+        let names = attnums
+            .iter()
+            .map(|a| Ok(current_column(self.env, target.oid, *a, &target_column(target, *a)?)))
+            .collect::<Result<Vec<String>>>()?;
         self.push_col_list(&names)
     }
 
@@ -341,10 +345,14 @@ impl<'e> Printer<'e> {
 
     /// `get_update_query_targetlist_def`: `(a, b) = (e1, e2)` prints as separate assignments, a multi-column
     /// sub-select keeps its column list.
-    fn assignments(&mut self, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
+    fn assignments(&mut self, target: &TargetTable, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut first = true;
         for a in list {
-            let names = a.targets.iter().map(|t| Ok(quote_identifier(&t.name)?)).collect::<Result<Vec<String>>>()?;
+            let names = a
+                .targets
+                .iter()
+                .map(|t| Ok(quote_identifier(&current_column(self.env, target.oid, t.attnum, &t.name))?))
+                .collect::<Result<Vec<String>>>()?;
             let single = std::slice::from_ref(&a.value);
             let values: &[BoundExpr] = match &a.value.kind {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
@@ -371,7 +379,7 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
-    fn on_conflict(&mut self, oc: &BoundOnConflict, scope: &ScopeNamer<'_>) -> Result<()> {
+    fn on_conflict(&mut self, target: &TargetTable, oc: &BoundOnConflict, scope: &ScopeNamer<'_>) -> Result<()> {
         self.buf.push_str(" ON CONFLICT");
         match &oc.arbiter.spec {
             ArbiterSpec::Any => {}
@@ -400,7 +408,7 @@ impl<'e> Printer<'e> {
             ConflictAction::DoNothing => self.buf.push_str(" DO NOTHING"),
             ConflictAction::DoUpdate { assignments, where_ } => {
                 self.buf.push_str(" DO UPDATE SET ");
-                self.assignments(assignments, scope)?;
+                self.assignments(target, assignments, scope)?;
                 self.where_clause(where_.as_ref(), scope)?;
             }
         }
@@ -428,6 +436,14 @@ fn target_column(target: &TargetTable, attnum: i16) -> Result<String> {
         .find(|c| c.attnum == attnum)
         .map(|c| c.name.clone())
         .ok_or_else(|| PgError::internal("target column is missing"))
+}
+
+/// The name column `attnum` of relation `oid` has in `env` (see [`current_name`]).
+fn current_column(env: &pgarbor_catalog::CatalogEnv, oid: Oid, attnum: i16, bound: &str) -> String {
+    env.snapshot()
+        .relation(oid)
+        .and_then(|r| r.columns.get(usize::try_from(attnum).ok()?.checked_sub(1)?))
+        .map_or_else(|| bound.to_string(), |c| c.name.clone())
 }
 
 // ---------------------------------------------------------------------------------------------

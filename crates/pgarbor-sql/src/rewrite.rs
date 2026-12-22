@@ -51,6 +51,7 @@
 //!   items when a subquery is present. Unqualified column names that provably belong to something else
 //!   are left unchanged.
 use pgarbor_catalog::ddl::spec::{ExprRewriter, NameChange};
+use pgarbor_catalog::model::{Function, Rule};
 use pgarbor_catalog::{CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::IoConfig;
@@ -63,6 +64,8 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use crate::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
+use crate::binder::routine::reprint_body;
+use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
 use crate::binder::stored::table_expr_scope;
 use crate::deparse::expr::deparse_expr;
@@ -98,6 +101,29 @@ impl ExprRewriter for SqlExprRewriter {
         };
         let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
         Ok(StoredExpr { sql, ..expr.clone() })
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        body: &StoredExpr,
+        function: &Function,
+        old_name: &str,
+        old: &CatalogEnv,
+        new: &CatalogEnv,
+    ) -> Result<StoredExpr> {
+        if !mentions(&body.sql, old_name) {
+            return Ok(body.clone());
+        }
+        let names = old.for_stored_text(&body.sql, &body.depends_on);
+        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
+        Ok(StoredExpr { sql, bound: None, ..body.clone() })
+    }
+
+    fn rewrite_rule(&self, table: Oid, rule: &Rule, old_name: &str, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
+        if !rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
+            return Ok(rule.clone());
+        }
+        reprint_rule(old, new, table, rule)
     }
 }
 
