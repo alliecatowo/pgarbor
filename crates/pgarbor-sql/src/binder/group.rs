@@ -566,10 +566,7 @@ impl<'a> Checker<'a> {
         if self.fd_proven.contains(&rt) {
             return true;
         }
-        let oid = match self.entry(rt) {
-            Ok(RangeEntry { kind: RangeKind::Relation { oid, .. }, .. }) => *oid,
-            _ => return false,
-        };
+        let Some(oid) = self.entry(rt).ok().and_then(RangeEntry::table_oid) else { return false };
         let env: &CatalogEnv = self.env;
         // A deferrable key may be violated while the query runs (PG `get_primary_key_attnos`).
         let pk = match env.snapshot().primary_key(oid) {

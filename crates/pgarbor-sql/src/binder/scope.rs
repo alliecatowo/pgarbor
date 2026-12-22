@@ -43,6 +43,7 @@
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
 use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
@@ -492,10 +493,7 @@ fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_commo
     if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
-    Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {
-        Some(RangeKind::Relation { oid, .. }) => Some(*oid),
-        _ => None,
-    })
+    Ok(entry_at(scope, rt_index).and_then(RangeEntry::table_oid))
 }
 
 /// Namespace item for range entry `rt_index`.
@@ -708,16 +706,22 @@ fn search_unqualified(b: &Binder, name: &str, pos: Option<u32>) -> Result<Option
     Ok(None)
 }
 
-/// Does the namespace item name relation `schema.name` (3-part references)?
-fn item_in_schema(scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -> bool {
-    if item.schema.as_deref() != Some(schema) {
-        return false;
+/// The relation that `[schema.]name` is, if there is one.
+fn named_relation(b: &Binder, schema: Option<&str>, name: &str) -> Option<pgarbor_common::Oid> {
+    match b.env.lookup_class(schema, name).ok()?? {
+        ClassRef::Relation(oid) | ClassRef::Sequence(oid) => Some(oid),
+        ClassRef::Index(_) | ClassRef::SystemIndex(_) => None,
     }
+}
+
+/// Does the namespace item name relation `schema.name` (3-part references)?
+fn item_in_schema(b: &Binder, scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -> bool {
     match item.rt_index.and_then(|rt| entry_at(scope, rt)) {
-        Some(entry) => match &entry.kind {
-            RangeKind::Relation { name: rel, .. } => rel.as_str() == name,
-            _ => false,
-        },
+        Some(RangeEntry { kind: RangeKind::Relation { name: rel, .. }, .. }) => {
+            item.schema.as_deref() == Some(schema) && rel.as_str() == name
+        }
+        // A view, or a table with row security.
+        Some(entry) => entry.relation_oid().is_some_and(|oid| named_relation(b, Some(schema), name) == Some(oid)),
         None => false,
     }
 }
@@ -732,7 +736,7 @@ pub(super) fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: O
                 continue;
             }
             if let Some(s) = schema {
-                if !item_in_schema(scope, item, s, name) {
+                if !item_in_schema(b, scope, item, s, name) {
                     continue;
                 }
             }
@@ -796,14 +800,6 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
         RangeKind::Relation { oid: 0, .. } => {
             Err(crate::diag::unsupported_construct("a whole-row reference in a table constraint expression", pos))
         }
-        RangeKind::Relation { oid, .. } => {
-            let rel = b
-                .env
-                .snapshot()
-                .relation(*oid)
-                .ok_or_else(|| PgError::internal(format!("binder: relation {oid} missing from catalog snapshot")))?;
-            Ok(TypeId::of(rel.rowtype))
-        }
         // A transition table has the rowtype of the table it was recorded for.
         RangeKind::Transition { table, .. } => b
             .env
@@ -811,7 +807,13 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
             .relation(table.relation)
             .map(|rel| TypeId::of(rel.rowtype))
             .ok_or_else(|| PgError::internal(format!("binder: relation {} missing from catalog snapshot", table.relation))),
-        _ => Ok(TypeId::RECORD),
+        _ => match entry.table_oid() {
+            Some(oid) => match b.env.snapshot().relation(oid) {
+                Some(rel) => Ok(TypeId::of(rel.rowtype)),
+                None => Err(PgError::internal(format!("binder: relation {oid} missing from catalog snapshot"))),
+            },
+            None => Ok(TypeId::RECORD),
+        },
     }
 }
 
@@ -876,10 +878,12 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
                 let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
                 (BoundExpr::column(0, rt, 0, ty), None)
             }
-            RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {
-                (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table: *oid, attnum: 0 }))
-            }
-            _ => (BoundExpr::column(0, rt, 0, ty), None),
+            _ => match entry.table_oid() {
+                Some(table) if scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {
+                    (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table, attnum: 0 }))
+                }
+                _ => (BoundExpr::column(0, rt, 0, ty), None),
+            },
         };
         (whole_row_refs(item)?, item.alias.clone().unwrap_or_default(), expr, origin)
     };
@@ -894,14 +898,16 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
 /// PG `errorMissingRTE`: a table name that exists but is not visible here is 42P01 "invalid
 /// reference"; otherwise "missing FROM-clause entry".
 fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
-    // PG `errorMissingRTE`: a relation written by its real name while it is in FROM under a visible
-    // alias (`FROM colref AS c ... colref.y`) gets the alias hint.
-    let aliased = b
+    // The first entry, innermost level first, that is this relation or has its name.
+    let oid = named_relation(b, schema, name);
+    let found = b
         .scopes
         .iter()
+        .rev()
         .flat_map(|scope| scope.range_table.iter())
-        .find(|entry| matches!(&entry.kind, RangeKind::Relation { name: rel, .. } if rel.as_str() == name) && entry.alias != name);
-    if let Some(entry) = aliased {
+        .find(|entry| entry.alias == name || (oid.is_some() && entry.relation_oid() == oid));
+    if let Some(entry) = found.filter(|entry| entry.alias != name) {
+        // The relation is in FROM under an alias (`FROM colref AS c ... colref.y`).
         let alias_visible = b
             .scopes
             .iter()
@@ -910,9 +916,8 @@ fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u
             return diag::invalid_from_reference_alias(name, &entry.alias, pos);
         }
     }
-    let exists = b.scopes.iter().any(|scope| scope.range_table.iter().any(|entry| entry.alias == name));
-    if exists {
-        let error = diag::invalid_from_reference(name, pos);
+    if let Some(entry) = found {
+        let error = diag::invalid_from_reference(name, &entry.alias, pos);
         if lateral_hint_applies(b, schema, name) {
             error.with_hint("To reference that table, you must mark this subquery with LATERAL.")
         } else {
@@ -928,7 +933,7 @@ fn lateral_hint_applies(b: &Binder, schema: Option<&str>, name: &str) -> bool {
         let mut matches = scope.namespace.iter().enumerate().filter(|(_, item)| {
             item.rel_visible
                 && item.alias.as_deref() == Some(name)
-                && schema.is_none_or(|schema| item_in_schema(scope, item, schema, name))
+                && schema.is_none_or(|schema| item_in_schema(b, scope, item, schema, name))
         });
         if let Some((index, item)) = matches.next() {
             return lateral_hidden(item)
