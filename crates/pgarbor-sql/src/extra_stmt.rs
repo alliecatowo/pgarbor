@@ -14,11 +14,41 @@
 //! PRIVILEGES`, `SECURITY LABEL`, `CREATE TABLESPACE`, `ALTER SYSTEM`, `CREATE EVENT TRIGGER`,
 //! `CREATE FOREIGN TABLE`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `CREATE STATISTICS`,
 //! `CREATE ACCESS METHOD`, `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
-//! `CREATE USER MAPPING`, `CREATE AGGREGATE`, `CREATE CONVERSION`, `ALTER DEFAULT PRIVILEGES`,
+//! `CREATE USER MAPPING`, `CREATE AGGREGATE`, `CREATE CONVERSION`,
 //! `SECURITY LABEL`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `LOAD`,
 //! `START`-less `DECLARE`...) become [`ExtraStatement::Unsupported`] so the binder reports 0A000
 //! instead of a bogus 42601.
 use sqlparser::ast::{Ident, ObjectName, OperateFunctionArg};
+
+/// The `ON <kind>` target of `ALTER DEFAULT PRIVILEGES` (gram.y `defacl_privilege_target`).
+/// `ROUTINES` is an alias of `FUNCTIONS` and maps to [`DefaultAclObject::Functions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultAclObject {
+    Tables,
+    Sequences,
+    Functions,
+    Types,
+    Schemas,
+    LargeObjects,
+}
+
+/// `ALTER DEFAULT PRIVILEGES` (gram.y `AlterDefaultPrivilegesStmt`). `for_roles` and `schemas` are
+/// empty when the clause is absent. `privileges` is `None` for `ALL [PRIVILEGES]`, otherwise the
+/// written privilege names (unquoted names keep their source spelling). `has_column_list` is true
+/// when any privilege carries a `(column, ...)` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlterDefaultPrivileges {
+    pub for_roles: Vec<Ident>,
+    pub schemas: Vec<Ident>,
+    pub is_grant: bool,
+    pub grant_option_for: bool,
+    pub privileges: Option<Vec<Ident>>,
+    pub has_column_list: bool,
+    pub object: DefaultAclObject,
+    pub grantees: Vec<Ident>,
+    pub with_grant_option: bool,
+    pub cascade: bool,
+}
 
 /// Which command an [`ExtraStatement::TransactionModes`] was written as.
 // CONTRACT
@@ -280,6 +310,10 @@ pub enum ExtraStatement {
     /// `REVOKE [{ADMIN|INHERIT|SET} OPTION FOR] role, ... FROM member, ... [GRANTED BY r] [CASCADE|RESTRICT]`
     /// (gram.y `RevokeRoleStmt`); `option_for` is the written option name.
     RevokeRole { option_for: Option<Ident>, roles: Vec<Ident>, grantees: Vec<Ident>, grantor: Option<Ident>, cascade: bool },
+    /// `ALTER DEFAULT PRIVILEGES [FOR {ROLE|USER} r, ...] [IN SCHEMA s, ...] {GRANT ... | REVOKE [GRANT
+    /// OPTION FOR] ...}` (gram.y `AlterDefaultPrivilegesStmt`). Bound by `binder::ddl_grant`, which
+    /// validates it like PG and then reports 0A000 (default ACL storage is not implemented).
+    AlterDefaultPrivileges(AlterDefaultPrivileges),
     /// `ALTER TABLE [IF EXISTS] [ONLY] name RESET (..) [, SET (..) | RESET (..) ...]` (sqlparser has no
     /// `RESET` ALTER TABLE action).
     AlterTableOptions { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
@@ -298,7 +332,7 @@ pub enum ExtraStatement {
     AlterViewOwner { if_exists: bool, name: ObjectName, role: Ident },
     /// A PostgreSQL command PGArbor recognizes but does not implement: reported as 0A000
     /// `<feature> is not supported by PGArbor yet`. Examples of `feature`: `CREATE RULE`,
-    /// `CREATE CAST`, `ALTER SYSTEM`, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`.
+    /// `CREATE CAST`, `ALTER SYSTEM`, `SECURITY LABEL`.
     Unsupported { feature: String },
 }
 
