@@ -160,6 +160,37 @@ fn a_branch_reader_takes_no_connection_slot() {
 }
 
 #[test]
+fn a_lock_cycle_across_branches_is_a_deadlock() {
+    use std::sync::{Arc, Barrier};
+
+    let (db, main) = setup();
+    drop(main);
+    let locked = Arc::new(Barrier::new(2));
+    let workers: Vec<_> = [("main", "dev"), ("dev", "main")]
+        .into_iter()
+        .map(|(own, other)| {
+            let (db, locked) = (db.clone(), locked.clone());
+            std::thread::spawn(move || {
+                let mut s = session(&db, own);
+                // The timeout only keeps an undetected cycle from hanging the test.
+                execute(&mut s, "SET deadlock_timeout = 50; SET statement_timeout = '20s'");
+                execute(&mut s, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+                locked.wait();
+                let read = s.simple_query(&format!("SELECT * FROM pgarbor_table_at('{other}', 't')"));
+                execute(&mut s, "ROLLBACK");
+                read.map(drop).map_err(|e| (e.sqlstate.code().to_string(), e.message))
+            })
+        })
+        .collect();
+    let mut results: Vec<_> = workers.into_iter().map(|w| w.join().expect("session finished")).collect();
+    results.sort();
+    // One side is the victim; the other may be too if both checked before either rolled back.
+    let deadlock = ("40P01".to_string(), "deadlock detected".to_string());
+    assert!(results.iter().all(|r| r.as_ref().err().is_none_or(|e| *e == deadlock)), "{results:?}");
+    assert!(results.iter().any(|r| r.is_err()), "{results:?}");
+}
+
+#[test]
 fn cancel_interrupts_a_blocked_branch_reader() {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};

@@ -57,14 +57,36 @@ pub(crate) fn read(
     let opts = SessionOptions { user: request.session_role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
     let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.session_role)?;
     reader.handle.shared().interrupts.set_parent(caller);
+    // The caller waits for the reader from here on, which a lock cycle may run through.
+    let serving = Serving::new(db, reader.handle.shared().id, caller.id);
     declare(&mut reader, request)?;
-    Ok(Box::new(Rows { reader: Some(reader), caller: Arc::clone(caller), batch: Vec::new().into_iter() }))
+    Ok(Box::new(Rows { reader: Some(reader), _serving: serving, caller: Arc::clone(caller), batch: Vec::new().into_iter() }))
+}
+
+/// Keeps the reader and its caller one process to deadlock detection while this lives.
+struct Serving {
+    db: Database,
+    reader: pgarbor_core::SessionId,
+}
+
+impl Serving {
+    fn new(db: &Database, reader: pgarbor_core::SessionId, caller: pgarbor_core::SessionId) -> Self {
+        db.inner.engine.locks().serve(reader, caller);
+        Serving { db: db.clone(), reader }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.db.inner.engine.locks().end_serving(self.reader);
+    }
 }
 
 /// The rows of an open read. The reader session, with its snapshot and locks, lasts until the last
 /// row is fetched or this is dropped.
 struct Rows {
     reader: Option<Session>,
+    _serving: Serving,
     caller: Arc<pgarbor_core::SessionShared>,
     batch: std::vec::IntoIter<Vec<Datum>>,
 }
