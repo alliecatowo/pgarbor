@@ -211,28 +211,6 @@ pub trait SessionInfo {
         let _ = (view, include_triggers, column);
         Ok(0)
     }
-    /// `pg_get_viewdef` of a stored view. The catalog keeps one fully parenthesized text; printing it
-    /// for the caller's search_path, or pretty, takes the binder, which the engine supplies. `None`
-    /// means the stored text is all there is.
-    fn print_viewdef(&self, env: &CatalogEnv, rel: Oid, pretty_paren: bool, wrap_column: usize) -> Result<Option<String>> {
-        let _ = (env, rel, wrap_column);
-        if pretty_paren {
-            return Err(PgError::unimplemented("SQL-43", "pretty-printed view definitions in this session"));
-        }
-        Ok(None)
-    }
-    /// The user rule `rule` of `table` with its texts printed pretty, for `pg_get_ruledef(oid, true)`.
-    /// Like [`Self::print_viewdef`] it takes the binder.
-    fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
-        let _ = (env, table, rule);
-        Err(PgError::unimplemented("SQL-43", "pretty-printed rule definitions in this session"))
-    }
-    /// The stored expression `expr` of relation `table` printed pretty, for `pg_get_constraintdef(oid, true)`
-    /// and `pg_get_indexdef(oid, n, true)`. Like [`Self::pretty_viewdef`] it takes the binder.
-    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, expr: &crate::StoredExpr) -> Result<String> {
-        let _ = (env, table, expr);
-        Err(PgError::unimplemented("SQL-43", "pretty-printed expressions in this session"))
-    }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())

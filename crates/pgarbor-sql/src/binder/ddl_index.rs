@@ -19,7 +19,7 @@
 //!   table scope with `ExprCtx::index_expr()` (functions must be IMMUTABLE: 42P17 `functions in index
 //!   expression must be marked IMMUTABLE`; no aggregates/windows/sub-selects/SRFs), store with
 //!   `stored::store_expr` (canonical text like `lower(name)`), `expr_type` = result type,
-//!   `expr_func_name` = the name `FigureIndexColname` gives the expression, if any (drives the attribute name). `COLLATE`,
+//!   `expr_func_name` = the name the written expression suggests (drives the attribute name). `COLLATE`,
 //!   operator class (`name_ops` — resolved by name among the builtin opclasses of the method:
 //!   `text_pattern_ops`, `int4_ops`, `jsonb_path_ops`...; unknown 42704 `operator class "x" does not
 //!   exist for access method "btree"`), `ASC|DESC`, `NULLS FIRST|LAST` (explicit only).

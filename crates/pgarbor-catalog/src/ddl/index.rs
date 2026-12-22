@@ -162,12 +162,26 @@ impl<'a> CatalogTxn<'a> {
     pub fn set_index_valid(&mut self, index: Oid, valid: bool) -> Result<()> {
         self.update_index(index, |i| {
             i.valid = valid;
+            i.state = IndexState::Unready;
+            Ok(())
+        })
+    }
+
+    /// Move an index that is not valid to another stage of its concurrent build or removal (PG
+    /// `index_set_state_flags`).
+    pub fn set_index_state(&mut self, index: Oid, state: IndexState) -> Result<()> {
+        self.update_index(index, |i| {
+            if i.valid {
+                return Err(PgError::internal(format!("index \"{}\" is valid", i.name)));
+            }
+            i.state = state;
             Ok(())
         })
     }
 
     /// First step of REINDEX CONCURRENTLY (PG `index_concurrently_create_copy`): an invalid index like
-    /// `index`, named after it with the suffix `_ccnew`. It backs no constraint.
+    /// `index`, named after it with the suffix `_ccnew`. It backs no constraint, but defers the check for
+    /// duplicates like `index`.
     pub fn copy_index(&mut self, index: Oid) -> Result<Oid> {
         let env = self.env()?;
         let source = index_of(&env, index)?;
@@ -178,9 +192,9 @@ impl<'a> CatalogTxn<'a> {
             name,
             primary: false,
             exclusion: false,
-            immediate: true,
             clustered: false,
             valid: false,
+            state: IndexState::Unready,
             replident: false,
             constraint: None,
             parent: 0,
@@ -189,14 +203,28 @@ impl<'a> CatalogTxn<'a> {
         Ok(oid)
     }
 
-    /// Last step of REINDEX CONCURRENTLY (PG `index_concurrently_swap` and the drop of the old index):
-    /// `copy` takes the name, the constraint and everything else recorded for `index`, which is removed.
-    pub fn replace_index(&mut self, index: Oid, copy: Oid) -> Result<()> {
+    /// REINDEX CONCURRENTLY after the build (PG `index_concurrently_swap`): `copy` takes the name, the
+    /// constraint and everything else recorded for `index` and becomes valid. `index` is left invalid
+    /// under a name with the suffix `_ccold`, still kept up to date for the transactions that use it.
+    pub fn swap_index(&mut self, index: Oid, copy: Oid) -> Result<()> {
         let env = self.env()?;
         let source = index_of(&env, index)?;
         let table = source.table;
-        self.remove(ObjKind::Index, index)?;
-        self.put(CatalogObject::Index(Index { oid: copy, valid: true, ..source }))?;
+        let name = naming::choose_relation_name(env.snapshot(), source.namespace, &source.name, None, "ccold", &[])?;
+        self.put(CatalogObject::Index(Index {
+            name,
+            primary: false,
+            exclusion: false,
+            immediate: true,
+            clustered: false,
+            valid: false,
+            state: IndexState::Ready,
+            replident: false,
+            constraint: None,
+            parent: 0,
+            ..source.clone()
+        }))?;
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, ..source }))?;
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
@@ -222,11 +250,20 @@ impl<'a> CatalogTxn<'a> {
         self.replace_dependent(&ObjectAddress::relation(index), &ObjectAddress::relation(copy))?;
         if self.data().stats.contains_key(&table) {
             self.update_stats(table, |s| {
-                s.indexes.retain(|i| i.index != copy);
-                s.indexes.iter_mut().filter(|i| i.index == index).for_each(|i| i.index = copy);
+                // The build measured the copy; what ANALYZE found out about the expressions still holds.
+                let Some(old) = s.indexes.iter().position(|i| i.index == index).map(|at| s.indexes.remove(at)) else { return };
+                match s.indexes.iter_mut().find(|i| i.index == copy) {
+                    Some(built) => built.columns = old.columns,
+                    None => s.indexes.push(IndexStats { index: copy, ..old }),
+                }
             })?;
         }
         Ok(())
+    }
+
+    /// Remove the index [`CatalogTxn::swap_index`] left behind. Its data is the caller's.
+    pub fn drop_swapped_index(&mut self, index: Oid) -> Result<()> {
+        self.remove(ObjKind::Index, index)
     }
 
     /// REINDEX writes every entry again, so the index takes the order its collations ask for now: entries
@@ -419,6 +456,7 @@ impl<'a> CatalogTxn<'a> {
             immediate,
             clustered: false,
             valid: true,
+            state: IndexState::Unready,
             replident: false,
             predicate: spec.predicate.clone(),
             constraint,

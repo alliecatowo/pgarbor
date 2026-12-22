@@ -78,6 +78,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::index_am;
 use crate::model::*;
+use crate::printer::{PrintStyle, TextOwner};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind};
 use pgarbor_types::context::TypeEnv;
@@ -121,38 +122,6 @@ fn flatten_reloptions(opts: &[String]) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
-/// Pretty mode drops the parentheses around a top-level operator expression. Only the unambiguous
-/// shape is rewritten: one enclosing pair whose interior has no parentheses other than call syntax.
-/// Nested operator trees keep their stored (fully parenthesized) text.
-fn pretty_top_level(sql: &str) -> &str {
-    let Some(inner) = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-        return sql;
-    };
-    let (mut depth, mut quote, mut prev) = (0i32, None, ' ');
-    for c in inner.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '(' => {
-                if !(prev.is_alphanumeric() || prev == '_' || prev == '"') {
-                    return sql;
-                }
-                depth += 1;
-            }
-            None if c == ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return sql;
-                }
-            }
-            None => {}
-        }
-        prev = c;
-    }
-    inner
-}
-
 /// How an index expression key is printed by `pg_get_indexdef` (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
 pub fn index_expr_key_text(sql: &str) -> String {
     if looks_like_function(sql) {
@@ -160,68 +129,6 @@ pub fn index_expr_key_text(sql: &str) -> String {
     } else {
         format!("({sql})")
     }
-}
-
-/// Stored expression text with its `CASE`s laid out as PG's deparser prints them outside error
-/// messages (`PRETTYFLAG_INDENT`, which every `pg_get_*def` and `pg_get_expr` sets): each `CASE`,
-/// `WHEN`, `ELSE` and `END` starts a line, one step of four further for each enclosing `CASE`.
-pub(crate) fn case_layout(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut level = 0usize;
-    let mut chars = sql.char_indices().peekable();
-    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    while let Some((start, c)) = chars.next() {
-        if c == '\'' || c == '"' {
-            // In `E'...'` a backslash also escapes the next character.
-            let escapes = c == '\'' && out.ends_with('E');
-            out.push(c);
-            while let Some((_, q)) = chars.next() {
-                out.push(q);
-                if escapes && q == '\\' {
-                    out.extend(chars.next().map(|(_, next)| next));
-                } else if q == c {
-                    // A doubled quote reopens the literal on the next turn.
-                    break;
-                }
-            }
-        } else if word_char(c) {
-            let mut end = start + c.len_utf8();
-            while let Some(&(at, next)) = chars.peek() {
-                if !word_char(next) {
-                    break;
-                }
-                end = at + next.len_utf8();
-                chars.next();
-            }
-            let word = &sql[start..end];
-            match word {
-                "CASE" => {
-                    case_line(&mut out, level);
-                    level += 4;
-                }
-                "WHEN" | "ELSE" if level > 0 => case_line(&mut out, level),
-                "END" if level > 0 => {
-                    level -= 4;
-                    case_line(&mut out, level);
-                }
-                _ => {}
-            }
-            out.push_str(word);
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// PG `appendContextKeyword`: end the line and indent, wrapping the indentation past 40.
-fn case_line(out: &mut String, level: usize) {
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('\n');
-    let amount = if level < 40 { level } else { (40 + (level - 40) / 4) % 40 };
-    out.extend(std::iter::repeat_n(' ', amount));
 }
 
 /// An index expression key as the `Key (...)=(...)` error detail prints it. PG deparses it in pretty
@@ -456,13 +363,74 @@ fn index_am_name(env: &CatalogEnv, idx: &Index) -> Result<String> {
     env.access_method_display_name(idx.am_oid()).ok_or_else(|| errors::cache_lookup_failed("access method", idx.am_oid()))
 }
 
+/// PG `appendContextKeyword`: end the line and indent, wrapping the indentation past 40.
+fn case_line(out: &mut String, level: usize) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\n');
+    let amount = if level < 40 { level } else { (40 + (level - 40) / 4) % 40 };
+    out.extend(std::iter::repeat_n(' ', amount));
+}
+
+/// Stored expression text with its `CASE`s laid out as PG's deparser prints them outside error
+/// messages (`PRETTYFLAG_INDENT`, which every `pg_get_*def` and `pg_get_expr` sets): each `CASE`,
+/// `WHEN`, `ELSE` and `END` starts a line, one step of four further for each enclosing `CASE`.
+pub(crate) fn case_layout(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut level = 0usize;
+    let mut chars = sql.char_indices().peekable();
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    while let Some((start, c)) = chars.next() {
+        if c == '\'' || c == '"' {
+            // In `E'...'` a backslash also escapes the next character.
+            let escapes = c == '\'' && out.ends_with('E');
+            out.push(c);
+            while let Some((_, q)) = chars.next() {
+                out.push(q);
+                if escapes && q == '\\' {
+                    out.extend(chars.next().map(|(_, next)| next));
+                } else if q == c {
+                    // A doubled quote reopens the literal on the next turn.
+                    break;
+                }
+            }
+        } else if word_char(c) {
+            let mut end = start + c.len_utf8();
+            while let Some(&(at, next)) = chars.peek() {
+                if !word_char(next) {
+                    break;
+                }
+                end = at + next.len_utf8();
+                chars.next();
+            }
+            let word = &sql[start..end];
+            match word {
+                "CASE" => {
+                    case_line(&mut out, level);
+                    level += 4;
+                }
+                "WHEN" | "ELSE" if level > 0 => case_line(&mut out, level),
+                "END" if level > 0 => {
+                    level -= 4;
+                    case_line(&mut out, level);
+                }
+                _ => {}
+            }
+            out.push_str(word);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn build_indexdef(
     env: &CatalogEnv,
     idx: &Index,
     colno: usize,
     pretty: bool,
     exclusion_ops: Option<&[Oid]>,
-    printer: Option<ExprPrinter>,
 ) -> Result<String> {
     let snap = env.snapshot();
     let rel = snap.relation(idx.table);
@@ -538,7 +506,7 @@ fn build_indexdef(
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    buf.push_str(&index_expr_key_text(&case_layout(&print_stored(printer, idx.table, e)?)));
+                    buf.push_str(&index_expr_key_text(&case_layout(&env.print_stored(TextOwner::Relation(idx.table), e, PrintStyle::new(pretty))?)));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
@@ -590,43 +558,22 @@ fn build_indexdef(
             buf.push(')');
         }
         if let Some(p) = &idx.predicate {
-            let text = print_stored(printer, idx.table, p)?;
+            let text = case_layout(&env.print_stored(TextOwner::Relation(idx.table), p, PrintStyle::new(pretty))?);
             if exclusion_ops.is_some() {
-                buf.push_str(" WHERE (");
-                buf.push_str(&case_layout(&text));
-                buf.push(')');
+                buf.push_str(&format!(" WHERE ({text})"));
             } else {
-                buf.push_str(" WHERE ");
-                buf.push_str(&case_layout(&text));
+                buf.push_str(&format!(" WHERE {text}"));
             }
         }
     }
     Ok(buf)
 }
 
-/// Prints a stored expression of a relation without redundant parentheses. It takes the binder.
-pub type ExprPrinter<'a> = &'a dyn Fn(Oid, &StoredExpr) -> Result<String>;
-
-fn print_stored(printer: Option<ExprPrinter>, relation: Oid, e: &StoredExpr) -> Result<String> {
-    match printer {
-        Some(print) => print(relation, e),
-        None => Ok(e.sql.clone()),
-    }
-}
-
-/// `pg_get_indexdef(index, column, true)`: [`indexdef`] with its expressions printed by `printer`.
-pub fn indexdef_pretty(env: &CatalogEnv, index: Oid, column: Option<usize>, printer: ExprPrinter) -> Result<Option<String>> {
-    match env.snapshot().index(index) {
-        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), true, None, Some(printer)).map(Some),
-        None => Ok(None),
-    }
-}
-
 /// `pg_get_indexdef` (module docs). `Ok(None)` for an unknown OID.
 // CONTRACT
 pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: bool) -> Result<Option<String>> {
     match env.snapshot().index(index) {
-        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None, None).map(Some),
+        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None).map(Some),
         None => Ok(None),
     }
 }
@@ -637,20 +584,6 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
 // CONTRACT
 #[allow(unused_variables)]
 pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<Option<String>> {
-    build_constraintdef(env, constraint, pretty, None)
-}
-
-/// `pg_get_constraintdef(constraint, true)`: [`constraintdef`] with its expressions printed by `printer`.
-pub fn constraintdef_pretty(env: &CatalogEnv, constraint: Oid, printer: ExprPrinter) -> Result<Option<String>> {
-    build_constraintdef(env, constraint, true, Some(printer))
-}
-
-fn build_constraintdef(
-    env: &CatalogEnv,
-    constraint: Oid,
-    pretty: bool,
-    printer: Option<ExprPrinter>,
-) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(c) = snap.constraint(constraint) else {
         return Ok(None);
@@ -720,10 +653,7 @@ fn build_constraintdef(
                 .as_ref()
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
-            match printer.filter(|_| c.table != 0) {
-                Some(print) => buf.push_str(&case_layout(&print(c.table, e)?)),
-                None => buf.push_str(&case_layout(if pretty { pretty_top_level(&e.sql) } else { &e.sql })),
-            }
+            buf.push_str(&case_layout(&env.print_stored(c.text_owner(), e, PrintStyle::new(pretty))?));
             buf.push(')');
             if c.no_inherit {
                 buf.push_str(" NO INHERIT");
@@ -748,7 +678,7 @@ fn build_constraintdef(
         ConstraintKind::Trigger => buf.push_str("TRIGGER"),
         ConstraintKind::Exclusion => {
             let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
-            buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops), printer)?);
+            buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops))?);
         }
     }
     if c.deferrable {
@@ -820,8 +750,8 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
     }
     buf.push_str(if t.row { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
     if let Some(w) = &t.when {
-        let sql = if pretty { pretty_top_level(&w.sql) } else { &w.sql };
-        buf.push_str(&format!("WHEN ({sql}) "));
+        let text = env.print_stored(TextOwner::Trigger(t.relation), w, PrintStyle::new(pretty))?;
+        buf.push_str(&format!("WHEN ({text}) "));
     }
     buf.push_str(&trigger_action_statement(env, t)?);
     Ok(Some(buf))
@@ -843,11 +773,11 @@ pub(crate) fn trigger_action_statement(env: &CatalogEnv, t: &crate::model::objec
 /// `pg_get_viewdef(oid)`.
 // CONTRACT
 #[allow(unused_variables)]
-pub fn viewdef(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<String>> {
+pub fn viewdef(env: &CatalogEnv, rel: Oid, style: PrintStyle) -> Result<Option<String>> {
     let snap = env.snapshot();
     if let Some(r) = snap.relation(rel) {
         if let Some(v) = &r.view {
-            return Ok(Some(v.query.sql.clone()));
+            return env.print_stored(TextOwner::View(rel), &v.query, style).map(|text| Some(text.into_owned()));
         }
         if let Some(def) = builtin::system_view_def(rel) {
             return Ok(Some(def.to_string()));
@@ -879,20 +809,19 @@ struct ProcView {
     retset: bool,
 }
 
-fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
+fn proc_view(env: &CatalogEnv, func: Oid) -> Result<Option<ProcView>> {
     if let Some(f) = env.snapshot().function(func) {
-        return Some(ProcView {
+        let default = |a: &FuncArg| -> Result<Option<String>> {
+            let shown = a.default.as_ref().map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+            Ok(shown.transpose()?.map(|text| text.into_owned()))
+        };
+        return Ok(Some(ProcView {
             kind: f.kind,
             args: f
                 .args
                 .iter()
-                .map(|a| ArgView {
-                    name: a.name.clone(),
-                    ty: a.type_oid,
-                    mode: a.mode,
-                    default: a.default.as_ref().map(|d| d.sql.clone()),
-                })
-                .collect(),
+                .map(|a| Ok(ArgView { name: a.name.clone(), ty: a.type_oid, mode: a.mode, default: default(a)? }))
+                .collect::<Result<_>>()?,
             order_by_at: env
                 .snapshot()
                 .aggregate_def(func)
@@ -900,9 +829,9 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
                 .map(|a| usize::try_from(a.num_direct_args).unwrap_or(0)),
             ret: f.ret,
             retset: f.retset,
-        });
+        }));
     }
-    let p = builtin_proc(func)?;
+    let Some(p) = builtin_proc(func) else { return Ok(None) };
     let types = if p.all_arg_types.is_empty() { p.arg_types } else { p.all_arg_types };
     let mut args: Vec<ArgView> = types
         .iter()
@@ -944,7 +873,7 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
     let order_by_at = builtin_aggregate(func)
         .filter(|a| a.kind != AggKind::Normal)
         .map(|a| usize::try_from(a.num_direct_args()).unwrap_or(0));
-    Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset })
+    Ok(Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset }))
 }
 
 /// PG `print_function_arguments`; returns the number of arguments printed.
@@ -1021,7 +950,7 @@ fn print_function_rettype(env: &CatalogEnv, pv: &ProcView) -> Result<String> {
 /// `pg_get_function_arguments` for a user or builtin function OID.
 // CONTRACT
 pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -1032,7 +961,7 @@ pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>>
 /// `pg_get_function_identity_arguments`.
 // CONTRACT
 pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -1043,7 +972,7 @@ pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option
 /// `pg_get_function_result` (None for procedures and unknown OIDs).
 // CONTRACT
 pub fn function_result(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func)? else {
         return Ok(None);
     };
     if pv.kind == FuncKind::Procedure {
@@ -1136,7 +1065,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     if f.kind == FuncKind::Aggregate {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
     }
-    let pv = proc_view(env, func).ok_or_else(|| errors::cache_lookup_failed("function", func))?;
+    let pv = proc_view(env, func)?.ok_or_else(|| errors::cache_lookup_failed("function", func))?;
     let isfunction = f.kind != FuncKind::Procedure;
     let mut buf = String::new();
 
@@ -1223,7 +1152,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
 
     match (&f.sql_body, f.language == builtin::LANG_SQL) {
-        (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
+        (Some(b), true) => buf.push_str(&routine_body(env, f, b)?),
         _ => {
             buf.push_str("AS ");
             if f.language == builtin::LANG_C {
@@ -1243,6 +1172,11 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
     buf.push('\n');
     Ok(Some(buf))
+}
+
+/// The SQL-standard body `body` of `f` as `pg_get_function_sqlbody` prints it.
+pub fn routine_body(env: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
+    routine_body_display(f, &env.print_stored(TextOwner::Routine(f), body, PrintStyle::default())?)
 }
 
 /// A stored SQL-standard routine body with parameter names put back: the body keeps parameter `n` as `$n`
@@ -1328,7 +1262,7 @@ pub fn serial_sequence(env: &CatalogEnv, table: Oid, column: &str) -> Result<Opt
 /// (used by `diff.rs` and tests).
 // CONTRACT
 pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
-    build_indexdef(env, index, 0, false, None, None)
+    build_indexdef(env, index, 0, false, None)
 }
 
 #[cfg(test)]
@@ -1601,17 +1535,5 @@ mod case_layout_tests {
             "((x > 0) AND\nCASE\n    WHEN (x = 1) THEN\n    CASE y\n        WHEN 'CASE END'::text THEN 2\n    END\n    ELSE 3\nEND)"
         );
         assert_eq!(case_layout("(\"CASE\" = E'\\' END')"), "(\"CASE\" = E'\\' END')");
-    }
-}
-
-#[cfg(test)]
-mod pretty_tests {
-    use super::pretty_top_level;
-
-    #[test]
-    fn pretty_mode_strips_only_an_unambiguous_outer_pair() {
-        assert_eq!(pretty_top_level("(a > 0)"), "a > 0");
-        assert_eq!(pretty_top_level("(lower(b) = ')'::text)"), "lower(b) = ')'::text");
-        assert_eq!(pretty_top_level("((a > 0) AND (b > 0))"), "((a > 0) AND (b > 0))");
     }
 }

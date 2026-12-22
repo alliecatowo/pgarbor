@@ -361,6 +361,7 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
         LogicalNode::Project(p) => logical_rows(st, &p.input),
         LogicalNode::Sort(s) => logical_rows(st, &s.input),
         LogicalNode::LockRows(lr) => logical_rows(st, &lr.input),
+        LogicalNode::BindCtes(b) => logical_rows(st, &b.input),
         LogicalNode::Limit(lim) => {
             let input = logical_rows(st, &lim.input)?;
             if let Some(count) = &lim.count {

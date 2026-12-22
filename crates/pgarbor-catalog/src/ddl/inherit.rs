@@ -10,7 +10,9 @@
 //! For a partition the scope is the parent's visible columns in order (positions are final).
 use super::spec::*;
 use crate::errors;
+use crate::env::CatalogEnv;
 use crate::model::*;
+use crate::printer::PrintStyle;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::names::format_type;
@@ -69,6 +71,14 @@ fn type_conflict(env: &dyn pgarbor_types::TypeEnv, msg: String, a: pgarbor_types
     let fa = format_type(env, a.oid, a.typmod).unwrap_or_else(|_| a.oid.to_string());
     let fb = format_type(env, b.oid, b.typmod).unwrap_or_else(|_| b.oid.to_string());
     PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_detail(format!("{fa} versus {fb}"))
+}
+
+/// Whether two CHECK constraints print the same (PG `constraints_equivalent`): the search_path each was
+/// created under does not matter.
+fn same_check(env: &CatalogEnv, a: &Constraint, b: &Constraint) -> Result<bool> {
+    let (Some(x), Some(y)) = (&a.check, &b.check) else { return Ok(a.check.is_none() && b.check.is_none()) };
+    let style = PrintStyle::default();
+    Ok(x.sql == y.sql || env.print_stored(a.text_owner(), x, style)? == env.print_stored(b.text_owner(), y, style)?)
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -844,7 +854,7 @@ impl<'a> CatalogTxn<'a> {
                 ));
             };
             if pk.kind == ConstraintKind::Check
-                && ck.check.as_ref().map(|e| e.sql.as_str()) != pk.check.as_ref().map(|e| e.sql.as_str())
+                && !same_check(&self.env, &ck, &pk)?
             {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,

@@ -175,15 +175,6 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
         };
         pgarbor_sql::binder::view_dml::view_updatable_events(&ctx, view, include_triggers, column)
     }
-    fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &pgarbor_catalog::model::relation::Rule) -> Result<pgarbor_catalog::model::relation::Rule> {
-        pgarbor_sql::rewrite::pretty_rule(env, table, rule)
-    }
-    fn print_viewdef(&self, env: &CatalogEnv, rel: Oid, pretty_paren: bool, wrap_column: usize) -> Result<Option<String>> {
-        pgarbor_sql::rewrite::print_viewdef(env, rel, pretty_paren, wrap_column)
-    }
-    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, expr: &pgarbor_catalog::StoredExpr) -> Result<String> {
-        pgarbor_sql::rewrite::pretty_expr(env, table, expr)
-    }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()
     }

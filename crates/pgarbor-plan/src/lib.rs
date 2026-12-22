@@ -45,6 +45,7 @@ mod qual_order;
 mod relstats;
 mod scan_cost;
 pub mod pushdown;
+mod row_marks;
 pub mod setop;
 pub mod setrefs;
 pub mod simplify;

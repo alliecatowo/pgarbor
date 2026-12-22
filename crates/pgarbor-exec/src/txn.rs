@@ -310,6 +310,40 @@ pub trait ExecTxn: KvWrite {
     fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
+
+    // Index builds beside writers (`concurrent_index`). The defaults are for adapters whose
+    // transaction is the only one.
+
+    /// The data snapshot statements read under now, to compare with a later one.
+    fn data_snapshot(&self) -> Option<TxnSnapshot> {
+        None
+    }
+    /// Read under the latest committed data from now on (READ COMMITTED only).
+    fn refresh_snapshot(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// See `Txn::hide_snapshot`.
+    fn hide_snapshot(&mut self) {}
+    /// See `Txn::wait_for_lockers`: the snapshot is gone afterwards, until [`ExecTxn::refresh_snapshot`].
+    fn wait_for_lockers(&mut self, _relids: &[RelId], _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+    /// Wait for the transactions that read under a snapshot as old as `limit`; the snapshot is gone
+    /// afterwards, as with [`ExecTxn::wait_for_lockers`].
+    fn wait_for_older_snapshots(&mut self, _limit: &TxnSnapshot) -> Result<()> {
+        Ok(())
+    }
+    /// The keys in `[lower, upper)` whose committed value now is not the one in `since`.
+    fn changed_keys(&self, _since: &TxnSnapshot, _lower: &[u8], _upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+    /// See `Txn::write_if_unchanged`.
+    fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, _unchanged: &[&[u8]]) -> Result<()> {
+        match value {
+            Some(value) => self.put(key, value),
+            None => self.delete(key).map(drop),
+        }
+    }
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
     fn pin_snapshot(&mut self) {}
     fn exchange_pinned_snapshot(&mut self) -> bool {
@@ -699,6 +733,34 @@ impl ExecTxn for TxnKv<'_> {
 
     fn ensure_rewrite_snapshot(&self) -> Result<()> {
         if self.txn().snapshot_matches_head(None)? { Ok(()) } else { Err(crate::error::catalog_retry()) }
+    }
+
+    fn data_snapshot(&self) -> Option<TxnSnapshot> {
+        self.txn().snapshot().cloned()
+    }
+
+    fn refresh_snapshot(&mut self) -> Result<()> {
+        self.txn_mut().begin_statement()
+    }
+
+    fn hide_snapshot(&mut self) {
+        self.txn_mut().hide_snapshot();
+    }
+
+    fn wait_for_lockers(&mut self, relids: &[RelId], mode: LockMode) -> Result<()> {
+        self.txn_mut().wait_for_lockers(relids, mode)
+    }
+
+    fn wait_for_older_snapshots(&mut self, limit: &TxnSnapshot) -> Result<()> {
+        self.txn_mut().wait_for_older_snapshots(limit.commit_seq)
+    }
+
+    fn changed_keys(&self, since: &TxnSnapshot, lower: &[u8], upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+        self.txn().changed_keys(since, lower, upper)
+    }
+
+    fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, unchanged: &[&[u8]]) -> Result<()> {
+        self.txn_mut().write_if_unchanged(key, value, unchanged)
     }
 
     fn lock_ddl(&mut self) -> Result<()> {

@@ -36,6 +36,9 @@
 //! The builtin range types from `builtin::RANGES` (`TextRows`, PG text-output form): convert each
 //! cell with `io::input(ctx.io_ctx(), TypeId::new(column type, typmod), text)`; NULL -> `Datum::Null`.
 //! Ordered by `rngtypid`. No user ranges (CREATE TYPE ... AS RANGE is unsupported).
+use crate::env::CatalogEnv;
+use std::borrow::Cow;
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
@@ -84,7 +87,7 @@ impl VirtualRelation for PgType {
             if !keep_name(req, 1, name) || !keep_oid_col(req, 2, info.namespace) {
                 continue;
             }
-            rows.push(user_row(schema, snapshot, oid, uref, &info)?);
+            rows.push(user_row(schema, ctx.env, snapshot, oid, uref, &info)?);
         }
         Ok(rows)
     }
@@ -217,7 +220,7 @@ struct TypeRow<'a> {
     ndims: i32,
     collation: Oid,
     /// `typdefaultbin`; `typdefault` is its text, or a base type's external representation.
-    default_expr: Option<&'a str>,
+    default_expr: Option<Cow<'a, str>>,
     default: Option<&'a str>,
     defined: bool,
     acl: Datum,
@@ -255,7 +258,7 @@ impl TypeRow<'_> {
             .set("typtypmod", d::int4(self.typmod))
             .set("typndims", d::int4(self.ndims))
             .set("typcollation", d::oid(self.collation))
-            .set("typdefaultbin", d::opt_text(self.default_expr))
+            .set("typdefaultbin", d::opt_text(self.default_expr.as_deref()))
             .set("typdefault", d::opt_text(self.default))
             .set("typacl", self.acl);
         b.finish()
@@ -303,6 +306,7 @@ fn builtin_row(schema: &'static SystemRel, snapshot: &CatalogSnapshot, t: &Built
 /// stored object.
 fn user_row(
     schema: &'static SystemRel,
+    env: &CatalogEnv,
     snapshot: &CatalogSnapshot,
     oid: Oid,
     uref: UserTypeRef,
@@ -327,6 +331,7 @@ fn user_row(
     let mut acl = d::acl_array(snapshot.unstored_type_acl(oid));
     let mut notnull = false;
     let mut default: Option<&str> = None;
+    let mut default_expr: Option<Cow<str>> = None;
     let mut subscript = 0;
     let mut analyze = 0;
     if is_array {
@@ -338,6 +343,7 @@ fn user_row(
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());
+            default_expr = def.as_ref().map(|e| env.list_stored(TextOwner::Constant, e));
             // Domains never get typsubscript; typanalyze is inherited from the base type.
             analyze = analyze_of(snapshot, info.basetype, 0);
         }
@@ -348,7 +354,6 @@ fn user_row(
         };
     }
     let mut io = [info.input, info.output, info.receive, info.send].map(regproc_oid);
-    let default_expr = default;
     if let Some(TypeDef::Base(b)) = own.map(|obj| &obj.def) {
         io = [b.input, b.output, b.receive, b.send];
         default = b.default.as_deref();

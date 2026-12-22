@@ -112,6 +112,36 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
     }
 }
 
+/// The entries of row `rowid`, key and value, as [`insert`] would make them now.
+pub(crate) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let Some(keys) = keys_of(ex, idx, row)? else { return Ok(Vec::new()) };
+    if idx.is_compared() {
+        return Ok(vec![compared::entry(ex, idx, rowid, row, &keys)?]);
+    }
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, &keys),
+        IndexMethod::Brin => Ok(brin::row_entry(ex, idx, rowid, &keys)?.into_iter().collect()),
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// The keys row `rowid` can have entries under, given the image that was stored.
+pub(crate) fn row_entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum]) -> Result<Vec<Vec<u8>>> {
+    // Whether a row of a BRIN index has an entry depends on the summary too.
+    if idx.method == IndexMethod::Brin {
+        return Ok(brin::row_entry_key(ex, idx, rowid)?.into_iter().collect());
+    }
+    Ok(row_entries(ex, idx, rowid, old_row)?.into_iter().map(|(key, _)| key).collect())
+}
+
+/// The row an entry of `idx` belongs to; None for data about more than one row.
+pub(crate) fn entry_owner(idx: &IndexDesc, key: &[u8], value: &[u8]) -> Result<Option<u64>> {
+    match idx.method {
+        IndexMethod::Brin => brin::entry_owner(key),
+        _ => index_key::rowid_of_entry_value(value).map(Some),
+    }
+}
+
 /// Fill an index that has no data from the rows of the table. Returns the number of rows indexed.
 pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
     if idx.is_compared() {

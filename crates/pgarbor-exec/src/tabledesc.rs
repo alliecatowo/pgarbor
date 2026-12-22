@@ -91,6 +91,8 @@ pub struct IdxKeyDesc {
 pub struct IndexDesc {
     pub oid: Oid,
     pub name: String,
+    /// Queries use it; otherwise a concurrent build is not done with it (`index_unfinished`).
+    pub valid: bool,
     pub unique: bool,
     pub primary: bool,
     /// Backs a DEFERRABLE constraint: a duplicate key is accepted and rechecked later
@@ -180,7 +182,11 @@ pub struct TableDesc {
     pub kind: RelKind,
     /// By attnum - 1, dropped slots included.
     pub cols: Vec<ColDesc>,
+    /// The valid ones.
     pub indexes: Vec<IndexDesc>,
+    /// The indexes a concurrent build is at work on that writers must keep up to date already
+    /// (`index_unfinished`). Queries and foreign keys cannot use them.
+    pub unfinished: Vec<IndexDesc>,
     pub checks: Vec<CheckDesc>,
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
@@ -283,7 +289,8 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     let partitioned = rel.kind == RelKind::PartitionedTable;
     let schema = namespace_name(snap, rel.namespace)?;
     let cols = rel.columns.iter().map(|c| col_desc(se, c)).collect::<Result<Vec<ColDesc>>>()?;
-    let indexes = if partitioned { Vec::new() } else { index_descs(se, snap, oid)? };
+    let indexes = if partitioned { Vec::new() } else { index_descs(se, snap, oid, true)? };
+    let unfinished = if partitioned { Vec::new() } else { index_descs(se, snap, oid, false)? };
     let checks = check_descs(se, snap, oid)?;
     let mut virtual_not_null: Vec<(usize, BoundExpr)> = Vec::new();
     for (slot, c) in rel.columns.iter().enumerate() {
@@ -323,6 +330,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         kind: rel.kind,
         cols,
         indexes,
+        unfinished,
         checks,
         virtual_not_null,
         stored_generated,
@@ -503,16 +511,23 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
     })
 }
 
-/// Valid indexes of `table`: primary key first, then other unique, then the rest; ties by OID
+/// The indexes of `table` that are kept up to date and are, or are not, `valid`: primary key first, then other unique, then the rest; ties by OID
 /// (`constraints_of`/`indexes_of` are OID-sorted, and the sort below is stable).
-fn index_descs(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid) -> Result<Vec<IndexDesc>> {
+fn index_descs(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, valid: bool) -> Result<Vec<IndexDesc>> {
     let mut indexes: Vec<&Index> = snap
         .indexes_of(table)
         .into_iter()
-        .filter(|i| i.valid)
+        .filter(|i| i.is_ready() && i.valid == valid)
         .collect();
     indexes.sort_by_key(|i| (index_group(i), i.oid));
     indexes.into_iter().map(|i| index_desc(se, snap, table, i)).collect()
+}
+
+/// The descriptor of an index in whatever state, for its build.
+pub(crate) fn any_index(se: &SessionEnv, index: Oid) -> Result<IndexDesc> {
+    let snap = se.env.snapshot();
+    let i = snap.index(index).ok_or_else(|| crate::error::relation_vanished(index))?;
+    index_desc(se, snap, i.table, i)
 }
 
 fn index_group(i: &Index) -> u8 {
@@ -566,6 +581,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         exclusion,
         oid: i.oid,
         name: i.name.clone(),
+        valid: i.valid,
         unique: i.unique,
         primary: i.primary,
         deferrable: !i.immediate,
@@ -592,7 +608,11 @@ fn support_function(se: &SessionEnv, opclass: Oid, index: &str) -> Result<OpRef>
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
+        Some(stored) => {
+            // Errors name the functions of a key as the current search path needs them (PG `pg_get_indexdef_columns`).
+            let shown = se.env.list_stored(pgarbor_catalog::printer::TextOwner::Relation(table), stored);
+            (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&shown))
+        }
         None => (None, pgarbor_types::text::format::quote_identifier(&k.name)?),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })

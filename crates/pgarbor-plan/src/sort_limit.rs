@@ -43,7 +43,7 @@ use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundSelect, DistinctSpec, SortKey}
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::PlannerState;
-use crate::logical::{LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalProject, LogicalSort};
+use crate::logical::{LogicalBindCtes, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalProject, LogicalSort};
 use crate::plan::{DistinctNode, DistinctStrategy, Estimate, LimitNode, NodeKind, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
 use crate::pushdown::is_volatile;
@@ -466,6 +466,11 @@ fn wrap_plan(input: LogicalPlan, node: impl FnOnce(LogicalPlan) -> LogicalNode) 
 
 pub(crate) fn wrap_sort(input: LogicalPlan, keys: Vec<SortKeySpec>) -> LogicalPlan {
     wrap_plan(input, |input| LogicalNode::Sort(Box::new(LogicalSort { input, keys })))
+}
+
+/// Give the WITH queries of the level `input` is the top of their outer columns.
+pub(crate) fn wrap_bind_ctes(input: LogicalPlan, binds: Vec<crate::plan::CteBind>) -> LogicalPlan {
+    wrap_plan(input, |input| LogicalNode::BindCtes(Box::new(LogicalBindCtes { input, binds })))
 }
 
 fn wrap_distinct(input: LogicalPlan, key_slots: Vec<u32>, on: bool) -> LogicalPlan {

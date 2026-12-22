@@ -137,6 +137,13 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     // Both inputs keep their names (`t1.id`, `t2.id`) but stop supplying unqualified columns.
     set_cols_visible(b, left_idx, false)?;
     set_cols_visible(b, right_idx, false)?;
+    // An input that is itself a join without a name is out of reach now. Its columns are part of this one's; keeping
+    // every list would take memory that grows with the square of the number of joins.
+    for idx in [left_idx, right_idx] {
+        if let Some(item) = b.scope_mut()?.namespace.get_mut(idx).filter(|i| i.alias.is_none() && i.rt_index.is_none()) {
+            item.columns = Vec::new();
+        }
+    }
     // A USING alias names just the merged columns, which lead the output. Its item goes before the
     // join's own, which callers expect to be last.
     if let Some((alias, pos)) = using_alias {

@@ -7,6 +7,9 @@
 //! b.set("oid", d::oid(2200)).set("nspname", d::name("public")).set("nspowner", d::oid(6171));
 //! let row = b.finish()?; // unset columns are NULL
 //! ```
+use crate::env::CatalogEnv;
+use crate::model::StoredExpr;
+use crate::printer::TextOwner;
 use super::Row;
 use crate::builtin::SystemRel;
 use crate::model::Acl;
@@ -50,6 +53,21 @@ impl RowBuilder {
             None => Ok(self.values),
         }
     }
+}
+
+/// The stored expression of a `pg_node_tree` column as text, printed for the scanning session.
+pub fn opt_expr(env: &CatalogEnv, owner: TextOwner<'_>, stored: Option<&StoredExpr>) -> Datum {
+    stored.map_or(Datum::Null, |e| Datum::Text(env.list_stored(owner, e).into_owned()))
+}
+
+/// A list of expressions in one `pg_node_tree` column, as `pg_get_expr` prints it; NULL when empty.
+pub fn expr_list<'s>(
+    env: &CatalogEnv,
+    owner: TextOwner<'_>,
+    exprs: impl IntoIterator<Item = &'s StoredExpr>,
+) -> Datum {
+    let shown: Vec<_> = exprs.into_iter().map(|e| env.list_stored(owner, e)).collect();
+    if shown.is_empty() { Datum::Null } else { Datum::Text(shown.join(", ")) }
 }
 
 /// Datum constructors (`d::text("x")`).

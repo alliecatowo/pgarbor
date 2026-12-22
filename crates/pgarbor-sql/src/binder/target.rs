@@ -421,6 +421,11 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
                 None => figure_inner(b, root, None)?,
             }
         }
+        // `t.*` that is not expanded: the star is no name, so the relation's is the last one.
+        Expr::QualifiedWildcard(name, _) => match name.0.last().and_then(|p| p.as_ident()) {
+            Some(id) => named_or_none(plain_name(id)),
+            None => (0, None),
+        },
         // Parentheses are transparent in the grammar.
         Expr::Nested(inner) => figure_inner(b, inner, bound)?,
         Expr::Collate { expr: inner, .. } => figure_inner(b, inner, None)?,

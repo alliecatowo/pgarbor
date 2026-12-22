@@ -15,6 +15,7 @@
 //! - **pg_sequences**: `schemaname, sequencename, sequenceowner, data_type` (`regtype` = `Oid(type_oid)`),
 //!   `start_value, min_value, max_value, increment_by` (`Int8`), `cycle, cache_size`, `last_value` =
 //!   `session.sequence_state(oid)?.last_value` (NULL if never called or no state).
+use crate::printer::PrintStyle;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid};
@@ -105,6 +106,7 @@ impl VirtualRelation for PgViews {
         relid::PG_VIEWS
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
@@ -114,7 +116,7 @@ impl VirtualRelation for PgViews {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
-            let definition = required_definition(deparse::viewdef(ctx.env, rel.oid, false)?, rel.oid)?;
+            let definition = required_definition(deparse::viewdef(&env, rel.oid, PrintStyle::default())?, rel.oid)?;
             let mut b = RowBuilder::new(schema);
             b.set("schemaname", d::name(&schemaname))
                 .set("viewname", d::name(&rel.name))
@@ -135,6 +137,7 @@ impl VirtualRelation for PgMatviews {
         relid::PG_MATVIEWS
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
@@ -147,7 +150,7 @@ impl VirtualRelation for PgMatviews {
             let has_indexes = rel.had_index || !snap.indexes_of(rel.oid).is_empty();
             // `relispopulated` is recorded on the view metadata (WITH NO DATA -> false).
             let populated = rel.view.as_ref().map_or(true, |v| v.populated);
-            let definition = required_definition(deparse::viewdef(ctx.env, rel.oid, false)?, rel.oid)?;
+            let definition = required_definition(deparse::viewdef(&env, rel.oid, PrintStyle::default())?, rel.oid)?;
             let mut b = RowBuilder::new(schema);
             // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))
@@ -171,6 +174,7 @@ impl VirtualRelation for PgIndexes {
         relid::PG_INDEXES
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
@@ -181,7 +185,7 @@ impl VirtualRelation for PgIndexes {
                 PgError::corruption(format!("index {} refers to table {} which does not exist", index.oid, index.table))
             })?;
             let schemaname = schema_name(snap, index.namespace)?;
-            let indexdef = required_definition(deparse::indexdef(ctx.env, index.oid, None, false)?, index.oid)?;
+            let indexdef = required_definition(deparse::indexdef(&env, index.oid, None, false)?, index.oid)?;
             let mut b = RowBuilder::new(schema);
             // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))

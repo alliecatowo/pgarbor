@@ -68,10 +68,15 @@ fn decode(value: &[u8]) -> Result<Entry> {
     Ok(Entry { rowid: rowid_of_entry_value(rowid)?, keys: tuple::decode_row(keys)? })
 }
 
-fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
+/// Key and value of the entry of row `rowid`, whose key values are `keys`.
+pub(super) fn entry(ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum]) -> Result<(Vec<u8>, Vec<u8>)> {
     index_key::check_row_size(ex, idx, keys, row)?;
     let value = [&entry_value(rowid)[..], &tuple::encode_row(keys)?].concat();
-    let key = entry_key(idx, rowid);
+    Ok((entry_key(idx, rowid), value))
+}
+
+fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
+    let (key, value) = entry(ex, idx, rowid, row, keys)?;
     if fresh {
         ex.txn().put_fresh(&key, &value)
     } else {
@@ -273,6 +278,17 @@ pub(crate) fn find_equal(
     own: Option<u64>,
     row: &[Datum],
 ) -> Result<Option<(Entry, Vec<Datum>)>> {
+    find_equal_that(ex, idx, own, row, &mut |_, _, _, _| Ok(true))
+}
+
+/// [`find_equal`] among the entries `counts` accepts, given key, value and row of each.
+pub(crate) fn find_equal_that(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    row: &[Datum],
+    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<bool>,
+) -> Result<Option<(Entry, Vec<Datum>)>> {
     let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(None) };
     let prefix = index_prefix(idx.oid);
     ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
@@ -285,10 +301,10 @@ pub(crate) fn find_equal(
             upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             SCAN_BATCH,
         )?;
-        for (_, value) in &batch {
+        for (key, value) in &batch {
             ex.tick(&mut ticks)?;
             let entry = decode(value)?;
-            if Some(entry.rowid) != own && equal(ex, idx, &entry.keys, &keys)? {
+            if Some(entry.rowid) != own && equal(ex, idx, &entry.keys, &keys)? && counts(ex, key, value, entry.rowid)? {
                 return Ok(Some((entry, keys)));
             }
         }

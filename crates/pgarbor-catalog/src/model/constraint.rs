@@ -243,6 +243,11 @@ fn default_true() -> bool {
 }
 
 impl Constraint {
+    /// What the text of a CHECK is written over.
+    pub fn text_owner(&self) -> crate::printer::TextOwner<'static> {
+        use crate::printer::TextOwner;
+        if self.table != 0 { TextOwner::Relation(self.table) } else { TextOwner::Domain(self.domain) }
+    }
     pub fn is_domain_constraint(&self) -> bool {
         self.domain != 0
     }

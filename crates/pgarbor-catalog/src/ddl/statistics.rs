@@ -5,7 +5,7 @@
 //! The binder resolves the table, folds names and binds expressions; everything else happens here, in
 //! PG's order: relation kind, ownership, schema, existing name, number of columns, columns and
 //! expressions, statistics kinds, minimum width, duplicates.
-use crate::deparse::ExprPrinter;
+use crate::printer::{PrintStyle, TextOwner};
 use crate::data::CatalogData;
 use crate::ddl::ext_spec::{AlterExt, ExtObjRef, QName, StatisticsKey, StatisticsSpec};
 use crate::env::CatalogEnv;
@@ -637,12 +637,7 @@ fn oid_cell(row: &[Option<&str>], col: usize) -> Option<Oid> {
 }
 
 /// `pg_get_statisticsobjdef(oid)`; `columns_only` = `pg_get_statisticsobjdef_columns`.
-pub fn statistics_definition(
-    env: &CatalogEnv,
-    oid: Oid,
-    columns_only: bool,
-    printer: ExprPrinter,
-) -> Result<Option<String>> {
+pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(s) = snap.statistic_ext(oid) else { return Ok(None) };
     let rel = snap.relation(s.relation).ok_or_else(|| errors::cache_lookup_failed("relation", s.relation))?;
@@ -652,7 +647,7 @@ pub fn statistics_definition(
         items.push(quote_identifier(name)?);
     }
     for e in &s.exprs {
-        items.push(expression_item(&printer(s.relation, e)?));
+        items.push(expression_item(&env.print_stored(TextOwner::Relation(s.relation), e, PrintStyle::default())?));
     }
     let items = items.join(", ");
     if columns_only {
@@ -672,9 +667,10 @@ pub fn statistics_definition(
 }
 
 /// `pg_get_statisticsobjdef_expressions(oid)`: NULL without expressions.
-pub fn statistics_expressions(env: &CatalogEnv, oid: Oid) -> Option<Vec<String>> {
-    let s = env.snapshot().statistic_ext(oid)?;
-    (!s.exprs.is_empty()).then(|| s.exprs.iter().map(|e| e.sql.clone()).collect())
+pub fn statistics_expressions(env: &CatalogEnv, oid: Oid) -> Result<Option<Vec<String>>> {
+    let Some(s) = env.snapshot().statistic_ext(oid).filter(|s| !s.exprs.is_empty()) else { return Ok(None) };
+    let print = |e| env.print_stored(TextOwner::Relation(s.relation), e, PrintStyle::default());
+    s.exprs.iter().map(|e| Ok(print(e)?.into_owned())).collect::<Result<_>>().map(Some)
 }
 
 #[cfg(test)]

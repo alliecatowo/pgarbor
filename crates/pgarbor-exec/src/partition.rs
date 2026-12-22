@@ -79,8 +79,8 @@ pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
         .as_ref()
         .ok_or_else(|| PgError::internal(format!("relation \"{}\" has no partition key", rel.name)))?;
     let key_types = partition::key_types(rel);
-    let key_names = partition::key_names(rel);
     let env = &cx.se.env;
+    let key_names = partition::key_names(env, rel);
     let key_orders = partition::key_orders(env, rel);
     let mut children = Vec::new();
     let mut default = None;
