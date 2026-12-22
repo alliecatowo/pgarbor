@@ -832,6 +832,66 @@ pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     kind_orderable(env, &kind)
 }
 
+/// Whether [`cmp_datums`] is a total order for `ty`. The comparison of an extension type need not be:
+/// cubes with different numbers of dimensions can form a cycle.
+pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    fn total(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
+        Ok(match kind {
+            Kind::Extension(order) => order.has_sort_key(),
+            Kind::Array(k) => total(env, k)?,
+            Kind::Composite(oid) => {
+                for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
+                    if !total(env, &classify(env, f.type_id.oid)?)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            // Their values name their own types.
+            Kind::Range | Kind::Record => false,
+            _ => true,
+        })
+    }
+    total(env, &kind_of(env, ty)?)
+}
+
+/// Stable sort that ends at the first comparison error and, unlike `sort_by`, never panics when `cmp`
+/// contradicts itself, as a user's comparison function may.
+pub fn try_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
+    let n = items.len();
+    // `order[i]` is where the item for position `i` is now.
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut merged = order.clone();
+    let mut width = 1;
+    while width < n {
+        for start in (0..n).step_by(2 * width) {
+            let middle = (start + width).min(n);
+            let end = (middle + width).min(n);
+            let (mut left, mut right) = (start, middle);
+            for slot in &mut merged[start..end] {
+                let from_left = right == end
+                    || (left < middle && cmp(&items[order[left]], &items[order[right]])? != Ordering::Greater);
+                let from = if from_left { &mut left } else { &mut right };
+                *slot = order[*from];
+                *from += 1;
+            }
+        }
+        std::mem::swap(&mut order, &mut merged);
+        width *= 2;
+    }
+    for first in 0..n {
+        let mut at = first;
+        while order[at] != first {
+            let from = order[at];
+            items.swap(at, from);
+            order[at] = at;
+            at = from;
+        }
+        order[at] = at;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // PostgreSQL hash functions (src/common/hashfn.c, Bob Jenkins lookup3)
 // ---------------------------------------------------------------------------------------------
@@ -976,6 +1036,21 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn fallible_sort_is_stable_and_survives_contradictions() {
+        let mut items: Vec<(i32, usize)> = [5, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5].into_iter().zip(0..).collect();
+        let mut wanted = items.clone();
+        wanted.sort_by_key(|x| x.0);
+        try_sort_by(&mut items, |a, b| Ok(a.0.cmp(&b.0))).unwrap();
+        assert_eq!(items, wanted);
+        // Rock, paper, scissors.
+        let mut cyclic: Vec<i32> = (0..200).map(|i| i * 7 % 3).collect();
+        try_sort_by(&mut cyclic, |a, b| Ok([Ordering::Equal, Ordering::Less, Ordering::Greater][(b - a).rem_euclid(3) as usize]))
+            .unwrap();
+        assert_eq!(cyclic.iter().filter(|x| **x == 0).count(), 67);
+        assert!(try_sort_by(&mut [2, 1], |_, _| Err(PgError::internal("no order"))).is_err());
     }
 
     #[test]

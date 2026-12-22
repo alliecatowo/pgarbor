@@ -21,7 +21,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::SortKeySpec;
 use pgarbor_sql::ir::{BoundExpr, OpRef};
-use pgarbor_types::compare::cmp_sort;
+use pgarbor_types::compare::{cmp_sort, has_total_order, try_sort_by};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
 use std::cell::RefCell;
@@ -125,8 +125,14 @@ pub fn eval_keys(ex: &mut Executor, keys: &[SortKeyRt], row: &[Datum]) -> Result
 }
 
 /// Stable sort of keyed rows. The comparator stores the first error and reports Equal afterwards, so
-/// the sort finishes; the error is returned once the sort is done.
+/// the sort finishes; the error is returned once the sort is done. The standard sort may panic when an
+/// order contradicts itself, so the keys whose order can do that use a merge sort of our own.
 fn sort_pairs(ex: &mut Executor, keys: &[SortKeyRt], pairs: &mut [KeyedRow]) -> Result<()> {
+    for key in keys {
+        if key.using_op.is_some() || !has_total_order(&ex.se().env, key.ty)? {
+            return try_sort_by(pairs, |x, y| compare_keys(&mut *ex, keys, &x.0, &y.0));
+        }
+    }
     let first_err: RefCell<Option<PgError>> = RefCell::new(None);
     pairs.sort_by(|x, y| {
         let failed = first_err.borrow().is_some();

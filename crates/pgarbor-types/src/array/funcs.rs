@@ -1415,41 +1415,18 @@ fn sort_array(ctx: &FuncCtx, a: &Array, desc: bool, nulls_first: bool) -> Result
             format!("could not identify a comparison function for type {}", display_name(env, a.elem)),
         ));
     }
-    let mut err: Option<PgError> = None;
     let items: Vec<Datum> = if a.dims.len() == 1 {
         let mut v = a.items.clone();
-        v.sort_by(|x, y| match compare::cmp_sort(env, elem, x, y, desc, nulls_first) {
-            Ok(o) => o,
-            Err(e) => {
-                if err.is_none() {
-                    err = Some(e);
-                }
-                Ordering::Equal
-            }
-        });
+        compare::try_sort_by(&mut v, |x, y| compare::cmp_sort(env, elem, x, y, desc, nulls_first))?;
         v
     } else {
         let mut rows_v = rows_of(a);
-        rows_v.sort_by(|x, y| match cmp_rows(env, elem, x, y) {
-            Ok(o) => {
-                if desc {
-                    o.reverse()
-                } else {
-                    o
-                }
-            }
-            Err(e) => {
-                if err.is_none() {
-                    err = Some(e);
-                }
-                Ordering::Equal
-            }
-        });
+        compare::try_sort_by(&mut rows_v, |x, y| {
+            let order = cmp_rows(env, elem, x, y)?;
+            Ok(if desc { order.reverse() } else { order })
+        })?;
         rows_v.concat()
     };
-    if let Some(e) = err {
-        return Err(e);
-    }
     Ok(Datum::array(Array { elem: a.elem, dims: a.dims.clone(), items }))
 }
 
