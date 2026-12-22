@@ -166,6 +166,11 @@ fn resolve(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) ->
         if a == oids::UNKNOWN {
             continue;
         }
+        // A polymorphic actual type equal to its declared type (aggregate transition-function lookup,
+        // PG allow_poly) constrains nothing: it passes through as the same pseudo-type.
+        if a == d && is_polymorphic(a) {
+            continue;
+        }
         let base = base_type(env, a);
         match d {
             oids::ANYARRAY => agree(env, &mut r.simple.array, base, d)?,
@@ -335,13 +340,28 @@ pub fn enforce_generic_type_consistency(
 ) -> Result<(Vec<Oid>, Oid)> {
     let r = analyze(env, actual, declared, true)?
         .ok_or_else(|| PgError::internal("polymorphic resolution failed without an error"))?;
+    // Same-pseudo-type positions (allow_poly callers) keep the polymorphic type they were given.
+    let same = |j: usize, d: Oid| is_polymorphic(d) && actual.get(j) == Some(&d);
     let mut out = Vec::with_capacity(declared.len());
-    for &d in declared {
-        out.push(if is_polymorphic(d) { substitute(env, &r, d)? } else { d });
+    for (j, &d) in declared.iter().enumerate() {
+        out.push(if same(j, d) {
+            d
+        } else if is_polymorphic(d) {
+            substitute(env, &r, d)?
+        } else {
+            d
+        });
     }
     if let Some(detail) = undetermined_result_detail(ret, declared) {
         let code = SqlState::from_code("42P13").unwrap_or(SqlState::INDETERMINATE_DATATYPE);
         return Err(PgError::new(code, "cannot determine result data type").with_detail(detail));
+    }
+    if is_polymorphic(ret) {
+        if let Some(p) = declared.iter().position(|d| *d == ret) {
+            if actual.get(p) == Some(&ret) {
+                return Ok((out, ret));
+            }
+        }
     }
     Ok((out, substitute(env, &r, ret)?))
 }
