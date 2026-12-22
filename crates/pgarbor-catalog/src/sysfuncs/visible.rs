@@ -101,10 +101,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "regclass" => regclass_input(ctx, args),
         "current_schema" => current_schema(ctx),
         "current_schemas" => current_schemas(ctx, args),
-        "pg_my_temp_schema" => Ok(Datum::Oid(ctx.session.temp_namespace().unwrap_or(0))),
+        "pg_my_temp_schema" => Ok(Datum::Oid(ctx.env.existing_temp_namespace().unwrap_or(0))),
         "pg_is_other_temp_schema" => match oid_arg(args, 0)? {
             None => Ok(Datum::Null),
-            Some(_) => Ok(Datum::Bool(false)),
+            Some(ns) => Ok(Datum::Bool(
+                ctx.env.path().temp_namespace != Some(ns)
+                    && ctx.env.snapshot().namespace(ns).is_some_and(|n| n.name.starts_with("pg_temp_")),
+            )),
         },
         other => Err(PgError::internal(format!("function {other} is not a visibility or name-resolution function"))),
     }
@@ -377,7 +380,7 @@ fn namespace_name(ctx: &CatalogCallCtx, ns: Oid) -> Option<String> {
         return Some(n.name.clone());
     }
     if ctx.env.path().temp_namespace == Some(ns) {
-        return Some(format!("pg_temp_{ns}"));
+        return Some(format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE)));
     }
     None
 }

@@ -277,6 +277,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     kind,
                     owner: BOOTSTRAP_SUPERUSER,
                     persistence: Default::default(),
+                    on_commit: Default::default(),
                     columns,
                     rowtype: r.rowtype,
                     array_type,

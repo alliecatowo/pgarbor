@@ -189,6 +189,7 @@ impl<'a> CatalogTxn<'a> {
         if spec.kind == RelKind::PartitionedTable && spec.extra.partition_key.is_none() {
             return Err(PgError::internal("partitioned table without a partition key"));
         }
+        self.ensure_temp_namespace(spec.namespace)?;
         if spec.persistence == Persistence::Temp && !self.temp_namespace_allowed(spec.namespace) {
             return Err(PgError::unimplemented("CAT-11", "temporary tables"));
         }
@@ -331,6 +332,7 @@ impl<'a> CatalogTxn<'a> {
             options: spec.options.clone(),
             acl: None,
             replica_identity: ReplicaIdentity::Default,
+            on_commit: spec.extra.on_commit,
             row_security: false,
             force_row_security: false,
             policies: Vec::new(),

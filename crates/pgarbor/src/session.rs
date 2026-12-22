@@ -77,6 +77,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The OID of this session's temporary namespace, whether or not it exists yet.
+    pub(crate) fn temp_namespace_oid(&self) -> pgarbor_common::Oid {
+        pgarbor_catalog::search_path::temp_namespace_oid(self.pid())
+    }
+
     /// Backend process id (`pg_backend_pid()`, BackendKeyData).
     pub fn pid(&self) -> i32 {
         self.handle.id().0
@@ -177,6 +182,9 @@ impl Session {
             let _ = t.rollback();
         }
         self.block = BlockState::Idle;
+        // Session end cannot report an error; what stays behind is removed by the next session
+        // that gets this backend id.
+        let _ = self.remove_temp_objects();
         self.db.inner.notify.unregister(self.pid());
     }
 }

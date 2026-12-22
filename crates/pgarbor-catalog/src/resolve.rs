@@ -49,9 +49,9 @@
 use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
-use crate::model::{ArgMode, Relation};
+use crate::model::{ArgMode, Persistence, Relation};
 use crate::snapshot::{ClassRef, UserTypeRef};
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, BuiltinProc};
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::FuncCandidate;
@@ -63,6 +63,11 @@ impl CatalogEnv {
     /// Schema OID by name, or None.
     // CONTRACT
     pub fn lookup_namespace(&self, name: &str) -> Option<Oid> {
+        if name == "pg_temp" {
+            if let Some(t) = self.path().temp_namespace {
+                return Some(t);
+            }
+        }
         self.snapshot().namespace_by_name(name).map(|n| n.oid)
     }
 
@@ -140,6 +145,34 @@ impl CatalogEnv {
         Ok(ns)
     }
 
+    /// Target schema and persistence of a new relation (PG `RangeVarAdjustRelationPersistence`):
+    /// `TEMP` goes to the session's temporary namespace, and a relation created there is temporary.
+    pub fn relation_creation_target(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        persistence: Persistence,
+    ) -> Result<(Oid, Persistence)> {
+        let temp = self.path().temp_namespace;
+        let ns = match (schema, persistence, temp) {
+            (None, Persistence::Temp, Some(t)) => t,
+            (None, Persistence::Temp, None) => return Err(PgError::unimplemented("CAT-11", "temporary tables")),
+            _ => self.creation_namespace_for(schema, name)?,
+        };
+        let own = temp == Some(ns);
+        let other = !own && self.snapshot().namespace(ns).is_some_and(|n| n.name.starts_with("pg_temp_"));
+        let invalid = |message: &str| Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, message));
+        if other {
+            return invalid("cannot create relations in temporary schemas of other sessions");
+        }
+        match persistence {
+            Persistence::Temp if !own => invalid("cannot create temporary relation in non-temporary schema"),
+            Persistence::Unlogged if own => invalid("only temporary relations may be created in temporary schemas"),
+            _ if own => Ok((ns, Persistence::Temp)),
+            _ => Ok((ns, persistence)),
+        }
+    }
+
     /// CREATE privilege on schema `ns` for the current user (superuser, owner or ACL grant), else 42501
     /// `permission denied for schema <name>`. Lets the binder raise the error with a source position
     /// (PG `RangeVarGetAndCheckCreationNamespace`); the catalog transaction re-checks at execution.
@@ -159,6 +192,9 @@ impl CatalogEnv {
         let cur = self.current_user();
         let snap = self.snapshot();
         if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
+            return Ok(());
+        }
+        if self.path().temp_namespace == Some(ns) {
             return Ok(());
         }
         let Some(schema) = snap.namespace(ns) else {
@@ -441,11 +477,6 @@ impl CatalogEnv {
 
     /// Schema by name, with `pg_temp` meaning the session's temp schema when one exists.
     pub(crate) fn explicit_namespace(&self, name: &str) -> Option<Oid> {
-        if name == "pg_temp" {
-            if let Some(t) = self.path().temp_namespace {
-                return Some(t);
-            }
-        }
         self.lookup_namespace(name)
     }
 

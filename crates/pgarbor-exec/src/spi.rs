@@ -301,7 +301,11 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     }
     let Some(value) = cx.se.guc.get("search_path") else { return Ok(()) };
     let path = pgarbor_catalog::search_path::SearchPath::parse(&value)?;
-    let env = pgarbor_catalog::CatalogEnv::new(cx.se.env.snapshot().clone(), &path, cx.se.env.current_user())?
+    let mut env = pgarbor_catalog::CatalogEnv::new(cx.se.env.snapshot().clone(), &path, cx.se.env.current_user())?;
+    if let Some(temp) = cx.se.env.path().temp_namespace {
+        env = env.with_temp_namespace(temp, &path)?;
+    }
+    let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
         .with_committed(cx.se.env.committed().cloned());
     cx.se.env = env;

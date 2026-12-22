@@ -201,7 +201,11 @@ fn with_restricted_search_path<T>(
     const RESTRICTED: &str = "pg_catalog, pg_temp";
     let caller = cx.se.env.clone();
     let path = SearchPath::parse(RESTRICTED)?;
-    let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
+    let mut restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?;
+    if let Some(temp) = caller.path().temp_namespace {
+        restricted = restricted.with_temp_namespace(temp, &path)?;
+    }
+    let restricted = restricted
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
         .with_check_function_bodies(caller.check_function_bodies())

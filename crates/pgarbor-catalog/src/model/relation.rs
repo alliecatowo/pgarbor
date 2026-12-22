@@ -368,6 +368,10 @@ pub struct Relation {
     pub owner: Oid,
     #[serde(default)]
     pub persistence: Persistence,
+    /// `ON COMMIT` action of a temporary table (PG keeps it in backend memory; storing it here
+    /// makes it follow transaction and savepoint rollback).
+    #[serde(default)]
+    pub on_commit: crate::ddl::spec::OnCommitAction,
     /// Columns in attnum order (see `Column` invariants). `relnatts` = `columns.len()` (dropped included).
     pub columns: Vec<Column>,
     /// `reltype`: the composite rowtype's pg_type OID (kinds with `has_rowtype()`), else 0.

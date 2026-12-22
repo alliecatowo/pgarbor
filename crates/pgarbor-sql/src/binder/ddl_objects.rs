@@ -418,14 +418,15 @@ pub fn bind_create_sequence(
     options: &[SequenceOptionAst],
 ) -> Result<BoundStatement> {
     let pos = obj_pos(b, name);
-    if temporary {
-        return Err(unsupported("TEMPORARY sequences", pos));
-    }
     if unlogged {
         return Err(unsupported("UNLOGGED sequences", pos));
     }
     let (schema, seq_name, qpos) = target_name(b, name)?;
-    let namespace = creation_namespace(b, schema.as_deref(), &seq_name, qpos)?;
+    let written = if temporary { Persistence::Temp } else { Persistence::Permanent };
+    let (namespace, persistence) = b
+        .env
+        .relation_creation_target(schema.as_deref(), &seq_name, written)
+        .map_err(|e| diag::with_position(e, qpos))?;
     // The option loop of `init_params`: conflicts and the two options CREATE rejects, in written order.
     let starts = seq_option_starts(b, name);
     let mut seen: Vec<&'static str> = Vec::new();
@@ -506,7 +507,7 @@ pub fn bind_create_sequence(
         namespace,
         name: seq_name,
         owner,
-        persistence: Persistence::Permanent,
+        persistence,
         options: bound,
         owned_by: owned,
         if_not_exists,
