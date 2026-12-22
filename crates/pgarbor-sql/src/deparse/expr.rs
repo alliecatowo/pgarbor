@@ -570,12 +570,12 @@ fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
         [l, r] => {
             expr(ctx, l, out)?;
             out.push(' ');
-            out.push_str(name);
+            out.push_str(&name);
             out.push(' ');
             expr(ctx, r, out)?;
         }
         [a] => {
-            out.push_str(name);
+            out.push_str(&name);
             out.push(' ');
             expr(ctx, a, out)?;
         }
