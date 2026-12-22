@@ -309,11 +309,10 @@ fn resolve_coerce(
     right: BoundArg,
     pos: Option<u32>,
 ) -> Result<(ResolvedOperator, Vec<BoundExpr>)> {
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
+    let (bare, cands) = operator_candidates(b, name, pos)?;
     let env: &dyn TypeEnv = b.env;
     let lt = left.as_ref().map(|l| l.ty().oid);
-    let resolved = ops::resolve_operator(env, name, lt, right.ty().oid, &cands)
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, lt, right.ty().oid, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     let mut args = Vec::with_capacity(2);
     if let Some(l) = left {
@@ -334,10 +333,9 @@ fn resolve_full(
     right: Oid,
     pos: Option<u32>,
 ) -> Result<(ResolvedOperator, OpRef)> {
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
+    let (bare, cands) = operator_candidates(b, name, pos)?;
     let env: &dyn TypeEnv = b.env;
-    let resolved = ops::resolve_operator(env, name, left, right, &cands)
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, left, right, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     let op = op_ref(b, resolved.oid)?;
     Ok((resolved, op))
@@ -893,15 +891,20 @@ fn bind_in_items(
     let mut all = Vec::with_capacity(n_non + 1);
     all.push(x.clone());
     all.extend(items.iter().filter(|it| !is_var(it)).cloned());
+    // Without a common type for the left side and the items, there is no array comparison: each
+    // item is compared with the operator on its own, and that operator error is what PostgreSQL shows.
+    let all_oids: Vec<Oid> = all.iter().map(|a| a.ty().oid).collect();
+    if pgarbor_types::resolve::coerce::select_common_type(b.env, &all_oids, "IN").is_err() {
+        return in_pairwise(b, name, &x, items, negated, pos);
+    }
     let (mut coerced, common) = coerce::coerce_to_common(b, all, "IN")?;
     let env: &dyn TypeEnv = b.env;
     if n_non >= 2
         && common.oid != oids::RECORD
         && registry::array_type_of(env, common.oid).is_some()
     {
-        let (name, cands) = operator_candidates(b, name, pos)?;
-        let name = name.as_str();
-        let resolved = ops::resolve_operator(env, name, Some(x.ty().oid), common.oid, &cands)
+        let (bare, cands) = operator_candidates(b, name, pos)?;
+        let resolved = ops::resolve_operator_spelled(env, name, &bare, Some(x.ty().oid), common.oid, &cands)
             .map_err(|e| diag::with_position(e, pos))?;
         if let Some(arr) = registry::array_type_of(env, resolved.right) {
             let lt = resolved.left.unwrap_or(x.ty().oid);
@@ -948,6 +951,18 @@ fn bind_in_items(
             });
         }
     }
+    in_pairwise(b, name, &x, items, negated, pos)
+}
+
+/// `x IN (a, b, ...)` as one comparison per item, combined with OR (AND for `NOT IN`).
+fn in_pairwise(
+    b: &mut Binder,
+    name: &str,
+    x: &BoundArg,
+    items: Vec<BoundArg>,
+    negated: bool,
+    pos: Option<u32>,
+) -> Result<BoundExpr> {
     let mut parts = Vec::with_capacity(items.len());
     for it in items {
         parts.push(make_op(b, name, Some(x.clone()), it, pos)?);
@@ -1068,9 +1083,8 @@ pub fn bind_any_all_array(
         Some(e) => e,
         None => return Err(diag::any_all_needs_array(pos)),
     };
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
-    let resolved = ops::resolve_operator(env, name, Some(l.ty().oid), elem, &cands)
+    let (bare, cands) = operator_candidates(b, name, pos)?;
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, Some(l.ty().oid), elem, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     if resolved.result.oid != oids::BOOL {
         return Err(diag::with_position(

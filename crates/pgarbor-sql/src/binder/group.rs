@@ -126,6 +126,7 @@ pub fn resolve_pending_groupings(
         }
         pending.iter().map(|p| grouped.iter().position(|g| *g == p)).collect()
     };
+    let arg_pos: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
     for entry in target_list.iter_mut() {
         resolve_grouping_node(&mut entry.expr, &map, &positions)?;
     }
