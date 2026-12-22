@@ -6,6 +6,7 @@
 //! protocol. The conditions of an index search are evaluated once per scan start.
 use std::rc::Rc;
 
+use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, PlanNode, ProbeTest};
@@ -58,7 +59,9 @@ impl Producer {
                     let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
                         PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
                     })?;
-                    match search_test(ex, &p.test, ty)? {
+                    // These methods store the key itself (or its hash), so values are compared in its type.
+                    let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::MinMax);
+                    match search_test(ex, &p.test, by_key.then_some(ty))? {
                         Some(test) => conds.push(Search { column, test }),
                         None => return Ok(Bitmap::default()),
                     }
@@ -80,8 +83,9 @@ impl Producer {
     }
 }
 
-/// Evaluate the value of a condition; `None` when it is NULL, which matches nothing.
-fn search_test(ex: &mut Executor, test: &ProbeTest, key: TypeId) -> Result<Option<SearchTest>> {
+/// Evaluate the value of a condition; `None` when it is NULL, which matches nothing. The elements of
+/// `ANY (array)` are brought to type `key`, or stay operands of the operator when there is none.
+fn search_test(ex: &mut Executor, test: &ProbeTest, key: Option<TypeId>) -> Result<Option<SearchTest>> {
     match test {
         ProbeTest::Null(is_null) => Ok(Some(SearchTest::Null(*is_null))),
         // The planner has already brought the value to a type the operator class compares.
@@ -93,8 +97,10 @@ fn search_test(ex: &mut Executor, test: &ProbeTest, key: TypeId) -> Result<Optio
             Datum::Null => Ok(None),
             Datum::Array(a) => {
                 let elem = TypeId::of(a.elem);
-                let items =
-                    a.items.into_iter().filter(|v| !v.is_null()).map(|v| assign_cast(ex, v, elem, key));
+                let items = a.items.into_iter().filter(|v| !v.is_null()).map(|v| match key {
+                    Some(key) => assign_cast(ex, v, elem, key),
+                    None => Ok(v),
+                });
                 Ok(Some(SearchTest::AnyOf(*strategy, items.collect::<Result<_>>()?)))
             }
             _ => Err(PgError::internal("index search = ANY argument is not an array")),
@@ -153,6 +159,8 @@ struct BitmapHeapSource {
     current: Option<bool>,
     locked: bool,
     done: bool,
+    /// Rows the filter removed (EXPLAIN ANALYZE).
+    removed: u64,
     counter: u32,
 }
 
@@ -204,9 +212,14 @@ impl RowSource for BitmapHeapSource {
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            self.removed += 1;
         }
         self.done = true;
         Ok(None)
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -233,6 +246,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         current: None,
         locked: false,
         done: false,
+        removed: 0,
         counter: 0,
     }))
 }

@@ -40,7 +40,8 @@ impl Rng {
 
     fn document(&mut self) -> String {
         const KEYS: [&str; 3] = ["a", "b", "c"];
-        const VALUES: [&str; 8] = ["1", "2", "\"a\"", "null", "true", "[]", "{}", "[1,\"b\"]"];
+        const VALUES: [&str; 10] =
+            ["1", "2", "\"a\"", "null", "true", "[]", "{}", "[1,\"b\"]", "{\"b\":1}", "[{\"a\":\"b\"},[2]]"];
         match self.below(10) {
             0 => "NULL::jsonb".into(),
             1 => format!("'{}'::jsonb", self.pick(&VALUES)),
@@ -55,9 +56,56 @@ impl Rng {
         }
     }
 
+    /// A jsonpath that is a predicate, over `$` or (in a filter) `@`.
+    fn predicate(&mut self, start: &str, depth: u32) -> String {
+        const VALUES: [&str; 6] = ["1", "1.0", "\"a\"", "\"b\"", "null", "true"];
+        let path = self.path(start, 0);
+        let value = self.pick(&VALUES);
+        match self.below(if depth == 0 { 7 } else { 11 }) {
+            0..=2 => format!("{path} == {value}"),
+            3 => format!("{value} == {path}"),
+            4 => format!("{path} {} {value}", self.pick(&["!=", "<", ">="])),
+            5 => format!("exists({path})"),
+            6 => format!("{path} starts with \"a\""),
+            7 => format!("!({})", self.predicate(start, depth - 1)),
+            8 => format!("({}) is unknown", self.predicate(start, depth - 1)),
+            n => {
+                let op = if n == 9 { "&&" } else { "||" };
+                format!("({}) {op} ({})", self.predicate(start, depth - 1), self.predicate(start, depth - 1))
+            }
+        }
+    }
+
+    /// A jsonpath of up to three accessors, with filters nested up to `depth`.
+    fn path(&mut self, start: &str, depth: u32) -> String {
+        let mut out = start.to_string();
+        for _ in 0..self.below(4) {
+            match self.below(if depth == 0 { 9 } else { 12 }) {
+                0..=4 => out += self.pick(&[".a", ".b", ".c"]),
+                5 => out += "[*]",
+                6 => out += ".*",
+                7 => out += ".**",
+                8 => out += self.pick(&[".size()", "[0]", ".type()"]),
+                _ => out += &format!(" ? ({})", self.predicate("@", depth - 1)),
+            }
+        }
+        out
+    }
+
     fn keys(&mut self) -> String {
         format!("'{{{}}}'::text[]", self.list(&["a", "b", "c", "NULL"], 3))
     }
+}
+
+/// The lines of `EXPLAIN (COSTS OFF)`.
+fn plan(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
+        .into_iter()
+        .map(|r| match r.into_iter().next() {
+            Some(Datum::Text(line)) => line.to_string(),
+            other => panic!("{sql}: expected a plan line, got {other:?}"),
+        })
+        .collect()
 }
 
 fn check(s: &mut Session, table: &str, qual: &str) {
@@ -122,5 +170,193 @@ fn gin_scans_return_the_rows_of_a_sequential_scan() {
             let keys = rng.keys();
             check(&mut s, "docs", &format!("v {op} {keys}"));
         }
+        let key = rng.pick(&["a", "b", "c", "z"]);
+        check(&mut s, "docs", &format!("v ? ANY (ARRAY['{key}', 'b', NULL])"));
+        let other = rng.document();
+        for table in ["docs", "paths"] {
+            check(&mut s, table, &format!("v @> ANY (ARRAY[{doc}, {other}])"));
+            for _ in 0..4 {
+                let mode = rng.pick(&["", "strict "]);
+                let (path, predicate) = (rng.path("$", 2), rng.predicate("$", 2));
+                check(&mut s, table, &format!("v @? '{mode}{path}'"));
+                check(&mut s, table, &format!("v @@ '{mode}{path}'"));
+                check(&mut s, table, &format!("v @@ '{mode}{predicate}'"));
+            }
+        }
     }
+}
+
+/// Plans of PostgreSQL 18.6 for the same tables and settings.
+#[test]
+fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(id int, a int[], b int[], d jsonb, c int);
+         CREATE INDEX t_ab ON t USING gin (a, b);
+         CREATE INDEX t_d ON t USING gin (d);
+         CREATE TABLE p(a int[], c int, k int);
+         CREATE INDEX p_a ON p USING gin (a) WHERE c = 1;
+         SET enable_seqscan = off",
+    )
+    .expect("setup");
+
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "SELECT id FROM t WHERE b && '{3}' AND a @> '{1}' AND '{2}' <@ a",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: ((a @> '{1}'::integer[]) AND ('{2}'::integer[] <@ a) AND (b && '{3}'::integer[]))",
+                "  ->  Bitmap Index Scan on t_ab",
+                "        Index Cond: ((a @> '{1}'::integer[]) AND (a @> '{2}'::integer[]) AND (b && '{3}'::integer[]))",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE '{1}' <@ a OR '{2}' <@ a",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (('{1}'::integer[] <@ a) OR ('{2}'::integer[] <@ a))",
+                "  ->  BitmapOr",
+                "        ->  Bitmap Index Scan on t_ab",
+                "              Index Cond: (a @> '{1}'::integer[])",
+                "        ->  Bitmap Index Scan on t_ab",
+                "              Index Cond: (a @> '{2}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE a IS NOT NULL AND a @> '{1}'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (a @> '{1}'::integer[])",
+                "  ->  Bitmap Index Scan on t_ab",
+                "        Index Cond: (a @> '{1}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT 1 FROM p WHERE a @> '{1}' AND c = 1 AND k = 2 AND a IS NOT NULL",
+            &[
+                "Bitmap Heap Scan on p",
+                "  Recheck Cond: ((a @> '{1}'::integer[]) AND (c = 1))",
+                "  Filter: (k = 2)",
+                "  ->  Bitmap Index Scan on p_a",
+                "        Index Cond: (a @> '{1}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d ? ANY (ARRAY['a', 'b'])",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d ? ANY ('{a,b}'::text[]))",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d ? ANY ('{a,b}'::text[]))",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d @? '$.a'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d @? '$.\"a\"'::jsonpath)",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d @? '$.\"a\"'::jsonpath)",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d @@ '$.a==1'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d @@ '($.\"a\" == 1)'::jsonpath)",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d @@ '($.\"a\" == 1)'::jsonpath)",
+            ],
+        ),
+        // One search per element is left to the filter next to a condition that takes one search.
+        (
+            "SELECT id FROM t WHERE d @> ANY (ARRAY['{\"a\":1}']::jsonb[]) AND d ? 'x'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d ? 'x'::text)",
+                "  Filter: (d @> ANY ('{\"{\\\"a\\\": 1}\"}'::jsonb[]))",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d ? 'x'::text)",
+            ],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(plan(&mut s, sql), expected, "{sql}");
+    }
+}
+
+/// Plans of PostgreSQL 18.6 for the same tables after ANALYZE (PGArbor has no statistics to need it).
+#[test]
+fn joins_look_outer_rows_up_in_a_gin_index() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(id int, a int[], d jsonb, c int);
+         CREATE INDEX t_a ON t USING gin (a);
+         CREATE INDEX t_d ON t USING gin (d);
+         CREATE TABLE o(x int, k text, arr int[]);
+         INSERT INTO t SELECT g, ARRAY[g % 9, g % 7], jsonb_build_object('k' || (g % 6), 1), g % 5
+           FROM generate_series(1, 60) g;
+         INSERT INTO t VALUES (61, NULL, NULL, NULL), (62, '{}', '{}', 9);
+         INSERT INTO o SELECT g, 'k' || g, ARRAY[g, g + 1] FROM generate_series(1, 12) g;
+         INSERT INTO o VALUES (13, NULL, NULL), (NULL, 'k1', '{}')",
+    )
+    .expect("setup");
+
+    let queries = [
+        "SELECT t.id, o.x FROM o JOIN t ON t.a @> ARRAY[o.x]",
+        "SELECT t.id, o.x FROM t JOIN o ON t.a @> ARRAY[o.x] AND t.c > o.x",
+        "SELECT t.id, o.x FROM o LEFT JOIN t ON t.d ? o.k AND o.x > 3",
+        "SELECT t.id, o.x FROM t RIGHT JOIN o ON t.d ? o.k AND t.c > o.x",
+        "SELECT o.x FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.a && o.arr)",
+        "SELECT o.x FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE o.arr <@ t.a AND t.c > o.x)",
+        "SELECT t.id, o.x, p.x FROM o JOIN t ON t.a && o.arr JOIN o p ON p.x = t.c",
+    ];
+    for sql in queries {
+        let sorted = format!("SELECT * FROM ({sql}) q ORDER BY q::text");
+        s.simple_query("SET enable_bitmapscan = off").expect("set");
+        let expected = rows(&mut s, &sorted);
+        s.simple_query("SET enable_bitmapscan = on").expect("set");
+        assert_eq!(rows(&mut s, &sorted), expected, "{sql}");
+        assert!(!expected.is_empty(), "{sql}");
+    }
+
+    assert_eq!(
+        plan(&mut s, queries[2]),
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (o.x > 3)",
+            "  ->  Seq Scan on o",
+            "  ->  Bitmap Heap Scan on t",
+            "        Recheck Cond: (d ? o.k)",
+            "        ->  Bitmap Index Scan on t_d",
+            "              Index Cond: (d ? o.k)",
+        ]
+    );
+    assert_eq!(
+        plan(&mut s, queries[5]),
+        [
+            "Nested Loop Anti Join",
+            "  ->  Seq Scan on o",
+            "  ->  Bitmap Heap Scan on t",
+            "        Recheck Cond: (o.arr <@ a)",
+            "        Filter: (c > o.x)",
+            "        ->  Bitmap Index Scan on t_a",
+            "              Index Cond: (a @> o.arr)",
+        ]
+    );
+
+    // The join finds the target row of an UPDATE and of a MERGE through the index too.
+    s.simple_query(
+        "UPDATE t SET c = 100 FROM o WHERE t.a @> ARRAY[o.x] AND o.x = 8;
+         MERGE INTO t USING (SELECT x FROM o WHERE x = 7) m ON t.a @> ARRAY[m.x]
+           WHEN MATCHED THEN UPDATE SET c = 200 WHEN NOT MATCHED THEN DO NOTHING",
+    )
+    .expect("write");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM t WHERE (c = 100) <> (a @> '{8}' AND NOT a @> '{7}')"),
+        [[Datum::Int8(0)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE c = 100"), [[Datum::Int8(6)]]);
 }
