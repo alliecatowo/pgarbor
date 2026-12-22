@@ -56,7 +56,13 @@ use crate::tabledesc::{self, TableDesc};
 const FETCH_BATCH: usize = 1000;
 
 /// Encoded bytes a [`RowSpool`] keeps in memory (PG's default `work_mem`).
-const SPOOL_MEMORY: usize = 4 * 1024 * 1024;
+const SPOOL_MEMORY: usize =
+    spool_memory(!cfg!(all(target_family = "wasm", target_os = "unknown")));
+
+/// A target with no filesystem has nowhere to spill to, so there the rows all stay in memory.
+const fn spool_memory(has_filesystem: bool) -> usize {
+    if has_filesystem { 4 * 1024 * 1024 } else { usize::MAX }
+}
 
 /// Interrupt poll interval in inserted rows (`ExecTxn::check_interrupts` contract: at least once per
 /// 1024 rows in every long loop).
@@ -511,6 +517,19 @@ mod tests {
             assert_eq!(spool.next_batch(3).unwrap(), rows[3..]);
             assert!(spool.next_batch(3).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn row_spool_stays_in_memory_without_a_filesystem() {
+        let mut spool = RowSpool::new(spool_memory(false));
+        let row = vec![Datum::Text("x".repeat(1 << 20).into())];
+        let count = spool_memory(true) / (1 << 20) + 1;
+        for _ in 0..count {
+            spool.push(&row).unwrap();
+        }
+        assert!(!spool.file.get_ref().is_rolled());
+        spool.rewind().unwrap();
+        assert_eq!(spool.next_batch(count + 1).unwrap().len(), count);
     }
 
     #[test]
