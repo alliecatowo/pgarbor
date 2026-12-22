@@ -5543,6 +5543,9 @@ fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
     let mut inc = None;
     let mut seen_keys = false;
     while k < sig.len() {
+        if seen_keys && word(k).as_deref() == Some("WHERE") {
+            break;
+        }
         if seen_keys && word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1) {
             inc = Some(k);
             break;
@@ -6889,6 +6892,7 @@ mod tests {
     #[test]
     fn index_include_rejects_expressions_but_not_names() {
         assert!(parse("CREATE INDEX i ON t (include(lower(a)))").is_ok());
+        assert!(parse("CREATE INDEX i ON t (a) WHERE include(lower(a))").is_ok());
         let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());

@@ -75,6 +75,8 @@ fn disabled_triggers_and_replica_role_do_not_fire() {
     assert!(log(&mut s).is_empty());
     execute(&mut s, "ALTER TABLE t ENABLE TRIGGER t_ar; INSERT INTO t VALUES (2)");
     assert_eq!(log(&mut s), ["t AFTER ROW INSERT"]);
+    execute(&mut s, "SET session_replication_role = replica; INSERT INTO t VALUES (3)");
+    assert!(log(&mut s).is_empty());
 }
 
 #[test]
@@ -119,4 +121,40 @@ fn user_trigger_order_includes_referential_integrity_checks() {
         CREATE TRIGGER \"RI_A\" AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION backfill();
         INSERT INTO c VALUES (7)");
     assert_eq!(rows(&mut s, "SELECT a FROM p"), vec![vec![Datum::Int4(7)]]);
+}
+
+#[test]
+fn generated_column_triggers_match_updates_and_conflicts() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int primary key, a int, unrelated int, g int generated always as (a+1) stored);
+        INSERT INTO t VALUES (1,1,0);
+        CREATE TRIGGER r AFTER UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION note();
+        CREATE TRIGGER st AFTER UPDATE OF g ON t FOR EACH STATEMENT EXECUTE FUNCTION note()");
+    execute(&mut s, "UPDATE t SET a=2");
+    assert_eq!(log(&mut s), ["t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"]);
+    execute(&mut s, "UPDATE t SET unrelated=1");
+    assert!(log(&mut s).is_empty());
+    execute(&mut s, "INSERT INTO t(id,a,unrelated) VALUES (1,3,0) ON CONFLICT(id) DO UPDATE SET a=excluded.a");
+    assert_eq!(log(&mut s), ["t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"]);
+}
+
+#[test]
+fn before_delete_trigger_runs_on_generated_column_table() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int, g int generated always as (a+1) stored);
+        INSERT INTO t(a) VALUES (1);
+        CREATE TRIGGER bd BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION note();
+        DELETE FROM t");
+    assert_eq!(log(&mut s), ["t BEFORE ROW DELETE"]);
+    assert!(rows(&mut s, "SELECT * FROM t").is_empty());
+}
+
+#[test]
+fn merge_ignores_truncate_statement_triggers() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int);
+        CREATE TRIGGER trunc AFTER TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+        MERGE INTO t USING (VALUES (1)) v(a) ON t.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a)");
+    assert!(log(&mut s).is_empty());
+    assert_eq!(rows(&mut s, "SELECT a FROM t"), vec![vec![Datum::Int4(1)]]);
 }

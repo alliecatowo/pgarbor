@@ -185,30 +185,48 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
 /// `array_expr: '[' expr_list ']' | '[' array_expr_list ']'`: the elements of one bracket level of an
 /// `ARRAY[..]` constructor are either all nested lists or all expressions.
 fn mixed_array_levels(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    let mut stack = Vec::new();
+    let mut closes = vec![None; sig.len()];
+    for (i, token) in sig.iter().enumerate() {
+        match token.token {
+            Token::LParen | Token::LBracket => stack.push(i),
+            Token::RParen | Token::RBracket => {
+                if let Some(open) = stack.pop() {
+                    closes[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
     (1..sig.len())
         .filter(|&i| words[i - 1] == "array" && matches!(sig[i].token, Token::LBracket))
-        .find_map(|open| mixed_array_level(sig, open))
+        .find_map(|open| mixed_array_level(sig, &closes, open))
 }
 
-fn mixed_array_level(sig: &[&TokenWithSpan], open: usize) -> Option<usize> {
+fn mixed_array_level(sig: &[&TokenWithSpan], closes: &[Option<usize>], open: usize) -> Option<usize> {
     let is_list = |i: usize| matches!(sig.get(i).map(|t| &t.token), Some(Token::LBracket));
-    let nested = is_list(open + 1);
-    let end = closing(sig, open)?;
-    let mut i = open + 1;
-    while i < end {
-        // `i` is at the start of an element.
-        if is_list(i) != nested {
-            return Some(i);
-        }
-        if nested {
-            if let Some(stop) = mixed_array_level(sig, i) {
-                return Some(stop);
+    let mut pending = vec![(open + 1, closes[open]?, is_list(open + 1))];
+    while let Some((mut i, end, nested)) = pending.pop() {
+        while i < end {
+            if is_list(i) != nested {
+                return Some(i);
+            }
+            let nested_open = nested.then_some(i);
+            while i < end && !matches!(sig[i].token, Token::Comma) {
+                i = if matches!(sig[i].token, Token::LParen | Token::LBracket) {
+                    closes[i]? + 1
+                } else {
+                    i + 1
+                };
+            }
+            i += 1;
+            if let Some(child) = nested_open {
+                // Depth-first ordering matches the first syntax error PG would find.
+                pending.push((i, end, nested));
+                pending.push((child + 1, closes[child]?, is_list(child + 1)));
+                break;
             }
         }
-        while i < end && !matches!(sig[i].token, Token::Comma) {
-            i = if matches!(sig[i].token, Token::LParen | Token::LBracket) { closing(sig, i)? + 1 } else { i + 1 };
-        }
-        i += 1;
     }
     None
 }
@@ -258,6 +276,15 @@ mod tests {
         stops_at("SELECT DISTINCT ON (a) FROM t", "FROM", 24);
         accepts("SELECT DISTINCT ON (a) * FROM t");
         accepts("SELECT FROM t");
+    }
+
+    #[test]
+    fn deep_array_precheck_uses_an_explicit_stack() {
+        use sqlparser::{dialect::PostgreSqlDialect, tokenizer::Tokenizer};
+        let sql = format!("SELECT ARRAY{}1{}", "[".repeat(20_000), "]".repeat(20_000));
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql)
+            .tokenize_with_location().expect("tokenize");
+        assert!(super::check(&toks, &crate::source::SourceMap::new(&sql)).is_ok());
     }
 
     #[test]

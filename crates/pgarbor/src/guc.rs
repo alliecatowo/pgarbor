@@ -247,7 +247,8 @@ impl GucTable {
     pub fn apply_stored(&self, name: &str, value: &str, source: GucSource, authorized: bool) -> Option<PgError> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
-        apply_startup_as(inner, name, value, source, authorized).err().map(|e| e.with_severity(Severity::Warning))
+        let superuser = inner.superuser || authorized;
+        apply_startup_as(inner, name, value, source, superuser).err().map(|e| e.with_severity(Severity::Warning))
     }
 
     /// Current value in SHOW form; unknown -> 42704.
@@ -1471,6 +1472,13 @@ mod tests {
         assert_eq!(table.show("log_statement").expect("known"), "none");
         assert!(table.apply_stored("work_mem", "8MB", GucSource::User, false).is_none());
         assert_eq!(table.show("work_mem").expect("known"), "8MB");
+    }
+
+    #[test]
+    fn legacy_stored_setting_applies_to_superuser_login() {
+        let table = GucTable::new(true);
+        assert!(table.apply_stored("log_statement", "all", GucSource::User, false).is_none());
+        assert_eq!(table.show("log_statement").expect("known"), "all");
     }
 
     #[test]

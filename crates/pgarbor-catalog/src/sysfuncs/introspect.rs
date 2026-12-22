@@ -650,6 +650,9 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
             )))
         }
     };
+    if arr.dims.len() > 1 {
+        return Err(PgError::new(SqlState(*b"22023"), "ACL arrays must be one-dimensional"));
+    }
     let role_oid = |name: &str| ctx.env.role_oid(name).ok();
     let mut rows = Vec::new();
     for elem in &arr.items {

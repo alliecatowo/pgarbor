@@ -220,7 +220,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                     let name = word(value).to_ascii_lowercase();
                     (default_ok && name == "default") || !is_reserved(&name)
                 }
-                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)) => true,
+                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_) | Token::UnicodeStringLiteral(_)) => true,
                 Some(_) => false,
                 None => true,
             };

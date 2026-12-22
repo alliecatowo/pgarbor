@@ -293,7 +293,8 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     let ident_root = match &**root {
         Expr::Identifier(id) => Some((id, root_pos)),
         Expr::Nested(inner) => match (&**inner, rest.first()) {
-            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => {
+            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_))))
+                if super::expr::is_column_identifier(id) && !super::plhook::hook_active(b.src) => {
                 let pos = b.pos(&**inner);
                 let name = b.ident(id);
                 (!super::scope::names_column(b, &name, pos)?).then_some((id, pos))

@@ -1,7 +1,7 @@
 //! Which triggers a row change or statement fires, and when. PG: `commands/trigger.c`
 //! (`ExecBR*Triggers`, `ExecBS*Triggers`, `AfterTriggerSaveEvent`, `TriggerEnabled`).
 //! BEFORE triggers run at once; AFTER triggers join the statement's queue in [`crate::after`].
-use pgarbor_catalog::model::{Trigger, TriggerEvent, TriggerTiming};
+use pgarbor_catalog::model::{ObjClass, Trigger, TriggerEvent, TriggerTiming};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder};
 use pgarbor_sql::binder::ddl_trigger::bind_trigger_condition;
@@ -24,6 +24,13 @@ fn select(
     updated: &[i16],
 ) -> Vec<Trigger> {
     let replica = cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
+    let expanded;
+    let updated = if event == TriggerEvent::Update {
+        expanded = expanded_update_columns(cx, relation, updated);
+        expanded.as_slice()
+    } else {
+        updated
+    };
     let mut found: Vec<Trigger> = cx
         .se
         .env
@@ -48,9 +55,29 @@ pub(crate) fn has_row_before(cx: &ExecContext, relation: Oid, event: TriggerEven
         .any(|t| t.row && t.timing == TriggerTiming::Before && t.events.contains(&event))
 }
 
-/// Whether the table has any statement-level trigger.
-pub(crate) fn has_statement_triggers(cx: &ExecContext, relation: Oid) -> bool {
-    cx.se.env.snapshot().triggers_of(relation).any(|t| !t.row)
+/// Include generated columns that depend on directly assigned columns.
+fn expanded_update_columns(cx: &ExecContext, relation: Oid, updated: &[i16]) -> Vec<i16> {
+    let mut all = updated.to_vec();
+    if let Some(rel) = cx.se.env.snapshot().relation(relation) {
+        for col in &rel.columns {
+            if col.dropped || col.generated.is_none() || all.contains(&col.attnum) {
+                continue;
+            }
+            if col.default.as_ref().is_some_and(|d| d.expr.depends_on.iter().any(|dep| {
+                dep.class == ObjClass::Relation && dep.oid == relation
+                    && i16::try_from(dep.sub_id).is_ok_and(|attnum| updated.contains(&attnum))
+            })) {
+                all.push(col.attnum);
+            }
+        }
+    }
+    all
+}
+
+/// Whether an enabled statement-level trigger can fire for an event and its updated columns.
+pub(crate) fn has_statement_triggers(cx: &ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> bool {
+    [TriggerTiming::Before, TriggerTiming::After].into_iter()
+        .any(|timing| !select(cx, relation, timing, false, event, updated).is_empty())
 }
 
 /// Evaluate the WHEN condition over the OLD row followed by the NEW row.
@@ -101,7 +128,7 @@ pub(crate) fn before_row(
     if triggers.is_empty() {
         return Ok(Some(row));
     }
-    if td.cols.iter().any(|c| c.generated.is_some()) {
+    if event != TriggerEvent::Delete && td.cols.iter().any(|c| c.generated.is_some()) {
         return Err(crate::ddl_objects::unsupported_trigger("BEFORE ROW triggers with generated columns"));
     }
     for trigger in &triggers {

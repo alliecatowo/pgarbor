@@ -83,6 +83,15 @@ const RESERVED_BARE_WORDS: &[&str] = &[
     "where", "window", "with",
 ];
 
+/// Whether an identifier can name a column or relation rather than a bare SQL value keyword.
+pub(super) fn is_column_identifier(id: &Ident) -> bool {
+    if id.quote_style.is_some() {
+        return true;
+    }
+    let name = id.value.to_ascii_lowercase();
+    name != "current_schema" && !RESERVED_BARE_WORDS.contains(&name.as_str())
+}
+
 /// The dispatch table itself; `bind_expr` wraps it in `enter`/`leave`.
 fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(e);

@@ -252,3 +252,30 @@ fn qualified_whole_row_preserves_visible_relation() {
         vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]]);
     assert!(s.simple_query("SELECT (public.t.*) IS NULL FROM public.t AS alias").is_err());
 }
+
+#[test]
+fn aclexplode_requires_one_dimensional_acl_array() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    fails(&mut s, "SELECT aclexplode(ARRAY[ARRAY['postgres=r/postgres'::aclitem]])", "22023",
+        "ACL arrays must be one-dimensional");
+    assert!(rows(&mut s, "SELECT aclexplode(ARRAY[]::aclitem[])").is_empty());
+}
+
+#[test]
+fn parenthesized_role_name_is_not_an_unrelated_range_alias() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let err = s.simple_query("SELECT (CURRENT_ROLE).a FROM (VALUES (1)) AS \"current_role\"(a)").expect_err("scalar role name");
+    assert_eq!(err.sqlstate.code(), "42809");
+}
+
+#[test]
+fn unicode_role_names_are_accepted_in_set() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE readers; SET ROLE U&'read\\0065rs'");
+    assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
+    execute(&mut s, "RESET ROLE; SET SESSION AUTHORIZATION U&'read\\0065rs'");
+    assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
+}

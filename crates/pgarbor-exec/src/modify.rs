@@ -180,8 +180,17 @@ impl ModifyTableOp {
             }
             ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
             ModifyOp::Merge => {
-                if crate::triggers::has_statement_triggers(ex.cx, oid) {
-                    return Err(crate::ddl_objects::unsupported_trigger("statement triggers with MERGE"));
+                let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE without an action spec"))?;
+                for action in &spec.actions {
+                    let (event, updated) = match &action.kind {
+                        MergePlanActionKind::Insert { .. } => (TriggerEvent::Insert, Vec::new()),
+                        MergePlanActionKind::Update(u) => (TriggerEvent::Update, dml_update::trigger_columns(u)?),
+                        MergePlanActionKind::Delete => (TriggerEvent::Delete, Vec::new()),
+                        MergePlanActionKind::DoNothing => continue,
+                    };
+                    if crate::triggers::has_statement_triggers(ex.cx, oid, event, &updated) {
+                        return Err(crate::ddl_objects::unsupported_trigger("statement triggers with MERGE"));
+                    }
                 }
                 Vec::new()
             }
