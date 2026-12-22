@@ -8,6 +8,7 @@
 //! overlap checks and constraint inheritance are the catalog's job (`ddl::inherit`,
 //! `ddl::partitioned`). Child expressions are bound over `local columns ++ inherited-only columns`
 //! (partitions: the parent's visible columns), see `pgarbor_catalog::ddl::inherit`.
+use pgarbor_catalog::ddl::common::SYSTEM_COLUMNS;
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
 };
@@ -17,7 +18,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{io, Datum, IoCtx, TypeEnv, TypeId};
 use sqlparser::ast::{
-    CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, OnCommit,
+    CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, OnCommit,
     PartitionBoundValue,
 };
 
@@ -158,10 +159,14 @@ pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, T
         "list" => b'l',
         "hash" => b'h',
         other => {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("unrecognized partitioning strategy \"{other}\""),
-            ))
+            let pos = match f.name.0.first() {
+                Some(ObjectNamePart::Identifier(id)) => b.pos_span(id.span),
+                _ => None,
+            };
+            return Err(diag::with_position(
+                PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized partitioning strategy \"{other}\"")),
+                pos,
+            ));
         }
     };
     let args: Vec<&Expr> = match &f.args {
@@ -192,7 +197,22 @@ pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, T
             inner = e;
         }
         if let Expr::Identifier(id) = inner {
-            items.push(PartitionKeyItemSpec { column: Some(b.ident(id)), expr: None, expr_type: None });
+            // The catalog repeats these checks without a source position; the binder owns the location.
+            let col = b.ident(id);
+            let pos = b.pos_span(id.span);
+            if SYSTEM_COLUMNS.iter().any(|(n, _)| *n == col) {
+                return Err(diag::with_position(
+                    PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("cannot use system column \"{col}\" in partition key")),
+                    pos,
+                ));
+            }
+            if !scope.iter().any(|(n, _)| *n == col) {
+                return Err(diag::with_position(
+                    PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{col}\" named in partition key does not exist")),
+                    pos,
+                ));
+            }
+            items.push(PartitionKeyItemSpec { column: Some(col), expr: None, expr_type: None });
             continue;
         }
         let mut refs: Vec<i16> = Vec::new();
@@ -392,7 +412,6 @@ fn range_values(b: &mut Binder, vals: &[PartitionBoundValue], types: &[TypeId], 
 
 /// Byte offset just after the `PARTITION OF` parent name (start of the bound scan).
 pub(super) fn after_parent_name(b: &Binder, name: &ObjectName) -> Option<usize> {
-    use sqlparser::ast::ObjectNamePart;
     match name.0.last() {
         Some(ObjectNamePart::Identifier(id)) => b.src.byte_offset(id.span.end),
         _ => None,
