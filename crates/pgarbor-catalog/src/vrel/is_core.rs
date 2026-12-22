@@ -231,7 +231,7 @@ impl<'a> Session<'a> {
         if self.has_role_usage(rel.owner)? {
             return Ok(true);
         }
-        let acl = acl::effective_acl(AclObject::Type, rel.owner, rel.acl.as_ref())?;
+        let acl = acl::effective_acl(AclObject::Type, rel.owner, self.snap.unstored_type_acl(rel.rowtype))?;
         self.any_privilege(rel.owner, &acl, TYPE_ANY)
     }
 

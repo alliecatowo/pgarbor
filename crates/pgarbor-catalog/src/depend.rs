@@ -240,7 +240,15 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
             }
+            ExtObject::TypeAcl(a) => {
+                // The owner of a row type is recorded for its relation.
+                if snapshot.type_owner_acl(a.oid).is_some_and(|(owner, _)| owner != role) {
+                    note(ObjectAddress::type_(a.oid), None, Some(&a.acl));
+                }
+                continue;
+            }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
+            ExtObject::DroppedBuiltin(_) => continue,
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
             | ExtObject::RoleSetting(_) => continue,
@@ -251,6 +259,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     }
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
+    }
+    for p in data.parameter_acls.values() {
+        note(ObjectAddress::new(ObjClass::ParameterAcl, p.oid), None, Some(&p.acl));
     }
 
     out.sort_by_key(|d| (d.kind != SharedDepKind::Owner, d.object));
@@ -597,6 +608,9 @@ fn derive_languages(snapshot: &CatalogSnapshot, out: &mut Vec<DepEntry>) {
         }
     }
     let plpgsql = ObjectAddress::new(ObjClass::Extension, crate::builtin::EXTENSION_PLPGSQL);
+    if snapshot.builtin_dropped(plpgsql.oid) {
+        return;
+    }
     push(out, ObjectAddress::new(ObjClass::Language, crate::builtin::LANG_PLPGSQL), plpgsql, DepType::Extension);
     for f in crate::builtin::PLPGSQL_HANDLERS {
         push(out, ObjectAddress::proc(f), plpgsql, DepType::Extension);
@@ -701,7 +715,9 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, proc(t.func), DepType::Normal);
         }
         // A built-in routine depends on nothing that can be dropped.
-        ExtObject::BuiltinRoutineAcl(_) => {}
+        ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) => {}
+        // Removed with the relation (`CatalogTxn::remove`).
+        ExtObject::TypeAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
@@ -946,6 +962,7 @@ mod derive_tests {
                     descending: false,
                     nulls_first: false,
                     stat_target: None,
+                    entry_collation: 0,
                 }],
                 n_key_columns: 1,
                 unique: true,

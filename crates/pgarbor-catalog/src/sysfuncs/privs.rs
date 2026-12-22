@@ -35,13 +35,13 @@
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
 //! - Foreign data/server/large object/parameter variants: `has_foreign_data_wrapper_privilege`,
 //!   `has_server_privilege` -> NULL for any object (none exist);
-//!   `has_parameter_privilege(name, priv)` true for superusers only.
+//!   `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
 use super::CatalogCallCtx;
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{acl_mode, Acl};
+use crate::model::{acl_mode, Acl, AclItem};
 use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, builtin_type, BuiltinProc};
@@ -429,18 +429,8 @@ fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
 }
 
 fn owned_type(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
-    if let Some(t) = snap.type_obj(oid) {
-        return Some(Owned { owner: t.owner, acl: t.acl.clone(), kind: AclObject::Type });
-    }
-    match snap.user_type(oid) {
-        Some(UserTypeRef::RowType(rel) | UserTypeRef::RowTypeArray(rel)) => {
-            snap.relation(rel).map(|r| builtin_owned(r.owner, AclObject::Type))
-        }
-        Some(UserTypeRef::TypeArray(elem)) => snap.type_obj(elem).map(|t| builtin_owned(t.owner, AclObject::Type)),
-        // Enum/domain types are answered by `type_obj` above.
-        Some(UserTypeRef::Type(_)) => None,
-        None => builtin_type(oid).map(|_| builtin_owned(builtin::BOOTSTRAP_SUPERUSER, AclObject::Type)),
-    }
+    let (owner, acl) = snap.type_owner_acl(snap.privilege_type(oid))?;
+    Some(Owned { owner, acl: acl.cloned(), kind: AclObject::Type })
 }
 
 /// Column attnum by name (PG `convert_column_name`): dropped columns are NULL (`None`), unknown
@@ -661,11 +651,12 @@ fn simple_privilege(
 }
 
 /// `has_largeobject_privilege`: NULL for a missing object. The executor supplies `find` (owner and
-/// ACL), because large objects live outside the catalog snapshot.
+/// ACL), because large objects live outside the catalog snapshot. Its second argument is true for the reading
+/// privilege, which PostgreSQL checks on the object as the running statement sees it.
 pub fn has_large_object_privilege(
     env: &CatalogEnv,
     args: &[Datum],
-    find: impl FnOnce(Oid) -> Result<Option<(Oid, Option<Acl>)>>,
+    find: impl FnOnce(Oid, bool) -> Result<Option<(Oid, Option<Acl>)>>,
 ) -> Result<Datum> {
     let p = split_args(args, 1)?;
     let user = user_of(env, p.user, true)?;
@@ -673,7 +664,7 @@ pub fn has_large_object_privilege(
         return Err(PgError::internal("large object argument must be an oid"));
     };
     let mask = parse_privs(text_arg(p.priv_arg)?, LARGEOBJECT_WORDS, false)?;
-    let Some((owner, acl)) = find(oid)? else {
+    let Some((owner, acl)) = find(oid, mask.plain & acl_mode::SELECT != 0)? else {
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
@@ -686,7 +677,25 @@ fn resolve_schema(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
         Ref::Name(s) => env.namespace_oid(s)?,
         Ref::Id(o) => o,
     };
-    Ok(owned_namespace(env.snapshot(), oid))
+    let Some(mut owned) = owned_namespace(env.snapshot(), oid) else { return Ok(None) };
+    if env.path().temp_namespace == Some(oid) {
+        owned.acl = Some(temp_schema_acl(env)?);
+    }
+    Ok(Some(owned))
+}
+
+/// This session's temporary schema (PG `pg_namespace_aclmask`): everyone holds USAGE, and CREATE goes with
+/// TEMPORARY on the database. Nobody but a superuser can grant either.
+fn temp_schema_acl(env: &CatalogEnv) -> Result<Acl> {
+    let missing = || errors::cache_lookup_failed("database", env.database());
+    let db = env.snapshot().database(env.database()).ok_or_else(missing)?;
+    let grantor = builtin::BOOTSTRAP_SUPERUSER;
+    let item = |grantee: Oid, privileges: u32| AclItem { grantee, grantor, privileges, grant_options: 0 };
+    let on_database = acl::effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
+    let creators = on_database.iter().filter(|i| i.privileges & acl_mode::CREATE_TEMP != 0);
+    let mut out = vec![item(0, acl_mode::USAGE)];
+    out.extend(creators.map(|i| item(i.grantee, acl_mode::CREATE)));
+    Ok(out)
 }
 
 fn resolve_database(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
@@ -759,16 +768,21 @@ fn null_privilege(args: &[Datum], words: &[(&str, u32)]) -> Result<Datum> {
     Ok(Datum::Null)
 }
 
-/// has_parameter_privilege(name, priv) / (role, name, priv): true for superusers only (no
-/// `pg_parameter_acl` grants exist in v1).
+/// has_parameter_privilege(name, priv) / (role, name, priv). An unknown parameter is not an error: it has no
+/// `pg_parameter_acl` row, so only superusers hold privileges on it.
 fn has_parameter(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
     let p = split_args(args, 1)?;
     let user = user_of(env, p.user, true)?;
-    let _parameter = text_arg(&p.objs[0])?;
-    parse_privs(text_arg(p.priv_arg)?, PARAMETER_WORDS, false)?;
-    let superuser = env.snapshot().role(user).is_some_and(|r| r.superuser);
-    Ok(Datum::Bool(superuser))
+    let parameter = text_arg(&p.objs[0])?;
+    let mask = parse_privs(text_arg(p.priv_arg)?, PARAMETER_WORDS, false)?;
+    let snap = env.snapshot();
+    let graph = RoleGraph::build(snap, env.database())?;
+    if graph.is_superuser(user) {
+        return Ok(Datum::Bool(true));
+    }
+    let Some(row) = snap.parameter_acl(&acl::parameter_acl_name(parameter)) else { return Ok(Datum::Bool(false)) };
+    Ok(Datum::Bool(mask_any(&graph, user, builtin::BOOTSTRAP_SUPERUSER, &row.acl, mask)?))
 }
 
 // ------------------------------------------------------------------------------------------------

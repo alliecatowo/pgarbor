@@ -523,6 +523,9 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
         }
     }
     let started = std::time::Instant::now();
+    if v.vacuum && v.full && !partitioned {
+        rewrite(cx, oid)?;
+    }
     // PG `do_analyze_rel` / `vacuum_rel`: index expressions, predicates and statistics expressions run as
     // the table's owner in a security-restricted operation, never with the rights of the caller.
     let stats = crate::ctas::with_restricted_search_path(cx, rel.owner, true, |cx| {
@@ -540,6 +543,18 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
         }
     }
     Ok(())
+}
+
+/// The part of VACUUM FULL that queries can see: the rows get new positions (`ctid`). The lock may have
+/// been waited for, so the rows are those of the latest commit, not of the statement's snapshot.
+fn rewrite(cx: &mut ExecContext, oid: Oid) -> Result<()> {
+    let prior = cx.txn.begin_latest_read()?;
+    let mut rt = Runtime::default();
+    let done = crate::rowstore::renumber_rows(&mut Executor::new(&mut rt, cx), oid);
+    if let Some(prior) = prior {
+        cx.txn.end_latest_read(prior);
+    }
+    done
 }
 
 /// The INFO lines that end PG `ANALYZE VERBOSE` of one table (analyze.c `acquire_sample_rows` and

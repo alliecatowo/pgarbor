@@ -3,6 +3,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use unicode_normalization::UnicodeNormalization;
 
+use super::collate::TextOrder;
 use super::unicode_data::{ASSIGNED, CASEFOLD_EXCEPTIONS};
 use crate::context::FuncCtx;
 use crate::datum::Datum;
@@ -84,7 +85,11 @@ fn fold(c: char) -> char {
 
 pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     super::funcs::check_case_collation(ctx.collation, "lower")?;
-    Ok(Datum::Text(fold_str(text(args, 0)?, ctx.collation)))
+    let s = text(args, 0)?;
+    Ok(Datum::Text(match ctx.env.text_order() {
+        TextOrder::Icu(c) => c.fold(s, fold),
+        _ => fold_str(s, ctx.collation),
+    }))
 }
 
 fn fold_str(s: &str, collation: u32) -> String {

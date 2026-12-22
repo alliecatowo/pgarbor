@@ -649,6 +649,7 @@ impl<'a> CatalogTxn<'a> {
                 ),
             ));
         }
+        self.require_type_usage(spec.base.oid)?;
         let base_coll = base_info.collation;
         let collation = spec.collation.unwrap_or(base_coll);
         if collation != 0 && base_coll == 0 {
@@ -919,6 +920,9 @@ impl<'a> CatalogTxn<'a> {
         self.check_new_relation_name(ns, &spec.name, false)?;
 
         let env = self.env()?;
+        for a in &spec.attributes {
+            self.require_type_usage(a.type_id.oid)?;
+        }
         let columns = composite_columns(&env, &spec.attributes)?;
 
         let oid = self.new_oid()?;

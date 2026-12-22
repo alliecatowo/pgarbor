@@ -14,11 +14,9 @@
 //! - **pg_opclass** / **pg_opfamily**: `OPCLASSES` / `OPFAMILIES` converted as above.
 //! - **pg_extension**: `EXTENSIONS` (plpgsql 1.0): `oid, extname, extowner, extnamespace,
 //!   extrelocatable, extversion, extconfig` NULL, `extcondition` NULL.
-//! - **pg_available_extensions**: one row `plpgsql | 1.0 | 1.0 | PL/pgSQL procedural language`
-//!   (name, default_version, installed_version, comment). **pg_available_extension_versions**: one row
-//!   `plpgsql, 1.0, installed true, superuser true, trusted true, relocatable false, schema pg_catalog,
-//!   requires NULL, comment 'PL/pgSQL procedural language'`.
-//!   (Other contrib extensions are not available; `CREATE EXTENSION` is the binder's 0A000.)
+//! - **pg_available_extensions** / **pg_available_extension_versions**: the bundled extensions
+//!   (`ddl::contrib::CONTROLS`) and every version `CREATE EXTENSION` can install.
+use crate::ddl::contrib::CONTROLS;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
@@ -75,33 +73,6 @@ fn text_rows(ctx: &ScanContext, data: &TextRows, req: &ScanRequest) -> Result<Ve
         out.push(row);
     }
     Ok(out)
-}
-
-/// `pg_available_extensions` / `pg_available_extension_versions` entry (static, compiled in).
-struct AvailableExtension {
-    name: &'static str,
-    default_version: &'static str,
-    comment: &'static str,
-    superuser: bool,
-    trusted: bool,
-    relocatable: bool,
-    schema: &'static str,
-}
-
-/// The only extension PGArbor can serve (other contrib extensions are unavailable).
-static AVAILABLE_EXTENSIONS: &[AvailableExtension] = &[AvailableExtension {
-    name: "plpgsql",
-    default_version: "1.0",
-    comment: "PL/pgSQL procedural language",
-    superuser: true,
-    trusted: true,
-    relocatable: false,
-    schema: "pg_catalog",
-}];
-
-/// Version of the installed (`pg_extension`) row for `name`, if any.
-fn installed_version(name: &str) -> Option<&'static str> {
-    builtin::EXTENSIONS.iter().find(|e| e.name == name).map(|e| e.version)
 }
 
 /// Producer for `pg_collation`.
@@ -220,10 +191,11 @@ impl VirtualRelation for PgExtension {
     fn oid(&self) -> Oid {
         relid::PG_EXTENSION
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
         let mut rows = Vec::with_capacity(builtin::EXTENSIONS.len());
-        for e in builtin::EXTENSIONS {
+        for e in snap.builtin_extensions() {
             if !oid_passes(req, 0, e.oid) || !text_passes(req, 1, e.name) {
                 continue;
             }
@@ -231,13 +203,13 @@ impl VirtualRelation for PgExtension {
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(e.oid))
                 .set("extname", d::name(e.name))
-                .set("extowner", d::oid(e.owner))
+                .set("extowner", d::oid(snap.user_extension(e.oid).map_or(e.owner, |stored| stored.owner)))
                 .set("extnamespace", d::oid(e.namespace))
                 .set("extrelocatable", d::bool_(e.relocatable))
                 .set("extversion", d::text(e.version));
             rows.push(b.finish()?);
         }
-        rows.extend(super::pg_ext::extension_user_rows(_ctx, schema, req)?);
+        rows.extend(super::pg_ext::extension_user_rows(ctx, schema, req)?);
         Ok(rows)
     }
 }
@@ -250,18 +222,16 @@ impl VirtualRelation for PgAvailableExtensions {
     fn oid(&self) -> Oid {
         relid::PG_AVAILABLE_EXTENSIONS
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
-        let mut rows = Vec::with_capacity(AVAILABLE_EXTENSIONS.len());
-        for ext in AVAILABLE_EXTENSIONS {
-            if !text_passes(req, 0, ext.name) {
-                continue;
-            }
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::with_capacity(CONTROLS.len());
+        for control in CONTROLS.iter().filter(|c| text_passes(req, 0, c.name)) {
             let mut b = RowBuilder::new(schema);
-            b.set("name", d::name(ext.name))
-                .set("default_version", d::text(ext.default_version))
-                .set("installed_version", d::opt_text(installed_version(ext.name)))
-                .set("comment", d::text(ext.comment));
+            b.set("name", d::name(control.name))
+                .set("default_version", d::text(control.default_version()))
+                .set("installed_version", d::opt_text(snap.installed_extension_version(control.name)))
+                .set("comment", d::text(control.comment));
             rows.push(b.finish()?);
         }
         Ok(rows)
@@ -276,25 +246,25 @@ impl VirtualRelation for PgAvailableExtensionVersions {
     fn oid(&self) -> Oid {
         relid::PG_AVAILABLE_EXTENSION_VERSIONS
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
-        let mut rows = Vec::with_capacity(AVAILABLE_EXTENSIONS.len());
-        for ext in AVAILABLE_EXTENSIONS {
-            if !text_passes(req, 0, ext.name) {
-                continue;
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for control in CONTROLS.iter().filter(|c| text_passes(req, 0, c.name)) {
+            let installed = snap.installed_extension_version(control.name);
+            for version in control.versions {
+                let mut b = RowBuilder::new(schema);
+                b.set("name", d::name(control.name))
+                    .set("version", d::text(version))
+                    .set("installed", d::bool_(installed == Some(version)))
+                    .set("superuser", d::bool_(true))
+                    .set("trusted", d::bool_(control.trusted))
+                    .set("relocatable", d::bool_(control.relocatable))
+                    .set("schema", control.schema.map_or(Datum::Null, d::name))
+                    .set("requires", control.requires_datum())
+                    .set("comment", d::text(control.comment));
+                rows.push(b.finish()?);
             }
-            let installed = installed_version(ext.name) == Some(ext.default_version);
-            let mut b = RowBuilder::new(schema);
-            // `requires` stays NULL.
-            b.set("name", d::name(ext.name))
-                .set("version", d::text(ext.default_version))
-                .set("installed", d::bool_(installed))
-                .set("superuser", d::bool_(ext.superuser))
-                .set("trusted", d::bool_(ext.trusted))
-                .set("relocatable", d::bool_(ext.relocatable))
-                .set("schema", d::name(ext.schema))
-                .set("comment", d::text(ext.comment));
-            rows.push(b.finish()?);
         }
         Ok(rows)
     }
@@ -398,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_catalogs_show_plpgsql_only() {
+    fn only_plpgsql_is_installed_of_the_bundled_extensions() {
         with_ctx(|ctx| {
             let ext = PgExtension.scan(ctx, &ScanRequest::all()).expect("extension");
             assert_eq!(ext.len(), 1);
@@ -408,6 +378,7 @@ mod tests {
             assert!(matches!(ext[0][7], Datum::Null));
 
             let avail = PgAvailableExtensions.scan(ctx, &ScanRequest::all()).expect("available");
+            let avail: Vec<_> = avail.into_iter().filter(|r| text_of(&r[0]) == Some("plpgsql")).collect();
             assert_eq!(avail.len(), 1);
             assert_eq!(text_of(&avail[0][0]), Some("plpgsql"));
             assert_eq!(text_of(&avail[0][1]), Some("1.0"));
@@ -415,6 +386,7 @@ mod tests {
             assert_eq!(text_of(&avail[0][3]), Some("PL/pgSQL procedural language"));
 
             let versions = PgAvailableExtensionVersions.scan(ctx, &ScanRequest::all()).expect("versions");
+            let versions: Vec<_> = versions.into_iter().filter(|r| text_of(&r[0]) == Some("plpgsql")).collect();
             assert_eq!(versions.len(), 1);
             assert!(matches!(versions[0][2], Datum::Bool(true)));
             assert!(matches!(versions[0][5], Datum::Bool(false)));

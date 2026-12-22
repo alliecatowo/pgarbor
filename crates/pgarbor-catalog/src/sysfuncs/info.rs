@@ -744,6 +744,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Trigger => "trigger",
         ObjClass::Policy => "policy",
         ObjClass::Tablespace => "tablespace",
+        ObjClass::ParameterAcl => "parameter ACL",
         ObjClass::OpClass => "operator class",
         ObjClass::OpFamily => "operator family",
         ObjClass::AmOp => "operator of access method",
@@ -998,6 +999,13 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::ParameterAcl => Ok(env.snapshot().data().parameter_acls.get(&addr.oid).map(|p| Ident {
+            schema: None,
+            identity: p.name.clone(),
+            name: None,
+            names: vec![p.name.clone()],
+            args: Vec::new(),
+        })),
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator

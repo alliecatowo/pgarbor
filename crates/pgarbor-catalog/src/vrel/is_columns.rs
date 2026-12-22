@@ -966,7 +966,7 @@ impl VirtualRelation for IsElementTypes {
                 continue;
             }
             let all_visible =
-                if composite { cx.type_usable(rel.owner, None)? } else { cx.relation_columns_visible(rel)? };
+                if composite { cx.type_usable(rel.owner, cx.snap.unstored_type_acl(rel.rowtype))? } else { cx.relation_columns_visible(rel)? };
             let nsname = cx.ns(rel.namespace)?;
             for col in &rel.columns {
                 if col.dropped || col.attnum <= 0 {

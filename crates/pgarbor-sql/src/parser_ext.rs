@@ -153,6 +153,8 @@ fn parse_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let name = cx.ident()?;
         cx.expect_word("ON")?;
         ObjectRef::Trigger { name, table: cx.object_name()? }
+    } else if let Some(misplaced) = depends_after_if_exists(cx)? {
+        return Err(misplaced);
     } else {
         object_ref(cx)?
     };
@@ -163,6 +165,29 @@ fn parse_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let extension = cx.ident()?;
     cx.finish()?;
     Ok(ExtStmt::DependsOnExtension { object, no, extension })
+}
+
+/// `INDEX` and `MATERIALIZED VIEW` take `IF EXISTS` in their other ALTER forms, so gram.y only fails at
+/// the word DEPENDS. `None` (with nothing consumed) for anything else.
+fn depends_after_if_exists(cx: &mut Cx<'_>) -> Result<Option<PgError>> {
+    let words = if is_word(&cx.peek(), "INDEX") {
+        1
+    } else if is_word(&cx.peek(), "MATERIALIZED") && is_word(&cx.p.peek_nth_token(1), "VIEW") {
+        2
+    } else {
+        return Ok(None);
+    };
+    if !is_word(&cx.p.peek_nth_token(words), "IF") || !is_word(&cx.p.peek_nth_token(words + 1), "EXISTS") {
+        return Ok(None);
+    }
+    for _ in 0..words + 2 {
+        cx.p.next_token();
+    }
+    cx.object_name()?;
+    // `NO` also starts NO INHERIT, so it is not the word at fault.
+    cx.word("NO");
+    let at = cx.peek();
+    Ok(Some(cx.fail_at(&at)))
 }
 
 /// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.

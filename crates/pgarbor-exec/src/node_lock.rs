@@ -42,6 +42,8 @@ struct LockTargetRt {
     ncols: usize,
     /// First input slot of the table's columns (`rowid_slot - ncols`).
     start: usize,
+    /// Input slots of its system columns.
+    system: Vec<(u32, i16)>,
 }
 
 /// The `LockRows` operator (module docs). Owns copies of everything it needs.
@@ -84,7 +86,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
             };
             b.cx.txn.check_writable(what)?;
         }
-        targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols });
+        targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols, system: t.system.clone() });
     }
     Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, tables_locked: false }))
 }
@@ -105,6 +107,8 @@ impl RowSource for LockRowsOp {
                 }
             }
             self.tables_locked = true;
+            // PG takes the command id of a locking query when it starts.
+            ex.output_command()?;
         }
         loop {
             let mut row = match self.input.next(ex)? {
@@ -146,12 +150,14 @@ fn lock_row_targets(
         let policy = wait_policy(wait);
         match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
             RowLock::Gone => return Ok(false),
-            RowLock::Current(_) => {}
+            RowLock::Current(_) => rowstore::mark_locked(ex, t.td.oid, rowid, mode)?,
             RowLock::Changed(latest) => {
                 if multi {
                     return Err(concurrent_update_error());
                 }
+                rowstore::mark_locked(ex, t.td.oid, rowid, mode)?;
                 replace_table_slots(row, t.start, t.ncols, latest)?;
+                ex.refresh_system_columns(row, t.td.oid, rowid, &t.system)?;
             }
             RowLock::NotAvailable => match wait {
                 LockWait::SkipLocked => return Ok(false),

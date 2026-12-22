@@ -54,7 +54,7 @@
 //! `error::unique_build_violation(schema, table, index_name, key_description)` (`Key (a)=(1) is
 //! duplicated.`); the first duplicate in rowid order is reported. Entries are `put_fresh`-style bulk
 //! writes (use plain `put` when the index already has entries, e.g. REINDEX).
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
@@ -559,7 +559,9 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
     let fresh = existing.is_empty();
 
     let mut cursor = HeapCursor::new(td.oid);
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    // The row that first had each unique key: PostgreSQL's error shows its values, which under a
+    // nondeterministic collation can differ from those of the later row.
+    let mut seen: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut written: u64 = 0;
     let mut ticks: u32 = 0;
     let mut width = sizes::KeyWidth::default();
@@ -574,8 +576,13 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
             width.add(ex, idx, e.values.iter().chain(includes.map(|v| v.unwrap_or(&Datum::Null))))?;
         }
         if let Some(probe) = &e.probe {
-            if !seen.insert(probe.clone()) {
-                let desc = key_desc(ex, idx, &e.values)?;
+            if let Some(first) = seen.insert(probe.clone(), rowid) {
+                let first_row = crate::rowstore::get_row(ex, td, first)?;
+                let first_entry = match &first_row {
+                    Some(row) => index_key::make_entry(ex, idx, first, row)?,
+                    None => None,
+                };
+                let desc = key_desc(ex, idx, &first_entry.as_ref().unwrap_or(&e).values)?;
                 return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
             }
         }
@@ -761,7 +768,7 @@ mod tests {
         arbiter.name = "arb".into();
         arbiter.unique = false;
         // int4eq; with no row in the heap it is never called.
-        arbiter.exclusion = vec![pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true }];
+        arbiter.exclusion = vec![pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 0 }];
         td.indexes.push(arbiter);
         let mut txn = MemTxn::new();
         run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {

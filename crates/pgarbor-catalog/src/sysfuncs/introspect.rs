@@ -642,7 +642,13 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         't' => AclObject::Tablespace,
         'L' => AclObject::LargeObject,
         'T' => AclObject::Type,
-        'p' | 'F' | 'S' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
+        'p' => AclObject::Parameter,
+        // Foreign-data wrappers and foreign servers: USAGE for the owner.
+        'F' | 'S' => {
+            let item = AclItem { grantee: owner, grantor: owner, privileges: crate::model::acl_mode::USAGE, grant_options: 0 };
+            let items = vec![Datum::Text(aclitem_text(&item))];
+            return Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)));
+        }
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
     let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();

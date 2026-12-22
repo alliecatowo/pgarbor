@@ -321,6 +321,7 @@ impl ColumnNamer for PropNamer {
             -4 => "xmax",
             -5 => "cmax",
             -6 => "tableoid",
+            crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
         Some(format!("{alias}.{system}"))
@@ -1133,7 +1134,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true], sample: None, };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 
@@ -1154,7 +1155,7 @@ mod tests {
             recheck_index_cond: false,
             filter: None,
             direction,
-            with_rowid: false,
+            with_rowid: false, system: Vec::new(),
             needed: vec![true],
         };
         PlanNode::new(NodeKind::IndexScan(scan), Vec::new())
@@ -1197,7 +1198,7 @@ mod tests {
     }
 
     fn distinct(strategy: DistinctStrategy) -> PlanNode {
-        let node = DistinctNode { strategy, input: seq("t", "t"), key_slots: vec![0] };
+        let node = DistinctNode { strategy, input: seq("t", "t"), key_slots: vec![0], collations: vec![0] };
         PlanNode::new(NodeKind::Distinct(Box::new(node)), Vec::new())
     }
 
@@ -1240,7 +1241,7 @@ mod tests {
 
     #[test]
     fn set_op_and_result_labels() {
-        let set_op = SetOpNode { cmd: SetOpCmd::IntersectAll, left: seq("t", "t"), right: seq("u", "u") };
+        let set_op = SetOpNode { cmd: SetOpCmd::IntersectAll, left: seq("t", "t"), right: seq("u", "u"), collations: vec![0] };
         let node = PlanNode::new(NodeKind::SetOp(Box::new(set_op)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "HashSetOp Intersect All");
         let result = ResultNode { exprs: Vec::new(), one_time_filter: None };

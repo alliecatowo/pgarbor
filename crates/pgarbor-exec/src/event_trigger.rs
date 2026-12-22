@@ -87,10 +87,16 @@ fn event_tag(stmt: &BoundStatement) -> Option<String> {
         S::CreateTableAs(_) => "CREATE TABLE AS".to_string(),
         S::Comment { addr, .. } if excluded(addr) => return None,
         S::Grant { specs, .. }
-            if specs.iter().any(|s| matches!(&s.target, GrantTarget::Object(a) if excluded(a))) =>
+            if specs.iter().any(|s| match &s.target {
+                GrantTarget::Object(a) => excluded(a),
+                GrantTarget::Parameter(_) => true,
+                _ => false,
+            }) =>
         {
             return None
         }
+        // Parameter privileges are shared by all databases, like roles.
+        S::ParameterGrant(_) => return None,
         S::Ext(e) if matches!(&**e, ExtDdl::Comment { object: ExtObjRef::EventTrigger(_), .. }) => return None,
         other => other.tag(),
     };

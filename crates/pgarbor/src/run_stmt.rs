@@ -663,6 +663,8 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Grant { revoke: true, .. } | S::RevokeRole { .. } => "REVOKE",
         S::Grant { .. } | S::GrantRole(_) => "GRANT",
         S::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
+        S::ParameterGrant(g) if g.revoke => "REVOKE",
+        S::ParameterGrant(_) => "GRANT",
         S::ReassignOwned { .. } => "REASSIGN OWNED",
         S::DropOwned { .. } => "DROP OWNED",
         S::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW",

@@ -149,7 +149,7 @@ pub enum CteState {
 /// Operator trees of a CTE body.
 pub enum CteBodyRt {
     Query(Box<dyn RowSource>),
-    Recursive { non_recursive: Box<dyn RowSource>, recursive: Box<dyn RowSource>, union_all: bool },
+    Recursive { non_recursive: Box<dyn RowSource>, recursive: Box<dyn RowSource>, union_all: bool, collations: Vec<Oid> },
     Modify(Box<dyn RowSource>),
     /// Taken out while executing.
     Taken,
@@ -223,6 +223,8 @@ pub struct Runtime {
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
     pub modified_rows: std::collections::HashSet<(pgarbor_common::Oid, u64)>,
+    /// Command id and row versions of the statement ([`crate::rowver`]).
+    pub(crate) versions: crate::rowver::StatementVersions,
 }
 
 /// The handle operators and the evaluator receive: runtime state plus the execution context.

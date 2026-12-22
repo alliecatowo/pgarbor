@@ -33,6 +33,7 @@ pub struct CatalogEnv {
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
     pub(crate) record_shapes: Arc<RecordShapes>,
+    pub(crate) collations: crate::open_collations::OpenCollations,
     /// The table a CREATE TABLE is binding expressions for (`pending`).
     pub(crate) pending: crate::pending::PendingSlot,
     /// `TypeEnv::reg_as_oid`.
@@ -123,6 +124,7 @@ impl CatalogEnv {
             reg_as_oid: false,
             reads_role_oids: false,
             reg_seen: None,
+            collations: Default::default(),
         }
     }
 

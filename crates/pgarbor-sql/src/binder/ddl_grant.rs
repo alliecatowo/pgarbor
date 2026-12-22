@@ -49,8 +49,8 @@ use super::context::Binder;
 use super::dispatch::GRANT_ROUTINE_KEY;
 use super::types;
 use crate::diag;
-use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject};
-use crate::ir::BoundStatement;
+use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, ParameterGrant};
+use crate::ir::{BoundParameterGrant, BoundStatement};
 use crate::names::QualName;
 
 /// SQLSTATE 0LP01 `invalid_grant_operation` (also the SQLSTATE of the privilege WARNINGs).
@@ -279,6 +279,58 @@ pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges)
     })))
 }
 
+/// `GRANT` / `REVOKE .. ON PARAMETER ..`. PostgreSQL looks the parameters up right after `GRANTED BY`, before
+/// the grantees and the privileges, and only the session knows which parameters exist: what is wrong with the
+/// rest of the statement is carried in `spec` until the names are checked.
+pub fn bind_parameter_grant(b: &mut Binder, s: &ParameterGrant) -> Result<BoundStatement> {
+    let grantor = grantor_oid(b, s.granted_by.as_ref())?;
+    Ok(BoundStatement::ParameterGrant(Box::new(BoundParameterGrant {
+        parameters: s.parameters.clone(),
+        revoke: !s.is_grant,
+        spec: parameter_grant_spec(b, s, grantor),
+    })))
+}
+
+/// The grant of [`bind_parameter_grant`], with the first parameter as its target.
+fn parameter_grant_spec(b: &mut Binder, s: &ParameterGrant, grantor: Oid) -> Result<GrantSpec> {
+    let mut grantees = Vec::new();
+    for id in &s.grantees {
+        grantees.push(default_acl_grantee(b, id)?);
+    }
+    if s.has_column_list {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "column privileges are only valid for relations"));
+    }
+    let privileges = match &s.privileges {
+        None => PrivilegeSet::All,
+        Some(names) => {
+            let mut bits = 0;
+            for name in names {
+                let (display, bit) = default_acl_privilege(name)?;
+                if bit & !(acl_mode::SET | acl_mode::ALTER_SYSTEM) != 0 {
+                    return Err(PgError::new(
+                        INVALID_GRANT_OPERATION,
+                        format!("invalid privilege type {display} for parameter"),
+                    ));
+                }
+                bits |= bit;
+            }
+            PrivilegeSet::Bits(bits)
+        }
+    };
+    if s.is_grant && s.grant_option && grantees.contains(&0) {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "grant options can only be granted to roles"));
+    }
+    Ok(GrantSpec {
+        target: GrantTarget::Parameter(s.parameters.first().cloned().unwrap_or_default()),
+        privileges,
+        grantees,
+        grant_option: s.grant_option,
+        grantor,
+        columns: Vec::new(),
+        cascade: s.cascade,
+    })
+}
+
 /// One privilege name of `ALTER DEFAULT PRIVILEGES`: the PG display word and its acl bit. Unknown names
 /// are 42601 `unrecognized privilege type "x"` (unquoted names are shown lowercased, as PG does).
 fn default_acl_privilege(name: &Ident) -> Result<(&'static str, u32)> {
@@ -297,6 +349,7 @@ fn default_acl_privilege(name: &Ident) -> Result<(&'static str, u32)> {
         "EXECUTE" => ("EXECUTE", acl_mode::EXECUTE),
         "USAGE" => ("USAGE", acl_mode::USAGE),
         "SET" => ("SET", acl_mode::SET),
+        "ALTER SYSTEM" => ("ALTER SYSTEM", acl_mode::ALTER_SYSTEM),
         "MAINTAIN" => ("MAINTAIN", acl_mode::MAINTAIN),
         _ => {
             let shown = if name.quote_style.is_none() { name.value.to_ascii_lowercase() } else { name.value.clone() };
@@ -532,8 +585,8 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
 }
 
 /// Maps one sqlparser privilege to its acl bit and optional column list. Privileges that PostgreSQL
-/// does not have (`MAINTAIN` and `SET` are not representable in sqlparser 0.63, and the Snowflake
-/// forms) are syntax errors.
+/// does not have (the Snowflake forms) are syntax errors; those sqlparser 0.63 lacks (`MAINTAIN`, `SET`,
+/// `ALTER SYSTEM`) arrive as marker roles.
 fn privilege_bits(action: &Action) -> Result<(u32, Option<&[Ident]>)> {
     let item = match action {
         Action::Select { columns } => (acl_mode::SELECT, columns.as_deref()),
@@ -548,11 +601,14 @@ fn privilege_bits(action: &Action) -> Result<(u32, Option<&[Ident]>)> {
         Action::Connect => (acl_mode::CONNECT, None),
         Action::Create { obj_type: None } => (acl_mode::CREATE, None),
         Action::Execute { obj_type: None } => (acl_mode::EXECUTE, None),
-        Action::Role { role }
-            if matches!(role.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value == crate::parser::MAINTAIN_PRIVILEGE_MARKER) =>
-        {
-            (acl_mode::MAINTAIN, None)
-        }
+        Action::Role { role } => match role.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::MAINTAIN_PRIVILEGE_MARKER => (acl_mode::MAINTAIN, None),
+            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::SET_PRIVILEGE_MARKER => (acl_mode::SET, None),
+            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::ALTER_SYSTEM_PRIVILEGE_MARKER => {
+                (acl_mode::ALTER_SYSTEM, None)
+            }
+            _ => return Err(diag::syntax_error_near(first_word(&action.to_string()), None)),
+        },
         other => return Err(diag::syntax_error_near(first_word(&other.to_string()), None)),
     };
     Ok(item)
@@ -804,16 +860,12 @@ fn type_target(b: &mut Binder, name: &ObjectName, domain: bool) -> Result<Resolv
     let ty = types::resolve_type_by_name(b, name).map_err(super::ddl_drop::drop_comment_position)?;
     let shown = b.qual(name)?.display();
     let snap = b.env.snapshot();
-    let user = match snap.user_type(ty.oid) {
-        Some(UserTypeRef::Type(t)) => snap.type_obj(t),
-        // A relation's row type has no stored ACL yet.
-        Some(UserTypeRef::RowType(_)) => {
-            return Err(PgError::unimplemented("SQL-39", "GRANT or REVOKE on a relation's row type"));
-        }
-        _ => None,
+    let is_domain = match snap.type_obj(ty.oid) {
+        Some(t) => t.is_domain(),
+        None => pgarbor_types::catalog_data::builtin_type(ty.oid).is_some_and(|t| t.typtype == b'd'),
     };
-    if domain && !user.is_some_and(|t| matches!(t.def, TypeDef::Domain { .. })) {
-        return Err(cat_errors::not_a_domain(&shown));
+    if domain && !is_domain {
+        return Err(cat_errors::drop_not_a_domain(&shown));
     }
     Ok(Resolved {
         target: GrantTarget::Object(ObjectAddress::new(ObjClass::Type, ty.oid)),

@@ -110,34 +110,42 @@ pub fn make_and(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 /// Simplify `e` bottom-up. `case_val` is the constant simple-CASE operand that `CaseTestValue`
 /// placeholders read (PG `context->case_val`); `None` outside a constant-operand CASE.
 fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
-    let collation = match &e.kind {
+    // `collation` of the node only holds ICU collations; a built-in one is kept by a COLLATE.
+    let explicit = match &e.kind {
         ExprKind::Case(_) | ExprKind::Coalesce(_) => e.explicit_result_collation(),
         _ => None,
     };
-    let BoundExpr { kind, ty } = e;
-    let simplified = match kind {
+    let collation = e.collation;
+    let simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    // CASE and COALESCE determine their result collation before pruning unreachable inputs.
+    // The selected expression may carry no explicit collation even when the original did.
+    if let Some(explicit) = explicit {
+        if simplified.explicit_result_collation() != Some(explicit) {
+            let ty = simplified.ty;
+            let wrapped = BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: simplified, collation: explicit })), ty);
+            return Ok(wrapped.keep_collation(collation));
+        }
+    }
+    Ok(simplified)
+}
+
+fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    let BoundExpr { kind, ty, collation } = e;
+    match kind {
         ExprKind::CaseTestValue => Ok(match case_val {
             Some(d) => BoundExpr::constant(d.clone(), ty),
-            None => BoundExpr { kind: ExprKind::CaseTestValue, ty },
+            None => BoundExpr { kind: ExprKind::CaseTestValue, ty, collation: 0 },
         }),
         ExprKind::Case(c) => simp_case(ctx, *c, ty, case_val),
         ExprKind::Coalesce(args) => simp_coalesce(ctx, args, ty, case_val),
         kind => {
-            let e = BoundExpr { kind, ty }.map_children(&mut |c| simp(ctx, c, case_val))?;
+            let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
             if let Some(d) = try_fold(ctx, &e)? {
                 return Ok(BoundExpr::constant(d, ty));
             }
             Ok(rewrite(e))
         }
-    }?;
-    // CASE and COALESCE determine their result collation before pruning unreachable inputs.
-    // The selected expression may carry no explicit collation even when the original did.
-    if let Some(collation) = collation {
-        if simplified.explicit_result_collation() != Some(collation) {
-            return Ok(BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: simplified, collation })), ty));
-        }
     }
-    Ok(simplified)
 }
 
 /// PG `eval_const_expressions` CASE handling (clauses.c, `T_CaseExpr`).
@@ -203,6 +211,7 @@ fn simp_case(ctx: &PlanContext, c: CaseExpr, ty: TypeId, case_val: Option<&Datum
             default: default_out.map(Box::new),
         })),
         ty,
+        collation: 0,
     })
 }
 
@@ -236,7 +245,7 @@ fn simp_coalesce(ctx: &PlanContext, args: Vec<BoundExpr>, ty: TypeId, case_val: 
     if out.len() == 1 {
         return Ok(out.remove(0));
     }
-    Ok(BoundExpr { kind: ExprKind::Coalesce(out), ty })
+    Ok(BoundExpr { kind: ExprKind::Coalesce(out), ty, collation: 0 })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -264,13 +273,13 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             fold_call(ctx, f.func, &f.args, e.ty)
         }
         ExprKind::Op(o) => {
-            if o.op.volatility != Volatility::Immutable {
+            if o.op.volatility != Volatility::Immutable || o.op.collation != 0 {
                 return Ok(None);
             }
             fold_call(ctx, o.op.proc, &o.args, e.ty)
         }
         ExprKind::DistinctFrom(d) => {
-            if d.eq.volatility != Volatility::Immutable {
+            if d.eq.volatility != Volatility::Immutable || d.eq.collation != 0 {
                 return Ok(None);
             }
             let (l, r) = match (d.left.as_const(), d.right.as_const()) {
@@ -292,7 +301,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(Datum::Bool(if d.negated { !distinct } else { distinct })))
         }
         ExprKind::NullIf(n) => {
-            if n.eq.volatility != Volatility::Immutable {
+            if n.eq.volatility != Volatility::Immutable || n.eq.collation != 0 {
                 return Ok(None);
             }
             let (l, r) = match (n.left.as_const(), n.right.as_const()) {
@@ -376,7 +385,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 _ => Ok(None),
             }
         }
-        ExprKind::MinMax(m) => {
+        ExprKind::MinMax(m) if e.collation == 0 => {
             let vals = match const_values(&m.args) {
                 Some(v) => v,
                 None => return Ok(None),
@@ -443,7 +452,7 @@ fn fold_call(ctx: &PlanContext, proc: Oid, args: &[BoundExpr], result_ty: TypeId
 
 /// `x op ANY/ALL (array)` with constant operands (PG `ExecEvalScalarArrayOp` semantics).
 fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
-    if s.op.volatility != Volatility::Immutable {
+    if s.op.volatility != Volatility::Immutable || s.op.collation != 0 {
         return Ok(None);
     }
     let lv = match s.left.as_const() {
@@ -581,7 +590,7 @@ fn is_clock_type(oid: Oid) -> bool {
 
 /// Structural rewrites of a node whose children are already simplified.
 fn rewrite(e: BoundExpr) -> BoundExpr {
-    let BoundExpr { kind, ty } = e;
+    let BoundExpr { kind, ty, collation } = e;
     match kind {
         ExprKind::Bool(b) => {
             let BoolExpr { op, args } = *b;
@@ -593,13 +602,13 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
                         let mut args = args;
                         negate(args.remove(0))
                     } else {
-                        BoundExpr { kind: ExprKind::Bool(Box::new(BoolExpr { op, args })), ty }
+                        BoundExpr { kind: ExprKind::Bool(Box::new(BoolExpr { op, args })), ty, collation: 0 }
                     }
                 }
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
-        kind => BoundExpr { kind, ty },
+        kind => BoundExpr { kind, ty, collation },
     }
 }
 
@@ -627,12 +636,13 @@ fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
                 args: out,
             })),
             ty,
+            collation: 0,
         },
     }
 }
 
 fn absorb(e: BoundExpr, is_and: bool, out: &mut Vec<BoundExpr>, have_null: &mut bool, forced: &mut bool) {
-    let BoundExpr { kind, ty } = e;
+    let BoundExpr { kind, ty, collation } = e;
     let same_op = if is_and { BoolOp::And } else { BoolOp::Or };
     match kind {
         ExprKind::Const(Datum::Null) => *have_null = true,
@@ -647,14 +657,14 @@ fn absorb(e: BoundExpr, is_and: bool, out: &mut Vec<BoundExpr>, have_null: &mut 
                 absorb(x, is_and, out, have_null, forced);
             }
         }
-        kind => out.push(BoundExpr { kind, ty }),
+        kind => out.push(BoundExpr { kind, ty, collation }),
     }
 }
 
 /// `NOT x` for a simplified boolean `x`, pushing the negation into the node where that is exact
 /// (PG `negate_clause`).
 fn negate(x: BoundExpr) -> BoundExpr {
-    let BoundExpr { kind, ty } = x;
+    let BoundExpr { kind, ty, collation } = x;
     let kind = match kind {
         ExprKind::Const(Datum::Bool(v)) => return BoundExpr::constant(Datum::Bool(!v), ty),
         ExprKind::Const(Datum::Null) => return BoundExpr::constant(Datum::Null, ty),
@@ -671,6 +681,7 @@ fn negate(x: BoundExpr) -> BoundExpr {
                     return BoundExpr {
                         kind: ExprKind::Bool(Box::new(BoolExpr { op: flipped, args: negated })),
                         ty,
+                        collation: 0,
                     };
                 }
                 BoolOp::Not => ExprKind::Bool(Box::new(BoolExpr { op, args })),
@@ -680,7 +691,7 @@ fn negate(x: BoundExpr) -> BoundExpr {
             let OpExpr { op, args } = *o;
             if args.len() == 2 {
                 if let Some(nop) = negated_op(&op, args[0].ty.oid, Some(args[1].ty.oid)) {
-                    return BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op: nop, args })), ty };
+                    return BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op: nop, args })), ty, collation: 0 };
                 }
             }
             ExprKind::Op(Box::new(OpExpr { op, args }))
@@ -696,6 +707,7 @@ fn negate(x: BoundExpr) -> BoundExpr {
                         right,
                     })),
                     ty,
+                    collation: 0,
                 };
             }
             ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp { op, use_or, left, right }))
@@ -707,6 +719,7 @@ fn negate(x: BoundExpr) -> BoundExpr {
                 return BoundExpr {
                     kind: ExprKind::NullTest(Box::new(NullTest { arg, is_null: !is_null, row_semantics })),
                     ty,
+                    collation: 0,
                 };
             }
             ExprKind::NullTest(Box::new(NullTest { arg, is_null, row_semantics }))
@@ -721,7 +734,7 @@ fn negate(x: BoundExpr) -> BoundExpr {
                 BoolTestKind::IsUnknown => BoolTestKind::IsNotUnknown,
                 BoolTestKind::IsNotUnknown => BoolTestKind::IsUnknown,
             };
-            return BoundExpr { kind: ExprKind::BooleanTest(Box::new(BooleanTest { arg, test: flipped })), ty };
+            return BoundExpr { kind: ExprKind::BooleanTest(Box::new(BooleanTest { arg, test: flipped })), ty, collation: 0 };
         }
         ExprKind::DistinctFrom(d) => {
             // The result is never NULL, so `NOT (a IS DISTINCT FROM b)` is `a IS NOT DISTINCT FROM b`.
@@ -729,11 +742,12 @@ fn negate(x: BoundExpr) -> BoundExpr {
             return BoundExpr {
                 kind: ExprKind::DistinctFrom(Box::new(DistinctFrom { left, right, eq, negated: !negated })),
                 ty,
+                collation: 0,
             };
         }
         other => other,
     };
-    BoundExpr::not(BoundExpr { kind, ty })
+    BoundExpr::not(BoundExpr { kind, ty, collation })
 }
 
 /// The operator that computes `NOT (x op y)` for a builtin comparison: its `negator`, provided
@@ -760,6 +774,7 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
         name: neg.name.to_string(),
         volatility: p.volatility,
         strict: p.strict,
+        collation: op.collation,
     })
 }
 
@@ -768,22 +783,22 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
 fn rewrite_cast(c: CastExpr, ty: TypeId) -> BoundExpr {
     let CastExpr { arg, plan, form } = c;
     if !plan.is_noop() {
-        return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty };
+        return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty, collation: 0 };
     }
-    let BoundExpr { kind: akind, ty: aty } = arg;
+    let BoundExpr { kind: akind, ty: aty, collation } = arg;
     let arg = match akind {
         ExprKind::Cast(inner) if inner.plan.is_noop() => {
             let CastExpr { arg: inner_arg, .. } = *inner;
             inner_arg
         }
-        other => BoundExpr { kind: other, ty: aty },
+        other => BoundExpr { kind: other, ty: aty, collation },
     };
     if arg.ty == ty {
         return arg;
     }
     let CastPlan { to, context, steps, .. } = plan;
     let plan = CastPlan { from: arg.ty, to, context, steps };
-    BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty }
+    BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty, collation: 0 }
 }
 
 #[cfg(test)]
@@ -810,12 +825,12 @@ mod tests {
             .find(|o| o.left == left.oid && o.right == right.oid)
             .expect("builtin operator for test");
         let p = builtin_proc(bo.proc).expect("builtin proc for test");
-        OpRef { op: bo.oid, proc: bo.proc, name: bo.name.to_string(), volatility: p.volatility, strict: p.strict }
+        OpRef { op: bo.oid, proc: bo.proc, name: bo.name.to_string(), volatility: p.volatility, strict: p.strict, collation: 0 }
     }
 
     fn binop(name: &str, l: BoundExpr, r: BoundExpr, ty: TypeId) -> BoundExpr {
         let o = find_op(name, l.ty, r.ty);
-        BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op: o, args: vec![l, r] })), ty }
+        BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op: o, args: vec![l, r] })), ty, collation: 0 }
     }
 
     fn simplify_with(env: &CatalogEnv, e: BoundExpr, params: Option<Vec<Datum>>) -> Result<BoundExpr> {

@@ -1,0 +1,594 @@
+//! PG `parse_collate.c` over a completely bound statement: derives the collation of every expression and
+//! writes down the ones that order text otherwise than by code point, that is the ICU collations, where the
+//! planner and the executor read them: [`BoundExpr::collation`] for a result, [`OpRef::collation`] and
+//! `FuncCallExpr::input_collation` for the inputs of an operator or function.
+//!
+//! A `COLLATE` clause is explicit, everything else that has a collation (a column, a literal, the result of a
+//! sub-query) is implicit. An operator or function merges its inputs; its result, if collatable, takes the merged
+//! collation along.
+use pgarbor_common::ids::FIRST_NORMAL_OID;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::catalog_data::AggKind;
+use pgarbor_types::{oids, Datum, TypeEnv};
+
+use super::context::Binder;
+use crate::ir::{
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, ConflictAction, CopyTarget, CteBody, ExprKind,
+    FrameBound, FromItem, InsertSource, MergeActionKind, OpRef, QueryBody, RangeEntry, RangeKind, SetOpKind, SubLink,
+    SubLinkKind, TargetEntry,
+};
+
+/// PG `CollateStrength` with the collation it applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Not collatable.
+    None,
+    /// Collatable, but its own inputs conflicted: it adds nothing to a merge, and is an error to compare.
+    Unset,
+    Implicit(Oid),
+    Conflict,
+    Explicit(Oid),
+}
+
+impl State {
+    fn implicit(collation: Oid) -> State {
+        match collation {
+            0 => State::None,
+            oids::INDETERMINATE_COLLATION => State::Unset,
+            c => State::Implicit(c),
+        }
+    }
+
+    /// `exprCollation`: 0 when not collatable.
+    fn collation(self) -> Oid {
+        match self {
+            State::None => 0,
+            State::Unset | State::Conflict => oids::INDETERMINATE_COLLATION,
+            State::Implicit(c) | State::Explicit(c) => c,
+        }
+    }
+
+    /// The state of a node with a result of a type whose collation is `type_collation`, from its inputs.
+    fn result(self, type_collation: Oid) -> State {
+        match self {
+            _ if type_collation == 0 => State::None,
+            State::None => State::Implicit(type_collation),
+            inputs => inputs,
+        }
+    }
+}
+
+/// The columns and CTEs that the expressions of one query level refer to.
+#[derive(Default)]
+struct Level {
+    /// Collations by range table index and column; a missing one is that of the column's type.
+    ranges: Vec<Vec<Oid>>,
+    ctes: Vec<Vec<Oid>>,
+}
+
+struct Assign<'b, 'a> {
+    b: &'b Binder<'a>,
+    levels: Vec<Level>,
+    /// Collations of the operands of the enclosing simple `CASE` expressions.
+    case_operands: Vec<Oid>,
+}
+
+/// Assign the collations of a whole statement.
+pub(super) fn assign_statement(b: &Binder, statement: &mut BoundStatement) -> Result<()> {
+    Assign { b, levels: Vec::new(), case_operands: Vec::new() }.statement(statement)
+}
+
+/// Assign the collations of an expression over the relation in the innermost scope.
+pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<()> {
+    let mut assign = Assign { b, levels: Vec::new(), case_operands: Vec::new() };
+    let entries = b.scopes.last().map_or(&[][..], |s| &s.range_table);
+    let ranges = entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            RangeKind::Relation { oid, .. } => assign.relation_columns(*oid),
+            _ => Vec::new(),
+        })
+        .collect();
+    assign.levels.push(Level { ranges, ctes: Vec::new() });
+    assign.expr(e)?;
+    Ok(())
+}
+
+/// Assign the collations of an expression whose only columns are those of `relation`.
+pub(super) fn assign_over_relation(b: &Binder, relation: Oid, e: &mut BoundExpr) -> Result<()> {
+    let mut assign = Assign { b, levels: Vec::new(), case_operands: Vec::new() };
+    let ranges = vec![assign.relation_columns(relation)];
+    assign.levels.push(Level { ranges, ctes: Vec::new() });
+    assign.expr(e)?;
+    Ok(())
+}
+
+impl Assign<'_, '_> {
+    /// PG `merge_collation_state`.
+    fn merge(&self, a: State, b: State) -> Result<State> {
+        Ok(match (a, b) {
+            (State::None, x) | (x, State::None) => x,
+            (State::Unset, x) | (x, State::Unset) => x,
+            (State::Explicit(x), State::Explicit(y)) if x != y => return Err(self.mismatch("explicit", x, y)?),
+            (State::Explicit(x), _) | (_, State::Explicit(x)) => State::Explicit(x),
+            (State::Conflict, _) | (_, State::Conflict) => State::Conflict,
+            (State::Implicit(x), State::Implicit(y)) => match (x, y) {
+                _ if x == y || y == oids::DEFAULT_COLLATION => State::Implicit(x),
+                (oids::DEFAULT_COLLATION, _) => State::Implicit(y),
+                _ => State::Conflict,
+            },
+        })
+    }
+
+    fn mismatch(&self, strength: &str, x: Oid, y: Oid) -> Result<PgError> {
+        let (x, y) = (super::expr_func::collation_name(self.b, x)?, super::expr_func::collation_name(self.b, y)?);
+        let msg = format!("collation mismatch between {strength} collations \"{x}\" and \"{y}\"");
+        Ok(PgError::new(SqlState::COLLATION_MISMATCH, msg))
+    }
+
+    /// What the IR stores for a collation: 0 for those in code point order.
+    fn stored(&self, state: State) -> Oid {
+        let collation = state.collation();
+        let special = match collation {
+            0 | oids::DEFAULT_COLLATION => false,
+            oids::INDETERMINATE_COLLATION => true,
+            c => self.b.env.collation_info(c).is_some_and(|c| c.provider == b'i'),
+        };
+        if special { collation } else { 0 }
+    }
+
+    fn type_collation(&self, ty: Oid) -> Oid {
+        TypeEnv::type_info(self.b.env, ty).map_or(0, |t| t.collation)
+    }
+
+    fn relation_columns(&self, relation: Oid) -> Vec<Oid> {
+        let relation = self.b.env.snapshot().relation(relation);
+        relation.map_or_else(Vec::new, |r| r.columns.iter().map(|c| c.collation).collect())
+    }
+
+    /// The query level `levels_up` levels out.
+    fn level(&self, levels_up: u32) -> Option<&Level> {
+        self.levels.iter().rev().nth(levels_up as usize)
+    }
+
+    fn all<'e>(&mut self, args: impl IntoIterator<Item = &'e mut BoundExpr>) -> Result<State> {
+        let mut state = State::None;
+        for arg in args {
+            let arg = self.expr(arg)?;
+            state = self.merge(state, arg)?;
+        }
+        Ok(state)
+    }
+
+    /// Expressions that add nothing to the collation of the node around them.
+    fn apart<'e>(&mut self, exprs: impl IntoIterator<Item = &'e mut BoundExpr>) -> Result<()> {
+        exprs.into_iter().try_for_each(|e| self.expr(e).map(drop))
+    }
+
+    /// The strings a user-defined routine compares follow the collation of its call, which its body does not
+    /// know here.
+    fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
+        if routine < FIRST_NORMAL_OID || matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) {
+            return Ok(());
+        }
+        Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
+    }
+
+    fn operator(&self, op: &mut OpRef, inputs: State) {
+        op.collation = self.stored(inputs);
+    }
+
+    /// PG `assign_collations_walker`.
+    fn expr(&mut self, e: &mut BoundExpr) -> Result<State> {
+        let own = self.type_collation(e.ty.oid);
+        if let ExprKind::FuncCall(f) = &mut e.kind {
+            if f.func == super::expr_misc::PG_COLLATION_FOR {
+                let inputs = self.all(&mut f.args)?;
+                *e = match inputs.collation() {
+                    0 | oids::INDETERMINATE_COLLATION => BoundExpr::null(e.ty),
+                    c => {
+                        let name = self.b.env.format_collation(c);
+                        let name = name.ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {c}")))?;
+                        BoundExpr::constant(Datum::Text(name), e.ty)
+                    }
+                };
+                return Ok(inputs.result(own));
+            }
+        }
+        let state = match &mut e.kind {
+            ExprKind::Const(_)
+            | ExprKind::Param(_)
+            | ExprKind::SqlValue(_)
+            | ExprKind::InputRef(_)
+            | ExprKind::OuterRef(_)
+            | ExprKind::Grouping(_)
+            | ExprKind::SetToDefault { .. } => State::implicit(own),
+            ExprKind::CaseTestValue => State::implicit(self.case_operands.last().copied().filter(|c| *c != 0).unwrap_or(own)),
+            ExprKind::Column(_) if own == 0 => State::None,
+            ExprKind::Column(c) => {
+                let column = usize::try_from(c.attnum - 1).ok();
+                let range = self.level(c.levels_up).and_then(|l| l.ranges.get((c.rt_index as usize).checked_sub(1)?));
+                let known = range.zip(column).and_then(|(range, column)| range.get(column)).copied();
+                State::implicit(known.filter(|c| *c != 0).unwrap_or(own))
+            }
+            ExprKind::Collate(c) => {
+                self.expr(&mut c.arg)?;
+                State::Explicit(c.collation)
+            }
+            ExprKind::CoerceToDomain(c) => {
+                let arg = self.expr(&mut c.arg)?;
+                match own {
+                    oids::DEFAULT_COLLATION => arg,
+                    c => State::implicit(c),
+                }
+            }
+            ExprKind::FieldSelect(f) => {
+                self.expr(&mut f.arg)?;
+                State::implicit(own)
+            }
+            ExprKind::Row(r) => {
+                self.apart(&mut r.args)?;
+                State::None
+            }
+            ExprKind::RowCompare(r) => {
+                for (i, (left, right)) in r.left.iter_mut().zip(&mut r.right).enumerate() {
+                    let inputs = self.all([left, right])?;
+                    for op in [r.ops.get_mut(i), r.eq_ops.get_mut(i)].into_iter().flatten() {
+                        self.operator(op, inputs);
+                    }
+                }
+                State::None
+            }
+            ExprKind::SubLink(link) => self.sublink(link)?,
+            ExprKind::Case(c) => {
+                if let Some(arg) = &mut c.arg {
+                    let operand = self.expr(arg)?;
+                    self.case_operands.push(operand.collation());
+                }
+                for arm in &mut c.arms {
+                    self.expr(&mut arm.cond)?;
+                }
+                if c.arg.is_some() {
+                    self.case_operands.pop();
+                }
+                let results = c.arms.iter_mut().map(|arm| &mut arm.result).chain(c.default.as_deref_mut());
+                self.all(results)?.result(own)
+            }
+            ExprKind::Subscript(s) => {
+                self.apart(s.subscripts.iter_mut().flat_map(|s| [&mut s.lower, &mut s.upper]).flatten())?;
+                self.expr(&mut s.array)?.result(own)
+            }
+            ExprKind::SubscriptAssign(s) => {
+                self.apart(s.subscripts.iter_mut().flat_map(|s| [&mut s.lower, &mut s.upper]).flatten())?;
+                self.all([&mut s.container, &mut s.value])?.result(own)
+            }
+            ExprKind::Aggref(a) => {
+                self.apart(a.filter.as_deref_mut())?;
+                let args = self.all(&mut a.args)?;
+                let mut inputs = args;
+                match a.kind {
+                    AggKind::Normal => self.apart(a.order_by.iter_mut().map(|o| &mut o.expr))?,
+                    AggKind::OrderedSet => {
+                        let sorted = self.all(a.order_by.iter_mut().map(|o| &mut o.expr))?;
+                        if a.order_by.len() == 1 {
+                            inputs = self.merge(inputs, sorted)?;
+                        }
+                        let direct = self.all(&mut a.direct_args)?;
+                        inputs = self.merge(inputs, direct)?;
+                    }
+                    // Each direct argument is compared with the values of the sort column in its place.
+                    AggKind::Hypothetical => {
+                        for (direct, sort) in a.direct_args.iter_mut().zip(&mut a.order_by) {
+                            let pair = self.all([&mut *direct, &mut sort.expr])?;
+                            sort.expr.collation = self.stored(pair);
+                            direct.collation = sort.expr.collation;
+                        }
+                    }
+                }
+                self.check_routine(a.agg, inputs)?;
+                inputs.result(own)
+            }
+            ExprKind::WindowFunc(w) => {
+                self.apart(w.filter.as_deref_mut())?;
+                let inputs = self.all(&mut w.args)?;
+                self.check_routine(w.func, inputs)?;
+                inputs.result(own)
+            }
+            ExprKind::FuncCall(f) => {
+                let inputs = self.all(&mut f.args)?;
+                self.check_routine(f.func, inputs)?;
+                match self.stored(inputs) {
+                    0 => {}
+                    c => f.input_collation = c,
+                }
+                inputs.result(own)
+            }
+            ExprKind::Op(o) => {
+                let inputs = self.all(&mut o.args)?;
+                self.check_routine(o.op.proc, inputs)?;
+                self.operator(&mut o.op, inputs);
+                inputs.result(own)
+            }
+            ExprKind::ScalarArrayOp(o) => {
+                let inputs = self.all([&mut o.left, &mut o.right])?;
+                self.operator(&mut o.op, inputs);
+                State::None
+            }
+            ExprKind::DistinctFrom(d) => {
+                let inputs = self.all([&mut d.left, &mut d.right])?;
+                self.operator(&mut d.eq, inputs);
+                State::None
+            }
+            ExprKind::NullIf(n) => {
+                let inputs = self.all([&mut n.left, &mut n.right])?;
+                self.operator(&mut n.eq, inputs);
+                inputs.result(own)
+            }
+            _ => {
+                let mut state = Ok(State::None);
+                e.for_each_child_mut(&mut |child| {
+                    state = std::mem::replace(&mut state, Ok(State::None)).and_then(|s| {
+                        let child = self.expr(child)?;
+                        self.merge(s, child)
+                    });
+                });
+                state?.result(own)
+            }
+        };
+        e.collation = self.stored(state);
+        Ok(state)
+    }
+
+    /// The test of `x IN (SELECT ...)` compares each field of `x` with the column in its place.
+    fn sublink(&mut self, link: &mut SubLink) -> Result<State> {
+        let columns = self.query(&mut link.subquery)?;
+        let columns = columns.into_iter().map(|c| State::implicit(c.collation()));
+        if matches!(link.kind, SubLinkKind::Scalar | SubLinkKind::Array) {
+            self.apart(link.test.as_deref_mut())?;
+            return Ok(columns.into_iter().next().unwrap_or(State::None));
+        }
+        let Some(test) = link.test.as_deref_mut() else { return Ok(State::None) };
+        let fields = match &mut test.kind {
+            ExprKind::Row(r) if r.args.len() == link.ops.len() => {
+                let mut fields = Vec::with_capacity(r.args.len());
+                for arg in &mut r.args {
+                    fields.push(self.expr(arg)?);
+                }
+                fields
+            }
+            _ => vec![self.expr(test)?],
+        };
+        for (i, (field, column)) in fields.into_iter().zip(columns).enumerate() {
+            let inputs = self.merge(field, column)?;
+            for op in [link.ops.get_mut(i), link.eq_ops.get_mut(i)].into_iter().flatten() {
+                self.operator(op, inputs);
+            }
+        }
+        Ok(State::None)
+    }
+
+    /// Run `f` one query level further in.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.levels.push(Level::default());
+        let out = f(self);
+        self.levels.pop();
+        out
+    }
+
+    fn set_ctes(&mut self, ctes: &mut [BoundCte]) -> Result<()> {
+        for (i, cte) in ctes.iter_mut().enumerate() {
+            let columns = match &mut cte.body {
+                CteBody::Query(q) => {
+                    // The columns of a recursive query are those of its first arm.
+                    if let (true, QueryBody::SetOp(s)) = (cte.recursive, &mut q.body) {
+                        let first = self.nested(|a| a.query(&mut s.left))?;
+                        self.set_cte(i, first);
+                    }
+                    self.query(q)?
+                }
+                CteBody::Modify(s) => {
+                    self.statement(s)?;
+                    Vec::new()
+                }
+            };
+            self.set_cte(i, columns);
+        }
+        Ok(())
+    }
+
+    fn set_cte(&mut self, index: usize, columns: Vec<State>) {
+        if let Some(level) = self.levels.last_mut() {
+            level.ctes.resize_with(level.ctes.len().max(index + 1), Vec::new);
+            level.ctes[index] = columns.into_iter().map(State::collation).collect();
+        }
+    }
+
+    fn set_ranges(&mut self, entries: &mut [RangeEntry]) -> Result<()> {
+        for entry in entries {
+            let columns = match &mut entry.kind {
+                RangeKind::Relation { oid, sample, .. } => {
+                    self.apart(sample.iter_mut().flat_map(|s| s.exprs_mut()))?;
+                    self.relation_columns(*oid)
+                }
+                RangeKind::Transition { table, .. } => self.relation_columns(table.relation),
+                RangeKind::Subquery { query } => self.query(query)?.into_iter().map(State::collation).collect(),
+                RangeKind::Values { values } => self.values(&mut values.rows)?,
+                RangeKind::Cte { cte_index, levels_up, collations, .. } => {
+                    let known = self.level(*levels_up).and_then(|l| l.ctes.get(*cte_index as usize));
+                    known.filter(|c| !c.is_empty()).unwrap_or(collations).clone()
+                }
+                RangeKind::Function { funcs, .. } => {
+                    let mut columns = Vec::new();
+                    for func in funcs {
+                        let result = self.expr(&mut func.expr)?.collation();
+                        let scalar = func.columns.len() == 1;
+                        columns.extend(func.columns.iter().map(|_| if scalar { result } else { 0 }));
+                    }
+                    columns
+                }
+            };
+            if let Some(level) = self.levels.last_mut() {
+                level.ranges.push(columns);
+            }
+        }
+        Ok(())
+    }
+
+    /// The collation of each column of a VALUES list.
+    fn values(&mut self, rows: &mut [Vec<BoundExpr>]) -> Result<Vec<Oid>> {
+        let mut columns: Vec<State> = Vec::new();
+        for row in rows {
+            columns.resize(columns.len().max(row.len()), State::None);
+            for (column, e) in columns.iter_mut().zip(row) {
+                let value = self.expr(e)?;
+                *column = self.merge(*column, value)?;
+            }
+        }
+        Ok(columns.into_iter().map(State::collation).collect())
+    }
+
+    fn from_item(&mut self, item: &mut FromItem) -> Result<()> {
+        if let FromItem::Join(j) = item {
+            self.from_item(&mut j.left)?;
+            self.from_item(&mut j.right)?;
+            self.apart(&mut j.quals)?;
+        }
+        Ok(())
+    }
+
+    fn targets(&mut self, targets: &mut [TargetEntry]) -> Result<Vec<State>> {
+        let mut columns = Vec::with_capacity(targets.len());
+        for t in targets {
+            let state = self.expr(&mut t.expr)?;
+            if !t.junk {
+                columns.push(state);
+            }
+        }
+        Ok(columns)
+    }
+
+    /// The states of the output columns.
+    fn query(&mut self, q: &mut BoundQuery) -> Result<Vec<State>> {
+        self.nested(|a| a.query_here(q))
+    }
+
+    fn query_here(&mut self, q: &mut BoundQuery) -> Result<Vec<State>> {
+        self.set_ctes(&mut q.ctes)?;
+        let columns = match &mut q.body {
+            QueryBody::Select(s) => self.select(s)?,
+            QueryBody::Values(v) => self.values(&mut v.rows)?.into_iter().map(State::implicit).collect(),
+            QueryBody::SetOp(s) => {
+                let left = self.arm(&mut s.left)?;
+                let right = self.arm(&mut s.right)?;
+                let mut columns = Vec::with_capacity(left.len());
+                for (l, r) in left.into_iter().zip(right) {
+                    let common = self.merge(l, r)?;
+                    if common == State::Conflict && !(s.op == SetOpKind::Union && s.all) {
+                        let hint = "You can choose the collation by applying the COLLATE clause to one or both expressions.";
+                        return Err(self.mismatch("implicit", l.collation(), r.collation())?.with_hint(hint));
+                    }
+                    columns.push(State::implicit(common.collation()));
+                }
+                s.collations = columns.iter().map(|c| self.stored(*c)).collect();
+                columns
+            }
+        };
+        self.apart([&mut q.limit, &mut q.offset].into_iter().flatten())?;
+        Ok(columns)
+    }
+
+    /// An arm of a set operation is on the level of the set operation, whose CTEs it sees.
+    fn arm(&mut self, q: &mut BoundQuery) -> Result<Vec<State>> {
+        let outer = self.levels.pop();
+        let ctes = outer.as_ref().map_or_else(Vec::new, |l| l.ctes.clone());
+        self.levels.push(Level { ranges: Vec::new(), ctes });
+        let columns = self.query_here(q);
+        self.levels.pop();
+        self.levels.extend(outer);
+        columns
+    }
+
+    fn select(&mut self, s: &mut BoundSelect) -> Result<Vec<State>> {
+        self.set_ranges(&mut s.range_table)?;
+        s.from.iter_mut().try_for_each(|item| self.from_item(item))?;
+        self.apart(&mut s.where_)?;
+        let columns = self.targets(&mut s.target_list)?;
+        self.apart(&mut s.having)?;
+        for w in &mut s.windows {
+            self.apart(&mut w.partition_by)?;
+            self.apart(w.order_by.iter_mut().map(|o| &mut o.expr))?;
+            for bound in [&mut w.start, &mut w.end] {
+                if let FrameBound::Preceding(e) | FrameBound::Following(e) = bound {
+                    self.expr(e)?;
+                }
+            }
+        }
+        Ok(columns)
+    }
+
+    fn statement(&mut self, statement: &mut BoundStatement) -> Result<()> {
+        match statement {
+            BoundStatement::Query(q) => self.query(q).map(drop),
+            BoundStatement::Insert(i) => self.nested(|a| {
+                a.set_ctes(&mut i.ctes)?;
+                a.set_ranges(&mut i.range_table)?;
+                match &mut i.source {
+                    InsertSource::Values(rows) => a.apart(rows.iter_mut().flatten())?,
+                    InsertSource::Query(q) => a.query(q).map(drop)?,
+                    InsertSource::DefaultValues => {}
+                }
+                if let Some(ConflictAction::DoUpdate { assignments, where_ }) = i.on_conflict.as_mut().map(|c| &mut c.action) {
+                    a.apart(assignments.iter_mut().map(|x| &mut x.value))?;
+                    a.apart(where_)?;
+                }
+                a.targets(&mut i.returning).map(drop)
+            }),
+            BoundStatement::Update(u) => self.nested(|a| {
+                a.set_ctes(&mut u.ctes)?;
+                a.set_ranges(&mut u.range_table)?;
+                u.from.iter_mut().try_for_each(|item| a.from_item(item))?;
+                a.apart(u.assignments.iter_mut().map(|x| &mut x.value))?;
+                a.apart(&mut u.where_)?;
+                a.targets(&mut u.returning).map(drop)
+            }),
+            BoundStatement::Delete(d) => self.nested(|a| {
+                a.set_ctes(&mut d.ctes)?;
+                a.set_ranges(&mut d.range_table)?;
+                d.using.iter_mut().try_for_each(|item| a.from_item(item))?;
+                a.apart(&mut d.where_)?;
+                a.targets(&mut d.returning).map(drop)
+            }),
+            BoundStatement::Merge(m) => self.nested(|a| {
+                a.set_ctes(&mut m.ctes)?;
+                a.set_ranges(&mut m.range_table)?;
+                a.from_item(&mut m.source)?;
+                a.expr(&mut m.join_condition)?;
+                a.apart(&mut m.target_quals)?;
+                for when in &mut m.whens {
+                    a.apart(&mut when.condition)?;
+                    match &mut when.action {
+                        MergeActionKind::Update { assignments } => a.apart(assignments.iter_mut().map(|x| &mut x.value))?,
+                        MergeActionKind::Insert { values, .. } => a.apart(values)?,
+                        MergeActionKind::Delete | MergeActionKind::DoNothing => {}
+                    }
+                }
+                a.targets(&mut m.returning).map(drop)
+            }),
+            BoundStatement::Rewritten(r) => r.queries.iter_mut().try_for_each(|q| self.statement(q)),
+            BoundStatement::CreateTableAs(c) => self.query(&mut c.query).map(drop),
+            BoundStatement::Explain(e) => self.statement(&mut e.statement),
+            BoundStatement::Prepare(p) => self.statement(&mut p.statement),
+            BoundStatement::Copy(c) => match &mut c.target {
+                CopyTarget::Query(s) => self.statement(s),
+                CopyTarget::Table { table, .. } => {
+                    let ranges = vec![self.relation_columns(table.oid)];
+                    self.levels.push(Level { ranges, ctes: Vec::new() });
+                    let done = self.apart(&mut c.where_);
+                    self.levels.pop();
+                    done
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+}

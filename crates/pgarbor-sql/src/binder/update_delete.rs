@@ -196,7 +196,7 @@ fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> 
     let args = vec![
         cursor,
         BoundExpr::column(0, target_rt, super::scope::TABLEOID_ATTNUM, TypeId::OID),
-        BoundExpr::column(0, target_rt, -1, TypeId::INT8),
+        BoundExpr::column(0, target_rt, super::scope::ROWID_ATTNUM, TypeId::TID),
     ];
     Ok(BoundExpr::new(ExprKind::CurrentOf(args), TypeId::BOOL))
 }
