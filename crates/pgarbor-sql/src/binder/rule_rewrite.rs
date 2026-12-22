@@ -9,6 +9,7 @@ use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use super::context::{BindContext, Binder};
+use super::view_dml::ViewInfo;
 use super::rule_ddl::{bind_action, bind_qual, NEW_RT, OLD_RT};
 use super::rule_walk::{walk_expr, walk_stmt};
 use super::target_table::DmlKind;
@@ -52,6 +53,35 @@ pub fn has_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
     firing(rel, kind).iter().any(|r| r.instead && r.qual.is_none())
 }
 
+/// Whether a `kind` statement on view `rel` is bound against the view itself.
+pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
+    b.plain_view == Some(rel.oid) || has_instead_rule(rel, kind)
+}
+
+/// Called before a `kind` statement on `view` is retargeted at its base table. A conditional
+/// INSTEAD rule makes the view not updatable; `DO ALSO` rules are remembered for [`rewrite_also`].
+pub(super) fn check_auto_update(b: &mut Binder, view: &Relation, info: &ViewInfo, kind: DmlKind) -> Result<()> {
+    // The views underneath are skipped by the retargeting, so their rules cannot fire.
+    let env = b.env;
+    let ruled = |oid: Oid| env.snapshot().relation(oid).is_some_and(|r| !firing(r, kind).is_empty());
+    if info.levels.iter().skip(1).any(|l| ruled(l.view_oid)) {
+        return Err(unsupported("rules on a view underneath an automatically updatable view"));
+    }
+    let rules = firing(view, kind);
+    if rules.iter().any(|r| r.instead) {
+        return Err(super::view_dml::view_error(
+            kind,
+            false,
+            &view.name,
+            "Views with conditional DO INSTEAD rules are not automatically updatable.",
+        ));
+    }
+    if !rules.is_empty() {
+        b.also_view = Some(view.oid);
+    }
+    Ok(())
+}
+
 fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
     match stmt {
         BoundStatement::Insert(i) => Some((&i.target, DmlKind::Insert)),
@@ -61,10 +91,16 @@ fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
     }
 }
 
+pub(super) fn is_dml(stmt: &BoundStatement) -> bool {
+    target_of(stmt).is_some()
+}
+
 /// Reject a data-modifying statement that rules would rewrite where rewriting is not available.
-pub fn check_nested(b: &Binder, stmt: &BoundStatement, in_with: bool) -> Result<()> {
+pub fn check_nested(b: &mut Binder, stmt: &BoundStatement, in_with: bool) -> Result<()> {
+    let also_view = b.also_view.take();
     let Some((target, kind)) = target_of(stmt) else { return Ok(()) };
-    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(()) };
+    // A retargeted view statement is subject to the view's rules, not only the base table's.
+    let Some(rel) = b.env.snapshot().relation(also_view.unwrap_or(target.oid)) else { return Ok(()) };
     let rules = firing(rel, kind);
     if rules.is_empty() {
         return Ok(());
@@ -102,12 +138,25 @@ pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
         DmlKind::Insert | DmlKind::Copy => "INSERT 0 0",
     };
     let mut stack = Vec::new();
-    let (queries, tag_query) = rewrite_one(b, stmt, &mut stack)?;
+    let (queries, tag_query) = rewrite_one(b, stmt, None, &mut stack)?;
+    Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag })))
+}
+
+/// Rewrite a view statement that has `DO ALSO` rules: `viewed` is the statement bound against the view
+/// and `updated` the same statement retargeted at the base table.
+pub fn rewrite_also(b: &mut Binder, viewed: BoundStatement, updated: BoundStatement) -> Result<BoundStatement> {
+    let default_tag = match target_of(&updated) {
+        Some((_, DmlKind::Update)) => "UPDATE 0",
+        Some((_, DmlKind::Delete)) => "DELETE 0",
+        _ => "INSERT 0 0",
+    };
+    let mut stack = Vec::new();
+    let (queries, tag_query) = rewrite_one(b, viewed, Some(updated), &mut stack)?;
     Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag })))
 }
 
 /// PG refuses a MERGE action whose kind a rule applies to.
-fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
+pub(super) fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(merge.target.oid) else { return Ok(()) };
     let ruled = merge.whens.iter().any(|w| {
         let kind = match w.action {
@@ -127,7 +176,14 @@ fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
 
 type Queries = (Vec<BoundStatement>, Option<usize>);
 
-fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKind)>) -> Result<Queries> {
+/// `updated` is set when `stmt` targets an automatically updatable view: it replaces `stmt` in the result
+/// and is rewritten in turn by the base table's rules.
+fn rewrite_one(
+    b: &mut Binder,
+    stmt: BoundStatement,
+    updated: Option<BoundStatement>,
+    stack: &mut Vec<(Oid, DmlKind)>,
+) -> Result<Queries> {
     let Some((target, kind)) = target_of(&stmt) else { return Ok((vec![stmt], None)) };
     let env = b.env;
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
@@ -235,11 +291,18 @@ fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKi
     }
 
     // Rewrite the actions in turn.
+    // The updated statement runs before the actions of an INSERT and after those of UPDATE and DELETE.
+    let keeps_original = updated.is_none();
+    if let Some(updated) = updated {
+        let at = if kind == DmlKind::Insert { 0 } else { products.len() };
+        products.insert(at, updated);
+        instead_of_kind = Some(at);
+    }
     stack.push((rel.oid, kind));
     let mut rewritten: Vec<BoundStatement> = Vec::new();
     let mut tag_query: Option<usize> = None;
     for (i, product) in products.into_iter().enumerate() {
-        let (queries, inner) = rewrite_one(b, product, stack)?;
+        let (queries, inner) = rewrite_one(b, product, None, stack)?;
         if instead_of_kind == Some(i) {
             tag_query = inner.map(|n| rewritten.len() + n);
         }
@@ -247,7 +310,7 @@ fn rewrite_one(b: &mut Binder, stmt: BoundStatement, stack: &mut Vec<(Oid, DmlKi
     }
     stack.pop();
 
-    if unconditional {
+    if unconditional || !keeps_original {
         return Ok((rewritten, tag_query));
     }
     let original = restrict(stmt, &source, conditions)?;

@@ -113,11 +113,25 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
             }
         }
     }
-    let statement = match &stmt.parsed {
-        Parsed::Ast(ast) => bind_inner_statement(&mut b, &**ast, true)?,
-        Parsed::Extra(extra) => bind_extra_statement(&mut b, extra)?,
+    let bind = |b: &mut Binder| match &stmt.parsed {
+        Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
+        Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
-    let statement = super::rule_rewrite::rewrite(&mut b, statement)?;
+    let statement = bind(&mut b)?;
+    let statement = match b.also_view.take() {
+        None => super::rule_rewrite::rewrite(&mut b, statement)?,
+        // A statement that only contains the DML (PREPARE) is rewritten when that is bound to run.
+        Some(view) if super::rule_rewrite::is_dml(&statement) => {
+            // Bind again with the view as written: the rules see its rows, not the base table's.
+            let notices = b.notices.len();
+            b.plain_view = Some(view);
+            let viewed = bind(&mut b)?;
+            b.plain_view = None;
+            b.notices.truncate(notices);
+            super::rule_rewrite::rewrite_also(&mut b, viewed, statement)?
+        }
+        Some(_) => statement,
+    };
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices })
 }

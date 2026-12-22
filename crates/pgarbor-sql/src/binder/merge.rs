@@ -53,6 +53,8 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
     let scope = saved.ok_or_else(|| PgError::internal("binder: MERGE scope missing"))?;
     merge.range_table = scope.range_table;
     if merge.target.kind == RelKind::View {
+        // Checked here because the rewrite below retargets the statement at the base table.
+        super::rule_rewrite::reject_merge(b, &merge)?;
         super::view_dml::rewrite_merge(b, &mut merge)?;
     }
     Ok(BoundStatement::Merge(Box::new(merge)))
