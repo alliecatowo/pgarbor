@@ -375,12 +375,16 @@ fn num_nonnulls_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(nonnulls as i32))
 }
 
-/// `pg_column_size(any)`: byte length of the row-tuple encoding of the value (documented divergence).
-fn column_size_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// `pg_column_size(any)`: fixed-length types report their `typlen` (PostgreSQL `datumGetSize`);
+/// everything else is the byte length of the row-tuple encoding of the value (documented divergence).
+fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let value = arg(args, 0)?;
     // Geometric values report PostgreSQL's documented sizes.
     if let Datum::Geo(geo) = value {
         return Ok(Datum::Int4(geo.datum_size() as i32));
+    }
+    if let Some(len) = ctx.env.type_info(ctx.arg_type(0).oid).map(|t| t.len).filter(|len| *len > 0) {
+        return Ok(Datum::Int4(i32::from(len)));
     }
     let mut buf = Vec::new();
     tuple::encode_value(value, &mut buf)?;
