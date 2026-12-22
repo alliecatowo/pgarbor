@@ -340,6 +340,11 @@ impl Txn {
         }
     }
 
+    /// Whether this transaction already holds a row lock at least as strong as `mode` on `key`.
+    pub(crate) fn holds_row_lock(&self, key: &[u8], mode: LockMode) -> bool {
+        self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode))
+    }
+
     /// Lock a data-tree key (module docs).
     pub fn lock_key(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LockOutcome> {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));
