@@ -184,3 +184,25 @@ fn stored_text_keeps_the_operators_of_an_extension_type() {
         assert_rows(&mut s, "SELECT * FROM public.cv", "VALUES (true, false, true, true, true, true)");
     }
 }
+
+#[test]
+fn stored_text_keeps_its_text_search_objects() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA decoy",
+        "CREATE TEXT SEARCH CONFIGURATION public.cfg (COPY = simple)",
+        "CREATE TEXT SEARCH CONFIGURATION decoy.cfg (COPY = english)",
+        "CREATE TEXT SEARCH DICTIONARY public.dic (TEMPLATE = simple)",
+        "CREATE TABLE public.d (body text, v tsvector GENERATED ALWAYS AS (to_tsvector('cfg', body)) STORED)",
+        "CREATE VIEW public.dv AS SELECT ts_lexize('dic', 'Running') AS l",
+        "SET search_path = decoy",
+        "INSERT INTO public.d VALUES ('running')",
+    ]);
+    assert_rows(&mut s, "SELECT v::text FROM public.d", "VALUES ('''running'':1')");
+    assert_rows(&mut s, "SELECT l::text FROM public.dv", "VALUES ('{running}')");
+    for sql in ["DROP TEXT SEARCH CONFIGURATION public.cfg", "DROP TEXT SEARCH DICTIONARY public.dic"] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert!(format!("{e:?}").contains("because other objects depend on it"), "{sql}: {e:?}");
+    }
+}

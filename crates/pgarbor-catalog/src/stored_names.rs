@@ -101,6 +101,8 @@ pub(crate) enum NameUse {
     Function,
     Operator,
     Collation,
+    TsConfig,
+    TsDict,
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,19 +192,21 @@ fn tokens(sql: &str) -> Vec<Token> {
     out
 }
 
-/// Whether a sequence function argument or a `::regclass` constant spells `schema.name`.
-fn regclass_literal(t: &[Token], schema: &str, name: &str) -> bool {
+/// Whether a constant cast to `reg_type` (`regclass`, or an argument of a sequence function) spells
+/// `schema.name`.
+fn reg_literal(t: &[Token], reg_type: &str, schema: &str, name: &str) -> bool {
     let word = |token: Option<&Token>, want: &str| matches!(token, Some(Token::Word { text, .. }) if text == want);
     let symbol = |token: Option<&Token>, want: &str| matches!(token, Some(Token::Symbol(s)) if s == want);
     t.iter().enumerate().any(|(i, token)| {
         let Token::Literal(body) = token else { return false };
         let parts = tokens(body);
         let spelled = parts.len() == 3 && word(parts.first(), schema) && symbol(parts.get(1), ".") && word(parts.get(2), name);
-        let argument = i >= 2
+        let argument = reg_type == "regclass"
+            && i >= 2
             && symbol(t.get(i - 1), "(")
             && ["nextval", "currval", "setval"].iter().any(|f| word(t.get(i - 2), f));
         let cast = symbol(t.get(i + 1), "::")
-            && (word(t.get(i + 2), "regclass") || word(t.get(i + 4), "regclass"));
+            && (word(t.get(i + 2), reg_type) || word(t.get(i + 4), reg_type));
         spelled && (argument || cast)
     })
 }
@@ -292,8 +296,11 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
     let symbol = |i: usize, want: &str| matches!(t.get(i), Some(Token::Symbol(s)) if s == want);
     let keyword = |i: usize, want: &str| matches!(t.get(i), Some(Token::Word { text, quoted: false }) if text == want);
     let place = places(&t);
-    if kind == NameUse::Relation && regclass_literal(&t, schema, name) {
-        return true;
+    match kind {
+        NameUse::Relation if reg_literal(&t, "regclass", schema, name) => return true,
+        NameUse::TsConfig => return reg_literal(&t, "regconfig", schema, name),
+        NameUse::TsDict => return reg_literal(&t, "regdictionary", schema, name),
+        _ => {}
     }
     (0..t.len()).any(|i| {
         let spelled = word(i, schema) && symbol(i + 1, ".") && (word(i + 2, name) || symbol(i + 2, name));
@@ -311,6 +318,8 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
             NameUse::Type => before("::") || before("as") || matches!(t.get(i + 3), Some(Token::Literal(_))),
             NameUse::Operator => i >= 2 && keyword(i - 2, "operator") && symbol(i - 1, "("),
             NameUse::Collation => before("collate"),
+            // Only ever written as a constant.
+            NameUse::TsConfig | NameUse::TsDict => false,
         }
     })
 }
@@ -441,6 +450,8 @@ mod tests {
         assert!(relation("SELECT nextval('second.f'), nextval('f')"));
         assert!(relation("SELECT nextval('second.f'::regclass)"));
         assert!(relation("SELECT 'second.f'::pg_catalog.regclass"));
+        assert!(written_qualified("to_tsvector('second.f'::regconfig, b)", "second", "f", NameUse::TsConfig));
+        assert!(!written_qualified("to_tsvector('second.f'::regconfig, b)", "second", "f", NameUse::TsDict));
         assert!(written_qualified("SELECT 'a'::second.f", "second", "f", NameUse::Type));
         assert!(written_qualified("SELECT a OPERATOR(second.@@) b", "second", "@@", NameUse::Operator));
         assert!(written_qualified("SELECT (a COLLATE second.f)", "second", "f", NameUse::Collation));

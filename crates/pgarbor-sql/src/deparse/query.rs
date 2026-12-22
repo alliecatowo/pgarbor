@@ -1605,6 +1605,8 @@ pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAd
         oids::REGPROC | oids::REGPROCEDURE => ObjClass::Proc,
         oids::REGOPER | oids::REGOPERATOR => ObjClass::Operator,
         oids::REGCOLLATION => ObjClass::Collation,
+        oids::REGCONFIG => ObjClass::TsConfig,
+        oids::REGDICTIONARY => ObjClass::TsDictionary,
         _ => return None,
     };
     (value >= FIRST_NORMAL_OBJECT_ID).then(|| ObjAddr::new(class, value))
