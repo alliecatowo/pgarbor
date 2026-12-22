@@ -203,9 +203,10 @@ pub trait SessionInfo {
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
     }
-    /// Carry out `op`. Privileges are the caller's to check.
-    fn branch_admin(&self, op: BranchOp) -> Result<()> {
-        let _ = op;
+    /// Carry out `op`. Privileges in the session's own branch are the caller's to check; the
+    /// implementation checks `role` in every other branch `op` changes or copies from.
+    fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
+        let _ = (op, role);
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     /// This session's prepared statements.
