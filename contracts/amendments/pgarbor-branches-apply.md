@@ -31,5 +31,9 @@ and nothing is written:
 - The fork point does not move, so applying the same branch again reports the applied rows as
   changed on both sides.
 - Table contents are read whole and held in memory.
+- Deferred constraints are checked before the sequences are set, in a dry run too.
+- `ApplyReport::changes` holds the statements (row changes, then `setval`). `--dry-run` prints them;
+  `--json` reports them in `changes`.
+- While `pgarbor serve` holds the file, the command runs inside the serving process.
 - A dry run does everything except `setval` and COMMIT. A dry run still creates the temporary
   branches, so it needs a writable file.
