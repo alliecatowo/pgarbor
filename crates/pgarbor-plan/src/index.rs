@@ -60,7 +60,6 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::bitmap::key_expr;
 use crate::context::{PlanOptions, PlannerState};
 use crate::cost;
-use crate::like_prefix::{self, Implied};
 use crate::logical::{LogicalScan, ScanSource};
 use crate::plan::{
     BitmapHeapScan, BitmapIndexScan, Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
@@ -404,15 +403,6 @@ fn build_match(
     }
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
-    // Conditions a LIKE filter implies; the filter itself stays.
-    let mut derived: Vec<BoundExpr> = Vec::new();
-    let like = |attnum: i16| {
-        let key = keys.iter().find(|k| k.column == Some(attnum))?;
-        let is_key = |e: &BoundExpr| {
-            scan_column(e, rt).is_some_and(|(a, ty)| a == attnum && matches!(ty.oid, oids::TEXT | oids::VARCHAR))
-        };
-        quals.iter().find_map(|q| like_prefix::implied(q, key.opclass, key.collation, &is_key))
-    };
 
     for &attnum in &ids {
         let mut hit: Option<(usize, KeyEq)> = None;
@@ -439,13 +429,7 @@ fn build_match(
                 used.push(pos);
                 eq.push(ke);
             }
-            None => match like(attnum) {
-                Some(Implied::Equal(cond, value)) => {
-                    derived.push(cond);
-                    eq.push(KeyEq::Value(value));
-                }
-                _ => break,
-            },
+            None => break,
         }
     }
 
@@ -472,16 +456,6 @@ fn build_match(
                 _ => {}
             }
         }
-        if lower.is_none() && upper.is_none() {
-            if let Some(Implied::Range { lower: low, upper: high }) = like(attnum) {
-                derived.push(low.0);
-                lower = Some(RangeEnd { value: low.1, inclusive: true });
-                if let Some((cond, value)) = high {
-                    derived.push(cond);
-                    upper = Some(RangeEnd { value, inclusive: false });
-                }
-            }
-        }
     }
 
     if eq.is_empty() && lower.is_none() && upper.is_none() {
@@ -489,8 +463,7 @@ fn build_match(
     }
 
     used.sort_unstable();
-    let mut consumed: Vec<BoundExpr> = used.iter().filter_map(|&p| quals.get(p).cloned()).collect();
-    consumed.append(&mut derived);
+    let consumed: Vec<BoundExpr> = used.iter().filter_map(|&p| quals.get(p).cloned()).collect();
     let remaining: Vec<BoundExpr> = quals
         .iter()
         .enumerate()

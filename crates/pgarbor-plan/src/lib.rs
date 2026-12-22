@@ -33,7 +33,6 @@ pub mod explain_fmt;
 pub mod index;
 pub mod inherit;
 pub mod join;
-mod like_prefix;
 pub mod logical;
 pub mod plan;
 pub mod planner;
