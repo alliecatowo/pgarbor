@@ -9,7 +9,7 @@
 //! * nothing else is deeper than [`MAX_DEPTH`] (54001).
 use std::ops::ControlFlow;
 
-use pgarbor_common::stack::{depth_error, scaled};
+use pgarbor_common::stack::{depth_error, heavy_use, scaled};
 use pgarbor_common::{Result, SqlState};
 use sqlparser::ast::{BinaryOperator, Expr, Query, SetExpr, Value, VisitMut, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -43,6 +43,7 @@ pub(crate) fn check_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
     let max_symbols = scaled(MAX_RECURSION);
     let mut at = Nesting::default();
     let mut previous = &Token::EOF;
+    let mut most_symbols = 0;
     for t in tokens {
         let keyword = match &t.token {
             Token::Whitespace(_) => continue,
@@ -77,11 +78,17 @@ pub(crate) fn check_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
         if at.symbols > max_symbols {
             return Err(depth_error());
         }
+        most_symbols = most_symbols.max(at.symbols);
     }
     while !at.outer.is_empty() {
         at.close();
     }
-    if at.level.path() > scaled(MAX_PATH) { Err(depth_error()) } else { Ok(()) }
+    let path = at.level.path();
+    // The parser recurses per symbol, and dropping a tree per operator, without a `stack::check`.
+    if most_symbols > ORDINARY_SYMBOLS || path > ORDINARY_PATH {
+        heavy_use();
+    }
+    if path > scaled(MAX_PATH) { Err(depth_error()) } else { Ok(()) }
 }
 
 /// Whether any word after `t` is a name, reserved or not.
@@ -92,6 +99,10 @@ fn names_follow(t: &Token) -> bool {
         _ => false,
     }
 }
+
+/// Up to these, parsing and dropping a statement takes well below 1MB of stack.
+const ORDINARY_SYMBOLS: usize = 50;
+const ORDINARY_PATH: usize = 2_000;
 
 /// Symbols a CASE leaves on the stack of PG's grammar while the CASE in its result is read.
 const CASE_SYMBOLS: usize = 5;
@@ -322,6 +333,15 @@ mod tests {
         }
         assert!(crate::parser::parse_expr_text(&nested(9_000)).is_err());
         deep(|| assert!(crate::parser::parse_expr_text(&nested(9_000)).is_ok()));
+        // Ordinary statements parse however small the stack is, and deep ones still do not.
+        let tiny = std::thread::Builder::new().stack_size(192 << 10).spawn(move || {
+            assert!(crate::parser::parse_expr_text("(1)").is_ok());
+            assert!(crate::parser::parse_expr_text(&nested(20)).is_ok());
+            assert!(crate::parser::parse(&format!("select {} from t where a and b", nested(20))).is_ok());
+            assert!(crate::parser::parse_expr_text(&nested(9_000)).is_err());
+            assert!(crate::parser::parse(&format!("select {}", nested(9_000))).is_err());
+        });
+        tiny.expect("thread").join().expect("no error");
     }
 
     #[test]
