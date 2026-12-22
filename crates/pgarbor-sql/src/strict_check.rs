@@ -547,6 +547,7 @@ fn copy_option_value(opts: &mut CopyOptSeen, name: &str, value: Option<&Token>, 
             opts.unsupported.get_or_insert("COPY ON_ERROR");
         }
         "reject_limit" => {
+            opts.unsupported.get_or_insert("COPY REJECT_LIMIT");
             if let Some(Token::Number(n, _)) = value {
                 if let Ok(limit) = n.parse::<i64>() {
                     if limit <= 0 {
@@ -556,7 +557,6 @@ fn copy_option_value(opts: &mut CopyOptSeen, name: &str, value: Option<&Token>, 
                         ));
                     }
                     opts.reject_limit = true;
-                    opts.unsupported.get_or_insert("COPY REJECT_LIMIT");
                 }
             }
         }
