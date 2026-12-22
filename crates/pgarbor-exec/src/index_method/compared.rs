@@ -137,14 +137,14 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
 
 /// Order of two non-NULL values of key column `column` in the operator class, before DESC.
 fn compare_values(ex: &mut Executor, idx: &IndexDesc, column: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
-    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+    let KeyColumn { ty, collation, .. } = idx.key_cols.get(column).copied().ok_or_else(|| {
         PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
     })?;
     let Some(function) = idx.support.get(column).and_then(Option::as_ref) else {
         let env: &dyn TypeEnv = &ex.cx.se.env;
         let encoded = |v: &Datum| {
             let mut out = Vec::new();
-            keycodec::encode_value(env, &KeyColumn::asc(ty), v, &mut out).map(|()| out)
+            keycodec::encode_value(env, &KeyColumn::asc(ty).collated(collation), v, &mut out).map(|()| out)
         };
         return Ok(encoded(a)?.cmp(&encoded(b)?));
     };
