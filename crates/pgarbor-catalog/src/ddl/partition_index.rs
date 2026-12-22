@@ -76,7 +76,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Adopt an equivalent index of `child` as the partition of `parent_index`, or create one.
     /// `new_table` marks a partition created by this statement (empty: nothing to build).
-    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<()> {
+    pub(crate) fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<()> {
         let snap = self.snapshot()?;
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;

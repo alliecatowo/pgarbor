@@ -813,6 +813,31 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             _ => {}
         }
     }
+    // A value-less `WITH (oids)` means `oids = true`, which sqlparser cannot spell.
+    let bare: Vec<usize> = (2..sig.len())
+        .filter(|&k| {
+            word(k).as_deref() == Some("OIDS")
+                && word(k - 2).as_deref() == Some("WITH")
+                && toks[sig[k - 1]].token == Token::LParen
+                && sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::RParen | Token::Comma))
+        })
+        .map(|k| sig[k])
+        .collect();
+    if !bare.is_empty() {
+        let mut out = Vec::with_capacity(toks.len() + 2 * bare.len());
+        for (i, t) in toks.into_iter().enumerate() {
+            let span = t.span;
+            out.push(t);
+            if bare.contains(&i) {
+                out.push(TokenWithSpan::new(Token::Eq, span));
+                out.push(TokenWithSpan::new(
+                    Token::Word(Word { value: "true".to_string(), quote_style: None, keyword: Keyword::TRUE }),
+                    span,
+                ));
+            }
+        }
+        return out;
+    }
     if found.is_empty() {
         return toks;
     }

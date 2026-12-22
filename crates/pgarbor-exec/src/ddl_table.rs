@@ -421,6 +421,16 @@ fn apply_command(
             // Policies are enforced by the binder (pgarbor_sql::binder::rls, amendment pgarbor-exec-merge-wco-rls).
             ddl.set_row_security(table, *enable, *force)?;
         }
+        AlterTableCmd::Inherit { parent, inherit } => {
+            if *inherit {
+                ddl.add_inherit(table, *parent)?;
+            } else {
+                ddl.drop_inherit(table, *parent)?;
+            }
+        }
+        AlterTableCmd::DetachPartition { partition } => {
+            ddl.detach_partition(table, *partition)?;
+        }
         AlterTableCmd::ClusterOn { index } => {
             // cluster.c `mark_index_clustered`: the chosen index gets the flag, its siblings lose it.
             let changes: Vec<(Oid, bool)> = ddl

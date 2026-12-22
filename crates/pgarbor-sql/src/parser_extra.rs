@@ -15,7 +15,7 @@
 //! function; the code is written from the grammar, not copied from it.
 use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -149,6 +149,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableSetSchema => parse_alter_table_set_schema(&mut cx),
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
+            Known::AlterTableInherit => parse_alter_table_inherit(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
@@ -202,6 +203,7 @@ enum Known {
     AlterTableSetSchema,
     /// `ALTER TABLE [IF EXISTS] [ONLY] name CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
     AlterTableCluster,
+    AlterTableInherit,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -464,6 +466,8 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
         ("TABLE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTableSetSchema),
         ("TABLE", Some("RESET")) if lparen => Some(Known::AlterTableOptions),
+        ("TABLE", Some("INHERIT")) => Some(Known::AlterTableInherit),
+        ("TABLE", Some("NO")) if is(i + 1, "INHERIT") => Some(Known::AlterTableInherit),
         ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") => Some(Known::AlterTableCluster),
         ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") => Some(Known::AlterTableCluster),
         ("TYPE", Some("OWNER")) if is(i + 1, "TO") => Some(Known::AlterTypeOwner),
@@ -2349,6 +2353,20 @@ fn parse_alter_table_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AlterTableCluster { if_exists, name, index })
 }
 
+/// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent` (PG `AT_AddInherit`, `AT_DropInherit`).
+fn parse_alter_table_inherit(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("TABLE")?;
+    let if_exists = parse_if_exists(cx)?;
+    cx.word("ONLY");
+    let name = cx.object_name()?;
+    let inherit = !cx.word("NO");
+    cx.expect_word("INHERIT")?;
+    let parent = cx.object_name()?;
+    cx.finish()?;
+    Ok(ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit })
+}
+
 /// `CREATE EXTENSION [IF NOT EXISTS] name [WITH] {SCHEMA s | VERSION v | FROM v | CASCADE} ...`
 /// (PG `CreateExtensionStmt`), for the forms without `WITH` that sqlparser rejects. Parsed for its
 /// syntax; extensions are not installable yet, so the statement is 0A000.
@@ -2617,7 +2635,7 @@ fn parse_alter_index_rename(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name {ATTACH PARTITION p {FOR VALUES ..|DEFAULT} | DETACH PARTITION p
 /// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX name ATTACH PARTITION p` (PG `partition_cmd`,
-/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH is 0A000.
+/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH CONCURRENTLY / FINALIZE are 0A000.
 fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     let is_index = cx.word("INDEX");
@@ -2643,10 +2661,13 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("PARTITION")?;
     let partition = cx.object_name()?;
     if !attach {
+        if !is_index && is_eof(&cx.peek()) {
+            return Ok(ExtraStatement::DetachPartition { if_exists, name, partition });
+        }
         while !is_eof(&cx.peek()) {
             cx.p.next_token();
         }
-        return Ok(unsupported("ALTER TABLE ... DETACH PARTITION"));
+        return Ok(unsupported("ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE"));
     }
     if is_index {
         return Ok(ExtraStatement::AttachIndexPartition { name, partition });
@@ -2855,6 +2876,10 @@ mod tests {
             }
         );
         assert!(matches!(ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"), ExtraStatement::AttachPartition { .. }));
+        assert_eq!(
+            ok("ALTER TABLE p DETACH PARTITION c CONCURRENTLY"),
+            ExtraStatement::Unsupported { feature: "ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE".into() }
+        );
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
             ExtraStatement::AttachIndexPartition { name: name(&["p"]), partition: name(&["c"]) }

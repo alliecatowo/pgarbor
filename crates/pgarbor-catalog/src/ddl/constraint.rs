@@ -1078,6 +1078,9 @@ impl<'a> CatalogTxn<'a> {
         let mut exclusions: Vec<&ConstraintSpec> = Vec::new();
         for s in specs {
             match &s.kind {
+                ConstraintSpecKind::UsingIndex { .. } => {
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"));
+                }
                 ConstraintSpecKind::Exclusion { .. } => exclusions.push(s),
                 ConstraintSpecKind::Check { .. } => checks.push(s),
                 ConstraintSpecKind::NotNull { column } => {

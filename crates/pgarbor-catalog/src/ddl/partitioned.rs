@@ -1,6 +1,7 @@
 //! Partitioned tables: partition key validation and storage, partition bound checks
 //! (`tablecmds.c` `ComputePartitionAttrs`, `partbounds.c` `check_new_partition_bound`,
 //! `check_default_partition_contents`). Amendment pgarbor-catalog-09.
+use super::alter_column::kind_plural;
 use super::spec::*;
 use crate::errors;
 use crate::model::*;
@@ -348,5 +349,67 @@ impl<'a> CatalogTxn<'a> {
         self.clone_row_triggers_to_partition(parent, child)?;
         self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false });
         Ok(())
+    }
+
+    /// An owned table that may take part in ATTACH / DETACH PARTITION.
+    fn partition_cmd_relation(&mut self, oid: Oid, action: &str, allowed: &[RelKind]) -> Result<Relation> {
+        let snap = self.snapshot()?;
+        let (name, kind) = match snap.class_identity(oid) {
+            Some((_, n, k)) => (n.to_string(), k),
+            None => return Err(errors::cache_lookup_failed("relation", oid)),
+        };
+        self.require_owner(&ObjectAddress::relation(oid))?;
+        match snap.relation(oid) {
+            Some(r) if allowed.contains(&kind) => Ok(r.clone()),
+            _ => Err(errors::alter_action_not_supported(action, &name, kind_plural(kind))),
+        }
+    }
+
+    /// `ALTER TABLE parent DETACH PARTITION child` (PG `ATExecDetachPartition`).
+    pub fn detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
+        let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
+        let rel = self
+            .snapshot()?
+            .relation(child)
+            .cloned()
+            .ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        if rel.partition_of.as_ref().map(|(p, _)| *p) != Some(parent) {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_TABLE,
+                format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
+            ));
+        }
+        let constraints: Vec<Oid> =
+            self.snapshot()?.constraints_of(child).into_iter().filter(|k| k.inh_count > 0).map(|k| k.oid).collect();
+        for oid in constraints {
+            self.update_constraint(oid, |k| {
+                k.inh_count = 0;
+                k.is_local = true;
+                Ok(())
+            })?;
+        }
+        let indexes: Vec<Oid> =
+            self.data().indexes.values().filter(|i| i.table == child && i.parent != 0).map(|i| i.oid).collect();
+        for oid in indexes {
+            self.update_index(oid, |i| {
+                i.parent = 0;
+                Ok(())
+            })?;
+        }
+        self.drop_cloned_triggers(child)?;
+        let shared: Vec<String> =
+            par.columns.iter().filter(|c| !c.dropped && c.identity.is_some()).map(|c| c.name.clone()).collect();
+        self.update_relation(child, |r| {
+            for c in r.columns.iter_mut().filter(|c| !c.dropped) {
+                c.inh_count = 0;
+                c.is_local = true;
+                if shared.contains(&c.name) {
+                    c.identity = None;
+                }
+            }
+            r.inherits.retain(|p| *p != parent);
+            r.partition_of = None;
+            Ok(())
+        })
     }
 }

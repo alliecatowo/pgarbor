@@ -408,6 +408,10 @@ pub enum ExtraStatement {
     AlterTableOptions { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name CLUSTER ON index` / `SET WITHOUT CLUSTER` (`index` is `None`).
     AlterTableCluster { if_exists: bool, name: ObjectName, index: Option<Ident> },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent`.
+    AlterTableInherit { if_exists: bool, name: ObjectName, parent: ObjectName, inherit: bool },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name DETACH PARTITION partition`.
+    DetachPartition { if_exists: bool, name: ObjectName, partition: ObjectName },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA new`.
     AlterTableSetSchema { if_exists: bool, name: ObjectName, schema: Ident },
     /// `ALTER TYPE name OWNER TO role` (role may be a `CURRENT_USER`/`SESSION_USER`/`CURRENT_ROLE` ident).

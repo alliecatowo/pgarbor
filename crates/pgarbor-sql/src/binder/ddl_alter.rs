@@ -2264,6 +2264,70 @@ pub fn bind_alter_table_cluster(
     })))
 }
 
+/// `ExtraStatement::AlterTableInherit`: `ALTER TABLE [IF EXISTS] t [NO] INHERIT parent`. The catalog
+/// makes every compatibility check.
+pub fn bind_alter_table_inherit(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    parent: &ObjectName,
+    inherit: bool,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let oid = match lookup_target(b, &qn)? {
+        Some((oid, _)) => oid,
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, parent)?;
+    let parent = match lookup_target(b, &pn)? {
+        Some((p, _)) => p,
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::Inherit { parent, inherit }],
+        only: false,
+    })))
+}
+
+/// `ExtraStatement::DetachPartition`.
+pub fn bind_detach_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let oid = match lookup_target(b, &qn)? {
+        Some((oid, _)) => oid,
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, partition)?;
+    let child = match lookup_target(b, &pn)? {
+        Some((p, _)) => p,
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::DetachPartition { partition: child }],
+        only: false,
+    })))
+}
+
 /// `ExtraStatement::AlterIndexAllInTablespace`. An index can only live in `pg_default` here, so moving
 /// the indexes of `from` (either existing tablespace) to `to` moves nothing once both names are
 /// valid: the names are checked (42704 for an unknown source, then the target rules) and the

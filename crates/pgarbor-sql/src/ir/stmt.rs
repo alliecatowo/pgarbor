@@ -472,6 +472,10 @@ pub enum AlterTableCmd {
     SetLogged(bool),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
+    /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
+    Inherit { parent: Oid, inherit: bool },
+    /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
+    DetachPartition { partition: Oid },
     /// `set_row_security(table, enable, force)`.
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.
