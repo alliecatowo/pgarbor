@@ -51,9 +51,8 @@
 //!   The view's column names then come from the OLD text's projection list.
 //! * **Text of older versions** is brought up to date by [`qualify_stored_definitions`].
 use pgarbor_catalog::ddl::spec::{ExprRewriter, NameChange};
-use pgarbor_catalog::model::types::TypeDef;
 use pgarbor_catalog::model::{Function, Relation, Rule};
-use pgarbor_catalog::snapshot::{CatalogSnapshot, UserTypeRef};
+use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::{CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::IoConfig;
@@ -70,11 +69,7 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
-use crate::binder::coerce::coerce_assignment;
-use crate::binder::context::BoundArg;
-use crate::binder::stored::{
-    bind_stored_expr, deparse_domain_check_with, row_type_of, store_expr, table_expr_scope, table_row_scope,
-};
+use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -812,100 +807,6 @@ fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[
 pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
     let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
     reprint_rule(env, env, table, rule, opts)
-}
-
-/// The stored expression(s) over the columns of `table`, or over `VALUE` of `domain`, with only the
-/// parentheses that pretty printing keeps. Parentheses carry no meaning of their own, so text that
-/// does not bind again (partition bounds, sub-selects) is returned as stored.
-/// `target` is the column type a DEFAULT is assigned to: the stored text leaves that implicit
-/// conversion out, and pretty printing keeps the parentheses under it.
-pub fn pretty_expr(env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr, target: Option<TypeId>) -> String {
-    let parts: Result<Vec<String>> =
-        split_list(&expr.sql).and_then(|parts| {
-            parts.iter().map(|sql| pretty_one_expr(env, table, domain, sql, &expr.depends_on, target)).collect()
-        });
-    parts.map_or_else(|_| expr.sql.clone(), |parts| parts.join(", "))
-}
-
-/// The expressions of a comma-separated list (`pg_index.indexprs`).
-fn split_list(sql: &str) -> Result<Vec<&str>> {
-    let lx = lex(sql)?;
-    let mut depth = 0usize;
-    let mut start = 0;
-    let mut parts = Vec::new();
-    let mut chars = sql.char_indices().peekable();
-    // Quoted text is one token, so only commas that are tokens of their own count.
-    let commas = lx.significant().iter().filter(|(_, t)| matches!(t, Token::Comma)).count();
-    if commas == 0 {
-        return Ok(vec![sql]);
-    }
-    let mut quote = None;
-    while let Some((at, c)) = chars.next() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '(' | '[') => depth += 1,
-            (None, ')' | ']') => depth = depth.saturating_sub(1),
-            (None, ',') if depth == 0 => {
-                parts.push(sql[start..at].trim());
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(sql[start..].trim());
-    Ok(parts)
-}
-
-fn pretty_one_expr(
-    env: &CatalogEnv,
-    table: Oid,
-    domain: Oid,
-    sql: &str,
-    deps: &[ObjectAddress],
-    target: Option<TypeId>,
-) -> Result<String> {
-    let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
-    let ast = parse_expr_text(sql)?;
-    let names = stored_names(env, sql, deps);
-    if domain != 0 {
-        let base = env.snapshot().user_type(domain).and_then(|t| match t {
-            UserTypeRef::Type(oid) => env.snapshot().type_obj(oid),
-            _ => None,
-        });
-        let Some(TypeDef::Domain { base, .. }) = base.map(|t| &t.def) else {
-            return Err(PgError::internal(format!("cache lookup failed for domain {domain}")));
-        };
-        return with_binder(&names, sql, |b| {
-            table_expr_scope(b, "value", &[("value".to_string(), base.clone())])?;
-            let bound = bind_expr(b, &ast, ExprCtx::check())?;
-            deparse_domain_check_with(b, &bound, opts)
-        });
-    }
-    let (table_name, scope, column_names) = table_scope_of(env, table)?;
-    let bound = with_binder(&names, sql, |b| {
-        let row = row_type_of(b, table);
-        table_row_scope(b, &table_name, &scope, row)?;
-        let bound = bind_expr(b, &ast, ExprCtx::check())?;
-        match target {
-            Some(ty) => coerce_assignment(b, &BoundArg::new(bound, None), "", ty),
-            None => Ok(bound),
-        }
-    })?;
-    let namer = TableColumns { names: column_names, table: table_name };
-    deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts }, &bound)
-}
-
-/// A table's name, its columns in attnum order, and their names.
-fn table_scope_of(env: &CatalogEnv, table: Oid) -> Result<(String, Vec<(String, TypeId)>, Vec<String>)> {
-    let rel = env
-        .snapshot()
-        .relation(table)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for relation {table}")))?;
-    let scope: Vec<(String, TypeId)> = rel.columns.iter().map(|c| (c.name.clone(), c.type_id)).collect();
-    let names = scope.iter().map(|(name, _)| name.clone()).collect();
-    Ok((rel.name.clone(), scope, names))
 }
 
 /// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored

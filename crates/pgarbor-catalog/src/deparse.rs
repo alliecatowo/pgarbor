@@ -557,11 +557,6 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
     }
 }
 
-/// [`indexdef`] of an index value (`column` 0: the whole statement).
-pub(crate) fn indexdef_of(env: &CatalogEnv, idx: &Index, column: usize, pretty: bool) -> Result<String> {
-    build_indexdef(env, idx, column, pretty, None)
-}
-
 // ---------------------------------------------------------------- constraints
 
 /// `pg_get_constraintdef`. `Ok(None)` for an unknown OID.
@@ -572,12 +567,6 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
     let Some(c) = snap.constraint(constraint).or_else(|| system_objects::system_constraint(constraint)) else {
         return Ok(None);
     };
-    constraintdef_of(env, c, pretty).map(Some)
-}
-
-/// [`constraintdef`] of a constraint value.
-pub(crate) fn constraintdef_of(env: &CatalogEnv, c: &Constraint, pretty: bool) -> Result<String> {
-    let snap = env.snapshot();
     let mut buf = String::new();
     match c.kind {
         ConstraintKind::ForeignKey => {
@@ -682,7 +671,7 @@ pub(crate) fn constraintdef_of(env: &CatalogEnv, c: &Constraint, pretty: bool) -
     } else if !c.validated {
         buf.push_str(" NOT VALID");
     }
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 /// PG `generate_function_name` for a function called without declared arguments.
