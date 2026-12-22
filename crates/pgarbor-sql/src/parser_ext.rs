@@ -36,6 +36,12 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     {
         return true;
     }
+    if verb && at(1, "LANGUAGE") {
+        return true;
+    }
+    if (at(0, "CREATE") || at(0, "DROP")) && at(1, "TRANSFORM") {
+        return true;
+    }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
         return true;
     }
@@ -103,6 +109,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             }
         } else if cx.word("CAST") {
             parse_create_cast(cx)?
+        } else if at_word(cx, "TRUSTED") || at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            parse_create_language(cx, or_replace)?
+        } else if cx.word("TRANSFORM") {
+            parse_create_transform(cx, or_replace)?
         } else if cx.word("DEFAULT") || at_word(cx, "CONVERSION") {
             let is_default = at(1, "DEFAULT");
             cx.expect_word("CONVERSION")?;
@@ -152,12 +162,33 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             ExtStmt::AlterConversion { name, action }
         } else if cx.word("EXTENSION") {
             parse_alter_extension(cx)?
+        } else if at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.word("PROCEDURAL");
+            cx.expect_word("LANGUAGE")?;
+            let name = cx.ident()?;
+            let action = alter_act(cx, true, true, false)?;
+            ExtStmt::AlterLanguage { name, action }
         } else {
             return Err(cx.fail_here());
         }
     } else {
         cx.expect_word("DROP")?;
-        if cx.word("OPERATOR") {
+        if at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.word("PROCEDURAL");
+            cx.expect_word("LANGUAGE")?;
+            let if_exists = parse_if_exists(cx)?;
+            let names = cx.comma_list(|c| c.ident())?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropLanguage { if_exists, names, cascade }
+        } else if cx.word("TRANSFORM") {
+            let if_exists = parse_if_exists(cx)?;
+            cx.expect_word("FOR")?;
+            let for_type = cx.data_type()?;
+            cx.expect_word("LANGUAGE")?;
+            let language = cx.ident()?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropTransform { if_exists, for_type, language, cascade }
+        } else if cx.word("OPERATOR") {
             if cx.word("FAMILY") || at(2, "CLASS") {
                 let family = !at(2, "CLASS");
                 if !family {
@@ -790,18 +821,7 @@ fn parse_create_cast(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             CastMethodAst::Inout
         } else {
             cx.expect_word("FUNCTION")?;
-            let name = cx.object_name()?;
-            let args = if cx.token(&Token::LParen) {
-                if cx.token(&Token::RParen) {
-                    Some(Vec::new())
-                } else {
-                    let l = cx.comma_list(func_arg)?;
-                    cx.expect_token(&Token::RParen)?;
-                    Some(l)
-                }
-            } else {
-                None
-            };
+            let FunctionSig { name, args } = function_sig(cx)?;
             CastMethodAst::Function { name, args }
         }
     };
@@ -816,6 +836,78 @@ fn parse_create_cast(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         b'e'
     };
     Ok(ExtStmt::CreateCast { source, target, method, context })
+}
+
+fn function_sig(cx: &mut Cx<'_>) -> Result<FunctionSig> {
+    let name = cx.object_name()?;
+    let args = if cx.token(&Token::LParen) {
+        if cx.token(&Token::RParen) {
+            Some(Vec::new())
+        } else {
+            let l = cx.comma_list(func_arg)?;
+            cx.expect_token(&Token::RParen)?;
+            Some(l)
+        }
+    } else {
+        None
+    };
+    Ok(FunctionSig { name, args })
+}
+
+/// PG `CreatePLangStmt`, after `CREATE [OR REPLACE]`.
+fn parse_create_language(cx: &mut Cx<'_>, or_replace: bool) -> Result<ExtStmt> {
+    let trusted = cx.word("TRUSTED");
+    cx.word("PROCEDURAL");
+    cx.expect_word("LANGUAGE")?;
+    let name = cx.ident()?;
+    if !cx.word("HANDLER") {
+        // gram.y turns this into CREATE EXTENSION, with OR REPLACE read as IF NOT EXISTS.
+        return Ok(ExtStmt::CreateExtension {
+            if_not_exists: or_replace,
+            name,
+            schema: None,
+            version: None,
+            cascade: false,
+        });
+    }
+    let handler = cx.object_name()?;
+    let inline = if cx.word("INLINE") { Some(cx.object_name()?) } else { None };
+    let validator = if cx.word("VALIDATOR") {
+        Some(cx.object_name()?)
+    } else {
+        if cx.word("NO") {
+            cx.expect_word("VALIDATOR")?;
+        }
+        None
+    };
+    Ok(ExtStmt::CreateLanguage { or_replace, trusted, name, handler, inline, validator })
+}
+
+/// PG `CreateTransformStmt`, after `CREATE [OR REPLACE] TRANSFORM`: one or two elements, one per
+/// direction.
+fn parse_create_transform(cx: &mut Cx<'_>, or_replace: bool) -> Result<ExtStmt> {
+    cx.expect_word("FOR")?;
+    let for_type = cx.data_type()?;
+    cx.expect_word("LANGUAGE")?;
+    let language = cx.ident()?;
+    cx.expect_token(&Token::LParen)?;
+    let (mut from_sql, mut to_sql) = (None, None);
+    loop {
+        let from = from_sql.is_none() && cx.word("FROM");
+        if !from && !(to_sql.is_none() && cx.word("TO")) {
+            return Err(cx.fail_here());
+        }
+        cx.expect_word("SQL")?;
+        cx.expect_word("WITH")?;
+        cx.expect_word("FUNCTION")?;
+        let slot = if from { &mut from_sql } else { &mut to_sql };
+        *slot = Some(function_sig(cx)?);
+        if (from_sql.is_some() && to_sql.is_some()) || !cx.token(&Token::Comma) {
+            break;
+        }
+    }
+    cx.expect_token(&Token::RParen)?;
+    Ok(ExtStmt::CreateTransform { or_replace, for_type, language, from_sql, to_sql })
 }
 
 /// `NonReservedWord_or_Sconst`.

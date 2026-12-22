@@ -371,6 +371,12 @@ pub fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> + '
     PROCS.iter().filter(move |p| p.name == name)
 }
 
+/// Builtin internal-language (`prolang` 12) procs with the C symbol `prosrc`, in OID order: PG's
+/// `fmgr_builtins` table, which `LANGUAGE internal` functions name.
+pub fn procs_with_prosrc(prosrc: &str) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
+    PROCS.iter().filter(move |p| p.lang == 12 && p.prosrc == prosrc)
+}
+
 /// All builtin operators with the given name, in OID order.
 pub fn operators_named(name: &str) -> impl Iterator<Item = &'static BuiltinOperator> + '_ {
     OPERATORS.iter().filter(move |o| o.name == name)

@@ -64,7 +64,6 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
     EmptyRelation(relid::PG_STAT_XACT_USER_FUNCTIONS),
     EmptyRelation(relid::PG_SUBSCRIPTION),
     EmptyRelation(relid::PG_SUBSCRIPTION_REL),
-    EmptyRelation(relid::PG_TRANSFORM),
     EmptyRelation(relid::PG_USER_MAPPING),
     EmptyRelation(relid::PG_USER_MAPPINGS),
 ];
@@ -133,7 +132,6 @@ pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_STAT_XACT_USER_FUNCTIONS, "pg_catalog.pg_stat_xact_user_functions", "function call statistics are not collected"),
     (relid::PG_SUBSCRIPTION, "pg_catalog.pg_subscription", "logical replication is unsupported"),
     (relid::PG_SUBSCRIPTION_REL, "pg_catalog.pg_subscription_rel", "logical replication is unsupported"),
-    (relid::PG_TRANSFORM, "pg_catalog.pg_transform", "transforms are unsupported"),
     (relid::PG_USER_MAPPING, "pg_catalog.pg_user_mapping", "user mappings are unsupported"),
     (relid::PG_USER_MAPPINGS, "pg_catalog.pg_user_mappings", "user mappings are unsupported"),
 ];

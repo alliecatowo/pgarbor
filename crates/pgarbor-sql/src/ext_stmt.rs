@@ -179,12 +179,40 @@ pub enum ExtStmt {
     AlterExtensionMember { name: Ident, add: bool, object: ObjectRef },
     DropExtension { if_exists: bool, names: Vec<Ident>, cascade: bool },
 
+    /// `CREATE [OR REPLACE] [TRUSTED] LANGUAGE name HANDLER h [INLINE i] [VALIDATOR v | NO VALIDATOR]`.
+    /// The form without `HANDLER` is [`ExtStmt::CreateExtension`], as in PG's grammar.
+    CreateLanguage {
+        or_replace: bool,
+        trusted: bool,
+        name: Ident,
+        handler: ObjectName,
+        inline: Option<ObjectName>,
+        validator: Option<ObjectName>,
+    },
+    AlterLanguage { name: Ident, action: AlterAct },
+    DropLanguage { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    CreateTransform {
+        or_replace: bool,
+        for_type: DataType,
+        language: Ident,
+        from_sql: Option<FunctionSig>,
+        to_sql: Option<FunctionSig>,
+    },
+    DropTransform { if_exists: bool, for_type: DataType, language: Ident, cascade: bool },
+
     Comment { object: ObjectRef, text: Option<String> },
 
     /// `SECURITY LABEL [FOR provider] ON object IS {'label' | NULL}`. The object and the label are
     /// checked for syntax only: PG looks for the label provider before it resolves the object, and
     /// a server without loadable modules never has one.
     SecurityLabel { provider: Option<Ident> },
+}
+
+/// `function_with_argtypes`: a function name with its argument list, `None` when none is written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionSig {
+    pub name: ObjectName,
+    pub args: Option<Vec<OperateFunctionArg>>,
 }
 
 /// ALTER OPERATOR actions.
