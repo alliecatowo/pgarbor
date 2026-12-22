@@ -144,6 +144,8 @@ use crate::ir::{XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
+InsertSource,
+TargetEntry,
 };
 
 #[path = "dml.rs"]
@@ -1584,6 +1586,55 @@ impl DepCollector<'_> {
 /// occurrence, de-duplicated.
 pub fn query_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
     Ok(collect_references(env, q)?.out)
+}
+
+/// [`query_dependencies`] of a query or a data-changing statement; nothing for other statements.
+pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundStatement) -> Result<Vec<ObjAddr>> {
+    let mut sel = BoundSelect::empty();
+    let target = |expr: &BoundExpr| TargetEntry { expr: expr.clone(), name: String::new(), junk: false, origin: None };
+    let mut out = Vec::new();
+    let written = match stmt {
+        BoundStatement::Query(q) => return query_dependencies(env, q),
+        BoundStatement::Insert(i) => {
+            sel.range_table = i.range_table.clone();
+            match &i.source {
+                InsertSource::Values(values) => sel.target_list.extend(values.iter().flatten().map(target)),
+                InsertSource::Query(q) => out = query_dependencies(env, q)?,
+                InsertSource::DefaultValues => {}
+            }
+            sel.target_list.extend(i.returning.iter().map(|t| target(&t.expr)));
+            i.target.oid
+        }
+        BoundStatement::Update(u) => {
+            sel.range_table = u.range_table.clone();
+            sel.from = u.from.clone();
+            sel.where_ = u.where_.clone();
+            sel.target_list.extend(u.assignments.iter().map(|a| target(&a.value)));
+            sel.target_list.extend(u.returning.iter().map(|t| target(&t.expr)));
+            u.target.oid
+        }
+        BoundStatement::Delete(d) => {
+            sel.range_table = d.range_table.clone();
+            sel.from = d.using.clone();
+            sel.where_ = d.where_.clone();
+            sel.target_list.extend(d.returning.iter().map(|t| target(&t.expr)));
+            d.target.oid
+        }
+        _ => return Ok(out),
+    };
+    out.push(ObjAddr::relation(written));
+    let query = BoundQuery {
+        ctes: Vec::new(),
+        body: QueryBody::Select(Box::new(sel)),
+        output: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_with_ties: false,
+        locking: Vec::new(),
+    };
+    out.extend(query_dependencies(env, &query)?);
+    Ok(out)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).

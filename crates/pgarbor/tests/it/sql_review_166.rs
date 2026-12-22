@@ -1124,3 +1124,32 @@ fn a_qualified_field_named_is_takes_a_bare_alias() {
     assert_eq!(error.sqlstate.code(),"42601");
     assert_eq!(rows(&mut s,"SELECT t.x IS DOCUMENT FROM (SELECT XMLELEMENT(NAME r) AS x) AS t"),vec![vec![Datum::Bool(true)]]);
 }
+
+/// DDL on what a statement uses, or on a schema, has PostgreSQL analyse it again under the current
+/// `transform_null_equals`; other DDL leaves the analysis alone.
+#[test]
+fn plpgsql_analysis_is_redone_after_ddl_invalidates_the_statement() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "CREATE TABLE t(n int)", "INSERT INTO t VALUES (NULL)", "CREATE TABLE u(x int)",
+        "CREATE VIEW v AS SELECT * FROM t",
+        "CREATE FUNCTION g() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT NULL::int'",
+        "CREATE FUNCTION q(which text) RETURNS text LANGUAGE plpgsql AS $$DECLARE b bool; k int; BEGIN IF which = 't' THEN SELECT n = NULL INTO b FROM t; ELSIF which = 'v' THEN SELECT n = NULL INTO b FROM v; ELSIF which = 'g' THEN b := g() = NULL; ELSIF which = 'u' THEN UPDATE t SET n = n WHERE false; b := k = NULL; ELSE b := k = NULL; END IF; RETURN coalesce(b::text, '-'); END$$",
+        "CREATE VIEW calls AS SELECT q('t') AS t, q('v') AS v, q('g') AS g, q('u') AS u, q('s') AS s",
+    ] {
+        execute(&mut s,sql);
+    }
+    let answers=|values: [&str; 5]| vec![values.iter().map(|v| Datum::Text(v.to_string())).collect::<Vec<_>>()];
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["-","-","-","-","-"]));
+    execute(&mut s,"SET transform_null_equals = on");
+    execute(&mut s,"ALTER TABLE u ADD COLUMN y int");
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["-","-","-","-","-"]));
+    execute(&mut s,"CREATE OR REPLACE FUNCTION g() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT NULL::int -- again'");
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["-","-","true","-","-"]));
+    execute(&mut s,"CREATE OR REPLACE VIEW v AS SELECT n FROM t WHERE true");
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["-","true","true","-","-"]));
+    execute(&mut s,"ALTER TABLE t ADD COLUMN extra int");
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["true","true","true","-","-"]));
+    execute(&mut s,"CREATE SCHEMA other");
+    assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["true","true","true","true","true"]));
+}

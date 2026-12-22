@@ -7,15 +7,18 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use pgarbor_catalog::invalidation::PlanDeps;
+use pgarbor_catalog::model::ObjClass;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
+use pgarbor_sql::deparse::query::statement_dependencies;
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::RawStatement;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
-use crate::context::{ExecContext, PlStatementKey};
+use crate::context::{ExecContext, PlAnalysis, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use pgarbor_sql::BindOutput;
 
@@ -176,8 +179,8 @@ impl Interp {
     }
 
     /// Bind a static statement of the body. PG analyses it once per session and keeps the plan, so
-    /// `transform_null_equals` stays as it was then, until the resolved search path changes or the
-    /// plans are discarded. As in PostgreSQL's function cache, each set of input types and each
+    /// `transform_null_equals` stays as it was then, until the resolved search path changes, a
+    /// catalog change invalidates the statement or the plans are discarded. As in PostgreSQL's function cache, each set of input types and each
     /// trigger has its own plans. `site` tells equal texts at different places of the body apart.
     fn bind_cached(
         &self,
@@ -204,7 +207,7 @@ impl Interp {
             };
             let path = cx.se.env.path();
             let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
-            match cx.se.services.plpgsql_analysis(&key, &search_path) {
+            match cx.se.services.plpgsql_analysis(&key, &search_path, cx.se.env.snapshot()) {
                 Some(analyzed) => transform = analyzed,
                 None => first = Some((key, search_path)),
             }
@@ -212,7 +215,19 @@ impl Interp {
         let bound = spi::bind_with_null_equals(cx, raw, ptypes, Some(hook), transform)?;
         // An analysis that failed is done afresh, under the setting of that time.
         if let Some((key, search_path)) = first {
-            cx.se.services.plpgsql_analyzed(key, search_path, transform);
+            // The views are gone from the bound tree, so they are listed apart.
+            let mut deps = PlanDeps { relations: bound.views.clone(), uses_search_path: true, ..PlanDeps::default() };
+            for object in statement_dependencies(&cx.se.env, &bound.statement)? {
+                match object.class {
+                    ObjClass::Relation => deps.relations.push(object.oid),
+                    ObjClass::Type => deps.types.push(object.oid),
+                    ObjClass::Proc => deps.functions.push(object.oid),
+                    _ => {}
+                }
+            }
+            let snapshot = cx.se.env.snapshot().clone();
+            let analysis = PlAnalysis { search_path, transform_null_equals: transform, snapshot, deps };
+            cx.se.services.plpgsql_analyzed(key, analysis);
         }
         Ok(bound)
     }
