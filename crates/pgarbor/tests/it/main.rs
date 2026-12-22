@@ -75,3 +75,4 @@ mod plpgsql_results_and_plans;
 mod record_shape_paths;
 mod record_shape_reassign;
 mod index_conditions;
+mod bundled_extensions;

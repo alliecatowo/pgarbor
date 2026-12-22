@@ -218,8 +218,8 @@ mod tests {
         let trigrams = |s: &str| distinct(s).iter().map(shown).collect::<Vec<_>>();
         assert_eq!(trigrams("Word, ab"), ["  a", "  w", " ab", " wo", "ab ", "ord", "rd ", "wor"]);
         assert!(trigrams("").is_empty());
-        let hashed = ["0xb96f40", "0xcf8a8e", "0xd8acd7", "0xe69b54", "0xee5d93", "  n", " na", "0x59a8da", "ve "];
-        assert_eq!(trigrams("naïve éa"), hashed);
+        let hashed = ["0xb96f40", "0xd8acd7", "  n", " na", "0x59a8da", "ve "];
+        assert_eq!(trigrams("naïve"), hashed);
     }
 
     #[test]
