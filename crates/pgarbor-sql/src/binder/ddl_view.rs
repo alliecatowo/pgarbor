@@ -458,9 +458,16 @@ fn option_value_text(e: &Expr) -> Option<String> {
 
 /// Whether view `rel` has `security_invoker` set (PG `RelationHasSecurityInvoker`).
 pub(super) fn is_security_invoker(rel: &pgarbor_catalog::Relation) -> bool {
-    rel.options.iter().any(|o| {
-        o.split_once('=').is_some_and(|(name, value)| name == "security_invoker" && parse_pg_bool(value) == Some(true))
-    })
+    view_option(rel, "security_invoker")
+}
+
+/// Whether view `rel` has `security_barrier` set (PG `RelationIsSecurityView`).
+pub(super) fn is_security_barrier(rel: &pgarbor_catalog::Relation) -> bool {
+    view_option(rel, "security_barrier")
+}
+
+fn view_option(rel: &pgarbor_catalog::Relation, option: &str) -> bool {
+    rel.options.iter().any(|o| o.split_once('=').is_some_and(|(name, value)| name == option && parse_pg_bool(value) == Some(true)))
 }
 
 /// PG `parse_bool`: case-insensitive; `true/false`, `yes/no`, `on/off`, `1/0`, and unique prefixes

@@ -145,3 +145,4 @@ mod wal_positions;
 mod large_object_files;
 mod builtin_schema_acl;
 mod cursor_execution;
+mod barrier_view_writes;
