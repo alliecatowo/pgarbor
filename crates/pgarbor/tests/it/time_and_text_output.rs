@@ -31,3 +31,10 @@ fn int2_casts_to_oid_types() {
         "1 integer 4294967295"
     );
 }
+
+#[test]
+fn iso_week_patterns_work_on_intervals() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(text(&mut s, "SELECT to_char('1000 hours'::interval, 'YY IW')"), "00 48");
+}

@@ -826,6 +826,25 @@ impl TmToChar {
     }
 }
 
+/// ISO week-numbering year, week and day of that year for the fields of an interval, which name
+/// no calendar date: PostgreSQL runs its Julian arithmetic on them unchecked.
+fn interval_iso_date(year: i32, mon: i32, mday: i32) -> (i32, i32, i32) {
+    // Julian day of the Monday of week 1.
+    let week1 = |year: i32| {
+        let day4 = calendar::date2j(year, 1, 4);
+        day4.wrapping_sub(day4.rem_euclid(7))
+    };
+    let day = calendar::date2j(year, mon, mday);
+    let mut iso_year = year;
+    if day < week1(year) {
+        iso_year = year.wrapping_sub(1);
+    } else if day.wrapping_sub(week1(year)) / 7 >= 51 && day >= week1(year.wrapping_add(1)) {
+        iso_year = year.wrapping_add(1);
+    }
+    let since = day.wrapping_sub(week1(iso_year));
+    (iso_year, since / 7 + 1, since.wrapping_add(1))
+}
+
 /// `ADJUST_YEAR`.
 fn adjust_year(year: i32, is_interval: bool) -> i32 {
     if is_interval {
@@ -1025,6 +1044,8 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
             Dch::DDD | Dch::IDDD => {
                 let v = if id == Dch::DDD {
                     tm.yday
+                } else if is_interval {
+                    interval_iso_date(tm.year, tm.mon, tm.mday).2
                 } else {
                     calendar::date2isoyearday(tm.year, tm.mon, tm.mday)?
                 };
@@ -1050,7 +1071,11 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 2 }))?);
             }
             Dch::IW => {
-                let v = calendar::date2isoweek(tm.year, tm.mon, tm.mday)?;
+                let v = if is_interval {
+                    interval_iso_date(tm.year, tm.mon, tm.mday).1
+                } else {
+                    calendar::date2isoweek(tm.year, tm.mon, tm.mday)?
+                };
                 out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 2 }))?);
             }
             Dch::Q => {
@@ -1085,7 +1110,9 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
             }
             Dch::YYYY | Dch::IYYY | Dch::YYY | Dch::IYY | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
                 let iso = matches!(id, Dch::IYYY | Dch::IYY | Dch::IY | Dch::I);
-                let y = if iso {
+                let y = if iso && is_interval {
+                    interval_iso_date(tm.year, tm.mon, tm.mday).0
+                } else if iso {
                     adjust_year(
                         calendar::date2isoyear(tm.year, tm.mon, tm.mday)?,
                         is_interval,
