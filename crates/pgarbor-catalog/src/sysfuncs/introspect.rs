@@ -15,7 +15,7 @@
 //! | `aclcontains`, `aclitemeq`, `hash_aclitem` | over parsed items; `aclinsert`/`aclremove` raise 0A000 as in PostgreSQL |
 //! | `pg_relation_size` and the other size functions | implemented by the executor (`pgarbor-exec/src/relsize.rs`) |
 //! | `pg_tablespace_location(oid)` | empty string for pg_default/pg_global |
-//! | `pg_indexam_has_property(oid, text)`, `pg_index_has_property(regclass, text)`, `pg_index_column_has_property(regclass, int, text)`, `_pg_index_position(oid, int)` | btree properties as PG `amutils.c`: am: `can_order t, can_unique t, can_multi_col t, can_exclude t, can_include t`; index: `clusterable t, index_scan t, bitmap_scan t, backward_scan t`; column: `asc, desc, nulls_first, nulls_last, orderable t, distance_orderable f, returnable t, search_array t, search_nulls t`; unknown property -> NULL |
+//! | `pg_indexam_has_property(oid, text)`, `pg_index_has_property(regclass, text)`, `pg_index_column_has_property(regclass, int, text)`, `_pg_index_position(oid, int)` | the properties of PG `amutils.c` for every index method (`am_traits`); a user access method has those of its handler; unknown property -> NULL |
 //! | `pg_get_keywords()` (SRF) | rows `(word text, catcode "char", barelabel bool, catdesc text, baredesc text)` from `contracts/reference/pg18/pg_keywords.csv` (embed with `include_str!`); order by word |
 //! | `pg_options_to_table(text[])` (SRF) | rows `(option_name, option_value)` splitting `name=value`; value NULL when absent |
 //! | `pg_collation_actual_version(oid)` | NULL for builtin collations |
@@ -26,7 +26,9 @@
 use super::CatalogCallCtx;
 use crate::acl::{acldefault, AclObject};
 use crate::ddl::grant::PRIV_NAMES;
-use crate::model::AclItem;
+use crate::index_am;
+use crate::model::{AclItem, IndexMethod};
+use crate::env::CatalogEnv;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
 use pgarbor_types::extra_types::ACL_ROLE_OID;
@@ -107,7 +109,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         )),
         "hash_aclitem" => hash_aclitem(ctx, args),
         "pg_tablespace_location" => tablespace_location(args),
-        "pg_indexam_has_property" => indexam_has_property(args),
+        "pg_indexam_has_property" => indexam_has_property(ctx, args),
         "pg_index_has_property" => index_has_property(ctx, args),
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
         "_pg_index_position" => index_position(ctx, args),
@@ -183,8 +185,6 @@ fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
 
 // ---------------------------------------------------------------- constants
 
-/// pg_am OID of btree (the only access method whose properties are reported).
-const BTREE_AM_OID: Oid = 403;
 /// `DEFAULT_COLLATION_OID` (pg_collation `default`).
 const DEFAULT_COLLATION_OID: Oid = 100;
 /// `DEFAULTTABLESPACE_OID` (pg_default).
@@ -339,25 +339,75 @@ fn tablespace_location(args: &[Datum]) -> Result<Datum> {
 
 // ---------------------------------------------------------------- index access method properties
 
-/// AM-wide properties (`pg_indexam_has_property`). Only btree is reported; other access methods have
-/// no property data in PGArbor and yield NULL.
-fn am_property(am: Oid, prop: &str) -> Option<bool> {
-    if am != BTREE_AM_OID {
-        return None;
+/// What an index access method can do (the fields of PG `IndexAmRoutine` that properties report).
+#[derive(Default)]
+struct AmTraits {
+    order: bool,
+    order_by_op: bool,
+    backward: bool,
+    unique: bool,
+    multi_col: bool,
+    search_array: bool,
+    search_nulls: bool,
+    clusterable: bool,
+    include: bool,
+    /// Has `amgettuple`: plain index scans and exclusion constraints.
+    tuples: bool,
+}
+
+/// The traits of a builtin method. A user access method has those of its handler.
+fn am_traits(method: IndexMethod) -> AmTraits {
+    let none = AmTraits::default();
+    match method {
+        IndexMethod::Btree => AmTraits {
+            order: true,
+            order_by_op: false,
+            backward: true,
+            unique: true,
+            multi_col: true,
+            search_array: true,
+            search_nulls: true,
+            clusterable: true,
+            include: true,
+            tuples: true,
+        },
+        IndexMethod::Hash => AmTraits { backward: true, tuples: true, ..none },
+        IndexMethod::Gist => AmTraits {
+            order_by_op: true,
+            multi_col: true,
+            search_nulls: true,
+            clusterable: true,
+            include: true,
+            tuples: true,
+            ..none
+        },
+        IndexMethod::Gin => AmTraits { multi_col: true, ..none },
+        IndexMethod::SpGist => AmTraits { order_by_op: true, search_nulls: true, include: true, tuples: true, ..none },
+        IndexMethod::Brin => AmTraits { multi_col: true, search_nulls: true, ..none },
     }
+}
+
+/// AM-wide properties (`pg_indexam_has_property`).
+fn am_property(method: IndexMethod, prop: &str) -> Option<bool> {
+    let am = am_traits(method);
     match prop {
-        "can_order" | "can_unique" | "can_multi_col" | "can_exclude" | "can_include" => Some(true),
+        "can_order" => Some(am.order),
+        "can_unique" => Some(am.unique),
+        "can_multi_col" => Some(am.multi_col),
+        "can_exclude" => Some(am.tuples),
+        "can_include" => Some(am.include),
         _ => None,
     }
 }
 
-/// Index-wide properties (`pg_index_has_property`, and `attno = 0` of the column variant).
-fn index_wide_property(am: Oid, prop: &str) -> Option<bool> {
-    if am != BTREE_AM_OID {
-        return None;
-    }
+/// Index-wide properties (`pg_index_has_property`).
+fn index_wide_property(method: IndexMethod, prop: &str) -> Option<bool> {
+    let am = am_traits(method);
     match prop {
-        "clusterable" | "index_scan" | "bitmap_scan" | "backward_scan" => Some(true),
+        "clusterable" => Some(am.clusterable),
+        "index_scan" => Some(am.tuples),
+        "bitmap_scan" => Some(true),
+        "backward_scan" => Some(am.backward),
         _ => None,
     }
 }
@@ -365,89 +415,124 @@ fn index_wide_property(am: Oid, prop: &str) -> Option<bool> {
 /// One index attribute as the column properties see it.
 #[derive(Clone, Copy)]
 struct KeyPart {
-    /// False for INCLUDE columns.
-    key: bool,
+    /// 1-based position in the index.
+    position: usize,
+    /// Operator class of a key column; `None` for INCLUDE columns.
+    opclass: Option<Oid>,
     descending: bool,
     nulls_first: bool,
 }
 
-/// Column properties (`pg_index_column_has_property`) following PG `amutils.c` for btree.
-fn column_property(am: Oid, part: KeyPart, prop: &str) -> Option<bool> {
-    if am != BTREE_AM_OID {
-        return None;
-    }
+/// Column properties (`pg_index_column_has_property`), PG `amutils.c` with the `amproperty` and
+/// `amcanreturn` functions of the methods.
+fn column_property(env: &CatalogEnv, method: IndexMethod, part: KeyPart, prop: &str) -> Option<bool> {
+    let am = am_traits(method);
+    let of_key = |value: bool| part.opclass.map(|_| value);
     match prop {
-        "asc" => part.key.then_some(!part.descending),
-        "desc" => part.key.then_some(part.descending),
-        "nulls_first" => part.key.then_some(part.nulls_first),
-        "nulls_last" => part.key.then_some(!part.nulls_first),
-        "orderable" => Some(part.key),
+        "asc" => of_key(am.order && !part.descending),
+        "desc" => of_key(am.order && part.descending),
+        "nulls_first" => of_key(am.order && part.nulls_first),
+        "nulls_last" => of_key(am.order && !part.nulls_first),
+        "orderable" => Some(am.order && part.opclass.is_some()),
+        "distance_orderable" if am.order_by_op => part.opclass.map(|class| distance_orderable(env, method, class)),
         "distance_orderable" => Some(false),
-        "returnable" => Some(true),
-        "search_array" | "search_nulls" => part.key.then_some(true),
+        "returnable" => match method {
+            IndexMethod::Btree => Some(true),
+            IndexMethod::Gist => part.opclass.map(|class| {
+                index_am::support_proc(env, class, GIST_FETCH).is_some()
+                    || index_am::support_proc(env, class, GIST_COMPRESS).is_none()
+            }),
+            // PG `spgcanreturn`: INCLUDE columns always, the key when its leaf values are not lossy.
+            IndexMethod::SpGist => Some(match part.opclass.filter(|_| part.position == 1) {
+                Some(class) => index_am::support_proc(env, class, SPGIST_CONFIG)
+                    .and_then(|config| env.internal_symbol(config))
+                    .is_some_and(|config| config != "spg_bbox_quad_config"),
+                None => true,
+            }),
+            IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin => Some(false),
+        },
+        "search_array" => of_key(am.search_array),
+        "search_nulls" => of_key(am.search_nulls),
         _ => None,
     }
 }
 
-/// Access method of an index OID; `None` when the OID is not an index. System indexes carry no
-/// `pg_index` row here and are treated as btree.
-fn index_am(ctx: &CatalogCallCtx, oid: Oid) -> Option<Oid> {
-    let snap = ctx.env.snapshot();
-    let (_, _, kind) = snap.class_identity(oid)?;
-    if kind.as_char() != b'i' {
-        return None;
+const GIST_COMPRESS: i16 = 3;
+const GIST_DISTANCE: i16 = 8;
+const GIST_FETCH: i16 = 9;
+const SPGIST_CONFIG: i16 = 1;
+
+/// Whether an index column can return its rows by distance: a GiST class needs the distance function,
+/// an SP-GiST family an ordering operator on the input type.
+fn distance_orderable(env: &CatalogEnv, method: IndexMethod, opclass: Oid) -> bool {
+    if method == IndexMethod::Gist {
+        return index_am::support_proc(env, opclass, GIST_DISTANCE).is_some();
     }
-    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.am_oid()))
+    let (Some(family), Some(input)) = (index_am::opclass_family(env, opclass), index_am::opclass_input_type(env, opclass)) else {
+        return false;
+    };
+    env.family_operators(family).iter().any(|o| o.purpose == b'o' && (o.lefttype == input || o.righttype == input))
 }
 
-fn indexam_has_property(args: &[Datum]) -> Result<Datum> {
-    let (Some(am), Some(prop)) = (oid_arg(args, 0), text_arg(args, 1)) else {
+/// Method behind an index OID; `None` when the OID is not an index. System indexes carry no
+/// `pg_index` row here and are treated as btree.
+fn index_method(ctx: &CatalogCallCtx, oid: Oid) -> Option<IndexMethod> {
+    let snap = ctx.env.snapshot();
+    let (_, _, kind) = snap.class_identity(oid)?;
+    if !matches!(kind.as_char(), b'i' | b'I') {
+        return None;
+    }
+    Some(snap.index(oid).map_or(IndexMethod::Btree, |idx| idx.method))
+}
+
+fn property_result(value: Option<bool>) -> Result<Datum> {
+    Ok(value.map_or(Datum::Null, Datum::Bool))
+}
+
+/// Property names are matched without regard to case.
+fn property_arg(args: &[Datum], i: usize) -> Option<String> {
+    text_arg(args, i).map(str::to_ascii_lowercase)
+}
+
+fn indexam_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(am), Some(prop)) = (oid_arg(args, 0), property_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    Ok(am_property(am, prop).map_or(Datum::Null, Datum::Bool))
+    property_result(index_am::method_of(ctx.env, am).and_then(|method| am_property(method, &prop)))
 }
 
 fn index_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
-    let (Some(oid), Some(prop)) = (oid_arg(args, 0), text_arg(args, 1)) else {
+    let (Some(oid), Some(prop)) = (oid_arg(args, 0), property_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    let Some(am) = index_am(ctx, oid) else {
-        return Ok(Datum::Null);
-    };
-    Ok(index_wide_property(am, prop).map_or(Datum::Null, Datum::Bool))
+    property_result(index_method(ctx, oid).and_then(|method| index_wide_property(method, &prop)))
 }
 
 fn index_column_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(oid), Some(colno), Some(prop)) =
-        (oid_arg(args, 0), args.get(1).and_then(Datum::as_i32), text_arg(args, 2))
+        (oid_arg(args, 0), args.get(1).and_then(Datum::as_i32), property_arg(args, 2))
     else {
         return Ok(Datum::Null);
     };
-    let Some(am) = index_am(ctx, oid) else {
+    let Some(method) = index_method(ctx, oid) else {
         return Ok(Datum::Null);
     };
-    if colno < 0 {
-        return Ok(Datum::Null);
-    }
-    if colno == 0 {
-        return Ok(index_wide_property(am, prop).map_or(Datum::Null, Datum::Bool));
-    }
-    let snap = ctx.env.snapshot();
     // System indexes have no `pg_index` row, so their column properties are unknown (NULL).
-    let Some(idx) = snap.index(oid) else {
+    let Some(idx) = ctx.env.snapshot().index(oid) else {
         return Ok(Datum::Null);
     };
-    let colno = colno as usize;
-    if colno > idx.keys.len() {
+    let Some((position, key)) =
+        usize::try_from(colno).ok().and_then(|n| Some((n, idx.keys.get(n.checked_sub(1)?)?)))
+    else {
         return Ok(Datum::Null);
-    }
-    let key = &idx.keys[colno - 1];
+    };
     let part = KeyPart {
-        key: colno <= idx.n_key_columns as usize,
+        position,
+        opclass: (position <= idx.n_key_columns as usize).then_some(key.opclass),
         descending: key.descending,
         nulls_first: key.nulls_first,
     };
-    Ok(column_property(am, part, prop).map_or(Datum::Null, Datum::Bool))
+    property_result(column_property(ctx.env, method, part, &prop))
 }
 
 /// `_pg_index_position(index oid, attnum)`: 1-based position of the attnum in `indkey`, NULL if absent.

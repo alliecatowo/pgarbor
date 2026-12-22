@@ -179,3 +179,24 @@ fn an_exclusion_constraint_depends_on_what_its_index_uses() {
     assert_eq!(column(&mut s, left), "0");
     run(&mut s, "INSERT INTO ex VALUES (1, 1), (1, 1)");
 }
+
+#[test]
+fn an_index_has_the_properties_of_the_handler_and_its_classes() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler;
+         CREATE TABLE t (id int4, p point, shape polygon);
+         CREATE INDEX t_gist ON t USING gist (shape, p) INCLUDE (id);
+         CREATE INDEX t_sp ON t USING spgist (shape) INCLUDE (id)",
+    );
+    let am = "SELECT string_agg(coalesce(pg_indexam_has_property(a.oid, p)::text, '-'), ' ')
+              FROM pg_am a, unnest(ARRAY['can_order', 'can_unique', 'CAN_multi_col', 'can_exclude', 'can_include', 'index_scan']) p
+              WHERE amname = 'gist2'";
+    assert_eq!(column(&mut s, am), "false false true true true -");
+    let columns = "SELECT string_agg(coalesce(pg_index_column_has_property(i::regclass, k, p)::text, '-'), ' ' ORDER BY i, k, p)
+                   FROM unnest(ARRAY['t_gist', 't_sp']) i, generate_series(0, 3) k,
+                        unnest(ARRAY['distance_orderable', 'returnable', 'search_nulls']) p";
+    assert_eq!(column(&mut s, columns), "- - - true false true true true true - - - - - - true false true - true - - - -");
+}
