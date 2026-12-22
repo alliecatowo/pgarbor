@@ -165,6 +165,9 @@ pub fn insert_input_row(
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
         let Some(leaf_row) = before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
+        if spec.on_conflict.is_some() {
+            crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, WcoKind::RlsInsert)?;
+        }
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(
                 ex,

@@ -429,16 +429,12 @@ impl ModifyTableOp {
 impl RowSource for ModifyTableOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.started || (self.queue.is_empty() && self.progress.is_some()) {
-            let pushed = !self.target.wco.is_empty();
-            if pushed {
-                ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
-            }
+            // Pushed even when empty, to hide the checks of a statement this one is nested in.
+            ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             let outer = ex.cx.txn.set_temp_writes(self.temp_target);
             let result = self.advance(ex);
             ex.cx.txn.set_temp_writes(outer);
-            if pushed {
-                ex.cx.stmt.wco.pop();
-            }
+            ex.cx.stmt.wco.pop();
             result?;
         }
         Ok(self.queue.pop_front())

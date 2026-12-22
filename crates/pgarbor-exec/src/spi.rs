@@ -122,7 +122,10 @@ pub fn execute_bound(
     }
     let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
     let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
+    // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
+    let outer_wco = std::mem::take(&mut cx.stmt.wco);
     let out = execute(stmt, plan, cx);
+    cx.stmt.wco = outer_wco;
     cx.se.params = saved_params;
     cx.se.param_types = saved_types;
     Ok(match out? {
