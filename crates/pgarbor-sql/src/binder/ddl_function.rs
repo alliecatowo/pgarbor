@@ -116,6 +116,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
+    reject_user_language(b, &name)?;
     let lang = find_language(&name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
@@ -153,10 +154,18 @@ fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
         .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
 }
 
-/// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
+/// A language made with `CREATE LANGUAGE` exists, but nothing runs routines in it yet.
+fn reject_user_language(b: &Binder<'_>, name: &str) -> Result<()> {
+    if find_language(name).is_err() && b.env.snapshot().language_by_name(name).is_some() {
+        return Err(unsupported("functions in user-defined languages"));
+    }
+    Ok(())
+}
+
+/// Language for a user function: `c` needs loadable object files, which are not supported.
 fn resolve_language(name: &str) -> Result<&'static BuiltinLanguage> {
     let lang = find_language(name)?;
-    if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
+    if lang.oid == LANG_C {
         return Err(unsupported(&format!("{} language functions", lang.name)));
     }
     Ok(lang)
@@ -1675,6 +1684,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         None if inline_body => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
+    reject_user_language(b, &lang_name)?;
     let lang = resolve_language(&lang_name)?;
 
     // Result type: RETURNS, else the OUT parameters' type.
@@ -1780,7 +1790,9 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         None if retset => 1000.0f32,
         None => 0.0f32,
     };
-    let cost = attrs.cost.unwrap_or(100.0f32);
+    let cost = attrs.cost.unwrap_or(if lang.oid == LANG_INTERNAL { 1.0f32 } else { 100.0f32 });
+    // PG `interpret_AS_clause`: an empty internal symbol means the function's own name.
+    let body = if lang.oid == LANG_INTERNAL && body.is_empty() { qn.name.clone() } else { body };
 
     // Parameter defaults and the catalog argument list.
     let mut args: Vec<FuncArg> = Vec::with_capacity(specs.len());
@@ -1802,6 +1814,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let n_defaults = specs.iter().filter(|p| p.default.is_some()).count();
     // PG ProcedureCreate: a polymorphic result must be deducible from the inputs (before the duplicate check).
     check_polymorphic_result(ret, &in_types)?;
+    // PG `check_valid_internal_signature`.
+    let out_internal = specs.iter().any(|p| !p.is_input() && p.type_oid == oids::INTERNAL);
+    if (ret == oids::INTERNAL || out_internal) && !in_types.contains(&oids::INTERNAL) {
+        return Err(invalid_fn_def("unsafe use of pseudo-type \"internal\"")
+            .with_detail("A result of type internal requires at least one input of type internal."));
+    }
     let existing = env
         .snapshot()
         .functions_in_namespace(ns, &qn.name)
@@ -1818,8 +1836,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     }
     // Language validators reject invalid trigger signatures before checking the body.
     if lang.oid == LANG_SQL {
-        if ret == oids::TRIGGER {
-            return Err(invalid_fn_def("SQL functions cannot return type trigger"));
+        // PG `fmgr_sql_validator`: of the pseudo-types only record, void and polymorphic ones.
+        if !matches!(ret, oids::RECORD | oids::VOID)
+            && !is_polymorphic(ret)
+            && pgarbor_types::registry::type_info(b.env, ret)?.typtype == b'p'
+        {
+            return Err(invalid_fn_def(format!("SQL functions cannot return type {}", b.type_name(TypeId::of(ret)))));
         }
         if ret == oids::EVENT_TRIGGER {
             return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
@@ -1912,6 +1934,7 @@ fn create_procedure(
         Some(id) => b.ident(id),
         None => return Err(invalid_fn_def("no language specified")),
     };
+    reject_user_language(b, &lang_name)?;
     resolve_language(&lang_name)?;
     Err(PgError::unimplemented(
         "SQL-37",
@@ -2464,5 +2487,6 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "language \"nosuch\" does not exist");
         assert!(resolve_language("c").is_err());
+        assert_eq!(resolve_language("internal").unwrap().oid, LANG_INTERNAL);
     }
 }

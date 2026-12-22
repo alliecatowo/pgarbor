@@ -1,0 +1,151 @@
+//! `LANGUAGE internal` user functions (lease EXE-06): `prosrc` names a builtin C symbol and the call
+//! runs that builtin.
+//!
+//! PostgreSQL hands the arguments to the C function without looking at the declared signature, so
+//! a wrong declaration reads memory as the wrong type. PGArbor runs a symbol only when the declared
+//! signature fits a builtin that has it (the same types, `text`/`varchar` interchanged, a domain
+//! argument over the type, or a concrete type for a polymorphic one); anything else is 0A000.
+
+use pgarbor_catalog::model::{ArgMode, Function};
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_types::catalog_data::{self, BuiltinProc, ProcKind};
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::func::{self, FuncImpl};
+use pgarbor_types::registry::{base_type, element_type_of};
+use pgarbor_types::{oids, Datum, TypeId};
+
+use crate::context::ExecContext;
+use crate::eval_call::with_func_ctx;
+use crate::plfunc::CallOutput;
+use crate::session_fns;
+
+const ANY: Oid = 2276;
+const ANYARRAY: Oid = 2277;
+const ANYELEMENT: Oid = 2283;
+const ANYNONARRAY: Oid = 2776;
+const ANYENUM: Oid = 3500;
+const ANYRANGE: Oid = 3831;
+const ANYMULTIRANGE: Oid = 4537;
+const ANYCOMPATIBLE: Oid = 5077;
+const ANYCOMPATIBLEARRAY: Oid = 5078;
+const ANYCOMPATIBLENONARRAY: Oid = 5079;
+
+/// The concrete type each polymorphic family has been bound to by the declared arguments.
+#[derive(Default)]
+struct Polymorphs {
+    element: Option<Oid>,
+    compatible: Option<Oid>,
+    range: Option<Oid>,
+    multirange: Option<Oid>,
+}
+
+fn bind(slot: &mut Option<Oid>, ty: Oid) -> bool {
+    *slot.get_or_insert(ty) == ty
+}
+
+impl Polymorphs {
+    /// Whether the declared type `ty` can stand where the builtin has `builtin`.
+    fn fits(&mut self, env: &dyn TypeEnv, ty: Oid, builtin: Oid) -> bool {
+        let typtype = |t: Oid| env.type_info(t).map(|i| i.typtype);
+        let element = element_type_of(env, ty);
+        match builtin {
+            _ if ty == builtin => true,
+            oids::TEXT => ty == oids::VARCHAR,
+            oids::VARCHAR => ty == oids::TEXT,
+            oids::RECORD => typtype(ty) == Some(b'c'),
+            ANYELEMENT => typtype(ty) != Some(b'p') && bind(&mut self.element, ty),
+            ANYNONARRAY => element.is_none() && typtype(ty) != Some(b'p') && bind(&mut self.element, ty),
+            ANYENUM => typtype(ty) == Some(b'e') && bind(&mut self.element, ty),
+            ANYARRAY => element.is_some_and(|e| bind(&mut self.element, e)),
+            ANYCOMPATIBLE => typtype(ty) != Some(b'p') && bind(&mut self.compatible, ty),
+            ANYCOMPATIBLENONARRAY => {
+                element.is_none() && typtype(ty) != Some(b'p') && bind(&mut self.compatible, ty)
+            }
+            ANYCOMPATIBLEARRAY => element.is_some_and(|e| bind(&mut self.compatible, e)),
+            // A range's subtype is not tied to an element argument here, so the two do not mix.
+            ANYRANGE => typtype(ty) == Some(b'r') && self.element.is_none() && bind(&mut self.range, ty),
+            ANYMULTIRANGE => typtype(ty) == Some(b'm') && self.element.is_none() && bind(&mut self.multirange, ty),
+            _ => false,
+        }
+    }
+
+    /// Whether the declared result `ty` is what the builtin returns for the bound arguments.
+    fn result_fits(&self, env: &dyn TypeEnv, ty: Oid, builtin: Oid) -> bool {
+        match builtin {
+            ANYELEMENT | ANYNONARRAY | ANYENUM => self.element == Some(ty),
+            ANYARRAY => self.element.is_some() && element_type_of(env, ty) == self.element,
+            ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => self.compatible == Some(ty),
+            ANYCOMPATIBLEARRAY => self.compatible.is_some() && element_type_of(env, ty) == self.compatible,
+            ANYRANGE => self.range == Some(ty),
+            ANYMULTIRANGE => self.multirange == Some(ty),
+            oids::TEXT => ty == oids::TEXT || ty == oids::VARCHAR,
+            oids::VARCHAR => ty == oids::VARCHAR || ty == oids::TEXT,
+            _ => ty == builtin,
+        }
+    }
+}
+
+/// Whether `f` declares a signature under which the builtin `p` can run.
+fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
+    let inputs: Vec<Oid> = f
+        .args
+        .iter()
+        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+        .map(|a| a.type_oid)
+        .collect();
+    let variadic = f.args.iter().any(|a| a.mode == ArgMode::Variadic);
+    // `VARIADIC "any"` builtins take their arguments spread, which a declared array cannot give.
+    if p.kind != ProcKind::Function
+        || p.retset != f.retset
+        || p.variadic == ANY
+        || (p.variadic != 0) != variadic
+        || inputs.len() != p.arg_types.len()
+    {
+        return false;
+    }
+    let mut poly = Polymorphs::default();
+    if !inputs.iter().zip(p.arg_types).all(|(&ty, &b)| poly.fits(env, base_type(env, ty), b)) {
+        return false;
+    }
+    // Result columns (OUT / TABLE parameters) shape the rows, so they must be the builtin's.
+    let declared_out = f.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
+    let builtin_out = p
+        .all_arg_types
+        .iter()
+        .zip(p.arg_modes)
+        .filter(|(_, m)| matches!(m, b'o' | b'b' | b't'))
+        .map(|(t, _)| *t);
+    declared_out.map(|a| a.type_oid).eq(builtin_out) && poly.result_fits(env, f.ret, p.ret)
+}
+
+/// Run the internal function `f`. Strictness of the declaration is applied by the caller; the
+/// builtin's own strictness applies too.
+pub(crate) fn call(
+    cx: &mut ExecContext,
+    f: &Function,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    want_set: bool,
+) -> Result<CallOutput> {
+    let unsupported = || {
+        PgError::unimplemented(
+            "EXE-06",
+            format!("internal function \"{}\" declared as function \"{}\"", f.body, f.name),
+        )
+    };
+    let proc = catalog_data::procs_with_prosrc(&f.body)
+        .find(|p| signature_fits(&cx.se.env, f, p))
+        .ok_or_else(unsupported)?;
+    let handle = func::implementation_for(proc)?;
+    // Builtins that need the executor itself are not reachable through an alias.
+    if session_fns::handles(proc) || matches!(handle.imp, FuncImpl::Aggregate | FuncImpl::Window) {
+        return Err(unsupported());
+    }
+    if proc.retset {
+        let rows = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx)?.collect())?;
+        return Ok(CallOutput::Set(rows));
+    }
+    let value = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call(args, ctx))?;
+    Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) })
+}

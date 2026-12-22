@@ -12,7 +12,7 @@ use crate::detach::{self, DetachReport};
 use crate::directory::{self, DirectoryStatus};
 use crate::export;
 use crate::handle::{self, HandleFile};
-use crate::history::{self, ResetReport};
+use crate::history::{self, DiffBase, DiffRoots, ResetReport};
 use crate::ops::{self, ForkRelease, OpCtx};
 use crate::options::*;
 use crate::record::{BranchRecord, NamedSnapshot};
@@ -153,6 +153,11 @@ impl BranchManager {
     /// What `a` and `b` each changed since one was forked from the other.
     pub fn compare_since_fork(&self, a: &BranchRef, b: &BranchRef, opts: &CompareOptions) -> Result<SinceForkReport> {
         compare::compare_since_fork(&self.snapshot(), a, b, opts)
+    }
+
+    /// The trees to compare to see what `branch` changed relative to `base`.
+    pub fn diff_roots(&self, branch: &BranchRef, base: &DiffBase) -> Result<DiffRoots> {
+        history::diff_roots(self.snapshot(), branch, base)
     }
 
     pub fn space(&self) -> Result<(Vec<BranchSpace>, SpaceReport)> {
