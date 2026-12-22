@@ -570,3 +570,12 @@ fn a_rule_keeps_returning_aliases_that_nothing_reads() {
     let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
     assert!(def.contains("WITH (OLD AS o, NEW AS n)"), "{def}");
 }
+
+#[test]
+fn backslash_quote_off_refuses_an_escaped_quote() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
+    assert_eq!(e.message, "unsafe use of \\' in a string literal");
+}

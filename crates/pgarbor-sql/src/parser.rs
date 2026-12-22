@@ -194,11 +194,13 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
 pub struct Lexing {
     pub standard_conforming_strings: bool,
     pub escape_string_warning: bool,
+    /// `backslash_quote` other than `off`: `\'` may stand for a quote.
+    pub backslash_quote: bool,
 }
 
 impl Default for Lexing {
     fn default() -> Self {
-        Lexing { standard_conforming_strings: true, escape_string_warning: true }
+        Lexing { standard_conforming_strings: true, escape_string_warning: true, backslash_quote: true }
     }
 }
 
@@ -215,6 +217,9 @@ pub(crate) fn tokenize_client(
     lexing: Lexing,
     warnings: &mut Vec<PgError>,
 ) -> Result<Vec<TokenWithSpan>> {
+    if !lexing.backslash_quote {
+        crate::legacy_strings::forbid_backslash_quote(sql, src, lexing.standard_conforming_strings)?;
+    }
     if lexing.standard_conforming_strings {
         return tokenize_batch(sql, src);
     }
