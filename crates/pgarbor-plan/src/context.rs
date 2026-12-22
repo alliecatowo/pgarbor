@@ -28,6 +28,9 @@ pub struct PlanOptions {
     pub verbose: bool,
     /// Default row estimate for a table without statistics.
     pub default_table_rows: f64,
+    /// Planning the query of `DECLARE`: rows are wanted early (PG `cursor_tuple_fraction`), so an
+    /// index that already gives the `ORDER BY` beats sorting.
+    pub fast_start: bool,
 }
 
 impl Default for PlanOptions {
@@ -45,6 +48,7 @@ impl Default for PlanOptions {
             for_explain: false,
             verbose: false,
             default_table_rows: 1000.0,
+            fast_start: false,
         }
     }
 }
@@ -106,6 +110,8 @@ pub struct PlannerState<'a> {
     /// `(level, rt_index)` of table scans that include inheritance children / partitions
     /// (`inherit.rs`, amendment pgarbor-plan-05).
     pub inherit_scans: Vec<(u32, u32)>,
+    /// `(level, rt_index, keys)`: the order a table scan should try to produce itself.
+    pub wanted_order: Option<(u32, u32, Vec<crate::plan::SortKeySpec>)>,
 }
 
 impl<'a> PlannerState<'a> {
@@ -114,6 +120,7 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             ctes: Vec::new(),
+            wanted_order: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
             view_access: Vec::new(),
