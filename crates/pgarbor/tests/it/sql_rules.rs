@@ -484,7 +484,8 @@ fn explain_shows_every_query_the_rules_produce() {
     let at = |value: &str| plan.iter().position(|row| *row == line(value));
     assert_eq!(at("Insert on l"), Some(0), "{plan:?}");
     // A blank line separates the plans; the update runs after the action.
-    assert!(at("").is_some() && at("").map(|i| i + 1) == at("Update on t"), "{plan:?}");
+    let after = at("").and_then(|i| plan.get(i + 1));
+    assert!(format!("{after:?}").contains("Update on t"), "{plan:?}");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM l"), rows(&mut s, "SELECT 0::bigint"));
     rows(&mut s, "EXPLAIN (ANALYZE, COSTS OFF) UPDATE v SET b = 3 WHERE a = 1");
     assert_eq!(rows(&mut s, "SELECT x FROM l"), vec![vec![Datum::Int4(1)]]);

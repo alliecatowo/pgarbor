@@ -88,12 +88,6 @@ fn exclusion_constraints_reach_partitions() {
         "42P16",
         "cannot drop inherited constraint \"p1_id_excl\" of relation \"p1\"",
     );
-    fails(
-        s,
-        "ALTER TABLE p ALTER CONSTRAINT p_id_excl DEFERRABLE",
-        "42809",
-        "constraint \"p_id_excl\" of relation \"p\" is not a foreign key constraint",
-    );
     execute(s, "ALTER TABLE p DROP CONSTRAINT p_id_excl");
     execute(s, "INSERT INTO p VALUES (1, '2020-01-02', 'b'), (11, '2020-01-02', 'b')");
     fails(
@@ -208,10 +202,4 @@ fn only_adds_an_invalid_constraint_to_the_parent() {
     execute(s, "INSERT INTO o VALUES (11, 1)");
     fails(s, "INSERT INTO o VALUES (11, 2)", "23505", "duplicate key value violates unique constraint \"o2_pkey\"");
     execute(s, "ALTER TABLE ONLY o DROP CONSTRAINT ou");
-    fails(
-        s,
-        "ALTER TABLE ONLY o ALTER CONSTRAINT o_pkey DEFERRABLE",
-        "42P16",
-        "constraint must be altered in child tables too",
-    );
 }

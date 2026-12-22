@@ -27,7 +27,8 @@ fn null_view_default_leaves_the_base_default() {
     execute(&mut s, "INSERT INTO v VALUES (3, NULL)");
     execute(&mut s, "INSERT INTO v VALUES (4, 0)");
     execute(&mut s, "UPDATE v SET c = DEFAULT WHERE id = 4");
-    assert_eq!(values(&mut s), [Datum::Int4(10), Datum::Int4(10), Datum::Null, Datum::Int4(10)]);
+    // UPDATE does not fall through to the base default: the view column has none, so it becomes NULL.
+    assert_eq!(values(&mut s), [Datum::Int4(10), Datum::Int4(10), Datum::Null, Datum::Null]);
 }
 
 #[test]

@@ -8,7 +8,7 @@ fn call_rejects_targets_that_cannot_be_assigned() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE PROCEDURE p(IN a int, OUT b int) LANGUAGE plpgsql AS $$ BEGIN b := a; END $$");
-    execute(&mut s, "CREATE PROCEDURE u(INOUT int, OUT int) LANGUAGE plpgsql AS $$ BEGIN $1 := 1; $2 := 2; END $$");
+    execute(&mut s, "CREATE PROCEDURE u(INOUT int, OUT int) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$");
     for (body, code, message) in [
         ("DECLARE x CONSTANT int := 0; BEGIN CALL p(1, x); END", "22005", "variable \"x\" is declared CONSTANT"),
         (

@@ -131,7 +131,7 @@ fn a_whole_row_missing_from_an_outer_join_is_null() {
 fn sub_queries_see_a_missing_whole_row_as_null() {
     let db = pgarbor::Database::in_memory().unwrap();
     let mut s = crate::support::session(&db, "main");
-    crate::support::rows(&mut s, "CREATE TABLE t (x int)");
+    crate::support::execute(&mut s, "CREATE TABLE t (x int)");
     for sql in [
         "SELECT (SELECT t IS NULL) FROM (SELECT 1) a LEFT JOIN t ON false",
         "SELECT l.missing FROM (SELECT 1) a LEFT JOIN t ON false, LATERAL (SELECT t IS NULL AS missing) l",
