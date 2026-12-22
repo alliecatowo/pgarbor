@@ -188,19 +188,15 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
     Ok(())
 }
 
-/// PG `simple_quote_literal` with the E-string rule of this module: `'` doubled; a value with a
-/// backslash gets the `E` prefix and doubled backslashes.
+/// PG `simple_quote_literal` under `standard_conforming_strings = on`: only `'` is doubled; a
+/// backslash is an ordinary character and there is no `E` prefix.
 pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
-    if s.contains('\\') {
-        out.push('E');
-    }
     out.push('\'');
     for ch in s.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+        if ch == '\'' {
+            out.push(ch);
         }
+        out.push(ch);
     }
     out.push('\'');
 }
@@ -759,7 +755,7 @@ mod tests {
             assert_eq!(deparse_const(ctx, &Datum::Int4(-5), TypeId::INT4)?, "'-5'::integer");
             assert_eq!(deparse_const(ctx, &Datum::Text("abc".into()), TypeId::TEXT)?, "'abc'::text");
             assert_eq!(deparse_const(ctx, &Datum::Text("it's".into()), TypeId::TEXT)?, "'it''s'::text");
-            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "E'a\\\\b'::text");
+            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "'a\\b'::text");
             assert_eq!(deparse_const(ctx, &Datum::Null, TypeId::TEXT)?, "NULL::text");
             assert_eq!(deparse_const(ctx, &Datum::Bool(true), TypeId::BOOL)?, "true");
             Ok(())
