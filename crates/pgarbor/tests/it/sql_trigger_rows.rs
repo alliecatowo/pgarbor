@@ -276,3 +276,41 @@ fn referential_actions_run_as_a_nested_command_of_the_table_owner() {
         assert_eq!(err.context.as_deref(), Some(delete));
     }
 }
+
+#[test]
+fn copy_into_a_partitioned_table_fires_each_row_trigger_once() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE cp (id int4, v int4) PARTITION BY LIST (id)",
+        "CREATE TABLE cp1 PARTITION OF cp FOR VALUES IN (1)",
+        "CREATE TABLE cp2 PARTITION OF cp FOR VALUES IN (2)",
+    ] {
+        execute(&mut s, sql);
+    }
+    define(&mut s, "f", "BEGIN IF new.v < 0 THEN RETURN NULL; END IF; new.v = new.v + 1; RETURN new; END");
+    execute(&mut s, "CREATE TRIGGER x BEFORE INSERT ON cp FOR EACH ROW EXECUTE FUNCTION f()");
+    s.set_copy_channel(Some(Box::new(pgarbor::MemChannel {
+        input: Some(b"1\t5\n2\t-1\n2\t7\n".to_vec()),
+        output: Vec::new(),
+    })));
+    let out = s.simple_query("COPY cp FROM STDIN").expect("copy");
+    assert_eq!(out[0].result.tag(), "COPY 2");
+    assert_eq!(lines(&mut s, "cp"), ["(1,6)", "(2,8)"]);
+}
+
+#[test]
+fn redundant_update_suppression_keeps_columns_aligned_after_a_drop() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE su (a int4, junk int4, b text)",
+        "ALTER TABLE su DROP COLUMN junk",
+        "INSERT INTO su VALUES (1, 'x'), (2, 'y')",
+        "CREATE TRIGGER z BEFORE UPDATE ON su FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "UPDATE su SET b = 'x' RETURNING a").len(), 1);
+    assert_eq!(lines(&mut s, "su"), ["(1,x)", "(2,x)"]);
+}

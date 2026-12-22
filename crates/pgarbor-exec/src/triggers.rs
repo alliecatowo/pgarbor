@@ -138,8 +138,8 @@ fn suppress_redundant_updates(
     if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
         return Ok(None);
     }
-    // The row keeps its dropped-column slots: the caller addresses it by attribute number.
-    Ok(Some(new.to_vec()))
+    // Like every trigger result, the row has the live columns only.
+    Ok(Some(new_live))
 }
 
 /// NEW has no generated values while BEFORE triggers run.
