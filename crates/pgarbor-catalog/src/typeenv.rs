@@ -326,6 +326,9 @@ fn io_name(symbol: &str) -> Result<&'static str> {
     if symbol.is_empty() {
         return Ok("-");
     }
+    if let Some(name) = pgarbor_types::contrib::io_name(symbol) {
+        return Ok(name);
+    }
     pgarbor_types::catalog_data::builtin_proc_by_symbol(symbol)
         .map(|p| p.name)
         .ok_or_else(|| PgError::corruption(format!("catalog is corrupt: unknown type I/O function \"{symbol}\"")))

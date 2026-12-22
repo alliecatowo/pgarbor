@@ -12,6 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
+use crate::ddl::contrib;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -647,25 +648,77 @@ impl<'a> CatalogTxn<'a> {
 
     // ---------------------------------------------------------------- extensions
 
-    /// CREATE EXTENSION: `plpgsql` is installed; other names are unavailable (or contrib modules
-    /// PGArbor cannot load).
-    pub fn create_extension(&mut self, if_not_exists: bool, name: &str, schema: Option<&str>) -> Result<()> {
+    /// CREATE EXTENSION: `plpgsql` is installed, the bundled modules in [`contrib`] install
+    /// their objects, other names are unavailable (or contrib modules PGArbor does not have).
+    pub fn create_extension(
+        &mut self,
+        if_not_exists: bool,
+        name: &str,
+        schema: Option<&str>,
+        version: Option<&str>,
+        cascade: bool,
+    ) -> Result<()> {
         let env = self.env()?;
         if env.extension_oid(name).is_some() {
             if if_not_exists {
-                self.notice(PgError::notice(format!("extension \"{name}\" already exists, skipping")));
+                let msg = format!("extension \"{name}\" already exists, skipping");
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, msg).with_severity(Severity::Notice));
                 return Ok(());
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
         }
-        if let Some(s) = schema {
-            env.namespace_oid(s)?;
+        let Some(control) = contrib::control(name) else {
+            if let Some(s) = schema {
+                env.namespace_oid(s)?;
+            }
+            if CONTRIB_EXTENSIONS.contains(&name) {
+                return Err(PgError::unimplemented("CAT-EXT-05", format!("CREATE EXTENSION {name}")));
+            }
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
+                .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
+        };
+        if let Some(v) = version.filter(|v| *v != control.version) {
+            if control.other_versions.contains(&v) {
+                return Err(PgError::unimplemented("CAT-EXT-05", format!("version \"{v}\" of extension \"{name}\"")));
+            }
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("extension \"{name}\" has no installation script nor update path for version \"{v}\""),
+            ));
         }
-        if CONTRIB_EXTENSIONS.contains(&name) {
-            return Err(PgError::unimplemented("CAT-EXT-05", format!("CREATE EXTENSION {name}")));
+        self.require_extension_install(control)?;
+        let namespace = match schema {
+            Some(s) => env.namespace_oid(s)?,
+            None => env.creation_namespace_for(None, name)?,
+        };
+        let mut requires = Vec::new();
+        for dep in control.requires {
+            if self.env()?.extension_oid(dep).is_none() {
+                if !cascade {
+                    return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("required extension \"{dep}\" is not installed"))
+                        .with_hint("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
+                }
+                self.notice(PgError::notice(format!("installing required extension \"{dep}\"")));
+                // The VERSION clause is the requesting extension's alone; SCHEMA is shared.
+                self.create_extension(false, dep, schema, None, true)?;
+            }
+            if let Some(oid) = self.env()?.extension_oid(dep) {
+                requires.push(oid);
+            }
         }
-        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
-            .with_hint("The extension must first be installed on the system where PostgreSQL is running."))
+        let members = self.install_objects(control, namespace)?;
+        let oid = self.new_oid()?;
+        self.put_ext(ExtObject::Extension(Extension {
+            oid,
+            name: name.to_string(),
+            owner: self.current_user(),
+            namespace,
+            relocatable: control.relocatable,
+            version: control.version.to_string(),
+            members,
+            auto_dependents: Vec::new(),
+            requires,
+        }))
     }
 
     /// DROP EXTENSION.

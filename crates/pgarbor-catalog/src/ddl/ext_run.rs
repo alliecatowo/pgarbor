@@ -80,8 +80,8 @@ impl<'a> CatalogTxn<'a> {
             DropCollations { if_exists, names, cascade } => {
                 self.drop_named_ext(ObjClass::Collation, "collation", *if_exists, names, *cascade)
             }
-            CreateExtension { if_not_exists, name, schema, .. } => {
-                self.create_extension(*if_not_exists, name, schema.as_deref())
+            CreateExtension { if_not_exists, name, schema, version, cascade } => {
+                self.create_extension(*if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)
             }
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
