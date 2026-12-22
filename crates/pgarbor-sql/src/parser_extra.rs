@@ -1116,10 +1116,11 @@ fn ctas_execute(tokens: &[TokenWithSpan]) -> Option<usize> {
         Some(Token::Word(w)) => w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw),
         _ => false,
     };
-    if !word(0, "CREATE") {
+    let start = if word(0, "EXPLAIN") { (1..sig.len()).find(|&j| word(j, "CREATE"))? } else { 0 };
+    if !word(start, "CREATE") {
         return None;
     }
-    let mut i = 1;
+    let mut i = start + 1;
     while ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|w| word(i, w)) {
         i += 1;
     }
@@ -1154,7 +1155,20 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
     };
     let span = tokens[at].span;
     let placeholder = |token: Token| TokenWithSpan { token, span };
-    let mut create = tokens[..at].to_vec();
+    // `EXPLAIN [options]` in front of CREATE is parsed on its own, around a placeholder query.
+    let is_create = |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CREATE"));
+    let start = tokens[..at].iter().position(is_create).unwrap_or(0);
+    let explain = if tokens[..start].iter().any(|t| !matches!(t.token, Token::Whitespace(_))) {
+        let mut head = tokens[..start].to_vec();
+        head.push(placeholder(Token::make_keyword("SELECT")));
+        head.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
+        head.push(placeholder(Token::make_word("NULL", None)));
+        head.push(placeholder(Token::EOF));
+        Some(Box::new(crate::parser::parse_ast_tokens(&head, src)?))
+    } else {
+        None
+    };
+    let mut create = tokens[start..at].to_vec();
     create.push(placeholder(Token::make_keyword("SELECT")));
     create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
     create.push(placeholder(Token::make_word("NULL", None)));
@@ -1175,7 +1189,7 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
         cx.finish()?;
         Ok(statement)
     };
-    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?) })
+    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?), explain })
 }
 
 fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {

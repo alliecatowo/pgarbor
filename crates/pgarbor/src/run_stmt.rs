@@ -352,7 +352,15 @@ impl Session {
             _ => None,
         };
         // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
-        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
+        let ctas = match &mut statement {
+            BoundStatement::CreateTableAs(ctas) => Some(ctas),
+            BoundStatement::Explain(explain) => match explain.statement.as_mut() {
+                BoundStatement::CreateTableAs(ctas) => Some(ctas),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ctas) = ctas {
             if let Some(execute) = ctas.execute.take() {
                 let (exe, aliases) = *execute;
                 let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;

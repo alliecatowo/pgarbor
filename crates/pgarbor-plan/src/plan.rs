@@ -915,6 +915,9 @@ pub struct InsertSpec {
     /// the expression evaluated per row over no input (volatile functions such as `nextval` run once per
     /// row). Includes an entry for EVERY live attnum not in `columns` that is not a stored generated column.
     pub defaults: Vec<(i16, BoundExpr)>,
+    /// Domain checks of supplied columns that must run in attnum order with `defaults`: expression over
+    /// the row built so far (`InputRef(attnum-1)`), whose result replaces that column.
+    pub supplied_checks: Vec<(i16, BoundExpr)>,
     /// Stored generated columns: expression over the FULL NEW ROW (`InputRef(attnum-1)`), evaluated
     /// after defaults, in dependency (attnum) order.
     pub generated: Vec<(i16, BoundExpr)>,
