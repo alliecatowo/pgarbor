@@ -176,7 +176,10 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    let common = match select_common_type(env, &oids_in, context) {
+        Ok(common) => common,
+        Err(e) => return Err(common_type_error_at(e, env, &args, &oids_in, context)),
+    };
     let typmod = select_common_typmod(&types_in, common)?;
     verify_common_type(env, &oids_in, common, context)?;
     let target = TypeId::new(common, typmod);
@@ -193,6 +196,28 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
         }
     }
     Ok((out, target))
+}
+
+/// Attach the position to a 42804 common-type mismatch. PG's `select_common_type` walks the arguments
+/// in order and reports the first one that cannot join the candidate type, at that argument's location;
+/// the first prefix that fails names that argument. Other errors pass through unchanged.
+fn common_type_error_at(
+    mut err: PgError,
+    env: &dyn TypeEnv,
+    args: &[BoundArg],
+    oids: &[Oid],
+    context: &str,
+) -> PgError {
+    if err.sqlstate != SqlState::DATATYPE_MISMATCH {
+        return err;
+    }
+    for k in 1..oids.len() {
+        if select_common_type(env, &oids[..=k], context).is_err() {
+            err.position = args.get(k).and_then(|a| a.pos);
+            break;
+        }
+    }
+    err
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare
