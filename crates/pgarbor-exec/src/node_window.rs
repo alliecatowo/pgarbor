@@ -557,7 +557,14 @@ fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Resul
     for call in &spec.funcs {
         if call.is_agg {
             let vals = call_arg_values(ex, call, &part.rows)?;
-            cols.push(agg_column(ex, call, &vals, &frames)?);
+            if pgarbor_types::catalog_data::builtin_aggregate(call.func).is_some() {
+                cols.push(agg_column(ex, call, &vals, &frames)?);
+            } else {
+                let head_moves = !matches!(spec.frame.start, pgarbor_sql::ir::FrameBound::UnboundedPreceding);
+                cols.push(crate::node_agg::user_window_column(
+                    ex, call.func, &call.arg_types, call.result_type, head_moves, &vals, &frames,
+                )?);
+            }
         } else if is_pure_window_function(&call.name) {
             let mut col = Vec::with_capacity(n);
             for i in 0..n {
