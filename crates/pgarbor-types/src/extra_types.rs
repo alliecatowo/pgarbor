@@ -126,6 +126,8 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
         "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
         "txid_snapshot_in" => crate::txid_snapshot::input(s),
+        // PG `mcv.c`: a multivariate MCV list exists only in `pg_statistic_ext_data`.
+        "pg_mcv_list_in" => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
     }
@@ -1158,6 +1160,15 @@ mod tests {
 
             let e = err_of(pg_io::recv(ctx, ANYARRAY, &[]));
             assert_eq!(e.message, "cannot accept a value of type anyarray");
+        });
+    }
+
+    #[test]
+    fn pg_mcv_list_literal_input_is_rejected_like_pg() {
+        with_ctx(|ctx| {
+            let e = err_of(pg_io::input(ctx, TypeId::of(5017), "\\x00"));
+            assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
+            assert_eq!(e.message, "cannot accept a value of type pg_mcv_list");
         });
     }
 
