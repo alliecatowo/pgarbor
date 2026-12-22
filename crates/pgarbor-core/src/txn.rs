@@ -370,11 +370,11 @@ impl Txn {
         Ok(())
     }
 
-    /// Roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    /// Authenticated roles of the other sessions connected to database `oid` (who a forced drop would terminate).
     /// Closes the database to new sessions until this transaction ends, so the list stays complete.
     // CONTRACT
-    pub fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
-        self.close_database(oid).iter().map(|s| s.user.clone()).collect()
+    pub fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
+        self.close_database(oid).iter().map(|s| s.authenticated_role).collect()
     }
 
     fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {

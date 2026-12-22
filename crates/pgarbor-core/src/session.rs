@@ -168,6 +168,8 @@ pub struct SessionShared {
     pub database_oid: Oid,
     pub database_name: String,
     pub user: String,
+    /// `SessionRequest::authenticated_role`.
+    pub authenticated_role: Oid,
     /// `SessionRequest::internal`.
     pub internal: bool,
     pub application_name: Mutex<String>,
@@ -273,6 +275,7 @@ impl SessionRegistry {
             database_oid: req.database_oid,
             database_name: req.database_name.clone(),
             user: req.user.clone(),
+            authenticated_role: req.authenticated_role,
             internal: req.internal,
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),

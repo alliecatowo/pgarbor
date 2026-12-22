@@ -182,6 +182,7 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         database_oid: database.oid,
         database_name: database.name.clone(),
         user: opts.user.clone(),
+        authenticated_role: role.oid,
         application_name: opts.application_name.clone(),
         client_addr: opts.client_addr.clone(),
         client_port: opts.client_port,

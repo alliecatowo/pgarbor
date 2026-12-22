@@ -78,3 +78,21 @@ fn forced_drop_needs_the_right_to_terminate_every_session() {
     execute(&mut main, "DROP DATABASE owned WITH (FORCE)");
     assert_eq!(count(&mut main, "owned"), vec![vec![Datum::Int8(0)]]);
 }
+
+#[test]
+fn forced_drop_knows_a_superuser_session_after_its_role_is_renamed() {
+    let db = Database::in_memory().expect("database");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE ROLE admin SUPERUSER LOGIN");
+    execute(&mut main, "CREATE ROLE owner_role CREATEDB");
+    execute(&mut main, "GRANT pg_signal_backend TO owner_role");
+    execute(&mut main, "SET ROLE owner_role");
+    execute(&mut main, "CREATE DATABASE owned");
+    execute(&mut main, "RESET ROLE");
+    let opts = SessionOptions { user: "admin".into(), database: "owned".into(), ..SessionOptions::default() };
+    let mut other = db.connect(Some("main"), opts).expect("connect");
+    execute(&mut main, "ALTER ROLE admin RENAME TO renamed");
+    execute(&mut main, "SET ROLE owner_role");
+    assert_eq!(state(&mut main, "DROP DATABASE owned WITH (FORCE)"), "42501");
+    assert_eq!(rows(&mut other, "SELECT 1").len(), 1);
+}

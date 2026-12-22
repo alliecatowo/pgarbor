@@ -260,7 +260,7 @@ pub fn exec_drop_database(cx: &mut ExecContext, name: &str, if_exists: bool, for
     })?;
     if let Some(oid) = dropped {
         if force {
-            check_may_terminate(cx, &cx.txn.other_database_session_users(oid))?;
+            check_may_terminate(cx, &cx.txn.other_database_session_roles(oid))?;
         }
         cx.txn.drop_database(oid, name, force)?;
     }
@@ -268,14 +268,11 @@ pub fn exec_drop_database(cx: &mut ExecContext, name: &str, if_exists: bool, for
 }
 
 /// PG `TerminateOtherDBBackends`: forcing a drop needs the right to signal every backend it ends.
-fn check_may_terminate(cx: &ExecContext, users: &[String]) -> Result<()> {
+fn check_may_terminate(cx: &ExecContext, targets: &[Oid]) -> Result<()> {
     const PG_SIGNAL_BACKEND: Oid = 4200;
-    if users.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
-    // A role dropped since its session logged in holds no privileges and is not a superuser.
-    let targets: Vec<Oid> =
-        users.iter().map(|u| cx.se.env.snapshot().role_by_name(u).map_or(0, |r| r.oid)).collect();
     let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
     let me = cx.se.env.current_user();
     let denied = |detail: &str| {
@@ -285,7 +282,7 @@ fn check_may_terminate(cx: &ExecContext, users: &[String]) -> Result<()> {
         return denied("Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute.");
     }
     if !graph.has_privs_of_role(me, PG_SIGNAL_BACKEND)? {
-        for role in &targets {
+        for role in targets {
             if !graph.has_privs_of_role(me, *role)? {
                 return denied("Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process.");
             }

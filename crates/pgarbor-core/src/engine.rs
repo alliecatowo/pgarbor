@@ -539,6 +539,7 @@ mod tests {
             database_oid: DB,
             database_name: "postgres".into(),
             user: "postgres".into(),
+            authenticated_role: 10,
             application_name: String::new(),
             client_addr: None,
             client_port: None,
