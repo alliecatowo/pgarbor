@@ -275,6 +275,23 @@ fn a_delete_waits_until_the_rows_leaving_its_cascade_have_moved() {
 }
 
 #[test]
+fn a_delete_that_rewrites_a_waiting_row_stays_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(a int, b int, u int UNIQUE, PRIMARY KEY (a, b)); \
+        CREATE TABLE child(id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES t ON DELETE SET NULL); \
+        INSERT INTO t VALUES (1, 10, 1), (2, 20, 2); INSERT INTO child VALUES (1, 1, 10)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM t WHERE a = 2; INSERT INTO t VALUES (3, 10, 2); \
+        UPDATE child SET a = 3; DELETE FROM t WHERE a = 1");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!((report.inserted, report.updated, report.deleted), (1, 1, 2));
+    assert_eq!(rows(&mut main, "SELECT a, b FROM child"), vec![vec![Datum::Int4(3), Datum::Int4(10)]]);
+}
+
+#[test]
 fn oid_alias_values_keep_their_oid_when_the_parent_renames_the_object() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();

@@ -971,7 +971,7 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
 }
 
 /// Let some of the `held` deletes run, as the `pending` statements are stuck. First only those
-/// whose referential actions leave every row still to be updated in place: what they free can be
+/// whose referential actions leave every row still to be updated as it is: what they free can be
 /// enough for that row to move away before the other deletes run. Without such a delete, all of the
 /// held ones join `pending`.
 fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut Vec<Pending<'a>>) -> Result<()> {
@@ -982,19 +982,24 @@ fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut 
             rows.1.push(matching(&p.table.shape, change));
         }
     }
-    let waiting: Vec<(String, String)> = waiting.values()
-        .map(|(t, rows)| {
-            let count = format!("SELECT count(*)::text FROM ONLY {} WHERE {}", t.table.sql, any_of(rows));
-            (count, rows.len().to_string())
-        })
-        .collect();
+    // What the waiting rows hold now. A delete that changes any of it has removed or rewritten one.
+    let mut unmoved = Vec::new();
+    for (t, rows) in waiting.values() {
+        let read = format!(
+            "SELECT coalesce(string_agg(ROW(pgarbor_row.*)::text, ',' ORDER BY ROW(pgarbor_row.*)::text), '') \
+             FROM ONLY {} AS pgarbor_row WHERE {}",
+            t.table.sql, any_of(rows)
+        );
+        let held_values = scalar(target, &read)?;
+        unmoved.push((read, held_values));
+    }
     let before = held.len();
     let mut kept = Vec::new();
     for delete in std::mem::take(held) {
         target.simple_query("SAVEPOINT pgarbor_release")?;
         let mut safe = attempt(target, &delete.sql)?.is_ok();
-        for (count, rows) in &waiting {
-            safe = safe && scalar(target, count)? == *rows;
+        for (read, values) in &unmoved {
+            safe = safe && scalar(target, read)? == *values;
         }
         if !safe {
             target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_release")?;
