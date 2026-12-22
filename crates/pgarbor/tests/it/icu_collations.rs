@@ -392,3 +392,31 @@ fn a_hash_class_with_an_equality_of_its_own_is_refused() {
     assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"));
     execute(&mut s, "CREATE INDEX ON c USING hash (k as_citext)");
 }
+
+#[test]
+fn a_recursive_seed_takes_the_collation_of_an_outer_column() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE o(a text COLLATE ci); CREATE TABLE p(b text COLLATE ui); INSERT INTO o VALUES ('a')");
+    // The recursive term compares under the collation of the seed, from whichever level it reads.
+    for source in ["c", "(SELECT * FROM c) u"] {
+        let sql = format!(
+            "WITH RECURSIVE c(v, n) AS (SELECT a, 1 FROM o UNION ALL SELECT v, n + 1 FROM {source} WHERE v = 'A' AND n < 3)
+             SELECT count(*)::text FROM c"
+        );
+        assert_eq!(lines(&mut s, &sql), ["3"], "{sql}");
+    }
+    // The work table has the outer column's collation, which conflicts with the other one. The second
+    // query reads it through a WITH list of the recursive query itself.
+    let arm = "SELECT x, n + 1 FROM (SELECT v AS x, n FROM c WHERE n < 3 UNION SELECT b, 3 FROM p) u";
+    for sql in [
+        format!("SELECT (WITH RECURSIVE c(v, n) AS (SELECT o.a, 1 UNION ALL {arm}) SELECT count(*) FROM c) FROM o"),
+        format!("WITH RECURSIVE c(v, n) AS (WITH w AS (SELECT a FROM o) SELECT a, 1 FROM w UNION ALL {arm}) SELECT 1"),
+    ] {
+        let refused = s.simple_query(&sql);
+        assert!(refused.is_err_and(|e| e.sqlstate.code() == "42P21"), "{sql}");
+    }
+    let sql = "SELECT (WITH w(v) AS (SELECT o.a) SELECT COLLATION FOR (v) FROM w) FROM o";
+    assert_eq!(lines(&mut s, sql), ["ci"]);
+}
