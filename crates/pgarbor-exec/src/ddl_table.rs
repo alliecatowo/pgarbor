@@ -35,11 +35,16 @@
 //! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
+use pgarbor_catalog::ddl::ext_spec::StatisticsKey;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
-use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_catalog::model::stats::StatisticExt;
+use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
+use pgarbor_sql::binder::{BindContext, BindSession, Binder};
+use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
 
 use crate::after::check_no_pending_events;
@@ -100,10 +105,59 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         }
         Ok(())
     })?;
+    // After every sub-command, so that expressions see all the new types; before any row is read.
+    redefine_statistics(cx, table, &alter.commands)?;
     if !outcome.follow_ups.is_empty() {
         run_followups(cx, &outcome.follow_ups, Some(table), &rewrites)?;
     }
     Ok(ExecResult::command(alter_tag(alter.keyword)))
+}
+
+/// Rebind the extended statistics over the columns whose type `commands` changed. A definition that
+/// no longer binds fails the ALTER TABLE.
+fn redefine_statistics(cx: &mut ExecContext, table: Oid, commands: &[AlterTableCmd]) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let Some(rel) = snap.relation(table) else { return Ok(()) };
+    let attnums: Vec<i16> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AlterTableCmd::AlterColumnType { column, .. } => rel.column_by_name(column).map(|c| c.attnum),
+            _ => None,
+        })
+        .collect();
+    if attnums.is_empty() {
+        return Ok(());
+    }
+    let affected = |s: &&StatisticExt| {
+        attnums.iter().any(|a| {
+            let column = ObjectAddress::column(table, *a);
+            s.keys.contains(a) || s.exprs.iter().any(|e| e.depends_on.contains(&column))
+        })
+    };
+    let mut redefined = Vec::new();
+    for statistic in snap.statistics_of(table).filter(affected) {
+        let mut exprs = Vec::with_capacity(statistic.exprs.len());
+        for stored in &statistic.exprs {
+            let env = cx.se.stored_text_env();
+            let bctx = BindContext {
+                env: &env,
+                session: BindSession { database: cx.se.services.database_name() },
+                io_config: cx.se.io.clone(),
+                statement_timestamp: cx.se.statement_ts,
+                declared_params: Vec::new(),
+            };
+            let src = SourceMap::new(&stored.sql);
+            match rebind_statistics_expression(&mut Binder::new(&bctx, &src), table, stored)? {
+                StatisticsKey::Expr { expr, ty, .. } => exprs.push((expr, ty)),
+                _ => return Err(PgError::internal("statistics expression bound to a column")),
+            }
+        }
+        redefined.push((statistic.oid, exprs));
+    }
+    if redefined.is_empty() {
+        return Ok(());
+    }
+    run_ddl(cx, |ddl| redefined.into_iter().try_for_each(|(oid, exprs)| ddl.redefine_statistic(oid, exprs))).map(|_| ())
 }
 
 fn invalid_table_definition(msg: String) -> PgError {

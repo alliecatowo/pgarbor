@@ -182,3 +182,24 @@ fn skip_locked_drops_the_partitions_of_a_parent_it_cannot_look_at() {
     skipped(&mut maintainer, "VACUUM (SKIP_LOCKED) pp", "vacuum");
     assert_eq!(rows(&mut maintainer, tuples), vec![vec![Datum::Float4(2.0)]]);
 }
+
+#[test]
+fn column_type_changes_rebind_extended_statistics() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int)");
+    execute(&mut s, "CREATE STATISTICS mods ON (a % 2) FROM t");
+    execute(&mut s, "CREATE STATISTICS cols ON a, b FROM t");
+    let error = s.simple_query("ALTER TABLE t ALTER a TYPE text USING a::text").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "42883");
+    assert_eq!(error.message, "operator does not exist: text % integer");
+    let error = s.simple_query("ALTER TABLE t ALTER b TYPE xml USING NULL").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "0A000");
+    assert_eq!(
+        error.message,
+        "column \"b\" cannot be used in statistics because its type xml has no default btree operator class"
+    );
+    execute(&mut s, "ALTER TABLE t ALTER a TYPE bigint");
+    execute(&mut s, "INSERT INTO t VALUES (3000000000, 1), (3000000001, 2)");
+    execute(&mut s, "ANALYZE t");
+}

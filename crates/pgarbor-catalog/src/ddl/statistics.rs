@@ -230,12 +230,8 @@ impl CatalogTxn<'_> {
                         }
                     }
                     // A lone expression may have any type: only its own statistics are collected.
-                    if spec.keys.len() > 1 && !pgarbor_types::compare::is_orderable(&env, *ty)? {
-                        return Err(unsupported(format!(
-                            "expression cannot be used in multivariate statistics because its type {} has no \
-                             default btree operator class",
-                            format_type(&env, ty.oid, -1)?
-                        )));
+                    if spec.keys.len() > 1 {
+                        check_expression_type(&env, *ty)?;
                     }
                     exprs.push(expr.clone());
                 }
@@ -427,6 +423,33 @@ impl CatalogTxn<'_> {
         })
     }
 
+    /// A column under the object changed its type: check the definition as CREATE STATISTICS does
+    /// and store the expressions as they bind now, given with their types in definition order.
+    pub fn redefine_statistic(&mut self, statistic: Oid, exprs: Vec<(StoredExpr, TypeId)>) -> Result<()> {
+        let env = self.env()?;
+        let mut updated = self
+            .data()
+            .statistics_objects()
+            .find(|s| s.oid == statistic)
+            .cloned()
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for statistics object {statistic}")))?;
+        let rel = self
+            .data()
+            .relations
+            .get(&updated.relation)
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for relation {}", updated.relation)))?;
+        for attnum in &updated.keys {
+            checked_column(&env, rel.column(*attnum).ok_or_else(system_columns)?)?;
+        }
+        if updated.keys.len() + exprs.len() > 1 {
+            for (_, ty) in &exprs {
+                check_expression_type(&env, *ty)?;
+            }
+        }
+        updated.exprs = exprs.into_iter().map(|(e, _)| e).collect();
+        self.put_ext(ExtObject::Statistic(updated))
+    }
+
     /// The statistics object was dropped, or a column it covers changed its type.
     pub(crate) fn forget_statistic_data(&mut self, statistic: Oid) -> Result<()> {
         let table = self.data().statistics_objects().find(|s| s.oid == statistic).map(|s| s.relation);
@@ -447,6 +470,18 @@ fn virtual_columns() -> PgError {
 
 fn errors_invalid_definition(message: &str) -> PgError {
     PgError::new(SqlState::INVALID_OBJECT_DEFINITION, message)
+}
+
+/// An expression of a multivariate object needs a type with a default btree operator class.
+fn check_expression_type(env: &CatalogEnv, ty: TypeId) -> Result<()> {
+    if pgarbor_types::compare::is_orderable(env, ty)? {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "expression cannot be used in multivariate statistics because its type {} has no default btree operator \
+         class",
+        format_type(env, ty.oid, -1)?
+    )))
 }
 
 /// A plain column key: not virtual, and of a type with a default btree operator class.
