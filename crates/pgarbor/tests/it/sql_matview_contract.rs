@@ -194,3 +194,18 @@ fn refresh_finds_a_sequence_named_without_a_schema() {
         s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 }
+
+#[test]
+fn concurrent_refresh_tells_apart_values_that_print_alike() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "SET extra_float_digits = 0",
+        "CREATE TABLE src (x float8)",
+        "INSERT INTO src VALUES ('1.0000000000000002'), ('1.0000000000000004')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT x FROM src",
+        "CREATE UNIQUE INDEX ON mv (x)",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+    ]);
+    assert_eq!(one(&mut s, "SELECT x FROM mv").len(), 2);
+}

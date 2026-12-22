@@ -277,7 +277,7 @@ fn insert_query_rows(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
-    mut distinct: Option<HashSet<String>>,
+    mut distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
     let dropped = live_mask(td);
@@ -291,18 +291,18 @@ fn insert_query_rows(
             break;
         }
         for row in batch {
-            // The text output tells apart values that are equal but differ in image, as PG's `*=` does.
+            // The stored encoding tells apart values that are equal but differ in image, as PG's `*=` does.
             if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
-                let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
-                let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
-                if seen.contains(&text) {
+                if !seen.insert(pgarbor_types::tuple::encode_row(&row)?) {
+                    // Only the error shows the row, in its output form.
+                    let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
+                    let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
                     return Err(PgError::new(
                         SqlState::CARDINALITY_VIOLATION,
                         format!("new data for materialized view \"{}\" contains duplicate rows without any null columns", td.name),
                     )
                     .with_detail(format!("Row: {text}")));
                 }
-                seen.insert(text);
             }
             if distinct.is_some() {
                 staged.push(row);
