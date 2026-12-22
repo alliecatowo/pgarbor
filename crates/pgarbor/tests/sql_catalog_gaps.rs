@@ -43,3 +43,19 @@ fn default_acl_identity_builtin_rename_and_owned_sequences() {
         vec![vec![Datum::Int8(2)]]
     );
 }
+
+#[test]
+fn settings_naming_missing_objects_are_checked() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "SET default_table_access_method = 'nope'",
+        "SET default_tablespace = 'nope'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET default_table_access_method = 'nope' AS 'SELECT 1'",
+    ] {
+        assert_eq!(s.simple_query(sql).unwrap_err().sqlstate, pgarbor_common::SqlState::INVALID_PARAMETER_VALUE, "{sql}");
+    }
+    // Storing the value for later only raises a notice.
+    execute(&mut s, "CREATE ROLE r");
+    execute(&mut s, "ALTER ROLE r SET default_table_access_method = 'nope'");
+}

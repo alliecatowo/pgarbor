@@ -275,6 +275,12 @@ pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -
 pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Result<ExecResult> {
     let mut function = f.function.clone();
     function.config = routine_config(cx, Vec::new(), &f.config)?;
+    // PG applies the settings while it validates the body, so a missing object is an error then.
+    if cx.se.env.check_function_bodies() {
+        for (name, value) in function.config.iter().filter_map(|c| c.split_once('=')) {
+            cx.se.env.snapshot().check_setting_object(name, value)?;
+        }
+    }
     let mut made = 0;
     let result = ddl_command(cx, function_tag(&function.kind), |ddl| {
         made = ddl.create_function(&function, f.or_replace)?;
@@ -293,6 +299,10 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
 /// granted later, so a missing or forbidden one is a notice.
 fn notice_unusable_role(cx: &ExecContext, entry: &str) -> Result<()> {
     let Some((name, value)) = entry.split_once('=') else { return Ok(()) };
+    if let Some(missing) = cx.se.env.snapshot().missing_setting_object(name, value)? {
+        cx.notice(PgError::new(SqlState::UNDEFINED_OBJECT, missing).with_severity(Severity::Notice));
+        return Ok(());
+    }
     let session = name == "session_authorization";
     if !session && (name != "role" || value == "none") {
         return Ok(());

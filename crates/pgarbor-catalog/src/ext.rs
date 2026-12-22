@@ -451,6 +451,51 @@ impl CatalogSnapshot {
         out
     }
     /// User-defined access method by (already folded) name.
+    /// For a setting that names a catalog object (`default_table_access_method`,
+    /// `default_tablespace`): what to report when the object is missing (PG's check hooks). A
+    /// statement that only stores the value turns this into a notice.
+    pub fn missing_setting_object(&self, name: &str, value: &str) -> Result<Option<String>> {
+        if name.eq_ignore_ascii_case("default_tablespace") {
+            let exists = matches!(value, "" | "pg_default" | "pg_global");
+            return Ok((!exists).then(|| format!("tablespace \"{value}\" does not exist")));
+        }
+        if !name.eq_ignore_ascii_case("default_table_access_method") || value == "heap" {
+            return Ok(None);
+        }
+        if value.is_empty() {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid value for parameter \"default_table_access_method\": \"{value}\""),
+            )
+            .with_detail("\"default_table_access_method\" cannot be empty."));
+        }
+        let index = match self.user_access_method_by_name(value) {
+            Some(am) => am.index,
+            None if crate::builtin::ACCESS_METHODS.iter().any(|a| a.name == value) => true,
+            None => return Ok(Some(format!("table access method \"{value}\" does not exist"))),
+        };
+        if index {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("access method \"{value}\" is not of type TABLE"),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// [`Self::missing_setting_object`] as `SET` reports it.
+    pub fn check_setting_object(&self, name: &str, value: &str) -> Result<()> {
+        let Some(missing) = self.missing_setting_object(name, value)? else { return Ok(()) };
+        let mut detail: String = missing.chars().take(1).flat_map(char::to_uppercase).collect();
+        detail.extend(missing.chars().skip(1));
+        detail.push('.');
+        Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"{}\": \"{value}\"", name.to_ascii_lowercase()),
+        )
+        .with_detail(detail))
+    }
+
     pub fn user_access_method_by_name(&self, name: &str) -> Option<AccessMethod> {
         self.user_access_methods().into_iter().find(|a| a.name == name)
     }
