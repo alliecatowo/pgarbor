@@ -524,11 +524,14 @@ impl<'a> CatalogTxn<'a> {
         let force_view = matches!(relation.kind, RelKind::View | RelKind::MatView);
         let mut puts: Vec<CatalogObject> = Vec::new();
 
+        // The table's own expressions are re-deparsed whether or not they recorded the column as a
+        // dependency; the rewriter leaves text without the old name alone.
         for r in self.data.relations.values() {
+            let own = r.oid == rel;
             let mut def_edits: Vec<(usize, StoredExpr)> = Vec::new();
             for (i, c) in r.columns.iter().enumerate() {
                 if let Some(d) = &c.default {
-                    if let Some(n) = rewrite_if(&d.expr, false, &addr, &change, rewriter, &env)? {
+                    if let Some(n) = rewrite_if(&d.expr, own, &addr, &change, rewriter, &env)? {
                         def_edits.push((i, n));
                     }
                 }
@@ -540,15 +543,24 @@ impl<'a> CatalogTxn<'a> {
             let mut pk_edits: Vec<(usize, StoredExpr)> = Vec::new();
             if let Some(pk) = &r.partition_key {
                 for (i, e) in pk.exprs.iter().enumerate() {
-                    if let Some(n) = rewrite_if(e, false, &addr, &change, rewriter, &env)? {
+                    if let Some(n) = rewrite_if(e, own, &addr, &change, rewriter, &env)? {
                         pk_edits.push((i, n));
                     }
                 }
             }
-            if def_edits.is_empty() && view_edit.is_none() && pk_edits.is_empty() {
+            let mut policy_edits = r.policies.clone();
+            for p in &mut policy_edits {
+                for e in [&mut p.using, &mut p.with_check].into_iter().flatten() {
+                    if let Some(n) = rewrite_if(e, own, &addr, &change, rewriter, &env)? {
+                        *e = n;
+                    }
+                }
+            }
+            if def_edits.is_empty() && view_edit.is_none() && pk_edits.is_empty() && policy_edits == r.policies {
                 continue;
             }
             let mut nr = r.clone();
+            nr.policies = policy_edits;
             for (i, n) in def_edits {
                 if let Some(d) = nr.columns[i].default.as_mut() {
                     d.expr = n;
@@ -567,7 +579,7 @@ impl<'a> CatalogTxn<'a> {
 
         for c in self.data.constraints.values() {
             if let Some(chk) = &c.check {
-                if let Some(n) = rewrite_if(chk, false, &addr, &change, rewriter, &env)? {
+                if let Some(n) = rewrite_if(chk, c.table == rel, &addr, &change, rewriter, &env)? {
                     let mut nc = c.clone();
                     nc.check = Some(n);
                     puts.push(CatalogObject::Constraint(nc));
@@ -579,13 +591,13 @@ impl<'a> CatalogTxn<'a> {
             let mut key_edits: Vec<(usize, StoredExpr)> = Vec::new();
             for (i, k) in ix.keys.iter().enumerate() {
                 if let Some(e) = &k.expr {
-                    if let Some(n) = rewrite_if(e, false, &addr, &change, rewriter, &env)? {
+                    if let Some(n) = rewrite_if(e, ix.table == rel, &addr, &change, rewriter, &env)? {
                         key_edits.push((i, n));
                     }
                 }
             }
             let pred_edit = match &ix.predicate {
-                Some(p) => rewrite_if(p, false, &addr, &change, rewriter, &env)?,
+                Some(p) => rewrite_if(p, ix.table == rel, &addr, &change, rewriter, &env)?,
                 None => None,
             };
             if key_edits.is_empty() && pred_edit.is_none() {

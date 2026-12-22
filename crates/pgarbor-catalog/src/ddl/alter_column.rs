@@ -467,6 +467,14 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
+            for (i, p) in r.policies.iter().enumerate() {
+                if let Some(ne) = p.using.as_ref().map(&rw).transpose()?.flatten() {
+                    nr.get_or_insert_with(|| r.clone()).policies[i].using = Some(ne);
+                }
+                if let Some(ne) = p.with_check.as_ref().map(&rw).transpose()?.flatten() {
+                    nr.get_or_insert_with(|| r.clone()).policies[i].with_check = Some(ne);
+                }
+            }
             if let Some(n) = nr {
                 updated.push(CatalogObject::Relation(n));
             }

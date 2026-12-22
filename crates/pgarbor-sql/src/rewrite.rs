@@ -477,6 +477,10 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let new_sql = lx.render(&repl)?;
 
     let owner = owner_table(change, depends_on);
+    // A policy may hold sublinks, which only the query rules can follow.
+    if sig.iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
+        return rewrite_with_sublinks(sql, change, env, owner);
+    }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
     let ctx = BindContext {
@@ -495,6 +499,33 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let namer = TableColumns { names: post_names };
     let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
     deparse_expr(&dctx, &bound)
+}
+
+/// An expression with sublinks, renamed token by token as the target list of a query over its table
+/// (whose name is the implicit FROM item of the outer column references).
+fn rewrite_with_sublinks(sql: &str, change: &NameChange, env: &CatalogEnv, owner: Option<Oid>) -> Result<String> {
+    let Some(owner) = owner else {
+        return Err(PgError::unimplemented("SQL-45", "renaming an object used in a subquery of this expression"));
+    };
+    let table = match change {
+        NameChange::Relation { oid, old, .. } if *oid == owner => old.clone(),
+        _ => relation_name(env, owner)?,
+    };
+    const HEAD: &str = "SELECT ";
+    let query = format!("{HEAD}{sql} FROM {}", quote_identifier(&table)?);
+    let lx = lex(&query)?;
+    let sig = lx.significant();
+    let mut repl = lx.blank();
+    let scan = scan_from(&sig);
+    let regclass = |s: &str| regclass_value(s, change, env);
+    apply_common_rules(&sig, change, &regclass, &mut repl)?;
+    apply_view_rules(&sig, &scan, change, env, &mut repl)?;
+    let renamed = lx.render(&repl)?;
+    renamed
+        .strip_prefix(HEAD)
+        .and_then(|rest| rest.rsplit_once(" FROM "))
+        .map(|(expr, _)| expr.to_string())
+        .ok_or_else(|| PgError::internal("renamed expression lost its wrapper"))
 }
 
 /// Column scope for the owner table: (table name, (name, type) in attnum order, names for the

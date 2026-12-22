@@ -25,7 +25,6 @@ fn column_rename_rewrites_view_text() {
 }
 
 #[test]
-#[ignore = "bug: RENAME COLUMN leaves CHECK text stale; every later read or write of the table fails"]
 fn column_rename_rewrites_check_constraint() {
     let (_db, mut s) = renamed();
     execute(&mut s, "INSERT INTO t VALUES (1, 'x')");
@@ -33,4 +32,30 @@ fn column_rename_rewrites_check_constraint() {
         rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'b_set'"),
         [[Datum::Text("CHECK ((bb <> ''::text))".into())]]
     );
+}
+
+#[test]
+fn column_rename_rewrites_every_stored_expression() {
+    let (_db, mut s) = {
+        let db = Database::in_memory().expect("create");
+        let s = session(&db, "main");
+        (db, s)
+    };
+    execute(&mut s, "CREATE TABLE u(k text)");
+    execute(&mut s, "CREATE TABLE t(a int, g int GENERATED ALWAYS AS (a * 2) STORED, b text DEFAULT 'b', CHECK (a > 0))");
+    execute(&mut s, "CREATE INDEX t_expr ON t((a + 1)) WHERE a > 1");
+    execute(&mut s, "CREATE POLICY p ON t USING (a > 0 AND b IN (SELECT u.k FROM u)) WITH CHECK (a < 100)");
+    execute(&mut s, "ALTER TABLE t RENAME COLUMN a TO aa");
+    execute(&mut s, "INSERT INTO t(aa) VALUES (2)");
+    assert_eq!(rows(&mut s, "SELECT aa, g, b FROM t"), [[Datum::Int4(2), Datum::Int4(4), Datum::Text("b".into())]]);
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_indexdef('t_expr'::regclass)"),
+        [[Datum::Text("CREATE INDEX t_expr ON public.t USING btree (((aa + 1))) WHERE (aa > 1)".into())]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT with_check FROM pg_policies WHERE policyname = 'p'"),
+        [[Datum::Text("(aa < 100)".into())]]
+    );
+    let using = rows(&mut s, "SELECT qual FROM pg_policies WHERE policyname = 'p'");
+    assert!(matches!(&using[0][0], Datum::Text(q) if q.contains("(aa > 0)") && q.contains("u.k")), "{using:?}");
 }
