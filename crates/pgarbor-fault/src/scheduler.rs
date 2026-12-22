@@ -11,7 +11,7 @@
 //! 3. `Container::verify(&PrefixU64Roots::new(ROOT_PREFIX), VerifyLevel::Full)` has no Error
 //!    issues;
 //! 4. the recovered container accepts a new commit (put + commit) and reopens again cleanly.
-//! Any failure is a `ScenarioReport` with `passed() == false` and a `repro` line — never a panic.
+//!    Any failure is a `ScenarioReport` with `passed() == false` and a `repro` line — never a panic.
 use crate::model::{read_state, RefModel, Verdict};
 use crate::plan::{CrashMode, FaultPlan};
 use crate::rng::DetRng;

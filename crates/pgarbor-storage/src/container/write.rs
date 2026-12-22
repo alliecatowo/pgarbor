@@ -241,12 +241,11 @@ impl<'c> WriteTxn<'c> {
         drop(images);
 
         // Step 3: make the pages durable before the superblock can reference them.
-        if self.inner.syncing() {
-            if let Err(e) = self.pager.sync_data() {
+        if self.inner.syncing()
+            && let Err(e) = self.pager.sync_data() {
                 self.inner.poison(format!("fsync after page writes failed: {}", e.message));
                 return Err(e);
             }
-        }
 
         // Step 4: write the new superblock into the inactive slot.
         let new_slot = 1 - self.base_slot;
@@ -263,12 +262,11 @@ impl<'c> WriteTxn<'c> {
         }
 
         // Step 5: make the superblock durable.
-        if self.inner.syncing() {
-            if let Err(e) = self.pager.sync_data() {
+        if self.inner.syncing()
+            && let Err(e) = self.pager.sync_data() {
                 self.inner.poison(format!("fsync after superblock write failed: {}", e.message));
                 return Err(e);
             }
-        }
 
         // Step 6: publish.
         self.inner.publish(crate::container::handle::ContainerState {

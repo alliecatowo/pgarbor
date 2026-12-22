@@ -21,7 +21,7 @@
 //! 6. Open temp (`Container::open_with`, writable, `VerifyLevel::Roots`), `prune_to_branch(..)`.
 //! 7. If `opts.compact_after_reflink` → `c.compact(&BranchRootResolver, &CompactOptions::default())`.
 //! 8. Drop the container; `export::verify_and_publish(vfs, &temp, dest, opts, &new_rec)`.
-//! Any error after step 3 removes the temp best-effort.
+//!    Any error after step 3 removes the temp best-effort.
 //!
 //! The clone initially shares extents with the source; pages of other branches remain as
 //! unreachable garbage inside it (`DetachReport::garbage_pages`) until `pgarbor compact`.
