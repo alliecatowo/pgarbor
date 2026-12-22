@@ -45,8 +45,16 @@ fn in_wrapper(e: PgError, name: &str) -> PgError {
     e.with_context_line(format!("SQL function \"{name}\" statement 1"))
 }
 
-fn xpath_values(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
+fn xpath_values(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     evaluate(args, |doc, value| {
+        for message in &doc.namespace_warnings {
+            let mut warning = super::warning(message.clone());
+            // The two-argument form is an SQL function around the three-argument one.
+            if args.len() < 3 {
+                warning = in_wrapper(warning, "xpath");
+            }
+            ctx.session.notice(warning);
+        }
         Ok(Datum::Array(Box::new(Array::from_vec(oids::XML, results(doc, value)))))
     })
 }

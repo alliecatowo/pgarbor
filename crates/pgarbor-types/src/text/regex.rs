@@ -360,6 +360,8 @@ enum Node {
     Group(Box<Node>, usize),
     Repeat(Box<Node>, u32, Option<u32>, bool),
     Shortest(Box<Node>),
+    /// `{m,m}`: the same count as `{m}`, but the atom then prefers the longest match.
+    Longest(Box<Node>),
     Assert(AssertKind),
     Backref(usize),
     Look { ahead: bool, neg: bool, node: Box<Node> },
@@ -381,7 +383,6 @@ struct Parser {
     expanded: bool,
     nopen: usize,
     defined: Vec<bool>,
-    first_pref: Option<bool>,
     /// Groups the parser is inside of.
     depth: usize,
 }
@@ -757,23 +758,23 @@ impl Parser {
 
     fn apply_quant(&mut self, atom: Node) -> PResult<Node> {
         self.skip_ws();
-        // (min, max, lazy, has_preference, comma_form)
-        let q: (u32, Option<u32>, bool, bool, bool);
+        // (min, max, lazy, comma_form)
+        let q: (u32, Option<u32>, bool, bool);
         match (self.flavor, self.peek()) {
             (Flavor::Are, Some('*')) | (Flavor::Ere, Some('*')) | (Flavor::Bre, Some('*')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
-                q = (0, None, lazy, true, false);
+                q = (0, None, lazy, false);
             }
             (Flavor::Are, Some('+')) | (Flavor::Ere, Some('+')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
-                q = (1, None, lazy, true, false);
+                q = (1, None, lazy, false);
             }
             (Flavor::Are, Some('?')) | (Flavor::Ere, Some('?')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
-                q = (0, Some(1), lazy, true, false);
+                q = (0, Some(1), lazy, false);
             }
             (Flavor::Are, Some('{')) | (Flavor::Ere, Some('{')) => {
                 // '{' starts a bound only when a digit follows (possibly after whitespace).
@@ -783,7 +784,7 @@ impl Parser {
                 if self.peek().map_or(false, |d| d.is_ascii_digit()) {
                     let (m, n, comma) = self.parse_bound(false)?;
                     let lazy = self.lazy_suffix();
-                    q = (m, n, lazy, comma, comma);
+                    q = (m, n, lazy, comma);
                 } else {
                     self.i = save;
                     return Ok(atom);
@@ -792,24 +793,21 @@ impl Parser {
             (Flavor::Bre, Some('\\')) if self.peek_at(1) == Some('{') => {
                 self.i += 2;
                 let (m, n, comma) = self.parse_bound(true)?;
-                q = (m, n, false, comma, comma);
+                q = (m, n, false, comma);
             }
             _ => return Ok(atom),
         }
-        let (m, n, lazy, pref, comma) = q;
-        if pref && self.first_pref.is_none() {
-            self.first_pref = Some(!lazy);
-        }
+        let (m, n, lazy, comma) = q;
         if m == 0 && n == Some(0) {
             return Ok(Node::Empty);
         }
-        if m == 1 && n == Some(1) {
-            if comma && lazy {
-                return Ok(Node::Shortest(Box::new(atom)));
-            }
-            return Ok(atom);
-        }
-        Ok(Node::Repeat(Box::new(atom), m, n, !lazy))
+        let node = if m == 1 && n == Some(1) { atom } else { Node::Repeat(Box::new(atom), m, n, !lazy) };
+        // A comma form with equal bounds fixes the count and still states a preference.
+        Ok(match (comma && n == Some(m), lazy) {
+            (true, true) => Node::Shortest(Box::new(node)),
+            (true, false) => Node::Longest(Box::new(node)),
+            _ => node,
+        })
     }
 
     fn lexdigits(&mut self, base: u32, minlen: usize, maxlen: usize) -> PResult<u32> {
@@ -1146,6 +1144,25 @@ enum Inst {
     Match,
 }
 
+/// The match-length preference of a RE as PostgreSQL derives it (`Some(true)` is longest): that of
+/// its first part that has one, except that branches joined by `|` always prefer the longest.
+fn preference(n: &Node) -> Option<bool> {
+    match n {
+        Node::Alt(_) | Node::Longest(_) => Some(true),
+        Node::Shortest(_) => Some(false),
+        Node::Cat(v) => v.iter().find_map(preference),
+        Node::Group(x, _) => preference(x),
+        Node::Repeat(x, min, max, greedy) => {
+            if *max == Some(*min) {
+                preference(x)
+            } else {
+                Some(*greedy)
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 struct Program {
     insts: Vec<Inst>,
@@ -1180,7 +1197,7 @@ fn width(n: &Node) -> (usize, usize) {
             }
             (if lo == INF { 0 } else { lo }, hi)
         }
-        Node::Group(x, _) | Node::Shortest(x) => width(x),
+        Node::Group(x, _) | Node::Shortest(x) | Node::Longest(x) => width(x),
         Node::Repeat(x, m, mx, _) => {
             let (c, d) = width(x);
             let lo = c.saturating_mul(*m as usize);
@@ -1211,7 +1228,7 @@ fn has_choice(n: &Node) -> bool {
         Node::Alt(_) => true,
         Node::Repeat(x, m, mx, _) => *mx != Some(*m) || has_choice(x),
         Node::Cat(v) => v.iter().any(has_choice),
-        Node::Group(x, _) | Node::Shortest(x) => has_choice(x),
+        Node::Group(x, _) | Node::Shortest(x) | Node::Longest(x) => has_choice(x),
         _ => false,
     }
 }
@@ -1221,7 +1238,7 @@ fn first_info(n: &Node) -> (Option<char>, bool) {
         Node::Char(c) => (Some(*c), false),
         Node::Assert(AssertKind::Bol) => (None, true),
         Node::Cat(v) => v.first().map(first_info).unwrap_or((None, false)),
-        Node::Group(x, _) | Node::Shortest(x) => first_info(x),
+        Node::Group(x, _) | Node::Shortest(x) | Node::Longest(x) => first_info(x),
         Node::Repeat(x, m, _, _) if *m >= 1 => first_info(x),
         _ => (None, false),
     }
@@ -1243,7 +1260,7 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn emit(&mut self, n: &Node, lazy: bool) -> PResult<()> {
+    fn emit(&mut self, n: &Node, force: Option<bool>) -> PResult<()> {
         if self.insts.len() > MAX_INSTS {
             return Err(E_TOOBIG);
         }
@@ -1256,7 +1273,7 @@ impl Emitter {
             }
             Node::Cat(v) => {
                 for x in v {
-                    self.emit(x, lazy)?;
+                    self.emit(x, force)?;
                 }
             }
             Node::Alt(v) => {
@@ -1265,13 +1282,13 @@ impl Emitter {
                     if i + 1 < v.len() {
                         let split = self.insts.len();
                         self.insts.push(Inst::Split(split + 1, 0));
-                        self.emit(b, lazy)?;
+                        self.emit(b, force)?;
                         jumps.push(self.insts.len());
                         self.insts.push(Inst::Jmp(0));
                         let next = self.insts.len();
                         self.insts[split] = Inst::Split(split + 1, next);
                     } else {
-                        self.emit(b, lazy)?;
+                        self.emit(b, force)?;
                     }
                 }
                 let end = self.insts.len();
@@ -1281,23 +1298,24 @@ impl Emitter {
             }
             Node::Group(x, k) => {
                 self.insts.push(Inst::Save(2 * k));
-                self.emit(x, lazy)?;
+                self.emit(x, force)?;
                 self.insts.push(Inst::Save(2 * k + 1));
             }
-            Node::Shortest(x) => self.emit(x, true)?,
+            Node::Shortest(x) => self.emit(x, Some(false))?,
+            Node::Longest(x) => self.emit(x, Some(true))?,
             Node::Assert(k) => self.insts.push(Inst::Assert(*k)),
             Node::Backref(k) => self.insts.push(Inst::Backref(*k)),
             Node::Look { ahead, neg, node } => {
                 let (minw, maxw) = width(node);
                 let idx = self.insts.len();
                 self.insts.push(Inst::Look { ahead: *ahead, neg: *neg, minw, maxw, end: 0 });
-                self.emit(node, lazy)?;
+                self.emit(node, force)?;
                 self.insts.push(Inst::LookEnd);
                 let end = self.insts.len();
                 self.insts[idx] = Inst::Look { ahead: *ahead, neg: *neg, minw, maxw, end };
             }
             Node::Repeat(x, min, max, greedy) => {
-                let greedy = *greedy && !lazy;
+                let greedy = force.unwrap_or(*greedy);
                 if let Some(one) = as_single(x) {
                     let mx = max.unwrap_or(u32::MAX);
                     self.insts.push(Inst::Rep { one, min: *min, max: mx, greedy });
@@ -1307,7 +1325,7 @@ impl Emitter {
                     return Ok(());
                 }
                 for _ in 0..*min {
-                    self.emit(x, lazy)?;
+                    self.emit(x, force)?;
                 }
                 match max {
                     None => {
@@ -1316,7 +1334,7 @@ impl Emitter {
                         let l = self.insts.len();
                         self.insts.push(Inst::Split(0, 0));
                         self.insts.push(Inst::Mark(slot));
-                        self.emit(x, lazy)?;
+                        self.emit(x, force)?;
                         let ec = self.insts.len();
                         self.insts.push(Inst::EmptyCheck { slot, exit: 0 });
                         self.insts.push(Inst::Jmp(l));
@@ -1330,7 +1348,7 @@ impl Emitter {
                         for _ in 0..extra {
                             let sp = self.insts.len();
                             self.insts.push(Inst::Split(0, 0));
-                            self.emit(x, lazy)?;
+                            self.emit(x, force)?;
                             splits.push(sp);
                         }
                         let end = self.insts.len();
@@ -1421,7 +1439,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
             }
         }
     }
-    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], first_pref: None, depth: 0 };
+    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0 };
     let node = p.parse_alt(false, false)?;
     if !p.eof() {
         // Only reachable through an unmatched close in BRE/ARE contexts already reported above.
@@ -1429,12 +1447,12 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
     }
     let ngroups = p.nopen;
     let mut em = Emitter { insts: Vec::new(), ngroups, nregs: 0 };
-    em.emit(&node, false)?;
+    em.emit(&node, None)?;
     em.insts.push(Inst::Match);
     let (fc, anch) = first_info(&node);
     let first_char = if icase { None } else { fc };
     let anchored = anch && !nlanch;
-    let longest = p.first_pref != Some(false) && has_choice(&node);
+    let longest = preference(&node) != Some(false) && has_choice(&node);
     Ok(Program {
         insts: em.insts,
         nslots: 2 * (ngroups + 1) + em.nregs,

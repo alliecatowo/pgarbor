@@ -1,5 +1,6 @@
 //! `ts_headline`: the excerpt of a document that shows the query matches.
-use super::build::{lexize_token, oversized};
+use crate::tslex;
+use super::build::{analyzer, oversized};
 use super::config::ConfigDef;
 use super::matching::{evaluate, phrase, Matches, Source, Tri};
 use super::parser as p;
@@ -146,6 +147,8 @@ fn document<'a>(
 ) -> TsResult<Vec<Word<'a>>> {
     let mut out: Vec<Word> = Vec::new();
     let mut position = 0i32;
+    let analyzer = analyzer(ctx, config)?;
+    let (mut mapped, mut places) = (Vec::new(), Vec::new());
     for token in p::parse(text) {
         if oversized(ctx, token.text) {
             continue;
@@ -161,33 +164,56 @@ fn document<'a>(
             replace: false,
             skip: false,
         };
+        if analyzer.maps(token.kind) {
+            mapped.push(tslex::Token { kind: token.kind, text: token.text });
+            places.push(out.len());
+        }
         out.push(word);
-        let Some((_, lexemes)) = lexize_token(ctx, config, token.kind, token.text)? else { continue };
+    }
+    // Which entry of `out` each lexeme group marks: every token its dictionary consumed.
+    let mut marks = Vec::new();
+    let mut index = 0;
+    while index < mapped.len() {
+        let (used, found) = analyzer.lexize_at(&mapped[index..]);
+        let consumed = &places[index..index + used];
+        index += used;
+        let Some(lexemes) = found else { continue };
         position = position.saturating_add(1);
-        let base = out.len() - 1;
-        for lexeme in lexemes {
-            for (i, operand) in operands.iter().enumerate() {
-                let found = if operand.prefix {
-                    lexeme.starts_with(&operand.word)
-                } else {
-                    lexeme == operand.word
-                };
-                if !found {
-                    continue;
-                }
-                if out[base].item.is_some() {
-                    let mut copy = out[base].clone();
-                    copy.item = Some(i);
-                    copy.repeated = true;
-                    out.push(copy);
-                } else {
-                    out[base].item = Some(i);
-                    out[base].position = position;
+        for &place in consumed {
+            for lexeme in &lexemes {
+                for (i, operand) in operands.iter().enumerate() {
+                    let found = if operand.prefix {
+                        lexeme.text.starts_with(&operand.word)
+                    } else {
+                        lexeme.text == operand.word
+                    };
+                    if found {
+                        marks.push((place, i, position));
+                    }
                 }
             }
         }
     }
-    Ok(out)
+    // A token matching several operands is repeated once per operand, right after itself.
+    let mut marked: Vec<Word> = Vec::with_capacity(out.len() + marks.len());
+    let mut marks = marks.into_iter().peekable();
+    for (place, mut word) in out.into_iter().enumerate() {
+        let mut copies = Vec::new();
+        while let Some((_, i, at)) = marks.next_if(|m| m.0 == place) {
+            if word.item.is_some() {
+                let mut copy = word.clone();
+                copy.item = Some(i);
+                copy.repeated = true;
+                copies.push(copy);
+            } else {
+                word.item = Some(i);
+                word.position = at;
+            }
+        }
+        marked.push(word);
+        marked.append(&mut copies);
+    }
+    Ok(marked)
 }
 
 struct Span<'w, 'a, 'q> {
