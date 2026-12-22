@@ -44,12 +44,12 @@ def test_async_is_blocked_before_process_launch(tmp_path, monkeypatch):
 def test_async_runs_over_the_wire_when_a_server_is_available(tmp_path, monkeypatch):
     case, _, out = fixture(tmp_path, monkeypatch); case.steps[0].is_async = True
     ran = []
-    def over_wire(case, server, expected_root, out_dir, reruns):
-        ran.append(server)
+    def over_wire(case, server, expected_root, out_dir, reruns, timeout):
+        ran.append((server, timeout))
         return CaseResult(case.id, case.family, embedded.Outcome.MISMATCH)
     monkeypatch.setattr(embedded, "run_over_wire", over_wire)
     result = embedded.run_case(case, Path("binary"), tmp_path, out, 1, server="live")
-    assert ran == ["live"] and result["outcome"] == "MISMATCH"
+    assert ran == [("live", 1)] and result["outcome"] == "MISMATCH"
     assert result["executed"] and result["transport"] == "server"
 
 
@@ -474,3 +474,43 @@ def test_cli_mixed_ledger_keeps_executed_failures_and_offsetting_changes_visible
     assert "Delta (7/7 cases in both): outcome totals unchanged, 2 case(s) changed outcome" in stdout
     assert "Regressions (PASS to non-PASS): 1 (smoke.regressed)" in stdout
     assert "First executed non-PASS SQL cases: smoke.regressed\n" in stdout
+
+
+def test_embedded_campaign_does_not_start_unused_server(campaign, monkeypatch):
+    _, observed, out, args = campaign
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    server = binary.parent.parent / "pgarbor"
+    server.touch()
+    observed["endpoint"] = "target"
+    respond(monkeypatch, {"transcript": observed})
+    monkeypatch.setattr(embedded, "PgarborTarget", lambda *a, **kw: pytest.fail("unexpected wire server"))
+    assert embedded.main(args) == 0
+
+
+def test_bad_server_only_fails_wire_cases(campaign, monkeypatch):
+    from copy import deepcopy
+
+    case, observed, out, args = campaign
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    server = binary.parent.parent / "pgarbor"
+    server.touch()
+    server.chmod(0o600)
+    wire_case = deepcopy(case)
+    wire_case.id = "smoke.wire"
+    wire_case.steps[0].is_async = True
+    monkeypatch.setattr(embedded, "load_corpus", lambda *_: SimpleNamespace(cases=[case, wire_case], invalid=[]))
+    observed["endpoint"] = "target"
+    respond(monkeypatch, {"transcript": observed})
+
+    assert embedded.main(args) == 1
+    results = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+    assert results[0]["outcome"] == "PASS"
+    assert results[1]["outcome"] == "HARNESS_ERROR"
+    assert results[1]["reason"] == "server_start_failed"
+    assert results[1]["transport"] == "server"

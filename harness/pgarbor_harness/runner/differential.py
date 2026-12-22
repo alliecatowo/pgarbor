@@ -105,7 +105,7 @@ def _append_result(out_dir: Path, result: CaseResult) -> None:
 
 
 def _execute(case: Case, target: Target, expected_root: Path, out_dir: Path,
-             live_reference: Optional[ReferenceIdentity], reruns: int) -> CaseResult:
+             live_reference: Optional[ReferenceIdentity], reruns: int, timeout: Optional[float]) -> CaseResult:
     """Steps 1-7. Any exception raised here is converted to HARNESS_ERROR by run_case."""
     # Step 1: quarantine.
     if case.quarantine is not None:
@@ -132,14 +132,16 @@ def _execute(case: Case, target: Target, expected_root: Path, out_dir: Path,
         return _result(case, Outcome.BLOCKED, "capability:" + missing[0])
 
     # Steps 4-5: execute once, compare, classify.
-    observed = case_executor.execute_case(case, target, "target", attempt=1)
+    budgets = {} if timeout is None else {"step_timeout_s": min(config.STEP_TIMEOUT_S, timeout),
+                                         "case_timeout_s": timeout}
+    observed = case_executor.execute_case(case, target, "target", attempt=1, **budgets)
     diffs = typed_mod.compare_transcripts(case, expected.transcript, observed)
     result = classify_mod.classify(case, expected.transcript, observed, diffs)
 
     # Step 6: rerun policy for non-terminal outcomes.
     attempts = 1
     if result.outcome not in _NO_RERUN and reruns > 0:
-        rerun = case_executor.execute_case(case, target, "target", attempt=2)
+        rerun = case_executor.execute_case(case, target, "target", attempt=2, **budgets)
         attempts = 2
         if _zeroed_json(observed) != _zeroed_json(rerun):
             result = dataclasses.replace(result, outcome=Outcome.FLAKY,
@@ -153,13 +155,14 @@ def _execute(case: Case, target: Target, expected_root: Path, out_dir: Path,
 
 
 def run_case(case: Case, target: Target, expected_root: Path, out_dir: Path,
-             live_reference: Optional[ReferenceIdentity] = None, reruns: int = 1) -> CaseResult:
+             live_reference: Optional[ReferenceIdentity] = None, reruns: int = 1,
+             *, timeout: Optional[float] = None) -> CaseResult:
     """Steps 1-7 for one case."""
     expected_root = Path(expected_root)
     out_dir = Path(out_dir)
     started = time.monotonic()
     try:
-        result = _execute(case, target, expected_root, out_dir, live_reference, reruns)
+        result = _execute(case, target, expected_root, out_dir, live_reference, reruns, timeout)
     except Exception as exc:  # one broken case must not stop the run
         result = _harness_error(case, exc)
     result = dataclasses.replace(result, duration_ms=int((time.monotonic() - started) * 1000))

@@ -72,10 +72,14 @@ class _Run:
         self.stale: set[str] = set()   # sessions to reconnect lazily
         self.stopped = False
 
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
     def get(self, name: str) -> Any:
         s = self.sessions.get(name)
+        timeout = min(self.step_timeout_s, self.remaining())
         if s is None:
-            s = session_mod.Session(self.env.endpoint, name, self.step_timeout_s)
+            s = session_mod.Session(self.env.endpoint, name, timeout)
             self.sessions[name] = s
         if name not in self.connected:
             s.connect()
@@ -84,6 +88,7 @@ class _Run:
         elif name in self.stale:
             s.reconnect()
             self.stale.discard(name)
+        s.step_timeout_s = min(self.step_timeout_s, self.remaining())
         return s
 
     def close_all(self) -> None:
@@ -166,6 +171,9 @@ def _run_setup(run: _Run, transcript: Transcript) -> None:
             run.stopped = True   # no point running steps without a completed setup
     except Exception as e:  # noqa: BLE001
         obs.harness_error = f"{type(e).__name__}: {e}"
+        run.stopped = True
+    if not run.stopped and time.monotonic() > run.deadline:
+        obs.timed_out = True
         run.stopped = True
     obs.elapsed_ms = int((time.monotonic() - t0) * 1000)
     # setup must hold no locks/snapshots
@@ -276,7 +284,7 @@ def _dispatch_sync(sess: Any, step: Step) -> StepOutput:
 def _do_async(run: _Run, step: Step, obs: StepObservation) -> None:
     sess = run.get(step.session)
     sess.start(step.kind, step.payload)
-    done = sess.poll_done(config.BLOCK_SETTLE_S)
+    done = sess.poll_done(min(config.BLOCK_SETTLE_S, run.remaining()))
     obs.results = []
     obs.txn_status = "A"
     obs.blocked_observed = not done
