@@ -195,7 +195,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())
         .then_some("rule"),
-        ObjClass::Trigger => None,
+        ObjClass::Trigger => snap.data().triggers.get(&addr.oid).map(|_| "trigger"),
         ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };

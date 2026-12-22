@@ -879,6 +879,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::Trigger => {
+            let Some(t) = snap.data().triggers.get(&addr.oid) else { return Ok(None) };
+            let Some((ns, table, _)) = snap.class_identity(t.relation) else { return Ok(None) };
+            let schema = nsname(env, ns);
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("{} on {}", qi(&t.name)?, qual(&schema, table)?),
+                names: vec![schema, table.to_string(), t.name.clone()],
+                args: Vec::new(),
+            }))
+        }
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator
@@ -886,7 +898,6 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         | ObjClass::Language
         | ObjClass::AccessMethod
         | ObjClass::Extension
-        | ObjClass::Trigger
         | ObjClass::Tablespace
         | ObjClass::OpClass
         | ObjClass::OpFamily

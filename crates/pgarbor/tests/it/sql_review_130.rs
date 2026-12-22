@@ -1,9 +1,8 @@
 //! Catalog guards: composite attribute changes, per-branch rights, multirange schemas and
 //! REASSIGN OWNED.
-mod support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use crate::support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
     let error = s.simple_query(sql).expect_err(sql);
@@ -29,7 +28,7 @@ fn stored_definitions_keep_the_fields_they_select() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TYPE pt AS (x int, y int)");
-    execute(&mut s, "CREATE FUNCTION f(p pt) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (p).x; END");
+    execute(&mut s, "CREATE VIEW v AS SELECT ((row(1,2)::pt).x) AS x");
     execute(&mut s, "CREATE TABLE t (k int DEFAULT ((row(1,2)::pt).y))");
     for attribute in ["x", "y"] {
         fails(
