@@ -151,6 +151,10 @@ impl ExprCtx {
     pub const fn index_expr() -> ExprCtx {
         ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::IndexExpression) }
     }
+    /// Expression of CREATE STATISTICS.
+    pub const fn statistics_expr() -> ExprCtx {
+        ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::StatisticsExpression) }
+    }
     /// `GENERATED ALWAYS AS (expr) STORED`.
     pub const fn generated() -> ExprCtx {
         ExprCtx { sublinks_ok: false, ..ExprCtx::base(ExprClause::GeneratedColumn) }
@@ -200,6 +204,10 @@ pub struct Binder<'a> {
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
+    /// Binding a definition that is stored as text (a SQL-standard routine body): views stay range entries
+    /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
+    /// lookup) is left out, so the definition prints as it was written.
+    pub storing_definition: bool,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
@@ -237,6 +245,7 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             expanding_views: Vec::new(),
+            storing_definition: false,
             deps: Vec::new(),
             scratch: HashMap::new(),
             identity_groups: VecDeque::new(),

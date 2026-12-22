@@ -1,6 +1,6 @@
 //! `pgarbor_create_branch()` and friends: administering branches from plain SQL.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, OpenOptions, Session};
 use pgarbor_types::Datum;
