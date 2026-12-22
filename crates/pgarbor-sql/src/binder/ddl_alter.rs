@@ -361,7 +361,8 @@ fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::CompositeType => "composite types",
         RelKind::ForeignTable => "foreign tables",

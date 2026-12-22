@@ -455,7 +455,8 @@ fn index_of(env: &CatalogEnv, index: Oid) -> Result<Index> {
 fn relkind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table | RelKind::PartitionedTable => "tables",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
