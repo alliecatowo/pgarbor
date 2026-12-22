@@ -170,6 +170,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::Transform => "transform",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -425,6 +426,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Collation
             | ObjClass::Extension
             | ObjClass::Language
+            | ObjClass::EventTrigger
             | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
                 None => builtin_or_missing_owner(oid, class_word(addr.class)),
@@ -489,6 +491,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Collation
             | ObjClass::Extension
             | ObjClass::Language
+            | ObjClass::EventTrigger
             | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
                 None => (class_word(addr.class), oid.to_string()),

@@ -293,6 +293,7 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_collation" => class_oid::PG_COLLATION,
         "pg_constraint" => class_oid::PG_CONSTRAINT,
         "pg_conversion" => ObjClass::Conversion.classid(),
+        "pg_event_trigger" => ObjClass::EventTrigger.classid(),
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
@@ -657,6 +658,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::Transform => "transform",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -720,6 +722,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 name: Some(info.name.to_string()),
                 identity: ident.clone(),
                 names: vec![ident],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::EventTrigger => {
+            let Some(name) = snap.event_triggers().find(|t| t.oid == addr.oid).map(|t| t.name.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(Ident {
+                schema: None,
+                name: Some(name.clone()),
+                identity: quote_identifier(&name)?,
+                names: vec![name],
                 args: Vec::new(),
             }))
         }

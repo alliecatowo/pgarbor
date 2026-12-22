@@ -103,7 +103,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             .iter()
             .find(|a| a.oid == addr.oid)
             .map(|a| format!("access method {}", a.name))),
-        ObjClass::Extension | ObjClass::TsConfig | ObjClass::Language | ObjClass::Transform => {
+        ObjClass::Extension | ObjClass::TsConfig | ObjClass::Language | ObjClass::Transform | ObjClass::EventTrigger => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
         }
         ObjClass::Rewrite => {
@@ -176,7 +176,8 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::AmProc
         | ObjClass::Conversion
         | ObjClass::Language
-        | ObjClass::Transform => crate::ext::type_description_ext(env, addr).flatten(),
+        | ObjClass::Transform
+        | ObjClass::EventTrigger => crate::ext::type_description_ext(env, addr).flatten(),
         ObjClass::AccessMethod => builtin::ACCESS_METHODS.iter().find(|a| a.oid == addr.oid).map(|_| "access method"),
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())

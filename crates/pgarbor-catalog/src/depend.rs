@@ -231,6 +231,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Extension(e) => (ObjClass::Extension, e.oid, e.owner, None),
             ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) => continue,
         };
@@ -579,6 +580,10 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             if c.func != 0 {
                 push(out, me, proc(c.func), DepType::Normal);
             }
+        }
+        ExtObject::EventTrigger(t) => {
+            let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
+            push(out, me, proc(t.func), DepType::Normal);
         }
         ExtObject::Conversion(c) => {
             let me = ObjectAddress::new(ObjClass::Conversion, c.oid);

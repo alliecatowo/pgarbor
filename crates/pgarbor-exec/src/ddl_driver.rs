@@ -57,6 +57,9 @@ pub fn run_ddl<T>(
         (value, res)
     };
     cx.set_catalog_snapshot(res.snapshot.clone());
+    if !res.outcome.dropped.is_empty() {
+        crate::event_trigger::note_drop();
+    }
     for n in &res.outcome.notices {
         cx.notice(n.clone());
     }

@@ -189,6 +189,7 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
         ObjectRef::OpFamily { name, method } => ExtObjRef::OpFamily { name: qname(b, name)?, method: b.ident(method) },
         ObjectRef::Cast { source, target } => ExtObjRef::Cast { source: tn(b, source)?, target: tn(b, target)? },
         ObjectRef::Conversion(n) => ExtObjRef::Conversion(qname(b, n)?),
+        ObjectRef::EventTrigger(n) => ExtObjRef::EventTrigger(b.ident(n)),
         ObjectRef::Collation(n) => ExtObjRef::Collation(qname(b, n)?),
         ObjectRef::Extension(n) => ExtObjRef::Extension(b.ident(n)),
         _ => return Ok(None),
@@ -382,6 +383,21 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 CastMethodAst::Inout => (None, true),
             };
             Ok(ext(ExtDdl::CreateCast { source, target, func, inout, context: *context }))
+        }
+        ExtStmt::CreateEventTrigger { name, event, filters, function } => {
+            let filters = filters.iter().map(|(v, vals)| (b.ident(v), vals.clone())).collect();
+            Ok(ext(ExtDdl::CreateEventTrigger { name: b.ident(name), event: b.ident(event), filters, function: qname(b, function)? }))
+        }
+        ExtStmt::AlterEventTrigger { name, enabled, action } => {
+            let action = match action {
+                Some(a) => Some(alter_ext(b, a)?),
+                None => None,
+            };
+            Ok(ext(ExtDdl::AlterEventTrigger { name: b.ident(name), enabled: *enabled, action }))
+        }
+        ExtStmt::DropEventTrigger { if_exists, names, cascade } => {
+            let names = names.iter().map(|n| b.ident(n)).collect();
+            Ok(ext(ExtDdl::DropEventTriggers { if_exists: *if_exists, names, cascade: *cascade }))
         }
         ExtStmt::DropCast { if_exists, source, target, cascade } => {
             let source = tn(b, source)?;
