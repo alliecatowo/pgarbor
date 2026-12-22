@@ -41,6 +41,11 @@ pub fn from_rowid(rowid: u64) -> Result<Datum> {
 }
 
 /// The storage row id behind a `ctid` made by [`from_rowid`].
+pub fn rowid_text(rowid: u64) -> Result<String> {
+    let (block, offset) = unpack(&from_rowid(rowid)?)?;
+    Ok(format!("({block},{offset})"))
+}
+
 pub fn to_rowid(d: &Datum) -> Result<u64> {
     let (block, offset) = unpack(d)?;
     let offset = u64::from(offset);

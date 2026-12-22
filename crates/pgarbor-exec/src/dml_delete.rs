@@ -58,7 +58,9 @@ pub fn delete_one(
 
     let change = if policy.merge { "updated or deleted" } else { "deleted" };
     check_before_delete(ex, td, rowid, change)?;
-    let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
+    let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+        .map_err(|e| rowstore::wait_context(e, td, rowid, "deleting"))?
+    {
         // Deleted by a concurrent committed transaction (or by this one): nothing to delete.
         RowLock::Gone => return Ok(None),
         // Cannot happen with WaitPolicy::Block; report it as the PG lock error rather than guessing.

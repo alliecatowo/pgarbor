@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::ops::Bound;
 
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::tuple;
@@ -237,6 +237,20 @@ pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, p
                 Ok(RowLock::Current(row))
             }
         }
+    }
+}
+
+/// The CONTEXT PG gives an error raised while waiting for another transaction's row lock
+/// (`XactLockTableWaitErrorCb`): deadlock, lock timeout or cancellation. `action` is the operation
+/// that was waiting (`updating`, `deleting`).
+pub fn wait_context(e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgError {
+    let waiting = [SqlState::DEADLOCK_DETECTED, SqlState::LOCK_NOT_AVAILABLE, SqlState::QUERY_CANCELED];
+    if !waiting.contains(&e.sqlstate) {
+        return e;
+    }
+    match pgarbor_types::tid::rowid_text(rowid) {
+        Ok(tid) => e.with_context_line(format!("while {action} tuple {tid} in relation \"{}\"", td.name)),
+        Err(_) => e,
     }
 }
 
