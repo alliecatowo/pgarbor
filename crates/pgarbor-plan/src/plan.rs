@@ -805,6 +805,8 @@ pub enum JoinType {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct NestedLoopNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub outer: PlanNode,
     pub inner: PlanNode,
@@ -821,6 +823,8 @@ pub struct NestedLoopNode {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct HashJoinNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub outer: PlanNode,
     pub inner: PlanNode,
@@ -846,6 +850,8 @@ pub struct MergeKey {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeJoinNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub left: PlanNode,
     pub right: PlanNode,

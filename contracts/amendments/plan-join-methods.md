@@ -11,3 +11,4 @@
 * `EXISTS`, `NOT EXISTS` and `op ANY` conditions of `WHERE` on simple sub-queries become `Semi` and `Anti` joins before
   the logical plan is built (`semijoin`): the range entries of the sub-query go behind those of the query. Such a join has
   the slots of its left side only.
+* `inner_unique` of the join nodes is true if an outer row has at most one partner by a unique index (`Inner Unique`).

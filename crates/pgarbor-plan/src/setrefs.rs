@@ -1150,6 +1150,7 @@ mod tests {
         let qual = BoundExpr::and_all(vec![col(1, 1), col(2, 1)]);
         let mut j = PlanNode::new(
             NodeKind::NestedLoop(Box::new(NestedLoopNode {
+                inner_unique: false,
                 join_type: JoinType::Inner,
                 outer,
                 inner,

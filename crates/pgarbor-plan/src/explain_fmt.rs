@@ -795,6 +795,8 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        let shown = |p: &Prop| !text || (self.opts.verbose && matches!(p.value, PropValue::Bool(true)));
+        props.retain(|p| p.key != crate::explain::INNER_UNIQUE || shown(p));
         let int = int_prop;
         let hashed = match &node.kind {
             NodeKind::Aggregate(a) => a.strategy == AggStrategy::Hashed,

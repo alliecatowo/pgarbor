@@ -199,6 +199,8 @@ struct JoinWay {
     cost: Cost,
     /// How many nodes an `enable_*` parameter switches off.
     disabled: u32,
+    /// The inner rows are unique by the keys.
+    unique: bool,
 }
 
 enum Method {
@@ -305,6 +307,13 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
         }
         Method::Hash => plan_hash_join(st, seen, (outer, okeys), (inner, ikeys), &keys, residual)?,
     };
+    let proven = way.unique;
+    match &mut node.kind {
+        NodeKind::NestedLoop(n) => n.inner_unique = proven,
+        NodeKind::HashJoin(n) => n.inner_unique = proven,
+        NodeKind::MergeJoin(n) => n.inner_unique = proven,
+        _ => {}
+    }
     (node.est.startup_cost, node.est.total_cost) = (way.cost.startup, way.cost.total);
     node.est.rows = rows;
     if let Some(width) = narrow::join_width(st, j)? {
@@ -387,7 +396,7 @@ fn join_ways(
                 let merge = merged(*left, *right, spans, pairs, nkeys, filter, how, work_mem);
                 let sorted = [(sorts_left, 0), (sorts_right, 1)].map(|(sorts, side)| if *sorts { None } else { presorted[side].clone() });
                 let method = Method::Merge { sorted, kept: merge.kept };
-                offer(JoinWay { swapped, method, cost: merge.cost, disabled: left_off + right_off + merge_off });
+                offer(JoinWay { swapped, unique, method, cost: merge.cost, disabled: left_off + right_off + merge_off });
             }
         }
     }
@@ -397,7 +406,7 @@ fn join_ways(
         let all = operators(st, quals);
         let mut nest = |inner: Input, kept: bool| {
             let cost = nested(o, inner, pairs, all, false);
-            offer(JoinWay { swapped, method: Method::Nested { kept }, cost, disabled: sides_off + nested_off });
+            offer(JoinWay { swapped, unique, method: Method::Nested { kept }, cost, disabled: sides_off + nested_off });
         };
         nest(i, false);
         if keep && !keeps_rows(inner.node) {
@@ -420,7 +429,7 @@ fn join_ways(
                     best = (cost, Some(cache));
                 }
             }
-            offer(JoinWay { swapped, method: Method::Search { lookup, remembered: best.1 }, cost: best.0, disabled: off });
+            offer(JoinWay { swapped, unique, method: Method::Search { lookup, remembered: best.1 }, cost: best.0, disabled: off });
         }
     }
 
@@ -432,7 +441,7 @@ fn join_ways(
             bucket = bucket.min(join_size::bucket_share(st, inner.plan, key, i.rows, buckets * batches)?);
         }
         let cost = hashed(o, i, pairs, nkeys, bucket, filter, hash_mem);
-        offer(JoinWay { swapped, method: Method::Hash, cost, disabled: sides_off + hash_off });
+        offer(JoinWay { swapped, unique, method: Method::Hash, cost, disabled: sides_off + hash_off });
     }
     Ok(())
 }
@@ -473,7 +482,16 @@ fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bo
     if st.is_inherit_scan(side.level, scan.rt_index) {
         return false;
     }
-    let equated = |attnum: i16| keys.iter().any(|k| matches!(&k.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum));
+    let constant = |attnum: i16| scan.quals.iter().any(|q| match &q.kind {
+        ExprKind::Op(o) if o.op.name == "=" && o.op.op < pgarbor_common::FIRST_NORMAL_OID => match o.args.as_slice() {
+            [BoundExpr { kind: ExprKind::Column(c), .. }, BoundExpr { kind: ExprKind::Const(_) | ExprKind::Param(_), .. }] => {
+                c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum
+            }
+            _ => false,
+        },
+        _ => false,
+    });
+    let equated = |attnum: i16| constant(attnum) || keys.iter().any(|k| matches!(&k.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum));
     st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
         i.unique && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(equated))
     })
@@ -762,7 +780,7 @@ fn build_nested_loop(
     let est = join_estimate("nestloop", &outer, &inner, jt, nkeys, nother)?;
     let (vars, out) = join_layout(&outer, &inner, is_semi(jt));
     let ordering = outer.ordering.clone();
-    let kind = NodeKind::NestedLoop(Box::new(NestedLoopNode { join_type: jt, outer, inner, qual, inner_params }));
+    let kind = NodeKind::NestedLoop(Box::new(NestedLoopNode { join_type: jt, inner_unique: false, outer, inner, qual, inner_params }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.ordering = ordering;
@@ -795,7 +813,7 @@ fn plan_merge_join(
     } else {
         lkeys.iter().map(|e| sort_spec(e.clone())).collect()
     };
-    let kind = NodeKind::MergeJoin(Box::new(MergeJoinNode { join_type, left, right, left_keys, right_keys, qual }));
+    let kind = NodeKind::MergeJoin(Box::new(MergeJoinNode { join_type, inner_unique: false, left, right, left_keys, right_keys, qual }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.ordering = ordering;
@@ -816,7 +834,7 @@ fn plan_hash_join(
     let qual = crate::qual_order::filter(st, residual);
     let est = join_estimate("hashjoin", &outer, &inner, join_type, keys.len(), nother)?;
     let (vars, out) = join_layout(&outer, &inner, is_semi(join_type));
-    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, outer, inner, outer_keys, inner_keys, eq_ops, qual }));
+    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, inner_unique: false, outer, inner, outer_keys, inner_keys, eq_ops, qual }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     // PostgreSQL gives the rows of a hash join no order: with several batches they have none.

@@ -515,6 +515,7 @@ mod tests {
     fn references_under_a_nested_loop_skip_its_parameters() -> PgResult<()> {
         let nested_loop = |outer: PlanNode, inner: PlanNode| {
             let kind = NodeKind::NestedLoop(Box::new(crate::plan::NestedLoopNode {
+                inner_unique: false,
                 join_type: crate::plan::JoinType::Inner,
                 outer,
                 inner,

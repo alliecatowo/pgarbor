@@ -581,6 +581,9 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
     Ok(())
 }
 
+/// Text shows it only if it is true, and with VERBOSE.
+pub(crate) const INNER_UNIQUE: &str = "Inner Unique";
+
 fn prop_text(key: &str, text: String) -> Prop {
     Prop { key: key.to_string(), value: PropValue::Text(text) }
 }
@@ -1006,6 +1009,15 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
     let pend_all: Vec<BoundExpr> = pend.filters.iter().map(|(e, _)| e.clone()).collect();
     let pend_const: Vec<BoundExpr> = pend_all.iter().filter(|e| is_constant(e)).cloned().collect();
     let pend_var: Vec<BoundExpr> = pend_all.iter().filter(|e| !is_constant(e)).cloned().collect();
+    let unique = match &node.kind {
+        NodeKind::NestedLoop(n) => Some(n.inner_unique),
+        NodeKind::HashJoin(n) => Some(n.inner_unique),
+        NodeKind::MergeJoin(n) => Some(n.inner_unique),
+        _ => None,
+    };
+    if let Some(unique) = unique {
+        props.push(Prop { key: INNER_UNIQUE.to_string(), value: PropValue::Bool(unique) });
+    }
     match &node.kind {
         NodeKind::Result(r) => {
             let mut once: Vec<BoundExpr> = Vec::new();
@@ -1354,6 +1366,7 @@ mod tests {
 
     fn hash_join(join_type: JoinType) -> PlanNode {
         let join = HashJoinNode {
+            inner_unique: false,
             join_type,
             outer: seq("u", "u"),
             inner: seq("t", "t"),
@@ -1367,6 +1380,7 @@ mod tests {
 
     fn nested_loop(join_type: JoinType) -> PlanNode {
         let join = NestedLoopNode {
+            inner_unique: false,
             join_type,
             outer: seq("u", "u"),
             inner: seq("t", "t"),

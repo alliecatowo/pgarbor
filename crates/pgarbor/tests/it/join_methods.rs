@@ -148,3 +148,17 @@ fn conditions_with_sub_queries_are_joins() {
         assert_eq!(found, [[Datum::Int8(expected.0), Datum::Int8(expected.1)]], "{condition}");
     }
 }
+
+#[test]
+fn a_join_shows_that_its_inner_rows_are_unique() {
+    let (_db, mut s) = open();
+    let mut plan = |options: &str, query: &str| -> String {
+        let lines = rows(&mut s, &format!("EXPLAIN (COSTS OFF{options}) {query}"));
+        lines.iter().map(|r| if let Datum::Text(l) = &r[0] { format!("{l}\n") } else { format!("{:?}\n", r[0]) }).collect()
+    };
+    let unique = "SELECT fact.id, big.b FROM fact JOIN big ON big.a = fact.id";
+    let other = "SELECT fact.id, big.a FROM fact JOIN big ON big.b = fact.id";
+    assert!(plan(", VERBOSE", unique).contains("\n  Inner Unique: true\n"));
+    assert!(!plan("", unique).contains("Inner Unique"));
+    assert!(!plan(", VERBOSE", other).contains("Inner Unique"));
+}
