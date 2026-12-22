@@ -17,6 +17,7 @@ pub mod bitmap;
 pub mod brin;
 pub mod entries;
 pub mod functions;
+mod jsonpath;
 
 use std::ops::Bound;
 

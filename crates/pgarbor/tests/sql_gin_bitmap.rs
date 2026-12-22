@@ -40,7 +40,8 @@ impl Rng {
 
     fn document(&mut self) -> String {
         const KEYS: [&str; 3] = ["a", "b", "c"];
-        const VALUES: [&str; 8] = ["1", "2", "\"a\"", "null", "true", "[]", "{}", "[1,\"b\"]"];
+        const VALUES: [&str; 10] =
+            ["1", "2", "\"a\"", "null", "true", "[]", "{}", "[1,\"b\"]", "{\"b\":1}", "[{\"a\":\"b\"},[2]]"];
         match self.below(10) {
             0 => "NULL::jsonb".into(),
             1 => format!("'{}'::jsonb", self.pick(&VALUES)),
@@ -53,6 +54,42 @@ impl Rng {
                 format!("'{{{members}}}'::jsonb")
             }
         }
+    }
+
+    /// A jsonpath that is a predicate, over `$` or (in a filter) `@`.
+    fn predicate(&mut self, start: &str, depth: u32) -> String {
+        const VALUES: [&str; 6] = ["1", "1.0", "\"a\"", "\"b\"", "null", "true"];
+        let path = self.path(start, 0);
+        let value = self.pick(&VALUES);
+        match self.below(if depth == 0 { 7 } else { 11 }) {
+            0..=2 => format!("{path} == {value}"),
+            3 => format!("{value} == {path}"),
+            4 => format!("{path} {} {value}", self.pick(&["!=", "<", ">="])),
+            5 => format!("exists({path})"),
+            6 => format!("{path} starts with \"a\""),
+            7 => format!("!({})", self.predicate(start, depth - 1)),
+            8 => format!("({}) is unknown", self.predicate(start, depth - 1)),
+            n => {
+                let op = if n == 9 { "&&" } else { "||" };
+                format!("({}) {op} ({})", self.predicate(start, depth - 1), self.predicate(start, depth - 1))
+            }
+        }
+    }
+
+    /// A jsonpath of up to three accessors, with filters nested up to `depth`.
+    fn path(&mut self, start: &str, depth: u32) -> String {
+        let mut out = start.to_string();
+        for _ in 0..self.below(4) {
+            match self.below(if depth == 0 { 9 } else { 12 }) {
+                0..=4 => out += self.pick(&[".a", ".b", ".c"]),
+                5 => out += "[*]",
+                6 => out += ".*",
+                7 => out += ".**",
+                8 => out += self.pick(&[".size()", "[0]", ".type()"]),
+                _ => out += &format!(" ? ({})", self.predicate("@", depth - 1)),
+            }
+        }
+        out
     }
 
     fn keys(&mut self) -> String {
@@ -138,6 +175,13 @@ fn gin_scans_return_the_rows_of_a_sequential_scan() {
         let other = rng.document();
         for table in ["docs", "paths"] {
             check(&mut s, table, &format!("v @> ANY (ARRAY[{doc}, {other}])"));
+            for _ in 0..4 {
+                let mode = rng.pick(&["", "strict "]);
+                let (path, predicate) = (rng.path("$", 2), rng.predicate("$", 2));
+                check(&mut s, table, &format!("v @? '{mode}{path}'"));
+                check(&mut s, table, &format!("v @@ '{mode}{path}'"));
+                check(&mut s, table, &format!("v @@ '{mode}{predicate}'"));
+            }
         }
     }
 }
@@ -157,7 +201,7 @@ fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
     )
     .expect("setup");
 
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 8] = [
         (
             "SELECT id FROM t WHERE b && '{3}' AND a @> '{1}' AND '{2}' <@ a",
             &[
@@ -205,6 +249,24 @@ fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
                 "  Recheck Cond: (d ? ANY ('{a,b}'::text[]))",
                 "  ->  Bitmap Index Scan on t_d",
                 "        Index Cond: (d ? ANY ('{a,b}'::text[]))",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d @? '$.a'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d @? '$.\"a\"'::jsonpath)",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d @? '$.\"a\"'::jsonpath)",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d @@ '$.a==1'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d @@ '($.\"a\" == 1)'::jsonpath)",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d @@ '($.\"a\" == 1)'::jsonpath)",
             ],
         ),
         // One search per element is left to the filter next to a condition that takes one search.
