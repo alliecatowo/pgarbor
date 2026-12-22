@@ -399,6 +399,54 @@ pub struct SeqScan {
     pub needed: Vec<bool>,
     /// `TABLESAMPLE`: the rows are sampled before `filter` is applied.
     pub sample: Option<Box<TableSample>>,
+    /// The rows are looked up by ctid. `filter` has the other quals only.
+    pub tid: Option<Box<TidSearch>>,
+}
+
+/// `Tid Scan`, or `Tid Range Scan` when the tests are ends of a range.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TidSearch {
+    /// `TID Cond` over the produced row: one of them holds, or all of them for a range.
+    pub conds: Vec<BoundExpr>,
+    /// What each of `conds` compares ctid with.
+    pub tests: Vec<TidTest>,
+}
+
+/// Values are evaluated once per scan start; NULL matches nothing.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TidTest {
+    /// `ctid = value`.
+    Equal(BoundExpr),
+    /// `ctid = ANY (array)`.
+    AnyOf(BoundExpr),
+    /// `CURRENT OF cursor`.
+    Current,
+    /// `ctid < value` and the like.
+    End,
+}
+
+impl TidSearch {
+    pub fn is_range(&self) -> bool {
+        self.tests.iter().all(|t| *t == TidTest::End)
+    }
+    /// The conditions as one.
+    pub fn cond(&self) -> BoundExpr {
+        if self.is_range() { BoundExpr::and_all(self.conds.clone()) } else { BoundExpr::or_all(self.conds.clone()) }
+    }
+    pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
+        self.tests.iter().filter_map(|t| match t {
+            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
+            TidTest::Current | TidTest::End => None,
+        })
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        self.tests.iter_mut().filter_map(|t| match t {
+            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
+            TidTest::Current | TidTest::End => None,
+        })
+    }
 }
 
 /// Scan direction of an index scan.

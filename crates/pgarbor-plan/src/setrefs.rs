@@ -436,6 +436,12 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 f(e, Scope::NoRow)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    f(v, Scope::NoRow)?;
+                }
+                each_vec(&mut tid.conds, Scope::Own, f)?;
+            }
             each_opt(&mut n.filter, Scope::Own, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -648,6 +654,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
         }
         NodeKind::SeqScan(n) => {
             out.extend(n.sample.iter().flat_map(|s| s.exprs()));
+            out.extend(n.tid.iter().flat_map(|t| t.values().chain(&t.conds)));
             out.extend(n.filter.iter());
         }
         NodeKind::IndexScan(n) => {
@@ -1055,7 +1062,7 @@ mod tests {
             col_types: vec![TypeId::INT4; ncols as usize],
         };
         let mut node = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: vec![true; ncols as usize], sample: None }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: vec![true; ncols as usize], sample: None, tid: None }),
             outs(ncols as usize),
         );
         node.vars = (1..=ncols).map(|i| col(rt, i as i16)).collect();

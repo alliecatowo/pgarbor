@@ -829,7 +829,7 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
                 if !s.with_rowid {
                     return Ok(EpqPolicy::default());
                 }
-                let mut quals: Vec<BoundExpr> = Vec::new();
+                let mut quals: Vec<BoundExpr> = s.tid.iter().map(|t| t.cond()).collect();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
@@ -892,7 +892,7 @@ mod tests {
             col_types: vec![TypeId::of(23)],
         };
         let out = vec![OutCol { name: "a".to_string(), ty: TypeId::of(23) }];
-        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, system: Vec::new(), needed: vec![true], sample: None }), out)
+        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, system: Vec::new(), needed: vec![true], sample: None, tid: None }), out)
     }
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {

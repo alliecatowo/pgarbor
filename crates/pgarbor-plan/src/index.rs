@@ -40,7 +40,8 @@
 //! 1. [`candidates`]: every index with a matching qual, one whose predicate the quals imply, one that holds
 //!    every column the scan needs ([`index_only`]), and for a cursor one that gives the wanted order.
 //! 2. [`cheapest`] compares their costs (`crate::scan_cost`), as a plain, index-only or bitmap scan (which may
-//!    combine several indexes, `crate::bitmap_paths`), with each other and with a sequential scan. A way that is switched off is used for want of another.
+//!    combine several indexes, `crate::bitmap_paths`), with each other, with a look-up by ctid (`crate::tid`) and with
+//!    a sequential scan. A way that is switched off is used for want of another.
 //! 3. A cursor takes the wanted order from the best index that has it. The inner side of a nested loop, whose
 //!    cost per loop nobody computes, takes the index with the best [`Score`].
 //! 4. An index of another method that answers a qual (`crate::bitmap`) is used if no btree bounds the scan.
@@ -70,11 +71,12 @@ use crate::cost;
 use crate::logical::{LogicalScan, ScanSource};
 use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexOnly, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
-    ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
+    ScanDirection, SeqScan, SortKeySpec, TableRef, TidSearch, TidTest, VirtualScan,
 };
 use crate::relstats::RelEstimate;
 use crate::scan_cost::{self, Cost};
 use crate::simplify::{make_and, split_conjuncts};
+use crate::tid;
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
 const CPU_TUPLE_COST: f64 = 0.01;
@@ -1044,6 +1046,7 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
             ScanSource::Sample { sample, .. } => Some(sample.clone()),
             _ => None,
         },
+        tid: None,
     };
     let mut n = st.new_node(NodeKind::SeqScan(node), out);
     n.vars = vars;
@@ -1057,6 +1060,28 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
         }
     };
     n.est = estimate(rows, total, width);
+    Ok(n)
+}
+
+/// Scan of the rows `search` finds by their ctid.
+fn tid_scan_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    base: f64,
+    search: TidSearch,
+) -> Result<PlanNode> {
+    let mut n = seq_scan_node(st, scan, table, out, vars, base)?;
+    if let Some(rel) = RelEstimate::of(st, table.oid)? {
+        let cost = scan_cost::tid_scan(&rel, &search, &scan.quals);
+        n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..n.est };
+    }
+    if let NodeKind::SeqScan(s) = &mut n.kind {
+        s.filter = make_and(tid::left(&search, &scan.quals));
+        s.tid = Some(Box::new(search));
+    }
     Ok(n)
 }
 
@@ -1299,6 +1324,7 @@ enum Way<'c> {
     /// Position of the index among the candidates.
     Index(usize),
     Bitmap(Path<'c>),
+    Tid(TidSearch),
 }
 
 /// The cheapest way to read the table (PG `add_path`). One that is switched off is the last resort. A scan in index
@@ -1308,6 +1334,7 @@ fn cheapest<'c>(
     rel: &RelEstimate,
     all: &[Candidate],
     bitmap: Option<Path<'c>>,
+    tids: Vec<TidSearch>,
     quals: &[BoundExpr],
     ordered: bool,
 ) -> Way<'c> {
@@ -1328,7 +1355,13 @@ fn cheapest<'c>(
     if let Some(path) = bitmap {
         let cost = sort(path.heap_cost(rel, quals));
         if better(!options.enable_bitmapscan, cost, &best) {
-            return Way::Bitmap(path);
+            best = (!options.enable_bitmapscan, cost, Way::Bitmap(path));
+        }
+    }
+    for tid in tids {
+        let cost = sort(scan_cost::tid_scan(rel, &tid, quals));
+        if better(!options.enable_tidscan, cost, &best) {
+            best = (!options.enable_tidscan, cost, Way::Tid(tid));
         }
     }
     best.2
@@ -1388,6 +1421,10 @@ fn choose(
         return Ok(n);
     }
 
+    let mut tids = tid::searches(quals, rt);
+    if tids.iter().any(|t| t.tests.contains(&TidTest::Current)) {
+        return tid_scan_node(st, scan, table, out, vars, base, tids.remove(0));
+    }
     let mut all = candidates(st, scan, table.oid, wanted_order, want_ordered_scan_for_limit)?;
     // A btree that bounds the scan wins; one that would only provide the order does not.
     if !all.iter().any(Candidate::bounded) {
@@ -1403,13 +1440,14 @@ fn choose(
         (Some(_), Some(i)) if want_ordered_scan_for_limit && options.enable_indexscan && all[i].dir.is_some() => Way::Index(i),
         (Some(rel), _) => {
             let bitmap = bitmap_paths::best(st, scan, table, &vars, rel, &all)?;
-            cheapest(options, rel, &all, bitmap, quals, wanted_order.is_some_and(|w| !w.is_empty()))
+            cheapest(options, rel, &all, bitmap, tids, quals, wanted_order.is_some_and(|w| !w.is_empty()))
         }
         (None, Some(i)) if options.enable_indexscan => Way::Index(i),
         _ => Way::Seq,
     };
     let i = match (way, &rel) {
         (Way::Index(i), _) if i < all.len() => i,
+        (Way::Tid(search), _) => return tid_scan_node(st, scan, table, out, vars, base, search),
         (Way::Bitmap(path), Some(rel)) => return Ok(path.heap_scan(st, scan, table, out, vars, rel)),
         _ => return seq_scan_node(st, scan, table, out, vars, base),
     };

@@ -6,6 +6,7 @@ use pgarbor_sql::predicate::implied_by;
 
 use crate::cost::{CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST};
 use crate::index::IndexMatch;
+use crate::plan::{TidSearch, TidTest};
 use crate::relstats::{clamp_rows, RelEstimate, DEFAULT_RANGE_INEQ_SEL, UNKNOWN_ARRAY_LENGTH};
 
 const SEQ_PAGE_COST: f64 = 1.0;
@@ -99,6 +100,21 @@ fn row_cost<'q>(quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
     Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(quals) }
+}
+
+/// `cost_tidscan` and `cost_tidrangescan`: a page per row looked up, or the pages of the range in order.
+pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) -> Cost {
+    let test = tid.conds.iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST;
+    let (io, rows) = if tid.is_range() {
+        let share = rel.conjunction(&tid.conds);
+        let pages = (share * rel.pages).ceil().max(1.0);
+        (RANDOM_PAGE_COST + (pages - 1.0) * SEQ_PAGE_COST, share * rel.tuples)
+    } else {
+        let found = |t: &TidTest| if let TidTest::AnyOf(values) = t { array_length(values) } else { 1.0 };
+        let rows = tid.tests.iter().map(found).sum::<f64>();
+        (rows * RANDOM_PAGE_COST, rows)
+    };
+    Cost { startup: test, total: test + io + rows * (row_cost(quals) - test) }
 }
 
 /// How many of the conditions of `m` bound the entries that are read, and how often the tree is descended (the boundary

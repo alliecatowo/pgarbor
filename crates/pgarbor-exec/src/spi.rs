@@ -143,6 +143,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_indexscan: on("enable_indexscan"),
         enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
+        enable_tidscan: on("enable_tidscan"),
         enable_hashjoin: on("enable_hashjoin"),
         enable_mergejoin: on("enable_mergejoin"),
         enable_nestloop: on("enable_nestloop"),

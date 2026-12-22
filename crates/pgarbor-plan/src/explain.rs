@@ -121,7 +121,7 @@ use pgarbor_types::TypeId;
 use crate::context::PlannerState;
 use crate::plan::{
     AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
-    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection,
+    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, SortKeySpec, TableRef, WindowAggNode,
 };
 
@@ -204,11 +204,21 @@ fn entry_columns(vars: &[BoundExpr], columns: &[i16]) -> Vec<BoundExpr> {
     columns.iter().filter_map(|a| vars.get(usize::try_from(a - 1).ok()?).cloned()).collect()
 }
 
+/// The name of a scan that reads the table itself.
+pub(crate) fn seq_scan_name(s: &SeqScan) -> &'static str {
+    match &s.tid {
+        Some(tid) if tid.is_range() => "Tid Range Scan",
+        Some(_) => "Tid Scan",
+        None if s.sample.is_some() => "Sample Scan",
+        None => "Seq Scan",
+    }
+}
+
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Result(_) => "Result".to_string(),
         NodeKind::SeqScan(s) => {
-            let kind = if s.sample.is_some() { "Sample Scan" } else { "Seq Scan" };
+            let kind = seq_scan_name(s);
             format!("{kind} on {}", rel_display(&s.table, verbose)?)
         }
         NodeKind::IndexScan(s) => {
@@ -619,6 +629,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 exprs.push(&sample.percent);
                 exprs.extend(sample.repeatable.iter());
             }
+            exprs.extend(s.tid.iter().flat_map(|t| &t.conds));
             exprs.extend(s.filter.iter());
         }
         NodeKind::IndexScan(s) => {
@@ -995,6 +1006,9 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
                 }
                 props.push(prop_text("Sampling", text));
             }
+            if let Some(tid) = &s.tid {
+                props.push(prop_text("TID Cond", render_one(st, &tid.cond(), sc_scan)?));
+            }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::IndexScan(s) => {
@@ -1161,7 +1175,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, tid: None };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 

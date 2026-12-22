@@ -928,6 +928,12 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 map_in_place(e, f)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    map_in_place(v, f)?;
+                }
+                map_list(&mut tid.conds, f)?;
+            }
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {

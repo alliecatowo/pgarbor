@@ -70,7 +70,7 @@ use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
     AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
-    Prop, PropValue, ScanDirection, SetOpCmd, TableRef,
+    Prop, PropValue, ScanDirection, SetOpCmd, TableRef, TidTest,
 };
 
 /// Actual execution statistics for `EXPLAIN ANALYZE`, provided by the executor, per plan node in
@@ -521,7 +521,7 @@ impl<'a> Builder<'a> {
                 }
                 ("Sample Scan", table_extra(&s.table, verbose))
             }
-            NodeKind::SeqScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
+            NodeKind::SeqScan(s) => (crate::explain::seq_scan_name(s), table_extra(&s.table, verbose)),
             NodeKind::IndexScan(s) => {
                 let dir = match s.direction {
                     ScanDirection::Forward => "Forward",
@@ -612,7 +612,10 @@ impl<'a> Builder<'a> {
 /// Whether nodes of this kind are switched off by an `enable_*` parameter.
 fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
     match kind {
-        NodeKind::SeqScan(s) => s.sample.is_none() && !on.enable_seqscan,
+        NodeKind::SeqScan(s) => match &s.tid {
+            Some(tid) => !tid.tests.contains(&TidTest::Current) && !on.enable_tidscan,
+            None => s.sample.is_none() && !on.enable_seqscan,
+        },
         NodeKind::VirtualScan(_) => !on.enable_seqscan,
         NodeKind::IndexScan(_) => !on.enable_indexscan,
         NodeKind::BitmapHeapScan(_) => !on.enable_bitmapscan,
@@ -1204,7 +1207,7 @@ mod tests {
             col_types: Vec::new(),
         };
         let mut root = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: Vec::new(), sample: None }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: Vec::new(), sample: None, tid: None }),
             Vec::new(),
         );
         root.props.push(Prop { key: "Filter".to_string(), value: PropValue::Text("(a = 5)".to_string()) });

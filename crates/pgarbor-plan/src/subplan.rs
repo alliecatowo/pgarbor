@@ -272,6 +272,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 f(e)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    f(v)?;
+                }
+                visit_vec(&mut tid.conds, f)?;
+            }
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
