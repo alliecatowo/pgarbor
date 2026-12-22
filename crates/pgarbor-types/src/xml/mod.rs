@@ -235,6 +235,30 @@ pub fn escape_text(s: &str) -> String {
     out
 }
 
+/// PG `map_xml_name_to_sql_identifier`: every `_xHHHH_` escape is replaced by its character.
+pub fn unmap_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let escaped = rest
+            .strip_prefix("_x")
+            .and_then(|r| Some((r.get(..4)?, r.get(4..)?.strip_prefix('_')?)))
+            .filter(|(hex, _)| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|(hex, tail)| Some((u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)?, tail)));
+        match escaped {
+            Some((c, tail)) => {
+                out.push(c);
+                rest = tail;
+            }
+            None => {
+                out.push(first);
+                rest = &rest[first.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
 /// PG `map_sql_identifier_to_xml_name`.
 pub fn map_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String {
     let mut out = String::with_capacity(ident.len());

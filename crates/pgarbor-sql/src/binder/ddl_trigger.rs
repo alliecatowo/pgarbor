@@ -480,7 +480,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
     let ast = parse_expr_text(&stored.sql)?;
     let bound = {
         let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-        let _casts = env.enter_stored_casts(&stored.casts);
+        let _casts = env.enter_stored_casts(&stored);
         with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?
     };
     let width = rel.columns.len();

@@ -67,8 +67,8 @@ pub fn deparse_routine_body(
 pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
-) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
-    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), fields: Vec::new(), outer_table: None, views: Vec::new() };
+) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>, Vec<Vec<String>>)> {
+    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), xml: Vec::new(), fields: Vec::new(), outer_table: None, views: Vec::new() };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
     for (type_oid, field) in std::mem::take(&mut d.fields) {
         if let Some(dep) = crate::binder::expr_misc::field_dependency(env, type_oid, field) {
@@ -79,7 +79,7 @@ pub fn statement_references(
     for plan in &d.casts {
         record_casts(env, plan, &mut casts);
     }
-    Ok((d.out, casts))
+    Ok((d.out, casts, d.xml))
 }
 
 fn not_a_query(stmt: &BoundStatement) -> PgError {

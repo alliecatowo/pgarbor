@@ -696,7 +696,7 @@ fn bind_stored_text_as(
         None => Ok(bound),
         // The text leaves the implicit cast to the column type out; the casts recorded with it do not.
         Some((name, ty)) => {
-            let _casts = env.enter_stored_casts(&stored.casts);
+            let _casts = env.enter_stored_casts(&stored);
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
         }
     }

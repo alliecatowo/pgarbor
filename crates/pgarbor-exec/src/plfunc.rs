@@ -510,7 +510,7 @@ pub fn call_sql_function(
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
                 let _stored = f.sql_body.as_ref().map(|body| {
-                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body.casts))
+                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body))
                 });
                 spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?
             };

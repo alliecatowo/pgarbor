@@ -142,7 +142,7 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{
+use crate::ir::{XmlOp, 
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -1670,6 +1670,8 @@ struct DepCollector {
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
+    /// Name lists of the XML constructs met, for [`query_xml_names`].
+    xml: Vec<Vec<String>>,
     /// Composite fields selected, as (composite type, field number); naming their columns needs
     /// the catalog.
     fields: Vec<(Oid, i16)>,
@@ -1734,6 +1736,41 @@ pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>>
     Ok(out)
 }
 
+/// The XML name lists a stored query must record (`StoredExpr::xml_names`).
+pub fn query_xml_names(q: &BoundQuery) -> Result<Vec<Vec<String>>> {
+    xml_name_record(&collect_references(q, &[])?.xml)
+}
+
+/// The names of an `XMLFOREST` or `XMLATTRIBUTES` list.
+pub(crate) fn xml_name_list(e: &ExprKind) -> Option<&[String]> {
+    let ExprKind::Xml(x) = e else { return None };
+    match &x.op {
+        XmlOp::Forest { names } => Some(names),
+        XmlOp::Element { attributes, .. } => Some(attributes),
+        _ => None,
+    }
+}
+
+/// Of the XML name lists of one stored tree, those that `AS` labels would not give back. Lists that
+/// print alike but name different elements cannot be told apart on re-reading.
+pub(crate) fn xml_name_record(lists: &[Vec<String>]) -> Result<Vec<Vec<String>>> {
+    use pgarbor_types::xml::{map_name, unmap_name};
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for list in lists {
+        let printed: Vec<String> = list.iter().map(|n| unmap_name(n)).collect();
+        if lists.iter().any(|other| other != list && other.iter().map(|n| unmap_name(n)).eq(printed.iter().cloned())) {
+            return Err(PgError::unimplemented(
+                "p7-01",
+                "one stored expression with both inferred and explicit forms of the same XML names",
+            ));
+        }
+        if printed.iter().zip(list).any(|(p, n)| map_name(p, false, false) != *n) && !out.contains(list) {
+            out.push(list.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// The object a `reg*` constant names (PG `find_expr_references_walker`).
 pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAddr> {
     use pgarbor_types::oids;
@@ -1759,6 +1796,7 @@ pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        xml: Vec::new(),
         fields: Vec::new(),
         outer_table: table,
         views: Vec::new(),
@@ -1774,6 +1812,7 @@ fn collect_references(q: &BoundQuery, views: &[Oid]) -> Result<DepCollector> {
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        xml: Vec::new(),
         fields: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
@@ -2020,6 +2059,11 @@ fn collect_expr<'q>(
                 }
             }
             ExprKind::FieldSelect(f) => d.fields.push((f.arg.ty.oid, f.field)),
+            ExprKind::Xml(_) => {
+                if let Some(names) = xml_name_list(&node.kind) {
+                    d.xml.push(names.to_vec());
+                }
+            }
             _ => {}
         }
         true

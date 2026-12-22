@@ -42,7 +42,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 
 use super::context::Binder;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_casts, view_dependencies};
+use crate::deparse::query::{deparse_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -85,7 +85,7 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
         _ => return Err(PgError::internal("stored definition of a view is not a query")),
     };
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored.casts);
+    let _casts = env.enter_stored_casts(&stored);
     let mark = b.deps.len();
     let bound = bind_subselect(b, query, &[]);
     b.deps.truncate(mark);
@@ -230,7 +230,10 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         name: qn.name.clone(),
         owner: b.env.current_user(),
         columns,
-        query: StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?),
+        query: StoredExpr {
+            xml_names: query_xml_names(&bq)?,
+            ..StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?)
+        },
         or_replace: cv.or_replace,
         materialized: cv.materialized,
         access_method,

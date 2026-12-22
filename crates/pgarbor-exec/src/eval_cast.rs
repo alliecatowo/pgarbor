@@ -650,7 +650,7 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
     let sql = stored.sql.as_str();
     let env = se.stored_text_env();
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored.casts);
+    let _casts = env.enter_stored_casts(&stored);
     let ctx = BindContext {
         env: &env,
         session: BindSession { database: EngineServices::database_name(se.services) },
