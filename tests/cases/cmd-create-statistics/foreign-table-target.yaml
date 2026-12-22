@@ -1,18 +1,56 @@
-# Foreign tables are a documented target, but creating one needs a foreign data wrapper and foreign server, which a single isolated database does not provide.
+# A foreign table is a documented target. A wrapper without a handler is enough, because defining statistics reads no rows.
 id: cmd-create-statistics.foreign-table-target
 title: CREATE STATISTICS on a foreign table
 family: cmd-create-statistics
 tier: extended
-feature_ids: [create-statistics, foreign-tables]
-required_capabilities: [extended-statistics, foreign-data-wrappers]
+feature_ids: [create-statistics, foreign-tables, ownership, roles]
+required_capabilities: [extended-statistics, foreign-data-wrappers, roles, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/create_statistics.sgml#sql-createstatistics (Description: foreign table)"
 sessions: [a]
+setup: |
+  CREATE ROLE cs_ft_owner NOLOGIN;
+  CREATE ROLE cs_ft_other NOLOGIN;
+  GRANT CREATE ON SCHEMA public TO cs_ft_owner, cs_ft_other;
+  CREATE FOREIGN DATA WRAPPER cs_fdw;
+  CREATE SERVER cs_srv FOREIGN DATA WRAPPER cs_fdw;
+  CREATE FOREIGN TABLE cs_ft (a int4, b int4) SERVER cs_srv;
+  ALTER FOREIGN TABLE cs_ft OWNER TO cs_ft_owner;
 steps:
+  - sql: |
+      SET ROLE cs_ft_other
+    expect: ok
+  - sql: |
+      CREATE STATISTICS cs_ft_s ON a, b FROM cs_ft
+    expect: error
+    sqlstate: "42501"
+    comment: "only the owner of the foreign table may create statistics on it"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT s.stxname, c.relname, c.relkind, pg_get_userbyid(s.stxowner) = 'cs_ft_owner' AS by_table_owner, s.stxkind FROM pg_statistic_ext s JOIN pg_class c ON c.oid = s.stxrelid ORDER BY s.stxname
+    expect: rows
+    order: ordered
+    comment: "nothing was created"
+  - sql: |
+      SET ROLE cs_ft_owner
+    expect: ok
   - sql: |
       CREATE STATISTICS cs_ft_s ON a, b FROM cs_ft
     expect: ok
-quarantine:
-  reason: needs a foreign data wrapper and foreign server in the isolated database; no such fixture exists in the single-database oracle path
-  since: "2026-10-15"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT s.stxname, c.relname, c.relkind, pg_get_userbyid(s.stxowner) = 'cs_ft_owner' AS by_table_owner, s.stxkind FROM pg_statistic_ext s JOIN pg_class c ON c.oid = s.stxrelid ORDER BY s.stxname
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT pg_get_statisticsobjdef(oid) AS def FROM pg_statistic_ext WHERE stxname = 'cs_ft_s'
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP STATISTICS cs_ft_s; DROP FOREIGN TABLE cs_ft; REVOKE CREATE ON SCHEMA public FROM cs_ft_owner, cs_ft_other; DROP ROLE cs_ft_owner, cs_ft_other
+    expect: ok
