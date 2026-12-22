@@ -315,6 +315,11 @@ fn coerce_expr_to(
 ) -> Result<Option<BoundExpr>> {
     let env: &dyn TypeEnv = b.env;
     if is_domain(env, target.oid) {
+        // PG `coerce_type` returns a node already of the target type unchanged: no CoerceToDomain,
+        // so its value is not re-checked against the domain constraints.
+        if expr.ty.oid == target.oid {
+            return Ok(Some(expr.clone()));
+        }
         let base = domain_base(env, target);
         return Ok(coerce_plain(env, expr, base, cctx, form)?.map(|inner| wrap_domain(inner, target, form)));
     }
