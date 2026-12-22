@@ -411,6 +411,9 @@ pub struct StmtState {
     pub boundary_env: Option<CatalogEnv>,
     /// Procedural code committed or rolled back: the statement must not be run again.
     pub ended_transaction: bool,
+    /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
+    /// may still change its characteristics.
+    pub snapshot_unused: bool,
     /// Read view of the statement being executed: query scans read through it, so they do not see
     /// the statement's own writes. `None` = read the latest writes.
     pub view: Option<pgarbor_core::overlay::ReadView>,

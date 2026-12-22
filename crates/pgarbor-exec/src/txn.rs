@@ -77,6 +77,12 @@ pub trait ExecTxn: KvWrite {
     ) -> Result<()> {
         Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
     }
+    /// `SET TRANSACTION` run by procedural code. `no_query_yet`: nothing has used the snapshot of
+    /// the transaction that code started, so it is taken again under the new characteristics.
+    fn set_transaction_modes(&mut self, modes: &pgarbor_sql::ir::TxnModes, no_query_yet: bool) -> Result<()> {
+        let _ = (modes, no_query_yet);
+        Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    }
     /// Live transaction mode, or None for adapters that only expose the session setting.
     fn transaction_deferrable(&self) -> Option<bool> {
         None
@@ -318,6 +324,29 @@ impl ExecTxn for TxnKv<'_> {
         after_end: &mut dyn FnMut(bool) -> Result<Option<pgarbor_core::types::TxnOptions>>,
     ) -> Result<()> {
         self.txn_mut().end_and_restart(commit, after_end)
+    }
+    fn set_transaction_modes(&mut self, modes: &pgarbor_sql::ir::TxnModes, no_query_yet: bool) -> Result<()> {
+        use pgarbor_sql::ir::IsolationLevel as Sql;
+        let txn = self.txn_mut();
+        if no_query_yet {
+            txn.release_snapshot();
+        }
+        let set = (|| {
+            if let Some(level) = modes.isolation {
+                txn.set_isolation(match level {
+                    Sql::ReadUncommitted => IsolationLevel::ReadUncommitted,
+                    Sql::ReadCommitted => IsolationLevel::ReadCommitted,
+                    Sql::RepeatableRead => IsolationLevel::RepeatableRead,
+                    Sql::Serializable => IsolationLevel::Serializable,
+                })?;
+            }
+            if let Some(read_only) = modes.read_only {
+                txn.set_read_only(read_only)?;
+            }
+            modes.deferrable.map_or(Ok(()), |deferrable| txn.set_deferrable(deferrable))
+        })();
+        txn.begin_statement()?;
+        set
     }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()

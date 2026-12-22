@@ -50,8 +50,7 @@
 //! (`"Plan"`), plus `"Planning Time"` only with SUMMARY.
 //! ## YAML (`FORMAT YAML`): same structure, block style (`- Plan: ` ... as in the oracle sample below).
 //! ## XML (`FORMAT XML`): `<explain xmlns="http://www.postgresql.org/2009/explain">` with
-//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes. v1 may report
-//! 0A000 for XML (`EXPLAIN FORMAT XML`).
+//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes.
 //! Oracle YAML sample:
 //! ```text
 //! - Plan: 
@@ -203,9 +202,6 @@ fn build_and_emit(
     session: &ExplainSession,
     actual: Option<&ActualStats>,
 ) -> Result<Vec<String>> {
-    if options.format == ExplainFormat::Xml {
-        return Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML"));
-    }
     let mut builder = Builder {
         plan,
         opts: options,
@@ -253,7 +249,12 @@ fn build_and_emit(
             yaml_obj(&top_entries(&root, options, session, actual), 2, Some("- "), &mut lines);
             Ok(lines)
         }
-        ExplainFormat::Xml => Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML")),
+        ExplainFormat::Xml => {
+            let mut lines = vec!["<explain xmlns=\"http://www.postgresql.org/2009/explain\">".to_string()];
+            xml_element("Query", &Val::Obj(top_entries(&root, options, session, actual)), 2, &mut lines);
+            lines.push("</explain>".to_string());
+            Ok(lines)
+        }
     }
 }
 
@@ -978,6 +979,43 @@ fn json_quote(s: &str) -> String {
 }
 
 /// Pretty-print with 2-space indentation, `"key": value`, one array item per line, no trailing commas.
+/// The XML form of one value (PG `ExplainPropertyXML` / `ExplainOpenGroup`): the tag is the key with
+/// every other character replaced by `-`, list members are `Item` or the singular of the list's name.
+fn xml_element(name: &str, v: &Val, indent: usize, out: &mut Vec<String>) {
+    let tag: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+    let pad = " ".repeat(indent);
+    let scalar = match v {
+        Val::Str(s) => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;"),
+        Val::Num(n) => n.clone(),
+        Val::Bool(b) => b.to_string(),
+        Val::Obj(entries) => {
+            out.push(format!("{pad}<{tag}>"));
+            for (key, value) in entries {
+                xml_element(key, value, indent + 2, out);
+            }
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
+        Val::Arr(items) => {
+            out.push(format!("{pad}<{tag}>"));
+            for item in items {
+                let member = match (item, name) {
+                    (Val::Obj(_), "Plans") => "Plan",
+                    (Val::Obj(_), "Workers") => "Worker",
+                    (Val::Obj(_), "Triggers") => "Trigger",
+                    (Val::Obj(_), "Grouping Sets") => "Grouping Set",
+                    _ => "Item",
+                };
+                xml_element(member, item, indent + 2, out);
+            }
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
+    };
+    out.push(format!("{pad}<{tag}>{scalar}</{tag}>"));
+}
+
 fn json_write(v: &Val, indent: usize, out: &mut String) {
     match v {
         Val::Str(s) => out.push_str(&json_quote(s)),
@@ -1337,10 +1375,11 @@ mod tests {
     }
 
     #[test]
-    fn xml_is_reported_as_unimplemented() {
+    fn xml_wraps_the_plan_in_a_query_element() {
         let o = ExplainOptions { format: ExplainFormat::Xml, ..opts(false) };
-        let err = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect_err("xml");
-        assert!(err.message.contains("EXPLAIN FORMAT XML"), "{}", err.message);
+        let lines = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect("xml");
+        assert_eq!(lines.get(1).map(String::as_str), Some("  <Query>"));
+        assert!(lines.iter().any(|l| l == "      <Node-Type>Seq Scan</Node-Type>"), "{lines:?}");
     }
 
     #[test]

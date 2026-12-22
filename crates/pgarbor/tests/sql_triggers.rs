@@ -345,3 +345,36 @@ fn a_star_in_a_values_row_expands_to_the_columns_of_the_row() {
     );
     assert_eq!(texts(&mut s, "SELECT v.column2 FROM t, LATERAL (VALUES (t.*)) v"), ["one"]);
 }
+
+#[test]
+fn instead_of_triggers_receive_the_rows_an_update_or_delete_reads_from_a_view() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE base(id int, n int);
+         INSERT INTO base VALUES (1, 10), (2, 20);
+         CREATE VIEW totals AS SELECT id, sum(n)::int AS total FROM base GROUP BY id;
+         CREATE FUNCTION write_total() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF TG_OP = 'DELETE' THEN DELETE FROM base WHERE id = OLD.id; RETURN OLD; END IF;
+             UPDATE base SET n = NEW.total WHERE id = OLD.id; RETURN NEW;
+           END $$;
+         CREATE TRIGGER t INSTEAD OF UPDATE OR DELETE ON totals FOR EACH ROW EXECUTE FUNCTION write_total();
+         UPDATE totals SET total = total + 1 WHERE id = 1",
+    );
+    let found = rows(&mut s, "DELETE FROM totals WHERE total = 20 RETURNING id");
+    assert_eq!(found, vec![vec![Datum::Int4(2)]]);
+    assert_eq!(rows(&mut s, "SELECT id, n FROM base"), vec![vec![Datum::Int4(1), Datum::Int4(11)]]);
+}
+
+#[test]
+fn recursive_search_and_cycle_clauses_add_their_columns() {
+    let (_db, mut s) = setup();
+    let walk = "WITH RECURSIVE w(id) AS (SELECT 1 UNION ALL SELECT 3 - id FROM w)
+                CYCLE id SET looped USING path SELECT id FROM w WHERE NOT looped ORDER BY id";
+    assert_eq!(rows(&mut s, walk), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
+    let ordered = "WITH RECURSIVE w(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM w WHERE id < 3)
+                   SEARCH DEPTH FIRST BY id SET seq, t AS (SELECT 1) SELECT id FROM w ORDER BY seq";
+    assert_eq!(rows(&mut s, ordered), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)], vec![Datum::Int4(3)]]);
+}

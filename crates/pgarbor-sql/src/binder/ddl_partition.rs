@@ -25,6 +25,7 @@ use sqlparser::ast::{
     PartitionBoundValue,
 };
 
+use super::inline_volatility::inlined_volatility;
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::resolve_table_opclass;
@@ -369,7 +370,7 @@ fn bind_partition_expr(
         )
         .with_hint("Use the COLLATE clause to set the collation explicitly."));
     };
-    if bound.volatility() != Volatility::Immutable {
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
     if matches!(bound.kind, ExprKind::Const(_)) {

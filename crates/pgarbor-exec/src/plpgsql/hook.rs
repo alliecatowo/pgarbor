@@ -8,7 +8,7 @@ use std::rc::Rc;
 use pgarbor_catalog::env::BindingContext;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
-use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransitionTable};
+use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransactionStmt, TransitionTable};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -302,7 +302,7 @@ impl Interp {
         let (ptypes, pvalues) = self.param_values();
         let (bound, hook) = self.bind_kept(cx, &raws[0], text, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
-        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+        if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;

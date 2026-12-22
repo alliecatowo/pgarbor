@@ -48,7 +48,8 @@
 //! Privileges: `access.insert_cols` = target columns written; `select` for ON CONFLICT/RETURNING refs.
 use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{Insert, ObjectName, OnInsert, Query, SetExpr, TableObject, Values};
+use sqlparser::ast::{Expr, Ident, Insert, ObjectName, OnInsert, Query, SetExpr, TableObject, Values};
+use sqlparser::tokenizer::Span;
 
 use super::context::{BoundArg, Binder};
 use super::coerce;
@@ -312,7 +313,9 @@ fn bind_source(
                 ns.cols_visible = false;
             }
         }
-        let r = bind_values_source(b, vals, target, cols, explicit, overriding);
+        let r = expand_values_stars(b, vals).and_then(|expanded| {
+            bind_values_source(b, expanded.as_ref().unwrap_or(vals), target, cols, explicit, overriding)
+        });
         for (i, rv, cv) in saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
@@ -322,6 +325,41 @@ fn bind_source(
         return r;
     }
     bind_query_source(b, query, target, target_rt, cols, explicit, overriding)
+}
+
+/// PG `transformExpressionList`: `t.*` in a VALUES row stands for the columns of `t` (so `new.*` in a
+/// rule action is a list, not a whole-row value). `None` when no row has such a cell.
+fn expand_values_stars(b: &mut Binder, vals: &Values) -> Result<Option<Values>> {
+    if !vals.rows.iter().any(|row| row.content.iter().any(|e| matches!(e, Expr::QualifiedWildcard(..)))) {
+        return Ok(None);
+    }
+    let mut out = vals.clone();
+    for row in &mut out.rows {
+        let mut cells = Vec::with_capacity(row.content.len());
+        for cell in std::mem::take(&mut row.content) {
+            let Expr::QualifiedWildcard(name, _) = &cell else {
+                cells.push(cell);
+                continue;
+            };
+            let qualifier = b.qual(name)?;
+            // A PL/pgSQL record is no range entry; `values::expand_cell` expands it.
+            if super::scope::find_rel_item(b, qualifier.schema_str(), &qualifier.name, qualifier.pos)?.is_none() {
+                cells.push(cell);
+                continue;
+            }
+            let written: Vec<Ident> = name.0.iter().filter_map(|part| part.as_ident().cloned()).collect();
+            let span = written.first().map_or_else(Span::empty, |id| id.span);
+            for (column, _) in super::scope::expand_star(b, Some(&qualifier), qualifier.pos)? {
+                let mut path = written.clone();
+                let mut field = Ident::with_quote('"', column);
+                field.span = span;
+                path.push(field);
+                cells.push(Expr::CompoundIdentifier(path));
+            }
+        }
+        row.content = cells;
+    }
+    Ok(Some(out))
 }
 
 /// VALUES source: cells are assignment-coerced by `values::bind_values_body` (indirected entries with

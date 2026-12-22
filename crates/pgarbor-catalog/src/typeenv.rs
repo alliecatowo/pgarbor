@@ -586,7 +586,14 @@ impl CatalogEnv {
                     }
                     _ => return Err(too_many_dotted(&names)),
                 };
-                Ok(self.lookup_class(schema, rel)?.map(|c| c.oid()))
+                if let Some(found) = self.lookup_class(schema, rel)? {
+                    return Ok(Some(found.oid()));
+                }
+                let pending = self.pending.get().filter(|(ns, pending)| {
+                    let named = |s: &str| self.snapshot().namespace(*ns).is_some_and(|n| n.name == s);
+                    pending == rel && schema.is_none_or(named)
+                });
+                Ok(pending.map(|_| crate::pending::PENDING_RELATION))
             }
             RegKind::Type => match parse_type_string(self, name) {
                 Ok(t) => Ok(Some(t.oid)),
@@ -720,6 +727,15 @@ impl CatalogEnv {
     pub fn reg_name_impl(&self, kind: RegKind, oid: Oid) -> Result<Option<String>> {
         match kind {
             RegKind::Class => {
+                if let Some((ns, name)) = self.pending.get().filter(|_| oid == crate::pending::PENDING_RELATION) {
+                    let quoted = pgarbor_types::text::format::quote_identifier(&name)?;
+                    return Ok(Some(match self.schema_qualifier(ns, &name, true)? {
+                        Some(schema) => {
+                            format!("{}.{}", pgarbor_types::text::format::quote_identifier(&schema)?, quoted)
+                        }
+                        None => quoted,
+                    }));
+                }
                 if self.snapshot().class(oid).is_none() {
                     return Ok(None);
                 }

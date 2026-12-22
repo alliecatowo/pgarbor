@@ -298,9 +298,13 @@ struct Scope<'x> {
 /// `PlanColumnNamer` plus the forms it cannot render: whole-row (`t.*`) and system columns (`t.ctid`).
 struct PropNamer {
     base: PlanColumnNamer,
+    windows: Vec<(BoundExpr, String)>,
 }
 
 impl ColumnNamer for PropNamer {
+    fn window_call(&self, call: &BoundExpr) -> Option<String> {
+        self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
+    }
     fn column(&self, col: &ColumnRef) -> Option<String> {
         if col.levels_up != 0 || col.attnum > 0 {
             return self.base.column(col);
@@ -332,22 +336,46 @@ impl ColumnNamer for PropNamer {
     }
 }
 
-/// Whether `e` contains a window function call.
-fn has_window_func(e: &BoundExpr) -> bool {
-    let mut found = false;
-    e.walk(&mut |x: &BoundExpr| -> bool {
-        if matches!(x.kind, ExprKind::WindowFunc(_)) {
-            found = true;
+/// `f(args) [FILTER (WHERE ..)] OVER w` for every window call computed by `node` or below it. PG
+/// parenthesizes a call that an upper node merely passes through (its `Var` points at a non-`Var`).
+fn window_texts(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    sc: Scope<'_>,
+    own: bool,
+    out: &mut Vec<(BoundExpr, String)>,
+) -> Result<()> {
+    if let NodeKind::WindowAgg(w) = &node.kind {
+        let first = node.vars.len().saturating_sub(w.funcs.len());
+        for (expr, call) in node.vars.iter().skip(first).zip(&w.funcs) {
+            let args = if call.star { "*".to_string() } else { render_all(st, &call.args, sc)?.join(", ") };
+            let mut text = format!("{}({args})", quote_identifier(&call.name)?);
+            if let Some(filter) = &call.filter {
+                text.push_str(&format!(" FILTER (WHERE {})", render_one(st, filter, sc)?));
+            }
+            text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
+            out.push((expr.clone(), if own { text } else { format!("({text})") }));
         }
-        !found
-    });
-    found
+    }
+    for child in node.children() {
+        window_texts(st, child, sc, false, out)?;
+    }
+    Ok(())
 }
 
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
+    render_with_windows(st, e, sc, Vec::new())
+}
+
+fn render_with_windows(
+    st: &PlannerState<'_>,
+    e: &BoundExpr,
+    sc: Scope<'_>,
+    windows: Vec<(BoundExpr, String)>,
+) -> Result<String> {
     let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
-    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() } };
+    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() }, windows };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,
@@ -904,13 +932,14 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             },
         };
         if let Some((exprs, lvl)) = src {
-            // PG prints window calls as `f(..) OVER w` (and parenthesized above their WindowAgg);
-            // the window-name table that needs is not wired into the namer yet.
-            if matches!(node.kind, NodeKind::WindowAgg(_)) || exprs.iter().any(has_window_func) {
-                return Err(PgError::unimplemented("PLN-15", "EXPLAIN VERBOSE output of window functions"));
-            }
             // PG `show_plan_tlist`: Vars are prefixed only when the range table has several entries.
-            let items = render_all(st, exprs, Scope { level: lvl, qualify: multi_relation(st), outer })?;
+            let scope = Scope { level: lvl, qualify: multi_relation(st), outer };
+            let mut windows = Vec::new();
+            window_texts(st, node, scope, true, &mut windows)?;
+            let mut items = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                items.push(render_with_windows(st, e, scope, windows.clone())?);
+            }
             if !items.is_empty() {
                 props.push(prop_list("Output", items));
             }

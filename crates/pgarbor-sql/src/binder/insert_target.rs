@@ -17,7 +17,7 @@ use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
 use crate::ir::{
-    BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, FieldSelect, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
+    BoundExpr, CoerceToDomain, CoercionForm, ExprKind, FieldAssignExpr, FieldSelect, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
     TargetColumn, TargetTable,
 };
 use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
@@ -28,12 +28,15 @@ use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
 pub(super) enum Step {
     Field { number: i16, name: String, ty: TypeId },
     Subscript { items: Vec<SubscriptItem>, is_slice: bool, ty: TypeId },
+    /// The value so far has a domain type and a later step assigns into its base type. Never last.
+    Domain { domain: TypeId, base: TypeId },
 }
 
 impl Step {
     fn ty(&self) -> TypeId {
         match self {
             Step::Field { ty, .. } | Step::Subscript { ty, .. } => *ty,
+            Step::Domain { base, .. } => *base,
         }
     }
 }
@@ -63,6 +66,7 @@ impl InsertCol {
         let kind = match self.path.last()? {
             Step::Field { name, .. } => IndirectKind::Field(name.clone()),
             Step::Subscript { .. } => IndirectKind::Element,
+            Step::Domain { .. } => return None,
         };
         Some(Indirect { kind, pos: self.pos })
     }
@@ -149,7 +153,7 @@ pub(super) fn bind_path(
     while i < pieces.len() {
         match &pieces[i] {
             Piece::Field(id) => {
-                require_not_nested_domain(b, cur, update && !path.is_empty())?;
+                unwrap_nested_domain(b, cur, &mut path);
                 let step = field_step(b, cur, id, &col.name, pos)?;
                 cur = step.ty();
                 path.push(step);
@@ -167,7 +171,7 @@ pub(super) fn bind_path(
                         Piece::Field(_) => None,
                     })
                     .collect();
-                require_not_nested_domain(b, cur, update && !path.is_empty())?;
+                unwrap_nested_domain(b, cur, &mut path);
                 let step = subscript_step(b, cur, &run, pos, update)?;
                 cur = step.ty();
                 path.push(step);
@@ -177,13 +181,13 @@ pub(super) fn bind_path(
     Ok(InsertCol { attnum: col.attnum, pos, path })
 }
 
-/// A part of a domain-typed field or element would have to be checked against the domain again, which
-/// [`compose`] does not do. The column's own domain is checked on the finished value.
-fn require_not_nested_domain(b: &Binder, cur: TypeId, nested: bool) -> Result<()> {
-    if nested && registry::base_type(b.env, cur.oid) != cur.oid {
-        return Err(PgError::unimplemented("SQL-28", "assignment into a part of a domain-typed field or element"));
+/// A part of a domain-typed field or element is assigned in the base type, and the rebuilt value is
+/// checked against the domain again. The column's own domain is checked on the finished value.
+fn unwrap_nested_domain(b: &Binder, cur: TypeId, path: &mut Vec<Step>) {
+    let base = registry::base_type(b.env, cur.oid);
+    if !path.is_empty() && base != cur.oid {
+        path.push(Step::Domain { domain: cur, base: TypeId::of(base) });
     }
-    Ok(())
 }
 
 /// A `.field` step on a value of type `cur` (PG `transformAssignmentIndirection`, the field case).
@@ -233,7 +237,7 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
         let msg = "updates on slices of fixed-length arrays not implemented";
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
     }
-    if update && base == oids::JSONB {
+    if base == oids::JSONB {
         // Each subscript is one key or index of the path; the assigned value is jsonb.
         let items = bind_jsonb_assign_subscripts(b, run, ExprCtx::update_set())?;
         return Ok(Step::Subscript { items, is_slice: false, ty: TypeId::of(oids::JSONB) });
@@ -263,6 +267,20 @@ pub(super) fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> 
     let Some((step, rest)) = path.split_first() else { return value };
     let container_ty = container.ty;
     match step {
+        Step::Domain { domain, base } => {
+            let mut inner = container;
+            inner.ty = *base;
+            let arg = compose(inner, rest, value);
+            BoundExpr::new(
+                ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                    arg,
+                    domain: domain.oid,
+                    form: CoercionForm::Implicit,
+                    pos: None,
+                })),
+                *domain,
+            )
+        }
         Step::Field { number, name, ty } => {
             let inner = if rest.is_empty() {
                 value

@@ -662,7 +662,7 @@ fn item_in_schema(scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -
 
 /// Find the relation item named `name` (optionally `schema.name`) visible by name, innermost level
 /// first. Returns (scope index, namespace index). Two matches on one level are 42P09.
-fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<(usize, usize)>> {
+pub(super) fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<(usize, usize)>> {
     for (level, scope) in b.scopes.iter().enumerate().rev() {
         let mut hit: Option<usize> = None;
         for (ii, item) in scope.namespace.iter().enumerate() {

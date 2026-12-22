@@ -1,0 +1,317 @@
+//! `SEARCH` and `CYCLE` clauses of a recursive WITH item (PG `rewriteSearchCycle.c`, checks of
+//! `analyzeCTE`). Both terms of the UNION gain the extra columns: each is wrapped as
+//! `SELECT w.*, <new columns> FROM (term) AS w(columns)`, and the recursive term also passes the
+//! previous row's columns out of its self reference.
+
+use std::borrow::Cow;
+use pgarbor_common::{PgError, Result, SqlState};
+use sqlparser::ast::{With, 
+    BinaryOperator, Cte, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+use super::context::Binder;
+use crate::parser::CTE_SEARCH_CYCLE_MARKER;
+
+struct Search {
+    position: u32,
+    breadth: bool,
+    sequence: String,
+    columns: Vec<String>,
+}
+
+struct Cycle {
+    position: u32,
+    mark: String,
+    path: String,
+    to: String,
+    default: String,
+    columns: Vec<String>,
+}
+
+pub(super) struct Clauses {
+    search: Option<Search>,
+    cycle: Option<Cycle>,
+}
+
+fn malformed() -> PgError {
+    PgError::internal("malformed SEARCH/CYCLE marker")
+}
+
+fn error(state: SqlState, message: String, position: u32) -> PgError {
+    let e = PgError::new(state, message);
+    if position == 0 {
+        e
+    } else {
+        e.with_position(position)
+    }
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn parse_query(sql: &str) -> Result<Query> {
+    let dialect = PostgreSqlDialect {};
+    let parsed = Parser::new(&dialect).try_with_sql(sql).and_then(|mut p| p.parse_query());
+    parsed.map(|q| *q).map_err(|_| PgError::unimplemented("SQL-01", "this form of SEARCH or CYCLE"))
+}
+
+fn select_of(query: &mut Query) -> Result<&mut Select> {
+    match query.body.as_mut() {
+        SetExpr::Select(s) => Ok(s),
+        _ => Err(PgError::internal("SEARCH/CYCLE template is not a SELECT")),
+    }
+}
+
+/// `SELECT items FROM (term) AS w(columns)`.
+fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Result<Query> {
+    let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+    let mut outer = parse_query(&format!("SELECT {items} FROM (SELECT 1) AS \"*w*\"({list})"))?;
+    let from = select_of(&mut outer)?.from.first_mut().ok_or_else(malformed)?;
+    let TableFactor::Derived { subquery, .. } = &mut from.relation else {
+        return Err(malformed());
+    };
+    let mut inner = template.clone();
+    inner.with = None;
+    inner.body = Box::new(term);
+    **subquery = inner;
+    let mut out = template.clone();
+    out.body = outer.body;
+    Ok(out)
+}
+
+/// Move each placeholder item's marker into `from` of the item it follows, where [`Clauses::of`] reads
+/// it, and drop the placeholder.
+pub(super) fn fold(with: &With) -> Cow<'_, With> {
+    if !with.cte_tables.iter().any(is_placeholder) {
+        return Cow::Borrowed(with);
+    }
+    let mut folded = with.clone();
+    folded.cte_tables.clear();
+    for cte in &with.cte_tables {
+        match folded.cte_tables.last_mut() {
+            Some(owner) if is_placeholder(cte) => owner.from = Some(cte.alias.name.clone()),
+            _ => folded.cte_tables.push(cte.clone()),
+        }
+    }
+    Cow::Owned(folded)
+}
+
+/// Whether the item only carries the `SEARCH` / `CYCLE` clauses of the one before it.
+pub(super) fn is_placeholder(cte: &Cte) -> bool {
+    cte.alias.name.value.starts_with(CTE_SEARCH_CYCLE_MARKER)
+}
+
+impl Clauses {
+    /// The clauses `parser::mark_cte_search_cycle` recorded on the item.
+    pub(super) fn of(cte: &Cte) -> Result<Option<Clauses>> {
+        let Some(marked) = cte.from.as_ref().and_then(|f| f.value.strip_prefix(CTE_SEARCH_CYCLE_MARKER)) else {
+            return Ok(None);
+        };
+        let mut out = Clauses { search: None, cycle: None };
+        for record in marked.split('\x1e').filter(|r| !r.is_empty()) {
+            let fields: Vec<&str> = record.split('\x1f').collect();
+            let owned = |from: usize| fields.iter().skip(from).map(|s| s.to_string()).collect::<Vec<_>>();
+            match fields.as_slice() {
+                ["S", position, order, sequence, ..] => {
+                    out.search = Some(Search {
+                        position: position.parse().map_err(|_| malformed())?,
+                        breadth: *order == "B",
+                        sequence: sequence.to_string(),
+                        columns: owned(4),
+                    });
+                }
+                ["C", position, mark, path, to, default, ..] => {
+                    out.cycle = Some(Cycle {
+                        position: position.parse().map_err(|_| malformed())?,
+                        mark: mark.to_string(),
+                        path: path.to_string(),
+                        to: to.to_string(),
+                        default: default.to_string(),
+                        columns: owned(6),
+                    });
+                }
+                _ => return Err(malformed()),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub(super) fn position(&self) -> Option<u32> {
+        let p = self.search.as_ref().map(|s| s.position).or_else(|| self.cycle.as_ref().map(|c| c.position));
+        p.filter(|&p| p != 0)
+    }
+
+    fn check(&self, columns: &[String]) -> Result<()> {
+        let listed = |what: &str, names: &[String], position: u32| -> Result<()> {
+            for (i, n) in names.iter().enumerate() {
+                if !columns.contains(n) {
+                    let m = format!("{what} column \"{n}\" not in WITH query column list");
+                    return Err(error(SqlState::SYNTAX_ERROR, m, position));
+                }
+                if names.iter().take(i).any(|p| p == n) {
+                    let m = format!("{what} column \"{n}\" specified more than once");
+                    return Err(error(SqlState::DUPLICATE_COLUMN, m, position));
+                }
+            }
+            Ok(())
+        };
+        let fresh = |what: &str, n: &String, position: u32| -> Result<()> {
+            if columns.contains(n) {
+                let m = format!("{what} column name \"{n}\" already used in WITH query column list");
+                return Err(error(SqlState::SYNTAX_ERROR, m, position));
+            }
+            Ok(())
+        };
+        if let Some(s) = &self.search {
+            listed("search", &s.columns, s.position)?;
+            fresh("search sequence", &s.sequence, s.position)?;
+        }
+        if let Some(c) = &self.cycle {
+            listed("cycle", &c.columns, c.position)?;
+            fresh("cycle mark", &c.mark, c.position)?;
+            fresh("cycle path", &c.path, c.position)?;
+            if c.mark == c.path {
+                let m = "cycle mark column name and cycle path column name are the same".to_string();
+                return Err(error(SqlState::SYNTAX_ERROR, m, c.position));
+            }
+        }
+        if let (Some(s), Some(c)) = (&self.search, &self.cycle) {
+            for (what, n) in [("mark", &c.mark), ("path", &c.path)] {
+                if s.sequence == *n {
+                    let m = format!("search sequence column name and cycle {what} column name are the same");
+                    return Err(error(SqlState::SYNTAX_ERROR, m, s.position));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The two UNION terms with the added columns. `columns` are the item's own column names.
+    pub(super) fn rewrite(
+        &self,
+        b: &mut Binder,
+        name: &str,
+        columns: &[String],
+        left: &Query,
+        right: &SetExpr,
+    ) -> Result<(Query, SetExpr)> {
+        self.check(columns)?;
+        let position = self.position().unwrap_or(0);
+        let unsupported_side = |side: &str| {
+            let m = format!("with a SEARCH or CYCLE clause, the {side} side of the UNION must be a SELECT");
+            error(SqlState::FEATURE_NOT_SUPPORTED, m, position)
+        };
+        if !matches!(left.body.as_ref(), SetExpr::Select(_) | SetExpr::Values(_)) {
+            return Err(unsupported_side("left"));
+        }
+        let SetExpr::Select(select) = right else {
+            return Err(unsupported_side("right"));
+        };
+        let mut select = select.clone();
+
+        // The alias the recursive term knows the item by.
+        let mut alias = None;
+        for twj in &select.from {
+            for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+                if let TableFactor::Table { name: table, alias: as_name, .. } = factor {
+                    if let [part] = table.0.as_slice() {
+                        if part.as_ident().is_some_and(|i| b.ident(i) == name) {
+                            alias = Some(match as_name {
+                                Some(a) => b.ident(&a.name),
+                                None => name.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let Some(alias) = alias else {
+            let m = format!(
+                "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{name}\" must be at the top level of its right-hand SELECT"
+            );
+            return Err(error(SqlState::FEATURE_NOT_SUPPORTED, m, position));
+        };
+        // A wildcard over the self reference would also expand the added columns.
+        let expands_self = select.projection.iter().any(|item| match item {
+            SelectItem::Wildcard(_) => true,
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
+                n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias)
+            }
+            _ => false,
+        });
+        if expands_self {
+            return Err(PgError::unimplemented("SQL-01", "SELECT * of the recursive reference with SEARCH or CYCLE"));
+        }
+
+        let w = |c: &String| format!("\"*w*\".{}", quote(c));
+        let row = |names: &[String]| format!("ROW({})", names.iter().map(w).collect::<Vec<_>>().join(", "));
+        let mut left_items = vec!["\"*w*\".*".to_string()];
+        let mut right_items = vec!["\"*w*\".*".to_string()];
+        // Previous values, passed out of the self reference under hidden names.
+        let mut hidden: Vec<String> = Vec::new();
+        let mut previous: Vec<String> = Vec::new();
+        let mut inner_columns: Vec<String> = columns.to_vec();
+        let mut pass = |column: &String| -> String {
+            let h = format!("*previous {column}*");
+            previous.push(format!("SELECT {}.{} AS {}", quote(&alias), quote(column), quote(&h)));
+            hidden.push(h.clone());
+            w(&h)
+        };
+        if let Some(s) = &self.search {
+            let seq = quote(&s.sequence);
+            let prev = pass(&s.sequence);
+            let cols = s.columns.iter().map(w).collect::<Vec<_>>().join(", ");
+            if s.breadth {
+                // The depth is the first field of the previous `ROW(depth, columns..)`.
+                left_items.push(format!("ROW(0::int8, {cols}) AS {seq}"));
+                right_items
+                    .push(format!("ROW(split_part(ltrim({prev}::text, '('), ',', 1)::int8 + 1, {cols}) AS {seq}"));
+            } else {
+                left_items.push(format!("ARRAY[{}] AS {seq}", row(&s.columns)));
+                right_items.push(format!("array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
+            }
+        }
+        let mut stop = None;
+        if let Some(c) = &self.cycle {
+            let (mark, path) = (quote(&c.mark), quote(&c.path));
+            pass(&c.mark);
+            let prev = pass(&c.path);
+            let key = row(&c.columns);
+            left_items.push(format!("{} AS {mark}", c.default));
+            left_items.push(format!("ARRAY[{key}] AS {path}"));
+            right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {} ELSE {} END AS {mark}", c.to, c.default));
+            right_items.push(format!("array_cat({prev}, ARRAY[{key}]) AS {path}"));
+            stop = Some(format!("SELECT {}.{mark} <> {}", quote(&alias), c.to));
+        }
+        inner_columns.extend(hidden);
+        for sql in previous {
+            let mut q = parse_query(&sql)?;
+            select.projection.append(&mut select_of(&mut q)?.projection);
+        }
+        if let Some(sql) = stop {
+            let mut q = parse_query(&sql)?;
+            let Some(SelectItem::UnnamedExpr(cond)) = select_of(&mut q)?.projection.pop() else {
+                return Err(malformed());
+            };
+            select.selection = Some(match select.selection.take() {
+                Some(old) => Expr::BinaryOp {
+                    left: Box::new(Expr::Nested(Box::new(old))),
+                    op: BinaryOperator::And,
+                    right: Box::new(cond),
+                },
+                None => cond,
+            });
+        }
+
+        // The outer list names the item's own columns, not the hidden ones.
+        right_items.remove(0);
+        let mut visible: Vec<String> = columns.iter().map(w).collect();
+        visible.append(&mut right_items);
+        let new_left = wrap(&left_items.join(", "), columns, (*left.body).clone(), left)?;
+        let new_right = wrap(&visible.join(", "), &inner_columns, SetExpr::Select(select), left)?;
+        Ok((new_left, *new_right.body))
+    }
+}

@@ -129,6 +129,23 @@ fn input_collation_passes_through_ctes_and_computed_columns() {
 }
 
 #[test]
+fn on_conflict_on_a_view_maps_expressions_and_sub_queries_to_the_base_table() {
+    let db = pgarbor::Database::in_memory().expect("database");
+    let mut s = support::session(&db, "main");
+    support::execute(
+        &mut s,
+        "CREATE TABLE u(a int PRIMARY KEY, b text);
+         CREATE UNIQUE INDEX ON u(lower(b));
+         CREATE VIEW v AS SELECT b AS name, a AS id FROM u;
+         INSERT INTO u VALUES (1, 'x');
+         INSERT INTO v VALUES ('X', 2) ON CONFLICT (lower(name)) DO NOTHING;
+         INSERT INTO v VALUES ('y', 1) ON CONFLICT (id) DO UPDATE SET name = (SELECT excluded.name || v.name)",
+    );
+    let found = support::rows(&mut s, "SELECT a, b FROM u");
+    assert_eq!(found, vec![vec![pgarbor_types::Datum::Int4(1), pgarbor_types::Datum::Text("yx".into())]]);
+}
+
+#[test]
 fn copy_evaluates_defaults_of_rows_it_skips() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

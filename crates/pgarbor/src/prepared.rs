@@ -43,6 +43,7 @@ use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
+use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
 use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
@@ -171,6 +172,53 @@ fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) 
     Ok(stmts.pop())
 }
 
+/// The cursor command `text` consists of (DECLARE, FETCH, MOVE, CLOSE), which the session runs itself
+/// rather than through the binder.
+pub(crate) fn cursor_command(text: &str) -> Result<Option<SimpleStatement>> {
+    if !starts_cursor_command(text) {
+        return Ok(None);
+    }
+    let mut statements = parse_simple(text)?;
+    if statements.len() > 1 {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
+    }
+    Ok(statements.pop().filter(|s| !matches!(s, SimpleStatement::Ordinary(_))))
+}
+
+/// Whether the first word of `text`, after blanks and comments, starts a cursor command.
+fn starts_cursor_command(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, tail)| tail).trim_start();
+        } else if rest.starts_with("/*") {
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            let mut i = 0;
+            while let Some(pair) = rest.as_bytes().get(i..i + 2) {
+                match pair {
+                    b"/*" => depth += 1,
+                    b"*/" => depth -= 1,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                }
+                i += 2;
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    ["DECLARE", "FETCH", "MOVE", "CLOSE"].iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
 /// Plan choice (module docs): `plan_cache_mode` `force_*` override; in auto mode a statement without
 /// parameters always gets the generic plan (PG `choose_custom_plan`), otherwise custom plans are built
 /// until `CUSTOM_PLAN_LIMIT` of them exist.
@@ -233,6 +281,9 @@ impl Session {
         if !name.is_empty() && self.prepared.get(name).is_some() {
             return Err(duplicate_statement(name));
         }
+        if let Some(command) = cursor_command(text)? {
+            return self.prepare_cursor_command(name, text, &command, declared, from_sql);
+        }
         let mut warnings = Vec::new();
         let raw = parse_prepared_text(text, self.lexing(), &mut warnings);
         // SQL PREPARE's text was already lexed, and warned about, with its query string.
@@ -281,6 +332,54 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_snapshot,
+        });
+        Ok(())
+    }
+
+    /// Store a cursor command. DECLARE takes its parameter types from the cursor's query; FETCH
+    /// describes the rows of its cursor.
+    fn prepare_cursor_command(
+        &mut self,
+        name: &str,
+        text: &str,
+        command: &SimpleStatement,
+        declared: &[TypeId],
+        from_sql: bool,
+    ) -> Result<()> {
+        if self.block == BlockState::Failed {
+            return Err(pgarbor_core::error::in_failed_transaction());
+        }
+        let mut param_types = declared.to_vec();
+        let mut columns = None;
+        match command {
+            SimpleStatement::Declare { query, .. } => {
+                if let Some(txn) = self.txn.as_mut() {
+                    txn.begin_statement()?;
+                }
+                let env = self.refresh_env()?;
+                let ctx = self.bind_context(&env, declared.to_vec())?;
+                param_types = pgarbor_sql::bind(query, &ctx)?.param_types;
+            }
+            SimpleStatement::Read { name: cursor, moving: false, .. } => columns = self.cursor_columns(cursor)?,
+            _ => {}
+        }
+        let env = self.refresh_env()?;
+        let prepare_time = self.statement_timestamp()?;
+        self.prepared.put(PreparedStatement {
+            name: name.to_string(),
+            text: text.to_string(),
+            raw: None,
+            declared: declared.to_vec(),
+            param_types,
+            columns,
+            bound: None,
+            catalog_version: env.snapshot().version(),
+            generic_plan: None,
+            from_sql,
+            prepare_time,
+            generic_plans: 0,
+            custom_plans: 0,
+            bound_snapshot: Some(env.snapshot().clone()),
         });
         Ok(())
     }
@@ -533,6 +632,11 @@ impl Session {
                 ),
             ));
         }
+        if let Some(command) = cursor_command(&ps.text)? {
+            let out = self.run_cursor_with(&command, &params)?;
+            self.pending_notices.extend(out.notices);
+            return Ok(out.result);
+        }
         let stmt = match ps.bound.as_ref() {
             Some(s) => s,
             None => return Ok(StatementResult::Empty),
@@ -694,6 +798,36 @@ mod tests {
     #[test]
     fn command_names_for_read_only_messages() {
         assert_eq!(command_name(&BoundStatement::Empty), "EXECUTE");
+    }
+
+    #[test]
+    fn cursor_commands_prepare_and_execute_over_the_extended_path() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("BEGIN; DECLARE c CURSOR FOR SELECT 1").unwrap();
+        let described = s.prepare("f", "-- next\nfetch c", &[]).unwrap();
+        assert_eq!(described.columns.map(|c| c.len()), Some(1));
+        assert_eq!(s.execute_prepared("f", &[]).unwrap().rows().len(), 1);
+        assert!(cursor_command("SELECT 1").unwrap().is_none());
+    }
+
+    #[test]
+    fn rule_actions_take_new_star_notify_and_a_with_list() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "CREATE TABLE l (a int)",
+            "CREATE RULE n AS ON INSERT TO t DO ALSO NOTIFY x",
+            "CREATE RULE r AS ON INSERT TO t DO INSTEAD INSERT INTO l VALUES (new.*)",
+            "DROP RULE n ON t",
+            "WITH w AS (SELECT 7 AS v) INSERT INTO t SELECT v FROM w",
+        ] {
+            let out = s.simple_query(sql).expect(sql);
+            assert!(!out.is_empty(), "{sql}");
+        }
+        let out = s.simple_query("SELECT a FROM l").unwrap();
+        assert_eq!(out.last().unwrap().result.rows().len(), 1);
     }
 
     #[test]

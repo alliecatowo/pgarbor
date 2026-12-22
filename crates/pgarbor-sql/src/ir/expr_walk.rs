@@ -521,12 +521,16 @@ impl BoundExpr {
     /// SQL value functions are STABLE; sub-links are treated as VOLATILE (sub-queries are opaque); a cast
     /// is as volatile as the cast, input and output functions it calls.
     pub fn volatility(&self) -> Volatility {
+        self.volatility_with(&mut |_| None)
+    }
+    /// [`Self::volatility`] with `call` replacing the declared volatility of the calls it answers for.
+    pub fn volatility_with(&self, call: &mut dyn FnMut(&FuncCallExpr) -> Option<Volatility>) -> Volatility {
         let mut worst = Volatility::Immutable;
         self.walk(&mut |e| {
             let v = match &e.kind {
-                ExprKind::FuncCall(f) => {
-                    text_conversion_volatility(f.func, f.args.iter()).unwrap_or(f.volatility)
-                }
+                ExprKind::FuncCall(f) => call(f)
+                    .or_else(|| text_conversion_volatility(f.func, f.args.iter()))
+                    .unwrap_or(f.volatility),
                 ExprKind::Op(o) => {
                     text_conversion_volatility(o.op.proc, o.args.iter()).unwrap_or(o.op.volatility)
                 }

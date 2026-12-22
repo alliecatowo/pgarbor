@@ -33,6 +33,8 @@ pub struct CatalogEnv {
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
     pub(crate) record_shapes: Arc<RecordShapes>,
+    /// The table a CREATE TABLE is binding expressions for (`pending`).
+    pub(crate) pending: crate::pending::PendingSlot,
 }
 
 /// What decides how names in SQL text bind: two environments with the same context give the same
@@ -105,6 +107,7 @@ impl CatalogEnv {
             check_function_bodies: true,
             stored: Default::default(),
             stored_casts: Default::default(),
+            pending: Default::default(),
             committed: None,
             branch_catalogs: None,
             record_shapes: Arc::default(),

@@ -234,6 +234,8 @@ pub struct Binder<'a> {
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
     /// Scratch map for modules that need to remember a per-statement fact by name.
     pub scratch: HashMap<&'static str, String>,
+    /// The first `$n` bound in this statement: number and position.
+    pub first_param_ref: Option<(u32, Option<u32>)>,
     /// Identity option lists of the statement (`identity_opts`), consumed front to back by each
     /// identity column the binder processes.
     pub identity_groups: VecDeque<crate::identity_opts::IdentityGroup>,
@@ -279,6 +281,7 @@ impl<'a> Binder<'a> {
             merge_target: false,
             deps: Vec::new(),
             scratch: HashMap::new(),
+            first_param_ref: None,
             identity_groups: VecDeque::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
