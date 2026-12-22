@@ -288,6 +288,7 @@ fn stage_tokens(
     let toks = at_local(toks);
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
+    let toks = values_subqueries(toks);
 
     let mut identity_groups = Vec::new();
     let mut fk_set_groups = Vec::new();
@@ -1605,6 +1606,58 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
         Some(last) => matches!(bare_word(&last.token).as_deref(), Some("OPERATOR" | "EXISTS")),
         None => false,
     }
+}
+
+/// `(VALUES ...)` written where an expression is expected is a subquery (gram.y `select_with_parens`),
+/// which sqlparser reads as a call of a function `values`. It becomes `(SELECT * FROM (VALUES ...) AS
+/// "*VALUES*")`, which returns the same columns. Only positions that cannot start a FROM item are rewritten.
+fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize, w: &str| bare_word(&toks[i].token).as_deref() == Some(w);
+    let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    for w in significant.windows(3) {
+        let (before, open, first) = (w[0], w[1], w[2]);
+        let expression_position = matches!(
+            toks[before].token,
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::Plus | Token::Minus
+        ) || ["SELECT", "LIMIT", "OFFSET", "WHERE", "THEN", "ELSE"].iter().any(|k| word(before, k));
+        if !expression_position || !matches!(toks[open].token, Token::LParen) || !word(first, "VALUES") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let close = (open..toks.len()).find(|&i| {
+            match toks[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        if let Some(close) = close {
+            opens.push(open);
+            closes.push(close);
+        }
+    }
+    if opens.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + opens.len() * 16);
+    for (i, t) in toks.iter().enumerate() {
+        let span = t.span;
+        let at = |token| TokenWithSpan::new(token, span);
+        let space = || at(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space));
+        if closes.contains(&i) {
+            out.extend([at(Token::RParen), space(), at(Token::make_keyword("AS")), space()]);
+            out.push(at(Token::make_word("*VALUES*", Some('"'))));
+        }
+        out.push(t.clone());
+        if opens.contains(&i) {
+            out.extend([at(Token::make_keyword("SELECT")), space(), at(Token::Mul), space()]);
+            out.extend([at(Token::make_keyword("FROM")), space(), at(Token::LParen)]);
+        }
+    }
+    out
 }
 
 /// Spells the operator runs that PostgreSQL's lexer reads as one operator (`===`, `!==`, `=!`).

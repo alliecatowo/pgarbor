@@ -206,12 +206,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
-            if alias.is_some() {
-                return Err(diag::unsupported_construct("alias on a parenthesized join", None));
-            }
+            let base = b.scope()?.namespace.len();
             let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
             for j in &table_with_joins.joins {
                 item = join::bind_join(b, item, j)?;
+            }
+            if let Some(alias) = alias {
+                join::apply_join_alias(b, base, alias)?;
             }
             Ok(item)
         }
@@ -656,6 +657,7 @@ fn bind_function_factor(
             let ty = types::resolve_data_type(b, dt, None)?.id;
             cols.push(RangeColumn { name: col_name, ty, dropped: false });
         }
+        name_record_result(b, &mut call, &cols)?;
         cols
     } else if composite {
         if any_typed {
@@ -1041,7 +1043,7 @@ fn bind_rows_from(
         if first_name.is_none() {
             first_name = Some(qn.name.clone());
         }
-        let call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+        let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
         let func_oid = match &call.kind {
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
@@ -1067,6 +1069,7 @@ fn bind_rows_from(
                 let ty = types::resolve_data_type(b, dt, None)?.id;
                 cols.push(RangeColumn { name: col_name, ty, dropped: false });
             }
+            name_record_result(b, &mut call, &cols)?;
             cols
         } else if composite {
             if !defs.is_empty() {
@@ -1188,6 +1191,16 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     }
     let columns = rel.columns.iter().filter(|c| !c.dropped);
     Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
+}
+
+/// A builtin record function learns the names and types of its column definition list from the
+/// result type of the call.
+fn name_record_result(b: &Binder, call: &mut BoundExpr, columns: &[RangeColumn]) -> Result<()> {
+    if matches!(&call.kind, ExprKind::FuncCall(f) if f.func < pgarbor_common::ids::FIRST_NORMAL_OID) {
+        let columns = columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+        call.ty = b.env.record_shapes().named_record_type(columns)?;
+    }
+    Ok(())
 }
 
 fn only_record_error(pos: Option<u32>) -> PgError {

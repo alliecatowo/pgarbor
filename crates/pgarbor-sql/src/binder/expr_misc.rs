@@ -53,6 +53,7 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
+use sqlparser::ast::Spanned;
 use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
 
 use pgarbor_catalog::ObjectAddress;
@@ -86,6 +87,16 @@ fn case_mismatch_position(env: &dyn TypeEnv, results: &[BoundArg]) -> Option<u32
     None
 }
 
+/// Position of the `WHEN` that introduces `condition`, else of the condition itself.
+fn when_position(b: &Binder, condition: &Expr) -> Option<u32> {
+    let keyword = b.src.byte_offset(condition.span().start).and_then(|end| {
+        let head = b.src.slice(0, end).trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+        let start = head.len().checked_sub(4)?;
+        head.get(start..).filter(|word| word.eq_ignore_ascii_case("when")).map(|_| b.src.pos_of_byte(start))
+    });
+    keyword.or_else(|| b.pos(condition))
+}
+
 /// `Expr::Case`.
 pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let Expr::Case { operand, conditions, else_result, .. } = e else {
@@ -107,7 +118,8 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         let cond = match &arg {
             Some(op_expr) => {
                 let w = bind_arg(b, &cw.condition, ec)?;
-                let p = b.pos(&cw.condition);
+                // PG builds the comparison at the WHEN keyword (`makeSimpleA_Expr` with the arm's location).
+                let p = when_position(b, &cw.condition);
                 let placeholder = BoundExpr::new(ExprKind::CaseTestValue, op_expr.ty);
                 make_op(b, "=", Some(BoundArg::new(placeholder, None)), w, p)?
             }

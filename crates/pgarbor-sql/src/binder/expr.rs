@@ -174,13 +174,23 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
+                // gram.y: `x LIKE ANY (..)` is `x ~~ ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
+                // gram.y: `x ILIKE ANY (..)` is `x ~~* ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
