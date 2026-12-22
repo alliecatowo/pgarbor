@@ -70,6 +70,7 @@ pub fn update_member(
     rowid: u64,
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
+    rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
     let old_parent = partition::convert_row(&mtd, td, &old_member);
     let new_parent = dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?;
@@ -100,7 +101,7 @@ pub fn update_member(
             return Err(partition::partition_constraint_error(ex, &mtd, &new_member));
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
-        if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member)? {
+        if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
             return Ok(None);
         }
         let root = table_desc(&*ex.cx, td.oid)?;
@@ -111,15 +112,16 @@ pub fn update_member(
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
     let hint = if has_trigger { None } else { Some(modified.as_slice()) };
-    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated)?;
+    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated, "updated")?;
     Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.
 pub fn delete_member(ex: &mut Executor, td: &TableDesc, member: Oid, rowid: u64) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
+    dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
-    if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member)? {
+    if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
         return Ok(None);
     }
     Ok(Some((member, partition::convert_row(&mtd, td, &old_member))))

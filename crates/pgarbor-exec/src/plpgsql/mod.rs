@@ -405,9 +405,7 @@ fn run_trigger_function(
     if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
         cx.stmt.view = None;
     }
-    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    let result = interp.run_block_top(cx, &ast.block);
-    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    let result = at_trigger_depth(|| interp.run_block_top(cx, &ast.block));
     cx.stmt.view = caller_view;
     interp.close_local_cursors();
     result?;
@@ -506,6 +504,15 @@ fn run_event_trigger_function(cx: &mut ExecContext, f: &Function, event: &str, t
     cx.stmt.view = caller_view;
     interp.close_local_cursors();
     result
+}
+
+/// Run `body` as the work of a trigger, which `pg_trigger_depth()` counts. Referential actions are
+/// triggers in PostgreSQL and count as well.
+pub(crate) fn at_trigger_depth<T>(body: impl FnOnce() -> T) -> T {
+    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let out = body();
+    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    out
 }
 
 pub(crate) fn trigger_depth() -> i32 {

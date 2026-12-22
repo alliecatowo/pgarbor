@@ -108,3 +108,171 @@ fn a_returned_row_of_another_type_is_matched_by_position() {
     execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON r FOR EACH ROW EXECUTE FUNCTION f()");
     assert_eq!(failure(&mut s, "INSERT INTO r VALUES (1, 'a', 1)").message, SHAPE);
 }
+
+/// Assert the 27000 error for a `change` of a row a nested command wrote.
+fn self_modified(s: &mut Session, sql: &str, change: &str) -> PgError {
+    let err = failure(s, sql);
+    assert_eq!(err.sqlstate.code(), "27000", "{sql}");
+    let expected = format!("tuple to be {change} was already modified by an operation triggered by the current command");
+    assert_eq!(err.message, expected, "{sql}");
+    assert_eq!(
+        err.hint.as_deref(),
+        Some("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
+    );
+    err
+}
+
+#[test]
+fn a_row_its_own_before_trigger_wrote_is_not_overwritten() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int4 PRIMARY KEY, v int4 CHECK (v < 100))");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
+    define(&mut s, "same", "BEGIN IF pg_trigger_depth() < 2 THEN UPDATE t SET v = v WHERE id = old.id; END IF; \
+                            IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END");
+    define(&mut s, "other", "BEGIN IF pg_trigger_depth() < 2 THEN UPDATE t SET v = v + 1 WHERE id <> old.id; END IF; \
+                             IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END");
+    define(&mut s, "undone", "BEGIN BEGIN IF pg_trigger_depth() < 2 THEN UPDATE t SET v = v + 1 WHERE id = old.id; \
+                              END IF; RAISE 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; RETURN new; END");
+    let merge = "MERGE INTO t USING (VALUES (1), (2)) s(i) ON t.id = s.i WHEN MATCHED THEN";
+
+    execute(&mut s, "CREATE TRIGGER b BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION same()");
+    self_modified(&mut s, "UPDATE t SET v = 5 WHERE id = 1", "updated");
+    self_modified(&mut s, "INSERT INTO t VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET v = 7", "updated");
+    self_modified(&mut s, "DELETE FROM t WHERE id = 2", "deleted");
+    self_modified(&mut s, &format!("{merge} UPDATE SET v = 3"), "updated or deleted");
+    self_modified(&mut s, &format!("{merge} DELETE"), "updated or deleted");
+    // The new row's constraints are checked first.
+    assert_eq!(failure(&mut s, "UPDATE t SET v = 800 WHERE id = 1").sqlstate.code(), "23514");
+
+    execute(&mut s, "DROP TRIGGER b ON t");
+    execute(&mut s, "CREATE TRIGGER b BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION other()");
+    for sql in ["UPDATE t SET v = 5", "DELETE FROM t", &format!("{merge} UPDATE SET v = 3"), &format!("{merge} DELETE")] {
+        self_modified(&mut s, sql, "updated");
+    }
+    assert_eq!(lines(&mut s, "t"), ["(1,1)", "(2,2)"]);
+
+    // A write that was rolled back does not count.
+    execute(&mut s, "DROP TRIGGER b ON t");
+    execute(&mut s, "CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION undone()");
+    execute(&mut s, "UPDATE t SET v = 7 WHERE id = 1");
+    assert_eq!(lines(&mut s, "t"), ["(1,7)", "(2,2)"]);
+}
+
+#[test]
+fn statement_triggers_and_volatile_functions_cannot_lose_their_writes() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (id int4 PRIMARY KEY, v int4)",
+        "CREATE INDEX ON t (v)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "CREATE FUNCTION bump(int4) RETURNS int4 LANGUAGE plpgsql AS $$ BEGIN \
+         UPDATE t SET v = v + 1 WHERE id = $1; RETURN 50; END $$",
+    ] {
+        execute(&mut s, sql);
+    }
+    self_modified(&mut s, "UPDATE t SET v = bump(id)", "updated");
+    self_modified(&mut s, "DELETE FROM t WHERE bump(id) = 50", "deleted");
+    self_modified(&mut s, "INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = bump(1)", "updated");
+    execute(&mut s, "UPDATE t SET v = bump(1) WHERE id = 2");
+    assert_eq!(lines(&mut s, "t"), ["(1,2)", "(2,50)"]);
+
+    define(&mut s, "first", "BEGIN IF pg_trigger_depth() = 1 THEN UPDATE t SET v = v + 100 WHERE id = 1; END IF; \
+                             RETURN NULL; END");
+    execute(&mut s, "CREATE TRIGGER b BEFORE UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION first()");
+    execute(&mut s, "UPDATE t SET v = v + 1 WHERE id = 2");
+    assert_eq!(lines(&mut s, "t"), ["(1,102)", "(2,51)"]);
+    self_modified(&mut s, "UPDATE t SET v = v + 1", "updated");
+    self_modified(&mut s, "DELETE FROM t", "deleted");
+}
+
+#[test]
+fn upserts_notice_rows_written_by_triggers_and_other_statement_parts() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int4 PRIMARY KEY, v int4)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
+    // A row the upsert updated is skipped by the statement's other parts.
+    execute(&mut s, "WITH a AS (INSERT INTO t AS x VALUES (1, 50) ON CONFLICT (id) DO UPDATE SET v = 50 RETURNING x.id) \
+                     UPDATE t SET v = t.v + 1000 FROM a");
+    assert_eq!(lines(&mut s, "t"), ["(1,50)", "(2,1002)"]);
+
+    define(&mut s, "f", "BEGIN UPDATE t SET v = v + 1 WHERE id = new.id; RETURN new; END");
+    execute(&mut s, "CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()");
+    for action in ["DO UPDATE SET v = excluded.v", "DO UPDATE SET v = excluded.v WHERE false"] {
+        let err = failure(&mut s, &format!("INSERT INTO t VALUES (1, 5) ON CONFLICT (id) {action}"));
+        assert_eq!(err.sqlstate.code(), "21000");
+        assert_eq!(err.message, "ON CONFLICT DO UPDATE command cannot affect row a second time");
+    }
+    execute(&mut s, "INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO NOTHING");
+    assert_eq!(lines(&mut s, "t"), ["(1,51)", "(2,1002)"]);
+
+    // Rows of different partitions are different rows, whatever their row ids.
+    for sql in [
+        "CREATE TABLE k (p int4, id int4, v int4, PRIMARY KEY (p, id)) PARTITION BY LIST (p)",
+        "CREATE TABLE k1 PARTITION OF k FOR VALUES IN (1)",
+        "CREATE TABLE k2 PARTITION OF k FOR VALUES IN (2)",
+        "INSERT INTO k VALUES (2, 1, 0)",
+        "INSERT INTO k VALUES (1, 1, 1), (2, 1, 1) ON CONFLICT (p, id) DO UPDATE SET v = k.v + 10",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(lines(&mut s, "k"), ["(1,1,1)", "(2,1,10)"]);
+}
+
+#[test]
+fn partition_moves_notice_rows_their_triggers_wrote() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE pt (id int4, v int4) PARTITION BY LIST (id)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)",
+        "CREATE TABLE pt2 PARTITION OF pt FOR VALUES IN (2)",
+        "INSERT INTO pt VALUES (1, 1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    define(&mut s, "f", "BEGIN IF pg_trigger_depth() < 2 THEN UPDATE pt SET v = v + 1 WHERE id = old.id; END IF; RETURN new; END");
+    execute(&mut s, "CREATE TRIGGER u BEFORE UPDATE ON pt FOR EACH ROW EXECUTE FUNCTION f()");
+    self_modified(&mut s, "UPDATE pt SET v = 5", "updated");
+    self_modified(&mut s, "UPDATE pt SET id = 2", "deleted");
+    execute(&mut s, "CREATE TRIGGER d BEFORE DELETE ON pt FOR EACH ROW EXECUTE FUNCTION f()");
+    self_modified(&mut s, "UPDATE pt SET id = 2", "updated");
+    assert_eq!(lines(&mut s, "pt"), ["(1,1)"]);
+}
+
+#[test]
+fn referential_actions_run_as_a_nested_command_of_the_table_owner() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE child_owner",
+        "CREATE TABLE p (id int4 PRIMARY KEY)",
+        "CREATE TABLE c (k int4 PRIMARY KEY, pid int4 REFERENCES p ON UPDATE CASCADE ON DELETE CASCADE, who text)",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c VALUES (1, 1), (2, 1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    define(&mut s, "f", "BEGIN new.who = current_user || pg_trigger_depth(); RETURN new; END");
+    execute(&mut s, "CREATE TRIGGER b BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION f()");
+    execute(&mut s, "ALTER TABLE c OWNER TO child_owner");
+    execute(&mut s, "UPDATE p SET id = 10 WHERE id = 1");
+    assert_eq!(lines(&mut s, "c"), ["(1,10,child_owner2)", "(2,10,child_owner2)"]);
+    assert_eq!(lines(&mut s, "(SELECT current_user = session_user AS same)"), ["(t)"]);
+
+    execute(&mut s, "ALTER TABLE c OWNER TO CURRENT_USER");
+    let update = "SQL statement \"UPDATE ONLY \"public\".\"c\" SET \"pid\" = $1 WHERE $2 OPERATOR(pg_catalog.=) \"pid\"\"";
+    let delete = "SQL statement \"DELETE FROM ONLY \"public\".\"c\" WHERE $1 OPERATOR(pg_catalog.=) \"pid\"\"";
+    for (rows, deleting) in [("k = old.k", "deleted"), ("k <> old.k", "updated")] {
+        define(&mut s, "f", &format!(
+            "BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET who = 'x' WHERE {rows}; END IF; \
+             IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END"
+        ));
+        let err = self_modified(&mut s, "UPDATE p SET id = 11 WHERE id = 10", "updated");
+        assert_eq!(err.context.as_deref(), Some(update));
+        let err = self_modified(&mut s, "DELETE FROM p WHERE id = 10", deleting);
+        assert_eq!(err.context.as_deref(), Some(delete));
+    }
+}

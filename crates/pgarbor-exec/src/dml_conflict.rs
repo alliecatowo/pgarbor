@@ -44,8 +44,9 @@ const MAX_ATTEMPTS: usize = 8;
 // CONTRACT
 #[derive(Debug, Default)]
 pub struct ConflictState {
-    /// Row ids inserted or updated by the statement so far.
-    pub touched: HashSet<u64>,
+    /// Rows inserted or updated by the statement so far. Row ids are per table, and a partitioned
+    /// target stores into several.
+    pub touched: HashSet<(Oid, u64)>,
 }
 
 /// What happened to the proposed row.
@@ -75,7 +76,7 @@ pub fn insert_or_resolve(
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
-                state.touched.insert(rowid);
+                state.touched.insert((td.oid, rowid));
                 return Ok(ConflictOutcome::Inserted { rowid, row: full_row });
             }
             // A concurrent inserter won the race after our probe: probe again, it now finds the winner.
@@ -103,7 +104,8 @@ fn resolve_conflict(
         ConflictPlanAction::DoUpdate { assignments, where_ } => (assignments, where_),
     };
     let ConflictRow { rowid, row: existing, .. } = found;
-    if state.touched.contains(&rowid) {
+    // A BEFORE INSERT trigger may have written the row too.
+    if state.touched.contains(&(td.oid, rowid)) || crate::rowstore::written_since_query_start(ex, td.oid, rowid) {
         return Err(error::on_conflict_affects_row_twice());
     }
     let ncols = td.ncols();
@@ -141,7 +143,7 @@ fn resolve_conflict(
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };
-    state.touched.insert(rowid);
+    state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
 }
 
