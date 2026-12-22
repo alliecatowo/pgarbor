@@ -32,7 +32,7 @@
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
 use pgarbor_catalog::errors::cannot_alter_type_column_uses_it;
-use pgarbor_catalog::FollowUp;
+use pgarbor_catalog::{FollowUp, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::ir::BoundExpr;
@@ -303,16 +303,22 @@ fn sequence_params(se: &SessionEnv, oid: Oid) -> Result<SequenceParams> {
 /// session's catalog, executable over a table row. `None` when the column has no default.
 fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExpr>> {
     let relation = se.env.snapshot().relation(rel).ok_or_else(|| error::relation_vanished(rel))?;
-    let stored = match relation.columns.iter().find(|c| c.attnum == attnum).and_then(|c| c.default.as_ref()) {
-        Some(d) => d.expr.clone(),
-        None => return Ok(None),
-    };
-    let (name, ty) = relation
+    let col = relation
         .columns
         .iter()
         .find(|c| c.attnum == attnum)
-        .map(|c| (c.name.clone(), c.type_id))
         .ok_or_else(|| PgError::internal(format!("attnum {attnum} of relation {rel} does not exist")))?;
+    // PG `build_column_default`: an identity column without its own default takes
+    // `nextval(<identity sequence>)`, the same text a serial column stores as its default.
+    let stored = match (&col.default, &col.identity) {
+        (Some(d), _) => d.expr.clone(),
+        (None, Some(identity)) => {
+            let qn = se.env.qualified_class_name(identity.sequence)?;
+            StoredExpr::new(format!("nextval('{}'::regclass)", qn.replace('\'', "''")))
+        }
+        (None, None) => return Ok(None),
+    };
+    let (name, ty) = (col.name.clone(), col.type_id);
     let bound = tabledesc::bind_column_default_text(se, &stored, rel, &name, ty)?;
     Ok(Some(tabledesc::columns_to_input_refs(bound)?))
 }
