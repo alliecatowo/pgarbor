@@ -146,6 +146,11 @@ impl ColumnSpec {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstraintSpecKind {
+    /// `ALTER TABLE ... ADD [CONSTRAINT n] {PRIMARY KEY | UNIQUE} USING INDEX index`.
+    UsingIndex {
+        index: String,
+        primary: bool,
+    },
     PrimaryKey {
         columns: Vec<String>,
         /// `INCLUDE (...)` columns of the backing index.
