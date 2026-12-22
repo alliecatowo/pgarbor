@@ -175,6 +175,10 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     } else {
         pgarbor_core::locks::LockMode::AccessExclusive
     };
+    if concurrently {
+        // The concurrent refresh also reads the old contents.
+        crate::rel_locks::lock_relation(cx, view, pgarbor_core::locks::LockMode::AccessShare)?;
+    }
     crate::rel_locks::lock_relation(cx, view, mode)?;
     ddl_command(cx, "REFRESH MATERIALIZED VIEW", |ddl| {
         if concurrently {

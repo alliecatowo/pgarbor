@@ -175,6 +175,13 @@ pub fn kv_scan_vec(
     Ok(out)
 }
 
+/// ROW EXCLUSIVE on a sequence being advanced (PG `init_sequence`), so ALTER SEQUENCE and DROP wait.
+/// After a wait the caller's sequence parameters may be stale: the statement starts again.
+fn lock_sequence(txn: &mut impl ExecTxn, relid: RelId) -> Result<()> {
+    txn.lock_relation(relid, LockMode::RowExclusive, WaitPolicy::Block)?;
+    Ok(())
+}
+
 impl ExecTxn for TxnKv<'_> {
     fn txn_id(&self) -> u64 {
         self.txn().id().0
@@ -250,23 +257,28 @@ impl ExecTxn for TxnKv<'_> {
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
         self.txn().check_not_failed()?;
-        match self.txn_mut().lock_relation(relid, mode, policy)? {
-            pgarbor_core::AcquireResult::Acquired { newly } => {
-                // A statement that may have waited for DDL must be planned again against the
-                // catalog that DDL committed. Readers only do so where every statement takes a
-                // fresh snapshot; transaction snapshots keep their catalog.
-                let reader = mode == LockMode::AccessShare
-                    && newly
-                    && self.txn().isolation().uses_statement_snapshot();
-                if (mode == LockMode::RowExclusive || reader)
-                    && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?
-                {
-                    return Err(crate::error::catalog_retry());
-                }
-                Ok(true)
-            }
-            pgarbor_core::AcquireResult::NotAvailable => Ok(false),
+        // Ask without waiting first: what a statement must redo depends on whether it waited.
+        let mut waited = false;
+        let mut res = self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)?;
+        if res == pgarbor_core::AcquireResult::NotAvailable && policy == WaitPolicy::Block {
+            res = self.txn_mut().lock_relation(relid, mode, policy)?;
+            waited = true;
         }
+        if res == pgarbor_core::AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
+        // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
+        // Transaction snapshots keep their view.
+        let stale_reader = waited
+            && self.txn().isolation().uses_statement_snapshot()
+            && !self.txn().snapshot_matches_head(None)?;
+        let stale_writer = mode == LockMode::RowExclusive
+            && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?;
+        if stale_reader || stale_writer {
+            return Err(crate::error::catalog_retry());
+        }
+        Ok(true)
     }
 
     fn ensure_rewrite_snapshot(&self) -> Result<()> {
@@ -297,9 +309,11 @@ impl ExecTxn for TxnKv<'_> {
         pgarbor_core::alloc::next_oid(self.txn(), seed)
     }
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
+        lock_sequence(self, relid)?;
         seqstore::nextval(self.txn_mut(), relid, params)
     }
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
+        lock_sequence(self, relid)?;
         seqstore::setval(self.txn_mut(), relid, params, value, is_called)
     }
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {

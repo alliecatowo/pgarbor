@@ -49,7 +49,8 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
-use pgarbor_core::{BackendState, Txn};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
 use pgarbor_catalog::model::RelKind;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
@@ -172,6 +173,26 @@ impl Session {
         pgarbor_sql::bind(raw, &ctx)
     }
 
+    /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and
+    /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
+    /// the lock holder may have changed: bind it again.
+    fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
+        if views.is_empty() || self.block == BlockState::Failed {
+            return Ok(());
+        }
+        let txn = self.live_txn()?;
+        for &view in views {
+            let mode = LockMode::AccessShare;
+            if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
+                txn.lock_relation(view, mode, WaitPolicy::Block)?;
+                if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(None)? {
+                    return Err(pgarbor_exec::error::catalog_retry());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Everything of `run_statement` between the activity bookkeeping (module docs, steps 1-8).
     fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
@@ -232,8 +253,9 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices } = bound;
+        let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
         notices.extend(bind_notices);
+        self.lock_views(&views)?;
 
         if let BoundStatement::Drop(drop) = &statement {
             if raw.drops_index_concurrently()? {

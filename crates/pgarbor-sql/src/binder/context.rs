@@ -54,6 +54,9 @@ pub struct BindOutput {
     pub param_types: Vec<TypeId>,
     /// NOTICE-severity diagnostics raised during binding (identifier truncation, ...), in order.
     pub notices: Vec<PgError>,
+    /// Every view the statement reads, nested ones included. Views are expanded here and have no
+    /// scan of their own, so the session takes their ACCESS SHARE locks from this list.
+    pub views: Vec<Oid>,
 }
 
 /// An already-bound argument together with the source position of the AST node it came from, so
@@ -200,6 +203,8 @@ pub struct Binder<'a> {
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
+    /// See [`BindOutput::views`].
+    pub views: Vec<Oid>,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
@@ -237,6 +242,7 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             expanding_views: Vec::new(),
+            views: Vec::new(),
             deps: Vec::new(),
             scratch: HashMap::new(),
             identity_groups: VecDeque::new(),
