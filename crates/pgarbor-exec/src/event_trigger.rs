@@ -128,6 +128,15 @@ fn commands_listable(tag: &str, none_created: bool) -> bool {
     }
 }
 
+fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident: &ObjectIdentity) -> bool {
+    before.existing_temp_namespace().is_some_and(|temp| {
+        ident.schema.as_deref().and_then(|name| before.lookup_namespace(name)) == Some(temp)
+            || (addr.class == ObjClass::Namespace && addr.oid == temp)
+            || (addr.class == ObjClass::Relation
+                && before.snapshot().class_identity(addr.oid).is_some_and(|(ns, _, _)| ns == temp))
+    })
+}
+
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
 /// catalog the statement started from (dropped objects are described there) and `after` the one it
 /// left (created objects are described there). Does nothing outside a command under event triggers.
@@ -141,12 +150,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
         if let Some(ident) = object_identity(before, addr)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
-            let temporary = before.existing_temp_namespace().is_some_and(|temp| {
-                ident.schema.as_deref().and_then(|name| before.lookup_namespace(name)) == Some(temp)
-                    || (addr.class == ObjClass::Namespace && addr.oid == temp)
-                    || (addr.class == ObjClass::Relation
-                        && before.snapshot().class_identity(addr.oid).is_some_and(|(ns, _, _)| ns == temp))
-            });
+            let temporary = dropped_object_is_temporary(before, addr, &ident);
             dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
         }
     }
@@ -338,6 +342,31 @@ mod tests {
         assert!(!commands_listable("ALTER TABLE", true));
         assert!(!commands_listable("GRANT", true));
         assert!(!commands_listable("CREATE FUNCTION", true));
+    }
+
+    #[test]
+    fn event_drop_listing_uses_actual_temp_namespace() -> Result<()> {
+        use pgarbor_catalog::model::{CatalogObject, Namespace};
+        use pgarbor_catalog::{CatalogSnapshot, SearchPath};
+        let (env, oids) = pgarbor_catalog::testing::with_tables(&[
+            ("temporary", &[("a", oids::INT4)]), ("ordinary", &[("a", oids::INT4)]),
+        ])?;
+        let mut data = env.snapshot().data().clone();
+        for (oid, name) in [(50000, "pg_temp_3"), (50001, "pg_template")] {
+            data.insert(CatalogObject::Namespace(Namespace { oid, name: name.into(), owner: 10, acl: None }));
+        }
+        for (table, ns) in oids.iter().zip([50000, 50001]) {
+            let rel = data.relations.get_mut(table).expect("table");
+            rel.namespace = ns;
+        }
+        let snap = CatalogSnapshot::build(env.snapshot().version(), data)?;
+        let env = env.with_snapshot(snap).with_temp_namespace(50000, &SearchPath::default())?;
+        for (oid, expected) in oids.into_iter().zip([true, false]) {
+            let addr = ObjectAddress::relation(oid);
+            let ident = object_identity(&env, &addr)?.expect("identity");
+            assert_eq!(dropped_object_is_temporary(&env, &addr, &ident), expected);
+        }
+        Ok(())
     }
 
     #[test]
