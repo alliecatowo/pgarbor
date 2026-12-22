@@ -223,3 +223,31 @@ fn partition_of_duplicate_columns_precede_defaults() {
         assert_eq!(error.message, format!("column \"{name}\" specified more than once"));
     }
 }
+
+#[test]
+fn sql_routines_reject_shell_types_without_body_checks() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TYPE sh");
+    execute(&mut s, "SET check_function_bodies = off");
+    for (sql, message) in [
+        ("CREATE FUNCTION f() RETURNS sh LANGUAGE sql AS 'SELECT NULL'", "return"),
+        ("CREATE FUNCTION f() RETURNS SETOF sh LANGUAGE sql AS 'SELECT NULL'", "return"),
+        ("CREATE FUNCTION f(sh) RETURNS int LANGUAGE sql AS 'SELECT 1'", "accept"),
+        ("CREATE FUNCTION f(OUT x sh) LANGUAGE sql AS 'SELECT NULL'", "accept"),
+        ("CREATE FUNCTION f() RETURNS TABLE(x sh) LANGUAGE sql AS 'SELECT NULL'", "accept"),
+        ("CREATE PROCEDURE f(sh) LANGUAGE sql AS 'SELECT 1'", "accept"),
+    ] {
+        let error = s.simple_query(sql).expect_err("shell type");
+        assert_eq!(error.sqlstate.code(), "42P13", "{sql}: {}", error.message);
+        assert_eq!(error.message, format!("SQL function cannot {message} shell type sh"), "{sql}");
+    }
+    for (sql, message) in [
+        ("CREATE FUNCTION f() RETURNS sh LANGUAGE plpgsql AS 'begin return null; end'", "return"),
+        ("CREATE FUNCTION f(sh) RETURNS int LANGUAGE plpgsql AS 'begin return 1; end'", "accept"),
+    ] {
+        let error = s.simple_query(sql).expect_err("shell type");
+        assert_eq!(error.sqlstate.code(), "0A000", "{sql}: {}", error.message);
+        assert_eq!(error.message, format!("PL/pgSQL functions cannot {message} type sh"), "{sql}");
+    }
+    execute(&mut s, "CREATE FUNCTION f(sh) RETURNS sh LANGUAGE internal AS 'int4in'");
+}

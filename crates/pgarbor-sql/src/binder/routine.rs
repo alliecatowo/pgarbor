@@ -315,6 +315,33 @@ fn def_error(msg: impl Into<String>, pos: Option<u32>) -> PgError {
     e
 }
 
+/// PG refuses a shell type in the signature of a SQL function (42P13), whether or not bodies are checked;
+/// every other language gets a notice.
+fn check_shell(b: &mut Binder<'_>, ty: Oid, dt: &DataType, lang: Oid, side: ShellSide, pos: Option<u32>) -> Result<()> {
+    if !pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell()) {
+        return Ok(());
+    }
+    let (verb, noun) = match side {
+        ShellSide::Argument => ("accept", "argument"),
+        ShellSide::Return => ("return", "return"),
+    };
+    let name = type_name_text(dt);
+    if lang == LANG_SQL {
+        return Err(def_error(format!("SQL function cannot {verb} shell type {name}"), pos));
+    }
+    let mut notice = PgError::notice(format!("{noun} type {name} is only a shell"));
+    notice.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+    notice.position = pos;
+    b.notice(notice);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ShellSide {
+    Argument,
+    Return,
+}
+
 /// The type of a parameter. PG prints an unknown parameter type unquoted, unlike a result type, and points at
 /// it.
 fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid> {
@@ -357,6 +384,7 @@ fn interpret_params(
     b: &mut Binder<'_>,
     written: &[(&RoutineParam, ArgMode)],
     is_procedure: bool,
+    lang: Oid,
 ) -> Result<(Vec<Param>, Option<Oid>)> {
     let env = b.env;
     let mut out: Vec<Param> = Vec::with_capacity(written.len());
@@ -364,6 +392,7 @@ fn interpret_params(
     let (mut n_out, mut have_variadic, mut have_defaults) = (0usize, false, false);
     for &(p, mode) in written {
         let ty = param_type(b, &p.data_type, p.type_pos)?;
+        check_shell(b, ty, &p.data_type, lang, ShellSide::Argument, p.type_pos)?;
         if p.setof {
             let what = if is_procedure { "procedures" } else { "functions" };
             return Err(def_error(format!("{what} cannot accept set arguments"), p.pos));
@@ -426,10 +455,10 @@ fn interpret_params(
 }
 
 /// `(result type, returns a set)`.
-fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) -> Result<(Oid, bool)> {
+fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>, lang: Oid) -> Result<(Oid, bool)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
-            // PG `compute_return_type`: a shell type is accepted with a notice.
+            // PG `compute_return_type`.
             let ret = lookup_data_type(b, data_type, None)
                 .map_err(|mut e| {
                     e.position = None;
@@ -437,11 +466,7 @@ fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) ->
                 })?
                 .id
                 .oid;
-            if pgarbor_types::TypeEnv::type_info(b.env, ret).is_some_and(|t| t.is_shell()) {
-                let mut n = PgError::notice(format!("return type {data_type} is only a shell"));
-                n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
-                b.notice(n);
-            }
+            check_shell(b, ret, data_type, lang, ShellSide::Return, None)?;
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",
@@ -577,8 +602,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
-    let (params, required) = interpret_params(b, &written, cr.is_procedure)?;
-    let (ret, retset) = result_type(b, cr, required)?;
+    let (params, required) = interpret_params(b, &written, cr.is_procedure, lang.oid)?;
+    let (ret, retset) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
         oid: 0,
@@ -699,6 +724,19 @@ fn validate(
         return validate_sql(b, f, source, analyzed);
     }
     let Some(source) = source else { return Ok(()) };
+    if lang.engine() == LanguageEngine::PlPgSql {
+        // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
+        let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
+        let refused = if shell(f.ret) {
+            Some(("return", f.ret))
+        } else {
+            f.args.iter().find(|a| shell(a.type_oid)).map(|a| ("accept", a.type_oid))
+        };
+        if let Some((verb, ty)) = refused {
+            let name = b.type_name(TypeId::of(ty));
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("PL/pgSQL functions cannot {verb} type {name}")));
+        }
+    }
     if lang.engine() == LanguageEngine::PlPgSql && f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
