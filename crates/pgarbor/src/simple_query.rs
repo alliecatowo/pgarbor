@@ -700,4 +700,36 @@ mod row_trigger_tests {
         s.simple_query("DROP FUNCTION f() CASCADE").unwrap();
         assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
     }
+
+    #[test]
+    fn on_conflict_non_arbiter_violation_leaves_no_phantom_row() -> pgarbor_common::Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE t (id int primary key, email text unique)")?;
+        s.simple_query("INSERT INTO t VALUES (1, 'a')")?;
+        for sql in [
+            "INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO UPDATE SET email = excluded.email",
+            "BEGIN; SAVEPOINT sp; INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO NOTHING",
+        ] {
+            let code = s.simple_query(sql).err().map(|e| e.sqlstate.code().to_string());
+            assert_eq!(code.as_deref(), Some("23505"), "{sql}");
+            s.simple_query("ROLLBACK").ok();
+            let out = s.simple_query("SELECT count(*) FROM t")?;
+            assert_eq!(out[0].result.rows(), &[vec![Datum::Int8(1)]], "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn on_conflict_do_update_recomputes_stored_generated_column() -> pgarbor_common::Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE g (id int primary key, a int, b int GENERATED ALWAYS AS (a * 2) STORED)")?;
+        s.simple_query("INSERT INTO g (id, a) VALUES (1, 1)")?;
+        s.simple_query("INSERT INTO g (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = excluded.a")?;
+        let out = s.simple_query("SELECT b FROM g")?;
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(10)]]);
+        Ok(())
+    }
 }
