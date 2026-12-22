@@ -246,30 +246,33 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
 }
 
 /// Resolve one TRUNCATE target to a table OID (PG `RangeVarCallbackForTruncate` + `truncate_check_rel`).
-fn truncate_target(env: &CatalogEnv, q: &QualName) -> Result<Oid> {
+/// PG raises these from the utility command with no parse location, so no position is attached.
+fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
     let schema = q.schema.as_deref();
-    let class = env.lookup_class(schema, &q.name).map_err(|e| at(e, q.pos))?;
+    let class = env.lookup_class(schema, &q.name)?;
     let oid = match class {
-        None => return Err(at(errors::relation_does_not_exist(schema, &q.name), q.pos)),
+        None => return Err(errors::relation_does_not_exist(schema, &q.name)),
         Some(ClassRef::Relation(oid)) => oid,
         // Indexes and sequences are not tables (PG checks the relkind after the lookup).
-        Some(_) => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        Some(_) => return Err(errors::not_a(&q.name, "table")),
     };
     let snap = env.snapshot();
-    let rel = snap.relation(oid).ok_or_else(|| at(errors::cache_lookup_failed("relation", oid), q.pos))?;
+    let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::ForeignTable => {
             // PGArbor has no foreign data wrappers, so no FDW supports TRUNCATE.
-            return Err(at(
-                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)),
-                q.pos,
-            ));
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)));
         }
-        _ => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        _ => return Err(errors::not_a(&q.name, "table")),
+    }
+    if only && rel.kind == RelKind::PartitionedTable {
+        // A partitioned table has no storage of its own; its partitions are the data to truncate.
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
+            .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
     }
     if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
-        return Err(at(errors::system_catalog_permission(&q.name), q.pos));
+        return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)
 }
@@ -295,15 +298,15 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let env = b.env;
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
     for target in &t.table_names {
-        // `BoundTruncate` carries no ONLY flag, so `TRUNCATE ONLY` would also truncate descendants;
-        // refuse it rather than run the wrong statement.
-        if target.only {
-            return Err(diag::unsupported_construct("TRUNCATE ONLY", b.pos(&target.name)));
-        }
         let q = name_of(b, &target.name)?;
-        let oid = truncate_target(env, &q)?;
-        if !tables.contains(&oid) {
-            tables.push(oid);
+        let oid = truncate_target(env, &q, target.only)?;
+        // Without ONLY the statement also truncates every inheritance and partition descendant
+        // (PG `find_all_inheritors`), appended after the named table in tree order.
+        let members = if target.only { vec![oid] } else { env.snapshot().inheritance_tree(oid) };
+        for member in members {
+            if !tables.contains(&member) {
+                tables.push(member);
+            }
         }
     }
     Ok(BoundStatement::Truncate(BoundTruncate { tables, restart_identity, cascade }))
@@ -702,12 +705,16 @@ mod tests {
 
     /// Catalog with one `public.<name>(a int4)` table; returns the env after its creation.
     fn env_with_table(name: &str) -> Result<CatalogEnv> {
+        env_with_rel(name, RelKind::Table)
+    }
+
+    fn env_with_rel(name: &str, kind: RelKind) -> Result<CatalogEnv> {
         let (mut kv, env) = testing::bootstrapped()?;
         let spec = CreateTableSpec {
             namespace: PUBLIC_NAMESPACE,
             name: name.to_string(),
             owner: BOOTSTRAP_SUPERUSER,
-            kind: RelKind::Table,
+            kind,
             persistence: Persistence::Permanent,
             columns: vec![ColumnSpec::new("a", TypeId::of(oids::INT4))],
             constraints: Vec::new(),
@@ -881,10 +888,22 @@ mod tests {
     }
 
     #[test]
-    fn truncate_only_is_refused_with_0a000() -> Result<()> {
+    fn truncate_only_skips_descendants_and_plain_truncate_includes_them() -> Result<()> {
         let env = env_with_table("t")?;
-        let err = with_binder(&env, "truncate only t", bind_truncate).err().expect("TRUNCATE ONLY must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+        let expected = table_oid(&env, "t");
+        match with_binder(&env, "truncate only t", bind_truncate)? {
+            BoundStatement::Truncate(t) => assert_eq!(t.tables, vec![expected]),
+            _ => panic!("expected Truncate"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncate_only_on_partitioned_table_is_42809() -> Result<()> {
+        let env = env_with_rel("pt", RelKind::PartitionedTable)?;
+        let err = with_binder(&env, "truncate only pt", bind_truncate).err().expect("TRUNCATE ONLY must fail");
+        assert_eq!(err.sqlstate.code(), "42809");
+        assert_eq!(err.hint.as_deref(), Some("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
         Ok(())
     }
 
