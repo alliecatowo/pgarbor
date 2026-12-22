@@ -310,7 +310,13 @@ pub fn build_aggregate(
 pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<PlanNode> {
     let level = st.cur_level;
     let n = a.group_exprs.len();
-    let aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
+    let mut aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
+    for call in &mut aggs {
+        let exprs = call.args.iter_mut().chain(&mut call.direct_args).chain(&mut call.filter);
+        for e in exprs.chain(call.order_by.iter_mut().map(|k| &mut k.expr)) {
+            crate::subplan::process_sublinks_at(st, e)?;
+        }
+    }
     let wanted = st.wanted.take().unwrap_or_default();
     let having = crate::subplan::process_sublinks_in(st, a.having.clone())?;
     let having = crate::qual_order::filter(st, having);

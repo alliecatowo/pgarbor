@@ -49,7 +49,16 @@ pub struct BoundExpr {
 
 impl PartialEq for BoundExpr {
     fn eq(&self, other: &BoundExpr) -> bool {
-        self.kind == other.kind && self.ty == other.ty
+        if self.ty != other.ty {
+            return false;
+        }
+        match (&self.kind, &other.kind) {
+            // PG `equal()` compares constants by their image: a NaN, alone or inside a point or an
+            // array, equals itself.
+            #[allow(clippy::eq_op)]
+            (ExprKind::Const(a), ExprKind::Const(b)) if a != a => format!("{a:?}") == format!("{b:?}"),
+            (a, b) => a == b,
+        }
     }
 }
 
