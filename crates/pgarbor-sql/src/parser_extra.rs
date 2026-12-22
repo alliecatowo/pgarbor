@@ -1510,7 +1510,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     let mut cascade = false;
     if is_grant {
         cx.expect_word("TO")?;
-        grantees = cx.comma_list(role_spec)?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
         if cx.word("WITH") {
             cx.expect_word("GRANT")?;
             cx.expect_word("OPTION")?;
@@ -1518,7 +1518,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     } else {
         cx.expect_word("FROM")?;
-        grantees = cx.comma_list(role_spec)?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
         cascade = parse_drop_behavior(cx);
     }
     cx.finish()?;

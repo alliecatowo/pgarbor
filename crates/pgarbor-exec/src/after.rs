@@ -234,19 +234,29 @@ pub fn queue_row_events(
     rechecks: &[Oid],
     updated: &[i16],
 ) -> Result<()> {
-    queue_rechecks(ex, td, rowid, rechecks, true);
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, true)?;
+    let start = ex.cx.stmt.after.len();
+    queue_rechecks(ex, td, rowid, rechecks);
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated)?;
     fk::queue_events(ex, td, rowid, old, new)?;
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, false)?;
-    queue_rechecks(ex, td, rowid, rechecks, false);
+    let snap = ex.cx.se.env.snapshot();
+    // Only sort this row's events, leaving earlier rows and statements ordered.
+    ex.cx.stmt.after[start..].sort_by_cached_key(|event| match event {
+        AfterEvent::Trigger { trigger, .. } => snap.trigger(*trigger).map(|t| t.name.clone()).unwrap_or_default(),
+        AfterEvent::FkAction { fk, .. } => format!("RI_ConstraintTrigger_a_{fk}"),
+        AfterEvent::FkCheck { fk, .. } => format!("RI_ConstraintTrigger_c_{fk}"),
+        AfterEvent::UniqueRecheck { constraint, index, .. } => {
+            let prefix = if td.indexes.iter().any(|i| i.primary && i.oid == *index) { "PK" } else { "Unique" };
+            format!("{prefix}_ConstraintTrigger_{constraint}")
+        }
+    });
     Ok(())
 }
 
-fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid], primary: bool) {
+fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid]) {
     if rechecks.is_empty() {
         return;
     }
-    for idx in td.indexes.iter().filter(|i| i.primary == primary && rechecks.contains(&i.oid)) {
+    for idx in td.indexes.iter().filter(|i| rechecks.contains(&i.oid)) {
         if let Some((constraint, _)) = &idx.constraint {
             ex.cx.stmt.after.push(AfterEvent::UniqueRecheck {
                 constraint: *constraint,

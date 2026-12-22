@@ -229,7 +229,7 @@ pub enum ExtDdl {
     /// CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler (`index` for TYPE INDEX).
     CreateAccessMethod { name: String, index: bool, handler: QName },
     /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT].
-    DropAccessMethod { if_exists: bool, name: String, cascade: bool },
+    DropAccessMethod { if_exists: bool, names: Vec<String>, cascade: bool },
     CreateLanguage {
         or_replace: bool,
         trusted: bool,

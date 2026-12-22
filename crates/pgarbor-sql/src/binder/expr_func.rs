@@ -856,8 +856,8 @@ fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Expr>> {
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
 pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
-    if q.schema.is_none() {
-        if let Some(row) = scope::whole_row(b, &q.name, q.pos)? {
+    if q.catalog.is_none() {
+        if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
     }

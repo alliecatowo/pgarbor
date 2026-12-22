@@ -222,3 +222,41 @@ fn routine_replacement_hint_quotes_schema_and_name() {
     let error = s.simple_query("CREATE OR REPLACE FUNCTION private.\"has space\"(int,text) RETURNS text LANGUAGE sql AS 'SELECT ''x'''").expect_err("return type");
     assert_eq!(error.hint.as_deref(), Some("Use DROP FUNCTION private.\"has space\"(integer,text) first."));
 }
+
+#[test]
+fn drop_access_method_list_requires_superuser() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ACCESS METHOD am1 TYPE TABLE HANDLER heap_tableam_handler;
+        CREATE ACCESS METHOD am2 TYPE TABLE HANDLER heap_tableam_handler;
+        CREATE ROLE caller; SET ROLE caller");
+    fails(&mut s, "DROP ACCESS METHOD am1", "42501", "must be superuser");
+    execute(&mut s, "RESET ROLE; DROP ACCESS METHOD am1, am2");
+    assert_eq!(rows(&mut s, "SELECT amname FROM pg_am WHERE amname IN ('am1','am2')"), Vec::<Vec<Datum>>::new());
+}
+
+#[test]
+fn aclexplode_rejects_null_elements() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    fails(&mut s, "SELECT aclexplode(ARRAY[NULL::aclitem])", "22004", "ACL arrays must not contain null values");
+    assert_eq!(rows(&mut s, "SELECT aclexplode(NULL::aclitem[])"), Vec::<Vec<Datum>>::new());
+}
+
+#[test]
+fn qualified_whole_row_preserves_visible_relation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int); INSERT INTO t VALUES (NULL),(1)");
+    assert_eq!(rows(&mut s, "SELECT (public.t.*) IS NULL FROM public.t ORDER BY a NULLS FIRST"),
+        vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]]);
+    assert!(s.simple_query("SELECT (public.t.*) IS NULL FROM public.t AS alias").is_err());
+}
+
+#[test]
+fn default_privileges_accept_group_grantees() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE readers; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP readers;
+        ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP readers");
+}

@@ -92,7 +92,7 @@ impl<'a> CatalogTxn<'a> {
             AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
-            DropAccessMethod { if_exists, name, cascade } => self.drop_access_method(*if_exists, name, *cascade),
+            DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),

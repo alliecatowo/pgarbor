@@ -720,7 +720,11 @@ fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
 
 /// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
 pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<ResolvedColumn>> {
-    let Some((level, ii)) = find_rel_item(b, None, name, pos)? else {
+    whole_row_qualified(b, None, name, pos)
+}
+
+pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<ResolvedColumn>> {
+    let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
     let (rt, alias, expr, origin) = {

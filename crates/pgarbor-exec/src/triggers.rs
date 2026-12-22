@@ -160,16 +160,13 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
     Ok(())
 }
 
-/// Queue the AFTER ROW triggers of one row change. PostgreSQL fires all triggers of a row in name
-/// order, its internal referential triggers (`RI_ConstraintTrigger_*`) included: `early` picks the
-/// triggers whose names sort before those.
+/// Queue the AFTER ROW user triggers of one row change. The caller orders them with internal events.
 pub(crate) fn queue_after_row(
     cx: &mut ExecContext,
     td: &TableDesc,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
     updated: &[i16],
-    early: bool,
 ) -> Result<()> {
     let event = match (old, new) {
         (None, _) => TriggerEvent::Insert,
@@ -177,7 +174,7 @@ pub(crate) fn queue_after_row(
         _ => TriggerEvent::Update,
     };
     for trigger in select(cx, td.oid, TriggerTiming::After, true, event, updated) {
-        if (trigger.name.as_str() < "RI_") == early && condition_holds(cx, &trigger, td.ncols(), old, new)? {
+        if condition_holds(cx, &trigger, td.ncols(), old, new)? {
             cx.stmt.after.push(AfterEvent::Trigger {
                 trigger: trigger.oid,
                 table: td.oid,

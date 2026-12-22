@@ -108,3 +108,15 @@ fn information_schema_trigger_statement_preserves_arguments() {
         vec![vec![Datum::Text("EXECUTE FUNCTION note('EXECUTE FUNCTION')".into())]]
     );
 }
+
+#[test]
+fn user_trigger_order_includes_referential_integrity_checks() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int primary key); CREATE TABLE c(a int references p(a));
+        CREATE FUNCTION backfill() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN INSERT INTO p VALUES (NEW.a); RETURN NEW; END $$;
+        CREATE TRIGGER \"RI_A\" AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION backfill();
+        INSERT INTO c VALUES (7)");
+    assert_eq!(rows(&mut s, "SELECT a FROM p"), vec![vec![Datum::Int4(7)]]);
+}

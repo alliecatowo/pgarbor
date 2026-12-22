@@ -654,7 +654,7 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     let mut rows = Vec::new();
     for elem in &arr.items {
         let text = match elem {
-            Datum::Null => continue,
+            Datum::Null => return Err(PgError::new(SqlState(*b"22004"), "ACL arrays must not contain null values")),
             Datum::Text(s) => s.as_str(),
             other => {
                 return Err(PgError::internal(format!(

@@ -157,10 +157,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.expect_word("ACCESS")?;
         cx.expect_word("METHOD")?;
         let if_exists = parse_if_exists(cx)?;
-        let name = cx.ident()?;
+        let names = cx.comma_list(|cx| cx.ident())?;
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
-        return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
+        return Ok(ExtStmt::DropAccessMethod { if_exists, names, cascade });
     }
     if let Some(v) = drop_enum_value_at(&cx.tokens) {
         cx.expect_word("ALTER")?;
