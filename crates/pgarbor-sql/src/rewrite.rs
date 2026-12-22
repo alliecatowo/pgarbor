@@ -51,6 +51,7 @@
 //!   items when a subquery is present. Unqualified column names that provably belong to something else
 //!   are left unchanged.
 use pgarbor_catalog::ddl::spec::{ExprRewriter, NameChange};
+use pgarbor_catalog::model::{Function, Rule};
 use pgarbor_catalog::{CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::IoConfig;
@@ -63,8 +64,11 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use crate::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
+use crate::binder::routine::reprint_body;
+use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
-use crate::binder::stored::table_expr_scope;
+use crate::binder::ddl_policy::policy_ctx;
+use crate::binder::stored::{bind_stored_expr, store_expr, table_expr_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -98,6 +102,52 @@ impl ExprRewriter for SqlExprRewriter {
         };
         let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
         Ok(StoredExpr { sql, ..expr.clone() })
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        body: &StoredExpr,
+        function: &Function,
+        old_name: &str,
+        old: &CatalogEnv,
+        new: &CatalogEnv,
+    ) -> Result<StoredExpr> {
+        if !mentions(&body.sql, old_name) {
+            return Ok(body.clone());
+        }
+        let names = old.for_stored_text(&body.sql, &body.depends_on);
+        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
+        Ok(StoredExpr { sql, bound: None, ..body.clone() })
+    }
+
+    fn rewrite_policy_condition(
+        &self,
+        table: Oid,
+        expr: &StoredExpr,
+        old_name: &str,
+        old: &CatalogEnv,
+        new: &CatalogEnv,
+    ) -> Result<StoredExpr> {
+        let lx = lex(&expr.sql)?;
+        if !mentions(&expr.sql, old_name) || !lx.significant().iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
+            return Ok(expr.clone());
+        }
+        let rel = new
+            .snapshot()
+            .relation(table)
+            .ok_or_else(|| PgError::internal(format!("relation {table} not found while rewriting a policy")))?;
+        let column = |attnum: i16| rel.columns.iter().find(|c| c.attnum == attnum).map(|c| c.name.clone());
+        with_binder(old, &expr.sql, |b| {
+            let bound = bind_stored_expr(b, expr, table, policy_ctx())?;
+            with_binder(new, &expr.sql, |printer| store_expr(printer, &bound, Some(table), &column))
+        })
+    }
+
+    fn rewrite_rule(&self, table: Oid, rule: &Rule, old_name: &str, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
+        if !rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
+            return Ok(rule.clone());
+        }
+        reprint_rule(old, new, table, rule)
     }
 }
 
@@ -497,9 +547,9 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     if owner.is_none() && sig.iter().any(|(_, t)| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value == "VALUE")) {
         return Ok(new_sql);
     }
-    // A policy may hold sublinks, which only the query rules can follow.
+    // Only a policy holds sublinks: `rewrite_policy_condition` binds and prints those again.
     if sig.iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
-        return rewrite_with_sublinks(sql, change, env, owner);
+        return Ok(sql.to_string());
     }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
@@ -536,33 +586,6 @@ fn with_binder<T>(env: &CatalogEnv, sql: &str, f: impl FnOnce(&mut Binder) -> Re
     };
     let src = SourceMap::new(sql);
     f(&mut Binder::new(&ctx, &src))
-}
-
-/// An expression with sublinks, renamed token by token as the target list of a query over its table
-/// (whose name is the implicit FROM item of the outer column references).
-fn rewrite_with_sublinks(sql: &str, change: &NameChange, env: &CatalogEnv, owner: Option<Oid>) -> Result<String> {
-    let Some(owner) = owner else {
-        return Err(PgError::unimplemented("SQL-45", "renaming an object used in a subquery of this expression"));
-    };
-    let table = match change {
-        NameChange::Relation { oid, old, .. } if *oid == owner => old.clone(),
-        _ => relation_name(env, owner)?,
-    };
-    const HEAD: &str = "SELECT ";
-    let query = format!("{HEAD}{sql} FROM {}", quote_identifier(&table)?);
-    let lx = lex(&query)?;
-    let sig = lx.significant();
-    let mut repl = lx.blank();
-    let scan = scan_from(&sig);
-    let regclass = |s: &str| regclass_value(s, change, env);
-    apply_common_rules(&sig, change, &regclass, &mut repl)?;
-    apply_view_rules(&sig, &scan, change, env, &mut repl)?;
-    let renamed = lx.render(&repl)?;
-    renamed
-        .strip_prefix(HEAD)
-        .and_then(|rest| rest.rsplit_once(" FROM "))
-        .map(|(expr, _)| expr.to_string())
-        .ok_or_else(|| PgError::internal("renamed expression lost its wrapper"))
 }
 
 /// Column scope for the owner table: (table name, (name, type) in attnum order, names for the

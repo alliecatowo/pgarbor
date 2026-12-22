@@ -61,7 +61,7 @@ use super::expr::bind_expr;
 use super::expr_ops::resolve_named_op;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, CoercionForm, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
+    BoundExpr, BoundQuery, BoundSelect, CoercionForm, ColumnRef, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
     SetOpBody, SortKey, TargetEntry,
 };
 
@@ -305,6 +305,35 @@ pub(super) fn call_input_collation(b: &Binder, args: &[BoundExpr]) -> Oid {
 /// else the merge of its collatable inputs, falling back to the collation of its type (`name` is
 /// `C`). A type that is not collatable passes none on.
 fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
+    collation_state(b, e, &|cr, type_collation| {
+        let entry = (b.scopes.len().checked_sub(1 + cr.levels_up as usize))
+            .and_then(|level| b.scopes.get(level))
+            .zip((cr.rt_index as usize).checked_sub(1))
+            .and_then(|(scope, k)| scope.range_table.get(k));
+        let column = usize::try_from(cr.attnum - 1).ok();
+        match entry.zip(column).map(|(entry, col)| column_collation(b, &entry.kind, col)) {
+            None | Some(CollState::Nothing | CollState::Unsure) => CollState::Implicit(type_collation),
+            Some(state) => state,
+        }
+    })
+}
+
+/// PG `exprCollation` of an expression over the columns of a table being defined, whose collations
+/// `column` gives by attribute number: 0 when its type is not collatable, `None` when its inputs'
+/// collations conflict.
+pub(super) fn table_expr_collation(b: &Binder, e: &BoundExpr, column: &dyn Fn(i16) -> Option<Oid>) -> Option<Oid> {
+    let state = collation_state(b, e, &|cr, type_collation| {
+        CollState::Implicit(column(cr.attnum).filter(|c| *c != 0).unwrap_or(type_collation))
+    });
+    match state {
+        CollState::Explicit(c) | CollState::Implicit(c) => Some(c),
+        CollState::Nothing => Some(0),
+        CollState::Conflict | CollState::Unsure => None,
+    }
+}
+
+/// [`input_collation_state`] with the state of a column (given its type's collation) from `column`.
+fn collation_state(b: &Binder, e: &BoundExpr, column: &dyn Fn(&ColumnRef, Oid) -> CollState) -> CollState {
     if let ExprKind::Collate(c) = &e.kind {
         return CollState::Explicit(c.collation);
     }
@@ -313,18 +342,10 @@ fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
         return CollState::Nothing;
     }
     if let ExprKind::Column(cr) = &e.kind {
-        let entry = (b.scopes.len().checked_sub(1 + cr.levels_up as usize))
-            .and_then(|level| b.scopes.get(level))
-            .zip((cr.rt_index as usize).checked_sub(1))
-            .and_then(|(scope, k)| scope.range_table.get(k));
-        let column = usize::try_from(cr.attnum - 1).ok();
-        return match entry.zip(column).map(|(entry, col)| column_collation(b, &entry.kind, col)) {
-            None | Some(CollState::Nothing | CollState::Unsure) => CollState::Implicit(type_collation),
-            Some(state) => state,
-        };
+        return column(cr, type_collation);
     }
     let mut state = CollState::Nothing;
-    e.for_each_child(&mut |child| state = merge_collation(state, input_collation_state(b, child)));
+    e.for_each_child(&mut |child| state = merge_collation(state, collation_state(b, child, column)));
     match state {
         CollState::Nothing => CollState::Implicit(type_collation),
         state => state,

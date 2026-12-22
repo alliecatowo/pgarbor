@@ -26,6 +26,7 @@ use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
+use crate::analyze::sizes::{self, Origin};
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::error;
@@ -245,12 +246,11 @@ pub fn exec_maintenance(
     }
 }
 
-/// ANALYZE (PG `vacuum_is_permitted_for_relation`): a table the role may not MAINTAIN is skipped with a
-/// WARNING (SQLSTATE 01000), not an error. Other errors propagate.
 /// CLUSTER: `targets` is `[table]` (plain) or `[table, index]` (`USING index`). The chosen index
 /// becomes the table's `indisclustered` index and clears the flag on its siblings (cluster.c
-/// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The physical
-/// reorder itself stays a no-op.
+/// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. Rows have no physical
+/// position to change; the tables are locked and measured like a rewrite. Without targets, every table
+/// with a clustered index is processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
         crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
@@ -291,7 +291,52 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
             })?;
         }
     }
+    let snap = cx.se.env.snapshot().clone();
+    // PG `cluster_rel` of each partition; a partitioned table has no storage of its own.
+    let tables = match targets.first() {
+        Some(&table) => storage_members(&snap, table),
+        None => clustered_tables(cx, &snap)?,
+    };
+    for table in tables {
+        sizes::cluster(cx, table)?;
+    }
     Ok(ExecResult::command("CLUSTER"))
+}
+
+/// The relations `CLUSTER table` rewrites: the table, or the partitions of a partitioned table.
+fn storage_members(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
+    let stores = |oid: &Oid| match snap.relation(*oid) {
+        Some(r) => r.kind == RelKind::Table || r.view.as_ref().is_some_and(|v| r.kind == RelKind::MatView && v.populated),
+        None => false,
+    };
+    let partitioned = snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
+    let members = if partitioned { snap.inheritance_tree(table) } else { vec![table] };
+    members.into_iter().filter(stores).collect()
+}
+
+/// PG `get_tables_to_cluster`: tables with a clustered index that the role may MAINTAIN; the others are
+/// skipped with a WARNING.
+fn clustered_tables(cx: &mut ExecContext, snap: &CatalogSnapshot) -> Result<Vec<Oid>> {
+    let mut found: Vec<(Oid, Oid, String)> = snap
+        .user_relations()
+        .filter_map(|r| {
+            let index = snap.indexes_of(r.oid).iter().find(|i| i.clustered)?.oid;
+            Some((index, r.oid, r.name.clone()))
+        })
+        .collect();
+    found.sort_unstable();
+    let mut out = Vec::with_capacity(found.len());
+    for (_, table, name) in found {
+        match perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]) {
+            Ok(()) => out.extend(storage_members(snap, table)),
+            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
+                let message = format!("permission denied to cluster \"{name}\", skipping it");
+                cx.notice(PgError::new(SqlState::WARNING, message).with_severity(Severity::Warning));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 /// `pg_checkpoint` predefined role (builtin oid 4544, catalog `builtin::objects`).
@@ -533,6 +578,8 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
         if !ex.txn().lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
             return Err(error::relation_lock_not_available(&item.name));
         }
+        // The new sizes are recorded in the catalog: take its lock before the first write.
+        ex.txn().lock_ddl()?;
         // An index left invalid (failed CREATE INDEX CONCURRENTLY) becomes valid by rebuilding.
         let mut indexes = item.indexes.clone();
         let mut revive = Vec::new();
@@ -560,6 +607,7 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.set_index_valid(index_oid, true))?;
         }
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
+        let mut built = Vec::with_capacity(item.indexes.len());
         for &index_oid in &indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
             if concurrently && !idx.exclusion.is_empty() {
@@ -577,8 +625,9 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
                 continue;
             }
             rowstore::delete_relation_data(&mut ex, index_oid)?;
-            index_maint::build_index(&mut ex, &td, idx)?;
+            built.push(index_maint::build_index(&mut ex, &td, idx)?);
         }
+        sizes::record_builds(ex.cx, item.table, &built, Origin::Rebuilt)?;
     }
     Ok(ExecResult::command("REINDEX"))
 }

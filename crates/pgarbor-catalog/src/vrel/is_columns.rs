@@ -405,11 +405,11 @@ impl<'a> Cx<'a> {
     }
 
     /// `(collation schema, collation name)` unless the collation is NULL/default.
-    fn collation(&self, oid: Oid) -> Result<Option<(&'a str, &'static str)>> {
+    fn collation(&self, oid: Oid) -> Result<Option<(&'a str, String)>> {
         if oid == 0 || oid == 100 {
             return Ok(None);
         }
-        match builtin::builtin_collation(oid) {
+        match self.snap.collation_info(oid) {
             Some(c) => {
                 if c.namespace == oids::PG_CATALOG_NAMESPACE && c.name == "default" {
                     Ok(None)
@@ -537,7 +537,7 @@ impl VirtualRelation for IsColumns {
                 let not_null = col.not_null || (t.domain_name.is_some() && cx.domain_not_null(col.type_id.oid));
                 b.set("is_nullable", d::text(yes_no(!not_null)));
                 put_type(&mut b, t);
-                put_collation(&mut b, &cx.db, cx.collation(col.collation)?);
+                put_collation(&mut b, &cx.db, cx.collation(col.collation)?.as_ref().map(|(ns, name)| (*ns, name.as_str())));
                 if let (Some(ds), Some(dn)) = (&t.domain_schema, &t.domain_name) {
                     b.set("domain_catalog", d::text(&cx.db))
                         .set("domain_schema", d::text(ds))
@@ -651,7 +651,7 @@ impl VirtualRelation for IsDomains {
                 .set("domain_schema", d::text(cx.ns(dom.namespace)?))
                 .set("domain_name", d::text(dom.name));
             put_type(&mut b, &t);
-            put_collation(&mut b, &cx.db, cx.collation(info.collation)?);
+            put_collation(&mut b, &cx.db, cx.collation(info.collation)?.as_ref().map(|(ns, name)| (*ns, name.as_str())));
             b.set("domain_default", d::opt_text(dom.default))
                 .set("udt_catalog", d::text(&cx.db))
                 .set("udt_schema", d::text(&t.udt_schema))
@@ -1085,7 +1085,7 @@ impl VirtualRelation for IsElementTypes {
                 .set("object_type", d::text(s.object_type))
                 .set("collection_type_identifier", d::text(&s.dtd.to_string()))
                 .set("data_type", d::text(&data_type));
-            put_collation(&mut b, &cx.db, cx.collation(s.collation)?);
+            put_collation(&mut b, &cx.db, cx.collation(s.collation)?.as_ref().map(|(ns, name)| (*ns, name.as_str())));
             b.set("udt_catalog", d::text(&cx.db))
                 .set("udt_schema", d::text(cx.ns(einfo.namespace)?))
                 .set("udt_name", d::text(&einfo.name))

@@ -63,8 +63,8 @@ use crate::plan::{
 };
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
-/// `ColumnRef::attnum` of the system column `ctid`; the planner uses it as the bind-time name of a
-/// scan's trailing rowid slot (the storage row id), which no user expression can otherwise reference.
+/// `ColumnRef::attnum` of the system column `ctid`; also the bind-time name of a scan's
+/// trailing row identity slot, so user references and DML read the same value.
 pub(crate) const CTID_ATTNUM: i16 = -1;
 
 /// Plan one statement (module docs).
@@ -338,15 +338,26 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if identity {
                 let mut exprs = node.vars.clone();
                 exprs.push(BoundExpr::constant(pgarbor_types::Datum::Oid(table.oid), TypeId::OID));
+                let mut vars = lp.vars.clone();
+                let mut out = lp.out.clone();
+                if scan.with_rowid {
+                    let ctid = BoundExpr::column(0, scan.rt_index, CTID_ATTNUM, TypeId::TID);
+                    let col = OutCol { name: "ctid".to_string(), ty: TypeId::TID };
+                    node.vars.push(ctid.clone());
+                    node.out.push(col.clone());
+                    exprs.push(ctid.clone());
+                    vars.push(ctid);
+                    out.push(col);
+                }
                 let est = node.est;
-                let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs })), lp.out.clone());
-                projected.vars = lp.vars.clone();
+                let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs })), out);
+                projected.vars = vars;
                 projected.est = est;
                 node = projected;
             }
-            if scan.with_rowid {
-                node.vars.push(BoundExpr::column(0, scan.rt_index, CTID_ATTNUM, TypeId::INT8));
-                node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+            if scan.with_rowid && !identity {
+                node.vars.push(BoundExpr::column(0, scan.rt_index, CTID_ATTNUM, TypeId::TID));
+                node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
             }
             Ok(node)
         }

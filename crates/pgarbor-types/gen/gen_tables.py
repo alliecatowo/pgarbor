@@ -318,7 +318,7 @@ def classify(p):
         return 'Unsupported'
     # aggregate transition/final helpers: aggregates are implemented natively in crate::agg
     if re.match(r'^(bool_alltrue|bool_anytrue|float8_(corr|covar_\w+|regr_\w+|stddev_\w+|var_\w+)|numeric_poly_\w+|'
-                r'numeric_(stddev|var)_\w+|int8inc\w*|int8dec\w*|enum_(in|out|recv|send))$', src):
+                r'numeric_(stddev|var)_\w+|int8inc_support|enum_(in|out|recv|send))$', src):
         return 'Unsupported'
     if re.match(r'^(gin|gist|spg|brin|bt\w*equalimage|binary_upgrade|pg_stat_|be_lo|lo_|ts_|gts|tsvector|tsquery|'
                 r'xml|pg_replication|pg_wal|pg_create_|pg_drop_|pg_copy_|pg_ls_|pg_read_|pg_logical|pg_backup|'

@@ -9,7 +9,9 @@
 //! Sampled values are stored with the tuple codec (hex text inside the JSON row) and floats by their
 //! bits, so a value read back is exactly the value that was collected.
 use super::common::StoredExpr;
+use super::IndexMethod;
 use pgarbor_common::Oid;
+use pgarbor_types::physical::{btree_pages, max_align, LINE_POINTER, PAGE_HEADER, PAGE_SIZE};
 use pgarbor_types::Datum;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,26 @@ impl StatisticExt {
     pub fn has_kind(&self, kind: u8) -> bool {
         self.kinds.contains(&kind)
     }
+}
+
+/// Estimated pages of an index with `entries` entries whose columns take `key_size` bytes on average.
+/// Page splits of GIN, GiST and SP-GiST are not simulated: beyond one page of entries this is a guess.
+pub fn index_pages(method: IndexMethod, entries: u64, key_size: usize) -> i32 {
+    // Usable bytes of an index page; index tuple header 8 and line pointer 4.
+    const USABLE: u64 = (PAGE_SIZE - PAGE_HEADER - 16) as u64;
+    let bytes = entries.saturating_mul((max_align(8 + key_size) + LINE_POINTER) as u64);
+    let beyond_root = if bytes <= USABLE { 0 } else { bytes.div_ceil(USABLE) };
+    let pages = match method {
+        IndexMethod::Btree => u64::from(btree_pages(entries, key_size)),
+        // Metapage, bitmap page and a power of two of buckets, filled with 307 hash codes each.
+        IndexMethod::Hash => 2 + (entries / 307).clamp(2, 1 << 30).next_power_of_two(),
+        // Metapage, range map and one page of summaries.
+        IndexMethod::Brin => 3,
+        IndexMethod::Gist => 1 + beyond_root,
+        IndexMethod::Gin => 2 + beyond_root,
+        IndexMethod::SpGist => 3 + beyond_root,
+    };
+    i32::try_from(pages).unwrap_or(i32::MAX)
 }
 
 /// Everything ANALYZE and VACUUM recorded for one relation.
@@ -386,6 +408,18 @@ mod mcv_list_tests {
         let (types, back) = decode_mcv_list(&bytes).expect("decode");
         assert_eq!(types, vec![23, 25]);
         assert_eq!(back, items);
+    }
+
+    /// `relpages` PostgreSQL 18.6 records for int4 keys.
+    #[test]
+    fn index_pages_of_small_indexes() {
+        let pages = |method, entries| index_pages(method, entries, 4);
+        assert_eq!([0, 10, 500, 1000].map(|n| pages(IndexMethod::Btree, n)), [1, 2, 4, 5]);
+        assert_eq!([100, 1000].map(|n| pages(IndexMethod::Hash, n)), [4, 6]);
+        assert_eq!(pages(IndexMethod::Brin, 1), 3);
+        assert_eq!(pages(IndexMethod::Gin, 0), 2);
+        assert_eq!(pages(IndexMethod::Gist, 0), 1);
+        assert_eq!(pages(IndexMethod::SpGist, 0), 3);
     }
 
     #[test]

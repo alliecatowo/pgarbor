@@ -43,8 +43,8 @@
 //! row (same width, `InputRef(0..n)`). The executor therefore never sees "subquery scan" nodes.
 //!
 //! ## Row identity
-//! Scans with `with_rowid = true` append one trailing slot: the row id (`Datum::Int8`, the u64 rowid
-//! of the storage key `[relid][rowid BE]` stored bit-for-bit). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
+//! Scans with `with_rowid = true` append one trailing slot: the row's `ctid` (`tid::from_rowid` of the storage key's
+//! rowid; amendment plan-ctid-slot). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
 //! Dropped columns appear as `Null` in the table-row part (slot = attnum - 1). `needed[i] == false`
 //! tells the scan it may leave slot `i` as `Null` without decoding.
 use pgarbor_catalog::invalidation::PlanDeps;
@@ -412,6 +412,8 @@ pub enum KeyEq {
     /// `key = ANY (array)`: the array-valued expression yields values; the scan visits the sorted,
     /// de-duplicated non-NULL elements in key order (reverse for backward scans).
     AnyOf(BoundExpr),
+    /// `key IS NULL`: the NULL entries of the key.
+    IsNull,
 }
 
 /// One end of a range condition on a key column: `(value, inclusive)`.
@@ -460,14 +462,16 @@ pub struct IndexScan {
 
 impl IndexBounds {
     pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
-        let eq = self.eq.iter().map(|k| match k {
-            KeyEq::Value(e) | KeyEq::AnyOf(e) => e,
+        let eq = self.eq.iter().filter_map(|k| match k {
+            KeyEq::Value(e) | KeyEq::AnyOf(e) => Some(e),
+            KeyEq::IsNull => None,
         });
         eq.chain(self.lower.iter().map(|r| &r.value)).chain(self.upper.iter().map(|r| &r.value))
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
-        let eq = self.eq.iter_mut().map(|k| match k {
-            KeyEq::Value(e) | KeyEq::AnyOf(e) => e,
+        let eq = self.eq.iter_mut().filter_map(|k| match k {
+            KeyEq::Value(e) | KeyEq::AnyOf(e) => Some(e),
+            KeyEq::IsNull => None,
         });
         eq.chain(self.lower.iter_mut().map(|r| &mut r.value)).chain(self.upper.iter_mut().map(|r| &mut r.value))
     }

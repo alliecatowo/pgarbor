@@ -1,0 +1,62 @@
+//! CREATE DATABASE / DROP DATABASE: each database is its own tree inside a branch.
+
+mod support;
+
+use pgarbor::{Database, Session, SessionOptions};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn state(s: &mut Session, sql: &str) -> &'static str {
+    let error = s.simple_query(sql).expect_err(sql);
+    match error.sqlstate.code() {
+        "42P04" => "42P04",
+        "3D000" => "3D000",
+        "42501" => "42501",
+        "25001" => "25001",
+        other => panic!("{sql}: unexpected {other} {}", error.message),
+    }
+}
+
+fn connect(db: &Database, branch: &str, name: &str) -> Session {
+    let opts = SessionOptions { database: name.to_string(), ..SessionOptions::default() };
+    db.connect(Some(branch), opts).expect("connect")
+}
+
+fn count(s: &mut Session, name: &str) -> Vec<Vec<Datum>> {
+    rows(s, &format!("SELECT count(*) FROM pg_database WHERE datname = '{name}'"))
+}
+
+#[test]
+fn create_copy_branch_and_drop() {
+    let db = Database::in_memory().expect("database");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE DATABASE appdb");
+    assert_eq!(count(&mut main, "appdb"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(state(&mut main, "CREATE DATABASE appdb"), "42P04");
+    assert_eq!(state(&mut main, "CREATE DATABASE other TEMPLATE nosuch"), "3D000");
+    execute(&mut main, "CREATE ROLE nobody");
+    execute(&mut main, "SET ROLE nobody");
+    assert_eq!(state(&mut main, "CREATE DATABASE other"), "42501");
+    execute(&mut main, "RESET ROLE");
+    execute(&mut main, "BEGIN");
+    assert_eq!(state(&mut main, "CREATE DATABASE other"), "25001");
+    execute(&mut main, "ROLLBACK");
+
+    let mut app = connect(&db, "main", "appdb");
+    execute(&mut app, "CREATE TABLE t(id serial PRIMARY KEY)");
+    execute(&mut app, "INSERT INTO t DEFAULT VALUES");
+    drop(app);
+    execute(&mut main, "CREATE DATABASE copied TEMPLATE appdb");
+    let mut copied = connect(&db, "main", "copied");
+    execute(&mut copied, "INSERT INTO t DEFAULT VALUES");
+    assert_eq!(rows(&mut copied, "SELECT id FROM t ORDER BY id").len(), 2);
+    drop(copied);
+
+    execute(&mut main, "SELECT pgarbor_create_branch('dev')");
+    let mut dev = session(&db, "dev");
+    assert_eq!(count(&mut dev, "appdb"), vec![vec![Datum::Int8(1)]]);
+    execute(&mut dev, "DROP DATABASE appdb");
+    assert_eq!(count(&mut dev, "appdb"), vec![vec![Datum::Int8(0)]]);
+    let mut parent = connect(&db, "main", "appdb");
+    assert_eq!(rows(&mut parent, "SELECT id FROM t").len(), 1);
+}

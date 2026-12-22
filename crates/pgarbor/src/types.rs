@@ -252,7 +252,7 @@ impl OpenOptions {
 pub struct SessionOptions {
     /// Role name; must exist and have LOGIN (28000 `role "x" does not exist` otherwise).
     pub user: String,
-    /// Logical database name (v1: only `postgres`; others 3D000 `database "x" does not exist`).
+    /// Logical database name; unknown names are 3D000 `database "x" does not exist`.
     pub database: String,
     pub application_name: String,
     pub client_addr: Option<String>,

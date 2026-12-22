@@ -37,8 +37,8 @@
 //! * `t` alone naming a range entry (no column of that name): whole-row reference
 //!   (`attnum 0`, type = rowtype or `record`). `t.*` is handled by [`expand_star`].
 //! * System columns `ctid`, `xmin`, `cmin`, `xmax`, `cmax`, `tableoid` resolve against plain
-//!   relation entries (negative attnums; `ctid` type `tid` is unsupported as a Datum -> 0A000 when
-//!   used; `tableoid` is `oid`).
+//!   relation entries (negative attnums; `ctid` is `tid`, `tableoid` is `oid`, the others are 0A000
+//!   when used).
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
@@ -433,6 +433,7 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
 pub(super) const TABLEOID_ATTNUM: i16 = -6;
+pub(super) const CTID_ATTNUM: i16 = -1;
 
 /// Attach a position when one is known.
 fn at(e: PgError, pos: Option<u32>) -> PgError {
@@ -516,7 +517,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
 /// System column attnum for the names PG resolves through `specialAttNum`.
 pub(super) fn system_attnum(name: &str) -> Option<i16> {
     match name {
-        "ctid" => Some(-1),
+        "ctid" => Some(CTID_ATTNUM),
         "xmin" => Some(-2),
         "cmin" => Some(-3),
         "xmax" => Some(-4),
@@ -608,13 +609,14 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
         let is_relation = entry_at(scope, rt).map(|e| matches!(e.kind, RangeKind::Relation { .. })).unwrap_or(false);
         if is_relation {
-            if attnum != TABLEOID_ATTNUM {
+            if attnum != TABLEOID_ATTNUM && attnum != CTID_ATTNUM {
                 return Err(at(
                     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("system column \"{name}\" is not supported by PGArbor yet")),
                     pos,
                 ));
             }
-            let expr = BoundExpr::column(0, rt, attnum, TypeId::OID);
+            let ty = if attnum == CTID_ATTNUM { TypeId::TID } else { TypeId::OID };
+            let expr = BoundExpr::column(0, rt, attnum, ty);
             let refs = collect_refs(&expr);
             return Ok(Some(Found { level, expr, refs, display: (alias, name.to_string()) }));
         }

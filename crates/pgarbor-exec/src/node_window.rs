@@ -667,6 +667,9 @@ impl RowSource for WindowAggOp {
 
 pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
+    for call in &n.funcs {
+        crate::perm::require_builtin_privilege(&b.cx.se, call.func)?;
+    }
     let input = b.child(&n.input)?;
     let spec = WinSpec {
         partition_by: n.partition_by.clone(),

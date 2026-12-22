@@ -267,7 +267,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     };
     if let Some(by) = &ct.partition_by {
         stored::table_expr_scope(b, &table, &scope)?;
-        let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &layout);
+        let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &hierarchy, &layout);
         b.scopes.pop();
         spec.extra.partition_key = Some(key?);
     }
@@ -941,7 +941,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
         inherits: Vec::new(),
         extra: pgarbor_catalog::ddl::spec::CreateTableExtra { on_commit, ..Default::default() },
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false, execute: None })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false, execute: None, from_execute: false })))
 }
 
 /// `CREATE TABLE ... AS EXECUTE`: bind the statement around its placeholder query and attach the
@@ -1027,7 +1027,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         inherits: Vec::new(),
         extra: Default::default(),
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true, select_into: true, execute: None })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true, select_into: true, execute: None, from_execute: false })))
 }
 
 // ---------------------------------------------------------------------------------------------

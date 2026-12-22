@@ -209,6 +209,8 @@ pub struct Runtime {
     pub epoch: u64,
     /// Resolved function handles by `pg_proc` OID (filled lazily by the evaluator).
     pub funcs: HashMap<Oid, FuncHandle>,
+    /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
+    pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
     pub ctes: Vec<CteRt>,
     /// EXPLAIN ANALYZE actuals by pre-order node index (see [`Instrumented`]).

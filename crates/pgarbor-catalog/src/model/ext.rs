@@ -293,6 +293,15 @@ pub struct AccessMethod {
     pub handler: Oid,
 }
 
+/// `proacl` of a built-in routine that GRANT or REVOKE changed. The rest of its `pg_proc` row stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinRoutineAcl {
+    /// The routine's `pg_proc` OID.
+    pub oid: Oid,
+    /// None = the default (EXECUTE for PUBLIC).
+    pub acl: Option<Acl>,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -318,6 +327,8 @@ pub enum ExtObject {
     DefaultAcl(DefaultAcl),
     // Appended after DefaultAcl (persisted encoding).
     RoleSetting(RoleSetting),
+    // Appended after RoleSetting (persisted encoding).
+    BuiltinRoutineAcl(BuiltinRoutineAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -351,6 +362,7 @@ impl ExtObject {
             ExtObject::AccessMethod(a) => a.oid,
             ExtObject::DefaultAcl(d) => d.oid,
             ExtObject::RoleSetting(s) => s.oid,
+            ExtObject::BuiltinRoutineAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

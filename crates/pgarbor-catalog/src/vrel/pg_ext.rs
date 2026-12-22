@@ -153,33 +153,6 @@ pub fn cast_user_rows(ctx: &ScanContext, schema: &'static SystemRel, req: &ScanR
     Ok(rows)
 }
 
-/// `pg_collation` rows of user collations.
-pub fn collation_user_rows(ctx: &ScanContext, schema: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
-    let oid = req.oid_eq_on(0);
-    let name = text_eq(req, 1);
-    let mut rows = Vec::new();
-    for c in ctx.env.snapshot().user_collations() {
-        if oid.is_some_and(|x| x != c.oid) || name.is_some_and(|n| n != c.name) {
-            continue;
-        }
-        let mut b = RowBuilder::new(schema);
-        b.set("oid", d::oid(c.oid))
-            .set("collname", d::name(&c.name))
-            .set("collnamespace", d::oid(c.namespace))
-            .set("collowner", d::oid(c.owner))
-            .set("collprovider", d::char_(c.provider))
-            .set("collisdeterministic", d::bool_(c.deterministic))
-            .set("collencoding", d::int4(c.encoding))
-            .set("collcollate", d::opt_text(c.collate.as_deref()))
-            .set("collctype", d::opt_text(c.ctype.as_deref()))
-            .set("colllocale", d::opt_text(c.locale.as_deref()))
-            .set("collicurules", d::opt_text(c.icu_rules.as_deref()))
-            .set("collversion", d::opt_text(c.version.as_deref()));
-        rows.push(b.finish()?);
-    }
-    Ok(rows)
-}
-
 /// `pg_extension` rows of user extensions.
 pub fn extension_user_rows(ctx: &ScanContext, schema: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
     let oid = req.oid_eq_on(0);

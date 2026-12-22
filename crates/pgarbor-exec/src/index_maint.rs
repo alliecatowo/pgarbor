@@ -47,7 +47,6 @@
 //! `error::unique_build_violation(schema, table, index_name, key_description)` (`Key (a)=(1) is
 //! duplicated.`); the first duplicate in rowid order is reported. Entries are `put_fresh`-style bulk
 //! writes (use plain `put` when the index already has entries, e.g. REINDEX).
-use pgarbor_types::physical::{tuple_size, value_size, HeapLayout};
 use std::collections::HashSet;
 use std::ops::Bound;
 
@@ -58,6 +57,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
 use crate::index_method;
@@ -374,35 +374,29 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     }
 }
 
-/// What a btree build saw, for `pg_class` (PG `index_update_stats`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BuildCounts {
-    pub entries: u64,
-    /// Rows of the table and the heap pages they take; 0 for the other index methods.
-    pub rows: u64,
-    pub pages: u32,
-    /// Bytes of all key values.
-    pub key_bytes: u64,
-}
-
-/// Populate a NEW index from the table's rows (module docs, "Building"). Returns the counts of
-/// the build. The build runs under `pg_catalog, pg_temp` (PG `RestrictSearchPath` in
-/// `DefineIndex` and `reindex_index`), so expression index functions see that search_path.
-pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuildCounts> {
-    let owner = ex.cx.se.env.current_user();
+/// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
+/// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
+pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
     let rt = &mut *ex.rt;
     let cx = &mut *ex.cx;
-    crate::ctas::with_restricted_search_path(cx, owner, false, |cx| build_index_in(&mut Executor::new(rt, cx), td, idx))
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut ex = Executor::new(rt, cx);
+        let (entries, key_size) = build_index_in(&mut ex, td, idx)?;
+        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
+    })
 }
 
-/// The index build itself, with the search_path already restricted by [].
-fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuildCounts> {
+/// The index build itself, already running as the owner (see [`build_index`]).
+fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<(u64, usize)> {
     if !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;
     }
     if idx.method != IndexMethod::Btree {
         let entries = index_method::build(ex, td, idx)?;
-        return Ok(BuildCounts { entries, ..BuildCounts::default() });
+        let key_size = if entries == 0 { 0 } else { sizes::key_size(ex, td, idx)? };
+        return Ok((entries, key_size));
     }
     let prefix = index_key::index_prefix(idx.oid);
     let upper = prefix_upper_bound(&prefix);
@@ -417,18 +411,19 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
 
     let mut cursor = HeapCursor::new(td.oid);
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut counts = BuildCounts::default();
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let mut layout = HeapLayout::new(100);
+    let mut written: u64 = 0;
     let mut ticks: u32 = 0;
+    let mut width = sizes::KeyWidth::default();
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(tuple_size(&ex.se().env, &types, &row)?);
-        counts.rows += 1;
         let e = match index_key::make_entry(ex, idx, rowid, &row)? {
             Some(e) => e,
             None => continue,
         };
+        if !width.full() {
+            let includes = idx.include.iter().map(|k| k.column.and_then(|a| row.get(usize::try_from(a - 1).ok()?)));
+            width.add(ex, idx, e.values.iter().chain(includes.map(|v| v.unwrap_or(&Datum::Null))))?;
+        }
         if let Some(probe) = &e.probe {
             if !seen.insert(probe.clone()) {
                 let desc = key_desc(ex, idx, &e.values)?;
@@ -441,13 +436,9 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
         } else {
             ex.txn().put(&e.key, &value)?;
         }
-        counts.entries += 1;
-        for (key, value) in idx.keys.iter().zip(&e.values).filter(|(_, v)| !v.is_null()) {
-            counts.key_bytes += value_size(&ex.se().env, key.ty.oid, value)? as u64;
-        }
+        written += 1;
     }
-    counts.pages = layout.pages();
-    Ok(counts)
+    Ok((written, width.average()))
 }
 
 #[cfg(test)]

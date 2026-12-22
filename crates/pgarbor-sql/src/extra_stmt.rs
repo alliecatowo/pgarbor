@@ -355,6 +355,8 @@ pub enum ExtraStatement {
     AlterSequence { if_exists: bool, name: ObjectName, action: AlterSequenceAction },
     /// `ALTER DOMAIN name action`.
     AlterDomain { name: ObjectName, action: AlterDomainAction },
+    /// `CREATE DATABASE name [WITH] option ...`; `None` values are `DEFAULT`.
+    CreateDatabase { name: Ident, options: Vec<(String, Option<String>)> },
     /// `ALTER DATABASE name action`.
     AlterDatabase { name: Ident, action: AlterDatabaseAction },
     /// `DROP OWNED BY role, ... [CASCADE|RESTRICT]`.
