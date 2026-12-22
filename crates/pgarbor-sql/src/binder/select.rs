@@ -901,6 +901,7 @@ mod tests {
                 rel_kind,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: name.to_string(),
             columns: Vec::new(),

@@ -73,6 +73,7 @@ use super::select::{self, QueryCtx};
 use super::stored;
 use super::types;
 use crate::diag;
+use super::ddl_like;
 use crate::ir::{BoundCreateTableAs, BoundQuery, BoundStatement};
 use crate::names::{fold_ident, QualName};
 
@@ -147,7 +148,18 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     }
     let table = qn.name.clone();
     let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
-    let mut columns = bind_column_defs(b, &ct.columns, hierarchy.partition_parent)?;
+    let skip = ct.if_not_exists && b.env.snapshot().class_in_namespace(namespace, &table).is_some();
+    let partition_parent = hierarchy.partition_parent;
+    let expanded = ddl_like::expand(b, ct, skip, |b, def| {
+        bind_column_defs(b, std::slice::from_ref(def), partition_parent)?
+            .pop()
+            .ok_or_else(|| PgError::internal("column definition bound to nothing"))
+    })?;
+    let (mut columns, like, copied) = (expanded.columns, expanded.extras, expanded.constraints);
+    if columns.len() > MAX_TABLE_COLUMNS {
+        return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
+    }
+    let ct: &CreateTable = &expanded.stmt;
     let scope: Vec<(String, TypeId)> = hierarchy.scope(&columns);
     let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone() };
     // Every column is declared before any clause is bound (generated expressions may reference later
@@ -159,7 +171,11 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         _ => None,
     };
     b.scopes.pop();
-    let constraints = outcome?;
+    let mut constraints = outcome?;
+    if !copied.is_empty() {
+        constraints.extend(copied);
+        check_single_primary_key(&table, &constraints)?;
+    }
     let partition_key = key.transpose()?;
     let temporary = is_temporary(ct);
     let persistence = if temporary {
@@ -190,7 +206,7 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         options,
         if_not_exists: ct.if_not_exists,
         inherits: hierarchy.parent_oids(),
-        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { partition_key, partition_of, on_commit },
+        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { partition_key, partition_of, on_commit, like },
     };
     Ok(BoundStatement::CreateTable(Box::new(spec)))
 }
@@ -385,6 +401,7 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
         (ct.volatile, "VOLATILE TABLE"),
         (ct.iceberg, "ICEBERG TABLE"),
         (ct.snapshot, "SNAPSHOT TABLE"),
+        // Only a form the parser did not rewrite (not PostgreSQL syntax) reaches this.
         (ct.like.is_some(), "CREATE TABLE ... LIKE"),
         (ct.clone.is_some(), "CREATE TABLE ... CLONE"),
         (ct.for_values.is_some() && ct.partition_of.is_none(), "FOR VALUES"),
@@ -566,7 +583,12 @@ fn bind_column_clauses(
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let generated_flags: Vec<bool> = defs
         .iter()
-        .map(|d| d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. })))
+        .zip(columns.iter())
+        .map(|(d, c)| {
+            // A column copied by LIKE INCLUDING GENERATED has no written clause.
+            c.generated.is_some()
+                || d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. }))
+        })
         .collect();
     // Dependencies use binder positions in the table scope (inherited columns follow the local ones).
     let scope_names: Vec<String> = tctx.columns.iter().map(|(n, _)| n.clone()).collect();

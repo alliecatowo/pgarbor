@@ -543,7 +543,12 @@ fn scan_select(s: &BoundSelect, depth: u32, sc: &mut LevelScan) {
                 }
             }
             RangeKind::Values { values } => scan_values(values, depth, &mut *sc),
-            RangeKind::Relation { .. } | RangeKind::Cte { .. } => {}
+            RangeKind::Relation { sample, .. } => {
+                for e in sample.iter().flat_map(|s| s.exprs()) {
+                    scan_expr(e, depth, &mut *sc);
+                }
+            }
+            RangeKind::Cte { .. } => {}
         }
     }
     for item in &s.from {

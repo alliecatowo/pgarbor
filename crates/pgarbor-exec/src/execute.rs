@@ -84,6 +84,15 @@ pub fn execute_with_channel(
     cx: &mut ExecContext,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    crate::event_trigger::around(cx, stmt, |cx| dispatch(stmt, plan, cx, chan))
+}
+
+fn dispatch(
+    stmt: &BoundStatement,
+    plan: Option<&Plan>,
+    cx: &mut ExecContext,
+    chan: &mut dyn CopyChannel,
+) -> Result<ExecResult> {
     use BoundStatement as S;
     match stmt {
         S::Empty => Ok(ExecResult::Empty),
