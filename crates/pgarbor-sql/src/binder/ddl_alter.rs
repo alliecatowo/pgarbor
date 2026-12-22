@@ -52,7 +52,7 @@
 //! ## ALTER VIEW / ALTER INDEX
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
-//! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+//! `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
 use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};

@@ -4,13 +4,13 @@
 //! `*owner` columns are ROLE NAMES (`snapshot.role_name`, unknown -> `unknown (OID=n)`).
 //!
 //! - **pg_tables**: relkind r and p (builtin system tables too): `schemaname, tablename, tableowner,
-//!   tablespace` NULL, `hasindexes` (`indexes_of` non-empty), `hasrules` false, `hastriggers` (any trigger on the relation),
+//!   tablespace`, `hasindexes` (`indexes_of` non-empty), `hasrules` false, `hastriggers` (any trigger on the relation),
 //!   `rowsecurity`.
 //! - **pg_views**: relkind v (user and system views): `schemaname, viewname, viewowner, definition`
 //!   = `deparse::viewdef` text (for system views the stored `SYSTEM_VIEW_DEFS`).
-//! - **pg_matviews**: relkind m: `schemaname, matviewname, matviewowner, tablespace` NULL,
+//! - **pg_matviews**: relkind m: `schemaname, matviewname, matviewowner, tablespace`,
 //!   `hasindexes, ispopulated, definition`.
-//! - **pg_indexes**: user indexes: `schemaname, tablename, indexname, tablespace` NULL, `indexdef` =
+//! - **pg_indexes**: user indexes: `schemaname, tablename, indexname, tablespace`, `indexdef` =
 //!   `deparse::indexdef(env, index, None, false)`. System indexes are omitted (gap).
 //! - **pg_sequences**: `schemaname, sequencename, sequenceowner, data_type` (`regtype` = `Oid(type_oid)`),
 //!   `start_value, min_value, max_value, increment_by` (`Int8`), `cycle, cache_size`, `last_value` =

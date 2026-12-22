@@ -23,8 +23,7 @@
 //! - **pg_database**: `snapshot.indexes().databases` (template1 1, template0 4, postgres 5):
 //!   `oid, datname, datdba, encoding, datlocprovider` (`Char`), `datistemplate, datallowconn,
 //!   dathasloginevt` (false), `datconnlimit, datfrozenxid` (`Oid(3)` for persisted rows; builtin
-//!   `frozen_xid`), `datminmxid` (1 / builtin `min_mxid`), `dattablespace` 1663 (builtin
-//!   `tablespace`), `datcollate, datctype, datlocale, daticurules` NULL, `datcollversion` NULL,
+//!   `frozen_xid`), `datminmxid` (1 / builtin `min_mxid`), `dattablespace`, `datcollate, datctype, datlocale, daticurules` NULL, `datcollversion` NULL,
 //!   `datacl`.
 //! - **pg_db_role_setting**: one row per non-empty `Database::config` (`setdatabase` = db OID,
 //!   `setrole` 0) and per non-empty `Role::config` (`setdatabase` 0, `setrole` = role OID);

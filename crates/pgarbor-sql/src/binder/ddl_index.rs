@@ -28,7 +28,7 @@
 //!   immutable functions only: 42P17 `functions in index predicate must be marked IMMUTABLE`; column refs
 //!   of the table; stored canonical text), `WITH (opt=value)` -> `options` (names and values are
 //!   checked by the catalog, per method), `CONCURRENTLY` -> `concurrently`,
-//!   `IF NOT EXISTS`, `UNIQUE`. Tablespace, `ONLY`, `CREATE INDEX .. ON ONLY`: 0A000.
+//!   `IF NOT EXISTS`, `UNIQUE`, `ON ONLY`, `TABLESPACE` (carried by `parser::TABLESPACE_MARKER`).
 //! * Duplicate index definitions are allowed (PG warns nothing).
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};

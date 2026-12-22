@@ -3,9 +3,9 @@
 //! (`DefineRelation`, `ATPrepSetTableSpace`, `ATExecSetTableSpace`, `AlterTableMoveAll`),
 //! `commands/dbcommands.c` (`movedb`).
 //!
-//! A PGArbor database is one file, so a tablespace is a catalog object and a relation only records its name.
-//! It is always an in-place tablespace (`allow_in_place_tablespaces = on`, `LOCATION ''`); the executor
-//! refuses a directory. Privileges, dependencies and the rules on where relations may go are PostgreSQL's.
+//! A PGArbor database is one file, so a tablespace is a catalog object and a relation only records its OID.
+//! It is always an in-place tablespace (`allow_in_place_tablespaces = on`, `LOCATION ''`);
+//! `create_tablespace` refuses a directory. Privileges, dependencies and the rules on where relations may go are PostgreSQL's.
 //!
 //! `Relation::tablespace` and `Index::tablespace` are `reltablespace`: 0 stands for the default tablespace of
 //! the database, and that tablespace is never stored under its own OID.

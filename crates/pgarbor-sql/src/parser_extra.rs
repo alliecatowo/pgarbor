@@ -54,7 +54,7 @@ use crate::syntax_error::location_from_message;
 ///   [TRUSTED] [PROCEDURAL] LANGUAGE|TEMP...}`, `ALTER {SYSTEM|DEFAULT PRIVILEGES|RULE|PUBLICATION|
 ///   SUBSCRIPTION|EXTENSION|TABLESPACE|FOREIGN TABLE|...}`, `SECURITY LABEL`, `IMPORT FOREIGN
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
-///   TABLESPACE|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
+///   FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
 /// `CREATE EXTENSION`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
