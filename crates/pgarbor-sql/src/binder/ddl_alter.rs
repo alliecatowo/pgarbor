@@ -87,6 +87,7 @@ use crate::ir::{
 };
 use crate::names::QualName;
 
+use super::inline_volatility::inlined_volatility;
 use super::coerce::try_coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_view::check_alter_view_check_option;
@@ -854,7 +855,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             &col_names,
                         )
                     })?;
-                    if bound.volatility() != Volatility::Immutable {
+                    if inlined_volatility(b, &bound)? != Volatility::Immutable {
                         return Err(PgError::new(
                             SqlState::INVALID_OBJECT_DEFINITION,
                             "generation expression is not immutable",
@@ -1459,7 +1460,7 @@ fn cmd_alter_expression(
                     &col_names,
                 )
             })?;
-            if bound.volatility() != Volatility::Immutable {
+            if inlined_volatility(b, &bound)? != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     "generation expression is not immutable",
