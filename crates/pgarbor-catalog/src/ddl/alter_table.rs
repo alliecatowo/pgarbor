@@ -313,7 +313,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// A composite type gained or lost an attribute: rewrite the values already stored.
-    fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
+    pub(crate) fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
         let old_dropped = dropped_flags(before);
         let new_dropped = match self.snapshot()?.relation(before.oid) {
             Some(after) => dropped_flags(after),

@@ -98,3 +98,17 @@ fn reassign_owned_keeps_event_triggers() {
     execute(&mut s, "DROP ROLE su");
     fails(&mut s, "DROP TABLE keep", "P0001", "blocked");
 }
+
+#[test]
+fn drop_type_cascade_rewrites_stored_composites() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE inner_e AS ENUM ('x')");
+    execute(&mut s, "CREATE TYPE pair AS (a int, e inner_e, b int)");
+    execute(&mut s, "CREATE TABLE t(p pair, ps pair[])");
+    execute(&mut s, "INSERT INTO t VALUES (ROW(1, 'x', 2), ARRAY[ROW(3, 'x', 4)::pair])");
+    execute(&mut s, "DROP TYPE inner_e CASCADE");
+    let got = rows(&mut s, "SELECT p::text, ps::text, (p).b FROM t");
+    let want = vec![Datum::Text("(1,2)".into()), Datum::Text("{\"(3,4)\"}".into()), Datum::Int4(2)];
+    assert_eq!(got, vec![want]);
+}

@@ -95,7 +95,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::{CatalogTxn, FollowUp};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::TypeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One object to delete, in execution order.
 // CONTRACT
@@ -499,6 +499,17 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+        // Composite types that survive but lose an attribute: their stored values are rewritten.
+        let mut reshaped: BTreeMap<Oid, Relation> = BTreeMap::new();
+        for it in &plan.items {
+            let a = it.address;
+            if a.class == ObjClass::Relation && a.sub_id != 0 && !rel_set.contains(&a.oid) {
+                if let Some(r) = self.data.relations.get(&a.oid).filter(|r| r.kind == RelKind::CompositeType) {
+                    reshaped.entry(a.oid).or_insert_with(|| Relation::clone(r));
+                }
+            }
+        }
+
         for it in &plan.items {
             let a = it.address;
             let recorded = match a.class {
@@ -624,7 +635,11 @@ impl<'a> CatalogTxn<'a> {
                 self.record_dropped_as(a, it.explicit, it.normal);
             }
         }
-        self.refresh()
+        self.refresh()?;
+        for before in reshaped.values() {
+            self.queue_composite_conform(before)?;
+        }
+        Ok(())
     }
 
     /// Delete a pg_class entry: relation, index or sequence.
