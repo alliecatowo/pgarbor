@@ -316,7 +316,7 @@ pub enum ExtraStatement {
     /// parenthesized list as written (names upper-cased); the binder checks and interprets it.
     Reindex { kind: ReindexKind, options: Vec<MaintenanceOption>, name: Option<ObjectName>, concurrently: bool },
     /// `CLUSTER [VERBOSE] [table [USING index]]`.
-    Cluster { table: Option<ObjectName>, index: Option<Ident> },
+    Cluster { table: Option<ObjectName>, index: Option<Ident>, verbose: bool },
     /// `CHECKPOINT`.
     Checkpoint,
     /// Every form of `VACUUM` (`vacuum` true) and `ANALYZE`. Legacy keywords become options without a

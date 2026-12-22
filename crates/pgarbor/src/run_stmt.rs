@@ -312,11 +312,11 @@ impl Session {
         match &statement {
             BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
-            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } if targets.is_empty() => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
             // A partitioned table is clustered one partition per transaction.
-            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } => {
                 let env = self.refresh_env()?;
                 let kind = targets.first().and_then(|t| env.snapshot().relation(*t)).map(|r| r.kind);
                 if kind == Some(pgarbor_catalog::model::RelKind::PartitionedTable) {
@@ -412,9 +412,13 @@ impl Session {
         }
         let mut channel = self.copy_channel.take();
         let for_cursor = self.cursor_positions.is_some();
+        if for_cursor {
+            self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
+        }
         let mut positions = Vec::new();
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
+            cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
             let result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
@@ -636,7 +640,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
-        MaintenanceKind::Cluster => "CLUSTER",
+        MaintenanceKind::Cluster { .. } => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }
 }

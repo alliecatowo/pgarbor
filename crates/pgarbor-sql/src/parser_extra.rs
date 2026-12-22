@@ -843,13 +843,14 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::Reindex { kind, options, name, concurrently })
 }
 
-/// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
-/// option form. Option names are checked as PG's grammar and `cluster.c` do (unknown names are
-/// 42601 at the name). VERBOSE changes the output (INFO progress lines), which the AST cannot
-/// carry, so it is reported as unsupported.
+/// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]`, the parenthesized option form
+/// and the pre-8.3 `CLUSTER [VERBOSE] index ON table`. Option names are checked as PG's grammar and
+/// `cluster.c` do (unknown names are 42601 at the name); the last `verbose` wins.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    if cx.token(&Token::LParen) {
+    let mut verbose = false;
+    let parenthesized = cx.token(&Token::LParen);
+    if parenthesized {
         loop {
             let t = cx.peek();
             let Token::Word(w) = &t.token else {
@@ -861,26 +862,33 @@ fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
                 return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
             }
             cx.p.next_token();
-            if !matches!(cx.peek().token, Token::Comma | Token::RParen) {
-                cx.bool_value("VERBOSE")?;
-            }
+            verbose = matches!(cx.peek().token, Token::Comma | Token::RParen) || cx.bool_value("verbose")?;
             if !cx.token(&Token::Comma) {
                 break;
             }
         }
         cx.expect_token(&Token::RParen)?;
-        return Ok(unsupported("CLUSTER VERBOSE"));
-    }
-    if cx.word("VERBOSE") {
-        return Ok(unsupported("CLUSTER VERBOSE"));
+    } else {
+        verbose = cx.word("VERBOSE");
     }
     if is_eof(&cx.peek()) {
-        return Ok(ExtraStatement::Cluster { table: None, index: None });
+        return Ok(ExtraStatement::Cluster { table: None, index: None, verbose });
     }
-    let table = cx.object_name()?;
-    let index = if cx.word("USING") { Some(cx.ident()?) } else { None };
+    let start = cx.peek();
+    let mut table = cx.object_name()?;
+    let mut index = None;
+    if !parenthesized && cx.word("ON") {
+        // The index name comes first and cannot be qualified.
+        let [ObjectNamePart::Identifier(first)] = table.0.as_slice() else {
+            return Err(cx.fail_at(&start));
+        };
+        index = Some(first.clone());
+        table = cx.object_name()?;
+    } else if cx.word("USING") {
+        index = Some(cx.ident()?);
+    }
     cx.finish()?;
-    Ok(ExtraStatement::Cluster { table: Some(table), index })
+    Ok(ExtraStatement::Cluster { table: Some(table), index, verbose })
 }
 
 /// Does the chunk start with `VACUUM` (`Some(true)`) or `ANALYZE` / `ANALYSE` (`Some(false)`)?
@@ -3264,14 +3272,22 @@ mod tests {
 
     #[test]
     fn cluster_forms() {
-        assert_eq!(ok("CLUSTER"), ExtraStatement::Cluster { table: None, index: None });
+        assert_eq!(ok("CLUSTER"), ExtraStatement::Cluster { table: None, index: None, verbose: false });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF, VERBOSE)"), ExtraStatement::Cluster { table: None, index: None, verbose: true });
+        assert_eq!(
+            ok("CLUSTER VERBOSE i ON t"),
+            ExtraStatement::Cluster { table: Some(name(&["t"])), index: Some(ident("i")), verbose: true }
+        );
         assert_eq!(
             ok("CLUSTER t USING i"),
-            ExtraStatement::Cluster { table: Some(name(&["t"])), index: Some(ident("i")) }
+            ExtraStatement::Cluster { table: Some(name(&["t"])), index: Some(ident("i")), verbose: false }
         );
-        assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
-        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
-        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None, verbose: false });
+        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Cluster { table: None, index: None, verbose: true });
+        assert_eq!(
+            ok("CLUSTER (VERBOSE OFF) t"),
+            ExtraStatement::Cluster { table: Some(name(&["t"])), index: None, verbose: false }
+        );
         let e = err("CLUSTER (Bogus) t");
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
@@ -3616,11 +3632,6 @@ mod tests {
                 ],
             }
         );
-    }
-
-    #[test]
-    fn unsupported_commands_keep_feature_text() {
-        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
     }
 
     #[test]

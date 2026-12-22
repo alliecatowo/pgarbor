@@ -193,6 +193,8 @@ pub struct Binder<'a> {
     pub ctx: &'a BindContext<'a>,
     pub env: &'a CatalogEnv,
     pub src: &'a SourceMap,
+    /// Source of the stored view definition being bound, when it differs from `src`.
+    pub stored_src: Option<std::sync::Arc<SourceMap>>,
     /// NOTICEs collected for [`BindOutput::notices`].
     pub notices: Vec<PgError>,
     /// `$n` types (declared + inferred).
@@ -212,6 +214,8 @@ pub struct Binder<'a> {
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
+    /// Position of the first window call seen inside aggregate arguments.
+    pub agg_window_pos: Option<u32>,
     /// Binding a definition that is stored as text (a SQL-standard routine body): views stay range entries
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
@@ -273,6 +277,8 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             expanding_views: Vec::new(),
+            agg_window_pos: None,
+            stored_src: None,
             storing_definition: false,
             keep_virtual_columns: false,
             views: Vec::new(),

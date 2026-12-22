@@ -86,6 +86,19 @@ impl Polymorphs {
     }
 }
 
+/// Whether a constructor of the range or multirange type `ret` may take `inputs`, where `builtin`
+/// is the parameter list of one builtin type's constructor with the same symbol.
+fn constructs(env: &dyn TypeEnv, ret: Oid, inputs: &[Oid], builtin: &[Oid]) -> bool {
+    if let Some(range) = env.range_info(ret) {
+        // (subtype, subtype [, text flags])
+        return inputs.len() >= 2
+            && inputs[..2].iter().all(|&ty| ty == range.subtype)
+            && inputs[2..].iter().zip(&builtin[2..]).all(|(a, b)| a == b);
+    }
+    let Some(range) = env.range_of_multirange(ret) else { return false };
+    inputs.iter().all(|&ty| ty == range || element_type_of(env, ty) == Some(range))
+}
+
 /// Whether `f` declares a signature under which the builtin `p` can run.
 fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
     let inputs: Vec<Oid> = f
@@ -95,6 +108,14 @@ fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
         .map(|a| a.type_oid)
         .collect();
     let variadic = f.args.iter().any(|a| a.mode == ArgMode::Variadic);
+    // The constructors CREATE TYPE ... AS RANGE makes: the builtin symbol serves every range type.
+    if p.prosrc.starts_with("range_constructor") || p.prosrc.starts_with("multirange_constructor") {
+        return p.kind == ProcKind::Function
+            && !f.retset
+            && inputs.len() == p.arg_types.len()
+            && (p.variadic != 0) == variadic
+            && constructs(env, f.ret, &inputs, p.arg_types);
+    }
     // `VARIADIC "any"` builtins take their arguments spread, which a declared array cannot give.
     if p.kind != ProcKind::Function
         || p.retset != f.retset

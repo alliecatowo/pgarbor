@@ -596,6 +596,8 @@ pub enum GrantTarget {
     AllTablesInSchema(Oid),
     AllSequencesInSchema(Oid),
     AllFunctionsInSchema(Oid),
+    /// A large object; it has no `ObjectAddress` class.
+    LargeObject(Oid),
 }
 
 /// GRANT / REVOKE privileges.

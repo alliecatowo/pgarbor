@@ -303,6 +303,7 @@ impl<'a> CatalogTxn<'a> {
                 format!("encoding conversion function {} must return type integer", func.display()),
             ));
         }
+        self.require_function_execute(f)?;
         // The function is called with an empty string; the builtin conversion procs check their
         // encoding pair first (`check_encoding_conversion_args`).
         if pgarbor_types::catalog_data::builtin_proc(f).is_some() {

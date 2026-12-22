@@ -3,7 +3,8 @@ use super::*;
 
 pub enum SimpleStatement {
     Ordinary(RawStatement),
-    Declare { name: String, query: RawStatement, hold: bool, scroll: bool, binary: bool },
+    /// `scroll` is `None` when neither option was given: the plan then decides.
+    Declare { name: String, query: RawStatement, hold: bool, scroll: Option<bool>, binary: bool },
     Read { name: String, direction: Direction, moving: bool },
     Close(Option<String>),
 }
@@ -22,7 +23,7 @@ enum StagedSimple {
         query: Staged,
         hold: bool,
         binary: bool,
-        scroll: bool,
+        scroll: Option<bool>,
         unsupported: Option<PgError>,
     },
     CursorCommand(SimpleStatement),
@@ -191,7 +192,7 @@ impl Header<'_> {
             }
         };
         // A locking cursor cannot scan backwards unless SCROLL was given, which is rejected above.
-        let scroll = scroll.unwrap_or(lock.is_none());
+        let scroll = scroll.or(lock.map(|_| false));
         self.indices.clear();
         Ok(StagedSimple::Declare { name, query, hold, scroll, binary, unsupported })
     }
@@ -362,7 +363,7 @@ mod declare_option_tests {
     fn binary_and_locking_cursors_are_declared() {
         let batch = parse_simple("DECLARE b BINARY CURSOR FOR SELECT 1; DECLARE l CURSOR FOR SELECT * FROM t FOR UPDATE")
             .expect("parses");
-        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: true, .. }));
-        assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: false, .. }));
+        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: None, .. }));
+        assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: Some(false), .. }));
     }
 }

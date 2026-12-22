@@ -167,7 +167,7 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
-            | ObjClass::TsConfig | ObjClass::TsDictionary => addr.class.classid(),
+            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -352,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
         for oid in self.large_objects_owned_by(roles)? {
             self.unlink_large_object(oid)?;
         }
+        self.revoke_large_object_grants(roles)?;
 
         self.drop_owned_default_acls(roles)?;
 

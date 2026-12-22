@@ -357,6 +357,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::too_many_columns());
         }
         validate_column_specs(&self.env()?, &rel.name, std::slice::from_ref(column))?;
+        self.require_type_usage(column.type_id.oid)?;
 
         // Identity columns need an integer type (checked before any write).
         if !composite {

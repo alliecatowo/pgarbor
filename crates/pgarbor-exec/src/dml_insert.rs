@@ -184,7 +184,7 @@ pub fn insert_input_row(
                 td,
                 &leaf_conflict(ex, &leaf, conflict),
                 leaf_row,
-                &spec.generated,
+                &leaf.stored_generated,
                 conflict_state,
             )? {
                 ConflictOutcome::Inserted { rowid, row } => {

@@ -972,6 +972,7 @@ impl<'a> CatalogTxn<'a> {
         let deps = crate::depend::role_dependencies(&snap, role)?;
         let mut lines: Vec<String> = Vec::with_capacity(deps.len());
         let large_objects = self.large_objects_owned_by(&[role])?;
+        let granting = self.large_objects_granting(&[role])?;
         for dep in &deps {
             let desc = match crate::describe::describe(&env, &dep.object)? {
                 Some(d) => d,
@@ -993,6 +994,9 @@ impl<'a> CatalogTxn<'a> {
         lines.extend(self.default_acl_role_dependencies(&snap, role));
         for oid in large_objects {
             lines.push(format!("owner of large object {oid}"));
+        }
+        for oid in granting {
+            lines.push(format!("privileges for large object {oid}"));
         }
         for m in self.data.memberships.values() {
             if m.grantor == role && m.role != role && m.member != role {

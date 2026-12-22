@@ -859,6 +859,7 @@ impl Session {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
                 self.cursor_positions = Some(Vec::new());
+                self.cursor_backward = false;
                 let run = self.run_statement(query, params);
                 let positions = self.cursor_positions.take().unwrap_or_default();
                 let mut output = run?;
@@ -874,7 +875,7 @@ impl Session {
                 pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
                     place,
-                    columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
+                    columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
                     creation_ms: shared.query_start_ms.unwrap_or(0),
