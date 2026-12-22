@@ -630,7 +630,7 @@ fn encode_body(
             } else if let Some(order) = env.type_order(base) {
                 match d {
                     Datum::Text(value) => {
-                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(value)?), declared_elems, out)?;
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(env.database_text().ctype, value)?), declared_elems, out)?;
                     }
                     _ => return Err(type_mismatch("text", d)),
                 }

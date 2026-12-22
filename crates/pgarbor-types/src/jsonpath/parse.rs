@@ -229,7 +229,7 @@ impl Parser {
             let pattern = self.string()?;
             let flags = if self.eat_word("flag") { self.string()? } else { String::new() };
             let flags = regex_flags(&flags)?;
-            crate::jsonpath::exec::compile_regex(&pattern, &flags)?;
+            crate::jsonpath::exec::compile_regex(&pattern, &flags, Default::default())?;
             return Ok(Node::LikeRegex { expr: Box::new(left), pattern, flags });
         }
         Ok(left)
