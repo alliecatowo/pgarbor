@@ -738,10 +738,13 @@ impl<'a> CatalogTxn<'a> {
         let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
         // Errors and the built-in plpgsql are the general path's.
         let Some(mut extension) = found else { return self.alter_extension(name, None, Some(schema)) };
+        // PG `LookupCreationNamespace` checks CREATE on the destination before ownership, and even
+        // when no member has to move or the extension already is there.
+        let target = env.namespace_oid(schema)?;
+        self.require_schema_create(target)?;
         if self.require_owner(&ObjectAddress::new(ObjClass::Extension, extension.oid)).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let target = env.namespace_oid(schema)?;
         let source = extension.namespace;
         if target == source {
             return Ok(());
@@ -983,7 +986,7 @@ fn binary_coercible_with_cast(env: &CatalogEnv, s: Oid, t: Oid) -> Result<bool> 
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
-    use crate::ddl::spec::{ColumnSpec, CreateRoleSpec, CreateTableSpec};
+    use crate::ddl::spec::{ColumnSpec, CreateRoleSpec, CreateTableSpec, NoRewrite};
     use crate::model::{Persistence, RelKind};
     use crate::search_path::SearchPath;
     use crate::testing;
@@ -1081,6 +1084,28 @@ mod ownership_tests {
         let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(ObjectAddress::relation(table))).expect_err("must own member");
         assert_eq!(error.sqlstate.code(), "42501");
         assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_set_schema_requires_create_on_the_destination_without_members() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&CreateRoleSpec::new("ext_owner"))?;
+            let oid = t.new_oid()?;
+            // Nothing to move, so no member move can check the destination for us.
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 11, owner, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let env = env.with_current_user(owner, &SearchPath::default())?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        for schema in ["public", "pg_catalog"] {
+            let error = txn.alter_extension_schema("test_ext", schema, &NoRewrite).expect_err("no CREATE");
+            assert_eq!(error.sqlstate.code(), "42501", "{schema}");
+        }
         Ok(())
     }
 }
