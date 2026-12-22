@@ -102,10 +102,11 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
                 Some(f) => f.iter().map(|c| c.type_id).collect(),
                 None => Vec::new(),
             };
-            if types.len() != fields.len() {
+            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type.
+            let Some(types) = types.get(..fields.len()) else {
                 return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
-            }
-            tuple_size_untoasted(env, &types, fields)? - 4
+            };
+            tuple_size_untoasted(env, types, fields)? - 4
         }
         // `inet_struct`: family, mask bits and the address.
         Datum::Inet(i) => 2 + if i.v6 { 16 } else { 4 },

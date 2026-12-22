@@ -309,6 +309,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let level = st.cur_level;
     let n = a.group_exprs.len();
     let aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
+    let having = make_and(crate::subplan::process_sublinks_in(st, a.having.clone())?);
     let child = plan_logical(st, &a.input)?;
 
     let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
@@ -363,7 +364,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         group_keys: a.group_exprs.clone(),
         aggs,
         grouping_sets: a.grouping_sets.clone(),
-        having: make_and(a.having.clone()),
+        having,
     }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
