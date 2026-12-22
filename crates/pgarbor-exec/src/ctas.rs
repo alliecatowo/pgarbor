@@ -35,6 +35,7 @@ use pgarbor_catalog::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::context::{PlanContext, PlanOptions};
 use pgarbor_plan::explain_fmt::NodeActual;
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
@@ -256,7 +257,8 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
                 param_values: None,
                 options: PlanOptions::default(),
                 rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
-                notices: Default::default()
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
             let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
             pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
@@ -510,7 +512,8 @@ mod tests {
                 param_values: None,
                 options: PlanOptions::default(),
                 rows_written: None,
-                notices: Default::default()
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
             // Utility statements have no plan; `execute` takes `None` for them.
             pgarbor_plan::plan(&bound.statement, &pctx).ok()

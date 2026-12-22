@@ -70,7 +70,7 @@ use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
     AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
-    Prop, PropValue, ScanDirection, SetOpCmd, TableRef,
+    Prop, PropValue, ScanDirection, SetOpCmd, TableRef, TidTest,
 };
 
 /// Actual execution statistics for `EXPLAIN ANALYZE`, provided by the executor, per plan node in
@@ -79,10 +79,60 @@ use crate::plan::{
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
+    pub triggers: TriggerReport,
     pub planning_ms: f64,
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
     pub serialization: Option<Serialization>,
+}
+
+/// The triggers the statement fired, in the order they are listed.
+// CONTRACT
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TriggerReport {
+    pub triggers: Vec<TriggerActual>,
+    /// The statement changed more than one table, so the text format says which one each trigger is on.
+    pub name_tables: bool,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerActual {
+    pub name: String,
+    pub constraint: Option<String>,
+    pub table: String,
+    pub calls: u64,
+    pub total_ms: f64,
+}
+
+impl TriggerActual {
+    fn line(&self, options: &ExplainOptions, name_table: bool) -> String {
+        let mut line = "Trigger".to_string();
+        if options.verbose || self.constraint.is_none() {
+            line.push_str(&format!(" {}", self.name));
+        }
+        if let Some(constraint) = &self.constraint {
+            line.push_str(&format!(" for constraint {constraint}"));
+        }
+        if name_table {
+            line.push_str(&format!(" on {}", self.table));
+        }
+        let time = if options.timing { format!("time={:.3} ", self.total_ms) } else { String::new() };
+        format!("{line}: {time}calls={}", self.calls)
+    }
+
+    fn entries(&self, options: &ExplainOptions) -> Val {
+        let mut entries = vec![("Trigger Name".to_string(), vstr(&self.name))];
+        if let Some(constraint) = &self.constraint {
+            entries.push(("Constraint Name".to_string(), vstr(constraint)));
+        }
+        entries.push(("Relation".to_string(), vstr(&self.table)));
+        if options.timing {
+            entries.push(("Time".to_string(), vnum(self.total_ms, 3)));
+        }
+        entries.push(("Calls".to_string(), vnum(self.calls as f64, 0)));
+        Val::Obj(entries)
+    }
 }
 
 /// The cost of turning the result rows into wire messages.
@@ -123,6 +173,9 @@ pub struct ScanCounters {
     /// Entries of an index-only scan whose heap page PostgreSQL would have to visit, because VACUUM has not
     /// marked it all-visible or it changed since (`Heap Fetches`).
     pub heap_fetches: Option<u64>,
+    /// Kilobytes PostgreSQL's hash table takes for the groups of hashed grouping (`Memory Usage`). There is always one
+    /// batch: nothing is written to disk.
+    pub hash_kilobytes: Option<u64>,
 }
 
 /// What the rendering shows of the session besides the plan itself.
@@ -229,6 +282,7 @@ fn build_and_emit(
                 if options.summary {
                     lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
                 }
+                lines.extend(a.triggers.triggers.iter().map(|t| t.line(options, a.triggers.name_tables)));
                 if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
                     let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
                     lines.push(format!(
@@ -286,11 +340,8 @@ fn top_entries(
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
         }
-        // PG lists the triggers of the result relations here. A plain query has none; those of a
-        // data-modifying statement are not collected yet, so its group stays out.
-        if root.node_type != "ModifyTable" {
-            top.push(("Triggers".to_string(), Val::EmptyGroup));
-        }
+        let triggers: Vec<Val> = a.triggers.triggers.iter().map(|t| t.entries(options)).collect();
+        top.push(("Triggers".to_string(), if triggers.is_empty() { Val::EmptyGroup } else { Val::Arr(triggers) }));
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
             let mut entries = Vec::new();
             if options.timing {
@@ -451,7 +502,7 @@ impl<'a> Builder<'a> {
             (Some(i), Some(stats)) => stats.nodes.get(i).copied(),
             _ => None,
         };
-        let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapOr(_));
+        let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_));
         let is_binary = matches!(
             node.kind,
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::SetOp(_)
@@ -496,9 +547,36 @@ impl<'a> Builder<'a> {
             cost: Some(node.est),
             actual,
             disabled: is_disabled(&node.kind, &self.session.planner),
-            props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
+            props: self.runtime_props(node, actual),
             children,
         })
+    }
+
+    /// The properties of a node with what is known of its run.
+    fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
+        let text = self.opts.format == ExplainFormat::Text;
+        let mut props = with_removed_by_filter(&node.props, actual, text);
+        let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+        let hashed = match &node.kind {
+            NodeKind::Aggregate(a) => a.strategy == AggStrategy::Hashed,
+            NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed),
+            _ => false,
+        };
+        // PG `show_hashagg_info`, between the filter and the rows it removed.
+        let mut hash = Vec::new();
+        if hashed && !text && self.opts.costs {
+            hash.push(int("Planned Partitions", 0));
+        }
+        match actual.and_then(|a| a.scan.hash_kilobytes) {
+            Some(n) if text => {
+                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(format!("1  Memory Usage: {n}kB")) })
+            }
+            Some(n) => hash.extend([int("HashAgg Batches", 1), int("Peak Memory Usage", n), int("Disk Usage", 0)]),
+            None => {}
+        }
+        let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
+        props.splice(at..at, hash);
+        props
     }
 
     fn cte_name(&self, id: u32) -> Result<String> {
@@ -521,7 +599,7 @@ impl<'a> Builder<'a> {
                 }
                 ("Sample Scan", table_extra(&s.table, verbose))
             }
-            NodeKind::SeqScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
+            NodeKind::SeqScan(s) => (crate::explain::seq_scan_name(s), table_extra(&s.table, verbose)),
             NodeKind::IndexScan(s) => {
                 let dir = match s.direction {
                     ScanDirection::Forward => "Forward",
@@ -534,6 +612,7 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapHeapScan(s) => ("Bitmap Heap Scan", table_extra(&s.table, verbose)),
             NodeKind::BitmapIndexScan(s) => ("Bitmap Index Scan", vec![("Index Name", vstr(&s.index.name))]),
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
+            NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
             NodeKind::FunctionScan(s) => {
@@ -611,7 +690,10 @@ impl<'a> Builder<'a> {
 /// Whether nodes of this kind are switched off by an `enable_*` parameter.
 fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
     match kind {
-        NodeKind::SeqScan(s) => s.sample.is_none() && !on.enable_seqscan,
+        NodeKind::SeqScan(s) => match &s.tid {
+            Some(tid) => !tid.tests.contains(&TidTest::Current) && !on.enable_tidscan,
+            None => s.sample.is_none() && !on.enable_seqscan,
+        },
         NodeKind::VirtualScan(_) => !on.enable_seqscan,
         NodeKind::IndexScan(_) => !on.enable_indexscan,
         NodeKind::BitmapHeapScan(_) => !on.enable_bitmapscan,
@@ -692,7 +774,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.probes.iter().filter_map(|p| p.test.value()));
             v.extend(n.bounds.iter().flat_map(|b| b.values()));
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
                 v.push(e);
@@ -1203,7 +1285,7 @@ mod tests {
             col_types: Vec::new(),
         };
         let mut root = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: Vec::new(), sample: None }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: Vec::new(), sample: None, tid: None }),
             Vec::new(),
         );
         root.props.push(Prop { key: "Filter".to_string(), value: PropValue::Text("(a = 5)".to_string()) });
@@ -1225,6 +1307,7 @@ mod tests {
         let o = ExplainOptions { analyze: true, serialize: Some(ExplainSerialize::Text), ..opts(false) };
         let actual = ActualStats {
             nodes: Vec::new(),
+            triggers: TriggerReport::default(),
             planning_ms: 0.0,
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
@@ -1344,6 +1427,7 @@ mod tests {
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
             serialization: None,
+            triggers: TriggerReport::default(),
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,

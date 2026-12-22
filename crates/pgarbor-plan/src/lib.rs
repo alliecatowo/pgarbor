@@ -22,6 +22,7 @@
 
 pub mod agg;
 pub mod bitmap;
+mod bitmap_paths;
 pub mod build;
 pub mod build_dml;
 pub mod build_merge;
@@ -33,6 +34,7 @@ pub mod explain_fmt;
 mod func_rows;
 pub mod index;
 pub mod inherit;
+pub mod inline;
 pub mod join;
 pub mod logical;
 pub mod plan;
@@ -45,6 +47,7 @@ pub mod setrefs;
 pub mod simplify;
 pub mod sort_limit;
 pub mod subplan;
+mod tid;
 pub mod window;
 
 pub use context::{PlanContext, PlanOptions};

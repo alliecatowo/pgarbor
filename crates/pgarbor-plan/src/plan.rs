@@ -247,7 +247,7 @@ impl PlanNode {
             | NodeKind::WorkTableScan(_)
             | NodeKind::TransitionScan(_) => Vec::new(),
             NodeKind::BitmapHeapScan(n) => vec![&n.source],
-            NodeKind::BitmapOr(inputs) => inputs.iter().collect(),
+            NodeKind::BitmapAnd(inputs) | NodeKind::BitmapOr(inputs) => inputs.iter().collect(),
             NodeKind::Filter(n) => vec![&n.input],
             NodeKind::Project(n) => vec![&n.input],
             NodeKind::ProjectSet(n) => vec![&n.input],
@@ -280,7 +280,7 @@ impl PlanNode {
             | NodeKind::WorkTableScan(_)
             | NodeKind::TransitionScan(_) => Vec::new(),
             NodeKind::BitmapHeapScan(n) => vec![&mut n.source],
-            NodeKind::BitmapOr(inputs) => inputs.iter_mut().collect(),
+            NodeKind::BitmapAnd(inputs) | NodeKind::BitmapOr(inputs) => inputs.iter_mut().collect(),
             NodeKind::Filter(n) => vec![&mut n.input],
             NodeKind::Project(n) => vec![&mut n.input],
             NodeKind::ProjectSet(n) => vec![&mut n.input],
@@ -317,12 +317,14 @@ pub enum NodeKind {
     Result(ResultNode),
     SeqScan(SeqScan),
     IndexScan(IndexScan),
-    /// Rows of a table named by the bitmap its child produces (`BitmapIndexScan` or `BitmapOr`).
+    /// Rows of a table named by the bitmap its child produces (`BitmapIndexScan`, `BitmapAnd` or `BitmapOr`).
     BitmapHeapScan(Box<BitmapHeapScan>),
-    /// Child of `BitmapHeapScan` / `BitmapOr` only: a bitmap of rowids (see [`BitmapIndexScan`]).
+    /// Child of `BitmapHeapScan` / `BitmapAnd` / `BitmapOr` only: a bitmap of rowids (see [`BitmapIndexScan`]).
     BitmapIndexScan(BitmapIndexScan),
     /// Union of the bitmaps of its children.
     BitmapOr(Vec<PlanNode>),
+    /// Rows in all of the bitmaps of its children. A child is not run once no row is left.
+    BitmapAnd(Vec<PlanNode>),
     /// Virtual `pg_catalog`/`information_schema` relation (`pgarbor_catalog::vrel::scan`).
     VirtualScan(VirtualScan),
     ValuesScan(ValuesScan),
@@ -404,6 +406,54 @@ pub struct SeqScan {
     pub needed: Vec<bool>,
     /// `TABLESAMPLE`: the rows are sampled before `filter` is applied.
     pub sample: Option<Box<TableSample>>,
+    /// The rows are looked up by ctid. `filter` has the other quals only.
+    pub tid: Option<Box<TidSearch>>,
+}
+
+/// `Tid Scan`, or `Tid Range Scan` when the tests are ends of a range.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TidSearch {
+    /// `TID Cond` over the produced row: one of them holds, or all of them for a range.
+    pub conds: Vec<BoundExpr>,
+    /// What each of `conds` compares ctid with.
+    pub tests: Vec<TidTest>,
+}
+
+/// Values are evaluated once per scan start; NULL matches nothing.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TidTest {
+    /// `ctid = value`.
+    Equal(BoundExpr),
+    /// `ctid = ANY (array)`.
+    AnyOf(BoundExpr),
+    /// `CURRENT OF cursor`.
+    Current,
+    /// `ctid < value` and the like.
+    End,
+}
+
+impl TidSearch {
+    pub fn is_range(&self) -> bool {
+        self.tests.iter().all(|t| *t == TidTest::End)
+    }
+    /// The conditions as one.
+    pub fn cond(&self) -> BoundExpr {
+        if self.is_range() { BoundExpr::and_all(self.conds.clone()) } else { BoundExpr::or_all(self.conds.clone()) }
+    }
+    pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
+        self.tests.iter().filter_map(|t| match t {
+            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
+            TidTest::Current | TidTest::End => None,
+        })
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        self.tests.iter_mut().filter_map(|t| match t {
+            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
+            TidTest::Current | TidTest::End => None,
+        })
+    }
 }
 
 /// Scan direction of an index scan.
@@ -468,6 +518,7 @@ pub struct RangeEnd {
 /// * `eq[i]` constrains key column `i` for `i < eq.len()` (leading prefix, no gaps);
 /// * `lower`/`upper` constrain key column `eq.len()` (None = unbounded on that side) - NULLs are never
 ///   returned by a range on a non-NULL bound;
+/// * `not_null` leaves out the NULLs of key column `eq.len()` when it has neither bound;
 /// * everything else is unconstrained. An index scan with empty `eq` and no range reads the whole
 ///   index in index order (used to satisfy ORDER BY).
 // CONTRACT
@@ -476,6 +527,7 @@ pub struct IndexBounds {
     pub eq: Vec<KeyEq>,
     pub lower: Option<RangeEnd>,
     pub upper: Option<RangeEnd>,
+    pub not_null: bool,
 }
 
 /// Index scan (btree). Output row: table row [+ rowid], exactly like `SeqScan`. The executor walks the
@@ -491,6 +543,9 @@ pub struct IndexScan {
     /// The conditions the index handles (for EXPLAIN `Index Cond`), in executable form. Evaluated as a
     /// recheck over the produced row only if `recheck_index_cond`.
     pub index_cond: Vec<BoundExpr>,
+    /// Positions in `index_cond` of the conditions `bounds` does not enforce. An entry that fails one is not in
+    /// the result of the index search, so no counter shows it.
+    pub tested: Vec<usize>,
     pub recheck_index_cond: bool,
     /// Remaining quals (`Filter`), AND semantics.
     pub filter: Option<BoundExpr>,
@@ -562,6 +617,8 @@ pub struct BitmapIndexScan {
     pub bounds: Option<IndexBounds>,
     /// The conditions behind `probes` or `bounds`, for EXPLAIN `Index Cond`.
     pub index_cond: Vec<BoundExpr>,
+    /// As in [`IndexScan`]: conditions over the table row that `bounds` does not enforce.
+    pub tested: Vec<usize>,
 }
 
 /// One condition on key column `column` (0-based) of an index.
@@ -839,6 +896,10 @@ pub struct FrameSpec {
     pub start: pgarbor_sql::ir::FrameBound,
     pub end: pgarbor_sql::ir::FrameBound,
     pub exclusion: pgarbor_sql::ir::FrameExclusion,
+    /// No frame was written, so EXPLAIN shows none.
+    pub is_default: bool,
+    /// EXPLAIN shows both bounds (`BETWEEN .. AND ..`).
+    pub between: bool,
 }
 
 /// Window aggregation for ONE window definition. The input is sorted by `partition_by` then

@@ -1,0 +1,156 @@
+//! Calls of SQL functions replaced by the function's body (PG `inline_function`, called by `simplify_function`).
+//! What the body may be is decided where it is analyzed, in `pgarbor_sql::binder::inline`; here are the rules on the
+//! arguments.
+use std::cell::RefCell;
+
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::binder::inline::{body_error, inlined_body, Purpose};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr};
+use pgarbor_sql::binder::context::BindSession;
+use pgarbor_sql::BindContext;
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::context::IoConfig;
+use pgarbor_types::{oids, Datum, TypeId};
+
+use crate::context::PlanContext;
+use crate::scan_cost::array_length;
+use crate::simplify::simplify_node;
+
+/// What analyzing the body of a function takes besides the catalog.
+pub struct BodySettings {
+    session: BindSession,
+    io_config: IoConfig,
+    statement_timestamp: i64,
+    transform_null_equals: bool,
+}
+
+impl From<BindContext<'_>> for BodySettings {
+    fn from(c: BindContext<'_>) -> BodySettings {
+        BodySettings {
+            session: c.session,
+            io_config: c.io_config,
+            statement_timestamp: c.statement_timestamp,
+            transform_null_equals: c.transform_null_equals,
+        }
+    }
+}
+
+/// Gives the settings of the calling statement.
+pub type BodySettingsFn<'a> = Box<dyn Fn() -> Result<BodySettings> + 'a>;
+
+/// Inlining of SQL functions in one statement.
+#[derive(Default)]
+pub struct FunctionInlining<'a> {
+    /// `None`: every call is left to the executor.
+    settings: Option<BodySettingsFn<'a>>,
+    /// The functions whose bodies are in the plan. It depends on them although it calls none of them.
+    pub(crate) used: RefCell<Vec<Oid>>,
+    /// Those whose bodies are being simplified. A call of one of them stays, or a recursion would not end.
+    active: RefCell<Vec<Oid>>,
+    /// The calls that stayed for that reason. An expression can be simplified again, which must not unroll it further.
+    recursive: RefCell<Vec<FuncCallExpr>>,
+}
+
+impl<'a> FunctionInlining<'a> {
+    pub fn new(settings: impl Fn() -> Result<BodySettings> + 'a) -> FunctionInlining<'a> {
+        FunctionInlining { settings: Some(Box::new(settings)), ..FunctionInlining::default() }
+    }
+}
+
+/// What replaces a call of a user function with simplified arguments, simplified itself.
+pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId) -> Result<Option<BoundExpr>> {
+    if call.func < FIRST_NORMAL_OID || call.retset || result.oid == oids::RECORD {
+        return Ok(None);
+    }
+    if call.strict && call.args.iter().any(|a| matches!(a.as_const(), Some(Datum::Null))) {
+        return Ok(Some(BoundExpr::constant(Datum::Null, result)));
+    }
+    // PostgreSQL runs an IMMUTABLE function on constants while it plans. A body that does not give a constant here is
+    // left to the executor.
+    if call.volatility == Volatility::Immutable && call.args.iter().all(|a| a.as_const().is_some()) {
+        return Ok(inline(ctx, call, result, Purpose::Evaluate)?.filter(|e| e.as_const().is_some()));
+    }
+    inline(ctx, call, result, Purpose::Inline)
+}
+
+fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpose) -> Result<Option<BoundExpr>> {
+    let Some(settings) = &ctx.functions.settings else { return Ok(None) };
+    if ctx.functions.recursive.borrow().contains(call) {
+        return Ok(None);
+    }
+    if ctx.functions.active.borrow().contains(&call.func) {
+        ctx.functions.recursive.borrow_mut().push(call.clone());
+        return Ok(None);
+    }
+    let Some(f) = ctx.env.snapshot().function(call.func) else { return Ok(None) };
+    let settings = settings()?;
+    let bind = BindContext {
+        env: ctx.env,
+        session: settings.session,
+        io_config: settings.io_config,
+        statement_timestamp: settings.statement_timestamp,
+        declared_params: Vec::new(),
+        transform_null_equals: settings.transform_null_equals,
+    };
+    let Some(body) = inlined_body(&bind, f, call, result, purpose)? else { return Ok(None) };
+    if !arguments_fit(ctx, &body.value, &call.args) {
+        return Ok(None);
+    }
+    ctx.notices.borrow_mut().extend(body.notices);
+    let value = put_arguments(body.value, &call.args)?;
+    ctx.functions.active.borrow_mut().push(call.func);
+    let simplified = simplify_node(ctx, value);
+    ctx.functions.active.borrow_mut().pop();
+    let simplified = simplified.map_err(|e| body_error(e, f, purpose))?;
+    let mut used = ctx.functions.used.borrow_mut();
+    if !used.contains(&call.func) {
+        used.push(call.func);
+    }
+    Ok(Some(simplified))
+}
+
+/// An argument the body uses more than once is computed that often, so it must be cheap and always the same. None may
+/// refer to the CASE around the call.
+fn arguments_fit(ctx: &PlanContext, body: &BoundExpr, args: &[BoundExpr]) -> bool {
+    let mut uses = vec![0usize; args.len()];
+    body.walk(&mut |e| {
+        if let ExprKind::Param(n) = &e.kind {
+            if let Some(count) = (*n as usize).checked_sub(1).and_then(|i| uses.get_mut(i)) {
+                *count += 1;
+            }
+        }
+        true
+    });
+    let has = |arg: &BoundExpr, wanted: fn(&ExprKind) -> bool| arg.any(&mut |e: &BoundExpr| wanted(&e.kind));
+    args.iter().zip(uses).all(|(arg, uses)| {
+        let once = uses <= 1
+            || (operator_calls(ctx, arg) <= 10.0
+                && arg.volatility() != Volatility::Volatile
+                && !has(arg, |k| matches!(k, ExprKind::SubLink(_) | ExprKind::SubPlan(_))));
+        once && !has(arg, |k| matches!(k, ExprKind::CaseTestValue))
+    })
+}
+
+/// The cost of `arg` in calls of a cheap operator (PG `cost_qual_eval`).
+fn operator_calls(ctx: &PlanContext, arg: &BoundExpr) -> f64 {
+    let mut calls = 0.0;
+    arg.walk(&mut |e| {
+        calls += match &e.kind {
+            ExprKind::Op(_) | ExprKind::DistinctFrom(_) | ExprKind::NullIf(_) | ExprKind::Cast(_) => 1.0,
+            ExprKind::FuncCall(f) => ctx.env.snapshot().function(f.func).map_or(1.0, |f| f64::from(f.cost)),
+            ExprKind::ScalarArrayOp(s) => array_length(&s.right) * 0.5,
+            _ => 0.0,
+        };
+        true
+    });
+    calls
+}
+
+/// `body` with argument `n` of the call for `Param(n)`. The parameters of the arguments are those of the statement.
+fn put_arguments(body: BoundExpr, args: &[BoundExpr]) -> Result<BoundExpr> {
+    if let ExprKind::Param(n) = &body.kind {
+        let arg = (*n as usize).checked_sub(1).and_then(|i| args.get(i));
+        return arg.cloned().ok_or_else(|| PgError::internal(format!("the body of a function has no parameter {n}")));
+    }
+    body.map_children(&mut |child| put_arguments(child, args))
+}

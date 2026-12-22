@@ -40,6 +40,11 @@ pub fn from_rowid(rowid: u64) -> Result<Datum> {
     Ok(pack(block, (index % OFFSETS_PER_BLOCK) as u16 + 1))
 }
 
+/// Block and offset of a `tid`.
+pub fn block_and_offset(d: &Datum) -> Result<(u32, u16)> {
+    unpack(d)
+}
+
 /// The storage row id behind a `ctid` made by [`from_rowid`].
 pub fn rowid_text(rowid: u64) -> Result<String> {
     let (block, offset) = unpack(&from_rowid(rowid)?)?;

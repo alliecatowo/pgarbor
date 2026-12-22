@@ -938,6 +938,12 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 map_in_place(e, f)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    map_in_place(v, f)?;
+                }
+                map_list(&mut tid.conds, f)?;
+            }
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -963,7 +969,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             }
             map_list(&mut n.index_cond, f)?;
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;
@@ -1114,7 +1120,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let left = vec![1u32];
@@ -1144,7 +1151,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let quals = vec![binop("=", INT4_EQ, col(1, 1), BoundExpr::param(1, TypeId::INT4))];
@@ -1163,7 +1171,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1214,7 +1223,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: Some(Box::new(written)),
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1248,7 +1258,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {

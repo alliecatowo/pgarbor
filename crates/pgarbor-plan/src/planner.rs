@@ -129,6 +129,8 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     };
     setrefs::finalize(&mut plan)?;
     setrefs::note_function_deps(&mut plan);
+    // A plan also depends on the functions whose bodies it has in place of a call.
+    plan.deps.functions.extend(ctx.functions.used.take());
     Ok(plan)
 }
 
@@ -732,7 +734,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         }
     }
 

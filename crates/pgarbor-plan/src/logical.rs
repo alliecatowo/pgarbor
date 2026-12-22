@@ -173,6 +173,9 @@ pub struct LogicalWindow {
     pub start: FrameBound,
     pub end: FrameBound,
     pub exclusion: FrameExclusion,
+    /// See `FrameSpec`.
+    pub frame_is_default: bool,
+    pub between: bool,
     /// Distinct `WindowFunc` expressions using this window.
     pub funcs: Vec<BoundExpr>,
 }

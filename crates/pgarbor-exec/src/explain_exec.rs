@@ -24,8 +24,9 @@
 use pgarbor_common::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, Serialization};
+use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, Serialization, TriggerReport};
 use pgarbor_plan::plan::{ColumnDesc, Plan};
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions, ExplainSerialize};
 use pgarbor_types::{io, Datum, TypeId};
@@ -106,7 +107,10 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
                 Some(sizes) => sizes.of(table, || cx.txn.rows_written(table)),
                 None => cx.txn.rows_written(table),
             })),
-            notices: Default::default()
+            notices: Default::default(),
+            functions: FunctionInlining::new(|| {
+                Ok(crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx)).into())
+            }),
         };
         let plan = pgarbor_plan::plan(stmt, &pctx)?;
         pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
@@ -166,11 +170,11 @@ fn analyze_lines(
     cx.se.options.collect_stats = true;
     let run = run_instrumented(cx, stmt, plan, opts.serialize);
     cx.se.options.collect_stats = false;
-    let (nodes, execution_ms, serialization) = match run? {
+    let (nodes, triggers, execution_ms, serialization) = match run? {
         Some(done) => done,
         None => return Ok(Vec::new()),
     };
-    let actual = ActualStats { nodes, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
+    let actual = ActualStats { nodes, triggers, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
     render_analyze(plan, opts, session, &actual)
 }
 
@@ -182,12 +186,13 @@ fn run_instrumented(
     stmt: &BoundStatement,
     plan: &Plan,
     serialize: Option<ExplainSerialize>,
-) -> Result<Option<(Vec<NodeActual>, f64, Serialization)>> {
+) -> Result<Option<(Vec<NodeActual>, TriggerReport, f64, Serialization)>> {
     let mut serialization = Serialization::default();
     let t_exec = Instant::now();
-    let nodes = match stmt {
+    let (nodes, triggers) = match stmt {
         BoundStatement::CreateTableAs(ctas) => match ctas::analyze_create_table_as(cx, ctas, plan)? {
-            Some(nodes) => nodes,
+            // Filling a new table fires nothing.
+            Some(nodes) => (nodes, TriggerReport::default()),
             None => return Ok(None),
         },
         _ => {
@@ -198,13 +203,14 @@ fn run_instrumented(
                     serialize_rows(cx, plan, format, &rows, &mut serialization)?;
                 }
             }
-            stream.actuals().ok_or_else(|| {
+            let nodes = stream.actuals().ok_or_else(|| {
                 PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")
-            })?
+            })?;
+            (nodes, stream.fired_triggers(cx.se.env.snapshot(), plan))
         }
     };
     let execution_ms = elapsed_ms(t_exec);
-    Ok(Some((nodes, execution_ms, serialization)))
+    Ok(Some((nodes, triggers, execution_ms, serialization)))
 }
 
 /// Encode `rows` as the wire protocol would and add up the DataRow bodies: a field count, then a

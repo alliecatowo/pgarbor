@@ -284,6 +284,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 f(e)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    f(v)?;
+                }
+                visit_vec(&mut tid.conds, f)?;
+            }
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -313,7 +319,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             }
             visit_vec(&mut n.index_cond, f)?;
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e)?;
@@ -621,7 +627,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         }
     }
 

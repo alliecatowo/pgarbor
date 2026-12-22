@@ -17,6 +17,7 @@
 //! drops newer events, restores the modes, and makes events that fired since then pending again, so an
 //! event stays in the queue, marked, until no level can bring it back.
 use std::collections::{HashMap, VecDeque};
+use pgarbor_common::time::Instant;
 
 use pgarbor_catalog::model::{Constraint, FkAction, TriggerEvent};
 use pgarbor_catalog::CatalogSnapshot;
@@ -28,6 +29,7 @@ use pgarbor_types::Datum;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
+use crate::trigger_stats::Fired;
 use crate::{fk, index_maint};
 
 /// One postponed row event.
@@ -35,8 +37,9 @@ use crate::{fk, index_maint};
 #[derive(Clone, Debug, PartialEq)]
 pub enum AfterEvent {
     /// Row `rowid` of the referencing table was stored with a new key: if the row still exists when
-    /// the event fires, a referenced row must exist for the key it has then (`RI_FKey_check`).
-    FkCheck { fk: Oid, table: Oid, rowid: u64 },
+    /// the event fires, a referenced row must exist for the key it has then (`RI_FKey_check`). `update`: an UPDATE
+    /// stored it.
+    FkCheck { fk: Oid, table: Oid, rowid: u64, update: bool },
     /// The referenced key `old_key` was deleted (`new_key` None) or changed: run the referential
     /// action of `fk`.
     FkAction { fk: Oid, table: Oid, old_key: Vec<Datum>, new_key: Option<Vec<Datum>> },
@@ -64,6 +67,16 @@ impl AfterEvent {
             AfterEvent::Trigger { .. } => 0,
             AfterEvent::FkCheck { fk, .. } | AfterEvent::FkAction { fk, .. } => *fk,
             AfterEvent::UniqueRecheck { constraint, .. } => *constraint,
+        }
+    }
+
+    /// The trigger of PostgreSQL behind the event.
+    fn trigger(&self) -> Fired {
+        match self {
+            AfterEvent::Trigger { trigger, .. } => Fired::Trigger(*trigger),
+            AfterEvent::FkCheck { fk, update, .. } => Fired::FkCheck { fk: *fk, update: *update },
+            AfterEvent::FkAction { fk, new_key, .. } => Fired::FkAction { fk: *fk, update: new_key.is_some() },
+            AfterEvent::UniqueRecheck { constraint, .. } => Fired::Unique(*constraint),
         }
     }
 
@@ -262,15 +275,7 @@ pub fn queue_row_events(
     fk::queue_events(ex, td, rowid, old, new)?;
     let snap = ex.cx.se.env.snapshot();
     // Only sort this row's events, leaving earlier rows and statements ordered.
-    ex.cx.stmt.after[start..].sort_by_cached_key(|event| match event {
-        AfterEvent::Trigger { trigger, .. } => snap.trigger(*trigger).map(|t| t.name.clone()).unwrap_or_default(),
-        AfterEvent::FkAction { fk, .. } => format!("RI_ConstraintTrigger_a_{fk}"),
-        AfterEvent::FkCheck { fk, .. } => format!("RI_ConstraintTrigger_c_{fk}"),
-        AfterEvent::UniqueRecheck { constraint, index, .. } => {
-            let prefix = if td.indexes.iter().any(|i| i.primary && i.oid == *index) { "PK" } else { "Unique" };
-            format!("{prefix}_ConstraintTrigger_{constraint}")
-        }
-    });
+    ex.cx.stmt.after[start..].sort_by_cached_key(|event| event.trigger().name(snap));
     Ok(())
 }
 
@@ -314,6 +319,20 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
         // Dropped since (with the other table of a foreign key): there is nothing left to enforce.
         return Ok(());
     }
+    if matches!(event, AfterEvent::Trigger { .. }) {
+        return fire_uncounted(ex, event);
+    }
+    // The BEFORE triggers an action fires are those of a query of its own. The events it queues are this one's.
+    let Some(mut stats) = ex.cx.stmt.trigger_stats.take() else { return fire_uncounted(ex, event) };
+    let (table, trigger, started) = (event.table(), event.trigger(), Instant::now());
+    let done = fire_uncounted(ex, event);
+    stats.count(table, trigger, started.elapsed());
+    ex.cx.stmt.trigger_stats = Some(stats);
+    done
+}
+
+/// Fire `event`; only an AFTER trigger counts its own call.
+fn fire_uncounted(ex: &mut Executor, event: AfterEvent) -> Result<()> {
     match event {
         AfterEvent::Trigger { trigger, table, event, old, new, tables, role } => {
             let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), tables);
@@ -324,7 +343,7 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
                 crate::plfunc::as_user(ex.cx, role, run)
             }
         }
-        AfterEvent::FkCheck { fk, table, rowid } => fk::fire_check(ex, table, fk, rowid),
+        AfterEvent::FkCheck { fk, table, rowid, .. } => fk::fire_check(ex, table, fk, rowid),
         AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),
         AfterEvent::UniqueRecheck { index, table, rowid, .. } => index_maint::fire_unique_recheck(ex, table, index, rowid),
     }
