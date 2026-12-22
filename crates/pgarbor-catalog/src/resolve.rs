@@ -205,9 +205,43 @@ impl CatalogEnv {
         Ok(ns)
     }
 
+    /// Whether `role` holds TEMPORARY on the current database.
+    fn may_create_temp(&self, role: Oid) -> Result<bool> {
+        let snap = self.snapshot();
+        if role == builtin::BOOTSTRAP_SUPERUSER || snap.role(role).is_some_and(|r| r.superuser) {
+            return Ok(true);
+        }
+        let missing = || crate::errors::cache_lookup_failed("database", self.database());
+        let db = snap.database(self.database()).ok_or_else(missing)?;
+        let eff = crate::acl::effective_acl(crate::acl::AclObject::Database, db.owner, db.acl.as_ref())?;
+        let graph = crate::acl::RoleGraph::build(snap, self.database())?;
+        crate::acl::has_privilege(&graph, role, db.owner, &eff, crate::model::acl_mode::CREATE_TEMP)
+    }
+
+    /// CREATE on this session's temporary schema `ns`, which a role holds exactly while it holds TEMPORARY on the
+    /// database (PG `pg_namespace_aclmask`). Before the first temporary object there is no schema yet, and the
+    /// error names the database (PG `InitTempTableNamespace`).
+    pub(crate) fn check_temp_create(&self, role: Oid, ns: Oid) -> Result<()> {
+        if self.may_create_temp(role)? {
+            return Ok(());
+        }
+        let snap = self.snapshot();
+        if let Some(schema) = snap.namespace(ns) {
+            return Err(crate::errors::permission_denied_for("schema", &schema.name));
+        }
+        let shown = snap.database(self.database()).map(|d| d.name.clone()).unwrap_or_default();
+        Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to create temporary tables in database \"{shown}\""),
+        ))
+    }
+
     fn check_schema_privilege(&self, ns: Oid, mode: u32) -> Result<()> {
         if self.path().temp_namespace == Some(ns) {
-            return Ok(());
+            return match mode {
+                crate::model::acl_mode::CREATE => self.check_temp_create(self.current_user(), ns),
+                _ => Ok(()),
+            };
         }
         let Some(schema) = self.snapshot().namespace(ns) else {
             return Ok(());

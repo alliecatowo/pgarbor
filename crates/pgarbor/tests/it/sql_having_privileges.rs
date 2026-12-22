@@ -67,3 +67,48 @@ fn having_privilege_walk_visits_each_cte_once() {
     execute(&mut s, "SET ROLE r");
     execute(&mut s, &sql);
 }
+
+/// PostgreSQL 18.6: a row lock in a discarded query needs `UPDATE` only if PostgreSQL's plan keeps the
+/// range table it sits in. A HAVING that can never be true keeps all of them; otherwise the lock of a
+/// sub-select in FROM (or of an `IN` pulled up into the join) is never checked.
+#[test]
+fn having_without_grouping_checks_the_row_locks_postgres_checks() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE r",
+        "CREATE TABLE t(a int)",
+        "GRANT SELECT ON t TO r",
+        "CREATE TABLE u(a int)",
+        "GRANT SELECT, UPDATE ON u TO r",
+        "CREATE VIEW v AS SELECT * FROM u",
+        "GRANT SELECT ON v TO r",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    const LOCKED: &str = "(SELECT a FROM t FOR UPDATE) q";
+    let mut wrong = Vec::new();
+    for (sql, denied) in [
+        (format!("SELECT 1 FROM {LOCKED} HAVING true"), None),
+        (format!("SELECT 1 FROM {LOCKED} HAVING random() > 2"), None),
+        (format!("SELECT 1 FROM (SELECT * FROM {LOCKED}) p HAVING true"), None),
+        ("SELECT 1 FROM u WHERE a IN (SELECT a FROM t FOR UPDATE) HAVING true".into(), None),
+        (format!("SELECT 1 FROM {LOCKED} HAVING false"), Some("table t")),
+        (format!("SELECT 1 FROM {LOCKED} HAVING 1 = 2"), Some("table t")),
+        (format!("SELECT 1 FROM {LOCKED} HAVING null::bool"), Some("table t")),
+        (format!("SELECT 1 FROM {LOCKED} WHERE false HAVING true"), Some("table t")),
+        ("SELECT 1 FROM (SELECT a FROM u FOR UPDATE) q HAVING false".into(), None),
+        ("WITH c AS (SELECT a FROM t FOR UPDATE) SELECT 1 FROM c HAVING true".into(), Some("table t")),
+        ("SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM t FOR UPDATE) HAVING true".into(), Some("table t")),
+        ("SELECT (SELECT a FROM t FOR UPDATE) FROM u HAVING true".into(), Some("table t")),
+        ("SELECT 1 FROM (SELECT a FROM v FOR SHARE) q HAVING true".into(), Some("view v")),
+    ] {
+        let got = s.simple_query(&sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let expected = denied.map(|d| ("42501".to_string(), format!("permission denied for {d}")));
+        if got != expected {
+            wrong.push((sql, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

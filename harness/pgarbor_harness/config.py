@@ -47,11 +47,13 @@ PG_SERVER_GUCS: dict[str, str] = {
 PG_SUPERUSER = "postgres"
 PG_SUPERUSER_PASSWORD = "oracle"
 
+#: Set PGARBOR_ORACLE_CONTAINER and PGARBOR_ORACLE_PORT together to record against a private
+#: oracle (same image and settings) when the default one is shared and holds foreign roles.
 #: Name of the container the harness owns. The developer container ``pgarbor-oracle`` used by
 #: architects for ad-hoc fact checks is NEVER touched by the harness.
-HARNESS_CONTAINER_NAME = "pgarbor-harness-pg18"
+HARNESS_CONTAINER_NAME = os.environ.get("PGARBOR_ORACLE_CONTAINER", "pgarbor-harness-pg18")
 #: Host port (loopback only) the harness container publishes 5432 on.
-HARNESS_CONTAINER_PORT = 54319
+HARNESS_CONTAINER_PORT = int(os.environ.get("PGARBOR_ORACLE_PORT", "54319"))
 #: Template database every differential case database is cloned from.
 CASE_TEMPLATE_DB = "pgarbor_case_template"
 #: Prefix of per-case databases (``pgarbor_case_<12 hex>``); anything with this prefix is
