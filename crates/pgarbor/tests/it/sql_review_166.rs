@@ -332,3 +332,13 @@ fn xpath_rejects_an_empty_namespace_prefix_even_when_unused() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),state,"{sql}");
     }
 }
+
+#[test]
+fn parenthesized_column_references_name_xml_values() {
+    let (_db,mut s)=setup();
+    let got=rows(&mut s,r#"SELECT XMLFOREST((v), ((t."V")))::text, XMLELEMENT(NAME e, XMLATTRIBUTES((v), ((t."V"))))::text FROM (VALUES (1, 2)) t(v, "V")"#);
+    assert_eq!(got,vec![vec![Datum::Text("<v>1</v><V>2</V>".into()),Datum::Text(r#"<e v="1" V="2"/>"#.into())]]);
+    for sql in ["SELECT XMLFOREST((v+0)) FROM (VALUES (1)) t(v)","SELECT XMLELEMENT(NAME e, XMLATTRIBUTES((1)))"] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
+    }
+}

@@ -65,6 +65,11 @@ fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
     if !label.is_empty() {
         return Ok(map_name(label, false, false));
     }
+    // PostgreSQL's raw grammar drops parentheses, so `(v)` is still a column reference.
+    let mut e = e;
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
     let column = match e {
         Expr::Identifier(id) => Some(id),
         Expr::CompoundIdentifier(ids) => ids.last(),
