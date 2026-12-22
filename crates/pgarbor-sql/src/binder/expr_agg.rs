@@ -184,6 +184,27 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         None => None,
     };
 
+    // PG `ParseFuncOrColumn`: a built-in hypothetical-set aggregate takes one direct argument per
+    // ordering column.
+    if matches!(resolved.oid, 3986 | 3988 | 3990 | 3992) && direct.len() != key_args.len() {
+        let types: Vec<String> = direct
+            .iter()
+            .map(|a| a.ty())
+            .chain(key_args.iter().map(|k| k.expr.ty))
+            .map(|t| b.type_name(t))
+            .collect();
+        let func = &name;
+        return Err(at(
+            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {func}({}) does not exist", types.join(", ")))
+                .with_hint(format!(
+                    "To use the hypothetical-set aggregate {func}, the number of hypothetical direct arguments (here {}) must match the number of ordering columns (here {}).",
+                    direct.len(),
+                    key_args.len()
+                )),
+            pos,
+        ));
+    }
+
     // Coercions (PG `transformAggregateCall`: args to the declared types).
     let direct_out = {
         let mut v = Vec::with_capacity(direct.len());
