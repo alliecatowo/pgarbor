@@ -44,12 +44,13 @@
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
+use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
 use super::context::Binder;
 use super::stored::virtual_generation_exprs;
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
+use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
 use crate::names::QualName;
 
 /// What kind of statement owns the scope (affects which pseudo columns/hidden rules apply).
@@ -207,7 +208,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     // generation expression (table expression scopes keep the stored slots: that is where the
     // expressions themselves are bound).
     if let Some(rel_oid) = expandable_relation(b, rt_index)? {
-        for (slot, expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+        for (slot, mut expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+            // A generation expression that is just another column would be indistinguishable from
+            // that column, which reports its own attribute number to the client.
+            if matches!(expr.kind, ExprKind::Column(_)) {
+                expr = relabel_to_itself(expr);
+            }
             if let Some(col) = item.columns.get_mut(slot) {
                 if let Ok(attnum) = attnum_of(slot) {
                     b.scope_mut()?.virtual_origins.push((expr.clone(), crate::ir::ColumnOrigin { table: rel_oid, attnum }));
@@ -231,6 +237,14 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     }
     b.scope_mut()?.namespace.push(item);
     Ok(())
+}
+
+/// `expr` under a relabel to its own type (no runtime effect).
+fn relabel_to_itself(expr: BoundExpr) -> BoundExpr {
+    let ty = expr.ty;
+    let plan = CastPlan { from: ty, to: ty, context: CastContext::Implicit, steps: vec![CastStep::Relabel] };
+    let cast = CastExpr { arg: expr, plan, form: CoercionForm::Implicit };
+    BoundExpr { kind: ExprKind::Cast(Box::new(cast)), ty }
 }
 
 /// Whether the bare `name` is a visible range entry at any query level.
