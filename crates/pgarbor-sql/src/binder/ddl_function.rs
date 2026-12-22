@@ -1686,7 +1686,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         specs.extend(table_return_specs(b, cols)?);
         if let Some(p) = specs.iter().find(|p| matches!(p.mode, ArgMode::Out | ArgMode::InOut)) {
             return Err(at(
-                invalid_fn_def("OUT and INOUT arguments aren't allowed in TABLE functions"),
+                PgError::new(SqlState::SYNTAX_ERROR, "OUT and INOUT arguments aren't allowed in TABLE functions"),
                 p.pos,
             ));
         }
