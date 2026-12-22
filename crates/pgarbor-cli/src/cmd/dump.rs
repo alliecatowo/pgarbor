@@ -253,6 +253,14 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         if q.owner.as_ref().is_some_and(|o|o.identity) {continue;}
         text.push_str(&format!("CREATE SEQUENCE {} AS {} {};\n",q.qualified,q.data_type,q.options));
     }}
+    // Defaults that depend on identity sequences must follow the ADD ... AS IDENTITY commands.
+    let dependencies=text_rows(s,"SELECT objid, refobjid FROM pg_depend WHERE classid=2604 AND refclassid=1259")?;
+    let identity_defaults: std::collections::HashSet<_> = dependencies.iter().filter_map(|row| {
+        let attrdef=row.first()?.as_deref()?;
+        let referenced=row.get(1)?.as_deref()?;
+        sequences.iter().any(|q|q.oid==referenced && q.owner.as_ref().is_some_and(|o|o.identity)).then_some(attrdef)
+    }).collect();
+    let mut delayed_defaults=Vec::new();
     let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
         if required(r,3)?!="r" {continue;}
@@ -260,7 +268,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         let schema=required(r,1)?.to_owned();let name=required(r,2)?.to_owned();
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
         let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
-        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
         let mut defs=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();let mut identities=Vec::new();
         for col in columns {
             let name=required(&col,0)?.to_owned();
@@ -271,7 +279,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             if let Some(kind)=generated {
                 let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
                 def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
-            } else if let Some(default)=expression {def.push_str(" DEFAULT ");def.push_str(default);}
+            } else if let Some(default)=expression {
+                if col.get(6).and_then(|v|v.as_deref()).is_some_and(|oid|identity_defaults.contains(oid)) {
+                    delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
+                } else {def.push_str(" DEFAULT ");def.push_str(default);}
+            }
             if let Some(kind)=identity {
                 let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
                     .ok_or_else(||CliError::internal("identity column without a sequence"))?;
@@ -321,6 +333,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         blockers.retain(|b|seen.insert(b.clone()));
         return Err(refuse(&blockers));
     }
+    if !args.data_only {for ddl in delayed_defaults {text.push_str(&ddl);}}
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}

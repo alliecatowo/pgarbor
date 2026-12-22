@@ -720,6 +720,13 @@ fn bind_column_exprs(
             generated.extend(columns.get(*i).map(|c| c.name.clone()));
         }
     }
+    for &(column, like) in like_of {
+        if let (Some(column), Some(source)) = (columns.get(column), likes.get(like)) {
+            if source.options.generated && source.rel.column_by_name(&column.name).is_some_and(|c| c.generated.is_some()) {
+                generated.push(column.name.clone());
+            }
+        }
+    }
     for (i, column) in columns.iter_mut().enumerate() {
         if let Some((_, like)) = like_of.iter().find(|(c, _)| *c == i) {
             if let Some(source) = likes.get(*like) {

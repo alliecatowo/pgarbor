@@ -727,6 +727,17 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => a,
             None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
         };
+        match addr.class {
+            ObjClass::Cast => {
+                let cast = env.cast_info(addr.oid).ok_or_else(|| errors::cache_lookup_failed("cast", addr.oid))?;
+                self.require_cast_owner(cast.source, cast.target)?;
+            }
+            ObjClass::Transform => {
+                let transform = env.snapshot().transform(addr.oid).ok_or_else(|| errors::cache_lookup_failed("transform", addr.oid))?;
+                self.require_owner(&ObjectAddress::type_(transform.type_oid))?;
+            }
+            _ => self.require_owner(&addr)?,
+        }
         let desc = crate::describe::describe_existing(&env, &addr)?;
         let member = addr.whole();
         let current = env.snapshot().extension_member_of(&addr);
@@ -796,4 +807,45 @@ impl<'a> CatalogTxn<'a> {
 /// `IsBinaryCoercibleWithCast`: binary-coercible, ignoring the cast OID.
 fn binary_coercible_with_cast(env: &CatalogEnv, s: Oid, t: Oid) -> Result<bool> {
     pgarbor_types::cast::lookup::is_binary_coercible(env, s, t)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::ddl::spec::{ColumnSpec, CreateRoleSpec, CreateTableSpec};
+    use crate::model::{Persistence, RelKind};
+    use crate::search_path::SearchPath;
+    use crate::testing;
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn extension_owner_cannot_adopt_another_roles_table() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&CreateRoleSpec::new("ext_owner"))?;
+            Ok(())
+        })?;
+        let spec = CreateTableSpec {
+            namespace: 2200, name: "other_table".into(), owner: 10,
+            kind: RelKind::Table, persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4)], constraints: Vec::new(),
+            options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let table = env.resolve_relation(None, "other_table")?.oid;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let env = env.with_current_user(owner, &SearchPath::default())?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(ObjectAddress::relation(table))).expect_err("must own member");
+        assert_eq!(error.sqlstate.code(), "42501");
+        assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        Ok(())
+    }
 }

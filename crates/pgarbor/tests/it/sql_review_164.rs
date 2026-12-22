@@ -1,0 +1,113 @@
+use crate::support::{execute, rows, session};
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("database");
+    let s = session(&db, "main");
+    (db, s)
+}
+
+#[test]
+fn pinned_routine_drop_checks_owner_before_dependency() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE ROLE member");
+    execute(&mut s, "SET ROLE member");
+    let error = s.simple_query("DROP FUNCTION pg_catalog.lower(text)").expect_err("ownership");
+    assert_eq!(error.sqlstate.code(), "42501");
+    assert_eq!(error.message, "must be owner of function pg_catalog.lower");
+    execute(&mut s, "RESET ROLE");
+    assert_eq!(s.simple_query("DROP FUNCTION pg_catalog.lower(text)").expect_err("pinned").sqlstate.code(), "2BP01");
+}
+
+#[test]
+fn oids_cte_names_are_not_legacy_storage_parameters() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE VIEW v AS WITH oids AS (SELECT 1 AS x) SELECT x FROM oids");
+    assert_eq!(rows(&mut s, "SELECT x FROM v"), vec![vec![Datum::Int4(1)]]);
+    execute(&mut s, "CREATE TABLE t(a int) WITHOUT OIDS");
+}
+
+#[test]
+fn create_privilege_is_part_of_schema_grant() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE SCHEMA extra GRANT CREATE ON SCHEMA extra TO PUBLIC");
+    assert_eq!(rows(&mut s, "SELECT has_schema_privilege('extra','CREATE')"), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn like_copies_not_null_and_flags_generated_columns_before_binding() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE src(a int PRIMARY KEY, g int GENERATED ALWAYS AS (a+1) STORED)");
+    execute(&mut s, "CREATE TABLE copied (LIKE src)");
+    assert_eq!(s.simple_query("INSERT INTO copied(a) VALUES (NULL)").expect_err("copied NOT NULL").sqlstate.code(), "23502");
+    let error = s.simple_query("CREATE TABLE dst (LIKE src INCLUDING GENERATED, h int GENERATED ALWAYS AS (g + 1) STORED)").expect_err("generated reference");
+    assert_eq!(error.sqlstate.code(), "42P17");
+}
+
+#[test]
+fn jsonb_subscripts_use_container_kind_and_builtins() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE DOMAIN jd AS jsonb");
+    execute(&mut s, "CREATE FUNCTION custom_get(jd,text) RETURNS int LANGUAGE SQL AS 'SELECT 99'");
+    execute(&mut s, "CREATE OPERATOR public.-> (FUNCTION=custom_get, LEFTARG=jd, RIGHTARG=text)");
+    assert_eq!(rows(&mut s, "SELECT ('{\"0\":\"x\"}'::jd)[0]::text, ('[\"x\"]'::jsonb)['0']::text, ('[\"x\"]'::jsonb)['a'], ('{\"a\":{\"0\":\"y\"}}'::jd)['a'][0]::text"),
+        vec![vec![Datum::Text("\"x\"".into()), Datum::Text("\"x\"".into()), Datum::Null, Datum::Text("\"y\"".into())]]);
+}
+
+#[test]
+fn constraint_options_need_closing_parenthesis_and_type_names_are_qualified() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int)");
+    assert_eq!(s.simple_query("ALTER TABLE t ADD UNIQUE (id) WITH (fillfactor = 70").expect_err("unterminated").sqlstate.code(), "42601");
+    execute(&mut s, "CREATE TYPE public.storage AS ENUM ('x')");
+    execute(&mut s, "CREATE TABLE u(id public.storage NOT NULL)");
+    execute(&mut s, "INSERT INTO u VALUES ('x')");
+}
+
+#[test]
+fn missing_ddl_targets_have_no_postgres_cursor_position() {
+    let (_db, mut s) = setup();
+    for (sql, state) in [
+        ("ALTER TABLE missing ADD COLUMN n int", "42P01"),
+        ("CREATE SEQUENCE s OWNED BY t", "42601"),
+        ("CREATE TABLE child (id int) INHERITS (missing)", "42P01"),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), state);
+        assert_eq!(error.position, None, "{sql}");
+    }
+}
+
+#[test]
+fn cursor_select_into_error_points_to_parsed_target() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "BEGIN");
+    let sql = "DECLARE c CURSOR FOR SELECT 1 AS into INTO t";
+    let error = s.simple_query(sql).expect_err("INTO forbidden");
+    assert_eq!(error.sqlstate.code(), "42601");
+    assert_eq!(error.position, Some(sql.len() as u32));
+    execute(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn partition_constraints_group_the_entire_compound_key() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE p(a bool, b bool) PARTITION BY LIST ((a OR coalesce(b,false)))");
+    execute(&mut s, "CREATE TABLE ch PARTITION OF p FOR VALUES IN (false)");
+    let result = rows(&mut s, "SELECT pg_get_partition_constraintdef('ch'::regclass)");
+    let Datum::Text(rule) = &result[0][0] else { panic!("expected constraint text") };
+    let sql = format!("SELECT {rule} FROM (VALUES (true,false),(false,false)) AS t(a,b)");
+    assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Bool(false)], vec![Datum::Bool(true)]]);
+    execute(&mut s, "CREATE TABLE q(a text) PARTITION BY LIST (lower(a))");
+    execute(&mut s, "CREATE TABLE qch PARTITION OF q FOR VALUES IN ('x')");
+    assert_eq!(rows(&mut s, "SELECT pg_get_partition_constraintdef('qch'::regclass)"), vec![vec![Datum::Text("((lower(a) IS NOT NULL) AND (lower(a) = 'x'::text))".into())]]);
+}
+
+#[test]
+fn partition_key_expression_binding_emits_one_notice() {
+    let (_db, mut s) = setup();
+    let output = s.simple_query("CREATE TABLE p(doc tsvector) PARTITION BY LIST ((doc @@ ''::tsquery))").expect("partition key");
+    let notices = output.iter().flat_map(|o| &o.notices).filter(|n| n.message.contains("text-search query")).count();
+    assert_eq!(notices, 1);
+}

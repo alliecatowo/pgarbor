@@ -280,9 +280,8 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
     if bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < 0)) {
         return Err(invalid("partition key expressions cannot contain system column references"));
     }
-    let mut refs: Vec<i16> = Vec::new();
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
-    let (bound, stored_expr) = stored::bind_ddl_expr(b, e, partition_expr_ctx(), None, table, &mut refs, &names)?;
+    let stored_expr = stored::store_expr(b, &bound, table, &names)?;
     if let ExprKind::Column(c) = &bound.kind {
         if let Some(name) = names(c.attnum) {
             return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });

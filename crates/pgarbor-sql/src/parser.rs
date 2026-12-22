@@ -752,11 +752,19 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     if word(0).as_deref() != Some("CREATE") {
         return toks;
     }
+    let mut table_kw = 1;
+    while matches!(word(table_kw).as_deref(), Some("TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED")) {
+        table_kw += 1;
+    }
+    if word(table_kw).as_deref() != Some("TABLE") {
+        return toks;
+    }
     // (sig index of WITH/WITHOUT, value of oids)
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut depth = 0usize;
     for k in 0..sig.len() {
         match &toks[sig[k]].token {
+            _ if depth == 0 && word(k).as_deref() == Some("AS") => break,
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             _ if depth == 0 && word(k + 1).as_deref() == Some("OIDS") => match word(k).as_deref() {

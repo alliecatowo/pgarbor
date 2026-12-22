@@ -40,20 +40,25 @@ pub(crate) fn split(toks: &[TokenWithSpan]) -> Vec<(usize, usize)> {
     }
     let mut starts: Vec<usize> = Vec::new();
     let mut depth = 0usize;
+    let mut grant_privileges = false;
     for k in 2..sig.len() {
         match toks[sig[k]].token {
             Token::LParen | Token::LBracket => depth += 1,
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             _ => {}
         }
+        if depth == 0 && matches!(at(k).as_deref(), Some("ON" | "TO")) {
+            grant_privileges = false;
+        }
         let starts_element = match at(k).as_deref() {
-            Some("CREATE") => true,
+            Some("CREATE") => !grant_privileges,
             Some("GRANT") => at(k - 1).as_deref() != Some("WITH"),
             _ => false,
         };
         let is_name = matches!(toks[sig[k - 1]].token, Token::Period) || at(k - 1).as_deref() == Some("AS");
         if depth == 0 && starts_element && !is_name {
             starts.push(k);
+            grant_privileges = at(k).as_deref() == Some("GRANT");
         }
     }
     let ends = starts.iter().skip(1).copied().chain(std::iter::once(sig.len()));

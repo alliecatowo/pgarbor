@@ -220,7 +220,11 @@ fn is_operator(t: Option<&Token>) -> bool {
 
 /// `( name [= value], ... )` at `open` as `name=value` texts.
 fn definition_list(c: &Cur, open: usize) -> Result<Vec<String>> {
-    let close = c.after_group(open) - 1;
+    let after = c.after_group(open);
+    let close = after.saturating_sub(1);
+    if !matches!(c.tok(close), Some(Token::RParen)) {
+        return Err(c.syntax_error(close));
+    }
     let mut out = Vec::new();
     let mut k = open + 1;
     while k < close {
@@ -305,7 +309,7 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
     let mut k = start + 1;
     if typed && k < end {
         e.type_pos = Some(c.pos(k));
-        k += 1;
+        k = c.name(k).map_or(k + 1, |(_, after)| after);
     }
     let mut named = false;
     while k < end {

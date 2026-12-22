@@ -675,7 +675,7 @@ pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     }
 }
 
-/// `jsonb[...]` read (PG `jsonbsubs.c`): each position is read with the `->` operator, so the result is
+/// `jsonb[...]` read (PG `jsonbsubs.c`): each position is a one-element JSONB path, so the result is
 /// always jsonb and a lookup of the wrong kind or out of range is NULL. Slices are rejected. An unknown-typed
 /// subscript is text; any other subscript must coerce implicitly to integer, else implicitly to text.
 fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
@@ -710,7 +710,18 @@ fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec
                 }
             },
         };
-        let expr = make_op(b, "->", Some(acc), BoundArg::new(key_expr, key_pos), key_pos)?;
+        // JSONB subscripts interpret a textual key according to each actual container (a key in an
+        // object or an integer index in an array). Use the builtin path operator directly, so
+        // overloaded user operators cannot change the result or the return type.
+        let key = coerce::coerce_strict(b, &BoundArg::new(key_expr, key_pos), TypeId::TEXT, CastContext::Explicit, CoercionForm::Implicit)?;
+        let jsonb = TypeId::of(oids::JSONB);
+        let receiver = coerce::coerce_strict(b, &acc, jsonb, CastContext::Implicit, CoercionForm::Implicit)?;
+        let path = BoundExpr::new(ExprKind::Array(Box::new(ArrayExpr {
+            elements: vec![key], elem_type: oids::TEXT, multidims: false,
+        })), TypeId::of(oids::TEXT_ARRAY));
+        // pg_catalog.#>(jsonb, text[]) is pg_operator OID 3213.
+        let op = super::expr_ops::op_ref(b, 3213)?;
+        let expr = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![receiver, path] })), jsonb);
         acc = BoundArg::new(expr, key_pos);
     }
     Ok(acc)

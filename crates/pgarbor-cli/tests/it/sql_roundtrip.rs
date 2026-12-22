@@ -199,3 +199,24 @@ fn dump_safely_refuses_inheritance_policies_and_extensibility_without_publishing
         assert!(!dump.exists(), "partial dump was published for {label}");
     }
 }
+
+#[test]
+fn dump_restores_defaults_using_identity_sequences_after_identity_creation() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main", concat!(
+        "CREATE TABLE a_uses(id int);",
+        "CREATE TABLE z_ids(id int GENERATED ALWAYS AS IDENTITY, another int);",
+        "ALTER TABLE a_uses ALTER COLUMN id SET DEFAULT nextval('z_ids_id_seq');",
+        "ALTER TABLE z_ids ALTER COLUMN another SET DEFAULT nextval('z_ids_id_seq');",
+        "INSERT INTO z_ids DEFAULT VALUES;",
+        "INSERT INTO a_uses DEFAULT VALUES;"
+    )));
+    let dump=c.dir.path().join("identity_defaults.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT id,another FROM z_ids"),json!([[1,2]]));
+    assert_eq!(rows("SELECT id FROM a_uses"),json!([[3]]));
+    assert_eq!(rows("INSERT INTO a_uses DEFAULT VALUES RETURNING id"),json!([[4]]));
+}

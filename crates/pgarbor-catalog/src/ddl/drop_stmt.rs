@@ -489,14 +489,20 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
+        let addr = ObjectAddress::proc(cand.oid);
+        self.require_owner(&addr).map_err(|e| {
+            if cand.oid < FIRST_NORMAL_OID && e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                errors::must_be_owner("function", &qualified)
+            } else {
+                e
+            }
+        })?;
         if cand.oid < FIRST_NORMAL_OID {
             // Built-in routines are pinned: PG's dependency check names the routine (format_procedure) and
             // refuses with 2BP01 before any other drop work.
             let desc = format_signature(env, PG_CATALOG_NAMESPACE, &cand.name, &cand.arg_types, false)?;
             return Err(errors::required_by_system(&format!("function {desc}")));
         }
-        let addr = ObjectAddress::proc(cand.oid);
-        self.require_owner(&addr)?;
         Ok(Some(addr))
     }
 
