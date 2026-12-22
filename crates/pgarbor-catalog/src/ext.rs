@@ -620,7 +620,7 @@ impl CatalogEnv {
                 let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
                 vec![(ns, 0)]
             }
-            None => self.path().effective.iter().enumerate().map(|(i, ns)| (*ns, i as u32)).collect(),
+            None => self.path().routine_path().enumerate().map(|(i, ns)| (ns, i as u32)).collect(),
         })
     }
 

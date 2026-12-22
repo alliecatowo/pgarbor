@@ -235,6 +235,12 @@ impl ResolvedSearchPath {
         }
     }
     /// Position of `ns` in `effective` (used as `FuncCandidate::path_pos`), None if not searched.
+    /// Search order for functions and operators: PG never looks them up in the temporary
+    /// namespace unless the call is schema-qualified (`FuncnameGetCandidates`).
+    pub fn routine_path(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.effective.iter().copied().filter(|ns| Some(*ns) != self.temp_namespace)
+    }
+
     pub fn position(&self, ns: Oid) -> Option<u32> {
         self.effective.iter().position(|n| *n == ns).map(|p| p as u32)
     }

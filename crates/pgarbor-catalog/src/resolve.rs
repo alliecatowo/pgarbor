@@ -240,7 +240,7 @@ impl CatalogEnv {
                 let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
                 vec![(ns, 0)]
             }
-            None => self.path().effective.iter().enumerate().map(|(i, ns)| (*ns, i as u32)).collect(),
+            None => self.path().routine_path().enumerate().map(|(i, ns)| (ns, i as u32)).collect(),
         };
         let pos_of = |ns: Oid| searched.iter().find(|(n, _)| *n == ns).map(|(_, p)| *p);
 
@@ -418,11 +418,9 @@ impl CatalogEnv {
         } else {
             return Ok(false);
         };
-        let pos = match self.path().position(ns) {
-            Some(p) => p as usize,
-            None => return Ok(false),
-        };
-        for earlier in &self.path().effective[..pos] {
+        let path: Vec<Oid> = self.path().routine_path().collect();
+        let Some(pos) = path.iter().position(|n| *n == ns) else { return Ok(false) };
+        for earlier in &path[..pos] {
             if catalog_data::procs_named(&name).any(|p| p.namespace == *earlier && p.arg_types == args.as_slice()) {
                 return Ok(false);
             }

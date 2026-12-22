@@ -133,6 +133,12 @@ const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
 
 /// Bind CREATE TABLE (module docs).
 pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    if ct.global == Some(true) {
+        let pos = b.pos(&ct.name);
+        let warning = PgError::new(SqlState::WARNING, "GLOBAL is deprecated in temporary table creation")
+            .with_severity(pgarbor_common::Severity::Warning);
+        b.notice(diag::with_position(warning, pos));
+    }
     if ct.query.is_some() {
         return bind_create_table_as(b, ct);
     }
@@ -394,8 +400,8 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
     if ct.or_replace {
         return Err(diag::syntax_error_near("TABLE", pos));
     }
-    if ct.temporary || ct.global.is_some() {
-        return Err(diag::unsupported_construct("temporary tables", pos));
+    if ct.global.is_some() && !ct.temporary {
+        return Err(diag::syntax_error_near(if ct.global == Some(true) { "GLOBAL" } else { "LOCAL" }, pos));
     }
     let checks: &[(bool, &str)] = &[
         (ct.external, "EXTERNAL TABLE"),
