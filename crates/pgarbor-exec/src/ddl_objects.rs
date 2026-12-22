@@ -82,6 +82,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
     cx.txn.ensure_rewrite_snapshot()?;
+    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
 

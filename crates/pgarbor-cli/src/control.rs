@@ -69,6 +69,9 @@ struct Request {
     op: String,
     #[serde(default)]
     branch: Option<String>,
+    /// Payload of the `branch` op.
+    #[serde(default)]
+    request: Option<crate::branch_ops::Forwarded>,
 }
 
 #[cfg(unix)]
@@ -296,6 +299,32 @@ fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo
     }
 }
 
+/// Run a forwarded branch command on the served database.
+#[cfg(unix)]
+fn run_branch_op(
+    state: &UnixState,
+    forwarded: &crate::branch_ops::Forwarded,
+) -> serde_json::Value {
+    // Held across the operation so that no listener can start on a branch while it changes.
+    let Ok(entries) = state.entries.lock() else {
+        return error_response("control server unavailable", 1);
+    };
+    // Listeners address their branch by name: renaming or deleting that name would leave a listener
+    // that could later serve a different branch.
+    if let Some(name) = forwarded.op.removes_name() {
+        if name == state.cfg.primary_branch || entries.contains_key(name) {
+            return crate::branch_ops::reply(
+                Vec::new(),
+                Err(CliError::refused(format!("branch \"{name}\" has a listener in the serving process"))
+                    .with_hint("stop pgarbor serve, or wait for branch exec on this branch to finish")),
+            );
+        }
+    }
+    let response = crate::branch_ops::serve(&state.db, forwarded);
+    drop(entries);
+    response
+}
+
 #[cfg(unix)]
 fn serve_connection(
     mut stream: std::os::unix::net::UnixStream,
@@ -368,6 +397,10 @@ fn serve_connection(
         "status" => match info.lock() {
             Ok(i) => serde_json::json!({"ok":true,"info":&*i}),
             Err(_) => error_response("control server unavailable", 1),
+        },
+        "branch" => match req.request {
+            Some(forwarded) => run_branch_op(&state, &forwarded),
+            None => error_response("bad request", 1),
         },
         "listen" => {
             let branch = match req.branch {

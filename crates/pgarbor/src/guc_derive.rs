@@ -42,7 +42,16 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
     let extra_float_digits = int_to_i32("extra_float_digits", int_setting(g, "extra_float_digits")?)?;
     let bytea_output = parse_bytea_output(&g.show("bytea_output")?)?;
     let time_zone = time_zone_setting(&g.show("TimeZone")?);
-    Ok(IoConfig { date_style, date_order, interval_style, extra_float_digits, bytea_output, time_zone })
+    let xml_option_document = g.show("xmloption")?.eq_ignore_ascii_case("document");
+    Ok(IoConfig {
+        date_style,
+        date_order,
+        interval_style,
+        extra_float_digits,
+        bytea_output,
+        time_zone,
+        xml_option_document,
+    })
 }
 
 /// `search_path` as the catalog resolves names (`SearchPath::parse` of the SHOW form).
@@ -94,6 +103,11 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
 /// `row_security` (amendment pgarbor-catalog-policies-rules).
 pub fn row_security(g: &GucTable) -> Result<bool> {
     bool_setting(g, "row_security")
+}
+
+/// `check_function_bodies`.
+pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "check_function_bodies")
 }
 
 /// `idle_in_transaction_session_timeout` in milliseconds (0 = disabled).

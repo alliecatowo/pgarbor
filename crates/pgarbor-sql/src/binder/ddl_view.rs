@@ -479,6 +479,7 @@ fn auto_updatable_error(q: &BoundQuery) -> Option<&'static str> {
         None => return Some(NOT_SINGLE_TABLE),
     };
     match &entry.kind {
+        RangeKind::Relation { sample: Some(_), .. } => return Some("Views containing TABLESAMPLE are not automatically updatable."),
         RangeKind::Relation { rel_kind, .. } => {
             if !matches!(
                 rel_kind,

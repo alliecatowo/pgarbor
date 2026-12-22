@@ -1,7 +1,7 @@
 //! Branch lifecycle commands (lease CLI-17; CLI-03, BRANCH-03/05): create, list, rename, delete,
-//! restore, purge, set-default. Each function opens the database writable (list: read-only is fine
-//! but still needs the exclusive/shared lock, so same `open_database`), runs one engine call and
-//! closes the database (`db.close()`).
+//! restore, purge, set-default. The public function maps the arguments to a
+//! [`crate::branch_ops::BranchOp`]; the `*_on` function runs it on an open database, either in this
+//! process or in the one serving the file.
 //!
 //! ## create
 //! `branch create NAME [--from B] [--snapshot L] [--copy-snapshots]`. Source = `--from` or the default
@@ -41,42 +41,21 @@
 //! ## restore / purge
 //! `restore NAME_OR_ID [--as-name N]` -> `db.restore_branch(name_or_id, new_name)`.
 //! `purge`: `confirm::require` then `db.purge_deleted()`; [`crate::reports::PurgeReport`].
-use std::path::{Path, PathBuf};
-
 use pgarbor::Database;
+
 use pgarbor_branches::{CreateOptions, CreateSource, PurgeFilter};
 use pgarbor_common::BranchId;
 
+use crate::branch_ops::{self, BranchOp};
 use crate::cli::{
     BranchCreateArgs, BranchDeleteArgs, BranchListArgs, BranchPurgeArgs, BranchRenameArgs, BranchRestoreArgs,
-    BranchSetDefaultArgs, DbFlag,
+    BranchSetDefaultArgs,
 };
 use crate::cmd::branch::row_from_info;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
-use crate::open::{self, OpenSpec};
-use crate::paths;
 use crate::reports::{BranchListReport, DeleteReport, PurgeReport};
 use crate::table::{self, Table};
-
-fn open_for(db: &DbFlag) -> CliResult<(Database, PathBuf)> {
-    let path = paths::resolve_db(None, db.db.as_deref())?;
-    let database = open::open_database(&path, &OpenSpec::existing())?;
-    Ok((database, path))
-}
-
-fn with_db<T>(db_flag: &DbFlag, f: impl FnOnce(&Database, &Path) -> CliResult<T>) -> CliResult<T> {
-    let (db, path) = open_for(db_flag)?;
-    let result = f(&db, &path);
-    let close_result = db.close().map_err(CliError::from);
-    match result {
-        Err(e) => Err(e),
-        Ok(value) => {
-            close_result?;
-            Ok(value)
-        }
-    }
-}
 
 fn emit_branch(ctx: &mut Ctx, row: &crate::reports::BranchRow, action: &str) -> CliResult<()> {
     if ctx.json {
@@ -88,7 +67,10 @@ fn emit_branch(ctx: &mut Ctx, row: &crate::reports::BranchRow, action: &str) -> 
 }
 
 pub fn create(ctx: &mut Ctx, args: &BranchCreateArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::Create { name: args.name.clone(), from: args.from.clone(), snapshot: args.snapshot.clone(), copy_snapshots: args.copy_snapshots })
+}
+
+pub(crate) fn create_on(ctx: &mut Ctx, db: &Database, args: &BranchCreateArgs) -> CliResult<Exit> {
         let from = match &args.from {
             Some(name) => name.clone(),
             None => db.list_branches(false)?.into_iter().find(|b| b.is_default)
@@ -113,11 +95,13 @@ pub fn create(ctx: &mut Ctx, args: &BranchCreateArgs) -> CliResult<Exit> {
             ctx.out_line(&format!("created branch {} from {} (id {})", args.name, from, created.id));
         }
         Ok(Exit::OK)
-    })
 }
 
 pub fn list(ctx: &mut Ctx, args: &BranchListArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, path| {
+    branch_ops::run(ctx, &args.db, BranchOp::List { all: args.all, space: args.space })
+}
+
+pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchListArgs) -> CliResult<Exit> {
         let branches = db.list_branches(args.all).map_err(CliError::from)?;
         let spaces = if args.space {
             Some(db.engine().branches().space().map_err(CliError::from)?.0)
@@ -127,7 +111,7 @@ pub fn list(ctx: &mut Ctx, args: &BranchListArgs) -> CliResult<Exit> {
             row_from_info(b, space)
         }).collect::<Vec<_>>();
         if ctx.json {
-            ctx.emit_json(&BranchListReport { db_path: path.display().to_string(), branches: rows })?;
+            ctx.emit_json(&BranchListReport { db_path: path.to_string(), branches: rows })?;
         } else {
             let mut headers = vec!["NAME".to_string(), "PARENT".into(), "DEFAULT".into(), "STATE".into(), "HEAD".into(), "SNAPSHOTS".into(), "UPDATED".into()];
             if args.space { headers.extend(["SIZE".into(), "EXCLUSIVE".into()]); }
@@ -145,15 +129,16 @@ pub fn list(ctx: &mut Ctx, args: &BranchListArgs) -> CliResult<Exit> {
             if !rendered.is_empty() { ctx.out_line(&rendered); }
         }
         Ok(Exit::OK)
-    })
 }
 
 pub fn rename(ctx: &mut Ctx, args: &BranchRenameArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::Rename { old: args.old.clone(), new: args.new.clone() })
+}
+
+pub(crate) fn rename_on(ctx: &mut Ctx, db: &Database, args: &BranchRenameArgs) -> CliResult<Exit> {
         let info = db.rename_branch(&args.old, &args.new).map_err(CliError::from)?;
         emit_branch(ctx, &row_from_info(&info, None), "renamed")?;
         Ok(Exit::OK)
-    })
 }
 
 pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
@@ -161,7 +146,10 @@ pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
         return Err(CliError::new(Exit::UNSUPPORTED, "deleting the default branch is not supported yet; use set-default first"));
     }
     crate::confirm::require(ctx, args.yes, &format!("delete branch \"{}\"", args.name))?;
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::Delete { name: args.name.clone(), force: args.force, purge: args.purge })
+}
+
+pub(crate) fn delete_on(ctx: &mut Ctx, db: &Database, args: &BranchDeleteArgs) -> CliResult<Exit> {
         let info = db.delete_branch(&args.name, args.force).map_err(|e| {
             let mut ce = CliError::from(e);
             if ce.sqlstate.as_deref() == Some("55006") { ce.hint = Some("pass --force to end those sessions".into()); }
@@ -177,33 +165,38 @@ pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
         else if args.purge { ctx.out_line(&format!("deleted branch \"{}\" (purged)", info.name)); }
         else { ctx.out_line(&format!("deleted branch \"{}\" (data retained; restore with: pgarbor branch restore {})", info.name, info.name)); }
         Ok(Exit::OK)
-    })
 }
 
 pub fn restore(ctx: &mut Ctx, args: &BranchRestoreArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::Restore { name_or_id: args.name_or_id.clone(), as_name: args.as_name.clone() })
+}
+
+pub(crate) fn restore_on(ctx: &mut Ctx, db: &Database, args: &BranchRestoreArgs) -> CliResult<Exit> {
         let info = db.restore_branch(&args.name_or_id, args.as_name.as_deref()).map_err(CliError::from)?;
         emit_branch(ctx, &row_from_info(&info, None), "restored")?;
         Ok(Exit::OK)
-    })
 }
 
 pub fn purge(ctx: &mut Ctx, args: &BranchPurgeArgs) -> CliResult<Exit> {
     crate::confirm::require(ctx, args.yes, "purge deleted branches")?;
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::Purge)
+}
+
+pub(crate) fn purge_on(ctx: &mut Ctx, db: &Database, _args: &BranchPurgeArgs) -> CliResult<Exit> {
         let purged = db.purge_deleted().map_err(CliError::from)?;
         let report = PurgeReport { purged };
         if ctx.json { ctx.emit_json(&report)?; }
         else { ctx.out_line(&format!("purged {purged} deleted branches")); }
         Ok(Exit::OK)
-    })
 }
 
 pub fn set_default(ctx: &mut Ctx, args: &BranchSetDefaultArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, _| {
+    branch_ops::run(ctx, &args.db, BranchOp::SetDefault { name: args.name.clone() })
+}
+
+pub(crate) fn set_default_on(ctx: &mut Ctx, db: &Database, args: &BranchSetDefaultArgs) -> CliResult<Exit> {
         let info = db.set_default_branch(&args.name).map_err(CliError::from)?;
         emit_branch(ctx, &row_from_info(&info, None), "set default").map(|()| Exit::OK)
-    })
 }
 
 #[cfg(test)]

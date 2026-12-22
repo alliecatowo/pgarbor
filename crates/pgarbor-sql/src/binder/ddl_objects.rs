@@ -645,14 +645,15 @@ pub fn bind_sequence_options(b: &mut Binder, options: &[AstSequenceOption], data
     })
 }
 
-/// `Statement::CreateType`.
-pub fn bind_create_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let Statement::CreateType { name, representation } = stmt else {
-        return Err(PgError::internal("binder: bind_create_type called for another statement"));
-    };
-    let pos = obj_pos(b, name);
-    let (schema, type_name, qpos) = target_name(b, name)?;
-    let namespace = creation_namespace(b, schema.as_deref(), &type_name, qpos)?;
+/// `CREATE TYPE name AS ENUM (...)` and `CREATE TYPE name AS (...)`; the other forms are
+/// `ExtStmt::CreateType`.
+pub fn bind_create_type(
+    b: &mut Binder,
+    name: &ObjectName,
+    representation: Option<&UserDefinedTypeRepresentation>,
+) -> Result<BoundStatement> {
+    let (schema, type_name, _) = target_name(b, name)?;
+    let namespace = creation_namespace(b, schema.as_deref(), &type_name, None)?;
     let env = b.env;
     let owner = env.current_user();
     match representation {
@@ -681,7 +682,6 @@ pub fn bind_create_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
             let mut cols: Vec<ColumnSpec> = Vec::with_capacity(attributes.len());
             for attr in attributes {
                 let attr_name = b.ident(&attr.name);
-                let apos = b.pos_span(attr.name.span);
                 if SYSTEM_COLUMN_NAMES.contains(&attr_name.as_str()) {
                     return Err(PgError::new(
                         SqlState::DUPLICATE_COLUMN,
@@ -691,10 +691,10 @@ pub fn bind_create_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
                 if cols.iter().any(|c| c.name == attr_name) {
                     return Err(PgError::new(
                         SqlState::DUPLICATE_COLUMN,
-                        format!("column name \"{attr_name}\" specified more than once"),
+                        format!("column \"{attr_name}\" specified more than once"),
                     ));
                 }
-                let resolved = types::resolve_data_type(b, &attr.data_type, apos)?;
+                let resolved = types::resolve_data_type(b, &attr.data_type, None)?;
                 if types::is_pseudo_type(resolved.id.oid) {
                     let shown = b.type_name(resolved.id);
                     return Err(PgError::new(
@@ -714,7 +714,7 @@ pub fn bind_create_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         }
         Some(UserDefinedTypeRepresentation::Range { .. })
         | Some(UserDefinedTypeRepresentation::SqlDefinition { .. })
-        | None => Err(unsupported("CREATE TYPE without AS ENUM or AS (...) (range, base and shell types)", pos)),
+        | None => Err(PgError::internal("binder: bind_create_type called for another form of CREATE TYPE")),
     }
 }
 
@@ -1043,6 +1043,8 @@ mod tests {
         f(&mut b)
     }
 
+    use crate::ext_stmt::{CreateTypeBody, ExtStmt};
+
     /// Bind one DDL statement of the families this file owns.
     fn bind_sql(sql: &str) -> Result<BoundStatement> {
         let parsed = parse_one(sql);
@@ -1051,10 +1053,12 @@ mod tests {
                 bind_create_sequence(b, *temporary, *unlogged, *if_not_exists, name, options)
             }
             Parsed::Extra(ExtraStatement::CreateRole { kind, name, options }) => bind_create_role(b, *kind, name, options),
+            Parsed::Extra(ExtraStatement::Ext(ExtStmt::CreateType { name, body: CreateTypeBody::Listed(rep) })) => {
+                bind_create_type(b, name, Some(rep))
+            }
             Parsed::Extra(other) => panic!("unexpected statement in test: {other:?}"),
             Parsed::Ast(stmt) => match &**stmt {
                 Statement::CreateSchema { .. } => bind_create_schema(b, stmt),
-                Statement::CreateType { .. } => bind_create_type(b, stmt),
                 Statement::CreateDomain(_) => bind_create_domain(b, stmt),
                 Statement::CreateDatabase { .. } => bind_create_database(b, stmt),
                 other => panic!("unexpected statement in test: {other}"),

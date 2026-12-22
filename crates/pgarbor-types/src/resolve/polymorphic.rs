@@ -22,25 +22,33 @@
 //! `arguments declared "anyelement" are not all alike` with DETAIL `integer versus text`, or
 //! `argument declared anyarray is not an array but type integer`, only for direct callers
 //! (e.g. operator/aggregate paths that skip candidate filtering).
+use crate::catalog_data::CastContext;
 use crate::context::TypeEnv;
 use crate::names::display_name;
 use crate::oids;
 use crate::registry::{array_type_of, base_type, element_type_of, is_array_type, is_polymorphic};
-use crate::resolve::coerce::select_common_type;
+use crate::resolve::coerce::{can_coerce_type, select_common_type};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
-/// Outcome of matching declared polymorphic positions against actual types.
+/// Outcome of matching declared polymorphic positions against actual types. An OID of 0 means the
+/// inputs did not determine that type.
+#[derive(Default)]
 struct Resolution {
-    /// Family 1 element type (0 = none of the family appeared).
-    elem: Oid,
-    /// Family 1 array type (base type, 0 = not given by an actual array).
-    array: Oid,
-    /// Any family-1 polymorphic declared type appeared.
+    /// Any family-1 (`any...`) polymorphic declared type appeared.
     have1: bool,
-    /// Family 2 common type (0 = none).
-    common: Oid,
-    /// Any family-2 polymorphic declared type appeared.
+    simple: Family,
+    /// Any family-2 (`anycompatible...`) polymorphic declared type appeared.
     have2: bool,
+    compatible: Family,
+}
+
+/// The types one family of polymorphic names stands for.
+#[derive(Default)]
+struct Family {
+    elem: Oid,
+    array: Oid,
+    range: Oid,
+    multirange: Oid,
 }
 
 fn declared_name(d: Oid) -> &'static str {
@@ -60,230 +68,253 @@ fn declared_name(d: Oid) -> &'static str {
     }
 }
 
-fn is_range_family(d: Oid) -> bool {
-    matches!(d, oids::ANYRANGE | oids::ANYMULTIRANGE | oids::ANYCOMPATIBLERANGE | oids::ANYCOMPATIBLEMULTIRANGE)
-}
-
-/// In strict mode a failure is an error; otherwise the candidate is simply rejected.
-fn bail<T>(strict: bool, err: impl FnOnce() -> PgError) -> Result<Option<T>> {
-    if strict {
-        Err(err())
-    } else {
-        Ok(None)
-    }
+fn is_compatible_family(d: Oid) -> bool {
+    matches!(
+        d,
+        oids::ANYCOMPATIBLE
+            | oids::ANYCOMPATIBLEARRAY
+            | oids::ANYCOMPATIBLENONARRAY
+            | oids::ANYCOMPATIBLERANGE
+            | oids::ANYCOMPATIBLEMULTIRANGE
+    )
 }
 
 fn mismatch(msg: String) -> PgError {
     PgError::new(SqlState::DATATYPE_MISMATCH, msg)
 }
 
-fn range_unsupported(d: Oid) -> PgError {
-    PgError::unimplemented("TYP-57", format!("polymorphic resolution for {}", declared_name(d)))
+/// 42804 for a range type that the inputs do not name: an element type may have several range types.
+fn undetermined_range(d: Oid) -> PgError {
+    mismatch(format!(
+        "could not determine polymorphic type {} because input has type unknown",
+        declared_name(d)
+    ))
+}
+
+fn inconsistent(a: Oid, b: Oid) -> PgError {
+    mismatch(format!(
+        "argument declared {} is not consistent with argument declared {}",
+        declared_name(a),
+        declared_name(b)
+    ))
+}
+
+fn not_a(env: &dyn TypeEnv, d: Oid, what: &str, t: Oid) -> PgError {
+    mismatch(format!("argument declared {} is not {what} but type {}", declared_name(d), display_name(env, t)))
+}
+
+/// Record that a position declared `d` has type `a`; every such position must agree.
+fn agree(env: &dyn TypeEnv, slot: &mut Oid, a: Oid, d: Oid) -> Result<()> {
+    if *slot != 0 && *slot != a {
+        return Err(mismatch(format!("arguments declared \"{}\" are not all alike", declared_name(d)))
+            .with_detail(format!("{} versus {}", display_name(env, *slot), display_name(env, a))));
+    }
+    *slot = a;
+    Ok(())
+}
+
+impl Family {
+    /// Deduce the range type from the multirange type or the reverse, then return the range's
+    /// element type when there is a range. `range_d`/`multirange_d` are the declared names.
+    fn reconcile_ranges(&mut self, env: &dyn TypeEnv, range_d: Oid, multirange_d: Oid) -> Result<Option<Oid>> {
+        if self.multirange != 0 {
+            let of = env
+                .range_of_multirange(self.multirange)
+                .ok_or_else(|| not_a(env, multirange_d, "a multirange type", self.multirange))?;
+            if self.range != 0 && self.range != of {
+                return Err(inconsistent(multirange_d, range_d)
+                    .with_detail(format!("{} versus {}", display_name(env, self.multirange), display_name(env, self.range))));
+            }
+            self.range = of;
+        }
+        if self.range == 0 {
+            return Ok(None);
+        }
+        let info = env.range_info(self.range).ok_or_else(|| not_a(env, range_d, "a range type", self.range))?;
+        self.multirange = info.multirange;
+        Ok(Some(info.subtype))
+    }
 }
 
 fn no_array_type(env: &dyn TypeEnv, t: Oid) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not find array type for data type {}", display_name(env, t)))
 }
 
+/// Match `actual` against `declared`. `Ok(None)` (non-strict only) = the signature does not accept
+/// these inputs.
 fn analyze(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) -> Result<Option<Resolution>> {
-    let mut elem: Oid = 0;
-    let mut array: Oid = 0;
-    let mut have1 = false;
-    let mut have2 = false;
-    let mut nonarray1 = false;
-    let mut anyenum = false;
-    let mut nonarray2 = false;
-    let mut types2: Vec<Oid> = Vec::new();
-
-    for (&a, &d) in actual.iter().zip(declared.iter()) {
-        match d {
-            oids::ANYELEMENT | oids::ANYNONARRAY | oids::ANYENUM => {
-                have1 = true;
-                nonarray1 |= d == oids::ANYNONARRAY;
-                anyenum |= d == oids::ANYENUM;
-                if a == oids::UNKNOWN {
-                    continue;
-                }
-                if elem != 0 && elem != a {
-                    return bail(strict, || {
-                        mismatch(format!("arguments declared \"{}\" are not all alike", declared_name(d)))
-                            .with_detail(format!("{} versus {}", display_name(env, elem), display_name(env, a)))
-                    });
-                }
-                elem = a;
-            }
-            oids::ANYARRAY => {
-                have1 = true;
-                if a == oids::UNKNOWN {
-                    continue;
-                }
-                let b = base_type(env, a);
-                if array != 0 && array != b {
-                    return bail(strict, || {
-                        mismatch("arguments declared \"anyarray\" are not all alike".to_string())
-                            .with_detail(format!("{} versus {}", display_name(env, array), display_name(env, b)))
-                    });
-                }
-                array = b;
-            }
-            oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLENONARRAY => {
-                have2 = true;
-                nonarray2 |= d == oids::ANYCOMPATIBLENONARRAY;
-                if a != oids::UNKNOWN {
-                    types2.push(a);
-                }
-            }
-            oids::ANYCOMPATIBLEARRAY => {
-                have2 = true;
-                if a == oids::UNKNOWN {
-                    continue;
-                }
-                let b = base_type(env, a);
-                match element_type_of(env, b) {
-                    Some(e) => types2.push(e),
-                    None => {
-                        return bail(strict, || {
-                            mismatch(format!(
-                                "argument declared anycompatiblearray is not an array but type {}",
-                                display_name(env, a)
-                            ))
-                        });
-                    }
-                }
-            }
-            _ if is_range_family(d) => {
-                return bail(strict, || range_unsupported(d));
-            }
-            _ => {}
-        }
+    match resolve(env, actual, declared, strict) {
+        Ok(r) => Ok(Some(r)),
+        Err(e) if !strict && matches!(e.sqlstate, SqlState::DATATYPE_MISMATCH | SqlState::UNDEFINED_OBJECT) => Ok(None),
+        Err(e) => Err(e),
     }
-
-    // Family 1: reconcile the array type with the element type.
-    if array != 0 {
-        let te = match element_type_of(env, array) {
-            Some(e) => e,
-            None => {
-                return bail(strict, || {
-                    mismatch(format!("argument declared anyarray is not an array but type {}", display_name(env, array)))
-                });
-            }
-        };
-        if elem != 0 && elem != te {
-            return bail(strict, || {
-                mismatch("argument declared anyarray is not consistent with argument declared anyelement".to_string())
-                    .with_detail(format!("{} versus {}", display_name(env, te), display_name(env, elem)))
-            });
-        }
-        elem = te;
-    }
-    if elem == 0 && have1 {
-        // Only way to get here: every anyelement/anyarray/anynonarray/anyenum input is unknown.
-        if strict {
-            return Err(PgError::new(
-                SqlState::DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown",
-            ));
-        }
-        if anyenum {
-            // An unknown argument cannot prove that it is an enum, so this
-            // overload is not a candidate. Let function resolution report 42883.
-            return Ok(None);
-        }
-        elem = oids::TEXT;
-    }
-    if elem != 0 {
-        if nonarray1 && is_array_type(env, base_type(env, elem)) {
-            return bail(strict, || {
-                mismatch(format!("type matched to anynonarray is an array type: {}", display_name(env, elem)))
-            });
-        }
-        if anyenum {
-            let is_enum = env.type_info(elem).map(|t| t.is_enum()).unwrap_or(false);
-            if !is_enum {
-                return bail(strict, || {
-                    mismatch(format!("type matched to anyenum is not an enum type: {}", display_name(env, elem)))
-                });
-            }
-        }
-    }
-
-    // Family 2: common type of all inputs.
-    let mut common: Oid = 0;
-    if have2 {
-        common = if types2.is_empty() {
-            oids::TEXT
-        } else {
-            match select_common_type(env, &types2, "anycompatible") {
-                Ok(c) => c,
-                Err(e) if !strict && e.sqlstate == SqlState::DATATYPE_MISMATCH => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        };
-        if nonarray2 && is_array_type(env, base_type(env, common)) {
-            return bail(strict, || {
-                mismatch(format!(
-                    "type matched to anycompatiblenonarray is an array type: {}",
-                    display_name(env, common)
-                ))
-            });
-        }
-        if declared.iter().any(|&d| d == oids::ANYCOMPATIBLEARRAY) && array_type_of(env, common).is_none() {
-            return bail(strict, || no_array_type(env, common));
-        }
-    }
-
-    Ok(Some(Resolution { elem, array, have1, common, have2 }))
 }
 
-fn undetermined_result(d: Oid, fam1: bool) -> PgError {
-    let code = SqlState::from_code("42P13").unwrap_or(SqlState::INDETERMINATE_DATATYPE);
-    let detail = if fam1 {
-        format!(
-            "A result of type {} requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.",
-            declared_name(d)
-        )
-    } else {
-        format!(
-            "A result of type {} requires at least one input of type anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange.",
-            declared_name(d)
-        )
+fn resolve(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) -> Result<Resolution> {
+    let mut r = Resolution::default();
+    let mut common_inputs: Vec<Oid> = Vec::new();
+    for (&a, &d) in actual.iter().zip(declared) {
+        if !is_polymorphic(d) {
+            continue;
+        }
+        let family2 = is_compatible_family(d);
+        if family2 {
+            r.have2 = true;
+        } else {
+            r.have1 = true;
+        }
+        if a == oids::UNKNOWN {
+            continue;
+        }
+        let base = base_type(env, a);
+        match d {
+            oids::ANYARRAY => agree(env, &mut r.simple.array, base, d)?,
+            oids::ANYRANGE => agree(env, &mut r.simple.range, base, d)?,
+            oids::ANYMULTIRANGE => agree(env, &mut r.simple.multirange, base, d)?,
+            oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLENONARRAY => common_inputs.push(a),
+            oids::ANYCOMPATIBLEARRAY => {
+                common_inputs.push(element_type_of(env, base).ok_or_else(|| not_a(env, d, "an array", a))?);
+            }
+            oids::ANYCOMPATIBLERANGE => agree(env, &mut r.compatible.range, base, d)?,
+            oids::ANYCOMPATIBLEMULTIRANGE => agree(env, &mut r.compatible.multirange, base, d)?,
+            _ => agree(env, &mut r.simple.elem, a, oids::ANYELEMENT)?,
+        }
+    }
+    if r.have1 {
+        resolve_simple(env, &mut r.simple, declared, strict)?;
+    }
+    if r.have2 {
+        resolve_compatible(env, &mut r.compatible, declared, common_inputs)?;
+    }
+    Ok(r)
+}
+
+/// Family 1: the array, range and multirange types must all have the one element type.
+fn resolve_simple(env: &dyn TypeEnv, f: &mut Family, declared: &[Oid], strict: bool) -> Result<()> {
+    if f.array != 0 {
+        let te = element_type_of(env, f.array).ok_or_else(|| not_a(env, oids::ANYARRAY, "an array", f.array))?;
+        if f.elem != 0 && f.elem != te {
+            return Err(inconsistent(oids::ANYARRAY, oids::ANYELEMENT)
+                .with_detail(format!("{} versus {}", display_name(env, f.array), display_name(env, f.elem))));
+        }
+        f.elem = te;
+    }
+    if let Some(subtype) = f.reconcile_ranges(env, oids::ANYRANGE, oids::ANYMULTIRANGE)? {
+        if f.elem != 0 && f.elem != subtype {
+            return Err(inconsistent(oids::ANYRANGE, oids::ANYELEMENT)
+                .with_detail(format!("{} versus {}", display_name(env, f.range), display_name(env, f.elem))));
+        }
+        f.elem = subtype;
+    }
+    // An unknown argument cannot prove that it is an enum, so such an overload is not a candidate and
+    // function resolution reports 42883.
+    let anyenum = declared.contains(&oids::ANYENUM);
+    if f.elem == 0 {
+        // Only way to get here: every family 1 input is unknown.
+        if strict || anyenum {
+            return Err(mismatch("could not determine polymorphic type because input has type unknown".to_string()));
+        }
+        f.elem = oids::TEXT;
+    }
+    if declared.contains(&oids::ANYNONARRAY) && is_array_type(env, base_type(env, f.elem)) {
+        return Err(mismatch(format!("type matched to anynonarray is an array type: {}", display_name(env, f.elem))));
+    }
+    if anyenum && !env.type_info(f.elem).is_some_and(|t| t.is_enum()) {
+        return Err(mismatch(format!("type matched to anyenum is not an enum type: {}", display_name(env, f.elem))));
+    }
+    Ok(())
+}
+
+/// Family 2: every input must convert to the common type, which a range's element type must equal.
+fn resolve_compatible(env: &dyn TypeEnv, f: &mut Family, declared: &[Oid], mut inputs: Vec<Oid>) -> Result<()> {
+    let subtype = f.reconcile_ranges(env, oids::ANYCOMPATIBLERANGE, oids::ANYCOMPATIBLEMULTIRANGE)?;
+    inputs.extend(subtype);
+    f.elem = if inputs.is_empty() { oids::TEXT } else { select_common_type(env, &inputs, "anycompatible")? };
+    if !inputs.iter().all(|&t| t == f.elem) {
+        for &t in &inputs {
+            if !can_coerce_type(env, &[t], &[f.elem], CastContext::Implicit)? {
+                return Err(mismatch(
+                    "arguments of anycompatible family cannot be cast to a common type".to_string(),
+                ));
+            }
+        }
+    }
+    if let Some(subtype) = subtype {
+        if subtype != f.elem {
+            let (d, t) = if declared.contains(&oids::ANYCOMPATIBLERANGE) {
+                (oids::ANYCOMPATIBLERANGE, f.range)
+            } else {
+                (oids::ANYCOMPATIBLEMULTIRANGE, f.multirange)
+            };
+            return Err(mismatch(format!(
+                "{} type {} does not match anycompatible type {}",
+                declared_name(d),
+                display_name(env, t),
+                display_name(env, f.elem)
+            )));
+        }
+    }
+    if declared.contains(&oids::ANYCOMPATIBLENONARRAY) && is_array_type(env, base_type(env, f.elem)) {
+        return Err(mismatch(format!(
+            "type matched to anycompatiblenonarray is an array type: {}",
+            display_name(env, f.elem)
+        )));
+    }
+    if declared.contains(&oids::ANYCOMPATIBLEARRAY) && array_type_of(env, f.elem).is_none() {
+        return Err(no_array_type(env, f.elem));
+    }
+    Ok(())
+}
+
+/// PG `check_valid_polymorphic_signature`: the error DETAIL when no declared input can determine the
+/// polymorphic result type `ret`, else None.
+pub fn undetermined_result_detail(ret: Oid, inputs: &[Oid]) -> Option<String> {
+    use oids::*;
+    let (sources, names): (&[Oid], &str) = match ret {
+        ANYRANGE | ANYMULTIRANGE => (&[ANYRANGE, ANYMULTIRANGE], "anyrange or anymultirange"),
+        ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => (
+            &[ANYCOMPATIBLERANGE, ANYCOMPATIBLEMULTIRANGE],
+            "anycompatiblerange or anycompatiblemultirange",
+        ),
+        _ if is_compatible_family(ret) => (
+            &[
+                ANYCOMPATIBLE,
+                ANYCOMPATIBLEARRAY,
+                ANYCOMPATIBLENONARRAY,
+                ANYCOMPATIBLERANGE,
+                ANYCOMPATIBLEMULTIRANGE,
+            ],
+            "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange",
+        ),
+        _ if is_polymorphic(ret) => (
+            &[ANYELEMENT, ANYARRAY, ANYNONARRAY, ANYENUM, ANYRANGE, ANYMULTIRANGE],
+            "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange",
+        ),
+        _ => return None,
     };
-    PgError::new(code, "cannot determine result data type").with_detail(detail)
+    if inputs.iter().any(|i| sources.contains(i)) {
+        return None;
+    }
+    Some(format!("A result of type {} requires at least one input of type {names}.", declared_name(ret)))
 }
 
 /// Replace one polymorphic type by its resolved type.
-fn substitute(env: &dyn TypeEnv, r: &Resolution, d: Oid, is_result: bool) -> Result<Oid> {
+fn substitute(env: &dyn TypeEnv, r: &Resolution, d: Oid) -> Result<Oid> {
+    if !is_polymorphic(d) {
+        return Ok(d);
+    }
+    let f = if is_compatible_family(d) { &r.compatible } else { &r.simple };
     match d {
-        oids::ANYELEMENT | oids::ANYNONARRAY | oids::ANYENUM => {
-            if is_result && !r.have1 {
-                return Err(undetermined_result(d, true));
-            }
-            Ok(r.elem)
+        oids::ANYARRAY if f.array != 0 => Ok(f.array),
+        oids::ANYARRAY | oids::ANYCOMPATIBLEARRAY => {
+            array_type_of(env, f.elem).ok_or_else(|| no_array_type(env, f.elem))
         }
-        oids::ANYARRAY => {
-            if is_result && !r.have1 {
-                return Err(undetermined_result(d, true));
-            }
-            if r.array != 0 {
-                Ok(r.array)
-            } else {
-                array_type_of(env, r.elem).ok_or_else(|| no_array_type(env, r.elem))
-            }
+        oids::ANYRANGE | oids::ANYCOMPATIBLERANGE if f.range != 0 => Ok(f.range),
+        oids::ANYMULTIRANGE | oids::ANYCOMPATIBLEMULTIRANGE if f.multirange != 0 => Ok(f.multirange),
+        oids::ANYRANGE | oids::ANYCOMPATIBLERANGE | oids::ANYMULTIRANGE | oids::ANYCOMPATIBLEMULTIRANGE => {
+            Err(undetermined_range(d))
         }
-        oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLENONARRAY => {
-            if is_result && !r.have2 {
-                return Err(undetermined_result(d, false));
-            }
-            Ok(r.common)
-        }
-        oids::ANYCOMPATIBLEARRAY => {
-            if is_result && !r.have2 {
-                return Err(undetermined_result(d, false));
-            }
-            array_type_of(env, r.common).ok_or_else(|| no_array_type(env, r.common))
-        }
-        _ if is_range_family(d) => Err(range_unsupported(d)),
-        _ => Ok(d),
+        _ => Ok(f.elem),
     }
 }
 
@@ -306,10 +337,13 @@ pub fn enforce_generic_type_consistency(
         .ok_or_else(|| PgError::internal("polymorphic resolution failed without an error"))?;
     let mut out = Vec::with_capacity(declared.len());
     for &d in declared {
-        out.push(if is_polymorphic(d) { substitute(env, &r, d, false)? } else { d });
+        out.push(if is_polymorphic(d) { substitute(env, &r, d)? } else { d });
     }
-    let ret_t = if is_polymorphic(ret) { substitute(env, &r, ret, true)? } else { ret };
-    Ok((out, ret_t))
+    if let Some(detail) = undetermined_result_detail(ret, declared) {
+        let code = SqlState::from_code("42P13").unwrap_or(SqlState::INDETERMINATE_DATATYPE);
+        return Err(PgError::new(code, "cannot determine result data type").with_detail(detail));
+    }
+    Ok((out, substitute(env, &r, ret)?))
 }
 
 #[cfg(test)]

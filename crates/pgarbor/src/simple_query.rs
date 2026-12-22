@@ -81,6 +81,8 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
         Datum::Jsonb(_) => oids::JSONB,
         Datum::Oid(_) => oids::OID,
         Datum::Char(_) => oids::CHAR,
+        Datum::Range(r) => r.type_oid,
+        Datum::Multirange(m) => m.type_oid,
         Datum::Geo(geo) => geo.type_oid(),
         Datum::Inet(_) => oids::INET,
         Datum::MacAddr(_) => oids::MACADDR,

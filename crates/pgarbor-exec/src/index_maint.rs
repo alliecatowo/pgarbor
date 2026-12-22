@@ -24,6 +24,14 @@
 //! * Multi-row statements check uniqueness row by row against the transaction view (own earlier rows
 //!   included), like PG's immediate unique constraints.
 //!
+//! ## Deferrable unique indexes (`IndexDesc::deferrable`)
+//! The unsuffixed entry of a key belongs to one row, its owner. A row whose key has an owner already, or
+//! may get one from a transaction still running, is stored under a suffixed entry (`[probe][rowid]`,
+//! the form non-unique indexes use, so scans need no special case) and the caller queues a recheck of
+//! it ([`insert_entries`] / [`update_entries`] report those indexes). [`fire_unique_recheck`] fails
+//! with 23505 if any other row has the key by then, else makes the row the owner. Every suffixed entry
+//! of a non-NULL key has a recheck that fires before COMMIT, so none is ever committed.
+//!
 //! ## ON CONFLICT probing (`find_conflict`)
 //! Read-only: for each unique index in scope (all `td.unique_indexes()` when `arbiters` is None, else
 //! those with an OID in the list) compute the probe of the proposed row; skip indexes whose entry has
@@ -44,7 +52,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{KvWrite, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
@@ -54,7 +62,7 @@ use crate::index_key::{self, EntryKey};
 use crate::index_method;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
-use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, ExecTxn, LatestRead};
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
@@ -79,9 +87,19 @@ fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> 
 
 /// Write the entry `e` (rowid `rowid`) of index `idx`, enforcing uniqueness when `e` has a probe
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
-fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<()> {
+/// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
+fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
     let value = index_key::entry_value(rowid);
     match &e.probe {
+        Some(probe) if idx.deferrable => {
+            let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::SkipLocked)? {
+                LatestRead::Locked { value, .. } => value.is_some(),
+                LatestRead::NotAvailable => true,
+            };
+            let key = if owned { index_key::with_rowid(probe, rowid) } else { e.key.clone() };
+            ex.txn().put(&key, &value)?;
+            Ok(owned)
+        }
         Some(probe) => {
             let latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
             match latest {
@@ -89,7 +107,7 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
                     let desc = key_desc(ex, idx, &e.values)?;
                     Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
                 }
-                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, &value),
+                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, &value).map(|()| false),
                 LatestRead::NotAvailable => Err(PgError::internal(format!(
                     "unique probe lock on index \"{}\" not available under a blocking wait",
                     idx.name
@@ -98,26 +116,76 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
         }
         None => {
             if fresh_row {
-                ex.txn().put_fresh(&e.key, &value)
+                ex.txn().put_fresh(&e.key, &value)?;
             } else {
-                ex.txn().put(&e.key, &value)
+                ex.txn().put(&e.key, &value)?;
             }
+            Ok(false)
         }
     }
 }
 
+/// The key `e` of row `rowid` is stored under: in a deferrable unique index the row may not be the
+/// owner of its key.
+fn stored_key(ex: &mut Executor, idx: &IndexDesc, e: EntryKey, rowid: u64) -> Result<Vec<u8>> {
+    match &e.probe {
+        Some(probe) if idx.deferrable => {
+            let suffixed = index_key::with_rowid(probe, rowid);
+            Ok(if ex.txn().get(&suffixed)?.is_some() { suffixed } else { e.key })
+        }
+        _ => Ok(e.key),
+    }
+}
+
+/// Fire an `AfterEvent::UniqueRecheck`: row `rowid` of `table`, if it still has a suffixed entry in
+/// unique index `index`, must be the only one with its key (module docs, "Deferrable unique indexes").
+pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64) -> Result<()> {
+    let td = table_desc(&*ex.cx, table)?;
+    let idx = td.index(index).ok_or_else(|| PgError::internal(format!("cache lookup failed for index {index}")))?;
+    let Some(row) = rowstore::get_row(ex, &td, rowid)? else { return Ok(()) };
+    let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
+    let Some(probe) = &e.probe else { return Ok(()) };
+    let own = index_key::with_rowid(probe, rowid);
+    if ex.txn().get(&own)?.is_none() {
+        // Deleted, updated to another key, or already the owner.
+        return Ok(());
+    }
+    // Waits for a transaction that is storing the same key.
+    let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)? {
+        LatestRead::Locked { value, .. } => value.is_some(),
+        LatestRead::NotAvailable => {
+            return Err(PgError::internal(format!(
+                "unique probe lock on index \"{}\" not available under a blocking wait",
+                idx.name
+            )));
+        }
+    };
+    let upper = prefix_upper_bound(probe);
+    let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    // `own` is there, so a second entry is another row's.
+    if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
+        let desc = key_desc(ex, idx, &e.values)?;
+        return Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc));
+    }
+    ex.txn().delete(&own)?;
+    ex.txn().put(&e.key, &index_key::entry_value(rowid))
+}
+
 /// Insert the entries of a NEW heap row `rowid` into every index of `td` (module docs). On a unique
 /// violation returns 23505 and leaves already-written entries of this row in place (the statement
-/// aborts and the transaction layer discards them).
-pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+/// aborts and the transaction layer discards them). Returns the indexes that need a recheck of the row.
+pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Oid>> {
+    let mut rechecks = Vec::new();
     for idx in &td.indexes {
         if idx.method != IndexMethod::Btree {
             index_method::insert(ex, idx, rowid, row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
-            put_entry(ex, td, idx, &e, rowid, true)?;
+            if put_entry(ex, td, idx, &e, rowid, true)? {
+                rechecks.push(idx.oid);
+            }
         }
     }
-    Ok(())
+    Ok(rechecks)
 }
 
 /// Remove the entries of the old image of row `rowid` from every index.
@@ -126,7 +194,8 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
         if idx.method != IndexMethod::Btree {
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
-            ex.txn().delete_without_existence_read(&e.key)?;
+            let key = stored_key(ex, idx, e, rowid)?;
+            ex.txn().delete_without_existence_read(&key)?;
         }
     }
     Ok(())
@@ -146,7 +215,8 @@ fn index_touched(idx: &IndexDesc, cols: &[i16]) -> bool {
 
 /// Replace the entries of an updated row (module docs). `modified_cols`: attnums assigned by the
 /// UPDATE when known (lets the implementation skip indexes whose key columns, expressions and
-/// predicate columns are untouched); `None` = recompute everything.
+/// predicate columns are untouched); `None` = recompute everything. Returns the indexes that need a
+/// recheck of the row.
 pub fn update_entries(
     ex: &mut Executor,
     td: &TableDesc,
@@ -154,7 +224,8 @@ pub fn update_entries(
     old_row: &[Datum],
     new_row: &[Datum],
     modified_cols: Option<&[i16]>,
-) -> Result<()> {
+) -> Result<Vec<Oid>> {
+    let mut rechecks = Vec::new();
     for idx in &td.indexes {
         if let Some(cols) = modified_cols {
             if !index_touched(idx, cols) {
@@ -167,26 +238,24 @@ pub fn update_entries(
         }
         let old_e = index_key::make_entry(ex, idx, rowid, old_row)?;
         let new_e = index_key::make_entry(ex, idx, rowid, new_row)?;
-        match (old_e, new_e) {
-            (None, None) => {}
-            (Some(o), None) => {
-                ex.txn().delete(&o.key)?;
+        if let (Some(o), Some(n)) = (&old_e, &new_e) {
+            if o.key == n.key {
+                // Same key bytes (same key values, same rowid): nothing to do.
+                continue;
             }
-            (None, Some(n)) => {
-                put_entry(ex, td, idx, &n, rowid, false)?;
-            }
-            (Some(o), Some(n)) => {
-                if o.key == n.key {
-                    // Same key bytes (same key values, same rowid): nothing to do.
-                    continue;
-                }
-                // Delete the old entry first so the unique check does not see the row's own key.
-                ex.txn().delete(&o.key)?;
-                put_entry(ex, td, idx, &n, rowid, false)?;
+        }
+        // Delete the old entry first so the unique check does not see the row's own key.
+        if let Some(o) = old_e {
+            let key = stored_key(ex, idx, o, rowid)?;
+            ex.txn().delete(&key)?;
+        }
+        if let Some(n) = new_e {
+            if put_entry(ex, td, idx, &n, rowid, false)? {
+                rechecks.push(idx.oid);
             }
         }
     }
-    Ok(())
+    Ok(rechecks)
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
@@ -196,6 +265,14 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             if !list.contains(&idx.oid) {
                 continue;
             }
+        }
+        if idx.deferrable {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters",
+            )
+            .with_table(&td.schema, &td.name)
+            .with_constraint(&idx.name));
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -343,6 +420,7 @@ mod tests {
                 name: "t_a_key".into(),
                 unique: true,
                 primary: false,
+                deferrable: false,
                 nulls_not_distinct: false,
                 include: Vec::new(),
                 keys: vec![IdxKeyDesc {
@@ -392,7 +470,7 @@ mod tests {
             insert_entries(ex, &td, 1, &[Datum::Int4(1)])?;
             let err = match insert_entries(ex, &td, 2, &[Datum::Int4(1)]) {
                 Err(e) => e,
-                Ok(()) => return Err(PgError::internal("duplicate insert was accepted")),
+                Ok(_) => return Err(PgError::internal("duplicate insert was accepted")),
             };
             assert_eq!(err.sqlstate.code(), "23505");
             assert_eq!(err.message, "duplicate key value violates unique constraint \"t_a_key\"");

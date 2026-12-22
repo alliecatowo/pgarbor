@@ -820,7 +820,12 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_list(&mut n.exprs, f)?;
             map_opt(&mut n.one_time_filter, f)?;
         }
-        NodeKind::SeqScan(n) => map_opt(&mut n.filter, f)?,
+        NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                map_in_place(e, f)?;
+            }
+            map_opt(&mut n.filter, f)?;
+        }
         NodeKind::IndexScan(n) => {
             for k in n.bounds.eq.iter_mut() {
                 match k {

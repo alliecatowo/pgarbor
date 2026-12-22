@@ -580,9 +580,10 @@ impl<'a> Checker<'a> {
             _ => return false,
         };
         let env: &CatalogEnv = self.env;
+        // A deferrable key may be violated while the query runs (PG `get_primary_key_attnos`).
         let pk = match env.snapshot().primary_key(oid) {
-            Some(constraint) => constraint,
-            None => return false,
+            Some(constraint) if !constraint.deferrable => constraint,
+            _ => return false,
         };
         let ok = !pk.columns.is_empty() && pk.columns.iter().all(|k| self.common_cols.contains(&(rt, *k)));
         if ok {
@@ -664,7 +665,12 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                RangeKind::Relation { .. } | RangeKind::Cte { .. } => {}
+                RangeKind::Relation { sample, .. } => {
+                    for e in sample.iter().flat_map(|s| s.exprs()) {
+                        self.expr(e, d)?;
+                    }
+                }
+                RangeKind::Cte { .. } => {}
             }
         }
         for item in &sel.from {

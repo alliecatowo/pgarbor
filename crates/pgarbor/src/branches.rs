@@ -12,17 +12,17 @@
 //! | `reset_branch(name, target, force)` | `engine.reset_branch(.., &ResetTarget, &ResetOptions, &BranchAdminOptions)`; also drops the catalog cache entries nobody can reach? (not needed: cache is content-addressed) |
 //! | `reset_branch_with_recovery(name, target, recovery, force)` | same, with `ResetOptions{recovery_snapshot}`: snapshot + reset in one validated write |
 //! | `restore_branch(name_or_id, new_name)` / `purge_deleted()` | `engine.restore_branch`, `engine.purge_deleted(&PurgeFilter::All)` |
-//! | `create_snapshot(branch, label)` / `drop_snapshot` | `engine.branches().create_snapshot/drop_snapshot` |
+//! | `create_snapshot(branch, label)` / `drop_snapshot` | `engine.create_snapshot` / `engine.branches().drop_snapshot` |
 //! | `set_default_branch(name)` | `branches().set_default` |
 //! | `compare_branches(a, b)` | `branches().compare(&a, &b, &CompareOptions::default())` (`CompareReport`) |
-//! | `export_branch(name, dest, opts)` / `detach_branch` | `branches().export / detach` with `DetachOptions` (standalone file, fresh db uuid) |
+//! | `export_branch(name, dest, opts)` / `detach_branch` | `engine.export_branch / detach_branch` with `DetachOptions` (standalone file, fresh db uuid) |
 //! | `compact()` | `engine.compact(&CompactOptions::default())` |
 //! | `verify()` | `branches().verify(VerifyLevel::Full)` -> `DoctorReport` |
 //! Errors are those of the lower layers (branch-not-found, name syntax `invalid branch name`, in-use 55006,
 //! ...), unchanged.
 use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
-    CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget,
+    CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
 };
 use pgarbor_common::{BranchId, PgError, Result};
 use pgarbor_core::BranchAdminOptions;
@@ -177,7 +177,7 @@ impl Database {
 
     /// Add a named snapshot `label` of the current head of `branch`.
     pub fn create_snapshot(&self, branch: &str, label: &str) -> Result<()> {
-        self.inner.engine.branches().create_snapshot(&BranchRef::name(branch), label).map(|_| ())
+        self.inner.engine.create_snapshot(&BranchRef::name(branch), label).map(|_| ())
     }
 
     /// Remove the named snapshot `label` of `branch`.
@@ -200,14 +200,31 @@ impl Database {
         )
     }
 
+    /// What `a` and `b` each changed since one was forked from the other (55000 when neither was,
+    /// or the fork point is missing or released).
+    pub fn compare_branches_since_fork(&self, a: &str, b: &str) -> Result<SinceForkReport> {
+        self.inner.engine.branches().compare_since_fork(
+            &BranchRef::name(a),
+            &BranchRef::name(b),
+            &CompareOptions::default(),
+        )
+    }
+
+    /// Give up the retained fork point of branch `name` so that compaction can reclaim its pages.
+    /// Returns false when it was already released. Comparing with and resetting to the fork point
+    /// fail afterwards.
+    pub fn release_branch_fork(&self, name: &str) -> Result<bool> {
+        Ok(self.inner.engine.branches().release_fork(&BranchRef::name(name))?.released)
+    }
+
     /// Write branch `name` as a standalone `.pga` file at `dest` (copy export, fresh database uuid).
     pub fn export_branch(&self, name: &str, dest: &std::path::Path, opts: &DetachOptions) -> Result<DetachReport> {
-        self.inner.engine.branches().export(&BranchRef::name(name), dest, opts)
+        self.inner.engine.export_branch(&BranchRef::name(name), dest, opts)
     }
 
     /// Detach branch `name` into a standalone `.pga` file at `dest` (reflink or copy, see `opts`).
     pub fn detach_branch(&self, name: &str, dest: &std::path::Path, opts: &DetachOptions) -> Result<DetachReport> {
-        self.inner.engine.branches().detach(&BranchRef::name(name), dest, opts)
+        self.inner.engine.detach_branch(&BranchRef::name(name), dest, opts)
     }
 
     /// Rewrite the file without unreachable pages (keeps every live branch and snapshot).
