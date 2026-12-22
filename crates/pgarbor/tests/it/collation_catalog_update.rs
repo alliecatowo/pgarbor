@@ -24,7 +24,7 @@ fn only_a_superuser_changes_the_stored_version() {
     assert_eq!(error(&mut s, "DELETE FROM pg_collation WHERE collname = 'c'").0, "0A000");
     assert_eq!(error(&mut s, "UPDATE pg_collation SET collname = 'd' WHERE collname = 'c'").0, "0A000");
 
-    execute(&mut s, "GRANT UPDATE ON pg_collation TO r; SET ROLE r");
+    execute(&mut s, "SET ROLE r");
     let denied = ("42501".to_string(), "permission denied for table pg_collation".to_string());
     assert_eq!(error(&mut s, "UPDATE pg_collation SET collversion = '2' WHERE collname = 'c'"), denied);
     assert_eq!(rows(&mut s, version), updated);

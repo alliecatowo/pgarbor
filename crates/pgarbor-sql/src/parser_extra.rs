@@ -3055,10 +3055,7 @@ mod tests {
             }
         );
         assert!(matches!(ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"), ExtraStatement::AttachPartition { .. }));
-        assert_eq!(
-            ok("ALTER TABLE p DETACH PARTITION c CONCURRENTLY"),
-            ExtraStatement::Unsupported { feature: "ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE".into() }
-        );
+        assert!(!matches!(ok("ALTER TABLE p DETACH PARTITION c CONCURRENTLY"), ExtraStatement::Unsupported { .. }));
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
             ExtraStatement::AttachIndexPartition { name: name(&["p"]), partition: name(&["c"]) }

@@ -1020,7 +1020,11 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         ObjClass::DefaultAcl => {
             let Some(d) = snap.default_acls().find(|d| d.oid == addr.oid) else { return Ok(None) };
             let Some(role) = snap.role_name(d.role) else { return Ok(None) };
-            let kind = describe::default_acl_objects(d.objtype);
+            // The identity calls tables `tables`; only the description says `relations`.
+            let kind = match d.objtype {
+                b'r' => "tables",
+                other => describe::default_acl_objects(other),
+            };
             let mut identity = format!("for role {}", qi(role)?);
             let mut names = vec![role.to_string()];
             if let Some(ns) = snap.namespace(d.namespace) {
