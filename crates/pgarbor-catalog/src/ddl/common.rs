@@ -408,6 +408,16 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// [`check_creatable_namespace`](Self::check_creatable_namespace) for a function, operator or
+    /// domain, which a superuser may also create in `pg_catalog`.
+    pub fn check_creatable_object_namespace(&mut self, ns: Oid, name: &str) -> Result<()> {
+        let cur = self.current_user();
+        if ns == PG_CATALOG_NAMESPACE && self.is_superuser(cur)? {
+            return Ok(());
+        }
+        self.check_creatable_namespace(ns, name)
+    }
+
     /// Owner OID of any object address (relations/indexes/sequences/types/functions/schemas/
     /// databases/roles(self)/constraints and attrdefs -> table owner). Missing -> XX000
     /// `cache lookup failed`.

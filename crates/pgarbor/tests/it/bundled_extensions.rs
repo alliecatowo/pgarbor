@@ -372,3 +372,27 @@ fn unimplemented_extension_functions_say_so() {
     let call = "SELECT xslt_process('<a/>', '<b/>')";
     assert!(failure(&mut s, call).starts_with("0A000 "));
 }
+
+/// An extension's SQL script creates in the target schema, `pg_catalog` included.
+#[test]
+fn extension_scripts_create_in_pg_catalog() {
+    check(
+        &[
+            "CREATE EXTENSION cube",
+            "CREATE EXTENSION earthdistance SCHEMA pg_catalog",
+            "CREATE EXTENSION xml2 SCHEMA pg_catalog",
+        ],
+        &[
+            (
+                "SELECT string_agg(DISTINCT pronamespace::regnamespace::text, ',') FROM pg_proc WHERE proname IN ('earth', 'll_to_earth', 'xpath_list')",
+                "pg_catalog",
+            ),
+            (
+                "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'earth'",
+                "pg_catalog",
+            ),
+            ("SELECT round(latitude(ll_to_earth(10, 20)))::text", "10"),
+        ],
+        &[],
+    );
+}
