@@ -102,3 +102,19 @@ fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
         assert_eq!(e.sqlstate.code(), "P0001", "{sql}");
     }
 }
+
+#[test]
+fn event_drop_listing_uses_actual_temp_namespace() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE log(identity text, temp bool);
+        CREATE TEMP TABLE temp_test(a int); CREATE TABLE normal_test(a int);
+        CREATE FUNCTION report() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO log SELECT object_identity,is_temporary FROM pg_event_trigger_dropped_objects(); END $$;
+        CREATE EVENT TRIGGER d ON sql_drop EXECUTE FUNCTION report();
+        DROP TABLE normal_test,temp_test");
+    let temporary = rows(&mut s, "SELECT bool_and(temp) FROM log WHERE identity LIKE '%temp_test%'");
+    assert_eq!(temporary, vec![vec![pgarbor_types::Datum::Bool(true)]]);
+    let normal = rows(&mut s, "SELECT bool_or(temp) FROM log WHERE identity LIKE '%normal_test%'");
+    assert_eq!(normal, vec![vec![pgarbor_types::Datum::Bool(false)]]);
+}

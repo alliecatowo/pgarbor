@@ -355,3 +355,60 @@ fn sql_cannot_write_an_aclitem_role_oid() {
         fails(&mut s, &format!("SELECT E'{input}'::aclitem"), "22P02", message);
     }
 }
+
+#[test]
+fn extension_bare_procedure_and_schema_members_relocate() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA start; CREATE SCHEMA member; CREATE SCHEMA dest;
+        CREATE EXTENSION hstore WITH SCHEMA start;
+        CREATE PROCEDURE start.p(int) LANGUAGE sql AS 'SELECT 1';
+        CREATE FUNCTION start.p(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+        ALTER EXTENSION hstore ADD PROCEDURE start.p;
+        ALTER EXTENSION hstore ADD SCHEMA member");
+    fails(&mut s, "ALTER EXTENSION hstore SET SCHEMA member", "55000",
+        "cannot move extension \"hstore\" into schema \"member\" because the extension contains the schema");
+    execute(&mut s, "ALTER EXTENSION hstore SET SCHEMA dest");
+    assert_eq!(rows(&mut s, "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON e.extnamespace=n.oid WHERE extname='hstore'"),
+        vec![vec![Datum::Text("dest".into())]]);
+}
+
+#[test]
+fn extension_schema_move_waits_for_member_relation_readers() {
+    let db = Database::in_memory().expect("database");
+    let mut reader = session(&db, "main");
+    let mut ddl = session(&db, "main");
+    execute(&mut ddl, "CREATE SCHEMA dest; CREATE EXTENSION hstore;
+        CREATE TABLE t(a int); ALTER EXTENSION hstore ADD TABLE t");
+    execute(&mut reader, "BEGIN; SELECT a FROM t");
+    execute(&mut ddl, "SET lock_timeout='100ms'");
+    let err = ddl.simple_query("ALTER EXTENSION hstore SET SCHEMA dest").expect_err("must wait for table lock");
+    assert_eq!(err.sqlstate.code(), "55P03");
+    execute(&mut reader, "COMMIT");
+    execute(&mut ddl, "ALTER EXTENSION hstore SET SCHEMA dest");
+    assert!(rows(&mut ddl, "SELECT * FROM dest.t").is_empty());
+}
+
+#[test]
+fn drop_wrong_relation_kind_does_not_wait_for_lock() {
+    let db = Database::in_memory().expect("database");
+    let mut reader = session(&db, "main");
+    let mut ddl = session(&db, "main");
+    execute(&mut ddl, "CREATE TABLE t(a int)");
+    execute(&mut reader, "BEGIN; SELECT a FROM t");
+    execute(&mut ddl, "SET lock_timeout='100ms'");
+    fails(&mut ddl, "DROP VIEW t", "42809", "\"t\" is not a view");
+    execute(&mut reader, "COMMIT");
+}
+
+#[test]
+fn lock_security_invoker_view_checks_source_privileges() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int); CREATE VIEW vi WITH (security_invoker=true) AS SELECT * FROM t;
+        CREATE VIEW vo AS SELECT * FROM t; CREATE ROLE caller;
+        GRANT SELECT ON vi,vo TO caller; REVOKE ALL ON t FROM PUBLIC; SET ROLE caller");
+    execute(&mut s, "BEGIN");
+    fails(&mut s, "LOCK TABLE vi IN ACCESS SHARE MODE", "42501", "permission denied for table t");
+    execute(&mut s, "ROLLBACK; BEGIN; LOCK TABLE vo IN ACCESS SHARE MODE; COMMIT");
+}

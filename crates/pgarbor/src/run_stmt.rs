@@ -182,14 +182,20 @@ impl Session {
             return Ok(());
         }
         let txn = self.live_txn()?;
+        let mut waited = false;
         for &view in views {
             let mode = LockMode::AccessShare;
             if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
                 txn.lock_relation(view, mode, WaitPolicy::Block)?;
-                if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(None)? {
-                    return Err(pgarbor_exec::error::catalog_retry());
-                }
+                waited = true;
             }
+        }
+        // A catalog change can commit before even the nonblocking grant, so
+        // validate the binding after every lock has been acquired.
+        let catalog_key = pgarbor_catalog::ddl_lock_key();
+        let key = if waited { None } else { Some(catalog_key.as_slice()) };
+        if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(key)? {
+            return Err(pgarbor_exec::error::catalog_retry());
         }
         Ok(())
     }

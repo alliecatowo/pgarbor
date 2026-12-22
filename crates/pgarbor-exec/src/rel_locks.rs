@@ -46,11 +46,11 @@ pub(crate) fn lock_drop_targets(cx: &mut ExecContext, kind: DropKind, targets: &
     }
     let env = cx.se.env.clone();
     for target in targets {
-        let oid = match env.lookup_class(target.schema.as_deref(), &target.name)? {
-            Some(ClassRef::Relation(oid) | ClassRef::Index(oid) | ClassRef::Sequence(oid)) => oid,
-            Some(ClassRef::SystemIndex(_)) | None => continue,
-        };
-        lock_relation(cx, oid, LockMode::AccessExclusive)?;
+        let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { continue };
+        let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(env.snapshot(), kind, class, &target.name)?;
+        if !matches!(class, ClassRef::SystemIndex(_)) {
+            lock_relation(cx, oid, LockMode::AccessExclusive)?;
+        }
     }
     Ok(())
 }

@@ -61,7 +61,7 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
-        lock_view_sources(cx, oid, core_mode, policy)?;
+        lock_view_sources(cx, oid, core_mode, policy, mask)?;
     }
     for &oid in &l.descendants {
         let Some(name) = cx.se.env.snapshot().relation(oid).map(|r| r.name.clone()) else { continue };
@@ -74,19 +74,26 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
-fn lock_view_sources(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy) -> Result<()> {
+fn lock_view_sources(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy, mask: u32) -> Result<()> {
     let env = cx.se.env.clone();
     let snap = env.snapshot();
     let mut pending = vec![root];
-    let mut seen = vec![root];
+    let mut seen = vec![];
     while let Some(oid) = pending.pop() {
-        let Some(view) = snap.relation(oid).and_then(|r| r.view.as_ref()) else { continue };
+        let Some(parent) = snap.relation(oid) else { continue };
+        let Some(view) = parent.view.as_ref() else { continue };
+        let check_as = if parent.options.iter().any(|o| o == "security_invoker=true") {
+            env.current_user()
+        } else {
+            parent.owner
+        };
         for dep in &view.query.depends_on {
             let Some(rel) = snap.relation(dep.oid).filter(|_| dep.class == ObjClass::Relation) else { continue };
-            if !lockable_kind(&rel.kind) || seen.contains(&rel.oid) {
+            if !lockable_kind(&rel.kind) || seen.contains(&(rel.oid, check_as)) {
                 continue;
             }
-            seen.push(rel.oid);
+            seen.push((rel.oid, check_as));
+            perm::require_relation_privilege_as(&cx.se, rel.oid, mask, &[], Some(check_as))?;
             pending.push(rel.oid);
             cx.check_interrupts()?;
             if !cx.txn.lock_relation(rel.oid, mode, policy)? {
