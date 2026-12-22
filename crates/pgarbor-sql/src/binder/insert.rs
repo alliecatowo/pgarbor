@@ -343,7 +343,6 @@ fn bind_values_source(
             ty: entry.value_ty(col.ty),
             pos: entry.pos,
             indirect: entry.indirect(),
-            pos: entry.pos,
         });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;

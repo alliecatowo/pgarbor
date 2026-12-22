@@ -105,27 +105,6 @@ pub fn can_coerce_type(env: &dyn TypeEnv, inputs: &[Oid], targets: &[Oid], ctx: 
 /// PG `select_common_type` (see module docs).
 // CONTRACT
 pub fn select_common_type(env: &dyn TypeEnv, types: &[Oid], context: &str) -> Result<Oid> {
-    select_common_type_at(env, types, context).map_err(|(e, _)| e)
-}
-
-/// [`select_common_type`] that also reports the index into `types` of the input whose type could
-/// not be merged (the `cannot be matched` failure). PG reports that input's expression location.
-/// `None` for errors without a single offending input.
-pub fn select_common_type_at(
-    env: &dyn TypeEnv,
-    types: &[Oid],
-    context: &str,
-) -> std::result::Result<Oid, (PgError, Option<usize>)> {
-    let mut failed_at = None;
-    common_type_search(env, types, context, &mut failed_at).map_err(|e| (e, failed_at))
-}
-
-fn common_type_search(
-    env: &dyn TypeEnv,
-    types: &[Oid],
-    context: &str,
-    failed_at: &mut Option<usize>,
-) -> Result<Oid> {
     let first = match types.first() {
         Some(&t) => t,
         None => return Err(PgError::internal("select_common_type called with no input types")),
@@ -136,7 +115,7 @@ fn common_type_search(
     }
     let mut ptype = base_type(env, first);
     let (mut pcategory, mut pispreferred) = category_preferred(env, ptype);
-    for (idx, &raw) in types.iter().enumerate().skip(1) {
+    for &raw in &types[1..] {
         let ntype = base_type(env, raw);
         if ntype == oids::UNKNOWN || ntype == ptype {
             continue;
@@ -147,7 +126,6 @@ fn common_type_search(
             pcategory = ncategory;
             pispreferred = nispreferred;
         } else if ncategory != pcategory {
-            *failed_at = Some(idx);
             return Err(PgError::new(
                 SqlState::DATATYPE_MISMATCH,
                 format!(
