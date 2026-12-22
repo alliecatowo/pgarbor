@@ -543,6 +543,9 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
         let key = resolve_key(env, rel, ks, spec.method)?;
         let behaves_as = index_am::equivalent_btree_opclass(env, key.opclass).unwrap_or(key.opclass);
         index_am::require_key_rule(env, behaves_as, key.type_id)?;
+        if spec.method == IndexMethod::Btree {
+            index_am::require_key_order(env, entry_collation(env, key.collation, key.opclass), key.type_id)?;
+        }
         pre.push(key);
     }
     for name in &spec.include {

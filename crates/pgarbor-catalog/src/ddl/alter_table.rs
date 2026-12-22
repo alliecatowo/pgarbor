@@ -933,6 +933,13 @@ impl<'a> CatalogTxn<'a> {
                     super::index::entry_collation(&env, own, opclass)
                 })
                 .collect();
+            if let Some(ix) = self.data.indexes.get(&ix_oid).filter(|ix| ix.method == IndexMethod::Btree) {
+                for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
+                    if let Some(entry) = entry_collations.get(p) {
+                        index_am::require_key_order(&env, *entry, tid)?;
+                    }
+                }
+            }
             // The entries are in another order than before: write them again (a rewrite does it anyway).
             let stale = |ix: &Index| ix.keys.iter().zip(&entry_collations).any(|(k, c)| k.entry_collation != *c);
             if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(stale) {

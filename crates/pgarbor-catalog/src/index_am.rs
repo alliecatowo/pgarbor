@@ -270,6 +270,17 @@ pub fn is_extension_btree(env: &CatalogEnv, opclass: Oid) -> bool {
         && equivalent_btree_opclass(env, opclass).is_none()
 }
 
+/// 0A000 for a btree key whose entries would not be in the order of its collation: a range of them would
+/// miss rows, and a unique index would take values that are equal.
+pub fn require_key_order(env: &CatalogEnv, entry_collation: Oid, ty: TypeId) -> Result<()> {
+    let nondeterministic = env.collation_info(entry_collation).is_some_and(|c| !c.deterministic);
+    if nondeterministic && keycodec::keys_split_ties(env, ty.oid) {
+        let what = "btree index on citext under a nondeterministic collation";
+        return Err(PgError::unimplemented("CAT-13", what));
+    }
+    Ok(())
+}
+
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
 /// no implementation.
 pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<KeyRule> {

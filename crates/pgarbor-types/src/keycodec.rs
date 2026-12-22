@@ -372,6 +372,17 @@ pub fn keys_sort(env: &dyn TypeEnv, oid: Oid) -> bool {
     }
 }
 
+/// Whether the collation of a column of type `oid` can call values equal that their keys tell apart. The keys
+/// of citext end in its folded bytes, which its `=` compares, but its order under a nondeterministic collation
+/// ignores them; so for citext and arrays of it.
+pub fn keys_split_ties(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order == Order::Citext;
+    }
+    env.type_info(base).is_some_and(|info| info.is_array() && keys_split_ties(env, info.elem))
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(
     env: &dyn TypeEnv,

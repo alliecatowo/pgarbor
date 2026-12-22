@@ -342,3 +342,31 @@ fn set_operations_name_the_collations_that_conflicted_inside_an_arm() {
         assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P21", message), "{sql}");
     }
 }
+
+/// PostgreSQL has these indexes; the keys of PGArbor cannot hold their order, so it refuses them.
+#[test]
+fn btree_indexes_on_nondeterministic_citext_are_refused() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(
+        &mut s,
+        "CREATE EXTENSION citext;
+         CREATE TABLE c(k citext COLLATE ci, a citext[] COLLATE ci, d citext COLLATE ui, t text COLLATE ci);
+         CREATE TABLE later(k citext PRIMARY KEY, a citext[] UNIQUE)",
+    );
+    for sql in [
+        "CREATE INDEX ON c(k)",
+        "CREATE INDEX ON c(a)",
+        "CREATE UNIQUE INDEX ON c(t, k)",
+        "CREATE INDEX ON c((d::text::citext COLLATE ci))",
+        "CREATE TABLE p(k citext COLLATE ci PRIMARY KEY)",
+        "ALTER TABLE c ADD UNIQUE (a)",
+        "ALTER TABLE later ALTER k TYPE citext COLLATE ci",
+        "ALTER TABLE later ALTER a TYPE citext[] COLLATE ci",
+    ] {
+        let refused = s.simple_query(sql);
+        assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"), "{sql}");
+    }
+    execute(&mut s, "CREATE INDEX ON c(d); CREATE INDEX ON c(t); CREATE INDEX ON c(k COLLATE ui); CREATE INDEX ON c USING hash(k)");
+}
