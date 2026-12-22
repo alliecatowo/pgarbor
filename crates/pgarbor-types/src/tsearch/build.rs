@@ -159,13 +159,33 @@ pub fn to_tsvector<'a>(
     config: &ConfigDef,
     documents: impl IntoIterator<Item = &'a str>,
 ) -> TsResult<TsVector> {
+    vector_of(ctx, config, documents, 1)
+}
+
+/// The vector of several columns parsed as one document, as `tsvector_update_trigger` does:
+/// positions run on from one column into the next.
+pub fn columns_to_tsvector<'a>(
+    ctx: &FuncCtx,
+    config: &ConfigDef,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> TsResult<TsVector> {
+    vector_of(ctx, config, columns, 0)
+}
+
+/// `gap` positions are skipped after every document that produced a lexeme.
+fn vector_of<'a>(
+    ctx: &FuncCtx,
+    config: &ConfigDef,
+    documents: impl IntoIterator<Item = &'a str>,
+    gap: u64,
+) -> TsResult<TsVector> {
     let mut found = Vec::new();
     let mut position = 0;
     for document in documents {
         let before = found.len();
         words(ctx, config, document, &mut position, &mut found)?;
         if found.len() > before {
-            position += 1;
+            position += gap;
         }
     }
     TsVector::from_lexemes(
