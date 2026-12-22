@@ -6090,6 +6090,93 @@ fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<Token
 /// (see [`mark_alter_constraint`]).
 pub const ALTER_CONSTRAINT_MARKER: &str = "\0pgarbor alter constraint:";
 
+/// Marker identifier standing for a table constraint `NOT NULL column` inside `CHECK (marker + column)`.
+pub const TABLE_NOT_NULL_MARKER: &str = "\0pgarbor table not null";
+
+/// PG 18 table constraint `[CONSTRAINT n] NOT NULL column [NO INHERIT] [NOT VALID]`, which sqlparser
+/// lacks, becomes a CHECK holding a marker. CREATE TABLE ignores `NOT VALID` there.
+fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let head: Vec<String> = (0..6).filter_map(word).collect();
+    let create = head.first().is_some_and(|w| w == "CREATE") && head.iter().any(|w| w == "TABLE");
+    let alter = head.first().is_some_and(|w| w == "ALTER") && head.iter().skip(1).take(2).any(|w| w == "TABLE");
+    if !create && !alter {
+        return toks;
+    }
+    let mut depth = 0i32;
+    // (first token replaced, the column name, replacement)
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    for k in 0..sig.len() {
+        match toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        if word(k).as_deref() != Some("NOT") || word(k + 1).as_deref() != Some("NULL") {
+            continue;
+        }
+        if !sig.get(k + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_))) {
+            continue;
+        }
+        let start = if k >= 2 && word(k - 2).as_deref() == Some("CONSTRAINT") { k - 2 } else { k };
+        let Some(before) = start.checked_sub(1) else { continue };
+        let element = if create {
+            depth == 1 && matches!(toks[sig[before]].token, Token::LParen | Token::Comma)
+        } else {
+            depth == 0 && word(before).as_deref() == Some("ADD")
+        };
+        if element {
+            edits.push((sig[k], sig[k + 2]));
+        }
+    }
+    if edits.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 8 * edits.len());
+    let mut i = 0;
+    let mut edits = edits.into_iter().peekable();
+    while i < toks.len() {
+        let Some((from, column)) = edits.next_if(|&(from, _)| from == i) else {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        };
+        let span = toks[from].span;
+        let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
+        for token in [
+            Token::make_word("CHECK", None),
+            Token::LParen,
+            Token::make_word(TABLE_NOT_NULL_MARKER, Some('"')),
+            Token::Plus,
+        ] {
+            out.push(TokenWithSpan::new(token, span));
+            out.push(space());
+        }
+        out.push(toks[column].clone());
+        out.push(TokenWithSpan::new(Token::RParen, toks[column].span));
+        i = column + 1;
+        if create {
+            // Drop a trailing NOT VALID, after an optional NO INHERIT.
+            let mut rest = (i..toks.len()).filter(|&j| !matches!(toks[j].token, Token::Whitespace(_)));
+            let mut next = rest.next();
+            let is = |j: Option<usize>, w: &str| j.and_then(|j| bare_word(&toks[j].token)).as_deref() == Some(w);
+            if is(next, "NO") {
+                rest.next();
+                next = rest.next();
+            }
+            if is(next, "NOT") {
+                let valid = rest.next();
+                if let (Some(not), Some(valid)) = (next, valid.filter(|_| is(valid, "VALID"))) {
+                    out.extend_from_slice(&toks[i..not]);
+                    i = valid + 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `ALTER TABLE t ALTER CONSTRAINT name { [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY .. }` (gram.y
 /// `AlterConstraintStmt`, `ConstraintAttributeSpec`). sqlparser lacks it, so the item becomes
 /// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred and enforced
@@ -6736,6 +6823,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_using_alias(toks);
     let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
+    let toks = mark_table_not_null(toks);
     let toks = mark_set_access_method(toks);
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);

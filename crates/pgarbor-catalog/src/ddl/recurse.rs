@@ -124,7 +124,7 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })?;
                 if let Some(nn) = &pnn {
-                    self.propagate_not_null(child, &spec.name, &nn.name)?;
+                    self.propagate_not_null(child, &spec.name, &nn.name, nn.validated)?;
                 }
                 continue;
             }
@@ -152,7 +152,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
             if let Some(nn) = &pnn {
-                self.propagate_not_null(child, &spec.name, &nn.name)?;
+                self.propagate_not_null(child, &spec.name, &nn.name, nn.validated)?;
             }
             if pcol.identity.is_some() {
                 self.follow_up(FollowUp::RewriteTable { table: child });
@@ -241,42 +241,58 @@ impl<'a> CatalogTxn<'a> {
         }
         if !con.no_inherit {
             for child in children {
-                self.propagate_not_null(child, column, &con.name)?;
+                self.propagate_not_null(child, column, &con.name, con.validated)?;
             }
         }
         Ok(())
     }
 
+    fn rec_relation_attnum(&mut self, table: Oid, column: &str) -> Result<Option<i16>> {
+        Ok(self.rec_rel(table)?.column_by_name(column).map(|c| c.attnum))
+    }
+
     /// ALTER COLUMN SET NOT NULL with recursion.
     pub fn alter_set_not_null(&mut self, table: Oid, column: &str, only: bool) -> Result<()> {
-        self.not_null_recursing(table, column, only, true, |ddl| ddl.set_not_null(table, column))
+        self.not_null_recursing(table, column, only, true, |ddl| {
+            ddl.set_not_null(table, column)?;
+            // SET NOT NULL validates an existing NOT VALID constraint.
+            let attnum = ddl.rec_relation_attnum(table, column)?;
+            if let Some(con) = match attnum {
+                Some(a) => ddl.rec_not_null(table, a)?.filter(|c| !c.validated),
+                None => None,
+            } {
+                ddl.alter_validate_constraint(table, &con.name, only)?;
+            }
+            Ok(())
+        })
     }
 
     /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one.
-    fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str) -> Result<()> {
+    fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<()> {
         let rel = self.rec_rel(child)?;
         let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(()) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
             if con.no_inherit {
                 return Err(self.no_inherit_conflict(&con)?);
             }
-            if !con.validated {
+            if valid && !con.validated {
                 self.follow_up(FollowUp::ValidateNotNull { table: child, attnum });
             }
             return self.update_constraint(con.oid, |c| {
                 c.inh_count += 1;
-                c.validated = true;
+                c.validated |= valid;
                 Ok(())
             });
         }
-        let (oid, _) = self.ensure_not_null(child, attnum, Some(name), true)?;
+        let (oid, _) = self.ensure_not_null(child, attnum, Some(name), valid)?;
         self.update_constraint(oid, |c| {
+            c.validated = valid;
             c.is_local = false;
             c.inh_count = 1;
             Ok(())
         })?;
         for grandchild in self.rec_children(child)? {
-            self.propagate_not_null(grandchild, column, name)?;
+            self.propagate_not_null(grandchild, column, name, valid)?;
         }
         Ok(())
     }
@@ -416,7 +432,7 @@ impl<'a> CatalogTxn<'a> {
             self.not_null_for_only_primary_key(&rel, columns)?;
         }
         match &spec.kind {
-            ConstraintSpecKind::NotNull { column } => self.not_null_recursing(table, column, only, false, |ddl| {
+            ConstraintSpecKind::NotNull { column, .. } => self.not_null_recursing(table, column, only, false, |ddl| {
                 ddl.add_constraint(table, spec).map(|_| ())
             }),
             ConstraintSpecKind::Check { no_inherit, .. } => {
@@ -460,7 +476,7 @@ impl<'a> CatalogTxn<'a> {
                     let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
                     if let (false, Some(con)) = (had, self.rec_not_null(table, attnum)?) {
                         for &child in &children {
-                            self.propagate_not_null(child, column, &con.name)?;
+                            self.propagate_not_null(child, column, &con.name, con.validated)?;
                         }
                     }
                 }
@@ -588,7 +604,14 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_validate_constraint(&mut self, table: Oid, name: &str, only: bool) -> Result<()> {
         let con = self.rec_constraint(table, name)?;
         self.validate_constraint(table, name)?;
-        let pending = con.is_some_and(|c| c.kind == ConstraintKind::Check && !c.validated && !c.no_inherit);
+        let pending = con
+            .as_ref()
+            .is_some_and(|c| matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull) && !c.validated && !c.no_inherit);
+        // Inherited NOT NULL constraints are matched by column, as their names may differ.
+        let not_null_column = match con.as_ref().filter(|c| c.kind == ConstraintKind::NotNull) {
+            Some(c) => self.rec_rel(table)?.column(c.columns.first().copied().unwrap_or(0)).map(|c| c.name.clone()),
+            None => None,
+        };
         let below = self.snapshot()?.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>();
         if !pending || below.is_empty() {
             return Ok(());
@@ -597,8 +620,15 @@ impl<'a> CatalogTxn<'a> {
             return Err(table_definition("constraint must be validated on child tables too".into()));
         }
         for child in below {
-            if self.rec_constraint(child, name)?.is_some() {
-                self.validate_constraint(child, name)?;
+            let target = match &not_null_column {
+                Some(column) => match self.rec_relation_attnum(child, column)? {
+                    Some(a) => self.rec_not_null(child, a)?.map(|c| c.name),
+                    None => None,
+                },
+                None => self.rec_constraint(child, name)?.map(|c| c.name),
+            };
+            if let Some(target) = target {
+                self.validate_constraint(child, &target)?;
             }
         }
         Ok(())

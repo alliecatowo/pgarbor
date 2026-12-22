@@ -76,3 +76,4 @@ mod record_shape_paths;
 mod record_shape_reassign;
 mod index_conditions;
 mod plpgsql_legacy_strings;
+mod not_null_not_valid;

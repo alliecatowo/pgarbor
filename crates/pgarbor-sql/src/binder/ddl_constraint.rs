@@ -492,6 +492,17 @@ fn check_spec(
     enforced: Option<bool>,
     tctx: &ConstraintTableCtx,
 ) -> Result<ConstraintSpec> {
+    if let Expr::BinaryOp { left, right, .. } = expr {
+        if let (Expr::Identifier(marker), Expr::Identifier(column)) = (left.as_ref(), right.as_ref()) {
+            if marker.value == crate::parser::TABLE_NOT_NULL_MARKER {
+                let column = b.ident(column);
+                let mut spec = ConstraintSpec::new(ConstraintSpecKind::NotNull { column, no_inherit });
+                spec.name = name;
+                spec.enforced = enforced.unwrap_or(true);
+                return Ok(spec);
+            }
+        }
+    }
     stored::table_expr_scope(b, &tctx.table_name, &tctx.columns)?;
     let bound = bind_check_body(b, expr, tctx);
     b.scopes.pop();

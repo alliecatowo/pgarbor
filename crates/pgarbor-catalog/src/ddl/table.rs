@@ -126,7 +126,7 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
                     }
                 }
             }
-            ConstraintSpecKind::NotNull { column } => {
+            ConstraintSpecKind::NotNull { column, .. } => {
                 if !col_exists(column) {
                     return Err(errors::key_column_does_not_exist(column));
                 }
@@ -413,7 +413,7 @@ impl<'a> CatalogTxn<'a> {
             .constraints
             .iter()
             .filter_map(|c| match &c.kind {
-                ConstraintSpecKind::NotNull { column } => Some(column.as_str()),
+                ConstraintSpecKind::NotNull { column, .. } => Some(column.as_str()),
                 _ => None,
             })
             .collect();
@@ -423,12 +423,12 @@ impl<'a> CatalogTxn<'a> {
                 continue;
             }
             nn_columns.push(*i);
-            let mut cs = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: spec.columns[*i].name.clone() });
+            let mut cs = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: spec.columns[*i].name.clone(), no_inherit: false });
             cs.name = name.clone();
             specs.push(cs);
         }
         for c in &spec.constraints {
-            if let ConstraintSpecKind::NotNull { column } = &c.kind {
+            if let ConstraintSpecKind::NotNull { column, .. } = &c.kind {
                 if let Some(i) = spec.columns.iter().position(|x| &x.name == column) {
                     nn_columns.push(i);
                 }

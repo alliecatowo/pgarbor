@@ -182,6 +182,7 @@ pub enum ConstraintSpecKind {
     },
     NotNull {
         column: String,
+        no_inherit: bool,
     },
     /// `EXCLUDE [USING method] (key WITH op, ...)`.
     Exclusion {
@@ -203,7 +204,7 @@ pub struct ConstraintSpec {
     pub kind: ConstraintSpecKind,
     pub deferrable: bool,
     pub initially_deferred: bool,
-    /// `NOT VALID` (CHECK / FOREIGN KEY only; others: 0A000 `cannot be marked NOT VALID`).
+    /// `NOT VALID` (CHECK / FOREIGN KEY / NOT NULL only).
     pub not_valid: bool,
     /// PG 18 `NOT ENFORCED` is `enforced = false`.
     pub enforced: bool,
