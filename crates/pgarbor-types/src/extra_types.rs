@@ -382,7 +382,9 @@ fn bit_compare(args: &[Datum], predicate: impl FnOnce(std::cmp::Ordering) -> boo
     Ok(Datum::Bool(predicate(bits(&args[0])?.compare(bits(&args[1])?))))
 }
 
-fn bit_combine(args: &[Datum], op: &str, combine: impl Fn(bool, bool) -> bool) -> Result<Datum> {
+/// Bitwise AND / OR / XOR of two bit strings of equal length (`op` is the word used in the 22026
+/// error: `AND`, `OR`, `XOR`). Also the step of the `bit_and(bit)` family of aggregates.
+pub(crate) fn bit_combine(args: &[Datum], op: &str, combine: impl Fn(bool, bool) -> bool) -> Result<Datum> {
     let (left, right) = (bits(&args[0])?, bits(&args[1])?);
     if left.len() != right.len() {
         return Err(PgError::new(
