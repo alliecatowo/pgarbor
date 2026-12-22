@@ -32,6 +32,7 @@
 //! PG references (behavior only, no code copied): `src/backend/catalog/dependency.c`
 //! (`find_expr_references_walker`, `recordDependencyOnSingleRelExpr`), `src/backend/catalog/heap.c`
 //! (`StoreRelCheck`, `StoreAttrDefault`), `src/backend/parser/parse_expr.c`.
+use std::borrow::Cow;
 use pgarbor_catalog::model::common::ObjClass;
 use pgarbor_catalog::model::{GeneratedKind, RelKind, Relation};
 use pgarbor_catalog::{ObjectAddress, StoredCast, StoredExpr};
@@ -494,8 +495,21 @@ fn bind_ddl_expr_impl(
             columns_ref.push(r.attnum);
         }
     }
-    let mut stored = store_expr(b, &bound, table, column_names)?;
-    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null));
+    // For a bare NULL the length conversion is implicit, so the constant under it prints without the typmod.
+    let mut literal = e;
+    while let Expr::Nested(inner) = literal {
+        literal = inner;
+    }
+    let bare_null = matches!(literal, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null));
+    let mut printed = Cow::Borrowed(&bound);
+    if bare_null && matches!(bound.kind, ExprKind::Const(Datum::Null)) {
+        printed.to_mut().ty.typmod = -1;
+    }
+    let mut stored = store_expr(b, &printed, table, column_names)?;
+    // PG drops a default that is a bare null constant. A typmod puts a length conversion around the
+    // constant, except for a scalar interval, whose input function takes the typmod.
+    let length_checked = target.is_some_and(|t| t.typmod >= 0 && t.oid != pgarbor_types::oids::INTERVAL);
+    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null)) && !length_checked;
     Ok((bound, stored))
 }
 

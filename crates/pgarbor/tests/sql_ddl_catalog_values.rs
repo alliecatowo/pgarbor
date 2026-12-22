@@ -138,3 +138,14 @@ fn stable_defaults_of_added_columns_become_missing_values() {
     );
     assert_eq!(rows(&mut s, "SELECT a = current_user, c::text FROM t"), vec![vec![Datum::Bool(true), text("{1,2}")]]);
 }
+
+#[test]
+fn a_null_default_under_a_length_conversion_is_stored() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE y (f varchar(5)[] DEFAULT NULL, h int DEFAULT NULL)");
+    assert_eq!(
+        rows(&mut s, "SELECT column_default::text FROM information_schema.columns WHERE table_name = 'y' ORDER BY ordinal_position"),
+        vec![vec![text("NULL::character varying[]")], vec![Datum::Null]]
+    );
+}
