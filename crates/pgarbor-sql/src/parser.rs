@@ -4181,6 +4181,14 @@ pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
 
+/// Whether an `INSERT INTO` is anywhere in the statement: it may follow `WITH`, `EXPLAIN` or
+/// `PREPARE`, or be inside a CTE.
+fn has_insert(toks: &[TokenWithSpan]) -> bool {
+    let mut words = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).map(|t| bare_word(&t.token));
+    let mut previous = None;
+    words.any(|word| std::mem::replace(&mut previous, word.clone()).as_deref() == Some("INSERT") && word.as_deref() == Some("INTO"))
+}
+
 /// Whether the `ON <word>` whose word is at `conflict` opens INSERT's `ON CONFLICT` clause, not a join
 /// condition that starts with a function or column named `conflict`: the clause reads `DO`,
 /// `(..) DO` or `(..) WHERE predicate DO`.
@@ -4247,7 +4255,7 @@ pub const CONFLICT_NO_TARGET_MARKER: &str = "\0pgarbor conflict no-target\0";
 /// that has none, so that `ON CONFLICT (marker) DO UPDATE` parses and the binder can report the error at
 /// the `ON` keyword. `ON CONFLICT DO NOTHING` and other statements are unchanged.
 fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    let is_insert = has_insert(toks);
     if !is_insert {
         return toks.to_vec();
     }
@@ -4324,7 +4332,7 @@ fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> 
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
 /// trailing index options (operator class, ordering) is 0A000 SQL-27. Other statements are unchanged.
 fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
-    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    let is_insert = has_insert(toks);
     if !is_insert {
         return Ok(toks.to_vec());
     }
@@ -4418,7 +4426,7 @@ pub const CONFLICT_WHERE_MARKER: &str = "\0pgarbor conflict where\0";
 /// Move the `WHERE index_predicate` that follows an `ON CONFLICT (..)` inference list into the list as a
 /// [`CONFLICT_WHERE_MARKER`] element. Other statements, and clauses without a predicate, are unchanged.
 fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
-    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    let is_insert = has_insert(toks);
     if !is_insert {
         return Ok(toks.to_vec());
     }
