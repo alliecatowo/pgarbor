@@ -335,9 +335,11 @@ impl Inner {
         }
     }
 
-    fn read(&mut self, id: TxnId, range: KeyRange) -> Result<()> {
+    /// `seen`: commit sequence the data was read at. The query of a foreign key reads newer data than the
+    /// transaction's snapshot, and what it sees of another transaction is no conflict.
+    fn read(&mut self, id: TxnId, range: KeyRange, seen: u64) -> Result<()> {
         let (scope, snap) = match self.xacts.get(&id) {
-            Some(x) => (x.scope, x.snap_seq),
+            Some(x) => (x.scope, x.snap_seq.max(seen)),
             None => return Ok(()),
         };
         self.doomed_error(id)?;
@@ -626,7 +628,8 @@ impl SsiTracker {
         if !Self::applies(txn) || system {
             return Ok(());
         }
-        self.lock().read(txn.id(), KeyRange { lo: own(lower), hi: own(upper) })
+        let seen = txn.snapshot().map_or(0, |s| s.commit_seq.0);
+        self.lock().read(txn.id(), KeyRange { lo: own(lower), hi: own(upper) }, seen)
     }
 
     /// Record a write and create rw-conflict edges.
@@ -679,7 +682,7 @@ mod tests {
     }
 
     fn rd(i: &mut Inner, id: u64, lo: &[u8], hi: &[u8]) -> Result<()> {
-        i.read(t(id), KeyRange { lo: Bound::Included(lo.to_vec()), hi: Bound::Included(hi.to_vec()) })
+        i.read(t(id), KeyRange { lo: Bound::Included(lo.to_vec()), hi: Bound::Included(hi.to_vec()) }, 0)
     }
 
     fn is_ssi(e: &PgError) -> bool {
@@ -788,7 +791,7 @@ mod tests {
         let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
-        i.read(t(1), KeyRange { lo: Bound::Included(b"a".to_vec()), hi: Bound::Excluded(b"m".to_vec()) }).unwrap();
+        i.read(t(1), KeyRange { lo: Bound::Included(b"a".to_vec()), hi: Bound::Excluded(b"m".to_vec()) }, 0).unwrap();
         i.write(t(2), b"m").unwrap();
         assert!(i.xacts[&t(1)].outs.is_empty());
         i.write(t(2), b"l").unwrap();
@@ -802,7 +805,7 @@ mod tests {
         reg(&mut i, 2, 1, false);
         i.write(t(2), b"k").unwrap();
         rd(&mut i, 1, b"z", b"a").unwrap();
-        i.read(t(1), KeyRange { lo: Bound::Excluded(b"k".to_vec()), hi: Bound::Excluded(b"k".to_vec()) }).unwrap();
+        i.read(t(1), KeyRange { lo: Bound::Excluded(b"k".to_vec()), hi: Bound::Excluded(b"k".to_vec()) }, 0).unwrap();
         assert!(i.xacts[&t(1)].outs.is_empty());
     }
 
@@ -894,7 +897,7 @@ mod tests {
         reg(&mut i, 1, 1, false);
         for n in 0..(MAX_READ_RANGES as u32 + 5) {
             let k = n.to_be_bytes();
-            i.read(t(1), KeyRange { lo: Bound::Included(k.to_vec()), hi: Bound::Included(k.to_vec()) }).unwrap();
+            i.read(t(1), KeyRange { lo: Bound::Included(k.to_vec()), hi: Bound::Included(k.to_vec()) }, 0).unwrap();
         }
         assert!(i.xacts[&t(1)].reads.len() <= MAX_READ_RANGES);
         reg(&mut i, 2, 1, false);

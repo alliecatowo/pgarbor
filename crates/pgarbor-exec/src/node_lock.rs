@@ -174,7 +174,8 @@ fn lock_row_targets(
             return Ok(false);
         }
         let read = rowstore::version_at_open(ex, t.td.oid, rowid)?;
-        let lock = match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
+        let lock = match rowstore::lock_row_for_select(ex, &t.td, rowid, mode, policy)
+            .map_err(|e| rowstore::wait_context(ex, e, &t.td, rowid, "locking"))? {
             RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(t.td.oid, rowid) => RowLock::Changed(latest),
             lock => lock,
         };

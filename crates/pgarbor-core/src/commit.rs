@@ -220,7 +220,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
         (txn.overlay.to_batch()?, None)
     } else {
         let (shared, local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
+            txn.overlay.committed_entries().into_iter().partition(|(k, _)| is_shared_key(k));
         let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
         (WriteBatch::from_map(local), shared)
     };

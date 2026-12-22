@@ -210,6 +210,23 @@ impl TxnKv<'_> {
     pub fn note_read(&self, key: &[u8]) -> Result<()> {
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))
     }
+
+    /// The value of `key` in the snapshot, without this transaction's writes.
+    pub fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.base_get(key)
+    }
+
+    /// Store an entry that only this transaction reads ([`crate::overlay::Overlay::put_private`]).
+    pub fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.prepare_write(key, false)?;
+        self.txn.overlay.put_private(key, value)
+    }
+
+    /// The command fails because of the committed value of `key`: a SERIALIZABLE transaction conflicts with
+    /// readers of the key as if it had written it.
+    pub fn note_write_attempt(&self, key: &[u8]) -> Result<()> {
+        ssi_write(&*self.txn, key)
+    }
 }
 
 impl KvRead for TxnKv<'_> {

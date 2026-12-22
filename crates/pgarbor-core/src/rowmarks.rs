@@ -251,6 +251,21 @@ impl RowMarks {
         self.lock().get(key, slot).map(|r| r.mark)
     }
 
+    /// Whether a running transaction other than `own` deleted or replaced the version at `slot`.
+    pub(crate) fn being_ended(&self, key: &StorageKey, slot: u64, own: &dyn Fn(u64) -> bool) -> bool {
+        let inner = self.lock();
+        let Some(run) = inner.get(key, slot).filter(|run| run.mark.cid.is_some()) else { return false };
+        match run.holder {
+            Holder::Lock(_) => false,
+            Holder::Ended => inner.running.contains(&run.mark.xmax) && !own(run.mark.xmax),
+            // The command is that of the member with the strength of an update.
+            Holder::Group => inner.groups.get(&run.mark.xmax).is_some_and(|group| {
+                let writes = strength(LockMode::ForNoKeyUpdate);
+                group.members.iter().any(|(x, mode)| strength(*mode) >= writes && inner.running.contains(x) && !own(*x))
+            }),
+        }
+    }
+
     /// `xid` (one of `own`) locked the version (PG `heap_lock_tuple`): it becomes the version's
     /// `xmax`, together with the other lockers still running. `stored` is the `xmax` the version was
     /// written with.

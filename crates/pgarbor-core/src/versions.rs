@@ -240,6 +240,12 @@ impl Txn {
         }
     }
 
+    /// Whether another transaction that is still running deleted or replaced the row version `v`.
+    pub fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
+        let own = |x: u64| self.versions.own.contains(&x);
+        self.engine.row_marks().being_ended(&self.storage_key(relid), v.slot, &own)
+    }
+
     /// `ROLLBACK TO`: the subtransactions from `from` on are over. Commands and slots stay consumed.
     pub(crate) fn rollback_versions(&mut self, from: SubXactId, storages: Storages) {
         let aborted: Vec<u64> = self.versions.sub_xids.range(from.0..).map(|(_, x)| *x).collect();

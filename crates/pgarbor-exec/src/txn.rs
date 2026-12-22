@@ -256,8 +256,44 @@ pub trait ExecTxn: KvWrite {
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
-    /// subject to lock_timeout / deadlock detection / cancel.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;    /// Show `value` to other transactions under `key` until this one ends
+    /// subject to lock_timeout / deadlock detection / cancel. The caller decides what a value committed
+    /// after the snapshot of a REPEATABLE READ transaction means: a unique key is looked up as of now, as
+    /// in PG, and is then written with [`ExecTxn::put_fresh`]. For rows see [`ExecTxn::lock_and_read_latest`].
+    fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
+    /// [`ExecTxn::lock_current`] that fails with 40001 under REPEATABLE READ / SERIALIZABLE when the value
+    /// was changed after the transaction's snapshot.
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
+        let read = self.lock_current(key, mode, policy)?;
+        match &read {
+            LatestRead::Locked { value, changed: true } if !self.isolation().uses_statement_snapshot() => {
+                Err(if value.is_some() {
+                    pgarbor_core::error::serialization_concurrent_update()
+                } else {
+                    pgarbor_core::error::serialization_concurrent_delete()
+                })
+            }
+            _ => Ok(read),
+        }
+    }
+    /// Whether another transaction that is still running deleted or replaced the row version `v`. A
+    /// transaction that only locked it does not count.
+    fn ended_by_other(&self, _relid: RelId, _v: &RowHeader) -> bool {
+        false
+    }
+    /// The value of `key` in the transaction's snapshot, without its own writes. None without a snapshot.
+    fn snapshot_get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Store an entry that only this transaction reads and no commit writes.
+    fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put(key, value)
+    }
+    /// The statement is about to fail because of the value of `key`: a SERIALIZABLE transaction reports the
+    /// serialization failure that writing the key would have been instead (PG `_bt_check_unique`).
+    fn note_write(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Show `value` to other transactions under `key` until this one ends
     /// (`pgarbor_core::Txn::announce`). A single-session implementation has nobody to tell.
     fn announce(&mut self, _key: &[u8], _item: u64, _value: Vec<u8>) {}
     /// What other unfinished transactions announced under `key`.
@@ -615,30 +651,37 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().wait_for_key(key, policy)
     }
 
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
+    fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
         self.txn().check_not_failed()?;
         let outcome = self.txn_mut().lock_key(key, mode, policy)?;
-        let own: Option<Option<Vec<u8>>> = self.txn().overlay().get(key).map(|e| e.map(|v| v.to_vec()));
-        match outcome {
-            LockOutcome::NotAvailable => Ok(LatestRead::NotAvailable),
+        let latest = match outcome {
+            LockOutcome::NotAvailable => return Ok(LatestRead::NotAvailable),
             LockOutcome::Unchanged => {
                 let value = KvRead::get(self, key)?;
-                Ok(LatestRead::Locked { value, changed: false })
+                return Ok(LatestRead::Locked { value, changed: false });
             }
-            LockOutcome::Changed(latest) => {
-                if !self.txn().isolation().uses_statement_snapshot() {
-                    return Err(if latest.is_some() {
-                        pgarbor_core::error::serialization_concurrent_update()
-                    } else {
-                        pgarbor_core::error::serialization_concurrent_delete()
-                    });
-                }
-                match own {
-                    Some(mine) => Ok(LatestRead::Locked { value: mine, changed: false }),
-                    None => Ok(LatestRead::Locked { value: latest, changed: true }),
-                }
-            }
-        }
+            LockOutcome::Changed(latest) => latest,
+        };
+        Ok(match self.txn().overlay().get(key) {
+            Some(mine) => LatestRead::Locked { value: mine.map(|v| v.to_vec()), changed: false },
+            None => LatestRead::Locked { value: latest, changed: true },
+        })
+    }
+
+    fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
+        self.txn().ended_by_other(relid, v)
+    }
+
+    fn note_write(&self, key: &[u8]) -> Result<()> {
+        TxnKv::note_write_attempt(self, key)
+    }
+
+    fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        TxnKv::snapshot_get(self, key)
+    }
+
+    fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        TxnKv::put_private(self, key, value)
     }
 
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {

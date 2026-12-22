@@ -470,10 +470,25 @@ pub enum RowLock {
 
 /// Lock the row `[td.oid][rowid]` and classify it (`ExecTxn::lock_and_read_latest`), decoding the
 /// returned bytes with [`decode_row`] (`needed = None`). Under REPEATABLE READ / SERIALIZABLE a
-/// concurrent change surfaces as the 40001 error of `lock_and_read_latest`.
+/// concurrent change surfaces as the 40001 error of `lock_and_read_latest`. For UPDATE and DELETE;
+/// see [`lock_row_for_select`].
 pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
-    let key = row_key(td.oid, rowid);
-    match ex.txn().lock_and_read_latest(&key, mode, policy)? {
+    let read = ex.txn().lock_and_read_latest(&row_key(td.oid, rowid), mode, policy)?;
+    classify(ex, td, rowid, read)
+}
+
+/// [`lock_row`] for a SELECT with a locking clause and the queries of foreign keys, which PG runs as such
+/// (`nodeLockRows.c`): the 40001 error calls a concurrent deletion an update too.
+pub fn lock_row_for_select(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
+    let read = ex.txn().lock_current(&row_key(td.oid, rowid), mode, policy)?;
+    if matches!(read, LatestRead::Locked { changed: true, .. }) && !ex.txn().isolation().uses_statement_snapshot() {
+        return Err(pgarbor_core::error::serialization_concurrent_update());
+    }
+    classify(ex, td, rowid, read)
+}
+
+fn classify(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> Result<RowLock> {
+    match read {
         LatestRead::NotAvailable => Ok(RowLock::NotAvailable),
         LatestRead::Locked { value: None, .. } => Ok(RowLock::Gone),
         LatestRead::Locked { value: Some(bytes), changed } => {
@@ -491,16 +506,33 @@ pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, p
 
 /// The CONTEXT PG gives an error raised while waiting for another transaction's row lock
 /// (`XactLockTableWaitErrorCb`): deadlock, lock timeout or cancellation. `action` is the operation
-/// that was waiting (`updating`, `deleting`).
-pub fn wait_context(e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgError {
-    let waiting = [SqlState::DEADLOCK_DETECTED, SqlState::LOCK_NOT_AVAILABLE, SqlState::QUERY_CANCELED];
-    if !waiting.contains(&e.sqlstate) {
+/// that was waiting (`updating`, `deleting`, `locking`, `inserting index`).
+pub fn wait_context(ex: &mut Executor, e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgError {
+    if !is_wait_error(&e) {
         return e;
     }
-    match pgarbor_types::tid::rowid_text(rowid) {
-        Ok(tid) => e.with_context_line(format!("while {action} tuple {tid} in relation \"{}\"", td.name)),
-        Err(_) => e,
+    let slot = newest_version(ex, td.oid, rowid).ok().flatten().map_or(rowid, |v| v.slot);
+    wait_context_at(e, slot, &td.name, action)
+}
+
+/// [`wait_context`] for the version in `slot` and a relation, or index, called `name`.
+pub fn wait_context_at(e: PgError, slot: u64, name: &str, action: &str) -> PgError {
+    match pgarbor_types::tid::rowid_text(slot) {
+        Ok(tid) if is_wait_error(&e) => e.with_context_line(format!("while {action} tuple {tid} in relation \"{name}\"")),
+        _ => e,
     }
+}
+
+/// Whether `e` ended a wait for a lock.
+fn is_wait_error(e: &PgError) -> bool {
+    [SqlState::DEADLOCK_DETECTED, SqlState::LOCK_NOT_AVAILABLE, SqlState::QUERY_CANCELED].contains(&e.sqlstate)
+}
+
+/// The newest committed version of a row, or this transaction's own.
+pub fn newest_version(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<Option<RowHeader>> {
+    let key = row_key(relid, rowid);
+    let newest = ex.txn().latest_scan_vec(Bound::Included(&key), Bound::Included(&key), 1)?;
+    newest.first().map(|(_, stored)| RowHeader::split(rowid, stored).map(|(version, _)| version)).transpose()
 }
 
 /// Delete EVERY key whose first four bytes equal `relid` (a table's heap rows or an index's

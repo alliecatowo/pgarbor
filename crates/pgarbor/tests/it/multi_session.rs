@@ -1,0 +1,171 @@
+//! Statements of several sessions in a fixed order, some of which wait for each other. The expected
+//! results are PostgreSQL 18.6's.
+use crate::support::{seen, session};
+use pgarbor::Database;
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Duration;
+
+/// The statement is still waiting after a while. Its result is that of the next step `(session, "", result)`.
+const WAITS: &str = "waits";
+
+struct Peer {
+    statements: Sender<String>,
+    results: Receiver<String>,
+}
+
+/// Run `(session, statement, result)` steps, each session on a thread of its own.
+fn run(setup: &str, steps: &[(u8, &str, &str)]) {
+    let db = Database::in_memory().expect("database");
+    session(&db, "main").simple_query(setup).expect("setup");
+    std::thread::scope(|scope| {
+        let mut peers: HashMap<u8, Peer> = HashMap::new();
+        for (n, (who, sql, expected)) in steps.iter().enumerate() {
+            let peer = peers.entry(*who).or_insert_with(|| {
+                let (statements, todo) = channel::<String>();
+                let (done, results) = channel();
+                let db = &db;
+                scope.spawn(move || {
+                    let mut s = session(db, "main");
+                    for sql in todo {
+                        if done.send(seen(&mut s, &sql)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Peer { statements, results }
+            });
+            if !sql.is_empty() {
+                peer.statements.send(sql.to_string()).expect("session thread");
+            }
+            let patience = if *expected == WAITS { Duration::from_millis(400) } else { Duration::from_secs(20) };
+            let got = peer.results.recv_timeout(patience).unwrap_or_else(|_| WAITS.to_string());
+            assert_eq!(got, *expected, "step {n}: session {who}: {sql}");
+        }
+    });
+}
+
+const T: &str = "CREATE TABLE t(id int primary key, v int); INSERT INTO t VALUES (1,1),(4,4)";
+const DUPLICATE: &str = "23505 duplicate key value violates unique constraint \"t_pkey\"";
+const UPDATED: &str = "40001 could not serialize access due to concurrent update";
+const RR: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1";
+const T_ROWS: &str = "SELECT * FROM t ORDER BY 1, 2";
+
+#[test]
+fn a_key_committed_after_the_snapshot_is_a_duplicate() {
+    run(T, &[
+        (1, RR, "1"),
+        (2, "INSERT INTO t VALUES (5,3)", ""),
+        (1, "SAVEPOINT a", ""),
+        (1, "INSERT INTO t VALUES (5,3)", DUPLICATE),
+        (1, "ROLLBACK TO a", ""),
+        (1, "UPDATE t SET id = 5 WHERE id = 4", DUPLICATE),
+        (1, "ROLLBACK TO a", ""),
+        (1, "INSERT INTO t VALUES (5,3) ON CONFLICT DO NOTHING", UPDATED),
+        (1, "ROLLBACK TO a", ""),
+        (1, "INSERT INTO t VALUES (5,3) ON CONFLICT (id) DO UPDATE SET v = 9", UPDATED),
+    ]);
+}
+
+#[test]
+fn a_key_freed_after_the_snapshot_can_be_used_beside_the_old_row() {
+    run(T, &[
+        (1, RR, "1"),
+        (2, "DELETE FROM t WHERE id = 4", ""),
+        (1, "INSERT INTO t VALUES (4,3)", ""),
+        (1, "SET enable_seqscan = off; SELECT * FROM t WHERE id = 4 ORDER BY 2", "4|3; 4|4"),
+        (1, "DELETE FROM t WHERE id = 4 AND v = 3", ""),
+        (1, "INSERT INTO t VALUES (4,30) ON CONFLICT (id) DO UPDATE SET v = 77", ""),
+        (1, "SELECT * FROM t WHERE id = 4 ORDER BY 2", "4|4; 4|30"),
+        (1, "COMMIT", ""),
+        (2, "SET enable_seqscan = off; SELECT * FROM t WHERE id = 4", "4|30"),
+        (2, "SET enable_seqscan = on; SELECT * FROM t WHERE id = 4", "4|30"),
+    ]);
+}
+
+#[test]
+fn a_serializable_duplicate_reports_the_dependency_first() {
+    let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT * FROM t WHERE id = 5";
+    let pivot = "40001 could not serialize access due to read/write dependencies among transactions";
+    run(T, &[
+        (1, begin, ""),
+        (2, begin, ""),
+        (2, "INSERT INTO t VALUES (5,3); COMMIT", ""),
+        (1, "INSERT INTO t VALUES (5,3)", pivot),
+    ]);
+}
+
+#[test]
+fn an_upsert_does_not_hold_the_key_of_the_row_it_waits_for() {
+    let upsert = "INSERT INTO t VALUES (4,2) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v";
+    run(T, &[
+        (1, "BEGIN; UPDATE t SET v = 8 WHERE id = 4", ""),
+        (2, upsert, WAITS),
+        (1, "UPDATE t SET id = 1 WHERE id = 4", DUPLICATE),
+        (2, "", ""),
+        (1, "ROLLBACK; SELECT * FROM t ORDER BY 1", "1|1; 4|6"),
+        // The row moves to another key, or a new row takes the key.
+        (1, "BEGIN; UPDATE t SET v = 8 WHERE id = 4", ""),
+        (2, upsert, WAITS),
+        (1, "UPDATE t SET id = 9 WHERE id = 4; COMMIT", ""),
+        (2, "", ""),
+        (1, T_ROWS, "1|1; 4|2; 9|8"),
+        (1, "BEGIN; UPDATE t SET v = 8 WHERE id = 4", ""),
+        (2, upsert, WAITS),
+        (1, "DELETE FROM t WHERE id = 4; INSERT INTO t VALUES (4,100); COMMIT", ""),
+        (2, "", ""),
+        (1, T_ROWS, "1|1; 4|102; 9|8"),
+    ]);
+}
+
+#[test]
+fn an_insert_waits_for_the_writer_of_the_row_with_its_key() {
+    for insert in ["INSERT INTO t VALUES (4,2)", "INSERT INTO t VALUES (4,2) ON CONFLICT DO NOTHING"] {
+        run(T, &[
+            (1, "BEGIN; UPDATE t SET v = 8 WHERE id = 4", ""),
+            (2, insert, WAITS),
+            (1, "DELETE FROM t WHERE id = 4; COMMIT", ""),
+            (2, "", ""),
+            (2, T_ROWS, "1|1; 4|2"),
+        ]);
+    }
+    // A row that is only locked decides the insert at once, and a skipped insert keeps no lock.
+    run(T, &[
+        (1, "BEGIN; SELECT id FROM t WHERE id = 4 FOR UPDATE", "4"),
+        (2, "INSERT INTO t VALUES (4,2)", DUPLICATE),
+        (2, "BEGIN; INSERT INTO t VALUES (4,2) ON CONFLICT DO NOTHING", ""),
+        (1, "DELETE FROM t WHERE id = 4; COMMIT", ""),
+    ]);
+}
+
+#[test]
+fn a_serializable_check_sees_what_was_committed_meanwhile() {
+    let setup = "CREATE TABLE p(id int primary key); CREATE TABLE c(p int REFERENCES p); INSERT INTO p VALUES (3); \
+                 CREATE TABLE d(u int UNIQUE DEFERRABLE INITIALLY DEFERRED)";
+    let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1";
+    run(setup, &[
+        (1, begin, "1"),
+        (2, begin, "1"),
+        (1, "INSERT INTO c VALUES (3); INSERT INTO d VALUES (3); COMMIT", ""),
+        (2, "SAVEPOINT a", ""),
+        (2, "DELETE FROM p WHERE id = 3", "23503 update or delete on table \"p\" violates foreign key constraint \"c_p_fkey\" on table \"c\""),
+        (2, "ROLLBACK TO a", ""),
+        (2, "INSERT INTO d VALUES (3)", ""),
+        (2, "COMMIT", "23505 duplicate key value violates unique constraint \"d_u_key\""),
+    ]);
+}
+
+#[test]
+fn a_row_lock_calls_a_concurrent_deletion_an_update() {
+    let setup = format!("{T}; CREATE TABLE c(t int REFERENCES t)");
+    run(&setup, &[
+        (1, RR, "1"),
+        (2, "DELETE FROM t WHERE id = 1", ""),
+        (1, "SAVEPOINT a", ""),
+        (1, "SELECT * FROM t WHERE id = 1 FOR UPDATE", UPDATED),
+        (1, "ROLLBACK TO a", ""),
+        (1, "INSERT INTO c VALUES (1)", UPDATED),
+        (1, "ROLLBACK TO a", ""),
+        (1, "DELETE FROM t WHERE id = 1", "40001 could not serialize access due to concurrent delete"),
+    ]);
+}
