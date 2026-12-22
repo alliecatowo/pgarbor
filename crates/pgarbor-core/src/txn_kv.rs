@@ -68,9 +68,18 @@ impl<'t> TxnKv<'t> {
         self.txn.overlay.open_view()
     }
 
+    /// [`TxnKv::open_read_view`] that also keeps the current snapshot's tree, so that later
+    /// statements' newer snapshots do not show through it (a suspended portal's view).
+    pub fn open_pinned_view(&mut self) -> Result<ReadView> {
+        let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
+        let mut view = self.txn.overlay.open_view();
+        view.base = Some(std::sync::Arc::new(base));
+        Ok(view)
+    }
+
     /// `get` as of `view`.
     pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         match self.txn.overlay.view_get(view, key) {
             Some(entry) => Ok(entry),
@@ -86,7 +95,7 @@ impl<'t> TxnKv<'t> {
         upper: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, lower, upper)?;
         let base = snap.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(view, base, lower, upper, limit)

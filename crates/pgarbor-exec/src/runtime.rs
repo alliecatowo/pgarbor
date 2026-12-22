@@ -347,6 +347,8 @@ pub struct PlanStream {
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
+    /// The plan has a `LockRows` node: its scans follow the latest row versions.
+    pub(crate) locks_rows: bool,
     /// Such a plan has run: its row events are due although rows may still be waiting.
     ran: bool,
 }
@@ -371,7 +373,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, ran: false }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -394,6 +396,16 @@ impl PlanStream {
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
         out
+    }
+
+    /// Keep a query that is about to be suspended reading the data as it is now (PostgreSQL keeps
+    /// the portal's snapshot): call before the first fetch. A stream that writes has run to its
+    /// end by the time it suspends, and `FOR UPDATE` / `SHARE` scans keep reading live rows.
+    pub fn pin_snapshot(&mut self, cx: &mut ExecContext) -> Result<()> {
+        if self.view.is_none() && !self.writes && !self.locks_rows && !self.done {
+            self.view = cx.txn.open_pinned_view()?;
+        }
+        Ok(())
     }
 
     fn fetch_from_view(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
