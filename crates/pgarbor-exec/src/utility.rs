@@ -167,7 +167,8 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => reindex(cx, targets),
+        MaintenanceKind::Reindex => reindex(cx, targets, false),
+        MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
     }
 }
 
@@ -481,7 +482,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap.
-fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     let mut rt = Runtime::default();
@@ -494,6 +495,20 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
         for &index_oid in &item.indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
+            if concurrently && !idx.exclusion.is_empty() {
+                if targets.contains(&index_oid) {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "concurrent index creation for exclusion constraints is not supported",
+                    ));
+                }
+                let message = format!(
+                    "cannot reindex exclusion constraint index \"{}.{}\" concurrently, skipping",
+                    td.schema, idx.name
+                );
+                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
+                continue;
+            }
             rowstore::delete_relation_data(&mut ex, index_oid)?;
             index_maint::build_index(&mut ex, &td, idx)?;
         }
