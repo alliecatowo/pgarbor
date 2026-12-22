@@ -267,3 +267,42 @@ fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
         execute(s, "DELETE FROM log; DROP TABLE p, r");
     }
 }
+
+#[test]
+fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    let refused = |name: &str| format!("removing partition \"c1\" violates foreign key constraint \"{name}\"");
+    // The partition's own key to its parent.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        ALTER TABLE c1 ADD CONSTRAINT c1_fk FOREIGN KEY (ref) REFERENCES p;
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
+    // The partition's copy of its parent's key.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int REFERENCES p) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("p_ref_fkey_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1");
+}
+
+#[test]
+fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY);
+        CREATE TABLE p(a int REFERENCES r, b int) PARTITION BY LIST (b);
+        CREATE TABLE c1(a int, b int, CONSTRAINT own FOREIGN KEY (a) REFERENCES r) PARTITION BY LIST (b);
+        CREATE TABLE c11 PARTITION OF c1 FOR VALUES IN (1);
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1)");
+    let row = |name: &str, table: &str| vec![Datum::text(name), Datum::text(table)];
+    assert_eq!(
+        rows(s, "SELECT conname::text, conrelid::regclass::text FROM pg_constraint
+            WHERE contype = 'f' ORDER BY 2"),
+        vec![row("own", "c1"), row("own", "c11"), row("p_a_fkey", "p")]
+    );
+}

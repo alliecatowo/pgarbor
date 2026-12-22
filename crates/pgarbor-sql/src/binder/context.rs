@@ -2,7 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::names as type_names;
 use pgarbor_types::{TypeEnv, TypeId};
@@ -207,7 +207,9 @@ pub struct Binder<'a> {
     pub(super) lateral_hint_items: Vec<(usize, usize)>,
     /// WITH-clause name frames, outermost first (lookup goes innermost -> outermost).
     pub cte_frames: Vec<CteFrame>,
-    /// Current nesting depth of `bind_expr` / `bind_query` recursion (guard: 54001).
+    /// Stack PG would have used at this point of the `bind_expr` / `bind_query` recursion, in bytes
+    /// (guard: 54001 above `stack::PG_STACK_BYTES`). A view's query starts from 0, as in PG, where
+    /// the rewriter puts an analyzed query in place of the view.
     pub depth: u32,
     /// > 0 while binding the arguments of an aggregate (nested aggregate detection).
     pub agg_depth: u32,
@@ -222,6 +224,10 @@ pub struct Binder<'a> {
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
     pub storing_definition: bool,
+    /// Set while reading a definition that may have been stored before nested queries qualified their
+    /// references to the outermost level. A bare name in a nested query, or in ORDER BY where an output column
+    /// has the same name, is then a column of the outermost level; `Some(true)` once one was found.
+    pub bare_outer: Option<bool>,
     /// Binding a view query that is only stored: VIRTUAL generated columns stay column references, so
     /// the text names them. Reading the view binds the text again and expands them.
     pub keep_virtual_columns: bool,
@@ -264,8 +270,11 @@ pub struct Binder<'a> {
     pub schema_elements: Vec<crate::parser::RawStatement>,
 }
 
-/// Maximum recursion depth of expression/query binding before 54001 `stack depth limit exceeded`.
-pub const MAX_BIND_DEPTH: u32 = 256;
+/// Stack PG uses for one level of a query, measured as `max_stack_depth` / the depth it accepts
+/// (18.6 on 64-bit; expressions: `expr::frame_bytes`).
+pub const QUERY_FRAME: u32 = 560;
+/// Likewise for one operand of a set operation.
+pub const SET_OPERATION_FRAME: u32 = 272;
 
 impl<'a> Binder<'a> {
     /// New state for one statement.
@@ -287,6 +296,7 @@ impl<'a> Binder<'a> {
             agg_window_pos: None,
             stored_src: None,
             storing_definition: false,
+            bare_outer: None,
             keep_virtual_columns: false,
             views: Vec::new(),
             inherited: Vec::new(),
@@ -346,18 +356,16 @@ impl<'a> Binder<'a> {
     pub fn scope_mut(&mut self) -> Result<&mut QueryScope> {
         self.scopes.last_mut().ok_or_else(|| PgError::internal("binder: no open query scope"))
     }
-    /// Enter a nested bind call; 54001 when too deep.
-    pub fn enter(&mut self) -> Result<()> {
-        self.depth += 1;
-        if self.depth > MAX_BIND_DEPTH {
-            return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(
-                "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
-            ));
+    /// Enter a nested bind call for which PG would use a stack frame of `bytes`; 54001 when too deep.
+    pub fn enter(&mut self, bytes: u32) -> Result<()> {
+        self.depth = self.depth.saturating_add(bytes);
+        if self.depth > stack::PG_STACK_BYTES {
+            return Err(stack::depth_error());
         }
-        Ok(())
+        stack::check()
     }
-    /// Leave a nested bind call.
-    pub fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+    /// Leave a nested bind call entered with the same `bytes`.
+    pub fn leave(&mut self, bytes: u32) {
+        self.depth = self.depth.saturating_sub(bytes);
     }
 }

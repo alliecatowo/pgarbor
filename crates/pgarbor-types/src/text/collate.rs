@@ -19,6 +19,7 @@ use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use icu_properties::CodePointMapData;
 use unicode_segmentation::UnicodeSegmentation;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use unicode_normalization::char::canonical_combining_class;
 
 use super::encoding::server_bytes;
 use super::like::escape_end_error;
@@ -154,7 +155,7 @@ impl TextCollation {
     pub fn lower(&self, s: &str) -> Result<String> {
         self.check_case_rules(s)?;
         Ok(if self.dotless_i() {
-            s.replace("I\u{307}", "i").replace('\u{130}', "i").replace('I', "\u{131}").to_lowercase()
+            turkic_i(s).to_lowercase()
         } else {
             s.to_lowercase()
         })
@@ -233,6 +234,30 @@ pub(super) fn full_fold(s: &str, simple: fn(char) -> char) -> String {
     out
 }
 
+/// The I's of `s` mapped to lower case the Turkic way (`SpecialCasing.txt`, `Before_Dot` and `After_I`): a dot
+/// above that follows `I` makes it `i` and disappears, unless a starter or another mark above comes between them.
+fn turkic_i(s: &str) -> String {
+    let blocks = |c: char| matches!(canonical_combining_class(c), 0 | 230);
+    let mut out = String::with_capacity(s.len());
+    let mut after_i = false;
+    for (at, c) in s.char_indices() {
+        if after_i && c == '\u{307}' {
+            after_i = false;
+            continue;
+        }
+        after_i &= !blocks(c);
+        match c {
+            'I' => {
+                after_i = s[at + 1..].chars().find(|&next| blocks(next)) == Some('\u{307}');
+                out.push(if after_i { 'i' } else { '\u{131}' });
+            }
+            '\u{130}' => out.push('i'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The text order of `env` when it is a nondeterministic collation.
 pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollation>> {
     match env.text_order() {
@@ -295,6 +320,15 @@ impl TypeEnv for CollatedEnv<'_> {
     }
     fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
         self.env.type_info(oid)
+    }
+    fn type_order(&self, oid: Oid) -> Option<crate::contrib::Order> {
+        self.env.type_order(oid)
+    }
+    fn reg_as_oid(&self) -> bool {
+        self.env.reg_as_oid()
+    }
+    fn reads_role_oids(&self) -> bool {
+        self.env.reads_role_oids()
     }
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
         self.env.type_by_name(schema, typname)
@@ -471,6 +505,8 @@ impl IcuCollator {
     }
 
     fn matches(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+        // Every part of the pattern recurses (PG `check_stack_depth` in `GenericMatchText`).
+        pgarbor_common::stack::check()?;
         if pattern == "%" {
             return Ok(Match::Yes);
         }
@@ -579,6 +615,13 @@ mod tests {
 
     fn like(tag: &str, text: &str, pattern: &str) -> bool {
         IcuCollator::open(tag).and_then(|c| c.like(text, pattern)).expect("matches")
+    }
+
+    #[test]
+    fn like_reports_a_pattern_too_deep_for_the_stack() {
+        let collator = IcuCollator::open("und-u-ks-level2").expect("collator");
+        let error = collator.like(&"ab".repeat(100_000), &"a_".repeat(100_000)).expect_err("too deep");
+        assert_eq!(error.message, "stack depth limit exceeded");
     }
 
     // Expected values were taken from PostgreSQL 18.

@@ -3,6 +3,8 @@
 
 use crate::support;
 
+use std::time::{Duration, Instant};
+
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
@@ -68,4 +70,41 @@ fn a_failed_rebuild_leaves_every_copy_behind() {
     assert_eq!(indexes(&mut s, "x")[0], "x_a false false");
     execute(&mut s, "REINDEX INDEX CONCURRENTLY x_a");
     assert_eq!(indexes(&mut s, "x")[0], "x_a false true");
+}
+
+/// A DROP INDEX that queued for the table while the rebuild waited for a writer must not run between
+/// the commit of the invalid copy and the rebuild.
+#[test]
+fn a_drop_of_the_original_waits_for_the_whole_rebuild() {
+    let db = Database::in_memory().expect("create");
+    let mut writer = session(&db, "main");
+    let mut watcher = session(&db, "main");
+    execute(&mut writer, "CREATE TABLE y (a int)");
+    execute(&mut writer, "CREATE INDEX y_a ON y (a)");
+    execute(&mut writer, "BEGIN");
+    execute(&mut writer, "INSERT INTO y VALUES (1)");
+    let mut until_waiting = |n: i64| {
+        let start = Instant::now();
+        while rows(&mut watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") != [[Datum::Int8(n)]] {
+            assert!(start.elapsed() < Duration::from_secs(20), "{n} waiters never appeared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    std::thread::scope(|scope| {
+        let run = |sql: &'static str| {
+            let db = &db;
+            scope.spawn(move || session(db, "main").simple_query(sql).map(|_| ()).map_err(|e| e.message))
+        };
+        let reindex = run("REINDEX INDEX CONCURRENTLY y_a");
+        until_waiting(1);
+        let drop = run("DROP INDEX y_a");
+        until_waiting(2);
+        execute(&mut writer, "COMMIT");
+        assert_eq!(reindex.join().expect("reindex thread"), Ok(()));
+        assert_eq!(drop.join().expect("drop thread"), Ok(()));
+    });
+    assert_eq!(indexes(&mut writer, "y"), Vec::<String>::new());
+    // The session locks of the rebuild are gone.
+    let held = "SELECT count(*) FROM pg_locks WHERE relation = 'y'::regclass";
+    assert_eq!(rows(&mut writer, held), [[Datum::Int8(0)]]);
 }

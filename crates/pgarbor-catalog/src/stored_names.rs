@@ -354,12 +354,6 @@ impl CatalogEnv {
     pub fn stored_xml_names(&self) -> Vec<Vec<String>> {
         self.stored_casts.lock().last().map(|f| f.1.clone()).unwrap_or_default()
     }
-
-    /// Whether stored text is being re-bound.
-    pub(crate) fn binds_stored_text(&self) -> bool {
-        !lock(&self.stored.0).is_empty()
-    }
-
     /// Recorded dependencies of `class` in the innermost stored expression.
     pub(crate) fn stored_deps(&self, class: ObjClass) -> Option<Vec<Oid>> {
         let frames = lock(&self.stored.0);

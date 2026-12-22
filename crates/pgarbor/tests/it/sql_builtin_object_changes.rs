@@ -87,3 +87,29 @@ fn altered_builtin_conversion_is_listed_once() {
         ["utf8_to_latin1_renamed"]
     );
 }
+
+#[test]
+fn reindex_checks_execute_again_for_each_table_owner() {
+    let db = Database::in_memory().expect("create");
+    let mut admin = session(&db, "postgres");
+    for sql in [
+        "CREATE ROLE a",
+        "CREATE ROLE b",
+        "CREATE SCHEMA s",
+        "GRANT USAGE, CREATE ON SCHEMA s TO a, b",
+        "CREATE TABLE s.t1(x text)",
+        "CREATE TABLE s.t2(x text)",
+        "INSERT INTO s.t1 VALUES ('A')",
+        "INSERT INTO s.t2 VALUES ('B')",
+        "ALTER TABLE s.t1 OWNER TO a",
+        "ALTER TABLE s.t2 OWNER TO b",
+        "CREATE INDEX i1 ON s.t1 (lower(x))",
+        "CREATE INDEX i2 ON s.t2 (lower(x))",
+        "REVOKE EXECUTE ON FUNCTION lower(text) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION lower(text) TO a",
+    ] {
+        execute(&mut admin, sql);
+    }
+    execute(&mut admin, "REINDEX TABLE s.t1");
+    assert_eq!(message(&mut admin, "REINDEX SCHEMA s"), "42501 permission denied for function lower");
+}

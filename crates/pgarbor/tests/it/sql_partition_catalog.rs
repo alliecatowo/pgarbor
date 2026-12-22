@@ -162,6 +162,32 @@ fn partition_key_collations_and_operator_classes() {
 }
 
 #[test]
+fn constraint_of_an_operator_class_with_its_own_operators() {
+    let mut statements = vec!["CREATE SCHEMA o".to_string()];
+    for (name, op, body) in [("lt", "<#", "<"), ("le", "<=#", "<="), ("eq", "=#", "="), ("ge", ">=#", ">="), ("gt", ">#", ">")] {
+        statements.push(format!("CREATE FUNCTION o.{name}(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select $1 {body} $2'"));
+        statements.push(format!("CREATE OPERATOR o.{op} (leftarg = int, rightarg = int, function = o.{name})"));
+    }
+    statements.extend([
+        // Only a class without operators of its own is accepted; the family gains them later.
+        "CREATE OPERATOR CLASS public.oc FOR TYPE int USING btree AS FUNCTION 1 btint4cmp(int, int)",
+        "CREATE TABLE public.r(a int) PARTITION BY RANGE (a public.oc)",
+        "CREATE TABLE public.r1 PARTITION OF public.r FOR VALUES FROM (1) TO (10)",
+        "CREATE TABLE public.l(a int) PARTITION BY LIST (a public.oc)",
+        "CREATE TABLE public.l1 PARTITION OF public.l FOR VALUES IN (1, 2)",
+        "ALTER OPERATOR FAMILY public.oc USING btree ADD OPERATOR 1 o.<#(int, int), OPERATOR 2 o.<=#(int, int),
+         OPERATOR 3 o.=#(int, int), OPERATOR 4 o.>=#(int, int), OPERATOR 5 o.>#(int, int)",
+        "SET search_path = o, public",
+    ].map(String::from));
+    let (_db, mut s) = setup(&statements.iter().map(String::as_str).collect::<Vec<_>>());
+    let definition = |s: &mut Session, table: &str| lines(s, &format!("SELECT pg_get_partition_constraintdef('public.{table}'::regclass)"));
+    assert_eq!(definition(&mut s, "r1"), ["((a IS NOT NULL) AND (a >=# 1) AND (a <# 10))"]);
+    assert_eq!(definition(&mut s, "l1"), ["((a IS NOT NULL) AND (a =# ANY (ARRAY[1, 2])))"]);
+    s.simple_query("SET search_path = public").unwrap();
+    assert_eq!(definition(&mut s, "r1"), ["((a IS NOT NULL) AND (a OPERATOR(o.>=#) 1) AND (a OPERATOR(o.<#) 10))"]);
+}
+
+#[test]
 fn partition_key_collation_and_operator_class_errors() {
     let (_db, mut s) = setup(&[]);
     for (sql, state, message) in [

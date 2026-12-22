@@ -20,3 +20,19 @@ fn case_mapping_honors_column_and_type_collations() {
     let err = s.simple_query("SELECT lower(c||p) FROM t").unwrap_err();
     assert_eq!(err.message, "could not determine which collation to use for lower() function");
 }
+
+#[test]
+fn derived_column_collation_ignores_inputs_that_do_not_reach_the_result() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(v text COLLATE \"POSIX\")");
+    execute(&mut s, "INSERT INTO t VALUES ('a')");
+    for derived in [
+        "CASE 'a' COLLATE \"C\" WHEN 'a' THEN v ELSE v END",
+        "CASE WHEN 'a' COLLATE \"C\" = 'a' THEN v END",
+        "(ARRAY[v])[length('a' COLLATE \"C\")]",
+    ] {
+        let sql = format!("SELECT upper(q.x || t.v) FROM (SELECT {derived} AS x FROM t) q, t");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Text("AA".into())]], "{derived}");
+    }
+}

@@ -185,12 +185,8 @@ impl<'t> TxnKv<'t> {
         if key.starts_with(&SpaceId::CATALOG.prefix()) {
             self.txn.versions.use_command();
         }
-        let first = !self.txn.wrote;
         self.txn.wrote = true;
-        if first {
-            let id = self.txn.id;
-            self.txn.session.update_activity(|a| a.backend_xid = Some(id));
-        }
+        self.txn.request_xid();
     }
 }
 

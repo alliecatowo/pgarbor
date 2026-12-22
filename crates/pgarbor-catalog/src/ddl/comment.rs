@@ -44,8 +44,8 @@
 //!
 //! ## DROP OWNED BY roles [CASCADE]
 //! Drops every object owned by the roles (through `drop_objects` with the given behavior, so dependent
-//! objects follow the usual RESTRICT/CASCADE rules), then revokes every privilege granted to or
-//! by the roles (`acl::revoke_privileges` per object, cascade when `behavior == Cascade`) and
+//! objects follow the usual RESTRICT/CASCADE rules), then revokes every privilege granted to the
+//! roles (`acl::revoke_privileges` per object, always cascading) and
 //! removes memberships they hold/granted (not the roles themselves). Owned schemas ARE dropped (as PG
 //! does); the database itself is never dropped. Permission as REASSIGN.
 use crate::acl::{aclnewowner, revoke_privileges, AclObject, AclRequest, RoleGraph};
@@ -366,7 +366,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn drop_owned(&mut self, roles: &[Oid], behavior: DropBehavior) -> Result<()> {
         self.check_reassign_permission(roles, None)?;
-        let cascade = matches!(behavior, DropBehavior::Cascade);
 
         for oid in self.large_objects_owned_by(roles)? {
             self.unlink_large_object(oid)?;
@@ -433,7 +432,7 @@ impl<'a> CatalogTxn<'a> {
             };
             let items: Vec<AclItem> = original
                 .iter()
-                .filter(|i| roles.contains(&i.grantee) || roles.contains(&i.grantor))
+                .filter(|i| roles.contains(&i.grantee))
                 .cloned()
                 .collect();
             if items.is_empty() {
@@ -441,6 +440,10 @@ impl<'a> CatalogTxn<'a> {
             }
             let mut working: Option<Acl> = Some(original.clone());
             for item in items {
+                // The cascade from an earlier entry may have taken this one (two dropped roles).
+                if !working.iter().flatten().any(|a| a.grantee == item.grantee && a.grantor == item.grantor) {
+                    continue;
+                }
                 // Each entry is revoked as its grantor (PG RemoveRoleFromObjectACL). PG removes these
                 // entries silently, so the revoke's warnings are not raised here.
                 let change = revoke_privileges(&AclRequest {
@@ -454,7 +457,8 @@ impl<'a> CatalogTxn<'a> {
                     privileges: item.privileges,
                     grantees: std::slice::from_ref(&item.grantee),
                     grant_option: false,
-                    cascade,
+                    // Also under RESTRICT (PG `RemoveRoleFromObjectACL`).
+                    cascade: true,
                 })?;
                 working = change.acl;
             }

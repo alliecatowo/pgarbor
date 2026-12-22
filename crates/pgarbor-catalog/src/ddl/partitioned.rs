@@ -269,40 +269,6 @@ impl<'a> CatalogTxn<'a> {
                 _ => {}
             }
         }
-        // Every inheritable CHECK and NOT NULL constraint of the parent must exist on the child.
-        let mut merged: Vec<Oid> = Vec::new();
-        let mut parent_cons: Vec<Constraint> = self
-            .data()
-            .constraints
-            .values()
-            .filter(|c| c.table == parent && !c.no_inherit)
-            .filter(|c| matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull))
-            .cloned()
-            .collect();
-        parent_cons.sort_by(|a, b| a.name.cmp(&b.name));
-        for p in parent_cons {
-            let found = if p.kind == ConstraintKind::Check {
-                let Some(c) = self.data().constraints.values().find(|c| c.table == child && c.name == p.name) else {
-                    return Err(mismatch(format!("child table is missing constraint \"{}\"", p.name)));
-                };
-                if c.kind != ConstraintKind::Check || c.check.as_ref().map(|e| &e.sql) != p.check.as_ref().map(|e| &e.sql) {
-                    return Err(mismatch(format!(
-                        "child table \"{}\" has different definition for check constraint \"{}\"",
-                        crel.name, p.name
-                    )));
-                }
-                Some(c.oid)
-            } else {
-                let name = p.columns.first().and_then(|a| prel.column(*a)).map(|c| c.name.as_str()).unwrap_or_default();
-                let attnum = crel.column_by_name(name).map(|c| c.attnum);
-                self.data()
-                    .constraints
-                    .values()
-                    .find(|c| c.table == child && c.kind == ConstraintKind::NotNull && c.columns.first().copied() == attnum)
-                    .map(|c| c.oid)
-            };
-            merged.extend(found);
-        }
         if let Some(t) = snap.triggers_of(child).find(|t| t.row && (t.old_table.is_some() || t.new_table.is_some())) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -312,25 +278,17 @@ impl<'a> CatalogTxn<'a> {
         }
         self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
         let text = of.bound.to_sql(&partition::key_types(&prel));
+        // PG `CreateInheritance`: the child's columns and constraints must match the parent's.
+        self.merge_into_existing(&crel, &prel, true)?;
         self.update_relation(child, |r| {
             for c in r.columns.iter_mut().filter(|c| !c.dropped) {
-                c.is_local = false;
-                c.inh_count = 1;
                 if let Some(p) = prel.column_by_name(&c.name) {
                     c.identity = p.identity;
                 }
             }
-            r.inherits = vec![parent];
             r.partition_of = Some((parent, text.clone()));
             Ok(())
         })?;
-        for con in merged {
-            self.update_constraint(con, |c| {
-                c.is_local = false;
-                c.inh_count = 1;
-                Ok(())
-            })?;
-        }
         self.clone_parent_indexes(parent, child, false)?;
         self.clone_row_triggers_to_partition(parent, child)?;
         self.clone_parent_foreign_keys(parent, child, false)?;
@@ -352,12 +310,20 @@ impl<'a> CatalogTxn<'a> {
             }
             below.sort_unstable();
             let n = below.iter().position(|t| *t == child).map_or(1, |i| i + 1);
-            let keys: Vec<(Oid, Oid, String)> = snap
-                .foreign_keys_referencing(table)
-                .into_iter()
-                .filter(|c| c.kind == ConstraintKind::ForeignKey && c.enforced && c.parent == 0 && c.table != child)
-                .map(|c| (c.table, c.oid, format!("{}_{n}", c.name)))
-                .collect();
+            let mut keys: Vec<(Oid, Oid, String)> = Vec::new();
+            for key in snap.foreign_keys_referencing(table) {
+                if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
+                    continue;
+                }
+                let name = format!("{}_{n}", key.name);
+                // The departing partition takes its derived copy of an ancestor's key with it, so
+                // its rows have to be checked apart from the rows that stay.
+                let derived = snap.constraints_of(child).into_iter().find(|c| c.parent == key.oid);
+                if let Some(derived) = derived {
+                    keys.push((child, derived.oid, name.clone()));
+                }
+                keys.push((key.table, key.oid, name));
+            }
             for (table, constraint, name) in keys {
                 let partition = child_name.to_string();
                 self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, partition, name });
@@ -433,7 +399,14 @@ impl<'a> CatalogTxn<'a> {
                         && f.delete_set_columns == fk.delete_set_columns
                 })
         };
-        let existing = if creating { None } else { self.data().constraints.values().find(|c| same(c)).cloned() };
+        // Below an adopted constraint the partitions already hold rows derived from it.
+        let linked =
+            self.data().constraints.values().find(|c| c.table == partition && c.parent == key.oid).cloned();
+        let existing = match linked {
+            Some(linked) => Some(linked),
+            None if creating => None,
+            None => self.data().constraints.values().find(|c| same(c)).cloned(),
+        };
         let oid = match existing {
             Some(old) => {
                 self.update_constraint(old.oid, |c| {

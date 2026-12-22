@@ -295,7 +295,7 @@ impl<'a> CatalogTxn<'a> {
     /// CREATE [OR REPLACE] FUNCTION/PROCEDURE (module docs). Returns the function OID.
     // CONTRACT
     pub fn create_function(&mut self, f: &Function, or_replace: bool) -> Result<Oid> {
-        self.check_creatable_namespace(f.namespace, &f.name)?;
+        self.check_creatable_object_namespace(f.namespace, &f.name)?;
         self.require_schema_create(f.namespace)?;
         let cur_user = self.current_user();
         match f.language {

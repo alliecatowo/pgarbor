@@ -279,7 +279,12 @@ pub(super) fn bind_partition_by(
                 let name = scope_name(scope, attnum)?;
                 hierarchy.column_collation(columns, name)
             };
-            let key = if collate.is_some() { inner } else { a };
+            // A COLLATE inside the parentheses belongs to the expression, whose collation it decides;
+            // one after them belongs to the key item, and the expression must derive its own.
+            let key = match a {
+                Expr::Collate { expr, .. } => expr,
+                _ => a,
+            };
             bind_partition_expr(b, key, i + 1, scope, &collation_of).map_err(|mut e| {
                 e.position = None;
                 e
@@ -353,13 +358,13 @@ fn bind_partition_expr(
         return Err(invalid("partition key expressions cannot contain system column references"));
     }
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
-    let stored_expr = stored::store_expr(b, &bound, table, &names)?;
     // A collated column is a column key carrying that collation (PG strips top-level CollateExprs).
     let (mut inner, mut collation) = (&bound, None);
     while let ExprKind::Collate(c) = &inner.kind {
         collation = collation.or(Some(c.collation));
         inner = &c.arg;
     }
+    let stored_expr = stored::store_expr(b, inner, table, &names)?;
     if let ExprKind::Column(c) = &inner.kind {
         if let Some(name) = names(c.attnum) {
             return Ok(PartitionKeyItemSpec { collation, ..PartitionKeyItemSpec::column(name) });
@@ -369,10 +374,10 @@ fn bind_partition_expr(
     if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
-    if matches!(bound.kind, ExprKind::Const(_)) {
+    if matches!(inner.kind, ExprKind::Const(_)) {
         return Err(invalid("cannot use constant expression as partition key"));
     }
-    let Some(expr_collation) = collation else {
+    if collation.is_none() {
         return Err(PgError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             format!(
@@ -381,7 +386,9 @@ fn bind_partition_expr(
             ),
         )
         .with_hint("Use the COLLATE clause to set the collation explicitly."));
-    };
+    }
+    // That of the stored expression: none where only the stripped COLLATE settled it.
+    let expr_collation = super::order::table_expr_collation(b, inner, collation_of)?.unwrap_or(0);
     Ok(PartitionKeyItemSpec {
         column: None,
         expr: Some(stored_expr),

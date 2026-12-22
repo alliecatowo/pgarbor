@@ -107,11 +107,13 @@ impl Txn {
     /// Id that stamps the rows written now: that of the innermost subtransaction, assigned on first
     /// use after its parents' (PG `GetCurrentTransactionId`).
     pub fn write_xid(&mut self) -> u64 {
-        self.versions.own.insert(self.id.0);
+        // The id that `txid_current()` reports, so a row's `xmin` and `xmax` compare equal to it.
+        let top = self.request_xid().0;
+        self.versions.own.insert(top);
         if self.current_subxact() == SubXactId::TOP {
-            return self.id.0;
+            return top;
         }
-        let mut xid = self.id.0;
+        let mut xid = top;
         for level in &self.savepoints {
             xid = *self.versions.sub_xids.entry(level.subxact.0).or_insert_with(|| self.engine.next_txn_id().0);
             self.versions.own.insert(xid);
@@ -200,9 +202,6 @@ impl Txn {
     /// This transaction locked the row version `v` (PG `heap_lock_tuple`).
     pub fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
         let xid = self.write_xid();
-        if !self.xid_assigned() {
-            self.request_xid();
-        }
         let key = self.storage_key(relid);
         let own = |x: u64| self.versions.own.contains(&x);
         self.engine.row_marks().lock_version(key, v.slot, v.xmax, xid, &own, mode);

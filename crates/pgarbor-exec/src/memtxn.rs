@@ -91,11 +91,12 @@ impl ExecTxn for MemTxn {
     fn txn_id(&self) -> u64 {
         3
     }
-    fn xid_assigned(&self) -> bool {
-        self.xid_requested
+    fn xid(&self) -> Option<u64> {
+        self.xid_requested.then(|| self.txn_id())
     }
-    fn request_xid(&mut self) {
+    fn request_xid(&mut self) -> u64 {
         self.xid_requested = true;
+        self.txn_id()
     }
     fn isolation(&self) -> IsolationLevel {
         IsolationLevel::ReadCommitted
@@ -150,6 +151,14 @@ impl ExecTxn for MemTxn {
         Ok(LatestRead::Locked { value, changed: false })
     }
     fn unlock_relation(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+
+    fn lock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+
+    fn unlock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
         Ok(())
     }
 

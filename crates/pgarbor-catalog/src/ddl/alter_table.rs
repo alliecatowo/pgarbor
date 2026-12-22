@@ -534,11 +534,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_column(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let before = self.env()?;
-        self.rename_column_entry(rel, old, new, rewriter)?;
-        self.rewrite_statement_texts(&before, old, rewriter)
-    }
-
-    fn rename_column_entry(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let class = snap.class(rel).ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
         if matches!(class, ClassRef::Index(_)) {
@@ -587,6 +582,7 @@ impl<'a> CatalogTxn<'a> {
         }
 
 
+        let before = self.env()?;
         let idx = (attnum - 1) as usize;
         let new_name = new.to_string();
         self.update_relation(rel, move |r| {
@@ -599,7 +595,6 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let addr = ObjectAddress::column(rel, attnum);
         let change = NameChange::Column { table: rel, attnum, old: old.to_string(), new: new.to_string() };
-        let force_view = matches!(relation.kind, RelKind::View | RelKind::MatView);
         let mut puts: Vec<CatalogObject> = Vec::new();
 
         // The table's own expressions are re-deparsed whether or not they recorded the column as a
@@ -614,10 +609,6 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            let view_edit = match &r.view {
-                Some(v) => rewrite_if(&v.query, force_view && r.oid == rel, &addr, &change, rewriter, &env)?,
-                None => None,
-            };
             let mut pk_edits: Vec<(usize, StoredExpr)> = Vec::new();
             if let Some(pk) = &r.partition_key {
                 for (i, e) in pk.exprs.iter().enumerate() {
@@ -626,26 +617,14 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            let mut policy_edits = r.policies.clone();
-            for p in &mut policy_edits {
-                for e in [&mut p.using, &mut p.with_check].into_iter().flatten() {
-                    if let Some(n) = rewrite_if(e, own, &addr, &change, rewriter, &env)? {
-                        *e = n;
-                    }
-                }
-            }
-            if def_edits.is_empty() && view_edit.is_none() && pk_edits.is_empty() && policy_edits == r.policies {
+            if def_edits.is_empty() && pk_edits.is_empty() {
                 continue;
             }
             let mut nr = r.clone();
-            nr.policies = policy_edits;
             for (i, n) in def_edits {
                 if let Some(d) = nr.columns[i].default.as_mut() {
                     d.expr = n;
                 }
-            }
-            if let (Some(n), Some(v)) = (view_edit, nr.view.as_mut()) {
-                v.query = n;
             }
             if let Some(pk) = nr.partition_key.as_mut() {
                 for (i, n) in pk_edits {
@@ -709,6 +688,11 @@ impl<'a> CatalogTxn<'a> {
         for o in puts {
             self.put(o)?;
         }
+        // A query over a view depends on the view as a whole.
+        let depends = |owner, on: &[ObjectAddress]| {
+            owner == rel || on.contains(&addr) || on.contains(&ObjectAddress::relation(rel))
+        };
+        self.rewrite_dependent_queries(&before, &depends, rewriter)?;
         self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&addr), &change, rewriter, &env)
     }
 

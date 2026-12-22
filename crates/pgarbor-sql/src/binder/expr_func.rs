@@ -849,7 +849,7 @@ fn has_args(f: &Function) -> bool {
 
 /// The plain positional expressions of a call (for the special forms that take a fixed argument
 /// list). Named arguments, `*`, DISTINCT and ORDER BY inside the call are syntax errors.
-fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Expr>> {
+fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<&Expr>> {
     let list = match &f.args {
         FunctionArguments::None => return Ok(Vec::new()),
         FunctionArguments::Subquery(_) => return Err(diag::syntax("syntax error", pos)),
@@ -858,10 +858,10 @@ fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Expr>> {
     if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || !f.within_group.is_empty() {
         return Err(diag::syntax("syntax error", pos));
     }
-    let mut out: Vec<Expr> = Vec::with_capacity(list.args.len());
+    let mut out: Vec<&Expr> = Vec::with_capacity(list.args.len());
     for a in &list.args {
         match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e.clone()),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e),
             _ => return Err(diag::syntax("syntax error", pos)),
         }
     }

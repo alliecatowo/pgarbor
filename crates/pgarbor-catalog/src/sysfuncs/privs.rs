@@ -392,11 +392,11 @@ impl Owned {
             mask.plain &= !acl::CATALOG_WRITE;
             mask.grant &= !acl::CATALOG_WRITE;
         }
-        let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
         // Schema `USAGE` is the only bit the data roles add outside relations.
-        if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && acl::data_role_uses_schemas(graph, user)? {
+        if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && graph.uses_every_schema(user) {
             return Ok(true);
         }
+        let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
         mask_any(graph, user, self.owner, &eff, mask)
     }
 }

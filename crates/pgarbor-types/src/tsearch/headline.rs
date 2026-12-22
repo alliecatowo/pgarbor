@@ -170,48 +170,68 @@ fn document<'a>(
         }
         out.push(word);
     }
-    // Which entry of `out` each lexeme group marks: every token its dictionary consumed.
-    let mut marks = Vec::new();
+    // Every token a dictionary consumed, including the unmapped ones in between, is marked with
+    // each lexeme. A token matching several operands is repeated once per operand.
+    let mut copies: Vec<(usize, Word)> = Vec::new();
     let mut index = 0;
     while index < mapped.len() {
         let (used, found) = analyzer.lexize_at(&mapped[index..]);
-        let consumed = &places[index..index + used];
+        let consumed = places[index]..=places[index + used - 1];
         index += used;
         let Some(lexemes) = found else { continue };
         position = position.saturating_add(1);
-        for &place in consumed {
+        for place in consumed {
+            let mut at = position;
+            let mut copied: Option<usize> = None;
             for lexeme in &lexemes {
+                if lexeme.add_position {
+                    at = at.saturating_add(1);
+                }
+                // As in PostgreSQL's `hlfinditem`, each lexeme moves the token's latest entry to
+                // its position, whether it matches an operand or not.
+                let word = match copied {
+                    Some(k) => &mut copies[k].1,
+                    None => &mut out[place],
+                };
+                word.position = at;
+                let word = word.clone();
+                let mut taken = word.item.is_some();
                 for (i, operand) in operands.iter().enumerate() {
                     let found = if operand.prefix {
                         lexeme.text.starts_with(&operand.word)
                     } else {
                         lexeme.text == operand.word
                     };
-                    if found {
-                        marks.push((place, i, position));
+                    if !found {
+                        continue;
+                    }
+                    if taken {
+                        copied = Some(copies.len());
+                        copies.push((place, Word { item: Some(i), repeated: true, ..word.clone() }));
+                    } else {
+                        taken = true;
+                        match copied {
+                            Some(k) => copies[k].1.item = Some(i),
+                            None => out[place].item = Some(i),
+                        }
                     }
                 }
             }
         }
-    }
-    // A token matching several operands is repeated once per operand, right after itself.
-    let mut marked: Vec<Word> = Vec::with_capacity(out.len() + marks.len());
-    let mut marks = marks.into_iter().peekable();
-    for (place, mut word) in out.into_iter().enumerate() {
-        let mut copies = Vec::new();
-        while let Some((_, i, at)) = marks.next_if(|m| m.0 == place) {
-            if word.item.is_some() {
-                let mut copy = word.clone();
-                copy.item = Some(i);
-                copy.repeated = true;
-                copies.push(copy);
-            } else {
-                word.item = Some(i);
-                word.position = at;
+        for lexeme in &lexemes {
+            if lexeme.add_position {
+                position = position.saturating_add(1);
             }
         }
+    }
+    // Each copy follows its own token.
+    let mut marked: Vec<Word> = Vec::with_capacity(out.len() + copies.len());
+    let mut copies = copies.into_iter().peekable();
+    for (place, word) in out.into_iter().enumerate() {
         marked.push(word);
-        marked.append(&mut copies);
+        while let Some((_, copy)) = copies.next_if(|c| c.0 == place) {
+            marked.push(copy);
+        }
     }
     Ok(marked)
 }
@@ -230,6 +250,7 @@ impl Source for Span<'_, '_, '_> {
         }
         if let Some(out) = positions {
             out.extend(found.map(|w| w.position));
+            out.sort_unstable();
             out.dedup();
         }
         Tri::Yes

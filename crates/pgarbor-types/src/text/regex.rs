@@ -363,7 +363,12 @@ struct Parser {
     expanded: bool,
     nopen: usize,
     defined: Vec<bool>,
+    /// Groups the parser is inside of.
+    depth: usize,
 }
+
+/// PG 18.6 stops at this many nested groups, when its regex compiler has used `max_stack_depth`.
+const MAX_GROUPS: usize = 6530;
 
 impl Parser {
     fn peek(&self) -> Option<char> {
@@ -478,7 +483,12 @@ impl Parser {
         } else {
             0
         };
+        self.depth += 1;
+        if self.depth > MAX_GROUPS || pgarbor_common::stack::check().is_err() {
+            return Err(E_TOOBIG);
+        }
         let inner = self.parse_alt(true, look)?;
+        self.depth -= 1;
         if self.flavor == Flavor::Bre {
             if self.peek() == Some('\\') && self.peek_at(1) == Some(')') {
                 self.i += 2;
@@ -1112,6 +1122,8 @@ enum Inst {
     Mark(usize),
     EmptyCheck { slot: usize, exit: usize },
     Match,
+    /// A part that runs up to `end` (with its `LookEnd`), matched to the longest or shortest end.
+    Span { longest: bool, end: usize },
 }
 
 /// The match-length preference of a RE as PostgreSQL derives it (`Some(true)` is longest): that of
@@ -1215,6 +1227,34 @@ fn first_info(n: &Node) -> (Option<char>, bool) {
     }
 }
 
+/// The number of places where matching `n` has a choice (variable quantifiers and alternations),
+/// and whether any of those quantifiers has a greediness other than `greedy`.
+fn choices(n: &Node, greedy: bool) -> (usize, bool) {
+    let sum = |v: &[Node]| {
+        v.iter().map(|x| choices(x, greedy)).fold((0, false), |a, b| (a.0 + b.0, a.1 || b.1))
+    };
+    match n {
+        Node::Cat(v) => sum(v),
+        Node::Alt(v) => {
+            let (c, d) = sum(v);
+            (c + 1, d)
+        }
+        Node::Group(x, _) => choices(x, greedy),
+        // A nested `{m,m}` states its own preference.
+        Node::Shortest(x) => (choices(x, greedy).0, greedy),
+        Node::Longest(x) => (choices(x, greedy).0, !greedy),
+        Node::Repeat(x, min, max, g) => {
+            let (c, d) = choices(x, greedy);
+            if *max == Some(*min) {
+                (c * (*min).min(2) as usize, d)
+            } else {
+                (c + 1, d || *g != greedy)
+            }
+        }
+        _ => (0, false),
+    }
+}
+
 fn as_single(n: &Node) -> Option<Single> {
     match n {
         Node::Char(c) => Some(Single::Char(*c)),
@@ -1231,6 +1271,23 @@ struct Emitter {
 }
 
 impl Emitter {
+    /// Emit `x` so that it prefers the longest (or shortest) match as a whole. Its own quantifiers
+    /// and captures keep their preferences: when overriding them would not come to the same thing,
+    /// the matcher first fixes where `x` ends and then matches `x` up to there.
+    fn emit_preferring(&mut self, x: &Node, longest: bool) -> PResult<()> {
+        let (choices, disagrees) = choices(x, longest);
+        if !disagrees || choices < 2 {
+            return self.emit(x, Some(longest));
+        }
+        let idx = self.insts.len();
+        self.insts.push(Inst::Span { longest, end: 0 });
+        self.emit(x, None)?;
+        self.insts.push(Inst::LookEnd);
+        let end = self.insts.len();
+        self.insts[idx] = Inst::Span { longest, end };
+        Ok(())
+    }
+
     fn emit(&mut self, n: &Node, force: Option<bool>) -> PResult<()> {
         if self.insts.len() > MAX_INSTS {
             return Err(E_TOOBIG);
@@ -1272,8 +1329,8 @@ impl Emitter {
                 self.emit(x, force)?;
                 self.insts.push(Inst::Save(2 * k + 1));
             }
-            Node::Shortest(x) => self.emit(x, Some(false))?,
-            Node::Longest(x) => self.emit(x, Some(true))?,
+            Node::Shortest(x) => self.emit_preferring(x, false)?,
+            Node::Longest(x) => self.emit_preferring(x, true)?,
             Node::Assert(k) => self.insts.push(Inst::Assert(*k)),
             Node::Backref(k) => self.insts.push(Inst::Backref(*k)),
             Node::Look { ahead, neg, node } => {
@@ -1410,7 +1467,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
             }
         }
     }
-    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true] };
+    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0 };
     let node = p.parse_alt(false, false)?;
     if !p.eof() {
         // Only reachable through an unmatched close in BRE/ARE contexts already reported above.
@@ -1451,6 +1508,8 @@ enum Bt {
     Restore(usize, usize),
     RepG { pc: usize, lo: usize, hi: usize },
     RepL { pc: usize, pos: usize, count: u32 },
+    /// Try the next end of the `Span` at `pc`, which starts at `from`.
+    Span { pc: usize, from: usize, to: usize },
 }
 
 struct Vm<'a> {
@@ -1637,6 +1696,10 @@ impl<'a> Vm<'a> {
                         ok = false;
                     }
                 }
+                Inst::Span { longest, .. } => {
+                    stack.push(Bt::Span { pc, from: pos, to: if *longest { n } else { pos } });
+                    ok = false;
+                }
                 Inst::LookEnd => match sub {
                     Some(me) => {
                         if me.map_or(true, |m| m == pos) {
@@ -1672,6 +1735,30 @@ impl<'a> Vm<'a> {
             loop {
                 match stack.pop() {
                     None => return Ok(sub.is_none() && self.best.is_some()),
+                    Some(Bt::Span { pc: p, from, to }) => {
+                        let Inst::Span { longest, end } = prog.insts[p] else { continue };
+                        if longest && to > from {
+                            stack.push(Bt::Span { pc: p, from, to: to - 1 });
+                        } else if !longest && to < n {
+                            stack.push(Bt::Span { pc: p, from, to: to + 1 });
+                        }
+                        self.steps += 1;
+                        if self.steps > STEP_LIMIT {
+                            return Err(E_TOOBIG);
+                        }
+                        let before = self.slots.clone();
+                        if self.run(p + 1, from, Some(Some(to)))? {
+                            // Backtracking past here must undo the captures the body set.
+                            for (k, old) in before.into_iter().enumerate() {
+                                if self.slots[k] != old {
+                                    stack.push(Bt::Restore(k, old));
+                                }
+                            }
+                            pc = end;
+                            pos = to;
+                            continue 'outer;
+                        }
+                    }
                     Some(Bt::Branch(p, q)) => {
                         pc = p;
                         pos = q;
@@ -2408,6 +2495,23 @@ mod tests {
     }
     fn s(x: &str) -> Option<String> {
         Some(x.to_string())
+    }
+
+    #[test]
+    fn fixed_count_keeps_nested_preferences() {
+        let groups = |p: &str, text: &str| {
+            let m = find_at(&re(p), text, 0).unwrap().unwrap();
+            m.groups.iter().map(|g| g.map_or("NULL", |g| &text[g.0..g.1]).to_string()).collect::<Vec<_>>()
+        };
+        // PostgreSQL 18.6 answers.
+        assert_eq!(groups("^((a+?)(a+)){1,1}$", "aaa"), ["aaa", "a", "aa"]);
+        assert_eq!(groups("^((a+?)(a+)){1,1}?$", "aaa"), ["aaa", "a", "aa"]);
+        assert_eq!(groups("^((a+)(a+)){1,1}?$", "aaa"), ["aaa", "aa", "a"]);
+        assert_eq!(groups("((a+?)(a+?)){1,1}", "aaab"), ["aaa", "a", "aa"]);
+        assert_eq!(groups("((a+)(b+?)){1,1}?", "aaabbb"), ["aaab", "aaa", "b"]);
+        assert_eq!(groups("^((a+?)(a+)){1,1}(a*)$", "aaaa"), ["aaaa", "a", "aaa", ""]);
+        assert_eq!(groups("^((a+)(a+?)){1,1}?(a*)$", "aaaa"), ["aa", "a", "a", "aa"]);
+        assert_eq!(groups("^((a+?)(a+)){2,2}$", "aaaaa"), ["aa", "a", "a"]);
     }
 
     #[test]

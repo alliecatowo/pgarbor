@@ -432,8 +432,49 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// Views, policies, rules and SQL-standard routine bodies hold whole queries. After a relation or column
+    /// was renamed or moved, print again those that `affected` picks (given the relation or routine they
+    /// belong to and what they depend on). Their text still binds in `old`, the catalog before the change.
+    pub(super) fn rewrite_dependent_queries(
+        &mut self,
+        old: &crate::env::CatalogEnv,
+        affected: &dyn Fn(Oid, &[ObjectAddress]) -> bool,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let new = self.env()?;
+        let mut updated: Vec<CatalogObject> = Vec::new();
+        for r in self.data.relations.values().filter(|r| r.view.is_some() || !r.policies.is_empty() || !r.rules.is_empty()) {
+            let mut n = r.clone();
+            let policies = n.policies.iter_mut().flat_map(|p| [&mut p.using, &mut p.with_check]).flatten();
+            for e in n.view.iter_mut().map(|v| &mut v.query).chain(policies) {
+                if affected(r.oid, &e.depends_on) {
+                    *e = rewriter.rewrite_query(r.oid, e, old, &new)?;
+                }
+            }
+            for rule in n.rules.iter_mut().filter(|rule| affected(r.oid, &rule.depends_on)) {
+                *rule = rewriter.rewrite_rule(r.oid, rule, old, &new)?;
+            }
+            if n != *r {
+                updated.push(CatalogObject::Relation(n));
+            }
+        }
+        for f in self.data.functions.values() {
+            let Some(body) = f.sql_body.as_ref().filter(|body| affected(f.oid, &body.depends_on)) else { continue };
+            let sql_body = Some(rewriter.rewrite_routine_body(f, body, old, &new)?);
+            if sql_body != f.sql_body {
+                updated.push(CatalogObject::Function(Function { sql_body, ..f.clone() }));
+            }
+        }
+        for o in updated {
+            self.put(o)?;
+        }
+        Ok(())
+    }
+
     /// Re-deparse every stored expression that depends on one of `targets` (any sub-id) through
-    /// `rewriter`, against the catalog AFTER the change was applied.
+    /// `rewriter`, against the catalog AFTER the change was applied. Policies, rules and routine bodies are
+    /// printed again by [`CatalogTxn::rewrite_dependent_queries`] or [`CatalogTxn::rewrite_statement_texts`]
+    /// instead, and so are views after a relation was renamed or moved.
     pub(crate) fn rewrite_dependents(
         &mut self,
         targets: &[ObjectAddress],
@@ -441,6 +482,7 @@ impl<'a> CatalogTxn<'a> {
         rewriter: &dyn ExprRewriter,
     ) -> Result<()> {
         let env = self.env()?;
+        let views = !matches!(change, NameChange::Relation { .. } | NameChange::RelationSchema { .. });
         let hits = |e: &StoredExpr| {
             e.depends_on.iter().any(|d| targets.iter().any(|t| d.class == t.class && d.oid == t.oid))
         };
@@ -465,7 +507,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            if let Some(v) = &r.view {
+            if let Some(v) = r.view.as_ref().filter(|_| views) {
                 if let Some(ne) = rw(&v.query)? {
                     let target = nr.get_or_insert_with(|| r.clone());
                     if let Some(vv) = target.view.as_mut() {
@@ -481,14 +523,6 @@ impl<'a> CatalogTxn<'a> {
                             p.exprs[i] = ne;
                         }
                     }
-                }
-            }
-            for (i, p) in r.policies.iter().enumerate() {
-                if let Some(ne) = p.using.as_ref().map(&rw).transpose()?.flatten() {
-                    nr.get_or_insert_with(|| r.clone()).policies[i].using = Some(ne);
-                }
-                if let Some(ne) = p.with_check.as_ref().map(&rw).transpose()?.flatten() {
-                    nr.get_or_insert_with(|| r.clone()).policies[i].with_check = Some(ne);
                 }
             }
             if let Some(n) = nr {
@@ -1025,14 +1059,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_relation(&mut self, rel: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let before = self.env()?;
-        self.rename_relation_entry(rel, new_name, rewriter)?;
-        match before.snapshot().class_identity(rel) {
-            Some((_, old, _)) => self.rewrite_statement_texts(&before, old, rewriter),
-            None => Ok(()),
-        }
-    }
-
-    fn rename_relation_entry(&mut self, rel: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let (ns, old_name, kind) = match snap.class_identity(rel) {
             Some((n, s, k)) => (n, s.to_string(), k),
@@ -1090,6 +1116,15 @@ impl<'a> CatalogTxn<'a> {
             })?;
         }
 
+        let rowtype = self.snapshot()?.relation(rel).map_or(0, |r| r.rowtype);
+        let depends = |_, on: &[ObjectAddress]| {
+            on.iter().any(|d| match d.class {
+                ObjClass::Relation => d.oid == rel,
+                ObjClass::Type => rowtype != 0 && d.oid == rowtype,
+                _ => false,
+            })
+        };
+        self.rewrite_dependent_queries(&before, &depends, rewriter)?;
         let change = NameChange::Relation { oid: rel, old: old_name.clone(), new: new_name.to_string() };
         self.rewrite_dependents(&[ObjectAddress::relation(rel)], &change, rewriter)?;
         if kind.has_rowtype() {
@@ -1118,14 +1153,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_relation_schema(&mut self, rel: Oid, new_schema: Oid, rewriter: &dyn ExprRewriter) -> Result<()> {
         let before = self.env()?;
-        self.move_relation_entry(rel, new_schema, rewriter)?;
-        match before.snapshot().class_identity(rel) {
-            Some((_, name, _)) => self.rewrite_statement_texts(&before, name, rewriter),
-            None => Ok(()),
-        }
-    }
-
-    fn move_relation_entry(&mut self, rel: Oid, new_schema: Oid, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let (old_ns, name, kind) = match snap.class_identity(rel) {
             Some((n, s, k)) => (n, s.to_string(), k),
@@ -1267,6 +1294,15 @@ impl<'a> CatalogTxn<'a> {
         // Stored text that prints the schema qualifier (regclass literals, view queries).
         let mut moved: Vec<Oid> = vec![rel];
         moved.extend(seq_moves.iter().map(|(o, _)| *o));
+        let rowtype = self.snapshot()?.relation(rel).map_or(0, |r| r.rowtype);
+        let depends = |_, on: &[ObjectAddress]| {
+            on.iter().any(|d| match d.class {
+                ObjClass::Relation => moved.contains(&d.oid),
+                ObjClass::Type => rowtype != 0 && d.oid == rowtype,
+                _ => false,
+            })
+        };
+        self.rewrite_dependent_queries(&before, &depends, rewriter)?;
         for oid in moved {
             let change = NameChange::RelationSchema { oid, old_schema: old_ns, new_schema };
             self.rewrite_dependents(&[ObjectAddress::relation(oid)], &change, rewriter)?;

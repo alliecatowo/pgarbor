@@ -42,6 +42,7 @@ use pgarbor_core::types::IsolationLevel;
 use pgarbor_exec::context::{GucAccess, ParameterRights};
 use pgarbor_exec::ExecTxn;
 use pgarbor_sql::ir::{BoundStatement, DiscardKind, SetScope, SetStmt, SetValue};
+use pgarbor_sql::RawStatement;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::guc::GucScope;
@@ -669,7 +670,12 @@ impl Session {
 
     /// Dispatch a bound session-level statement; `Ok(None)` if `stmt` is not a session statement
     /// (it belongs to the executor).
-    pub(crate) fn exec_session_statement(&mut self, stmt: &BoundStatement) -> Result<Option<StatementResult>> {
+    /// `raw` is the parsed statement `stmt` was bound from.
+    pub(crate) fn exec_session_statement(
+        &mut self,
+        stmt: &BoundStatement,
+        raw: Option<&RawStatement>,
+    ) -> Result<Option<StatementResult>> {
         use BoundStatement as S;
         let r = match stmt {
             S::Set(s) => self.exec_set(s)?,
@@ -681,7 +687,7 @@ impl Session {
             S::Listen(c) => self.exec_listen(c)?,
             S::Unlisten(c) => self.exec_unlisten(c.as_deref())?,
             S::Notify { channel, payload } => self.exec_notify(channel, payload.as_deref())?,
-            S::Prepare(p) => self.exec_sql_prepare(p)?,
+            S::Prepare(p) => self.exec_sql_prepare(p, raw)?,
             S::Execute(e) => self.exec_sql_execute(e)?,
             S::Deallocate(n) => self.exec_sql_deallocate(n.as_deref())?,
             S::Transaction(t) => self.exec_transaction_stmt(t)?,

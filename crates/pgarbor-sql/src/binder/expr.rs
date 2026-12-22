@@ -26,7 +26,7 @@
 //! | all other variants (JSON access `->` shorthand variants, `Lambda`, `Struct`, `Map`, `Dictionary`, `MatchAgainst`, `OuterJoin`, `Prior`, `MemberOf`, `IsJson`, `IsNormalized`, ...) | 0A000 via `PgError::unimplemented("SQL-10", "<construct>")` naming the construct (or 42601 for non-PostgreSQL syntax such as `Prior`/`OuterJoin`/`MatchAgainst`/`Lambda`/`Struct`/`Map`/`Dictionary`) |
 //!
 //! ## Cross-cutting duties of `bind_expr`
-//! * `b.enter()` / `b.leave()` around recursion (54001).
+//! * `b.enter(bytes)` / `b.leave(bytes)` around recursion (54001).
 //! * Enforce `ExprCtx`: with `!ec.columns_ok`: DEFAULT expressions raise 42P10 `cannot use column reference in
 //!   DEFAULT expression` at the column (oracle); LIMIT/OFFSET/VALUES bind with an EMPTY namespace, so
 //!   `select 1 limit a` is the ordinary 42703 `column "a" does not exist` (oracle). Build the DEFAULT error
@@ -69,10 +69,35 @@ pub fn bind_expr(b: &mut Binder, mut e: &Expr, ec: ExprCtx) -> Result<BoundExpr>
     while let Expr::Nested(inner) = e {
         e = inner;
     }
-    b.enter()?;
+    let frame = frame_bytes(e);
+    b.enter(frame)?;
     let result = dispatch(b, e, ec);
-    b.leave();
+    b.leave(frame);
     result
+}
+
+/// Stack PG 18.6 uses for one level of this expression in the deepest of its passes, measured as
+/// `max_stack_depth` / the nesting it accepts.
+fn frame_bytes(e: &Expr) -> u32 {
+    match e {
+        // PG's grammar drops parentheses.
+        Expr::Nested(_) => 0,
+        Expr::UnaryOp { op: UnaryOperator::Not, .. } => 288,
+        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) | Expr::Collate { .. } => 224,
+        // A cast to the type the operand has leaves nothing behind.
+        Expr::Cast { expr, data_type, .. } => match &**expr {
+            Expr::Cast { data_type: inner, .. } if inner == data_type => 176,
+            _ => 512,
+        },
+        // These stop at the grammar's 10000 open symbols (`YYMAXDEPTH`) before the stack runs out.
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, .. } => 208,
+        Expr::Exists { .. } => 272,
+        Expr::InList { .. } => 304,
+        Expr::Between { .. } => 416,
+        Expr::Function(f) if f.name.0.len() == 1 && f.name.to_string().eq_ignore_ascii_case("row") => 416,
+        _ => 512,
+    }
 }
 
 /// Unquoted reserved keywords (PG `c_expr` cannot start with them): a bare one is a syntax error at
@@ -463,7 +488,12 @@ pub fn bind_cast(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     // `ARRAY[]::T[]`: the empty array takes the cast's type (see `expr_misc::cast_empty_array`).
-    if let Expr::Array(arr) = operand {
+    // Parentheses around the constructor change nothing.
+    let mut bare = operand;
+    while let Expr::Nested(inner) = bare {
+        bare = inner;
+    }
+    if let Expr::Array(arr) = bare {
         if arr.named && arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;

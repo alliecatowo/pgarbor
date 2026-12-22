@@ -5,6 +5,7 @@
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
 use super::alter_column::ColumnAttribute;
+use super::spec::ChildCheck;
 use super::inherit::{reads_whole_row, remap_expr};
 use super::spec::*;
 use crate::model::*;
@@ -465,7 +466,7 @@ impl<'a> CatalogTxn<'a> {
                 for oid in created {
                     let con = self.snapshot()?.constraint(oid).cloned();
                     if let Some(con) = con {
-                        self.add_check_below(&children, &con)?;
+                        self.add_check_below(&children, &con, &spec.child_checks)?;
                     }
                 }
                 Ok(())
@@ -544,18 +545,30 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    fn add_check_below(&mut self, children: &[Oid], con: &Constraint) -> Result<()> {
+    fn add_check_below(&mut self, children: &[Oid], con: &Constraint, rebound: &[ChildCheck]) -> Result<()> {
         let parent = self.rec_rel(con.table)?;
-        // PG parses the constraint again for each child, whose name is not the parent's.
-        if !children.is_empty() && con.check.as_ref().is_some_and(|e| reads_whole_row(e, con.table)) {
-            return Err(PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{}\" does not exist", parent.name)));
-        }
         for &child in children {
             let rel = self.rec_rel(child)?;
             let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
+            // PG parses the constraint again for each child, where the name of the parent's whole row may mean
+            // something else or nothing.
+            let (check, columns) = match rebound.iter().find(|(oid, _)| *oid == child) {
+                Some((_, bound)) => {
+                    let (expr, read) = bound.clone()?;
+                    let columns = read.iter().filter_map(|n| rel.column_by_name(n)).map(|c| c.attnum).collect();
+                    (Some(expr), columns)
+                }
+                None if con.check.as_ref().is_some_and(|e| reads_whole_row(e, con.table)) => {
+                    return Err(PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{}\" does not exist", parent.name)));
+                }
+                None => (
+                    con.check.as_ref().map(|e| remap_expr(e, con.table, child, &names)),
+                    con.columns.iter().filter_map(|a| names(*a)).collect(),
+                ),
+            };
             if let Some(old) = self.rec_constraint(child, &con.name)? {
                 let same = old.kind == ConstraintKind::Check
-                    && old.check.as_ref().map(|e| &e.sql) == con.check.as_ref().map(|e| &e.sql);
+                    && old.check.as_ref().map(|e| &e.sql) == check.as_ref().map(|e| &e.sql);
                 if !same {
                     return Err(crate::errors::constraint_already_exists(&con.name, &rel.name));
                 }
@@ -590,8 +603,8 @@ impl<'a> CatalogTxn<'a> {
             copy.oid = oid;
             copy.table = child;
             copy.namespace = rel.namespace;
-            copy.columns = con.columns.iter().filter_map(|a| names(*a)).collect();
-            copy.check = con.check.as_ref().map(|e| remap_expr(e, con.table, child, &names));
+            copy.columns = columns;
+            copy.check = check;
             copy.is_local = false;
             copy.inh_count = 1;
             self.put(CatalogObject::Constraint(copy.clone()))?;
@@ -600,7 +613,7 @@ impl<'a> CatalogTxn<'a> {
                 self.follow_up(FollowUp::ValidateCheck { table: child, constraint: oid });
             }
             let below = self.rec_children(child)?;
-            self.add_check_below(&below, &copy)?;
+            self.add_check_below(&below, &copy, rebound)?;
         }
         Ok(())
     }

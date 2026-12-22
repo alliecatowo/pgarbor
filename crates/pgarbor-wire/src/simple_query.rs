@@ -2,7 +2,7 @@
 //! `protocol.sgml` "Simple Query".
 //!
 //! [`handle`] runs one `Q` message:
-//! 1. `simple_query_streaming_checked` encodes result rows while the statement still belongs to
+//! 1. `simple_query_streaming_checked_output` encodes result rows while the statement still belongs to
 //!    its transaction. A row-encoding error rolls back the statement.
 //! 2. On successful statement completion, finish COPY and send the prepared rows and command tag.
 //!    On failure, do not emit CopyDone or CommandComplete.
@@ -33,7 +33,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
     let prepared = std::cell::RefCell::new(None);
-    let out = session.simple_query_streaming_checked(sql, |session, output| {
+    let out = session.simple_query_streaming_checked_output(sql, |session, output| {
         *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, output)?);
         Ok(())
     }, |session, statement| {

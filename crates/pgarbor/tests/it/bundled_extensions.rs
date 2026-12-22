@@ -87,6 +87,36 @@ fn citext_ignores_case_everywhere() {
 }
 
 #[test]
+fn citext_orders_by_the_collation() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    for sql in [
+        "CREATE EXTENSION citext",
+        "CREATE COLLATION de (provider = icu, locale = 'de-DE')",
+        "CREATE TABLE t(x citext COLLATE de)",
+        "INSERT INTO t VALUES ('z'), ('\u{e4}'), ('A'), ('b')",
+        "CREATE INDEX ON t(x)",
+        "CREATE TABLE u(x citext)",
+        "INSERT INTO u SELECT x FROM t",
+        "SET enable_seqscan = off",
+    ] {
+        execute(&mut s, sql);
+    }
+    let german = "A,\u{e4},b,z";
+    for (sql, wanted) in [
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM t", german),
+        ("SELECT string_agg(x::text, ',') FROM (SELECT x FROM t ORDER BY x) o", german),
+        ("SELECT string_agg(x::text, ',' ORDER BY x COLLATE de) FROM u", german),
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM u", "A,b,z,\u{e4}"),
+    ] {
+        assert_eq!(text(&mut s, sql), wanted, "{sql}");
+    }
+    // The index orders by the collation too, and still finds values that differ only in case.
+    execute(&mut s, "CREATE UNIQUE INDEX ON t(x)");
+    assert_eq!(failure(&mut s, "INSERT INTO t VALUES ('\u{c4}')").split(' ').next(), Some("23505"));
+}
+
+#[test]
 fn cube_and_earthdistance() {
     check(
         &[
@@ -152,6 +182,37 @@ fn cube_and_earthdistance() {
         &[
         ],
     );
+}
+
+#[test]
+fn cube_values_that_are_equal_but_spelled_differently_match() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION cube");
+    execute(&mut s, "CREATE TABLE a(c cube); INSERT INTO a VALUES ('(NaN)'), ('(2)')");
+    execute(&mut s, "CREATE TABLE b(c cube); INSERT INTO b VALUES ('(1)')");
+    // A NaN coordinate compares equal to every number, so no hash of the coordinates would do.
+    for (sql, wanted) in [
+        ("SELECT count(*)::text FROM a JOIN b USING (c)", "1"),
+        ("SELECT c::text FROM a WHERE c IN (SELECT c FROM b)", "(NaN)"),
+        ("SELECT count(*)::text FROM (SELECT c FROM a UNION ALL SELECT c FROM b) x GROUP BY c", "3"),
+        ("SELECT count(*)::text FROM (SELECT c FROM b UNION ALL SELECT '(NaN)' UNION SELECT c FROM b) x", "1"),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::text(wanted)]], "{sql}");
+    }
+}
+
+#[test]
+fn ltxtquery_reads_back_the_text_it_stores() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    // 1003 terms are stored with 1001 nested parentheses, as PostgreSQL prints them.
+    for terms in [1003, 8000] {
+        let query = format!("(repeat('a|', {}) || 'a')::ltxtquery", terms - 1);
+        assert_eq!(text(&mut s, &format!("SELECT ('a'::ltree @ {query})::text")), "true", "{terms}");
+        assert_eq!(text(&mut s, &format!("SELECT ({query}::text::ltxtquery::text = {query}::text)::text")), "true", "{terms}");
+    }
 }
 
 #[test]
@@ -418,4 +479,63 @@ fn unimplemented_extension_functions_say_so() {
     execute(&mut s, "CREATE EXTENSION xml2");
     let call = "SELECT xslt_process('<a/>', '<b/>')";
     assert!(failure(&mut s, call).starts_with("0A000 "));
+}
+
+/// An extension's SQL script creates in the target schema, `pg_catalog` included.
+#[test]
+fn extension_scripts_create_in_pg_catalog() {
+    check(
+        &[
+            "CREATE EXTENSION cube",
+            "CREATE EXTENSION earthdistance SCHEMA pg_catalog",
+            "CREATE EXTENSION xml2 SCHEMA pg_catalog",
+        ],
+        &[
+            (
+                "SELECT string_agg(DISTINCT pronamespace::regnamespace::text, ',') FROM pg_proc WHERE proname IN ('earth', 'll_to_earth', 'xpath_list')",
+                "pg_catalog",
+            ),
+            (
+                "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'earth'",
+                "pg_catalog",
+            ),
+            ("SELECT round(latitude(ll_to_earth(10, 20)))::text", "10"),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn no_extension_update_path_leads_backwards() {
+    check(
+        &["CREATE EXTENSION pg_trgm"],
+        &[],
+        &[(
+            "ALTER EXTENSION pg_trgm UPDATE TO '1.3'",
+            r#"22023 extension "pg_trgm" has no update path from version "1.6" to version "1.3""#,
+        )],
+    );
+}
+
+#[test]
+fn no_btree_index_on_values_holding_a_cube() {
+    check(
+        &[
+            "CREATE EXTENSION cube",
+            "CREATE TYPE one AS (c cube)",
+            "CREATE TYPE cubes AS RANGE (subtype = cube)",
+            "CREATE TABLE held (a cube[], r one, g cubes)",
+            "INSERT INTO held VALUES (array['(1)'::cube], row('(1)'), cubes('(1)', '(1)', '[]'))",
+            "INSERT INTO held VALUES (array['(-1)'::cube], row('(-1)'), cubes('(-1)', '(-1)', '[]'))",
+        ],
+        &[
+            ("SELECT string_agg(a::text, ' ' ORDER BY a) FROM held", "{(-1)} {(1)}"),
+            ("SELECT a::text FROM held WHERE a > array['(0)'::cube]", "{(1)}"),
+        ],
+        &[
+            ("CREATE INDEX ON held (a)", "0A000 btree index on type cube[] is not supported by PGArbor yet"),
+            ("CREATE INDEX ON held (r)", "0A000 btree index on type one is not supported by PGArbor yet"),
+            ("CREATE INDEX ON held (g)", "0A000 btree index on type cubes is not supported by PGArbor yet"),
+        ],
+    );
 }

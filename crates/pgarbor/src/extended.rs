@@ -43,7 +43,7 @@
 //! `prepared statement "x" does not exist` / 34000 `portal "x" does not exist`.
 //! ## Execute
 //! `run_portal(portal, max_rows)`; unknown portal 34000 `portal "x" does not exist`.
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 
 use crate::portal::PortalState;
 use crate::prepared::PreparedStatement;
@@ -206,6 +206,10 @@ impl Session {
 
     /// Parse message.
     pub fn parse(&mut self, name: &str, query: &str, param_oids: &[Oid]) -> Result<()> {
+        stack::deep(|| self.parse_deep(name, query, param_oids))
+    }
+
+    fn parse_deep(&mut self, name: &str, query: &str, param_oids: &[Oid]) -> Result<()> {
         self.message(|s: &mut Session| {
             if !name.is_empty() && s.prepared.get(name).is_some() {
                 return Err(PgError::new(
@@ -228,32 +232,42 @@ impl Session {
         params: &[Option<Vec<u8>>],
         result_formats: &[FormatCode],
     ) -> Result<()> {
-        self.message(|s: &mut Session| s.bind_message(portal, statement, param_formats, params, result_formats))
+        stack::deep(|| {
+            self.message(|s: &mut Session| s.bind_message(portal, statement, param_formats, params, result_formats))
+        })
     }
 
     /// Describe statement.
     pub fn describe_statement(&mut self, name: &str) -> Result<StatementDescription> {
-        self.message(|s: &mut Session| {
-            let returns_rows = s.statement_ref(name)?.columns.is_some();
-            s.check_describe_allowed(returns_rows)?;
-            let ps = s.ensure_current(name)?;
-            let param_oids: Vec<Oid> = ps.param_types.iter().map(|t| t.oid).collect();
-            let columns: Option<Vec<ColumnInfo>> = ps.columns;
-            Ok(StatementDescription { param_oids, columns })
+        stack::deep(|| {
+            self.message(|s: &mut Session| {
+                let returns_rows = s.statement_ref(name)?.columns.is_some();
+                s.check_describe_allowed(returns_rows)?;
+                let ps = s.ensure_current(name)?;
+                let param_oids: Vec<Oid> = ps.param_types.iter().map(|t| t.oid).collect();
+                let columns: Option<Vec<ColumnInfo>> = ps.columns;
+                Ok(StatementDescription { param_oids, columns })
+            })
         })
     }
 
     /// Describe portal: `None` = NoData.
     pub fn describe_portal(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
-        self.message(|s: &mut Session| {
-            let columns = s.portals.get(name).ok_or_else(|| no_portal(name))?.columns.clone();
-            s.check_describe_allowed(columns.is_some())?;
-            Ok(columns)
+        stack::deep(|| {
+            self.message(|s: &mut Session| {
+                let columns = s.portals.get(name).ok_or_else(|| no_portal(name))?.columns.clone();
+                s.check_describe_allowed(columns.is_some())?;
+                Ok(columns)
+            })
         })
     }
 
     /// Execute message (`max_rows == 0` = no limit).
     pub fn execute(&mut self, portal: &str, max_rows: u32) -> Result<PortalOutput> {
+        stack::deep(|| self.execute_deep(portal, max_rows))
+    }
+
+    fn execute_deep(&mut self, portal: &str, max_rows: u32) -> Result<PortalOutput> {
         self.message(|s: &mut Session| {
             let bound = s.portals.get(portal).ok_or_else(|| no_portal(portal))?;
             // PG `exec_execute_message`: a failed block runs only the statements that leave it.
@@ -273,22 +287,30 @@ impl Session {
 
     /// Close statement (missing = Ok).
     pub fn close_statement(&mut self, name: &str) -> Result<()> {
-        self.message(|s: &mut Session| {
-            let _removed = s.prepared.remove(name);
-            Ok(())
+        stack::deep(|| {
+            self.message(|s: &mut Session| {
+                let _removed = s.prepared.remove(name);
+                Ok(())
+            })
         })
     }
 
     /// Close portal (missing = Ok).
     pub fn close_portal(&mut self, name: &str) -> Result<()> {
-        self.message(|s: &mut Session| {
-            let _removed = s.portals.remove(name);
-            Ok(())
+        stack::deep(|| {
+            self.message(|s: &mut Session| {
+                let _removed = s.portals.remove(name);
+                Ok(())
+            })
         })
     }
 
     /// Sync message.
     pub fn sync(&mut self) -> Result<TxnStatus> {
+        stack::deep(|| self.sync_deep())
+    }
+
+    fn sync_deep(&mut self) -> Result<TxnStatus> {
         self.end_implicit_block();
         // After an error the transaction was already aborted by `abort_after_error`; otherwise an
         // implicit transaction still `Started` is committed here (PG `finish_xact_command`).

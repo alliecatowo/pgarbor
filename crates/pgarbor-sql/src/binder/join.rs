@@ -140,6 +140,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
             lateral_only: false,
             lateral_ok: true,
             view: None,
+            using_alias: true,
         });
     }
     b.scope_mut()?.namespace.push(NsItem {
@@ -152,6 +153,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         lateral_only: false,
         lateral_ok: true,
         view: None,
+        using_alias: false,
     });
     Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals })))
 }
@@ -269,18 +271,12 @@ fn collect_leaves(item: &FromItem, out: &mut Vec<u32>) {
     }
 }
 
-/// Namespace indices that belong to one join input: its own output item (`own`) plus every
-/// namespace item of a range-table entry under the input (`leaves`).
+/// Namespace indices that belong to one join input. Items are appended as the FROM list is bound,
+/// so the input's whole subtree (its relations, the joins and `USING` aliases inside it) runs from
+/// the item of its first relation (one of `leaves`) to its own output item (`own`).
 fn side_indices(ns: &[NsItem], own: usize, leaves: &[u32]) -> Vec<usize> {
-    ns.iter()
-        .enumerate()
-        .filter(|(i, item)| {
-            // The `USING .. AS x` item of the join at `own` sits just before it.
-            let using_alias = *i + 1 == own && item.rt_index.is_none() && item.alias.is_some() && !item.cols_visible;
-            *i == own || using_alias || item.rt_index.is_some_and(|rt| leaves.contains(&rt))
-        })
-        .map(|(i, _)| i)
-        .collect()
+    let first = ns.iter().position(|item| item.rt_index.is_some_and(|rt| leaves.contains(&rt)));
+    (first.unwrap_or(own)..=own).collect()
 }
 
 fn set_lateral_state(b: &mut Binder, idxs: &[usize], lateral_only: bool, lateral_ok: bool) -> Result<()> {
@@ -339,31 +335,36 @@ fn bind_join_on(b: &mut Binder, cond: &Expr, inputs: &[usize]) -> Result<BoundEx
 }
 
 /// Mark the namespace items outside `inputs` as `lateral_only` and not `lateral_ok`, so a
-/// reference reports `invalid reference to FROM-clause entry`. Returns the old flags for restore.
-/// Hidden join items (`!cols_visible` and no range entry) are not touched.
-fn hide_outside_inputs(b: &mut Binder, inputs: &[usize]) -> Result<Vec<(usize, bool, bool)>> {
+/// reference reports `invalid reference to FROM-clause entry`; a `USING` alias, which has no range
+/// entry, is missing instead. Returns the old flags for restore. Items that supply no name are not
+/// touched.
+fn hide_outside_inputs(b: &mut Binder, inputs: &[usize]) -> Result<Vec<(usize, bool, bool, bool)>> {
     let ns = &mut b.scope_mut()?.namespace;
     let mut saved = Vec::new();
     for (i, item) in ns.iter_mut().enumerate() {
         if inputs.contains(&i) {
             continue;
         }
-        if item.rt_index.is_none() && !item.cols_visible {
+        if !item.rel_visible && !item.cols_visible {
             continue;
         }
-        saved.push((i, item.lateral_only, item.lateral_ok));
+        saved.push((i, item.lateral_only, item.lateral_ok, item.rel_visible));
+        if item.using_alias {
+            item.rel_visible = false;
+        }
         item.lateral_only = true;
         item.lateral_ok = false;
     }
     Ok(saved)
 }
 
-fn restore_lateral_flags(b: &mut Binder, saved: &[(usize, bool, bool)]) {
+fn restore_lateral_flags(b: &mut Binder, saved: &[(usize, bool, bool, bool)]) {
     if let Ok(scope) = b.scope_mut() {
-        for (i, only, ok) in saved {
+        for (i, only, ok, visible) in saved {
             if let Some(item) = scope.namespace.get_mut(*i) {
                 item.lateral_only = *only;
                 item.lateral_ok = *ok;
+                item.rel_visible = *visible;
             }
         }
     }
@@ -655,6 +656,7 @@ mod tests {
             lateral_only: false,
             lateral_ok: true,
             view: None,
+            using_alias: false,
         };
         // a (rt 1), b (rt 2), join(a, b) output (index 2), c (rt 3)
         let ns = vec![item(Some(1)), item(Some(2)), item(None), item(Some(3))];

@@ -718,6 +718,9 @@ impl<'a> CatalogTxn<'a> {
         if par.partition_of.is_some() {
             return Err(wrong("cannot inherit from a partition"));
         }
+        if par.persistence == Persistence::Temp && child.persistence != Persistence::Temp {
+            return Err(wrong(&format!("cannot inherit from temporary relation \"{}\"", par.name)));
+        }
         if child.inherits.contains(&parent) {
             return Err(PgError::new(
                 SqlState::DUPLICATE_TABLE,
@@ -746,8 +749,10 @@ impl<'a> CatalogTxn<'a> {
     pub(crate) fn merge_into_existing(&mut self, child: &Relation, par: &Relation, partition: bool) -> Result<()> {
         let (table, parent) = (child.oid, par.oid);
         let constraints: Vec<Constraint> = self.snapshot()?.constraints_of(table).into_iter().cloned().collect();
-        let parent_constraints: Vec<Constraint> =
+        let mut parent_constraints: Vec<Constraint> =
             self.snapshot()?.constraints_of(parent).into_iter().cloned().collect();
+        // PG reads them in name order, which decides the mismatch reported first.
+        parent_constraints.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut columns: Vec<i16> = Vec::new();
         for (pi, pc) in par.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {

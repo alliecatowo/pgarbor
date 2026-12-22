@@ -284,10 +284,7 @@ impl<'e> Printer<'e> {
     }
 
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
-        let names = attnums
-            .iter()
-            .map(|a| Ok(current_column(self.env, target.oid, *a, &target_column(target, *a)?)))
-            .collect::<Result<Vec<String>>>()?;
+        let names = attnums.iter().map(|a| target_column(self.env, target, *a)).collect::<Result<Vec<String>>>()?;
         self.push_col_list(&names)
     }
 
@@ -295,7 +292,7 @@ impl<'e> Printer<'e> {
     fn push_written_targets(&mut self, target: &TargetTable, entries: &[WrittenTarget], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut names = Vec::with_capacity(entries.len());
         for entry in entries {
-            let mut name = quote_identifier(&target_column(target, entry.attnum)?)?;
+            let mut name = quote_identifier(&target_column(self.env, target, entry.attnum)?)?;
             for step in &entry.path {
                 match step {
                     TargetStep::Field(field) => {
@@ -404,11 +401,7 @@ impl<'e> Printer<'e> {
     fn assignments(&mut self, target: &TargetTable, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut first = true;
         for a in list {
-            let names = a
-                .targets
-                .iter()
-                .map(|t| Ok(quote_identifier(&current_column(self.env, target.oid, t.attnum, &t.name))?))
-                .collect::<Result<Vec<String>>>()?;
+            let names = a.targets.iter().map(|t| Ok(quote_identifier(&target_column(self.env, target, t.attnum)?)?)).collect::<Result<Vec<String>>>()?;
             let single = std::slice::from_ref(&a.value);
             let values: &[BoundExpr] = match &a.value.kind {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
@@ -501,21 +494,13 @@ fn uncoerced_source(q: &BoundQuery, source_coercion: bool) -> &BoundQuery {
     q
 }
 
-fn target_column(target: &TargetTable, attnum: i16) -> Result<String> {
-    target
-        .columns
-        .iter()
-        .find(|c| c.attnum == attnum)
-        .map(|c| c.name.clone())
+fn target_column(env: &pgarbor_catalog::CatalogEnv, target: &TargetTable, attnum: i16) -> Result<String> {
+    // As it is named now, which can be after a rename (see [`current_name`]).
+    let now = env.snapshot().relation(target.oid).and_then(|r| r.columns.iter().find(|c| c.attnum == attnum));
+    now.map(|c| &c.name)
+        .or_else(|| target.columns.iter().find(|c| c.attnum == attnum).map(|c| &c.name))
+        .cloned()
         .ok_or_else(|| PgError::internal("target column is missing"))
-}
-
-/// The name column `attnum` of relation `oid` has in `env` (see [`current_name`]).
-fn current_column(env: &pgarbor_catalog::CatalogEnv, oid: Oid, attnum: i16, bound: &str) -> String {
-    env.snapshot()
-        .relation(oid)
-        .and_then(|r| r.columns.get(usize::try_from(attnum).ok()?.checked_sub(1)?))
-        .map_or_else(|| bound.to_string(), |c| c.name.clone())
 }
 
 // ---------------------------------------------------------------------------------------------

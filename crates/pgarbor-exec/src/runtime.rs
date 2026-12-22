@@ -209,8 +209,9 @@ pub struct Runtime {
     /// Incremented by every `with_outer`; buffering operators compare it to decide whether a cached
     /// input is still valid.
     pub epoch: u64,
-    /// Resolved function handles by `pg_proc` OID (filled lazily by the evaluator).
-    pub funcs: HashMap<Oid, FuncHandle>,
+    /// Resolved function handles (filled lazily by the evaluator), keyed by the role that passed the
+    /// EXECUTE check, then the `pg_proc` OID.
+    pub funcs: HashMap<(Oid, Oid), FuncHandle>,
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,

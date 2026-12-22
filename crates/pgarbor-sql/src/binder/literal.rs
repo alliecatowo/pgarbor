@@ -437,9 +437,16 @@ fn push_character(ch: char, encoding: i32, out: &mut Vec<u8>) {
 }
 
 fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
-    let bytes = body.as_bytes();
     // Bytes of the database encoding: `\x` and octal escapes may only form valid text together.
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    decode_escape_bytes(body, encoding, &mut out)?;
+    escaped_text(&out, encoding)
+}
+
+/// The bytes of one quoted fragment of an escape string, appended to `out`. A continued literal is
+/// checked as text only once all its fragments are decoded ([`escaped_text`]).
+pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) -> Result<()> {
+    let bytes = body.as_bytes();
     let mut pending: Option<u32> = None;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -518,7 +525,7 @@ fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
                         None => return Err(invalid_unicode_escape()),
                     };
                     i += 2 + ndig;
-                    push_e_codepoint(val, encoding, &mut out, &mut pending, near)?;
+                    push_e_codepoint(val, encoding, out, &mut pending, near)?;
                 }
                 _ => {
                     // Any other character stands for itself (`\\`, `\'`, `\"`, unknown escapes).
@@ -526,7 +533,7 @@ fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
                         Some(ch) => ch,
                         None => return Err(PgError::syntax("unterminated quoted string", None)),
                     };
-                    push_character(ch, encoding, &mut out);
+                    push_character(ch, encoding, out);
                     i += 1 + ch.len_utf8();
                 }
             }
@@ -541,14 +548,19 @@ fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
                 return Err(surrogate_error_near(&body[i..]));
             }
             let ch = body.get(i..).and_then(|s| s.chars().next()).unwrap_or(char::from(c));
-            push_character(ch, encoding, &mut out);
+            push_character(ch, encoding, out);
             i += ch.len_utf8();
         }
     }
     if pending.is_some() {
         return Err(PgError::syntax("invalid Unicode surrogate pair at end of input", None));
     }
-    server_text(encoding, &out).map(Cow::into_owned)
+    Ok(())
+}
+
+/// The string the decoded bytes of a whole literal spell.
+pub(crate) fn escaped_text(out: &[u8], encoding: i32) -> Result<String> {
+    server_text(encoding, out).map(Cow::into_owned)
 }
 
 // ---------------------------------------------------------------------------------------------

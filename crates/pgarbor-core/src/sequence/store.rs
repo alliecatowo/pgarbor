@@ -114,6 +114,7 @@ pub(crate) fn stage_merges(txn: &mut Txn, entries: &SeqEntries, merges: &[Sequen
         if let Some(next) = merge.resolve((current.last_value, current.is_called))? {
             txn.overlay.put_unlogged(&seq_key(key.relid), &next.encode()?)?;
             txn.wrote = true;
+            txn.request_xid();
             written += 1;
         }
     }

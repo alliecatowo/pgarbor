@@ -62,7 +62,7 @@ fn ids_and_slots_continue_after_a_restart() {
     assert_eq!((rowid, first.slot), (1, 1));
     let second = update(&mut t, rowid, &first);
     assert_eq!((second.slot, second.cid, second.xmax), (2, 1, 0));
-    let xid = t.id().0;
+    let xid = t.xid().unwrap().0;
     t.commit().unwrap();
     drop(s);
     e.close().unwrap();
@@ -71,7 +71,7 @@ fn ids_and_slots_continue_after_a_restart() {
     let e = Engine::open(Path::new(FILE), &options(&vfs)).unwrap();
     let s = session(&e);
     let mut t = begin(&e, &s);
-    assert!(t.id().0 > xid, "{} was used before the restart", t.id().0);
+    assert!(t.request_xid().0 > xid, "{} was used before the restart", t.request_xid().0);
     // Row 1 sits at slot 2, which only the stored counter tells.
     let (rowid, header) = insert(&mut t);
     assert_eq!((rowid, header.slot), (2, 3));
@@ -85,7 +85,7 @@ fn a_subtransaction_has_its_own_id_and_consumes_commands() {
     let (_, outer) = insert(&mut t);
     t.savepoint("s").unwrap();
     let (_, inner) = insert(&mut t);
-    assert_eq!(outer.xmin, t.id().0);
+    assert_eq!(outer.xmin, t.xid().unwrap().0);
     assert!(inner.xmin > outer.xmin);
     t.rollback_to_savepoint("s").unwrap();
     let (_, again) = insert(&mut t);
@@ -106,7 +106,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
 
     let mut t = begin(&e, &a);
     let reader = begin(&e, &b);
-    let xid = t.id().0;
+    let xid = t.request_xid().0;
     for v in &rows {
         assert_eq!(reader.version_state(T, v), (0, v.cid));
         let cid = t.next_command().unwrap();
@@ -118,7 +118,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
 
     // Committed: visible for the transaction that can still read the version, then gone.
     let mut t = begin(&e, &a);
-    let xid = t.id().0;
+    let xid = t.request_xid().0;
     let cid = t.next_command().unwrap();
     t.end_version(T, &rows[0], cid);
     t.kv("DELETE").delete(&row_key(T, 1)).unwrap();
@@ -141,7 +141,7 @@ fn a_version_written_and_ended_by_one_transaction_has_a_combo_command() {
     assert_eq!((v.cid, cid), (1, 2));
     t.end_version(T, &v, cid);
     // PG numbers the (1, 2) pair 0.
-    assert_eq!(t.version_state(T, &v), (t.id().0, 0));
+    assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, 0));
 }
 
 #[test]
@@ -153,11 +153,11 @@ fn an_update_keeps_the_lock_of_its_own_transaction() {
     t.commit().unwrap();
     let mut t = begin(&e, &s);
     t.lock_version(T, &v, LockMode::ForUpdate);
-    assert_eq!(t.version_state(T, &v), (t.id().0, v.cid));
+    assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, v.cid));
     let new = update(&mut t, rowid, &v);
-    assert_eq!(new.xmax, t.id().0);
+    assert_eq!(new.xmax, t.xid().unwrap().0);
     let newer = update(&mut t, rowid, &new);
-    assert_eq!(newer.xmax, t.id().0);
+    assert_eq!(newer.xmax, t.xid().unwrap().0);
 }
 
 #[test]

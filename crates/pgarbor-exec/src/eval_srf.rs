@@ -65,7 +65,7 @@ pub fn open_srf_desc(
             if f.strict && args.iter().any(Datum::is_null) {
                 return Ok(values_iter(Vec::new()));
             }
-            let _guard = crate::plfunc::DepthGuard::enter()?;
+            let _guard = crate::plfunc::DepthGuard::enter(crate::plfunc::SQL_FRAME)?;
             ex.cx.check_interrupts()?;
             return crate::plfunc::with_function_context(&mut *ex.cx, &f, |cx| {
                 let caller_view = cx.stmt.view.clone();

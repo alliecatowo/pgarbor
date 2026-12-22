@@ -178,8 +178,8 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
     }
 }
 
-/// TRUNCATE is about to give `tables` and their indexes new storage. A table without recorded sizes has
-/// nothing to forget, and does not take the catalog lock.
+/// TRUNCATE is about to give `tables` and their indexes new storage. A table with neither recorded
+/// sizes nor indexes has nothing to forget, and does not take the catalog lock.
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
@@ -190,7 +190,7 @@ pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()
             })?;
         }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
-        if !storage || snap.relation_stats(table).is_none() {
+        if !storage || (snap.relation_stats(table).is_none() && snap.indexes_of(table).is_empty()) {
             continue;
         }
         let empty: Vec<BuiltIndex> = snap

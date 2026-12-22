@@ -385,3 +385,80 @@ fn a_language_is_validated_by_its_validator_not_its_handler() {
     execute(&mut s, "SET check_function_bodies = off");
     execute(&mut s, "CREATE FUNCTION j() RETURNS int LANGUAGE l_sqlv AS 'BEGIN RETURN 1; END;'");
 }
+
+#[test]
+fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
+    let (_db, mut s) = setup();
+    for sql in [
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION step(st int[], x int) RETURNS int[] LANGUAGE sql AS 'SELECT st || nextval(''s''::regclass)::int'",
+        "CREATE FUNCTION fin(st int[], d bigint) RETURNS text LANGUAGE sql AS 'SELECT d::text || '' '' || st::text'",
+        "CREATE AGGREGATE agg(bigint ORDER BY int) (SFUNC = step, STYPE = int[], FINALFUNC = fin, INITCOND = '{}')",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT agg(nextval('s')) WITHIN GROUP (ORDER BY x) FROM generate_series(1,2) x"),
+        vec![vec![Datum::Text("3 {1,2}".into())]]
+    );
+    execute(&mut s, "CREATE SEQUENCE b");
+    let builtin = "SELECT percentile_disc(currval('b') / 2.0) WITHIN GROUP (ORDER BY x) FILTER (WHERE nextval('b') > 0) FROM generate_series(1,2) x";
+    assert_eq!(rows(&mut s, builtin), vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn drop_owned_cascades_table_grants_without_cascade() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    let mut run = |sql: &str| s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    for sql in [
+        "CREATE ROLE dox_o; CREATE ROLE dox_a; CREATE ROLE dox_b; CREATE ROLE dox_c; CREATE ROLE dox_k",
+        "CREATE TABLE dox_t (x int); ALTER TABLE dox_t OWNER TO dox_o",
+        "SET ROLE dox_o; GRANT SELECT ON dox_t TO dox_a WITH GRANT OPTION; GRANT SELECT ON dox_t TO dox_k",
+        "SET ROLE dox_a; GRANT SELECT ON dox_t TO dox_b WITH GRANT OPTION",
+        "SET ROLE dox_b; GRANT SELECT ON dox_t TO dox_c",
+        "RESET ROLE",
+        // Two links of the chain in one statement.
+        "DROP OWNED BY dox_a, dox_b",
+    ] {
+        run(sql);
+    }
+    let out = run("SELECT relacl::text FROM pg_class WHERE relname = 'dox_t'");
+    let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
+    assert_eq!(rows, &[[pgarbor_types::Datum::Text("{dox_o=arwdDxtm/dox_o,dox_k=r/dox_o}".into())]]);
+}
+
+#[test]
+fn a_user_operator_named_like_a_comparison_bounds_no_index_scan() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO t VALUES ('abc'), ('xyz')");
+    execute(&mut s, "CREATE INDEX ON t(a)");
+    execute(&mut s, "CREATE SCHEMA own");
+    execute(&mut s, "CREATE FUNCTION own.yes(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select true'");
+    execute(&mut s, "CREATE OPERATOR own.< (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "CREATE OPERATOR own.= (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "SET enable_seqscan = off");
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.<) 'b'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) 'abc'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) ANY (ARRAY['abc'])").len(), 2);
+}
+ #[test]
+ fn arbiter_predicate_need_only_imply_the_index_predicate() {
+     let db = Database::in_memory().expect("create");
+}
+
+#[test]
+fn explain_serialize_counts_rows_without_columns() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (query, volume) in [
+        ("SELECT FROM generate_series(1,1024)", "2kB"),
+        ("INSERT INTO t SELECT generate_series(1,1024)", "0kB"),
+    ] {
+        let sql = format!("EXPLAIN (ANALYZE, SERIALIZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {query}");
+        let plan = rows(&mut s, &sql);
+        let line = Datum::Text(format!("Serialization: output={volume}  format=text").into());
+        assert_eq!(plan.last(), Some(&vec![line]), "{query}: {plan:?}");
+    }
+}

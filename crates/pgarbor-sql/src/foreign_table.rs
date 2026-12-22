@@ -33,6 +33,33 @@ fn significant(toks: &[TokenWithSpan]) -> Vec<usize> {
     (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect()
 }
 
+/// The index in `sig` just after the possibly qualified name that starts at `sig[k]`.
+pub(crate) fn after_name(toks: &[TokenWithSpan], sig: &[usize], mut k: usize) -> usize {
+    while sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Period)) {
+        k += 2;
+    }
+    k + 1
+}
+
+/// `ALTER [FOREIGN] TABLE [IF EXISTS] [ONLY] name [*]`: the index in `sig` where the first action starts.
+pub(crate) fn first_alter_action(toks: &[TokenWithSpan], sig: &[usize]) -> usize {
+    let at = |k: usize| word(toks, sig, k);
+    let mut k = if at(1).as_deref() == Some("FOREIGN") { 3 } else { 2 };
+    if at(k).as_deref() == Some("IF") && at(k + 1).as_deref() == Some("EXISTS") {
+        k += 2;
+    }
+    if at(k).as_deref() == Some("ONLY") {
+        k += 1;
+    }
+    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    if matches!(token(k), Some(Token::LParen)) {
+        // ONLY ( name )
+        return after_name(toks, sig, k + 1) + 1;
+    }
+    let end = after_name(toks, sig, k);
+    if matches!(token(end), Some(Token::Mul)) { end + 1 } else { end }
+}
+
 /// `<verb> FOREIGN TABLE ...`: the tokens without FOREIGN. `None` for other statements.
 pub fn without_foreign(toks: &[TokenWithSpan], verb: &str) -> Option<Vec<TokenWithSpan>> {
     let sig = significant(toks);
@@ -54,12 +81,19 @@ pub fn extract(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWi
     // The parenthesized column list: the first group, unless it belongs to INHERITS or a partition bound.
     let mut list = None;
     let mut parent = false;
-    for k in 2..sig.len() {
+    // The table's name and that of a partitioned parent may read like clause keywords: they are passed over.
+    let if_not_exists = at(2).as_deref() == Some("IF") && at(3).as_deref() == Some("NOT") && at(4).as_deref() == Some("EXISTS");
+    let mut body = after_name(&toks, &sig, if if_not_exists { 5 } else { 2 });
+    if at(body).as_deref() == Some("PARTITION") && at(body + 1).as_deref() == Some("OF") {
+        parent = true;
+        body = after_name(&toks, &sig, body + 2);
+    }
+    for k in body..sig.len() {
         let tok = &toks[sig[k]];
         match &tok.token {
             Token::LParen => {
                 if depth == 0 && list.is_none() {
-                    let before = at(k - 1);
+                    let before = at(k - 1).filter(|_| k > body);
                     list = Some((k, matches!(before.as_deref(), Some("INHERITS" | "IN" | "WITH" | "FROM"))));
                 }
                 depth += 1;
@@ -67,11 +101,10 @@ pub fn extract(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWi
             Token::RParen => depth = depth.saturating_sub(1),
             Token::EOF => return Err(fail_at_token(tok, src)),
             Token::Word(_) if depth == 0 => match at(k).as_deref() {
-                Some("SERVER") if k > 3 => {
+                Some("SERVER") if k > body => {
                     server = Some(k);
                     break;
                 }
-                Some("PARTITION") if at(k + 1).as_deref() == Some("OF") => parent = true,
                 // Clauses of CREATE TABLE that the grammar does not have here.
                 Some("PARTITION" | "USING" | "TABLESPACE" | "ON" | "AS" | "WITHOUT") if list.is_some() || parent => {
                     return Err(fail_at_token(tok, src));

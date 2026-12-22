@@ -45,8 +45,9 @@
 //! * `VALUES (1, 'a'), (2, 'b')` bodies, `WITH x AS (...)` prefix (`WITH x AS (`...`)`), `WITH RECURSIVE`.
 //! * Column qualification: variables print as `t.a` when `varprefix` is on — i.e. when the query has
 //!   MORE than one range table entry OR it is nested inside another query (set-operation arm, sub-select);
-//!   a single-table top-level query prints bare names (`SELECT b,\n    count(*) AS c ...`). Use
-//!   `RangeColumns { qualify }` accordingly, maintaining the scope stack while recursing.
+//!   a single-table top-level query prints bare names (`SELECT b,\n    count(*) AS c ...`). A nested query
+//!   qualifies its references to that table too (`ScopeNamer::outer_column`): bare, they would name the
+//!   nested query's own columns when the text is bound again.
 //! * Relation names are schema-qualified unless visible in the search_path of the deparsing session
 //!   (`public.t` prints as `t` when `public` is in the path); aliases are printed when the alias differs from the relation name (`FROM t x`).
 //! * Output aliases: names that are not valid unquoted identifiers are quoted (`AS "coalesce"`).
@@ -184,54 +185,64 @@ struct ScopeNamer<'a> {
 }
 
 impl ScopeNamer<'_> {
-    /// Unqualified column name of a same-level reference (PG `get_variable` attname).
-    fn attname(&self, c: &ColumnRef) -> Option<String> {
-        if c.levels_up != 0 || c.attnum < 1 {
-            return None;
-        }
-        let cols = self.cols.get((c.rt_index as usize).checked_sub(1)?)?;
-        let name = cols.get(c.attnum as usize - 1)?;
-        if name.is_empty() {
-            None
-        } else {
-            Some(name.clone())
-        }
-    }
-}
-
-impl ColumnNamer for ScopeNamer<'_> {
-    fn column(&self, col: &ColumnRef) -> Option<String> {
-        if self.transparent {
-            return self.outer?.column(col);
-        }
-        if col.levels_up > 0 {
-            let up = ColumnRef {
-                levels_up: col.levels_up - 1,
-                ..*col
-            };
-            return self.outer?.column(&up);
+    /// PG `get_variable`. References to an enclosing level are qualified whether or not that level
+    /// qualifies its own.
+    fn reference(&self, col: &ColumnRef, qualify: bool) -> Option<String> {
+        if let Some(up) = self.outwards(col) {
+            return self.outer?.outer_column(&up);
         }
         if self.merge_action_rt != 0 && col.rt_index == self.merge_action_rt {
             return Some("MERGE_ACTION()".to_string());
         }
         let idx = (col.rt_index as usize).checked_sub(1)?;
-        if col.attnum <= 0 {
-            // PG `get_variable`: system columns by name, a whole-row reference as `alias.*`.
-            let alias = quote_identifier(self.names.get(idx)?).ok()?;
-            let sys = match col.attnum {
-                0 => return Some(format!("{alias}.*")),
-                n => super::system_column_name(n)?,
-            };
-            return Some(if self.qualify { format!("{alias}.{sys}") } else { sys.to_string() });
+        let alias = quote_identifier(self.names.get(idx)?).ok()?;
+        if col.attnum == 0 {
+            return Some(format!("{alias}.*"));
         }
-        let name = self.attname(col)?;
-        let quoted = quote_identifier(&name).ok()?;
-        if self.qualify {
-            let alias = quote_identifier(self.names.get(idx)?).ok()?;
-            Some(format!("{}.{}", alias, quoted))
-        } else {
-            Some(quoted)
+        let name = quote_identifier(&self.column_name(col)?).ok()?;
+        Some(if qualify { format!("{alias}.{name}") } else { name })
+    }
+
+    /// `col` as the enclosing level sees it, when it is not a column of this one.
+    fn outwards(&self, col: &ColumnRef) -> Option<ColumnRef> {
+        if self.transparent {
+            return Some(*col);
         }
+        (col.levels_up > 0).then(|| ColumnRef { levels_up: col.levels_up - 1, ..*col })
+    }
+}
+
+impl ColumnNamer for ScopeNamer<'_> {
+    fn column(&self, col: &ColumnRef) -> Option<String> {
+        self.reference(col, self.qualify)
+    }
+    fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        self.reference(col, true)
+    }
+    fn column_name(&self, col: &ColumnRef) -> Option<String> {
+        if let Some(up) = self.outwards(col) {
+            return self.outer?.column_name(&up);
+        }
+        let system = match col.attnum {
+            0 => return None,
+            -1 => "ctid",
+            -2 => "xmin",
+            -3 => "cmin",
+            -4 => "xmax",
+            -5 => "cmax",
+            -6 => "tableoid",
+            _ => {
+                let cols = self.cols.get((col.rt_index as usize).checked_sub(1)?)?;
+                let name = cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?;
+                return (!name.is_empty()).then(|| name.clone());
+            }
+        };
+        Some(system.to_string())
+    }
+    fn refnames(&self) -> Vec<String> {
+        let mut names = self.outer.map(|o| o.refnames()).unwrap_or_default();
+        names.extend(self.names.iter().cloned());
+        names
     }
     fn input_ref(&self, _index: u32) -> Option<String> {
         None
@@ -244,9 +255,25 @@ impl ColumnNamer for ScopeNamer<'_> {
     }
 }
 
+/// The name the relation `oid` has in `env`. A query bound before a rename and printed after it still
+/// carries the old one.
+fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n str) -> &'n str {
+    env.snapshot().relation(oid).map_or(bound, |r| r.name.as_str())
+}
+
+/// The refname of an entry: a relation's own name follows a rename, an alias stays.
+fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
+    match &entry.kind {
+        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
+            current_name(env, *oid, name).to_string()
+        }
+        _ => entry.alias.clone(),
+    }
+}
+
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
-fn make_names(rt: &[RangeEntry], name_of: impl Fn(&RangeEntry) -> String, enclosing: &[String]) -> Vec<String> {
+fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosing: &[String]) -> Vec<String> {
     let mut taken: HashMap<String, u32> = HashMap::new();
     for name in enclosing {
         taken.insert(name.clone(), 0);
@@ -262,7 +289,7 @@ fn make_names(rt: &[RangeEntry], name_of: impl Fn(&RangeEntry) -> String, enclos
             out.push("excluded".to_string());
             continue;
         }
-        let base = name_of(entry);
+        let base = alias(entry);
         let name = if taken.contains_key(&base) {
             let candidate = loop {
                 let counter = taken.entry(base.clone()).or_insert(0);
@@ -281,22 +308,6 @@ fn make_names(rt: &[RangeEntry], name_of: impl Fn(&RangeEntry) -> String, enclos
         out.push(name);
     }
     out
-}
-
-/// The name the relation `oid` has in `env`. A statement bound before a rename and printed after it
-/// (stored rule and routine texts) spells the new name, as ruleutils does by looking names up by OID.
-fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n str) -> &'n str {
-    env.snapshot().relation(oid).map_or(bound, |r| r.name.as_str())
-}
-
-/// The refname of an entry: a relation's own name follows a rename, an alias stays.
-fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
-    match &entry.kind {
-        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
-            current_name(env, *oid, name).to_string()
-        }
-        _ => entry.alias.clone(),
-    }
 }
 
 /// Column names of a range-table entry by attnum (dropped columns become empty strings).
@@ -669,6 +680,28 @@ impl<'e> Printer<'e> {
         self.sort_ref_expr(scope, &tle.expr)
     }
 
+    /// An ORDER BY or DISTINCT ON key. A bare name there means an output column first, so a column whose name
+    /// a different output column has is qualified (PG `get_variable` with `varInOrderBy`).
+    fn order_ref_text(
+        &self,
+        sel: &BoundSelect,
+        scope: &ScopeNamer<'_>,
+        idx: usize,
+        result_names: Option<&[String]>,
+    ) -> Result<String> {
+        if let Some(ExprKind::Column(c)) = sel.target_list.get(idx).map(|t| &t.expr.kind) {
+            let name = scope.column_name(c);
+            let taken = sel.target_list.iter().filter(|t| !t.junk).enumerate().any(|(i, t)| {
+                let output = result_names.and_then(|n| n.get(i)).unwrap_or(&t.name);
+                name.as_ref() == Some(output) && t.expr.kind != ExprKind::Column(*c)
+            });
+            if let (true, Some(text)) = (taken, scope.outer_column(c)) {
+                return Ok(text);
+            }
+        }
+        self.target_ref_text(sel, scope, idx)
+    }
+
     /// `get_query_def`: the text of one query block, starting at the current indent level. Restores the
     /// indent level on return (PG keeps it in a per-call context).
     fn query_def(
@@ -727,7 +760,7 @@ impl<'e> Printer<'e> {
         match &q.body {
             QueryBody::Select(sel) => {
                 self.basic_select(sel, scope, enc, result_names, col_names_visible)?;
-                self.tail_clauses(q, Some(sel), scope)
+                self.tail_clauses(q, Some(sel), scope, result_names)
             }
             QueryBody::Values(v) => {
                 if self.pretty {
@@ -735,11 +768,11 @@ impl<'e> Printer<'e> {
                     self.buf.push(' ');
                 }
                 self.values_rows(v, scope)?;
-                self.tail_clauses(q, None, scope)
+                self.tail_clauses(q, None, scope, None)
             }
             QueryBody::SetOp(s) => {
                 self.setop_body(s, scope, enc, result_names, col_names_visible)?;
-                self.tail_clauses(q, None, scope)
+                self.tail_clauses(q, None, scope, None)
             }
         }
     }
@@ -912,7 +945,7 @@ impl<'e> Printer<'e> {
                     if i > 0 {
                         self.buf.push_str(", ");
                     }
-                    let t = self.target_ref_text(sel, scope, *idx)?;
+                    let t = self.order_ref_text(sel, scope, *idx, result_names)?;
                     self.buf.push_str(&t);
                 }
                 self.buf.push(')');
@@ -966,7 +999,7 @@ impl<'e> Printer<'e> {
                 return Ok((self.toplevel_expr(scope, e)?, None));
             }
             if let Some(text) = scope.column(c) {
-                return Ok((text, scope.attname(c)));
+                return Ok((text, scope.column_name(c)));
             }
         }
         let non_var_attname = if col_names_visible {
@@ -1117,7 +1150,7 @@ impl<'e> Printer<'e> {
                     quote_identifier(&now)?
                 };
                 self.buf.push_str(&rel);
-                if refname != now {
+                if refname != current_name(self.env, *oid, name) {
                     self.push_alias(&refname)?;
                 }
                 if let Some(s) = sample {
@@ -1459,6 +1492,7 @@ impl<'e> Printer<'e> {
         q: &BoundQuery,
         sel: Option<&BoundSelect>,
         scope: &ScopeNamer<'_>,
+        result_names: Option<&[String]>,
     ) -> Result<()> {
         if !q.order_by.is_empty() {
             self.keyword(" ORDER BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
@@ -1467,7 +1501,7 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(", ");
                 }
                 let text = match sel {
-                    Some(s) => self.target_ref_text(s, scope, k.target_idx)?,
+                    Some(s) => self.order_ref_text(s, scope, k.target_idx, result_names)?,
                     None => (k.target_idx + 1).to_string(),
                 };
                 self.buf.push_str(&text);
@@ -1729,8 +1763,8 @@ pub fn deparse_rule_action(
     };
     let mut p = Printer::new(env, opts, true);
     match stmt {
-        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, true)?,
-        _ => p.statement(stmt, Some(&outer), &["old".to_string(), "new".to_string()])?,
+        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &outer.refnames(), true, None, true)?,
+        _ => p.statement(stmt, Some(&outer), &outer.refnames())?,
     }
     Ok(p.buf)
 }
@@ -1750,7 +1784,7 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
         }
         None => {
             let mut p = Printer::new(ctx.catalog, ctx.opts, false);
-            p.query_def(q, Some(ctx.namer), &[], true, None, true)?;
+            p.query_def(q, Some(ctx.namer), &ctx.namer.refnames(), true, None, true)?;
             Ok(p.buf)
         }
     }
@@ -2592,7 +2626,7 @@ mod tests {
                 ty: TypeId::INT4,
                 origin: None,
             }],
-            body: CteBody::Query(Box::new(cte_query)),
+            body: CteBody::Query(std::sync::Arc::new(cte_query)),
             search_cycle: None,
             recursive: false,
             materialized: None,

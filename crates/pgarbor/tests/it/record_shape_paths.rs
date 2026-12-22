@@ -98,3 +98,27 @@ fn whole_rows_group_by_every_supported_range_entry() {
         assert_eq!(rows(&mut s, &sql), want, "{sql}");
     }
 }
+
+#[test]
+fn a_rows_from_member_takes_a_column_definition_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let got = rows(&mut s, "SELECT * FROM ROWS FROM (json_to_record('{\"a\":1}') AS (a int), generate_series(2,2))");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+#[test]
+fn nested_composite_array_casts_are_multidimensional() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", Default::default()).expect("session");
+    s.simple_query("CREATE TYPE pair AS (a int)").expect("type");
+    for sql in [
+        "SELECT array_dims(ARRAY[[ROW(1)], [ROW(2)]]::pair[]) = '[1:2][1:1]'",
+        "SELECT array_dims(ARRAY[[[ROW(1)]], [[ROW(2)]]]::pair[]) = '[1:2][1:1][1:1]'",
+        "SELECT array_dims(ARRAY[ARRAY[ROW(1)]::pair[], '{(2)}']::pair[]) = '[1:2][1:1]'",
+    ] {
+        s.simple_query(&format!("DO $$ BEGIN ASSERT ({sql}), 'dimensions'; END $$")).expect(sql);
+    }
+    assert_eq!(sqlstate(&mut s, "SELECT ARRAY[[ROW(1)], [ROW(2), ROW(3)]]::pair[]"), "2202E");
+    assert_eq!(sqlstate(&mut s, "SELECT ARRAY[ARRAY[ROW(1)]::pair[], ROW(2)]::pair[]"), "42846");
+}

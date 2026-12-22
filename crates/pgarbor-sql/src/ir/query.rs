@@ -25,10 +25,11 @@
 //! PG references: `src/include/nodes/parsenodes.h` (`Query`, `RangeTblEntry`, `TargetEntry`,
 //! `SortGroupClause`, `WindowClause`, `CommonTableExpr`), `src/include/nodes/primnodes.h` (`FromExpr`,
 //! `JoinExpr`).
+use std::sync::Arc;
+
 use super::expr::{BoundExpr, OpRef, SortExpr};
 use pgarbor_common::Oid;
 use pgarbor_types::Datum;
-use std::sync::Arc;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_types::TypeId;
 
@@ -450,7 +451,8 @@ pub enum QueryBody {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum CteBody {
-    Query(Box<BoundQuery>),
+    /// Shared: every nested `WITH` scope the planner opens holds its CTEs.
+    Query(Arc<BoundQuery>),
     /// `WITH x AS (INSERT/UPDATE/DELETE ... RETURNING ...)`; always a `BoundStatement::Insert|Update|Delete`.
     Modify(Box<super::stmt::BoundStatement>),
 }

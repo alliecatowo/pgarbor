@@ -51,6 +51,9 @@ pub(super) fn column_name(f: &Function) -> Option<String> {
 /// Bind `e` as a value of type `target` for the construct `what`.
 fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
+    if arg.ty() == TypeId::of(target) {
+        return Ok(arg.expr);
+    }
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 

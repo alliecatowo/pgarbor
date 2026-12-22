@@ -160,9 +160,7 @@ impl Session {
         let session_user = self.session_user_oid;
         let database = self.database_oid;
 
-        // Step 3a: keep the current env when nothing it depends on changed. The search_path GUC
-        // lives in the GUC table (not in the env), so the path is re-resolved to detect a SET
-        // search_path; the resolution is a few catalog lookups.
+        // Step 3a: keep the current env when nothing it depends on changed.
         if let Some(old) = &self.env {
             if old.snapshot().ptr_eq(&snap)
                 && old.current_user() == user
@@ -171,14 +169,10 @@ impl Session {
                 && old.row_security() == row_security
                 && old.check_function_bodies() == check_bodies
                 && old.icu_validation_level() == icu_validation
+                && old.follows(&sp)
             {
-                let candidate = CatalogEnv::new(snap.clone(), &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?;
-                if candidate.search_path() == old.search_path()
-                    && candidate.creation_namespace().ok() == old.creation_namespace().ok()
-                {
-                    let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                    return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
-                }
+                let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
+                return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
             }
         }
 
@@ -269,7 +263,9 @@ impl Session {
         let queued = self.prepared.queued.take();
         let mut stored = Ok(());
         for prepare in &queued {
-            stored = stored.and(self.exec_sql_prepare(prepare).map(drop));
+            // A function's PREPARE left no parse tree behind: its text is read again to rebind it.
+            let raw = crate::prepared::parse_prepared_text(&prepare.text, self.lexing(), &mut Vec::new());
+            stored = stored.and(raw.and_then(|raw| self.exec_sql_prepare(prepare, raw.as_ref()).map(drop)));
         }
         let done = done.and_then(|out| stored.map(|()| out));
         // The statement may have changed the role, even if it then failed. It has run either way, so

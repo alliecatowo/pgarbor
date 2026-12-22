@@ -46,6 +46,7 @@
 //!   regclassout style). Quoting via `pgarbor_types::text::format::quote_identifier`.
 //!
 //! Errors are built with `crate::errors`.
+use crate::acl::RoleGraph;
 use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
@@ -82,16 +83,8 @@ impl CatalogEnv {
     // CONTRACT
     pub fn lookup_class(&self, schema: Option<&str>, name: &str) -> Result<Option<ClassRef>> {
         match schema {
-            Some(s) => match self.explicit_namespace(s) {
-                Some(ns) => {
-                    // PG `LookupExplicitNamespace`. Stored text was checked by whoever wrote it.
-                    if !self.binds_stored_text() {
-                        self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
-                    }
-                    Ok(self.class_in_ns(ns, name))
-                }
-                None => Ok(None),
-            },
+            Some(s) if self.explicit_namespace(s).is_none() => Ok(None),
+            Some(s) => Ok(self.class_in_ns(self.namespace_for_use(s)?, name)),
             None => {
                 if let Some(oid) = self.stored_class(name)? {
                     let ns = self.snapshot().class_identity(oid).map(|c| c.0);
@@ -167,6 +160,21 @@ impl CatalogEnv {
         Ok(ns)
     }
 
+    /// [`creation_namespace_for`](Self::creation_namespace_for) for a function, operator or domain,
+    /// which a superuser may also create in `pg_catalog`: only its relations are closed to them.
+    pub fn object_creation_namespace_for(&self, schema: Option<&str>, name: &str) -> Result<Oid> {
+        let ns = match schema {
+            Some(s) => self.explicit_namespace(s),
+            None => self.path().creation_namespace,
+        };
+        if ns == Some(builtin::PG_CATALOG_NAMESPACE)
+            && RoleGraph::build(self.snapshot(), self.database())?.is_superuser(self.current_user())
+        {
+            return Ok(builtin::PG_CATALOG_NAMESPACE);
+        }
+        self.creation_namespace_for(schema, name)
+    }
+
     /// Target schema and persistence of a new relation (PG `RangeVarAdjustRelationPersistence`):
     /// `TEMP` goes to the session's temporary namespace, and a relation created there is temporary.
     pub fn relation_creation_target(
@@ -203,10 +211,13 @@ impl CatalogEnv {
     }
 
     /// Schema named explicitly in a reference to an object inside it (PG `LookupExplicitNamespace`):
-    /// 3F000 when it does not exist, 42501 without USAGE on it.
+    /// 3F000 when it does not exist, 42501 without USAGE on it. A stored definition named its objects
+    /// when it was created and PG keeps their OIDs, so reading it again needs no USAGE.
     pub fn namespace_for_use(&self, name: &str) -> Result<Oid> {
         let ns = self.explicit_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))?;
-        self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
+        if !self.stored.active() {
+            self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
+        }
         Ok(ns)
     }
 
@@ -242,24 +253,16 @@ impl CatalogEnv {
     }
 
     fn check_schema_privilege(&self, ns: Oid, mode: u32) -> Result<()> {
-        let cur = self.current_user();
-        let snap = self.snapshot();
-        if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
-            return Ok(());
-        }
         if self.path().temp_namespace == Some(ns) {
             return match mode {
-                crate::model::acl_mode::CREATE => self.check_temp_create(cur, ns),
+                crate::model::acl_mode::CREATE => self.check_temp_create(self.current_user(), ns),
                 _ => Ok(()),
             };
         }
-        let Some(schema) = snap.namespace(ns) else {
+        let Some(schema) = self.snapshot().namespace(ns) else {
             return Ok(());
         };
-        let eff = crate::acl::effective_acl(crate::acl::AclObject::Schema, schema.owner, schema.acl.as_ref())?;
-        let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        let data_role = mode == crate::model::acl_mode::USAGE && crate::acl::data_role_uses_schemas(&graph, cur)?;
-        if data_role || crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
+        if crate::acl::SchemaRights::new(self.snapshot(), self.database(), self.current_user()).allow(schema, mode) {
             Ok(())
         } else {
             Err(crate::errors::permission_denied_for("schema", &schema.name))
@@ -289,7 +292,7 @@ impl CatalogEnv {
     pub fn lookup_type(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
         match schema {
             Some(s) => {
-                let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
+                let ns = self.namespace_for_use(s)?;
                 Ok(self.type_in_ns(ns, typname))
             }
             None => {
@@ -312,7 +315,7 @@ impl CatalogEnv {
         // (namespace, path_pos) pairs to search.
         let searched: Vec<(Oid, u32)> = match schema {
             Some(s) => {
-                let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
+                let ns = self.namespace_for_use(s)?;
                 vec![(ns, 0)]
             }
             None => self.path().routine_path().enumerate().map(|(i, ns)| (ns, i as u32)).collect(),
@@ -429,7 +432,7 @@ impl CatalogEnv {
         let find = |ns: Oid| -> Option<Oid> { self.collation_in_ns(ns, name) };
         match schema {
             Some(s) => {
-                let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
+                let ns = self.namespace_for_use(s)?;
                 find(ns).ok_or_else(|| crate::errors::collation_does_not_exist(&format!("{s}.{name}"), self.database_encoding()))
             }
             None => {
@@ -584,7 +587,8 @@ impl CatalogEnv {
     /// pg_type lookup in one schema (builtin types for pg_catalog / information_schema).
     fn type_in_ns(&self, ns: Oid, typname: &str) -> Option<Oid> {
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            return registry::type_by_name(typname).map(|t| t.oid);
+            let builtin = registry::type_by_name(typname).map(|t| t.oid);
+            return builtin.or_else(|| self.snapshot().user_type_in_namespace(ns, typname));
         }
         if ns == builtin::INFORMATION_SCHEMA_NAMESPACE {
             // The schema also accepts user types, next to its built-in domains.

@@ -331,7 +331,9 @@ impl<'a> Session<'a> {
                 continue;
             };
             let acl = acl::effective_acl(AclObject::Schema, ns.owner, ns.acl.as_ref())?;
-            let visible = self.has_role_usage(ns.owner)? || self.any_privilege(ns.owner, &acl, SCHEMA_ANY)?;
+            let visible = self.has_role_usage(ns.owner)?
+                || self.any_privilege(ns.owner, &acl, SCHEMA_ANY)?
+                || self.graph.uses_every_schema(self.user);
             if !visible {
                 continue;
             }

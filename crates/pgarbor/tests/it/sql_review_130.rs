@@ -490,6 +490,19 @@ fn legacy_strings_decode_backslashes_in_plain_literals() {
 }
 
 #[test]
+fn legacy_strings_check_a_continued_literal_as_a_whole() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    execute(&mut s, "SET escape_string_warning = off");
+    let got = rows(&mut s, "SELECT '\\303'\n'\\251', 'a\\303'\n'\\251' -- c\n'b', N'\\303'\n'\\251'");
+    assert_eq!(got, [[Datum::text("é"), Datum::text("aéb"), Datum::text("é")]]);
+    for sql in ["SELECT '\\303' ''", "SELECT '\\303'\n'x'"] {
+        assert_eq!(s.simple_query(sql).unwrap_err().sqlstate.code(), "22021", "{sql}");
+    }
+}
+
+#[test]
 fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
@@ -635,6 +648,28 @@ fn role_settings_forms_are_stored_per_database() {
 }
 
 #[test]
+fn role_reset_validates_the_name_only_when_the_targeted_settings_row_exists() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    let resets = |role: &str| format!("ALTER ROLE {role} RESET nonexistent_parameter");
+    execute(&mut s, "ALTER ROLE r SET work_mem = '1MB'");
+    for role in ["r IN DATABASE postgres", "ALL", "ALL IN DATABASE postgres"] {
+        execute(&mut s, &resets(role));
+    }
+    for (stored, target) in [
+        ("r", "r"),
+        ("r IN DATABASE postgres", "r IN DATABASE postgres"),
+        ("ALL", "ALL"),
+        ("ALL IN DATABASE postgres", "ALL IN DATABASE postgres"),
+    ] {
+        execute(&mut s, &format!("ALTER ROLE {stored} SET work_mem = '1MB'"));
+        let error = s.simple_query(&resets(target)).expect_err(target);
+        assert_eq!(error.sqlstate.code(), "42704", "{target}");
+    }
+}
+
+#[test]
 fn a_failed_concurrent_build_leaves_an_invalid_index() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
@@ -712,4 +747,17 @@ fn returned_rows_are_checked_against_declared_types() {
          $$ DECLARE r record; BEGIN SELECT 'x'::varchar AS a, 1 AS b INTO r; RETURN r; END $$",
     );
     fails(&mut s, "SELECT g()", "42804", "returned record type does not match expected record type");
+}
+
+#[test]
+fn prepare_keeps_the_lexing_of_its_query_string() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a text)");
+    execute(&mut s, r"SET standard_conforming_strings = off; PREPARE q AS SELECT 'x\' FROM t");
+    execute(&mut s, "INSERT INTO t VALUES ('row')");
+    assert_eq!(rows(&mut s, "EXECUTE q"), [[Datum::text(r"x\")]]);
+    // A rebind after DDL reads the same parse tree.
+    execute(&mut s, "ALTER TABLE t ADD b int");
+    assert_eq!(rows(&mut s, "EXECUTE q"), [[Datum::text(r"x\")]]);
 }

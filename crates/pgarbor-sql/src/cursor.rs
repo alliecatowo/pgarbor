@@ -1,6 +1,7 @@
 //! Simple Query grammar for session-owned cursors (amendment 0031).
 use super::*;
 
+#[derive(Debug)]
 pub enum SimpleStatement {
     Ordinary(RawStatement),
     /// `scroll` is `None` when neither option was given: the plan then decides.
@@ -9,7 +10,7 @@ pub enum SimpleStatement {
     Close(Option<String>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Direction {
     Scan(i64),
     Absolute(i64),

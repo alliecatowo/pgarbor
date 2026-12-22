@@ -48,6 +48,7 @@ pub mod simplify;
 pub mod sort_limit;
 pub mod subplan;
 mod tid;
+mod unscanned;
 pub mod window;
 
 pub use context::{PlanContext, PlanOptions};

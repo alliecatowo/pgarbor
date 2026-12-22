@@ -64,6 +64,7 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
+use crate::contrib::Order;
 use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use crate::text::encoding::{server_bytes, server_text};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -453,6 +454,26 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
     }
 }
 
+/// Whether the keys of type `oid` sort as its values do, so an index can be searched by key range. Keys of
+/// a type that can be encoded but has no such order (a cube, or an array, composite or range holding one)
+/// only tell equal values apart.
+pub fn keys_sort(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order.has_sort_key();
+    }
+    match env.type_info(base) {
+        Some(info) if info.is_array() => keys_sort(env, info.elem),
+        Some(info) if info.is_composite() => env
+            .composite_fields(base)
+            .is_none_or(|fields| fields.iter().filter(|f| !f.dropped).all(|f| keys_sort(env, f.type_id.oid))),
+        Some(info) if info.is_range() || info.is_multirange() => {
+            crate::range::range_subtype_of(env, base).is_none_or(|subtype| keys_sort(env, subtype))
+        }
+        _ => true,
+    }
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(
     env: &dyn TypeEnv,
@@ -630,7 +651,14 @@ fn encode_body(
             } else if let Some(order) = env.type_order(base) {
                 match d {
                     Datum::Text(value) => {
-                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(env.database_text().ctype, value)?), declared_elems, out)?;
+                        let key = order.key(env.database_text().ctype, value)?;
+                        // citext sorts by the collation; its own bytes then tell unequal values apart.
+                        if order == Order::Citext {
+                            if let TextOrder::Icu(c) = env.text_order() {
+                                put_bytes(out, &c.sort_key(&String::from_utf8_lossy(&key)));
+                            }
+                        }
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(key), declared_elems, out)?;
                     }
                     _ => return Err(type_mismatch("text", d)),
                 }

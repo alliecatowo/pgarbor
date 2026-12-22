@@ -484,6 +484,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmts(&mut self) -> PResult<Vec<PlStmt>> {
+        pgarbor_common::stack::check().map_err(|e| perr(e, None))?;
         let mut out = Vec::new();
         loop {
             match self.peek() {

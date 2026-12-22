@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{With, 
+use sqlparser::ast::{With,
     BinaryOperator, Cte, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -13,7 +13,7 @@ use sqlparser::parser::Parser;
 
 use super::context::Binder;
 use crate::ir::{CycleClause, SearchClause, SearchCycle};
-use crate::parser::CTE_SEARCH_CYCLE_MARKER;
+use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER};
 
 struct Search {
     position: u32,
@@ -130,23 +130,23 @@ impl Clauses {
         let mut out = Clauses { search: None, cycle: None };
         for record in marked.split('\x1e').filter(|r| !r.is_empty()) {
             let fields: Vec<&str> = record.split('\x1f').collect();
-            let owned = |from: usize| fields.iter().skip(from).map(|s| s.to_string()).collect::<Vec<_>>();
+            let owned = |from: usize| fields.iter().skip(from).map(|s| unescape_marker_field(s)).collect::<Vec<_>>();
             match fields.as_slice() {
                 ["S", position, order, sequence, ..] => {
                     out.search = Some(Search {
                         position: position.parse().map_err(|_| malformed())?,
                         breadth: *order == "B",
-                        sequence: sequence.to_string(),
+                        sequence: unescape_marker_field(sequence),
                         columns: owned(4),
                     });
                 }
                 ["C", position, mark, path, to, default, ..] => {
                     out.cycle = Some(Cycle {
                         position: position.parse().map_err(|_| malformed())?,
-                        mark: mark.to_string(),
-                        path: path.to_string(),
-                        to: to.to_string(),
-                        default: default.to_string(),
+                        mark: unescape_marker_field(mark),
+                        path: unescape_marker_field(path),
+                        to: unescape_marker_field(to),
+                        default: unescape_marker_field(default),
                         columns: owned(6),
                     });
                 }
@@ -275,6 +275,22 @@ impl Clauses {
         }
         select.projection = projection;
 
+        // The wrapper of the recursive term passes the item's columns on by reference, which a name
+        // declared twice cannot be, so such a column goes by its position inside it. A column the
+        // clauses name keeps its name, and stays ambiguous.
+        let named = |c: &String| {
+            self.search.as_ref().is_some_and(|s| s.columns.contains(c))
+                || self.cycle.as_ref().is_some_and(|y| y.columns.contains(c))
+        };
+        let passed: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let repeated = columns.iter().filter(|other| *other == c).count() > 1;
+                if repeated && !named(c) { format!("*column {i}*") } else { c.clone() }
+            })
+            .collect();
+
         let w = |c: &String| format!("\"*w*\".{}", quote(c));
         let row = |names: &[String]| format!("ROW({})", names.iter().map(w).collect::<Vec<_>>().join(", "));
         let mut left_items = vec!["\"*w*\".*".to_string()];
@@ -282,7 +298,7 @@ impl Clauses {
         // Previous values, passed out of the self reference under hidden names.
         let mut hidden: Vec<String> = Vec::new();
         let mut previous: Vec<String> = Vec::new();
-        let mut inner_columns: Vec<String> = columns.to_vec();
+        let mut inner_columns = passed.clone();
         let mut pass = |column: &String| -> String {
             let h = format!("*previous {column}*");
             previous.push(format!("SELECT {}.{} AS {}", quote(&alias), quote(column), quote(&h)));
@@ -337,7 +353,7 @@ impl Clauses {
 
         // The outer list names the item's own columns, not the hidden ones.
         right_items.remove(0);
-        let mut visible: Vec<String> = columns.iter().map(w).collect();
+        let mut visible: Vec<String> = passed.iter().map(w).collect();
         visible.append(&mut right_items);
         let new_left = wrap(&left_items.join(", "), columns, (*left.body).clone(), left)?;
         let new_right = wrap(&visible.join(", "), &inner_columns, SetExpr::Select(select), left)?;

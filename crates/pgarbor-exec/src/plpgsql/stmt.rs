@@ -39,7 +39,7 @@ fn condition_matches(c: &PlCondition, e: &PgError) -> bool {
 }
 
 /// Whether `stmt` is anything but a query without data-changing `WITH` parts.
-fn modifies(stmt: &BoundStatement) -> bool {
+pub(super) fn modifies(stmt: &BoundStatement) -> bool {
     match stmt {
         BoundStatement::Query(q) => q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_))),
         _ => true,
@@ -236,6 +236,7 @@ impl Interp {
     }
 
     pub fn exec_stmts(&mut self, cx: &mut ExecContext, stmts: &[PlStmt]) -> Result<Flow> {
+        pgarbor_common::stack::check()?;
         for s in stmts {
             let f = self.exec_stmt(cx, s)?;
             if f != Flow::Normal {
@@ -315,11 +316,7 @@ impl Interp {
                 let writes = Cell::new(false);
                 let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
                 self.flush_notices(cx);
-                let writes = writes.get();
-                cx.stmt.writable_loops += u32::from(writes);
-                let flow = self.loop_over_rows(cx, label, targets, rows, body);
-                cx.stmt.writable_loops -= u32::from(writes);
-                flow
+                self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -518,6 +515,14 @@ impl Interp {
         let r = result?;
         self.set_found(found);
         Ok(r)
+    }
+
+    /// [`Self::loop_over_rows`] over a loop's portal. One that `writes` refuses COMMIT and ROLLBACK.
+    pub(super) fn loop_over_portal(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, writes: bool, body: &[PlStmt]) -> Result<Flow> {
+        cx.stmt.writable_loops += u32::from(writes);
+        let flow = self.loop_over_rows(cx, label, targets, rows, body);
+        cx.stmt.writable_loops -= u32::from(writes);
+        flow
     }
 
     /// Run a loop body over materialized rows (FOR over query).
@@ -1392,7 +1397,10 @@ pub fn resolve_type_name(cx: &mut ExecContext, text: &str) -> Result<TypeId> {
 
 /// Resolve a relation name (for `%ROWTYPE` / `table.col%TYPE`) to its row type OID.
 fn resolve_relation(cx: &mut ExecContext, text: &str) -> Result<pgarbor_common::Oid> {
-    let ty = resolve_type_name(cx, text).map_err(|_| {
+    let ty = resolve_type_name(cx, text).map_err(|e| {
+        if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+            return e;
+        }
         PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{text}\" does not exist"))
     })?;
     Ok(ty.oid)
@@ -1426,9 +1434,9 @@ fn column_mismatch(cx: &ExecContext, from: TypeId, to: TypeId, name: &str, posit
 }
 
 /// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
-/// type for type. An anonymous record does not carry its field types, so they are read from the
-/// values; a value that only reads as text may be of any string-like type and is compared only with
-/// types that are never text.
+/// type for type. The fields of an anonymous record are those registered for its type. Where none are,
+/// they are read from the values; a value that only reads as text may be of any string-like type and
+/// is compared only with types that are never text.
 fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
     let mismatch = |detail: String| {
         Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")

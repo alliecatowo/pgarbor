@@ -20,8 +20,8 @@ fn folded(env: &dyn TypeEnv, args: &[Datum], i: usize) -> Result<String> {
     Ok(fold(env.database_text().ctype, text(args, i)?))
 }
 
-/// `citext_cmp`: the folded strings under the default collation.
-fn compare(env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
+/// `citext_cmp`: the folded strings under the input collation, which `env` carries.
+pub(super) fn compare(env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
     cmp_datums(env, TypeId::of(oids::TEXT), &Datum::text(a), &Datum::text(b))
 }
 

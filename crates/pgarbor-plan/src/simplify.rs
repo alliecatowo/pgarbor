@@ -113,6 +113,7 @@ pub fn make_and(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 /// Simplify `e` bottom-up. `case_val` is the constant simple-CASE operand that `CaseTestValue`
 /// placeholders read (PG `context->case_val`); `None` outside a constant-operand CASE.
 fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    pgarbor_common::stack::check()?;
     // `collation` of the node only holds ICU collations; a built-in one is kept by a COLLATE.
     let explicit = match &e.kind {
         ExprKind::Case(_) | ExprKind::Coalesce(_) => e.explicit_result_collation(),

@@ -55,7 +55,6 @@ use pgarbor_types::text::encoding::TextCodec;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
 use crate::guc_derive;
-use crate::prepared::cursor_command;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::types::{
@@ -79,6 +78,8 @@ pub struct Portal {
     pub name: String,
     pub stmt_name: String,
     pub text: String,
+    /// The statement's cursor command, when it is one.
+    pub(crate) cursor: Option<Rc<SimpleStatement>>,
     pub statement: Option<BoundStatement>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
@@ -284,8 +285,8 @@ impl Session {
             ));
         }
         // FETCH describes the cursor that exists now, not the one that existed at Parse.
-        let columns = match cursor_command(&ps.text)? {
-            Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(&name)?,
+        let columns = match ps.cursor.as_deref() {
+            Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(name)?,
             _ => ps.columns.clone(),
         };
         let ncols = columns.as_ref().map_or(0, |c| c.len());
@@ -295,6 +296,7 @@ impl Session {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
             text: ps.text.clone(),
+            cursor: ps.cursor.clone(),
             statement: ps.bound.clone(),
             plan,
             params,
@@ -561,8 +563,8 @@ impl Session {
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let out: StatementOutput = match cursor_command(&portal.text)? {
-            Some(command) => self.run_cursor_with(&command, &portal.params)?,
+        let out: StatementOutput = match &portal.cursor {
+            Some(command) => self.run_cursor_with(command, &portal.params)?,
             None => {
                 let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
                 if parsed.is_empty() {

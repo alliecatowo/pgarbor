@@ -6,7 +6,6 @@ use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::foreign::ForeignDdl;
 use pgarbor_catalog::model::ObjClass;
-use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_core::locks::LockMode;
 use pgarbor_sql::rewrite::SqlExprRewriter;
@@ -53,6 +52,7 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         }
         return Ok(ExecResult::command(tag));
     }
+    let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
@@ -62,16 +62,16 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         other => ddl.run_ext(other),
     })?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
-    if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, .. }) = stmt {
-        let env = &cx.se.env;
-        if let Some(ClassRef::Relation(oid)) = env.lookup_class(table.schema.as_deref(), &table.name)? {
-            validate_foreign_table(cx, oid)?;
+    if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
+        // A failure undoes the statement that has just stored the options.
+        for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)? {
+            crate::plfunc::validate_options(cx, &check)?;
         }
     }
     Ok(ExecResult::command(tag))
 }
 
-/// Call the user-defined option validator for the options of a foreign table and of its columns. A failure
+/// Call the user-defined option validator for the options of a new foreign table and of its columns. A failure
 /// undoes the statement that has just stored them.
 pub(crate) fn validate_foreign_table(cx: &mut ExecContext, table: Oid) -> Result<()> {
     for check in pgarbor_catalog::ddl::foreign::foreign_table_checks(&cx.se.env, table)? {

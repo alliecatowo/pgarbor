@@ -135,6 +135,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         param_types: ctx.param_types.clone(),
         view_access: std::mem::take(&mut st.view_access),
         deps,
+        unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
@@ -153,6 +154,7 @@ pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode
 
 /// Physical conversion of a logical plan (module docs).
 pub fn plan_logical(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
+    pgarbor_common::stack::check()?;
     let saved_level = st.cur_level;
     st.cur_level = lp.level;
     // Re-install the WITH scopes that were visible when this level was built.

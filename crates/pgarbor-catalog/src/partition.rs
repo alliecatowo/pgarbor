@@ -18,7 +18,6 @@ use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::catalog_data::builtin_operator;
 use pgarbor_types::{io, oids, Datum, TypeEnv, TypeId};
 
 use crate::env::CatalogEnv;
@@ -578,6 +577,8 @@ struct KeyText {
     opclass: Oid,
     /// The column or expression.
     name: String,
+    /// The type of `operand`.
+    operand_type: Oid,
     /// `name`, relabelled when the operator class takes another type (varchar -> text) or the key has
     /// a collation of its own.
     operand: String,
@@ -590,15 +591,31 @@ impl KeyText {
         let generic = input == oids::RECORD || pgarbor_types::registry::is_polymorphic(input);
         let relabel = (item.ty.oid != input && !generic) || item.collation != item.type_collation;
         let operand = if relabel { format!("({name})::{}", format_type(env, input, -1)?) } else { name.clone() };
-        Ok(KeyText { ty: item.ty, collation: item.collation, opclass: item.opclass, name, operand })
+        let operand_type = if relabel { input } else { item.ty.oid };
+        Ok(KeyText { ty: item.ty, collation: item.collation, opclass: item.opclass, name, operand_type, operand })
     }
 
     /// The operator class's comparison for btree `strategy` (1 `<`, 2 `<=`, 3 `=`, 4 `>=`, 5 `>`).
-    fn operator(&self, env: &CatalogEnv, strategy: i16) -> Result<&'static str> {
-        index_am::strategy_operator(env, self.opclass, strategy)
-            .and_then(builtin_operator)
-            .map(|o| o.name)
-            .ok_or_else(|| PgError::internal(format!("missing operator {strategy} in partition operator class {}", self.opclass)))
+    /// Written as PG `generate_operator_name` does: bare when the name finds the same operator for
+    /// these operands on the search path, else `OPERATOR(schema.name)`.
+    fn operator(&self, env: &CatalogEnv, strategy: i16) -> Result<String> {
+        let op = index_am::strategy_operator(env, self.opclass, strategy)
+            .and_then(|oid| env.operator_info(oid))
+            .ok_or_else(|| PgError::internal(format!("missing operator {strategy} in partition operator class {}", self.opclass)))?;
+        let visible = env
+            .operator_candidates(None, &op.name)
+            .and_then(|cands| pgarbor_types::ops::resolve_operator(env, &op.name, Some(self.operand_type), self.ty.oid, &cands))
+            .is_ok_and(|found| found.oid == op.oid);
+        if visible {
+            return Ok(op.name);
+        }
+        let schema = env
+            .snapshot()
+            .namespace(op.namespace)
+            .map(|n| n.name.clone())
+            .or_else(|| crate::builtin::builtin_namespace(op.namespace).map(|n| n.name.to_string()))
+            .ok_or_else(|| crate::errors::cache_lookup_failed("schema", op.namespace))?;
+        Ok(format!("OPERATOR({}.{})", quote_identifier(&schema).unwrap_or(schema), op.name))
     }
 
     /// A stored bound value of this key as a deparsed constant.
@@ -632,9 +649,10 @@ fn const_sql(env: &CatalogEnv, ty: TypeId, v: &str) -> Result<String> {
 /// The test that key item `k` equals one of the non-null list values.
 fn list_match(env: &CatalogEnv, k: &KeyText, values: &[&str]) -> Result<String> {
     let consts = values.iter().map(|v| k.constant(env, v)).collect::<Result<Vec<_>>>()?;
+    let eq = k.operator(env, 3)?;
     Ok(match consts.as_slice() {
-        [one] => format!("({} = {one})", k.operand),
-        _ => format!("({} = ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
+        [one] => format!("({} {eq} {one})", k.operand),
+        _ => format!("({} {eq} ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
     })
 }
 
@@ -1175,7 +1193,7 @@ mod tests {
     #[test]
     fn range_constraint_terms_match_oracle() {
         let (_kv, env) = crate::testing::bootstrapped().expect("env");
-        let key = |name: &str| KeyText { ty: TypeId::INT4, collation: 0, opclass: 1978, name: name.into(), operand: name.into() };
+        let key = |name: &str| KeyText { ty: TypeId::INT4, collation: 0, opclass: 1978, name: name.into(), operand_type: 23, operand: name.into() };
         let v = |s: &str| RangeValue::Value(s.into());
         let terms = range_terms(&env, &[key("a"), key("b")], &[v("1"), v("2")], &[v("1"), v("5")]).expect("terms");
         assert_eq!(terms, ["(a = 1)", "(b >= 2)", "(b < 5)"]);

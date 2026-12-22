@@ -48,7 +48,8 @@ use crate::extra_stmt::{
     RoutineSetting, RoutineStmt, RoutineString,
 };
 use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
-use crate::parser::{parse, RawStatement};
+use crate::nesting;
+use crate::parser::{parse, parse_routine_body, RawStatement};
 use crate::source::SourceMap;
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -598,7 +599,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         }
     }
     let qn = b.qual(&cr.name)?;
-    let namespace = env.creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
+    let namespace = env.object_creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
 
     let attrs = Attributes::collect(&cr.options, cr.is_procedure)?;
     let config = attrs.config()?;
@@ -986,12 +987,7 @@ pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawSta
 }
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
-pub(crate) fn reprint_body(
-    b: &mut Binder<'_>,
-    new: &CatalogEnv,
-    f: &Function,
-    body: &StoredExpr,
-) -> Result<String> {
+pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
     let (form, source) = crate::parser::parse_routine_body_form(&body.sql)?;
     let (atomic, written) = match &form {
         RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
@@ -1055,7 +1051,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = deparse_routine_body(b.env, atomic, &stmts)?;
+    let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     let mut xml = Vec::new();

@@ -71,6 +71,7 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
 
 /// Dispatch on the node kind (module docs).
 pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+    pgarbor_common::stack::check()?;
     match &node.kind {
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
@@ -126,6 +127,9 @@ fn nested_writes_possible(plan: &Plan, cx: &ExecContext) -> bool {
 
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
+    for need in &plan.unscanned {
+        crate::perm::require_select(&cx.se, need.table, &need.columns, need.check_as)?;
+    }
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }

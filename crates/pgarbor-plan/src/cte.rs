@@ -449,7 +449,7 @@ mod tests {
             search_cycle: None,
             name: "c".to_string(),
             columns: Vec::<OutputColumn>::new(),
-            body: CteBody::Query(Box::new(empty_query())),
+            body: CteBody::Query(std::sync::Arc::new(empty_query())),
             recursive: false,
             materialized,
             ref_count,
@@ -507,7 +507,7 @@ mod tests {
             of: Vec::new(),
         });
         assert!(contain_dml(&q));
-        assert_eq!(decide(&BoundCte { body: CteBody::Query(Box::new(q)), ..query_cte(1, None) }), Decision::Materialize);
+        assert_eq!(decide(&BoundCte { body: CteBody::Query(std::sync::Arc::new(q)), ..query_cte(1, None) }), Decision::Materialize);
     }
 
     #[test]

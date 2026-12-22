@@ -562,7 +562,7 @@ fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<
             test: None,
             ops: Vec::new(),
             eq_ops: Vec::new(),
-            subquery: Box::new(bq),
+            subquery: std::sync::Arc::new(bq),
         })),
         TypeId::of(oids::RECORD),
     ))

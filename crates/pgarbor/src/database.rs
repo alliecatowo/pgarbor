@@ -26,13 +26,14 @@
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::persist::is_bootstrapped;
 use pgarbor_catalog::CatalogCache;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{stack, PgError, Result};
 use pgarbor_core::Engine;
+use pgarbor_sql::rewrite::qualify_stored_definitions;
 
 use crate::bootstrap;
 use crate::notify::NotifyHub;
@@ -48,9 +49,14 @@ pub(crate) struct DbInner {
     pub(crate) path: PathBuf,
     /// Open time as timestamptz us since 2000-01-01 (`pg_postmaster_start_time()`).
     pub(crate) start_time_us: i64,
+    /// See [`Database::on_branch_renamed`].
+    pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
     /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
     pub(crate) conf_load_time_us: AtomicI64,
 }
+
+/// Called after a branch was renamed; returns whether to stay registered.
+pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// An open database (module docs).
 #[derive(Clone)]
@@ -75,11 +81,12 @@ impl Database {
         Database {
             inner: Arc::new(DbInner {
                 engine,
-                catalog_cache: CatalogCache::default(),
+                catalog_cache: CatalogCache::default().with_upgrade(qualify_stored_definitions),
                 notify: NotifyHub::new(),
                 opts,
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
+                rename_hooks: Mutex::new(Vec::new()),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
             }),
         }
@@ -100,6 +107,17 @@ impl Database {
         &self.inner.opts
     }
 
+    /// Run `hook` after every branch rename through this database (SQL or API), before the rename
+    /// call returns, until it returns `false`. It must not rename branches, and as the database
+    /// keeps it, it must not hold a `Database` itself (hold a `Weak` to its owner).
+    pub fn on_branch_renamed(&self, hook: impl Fn() -> bool + Send + Sync + 'static) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
+    }
+
+    pub(crate) fn branch_renamed(&self) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).retain(|hook| hook());
+    }
+
     /// The notification hub (the wire layer registers wake-up callbacks per session pid).
     pub fn notify_hub(&self) -> &NotifyHub {
         &self.inner.notify
@@ -108,30 +126,38 @@ impl Database {
     /// Create a new `.pga` file and bootstrap the catalog of the initial branch (module docs).
     /// Existing file: 58P02 (from the storage layer).
     pub fn create(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let engine = Engine::create(&path, &opts.to_engine_options())?;
-        let db = Database::from_engine(engine, opts, path);
-        let initial = db.inner.opts.initial_branch.clone();
-        bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
-        Ok(db)
+        stack::deep(|| {
+            let path: PathBuf = path.as_ref().to_path_buf();
+            let engine = Engine::create(&path, &opts.to_engine_options())?;
+            let db = Database::from_engine(engine, opts, path);
+            let initial = db.inner.opts.initial_branch.clone();
+            bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
+            Ok(db)
+        })
     }
 
     /// Open an existing `.pga` file (module docs). Missing file: 58P01. If the initial branch's
     /// catalog is not bootstrapped (crash between create and bootstrap), bootstrap it now unless
     /// the database is read-only.
     pub fn open(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let engine = Engine::open(&path, &opts.to_engine_options())?;
-        let db = Database::from_engine(engine, opts, path);
-        if !db.inner.opts.read_only {
-            bootstrap_initial_branch_if_needed(&db)?;
-        }
-        Ok(db)
+        stack::deep(|| {
+            let path: PathBuf = path.as_ref().to_path_buf();
+            let engine = Engine::open(&path, &opts.to_engine_options())?;
+            let db = Database::from_engine(engine, opts, path);
+            if !db.inner.opts.read_only {
+                bootstrap_initial_branch_if_needed(&db)?;
+            }
+            Ok(db)
+        })
     }
 
     /// Open if the file exists, else create it (module docs). Existence is checked through
     /// `opts.vfs` when set, otherwise through the OS file system.
     pub fn open_or_create(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
+        stack::deep(|| Database::open_or_create_deep(path, opts))
+    }
+
+    fn open_or_create_deep(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
         let p: &Path = path.as_ref();
         let exists = match &opts.vfs {
             Some(vfs) => vfs.exists(p).map_err(|e| PgError::io("open_or_create", &e))?,
@@ -161,13 +187,17 @@ impl Database {
     /// [`Database::session`] on a branch given by name or identity. An identity still means the
     /// same branch after a rename, even when another branch has taken over its old name.
     pub fn session_on(&self, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-        bootstrap::connect_session(self, branch, opts)
+        stack::deep(|| bootstrap::connect_session(self, branch, opts))
     }
 
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default
     /// branch is the one set with `set_default_branch`; without one, the initial branch name of the
     /// open options is used.
     pub fn connect(&self, branch: Option<&str>, opts: SessionOptions) -> Result<Session> {
+        stack::deep(|| self.connect_deep(branch, opts))
+    }
+
+    fn connect_deep(&self, branch: Option<&str>, opts: SessionOptions) -> Result<Session> {
         match branch {
             Some(name) => self.session(name, opts),
             None => {
@@ -187,7 +217,7 @@ impl Database {
 
     /// [`Database::role_auth`] on a branch given by name or identity.
     pub fn role_auth_on(&self, branch: &BranchRef, user: &str) -> Result<Option<RoleAuth>> {
-        bootstrap::lookup_role_auth(self, branch, user)
+        stack::deep(|| bootstrap::lookup_role_auth(self, branch, user))
     }
 
     /// Wire CancelRequest: `Engine::cancel_request(pid, secret)`; false for an unknown pid or a
@@ -198,7 +228,9 @@ impl Database {
 
     /// Clean shutdown (module docs). Idempotent in the engine.
     pub fn close(&self) -> Result<()> {
-        self.inner.engine.close()
+        stack::deep(|| {
+            self.inner.engine.close()
+        })
     }
 }
 
