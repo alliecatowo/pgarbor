@@ -1834,7 +1834,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
-    if let Some((e, text)) = &sql_check {
+    if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {
         check_sql_body(b, &qn.name, &specs, e, text, lang, ret)?;
         check_plpgsql_body(b, e, text, lang, &specs)?;
     }

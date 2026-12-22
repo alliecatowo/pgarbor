@@ -272,7 +272,7 @@ fn stage_statement(
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
         let toks = strip_like_options(toks);
         let toks = strip_drop_index_concurrently(toks)?;
-        let toks = comment_dollar_text(toks);
+        let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
         let toks = function_cost_attrs(toks);
@@ -1156,24 +1156,30 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     Some(out)
 }
 
-/// `COMMENT ON .. IS $$text$$`: gram.y `comment_text` is any `Sconst`, dollar-quoted included, but
-/// sqlparser 0.63 reads the text with `parse_literal_string`, which rejects `DollarQuotedString`. The
-/// dollar-quoted token right after `IS` becomes a plain string token with the same value.
-fn comment_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// Utility statements whose string constants sqlparser 0.63 reads with `parse_literal_string`, which
+/// rejects `$$text$$`. gram.y takes any `Sconst` there, dollar-quoted included, so the token becomes a
+/// plain string token with the same value: the text of `COMMENT ON .. IS`, every constant of
+/// `CREATE TYPE` / `ALTER TYPE` (enum labels, as node-pg-migrate writes them) and of `SET`.
+/// Statements with function bodies are left alone.
+fn utility_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COMMENT") {
-        return toks;
-    }
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
+    let (comment, every) = match (word(0).as_str(), word(1).as_str()) {
+        ("COMMENT", _) => (true, false),
+        ("SET", _) | ("CREATE" | "ALTER", "TYPE") => (false, true),
+        _ => return toks,
+    };
+    let is_follows: Vec<bool> = (0..sig.len()).map(|k| k > 0 && word(k - 1) == "IS").collect();
     let mut toks = toks;
-    for k in 1..sig.len() {
-        if bare_word(&toks[sig[k - 1]].token).as_deref() != Some("IS") {
+    for (k, &i) in sig.iter().enumerate() {
+        if !(every || comment && is_follows[k]) {
             continue;
         }
-        let value = match &toks[sig[k]].token {
+        let value = match &toks[i].token {
             Token::DollarQuotedString(d) => d.value.clone(),
             _ => continue,
         };
-        toks[sig[k]].token = Token::SingleQuotedString(value);
+        toks[i].token = Token::SingleQuotedString(value);
     }
     toks
 }

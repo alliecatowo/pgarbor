@@ -105,6 +105,11 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
     bool_setting(g, "row_security")
 }
 
+/// `check_function_bodies`.
+pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "check_function_bodies")
+}
+
 /// `idle_in_transaction_session_timeout` in milliseconds (0 = disabled).
 pub fn idle_in_transaction_timeout_ms(g: &GucTable) -> Result<u64> {
     Ok(non_negative_ms(int_setting(g, "idle_in_transaction_session_timeout")?))
