@@ -333,7 +333,7 @@ pub(crate) fn call_trigger(
     cx.stmt.view = caller_view;
     interp.close_local_cursors();
     result?;
-    match interp.retval {
+    match interp.retval.take() {
         None => Err(PgError::new(SqlState(*b"2F005"), "control reached end of trigger procedure without RETURN")),
         Some((Datum::Null, _)) => Ok(None),
         Some((Datum::Record(values), ty)) => {

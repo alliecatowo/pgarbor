@@ -59,7 +59,7 @@ impl Interp {
     fn exec_block_inner(&mut self, cx: &mut ExecContext, block: &PlBlock) -> Result<Flow> {
         // Declarations (defaults evaluated at every block entry).
         let saved_site = self.err_site.clone();
-        self.err_site = ErrSite::Stmt { line: block.line, what: "statement block" };
+        self.set_site(ErrSite::Stmt { line: block.line, what: "statement block" });
         self.flush_notices(cx);
         for d in &block.decls {
             self.declare(cx, d, block.line)?;
@@ -68,7 +68,7 @@ impl Interp {
         let Some(handlers) = &block.handlers else {
             let r = self.exec_stmts(cx, &block.body);
             if r.is_ok() {
-                self.err_site = saved_site;
+                self.set_site(saved_site);
             }
             return r;
         };
@@ -84,7 +84,7 @@ impl Interp {
                 cx.txn.subxact_release(token)?;
                 cx.se.guc.release_nest()?;
                 cx.stmt.deferred.release_level(level);
-                self.err_site = saved_site;
+                self.set_site(saved_site);
                 Ok(flow)
             }
             Err(err) => {
@@ -103,7 +103,7 @@ impl Interp {
                     let line = self.site_line();
                     handled = handled.with_context_line(line);
                 }
-                self.err_site = saved_site;
+                self.set_site(saved_site);
                 self.push_scope(None);
                 let sqlstate_v = self.declare_var(cx, "sqlstate", TypeId::TEXT, Datum::Text(handled.sqlstate.code().to_string()))?;
                 let sqlerrm_v = self.declare_var(cx, "sqlerrm", TypeId::TEXT, Datum::Text(handled.message.clone()))?;
@@ -134,8 +134,8 @@ impl Interp {
                         self.assign_var(cx, idx, v, t)
                     })();
                     if let Err(e) = r {
-                        self.err_site = ErrSite::Stmt { line: block_line, what: "statement block" };
-                        self.err_site = ErrSite::Text(format!("line {block_line} during statement block local variable initialization"));
+                        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+                        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
                         return Err(e);
                     }
                 } else if tid.oid != oids::RECORD {
@@ -232,11 +232,11 @@ impl Interp {
         cx.check_interrupts()?;
         let saved = self.err_site.clone();
         self.flush_notices(cx);
-        self.err_site = ErrSite::Stmt { line: s.line, what: s.type_name() };
+        self.set_site(ErrSite::Stmt { line: s.line, what: s.type_name() });
         let r = self.exec_stmt_inner(cx, s);
         self.flush_notices(cx);
         let f = r?;
-        self.err_site = saved;
+        self.set_site(saved);
         Ok(f)
     }
 
@@ -1127,7 +1127,7 @@ impl Interp {
             let (v, t): (Datum, TypeId) = match item {
                 DiagItem::RowCount => (Datum::Int8(self.row_count as i64), TypeId::INT8),
                 DiagItem::PgRoutineOid => (Datum::Oid(self.fn_oid), TypeId::OID),
-                DiagItem::PgContext => (Datum::Text(self.site_line()), TypeId::TEXT),
+                DiagItem::PgContext => (Datum::Text(self.context_stack()), TypeId::TEXT),
                 _ => {
                     let e = self.handling.last().cloned().unwrap_or_else(|| PgError::new(SqlState::SUCCESSFUL_COMPLETION, ""));
                     let s = match item {
@@ -1192,7 +1192,7 @@ impl Interp {
             return Ok(CallOutput::Scalar(self.out_row()));
         }
         if !self.returned {
-            self.err_site = ErrSite::None;
+            self.set_site(ErrSite::None);
             return Err(PgError::new(sqlstate("2F005"), "control reached end of function without RETURN")
                 .with_context_line(self.site_line()));
         }
