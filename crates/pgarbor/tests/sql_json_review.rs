@@ -57,3 +57,14 @@ fn object_format_json_accepts_value_in_the_key_expression() {
         assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(r#"{"prefixx" : 1}"#)]]);
     }
 }
+
+#[test]
+fn nested_json_array_query_is_bound_and_executed_once_per_level() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT JSON_ARRAY(SELECT JSON_ARRAY(SELECT JSON_ARRAY(SELECT 1)))::text,
+        JSON_ARRAY(SELECT ARRAY[1] UNION ALL SELECT ARRAY[2,3])::text";
+    assert_eq!(rows(&mut s, sql), vec![vec![
+        Datum::text("[[[1]]]"), Datum::text("[[1], \n [2,3]]"),
+    ]]);
+}

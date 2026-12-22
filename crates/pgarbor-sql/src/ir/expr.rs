@@ -523,6 +523,8 @@ pub enum SubLinkKind {
     Scalar,
     /// `ARRAY(select single_column)`.
     Array,
+    /// A JSON_ARRAY query over structured values, aggregated without making an SQL array.
+    JsonArray,
     /// `(select a, b)` used as a row (`(x,y) = (select a,b)`); PG `ROWCOMPARE_SUBLINK`/`MULTIEXPR`.
     Row,
 }

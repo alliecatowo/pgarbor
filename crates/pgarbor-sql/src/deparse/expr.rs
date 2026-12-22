@@ -635,6 +635,11 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push(')');
         }
+        SubLinkKind::JsonArray => {
+            out.push_str("JSON_ARRAY(");
+            push_query(ctx, &s.subquery, out)?;
+            out.push(')');
+        }
         SubLinkKind::Any | SubLinkKind::All => {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
