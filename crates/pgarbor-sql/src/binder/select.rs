@@ -98,6 +98,8 @@ pub struct SelectBlock {
     pub select: BoundSelect,
     pub order_by: Vec<SortKey>,
     pub output: Vec<OutputColumn>,
+    /// The names of joins, `(..) AS j` or `USING (..) AS j`. A locking clause cannot name these.
+    pub join_names: Vec<String>,
 }
 
 /// Bind a complete query expression (module docs).
@@ -326,7 +328,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
         SetExpr::Select(sel) => {
             let block = bind_select_block(b, sel, order_items, qctx.keep_unknown_outputs)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !block.order_by.is_empty())?;
-            let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select))?;
+            let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_names))?;
             let mut block = block;
             for (i, entry) in block.select.range_table.iter_mut().enumerate() {
                 let index = i as u32 + 1;
@@ -378,7 +380,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let order_by = order::bind_order_by_output(b, order_items, &output)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
             let site = match &body {
-                QueryBody::Select(s) => LockSite::Select(&**s),
+                QueryBody::Select(s) => LockSite::Select(&**s, &[]),
                 _ => LockSite::SetOp,
             };
             let locking = bind_locking(b, &q.locks, site)?;
@@ -700,6 +702,7 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
         .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: t.origin })
         .collect();
     let sc = b.scope_mut()?;
+    let join_names = sc.namespace.iter().filter(|i| i.rt_index.is_none()).filter_map(|i| i.alias.clone()).collect();
     let range_table = std::mem::take(&mut sc.range_table);
     let select = BoundSelect {
         range_table,
@@ -715,7 +718,7 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
         has_target_srfs: sc.has_target_srfs,
         has_sublinks: sc.has_sublinks,
     };
-    Ok(SelectBlock { select, order_by: sort_keys, output })
+    Ok(SelectBlock { select, order_by: sort_keys, output, join_names })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -724,7 +727,8 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
 
 /// The query body a locking clause is attached to.
 enum LockSite<'a> {
-    Select(&'a BoundSelect),
+    /// With the names of its joins.
+    Select(&'a BoundSelect, &'a [String]),
     Values,
     SetOp,
 }
@@ -744,13 +748,13 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
     let mut out: Vec<LockingClause> = Vec::with_capacity(locks.len());
     for lock in locks {
         let (strength, names) = locking::decode(lock)?;
-        let clause = locking::clause_name(strength);
+        let clause = strength.clause();
         match &site {
             LockSite::Values => {
                 return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to VALUES")));
             }
             LockSite::SetOp => return Err(diag::locking_not_allowed(clause, "UNION/INTERSECT/EXCEPT", None)),
-            LockSite::Select(s) => check_select_lockable(s, clause)?,
+            LockSite::Select(s, _) => check_select_lockable(s, clause)?,
         }
         let wait = match lock.nonblock {
             None => LockWait::Block,
@@ -758,7 +762,7 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             Some(NonBlock::SkipLocked) => LockWait::SkipLocked,
         };
         let mut of: Vec<u32> = Vec::with_capacity(names.len());
-        if let LockSite::Select(s) = &site {
+        if let LockSite::Select(s, join_names) = &site {
             for id in names {
                 let name = b.ident(id);
                 match s.range_table.iter().position(|entry| entry.alias == name) {
@@ -775,11 +779,15 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
                         }
                         of.push(idx as u32 + 1)
                     }
+                    None if join_names.contains(&name) => {
+                        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to a join"));
+                        return Err(diag::with_position(e, b.pos_span(id.span)));
+                    }
                     None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),
                 }
             }
         }
-        if let LockSite::Select(s) = &site {
+        if let LockSite::Select(s, _) = &site {
             check_lockable_relations(&s.range_table, &of)?;
             check_sub_selects_lockable(s, &of, clause, false)?;
         }

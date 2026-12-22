@@ -225,7 +225,7 @@ impl Session {
                     self.pending_notices.extend(side.notices);
                     return Ok(());
                 }
-                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
                 Err(e) => return Err(e),
             }
         }

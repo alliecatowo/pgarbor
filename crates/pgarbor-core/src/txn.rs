@@ -44,6 +44,7 @@
 pub use pgarbor_storage::WriteBatch;
 use crate::engine::Engine;
 use crate::error;
+use crate::later::LaterCatalog;
 use crate::locks::mode::LockMode;
 use crate::locks::table::LockScope;
 use crate::locks::tag::LockTag;
@@ -80,20 +81,39 @@ pub struct TxnSnapshot {
     /// them (amendment pgarbor-core-05).
     pub shared: Option<TreeSnapshot>,
     pub commit_seq: CommitSeq,
+    /// What is read as of a later commit (amendment pgarbor-core-later-catalog).
+    pub later: Option<Arc<LaterCatalog>>,
 }
 
 impl TxnSnapshot {
     /// Committed value of `key`, from the tree that owns it.
     pub(crate) fn base_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        base_get(&self.tree, self.shared.as_ref(), key)
+        match self.later.as_ref().map(|later| later.get(key)).transpose()?.flatten() {
+            Some(value) => Ok(value),
+            None => base_get(&self.tree, self.shared.as_ref(), key),
+        }
     }
 
     pub(crate) fn base_scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+        match &self.later {
+            Some(later) => later.scan((&self.tree, self.shared.as_ref()), lower, upper),
+            None => base_scan(&self.tree, self.shared.as_ref(), lower, upper),
+        }
     }
 }
 
-fn base_scan<'a>(
+/// The committed rows as of the snapshot, the catalog's too.
+impl KvRead for TxnSnapshot {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.base_get(key)
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.base_scan(lower, upper)
+    }
+}
+
+pub(crate) fn base_scan<'a>(
     tree: &'a TreeSnapshot,
     shared: Option<&'a TreeSnapshot>,
     lower: Bound<&[u8]>,
@@ -105,7 +125,7 @@ fn base_scan<'a>(
     }
 }
 
-fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
     match shared {
         Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
         _ => tree.get(key),
@@ -226,6 +246,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// See [`Txn::note_storage_change`].
+    pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -335,6 +357,7 @@ impl Txn {
             cursors: Default::default(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
+            storage_changes: Vec::new(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
@@ -648,20 +671,70 @@ impl Txn {
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
             let take = || {
                 let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() })
+                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None })
             };
+            let keeps = !self.isolation.uses_statement_snapshot();
+            if keeps {
+                self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
+            }
             let snapshot = if self.isolation == IsolationLevel::Serializable {
                 self.engine.ssi().begin(self, take)?
             } else {
                 take()?
             };
+            if keeps {
+                self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
+            }
             self.snapshot = Some(snapshot);
             self.publish_snapshot();
             self.xid_snapshot = Some(self.current_xids());
+        } else {
+            self.renew_catalog()?;
         }
         self.versions.end_command()?;
         self.statements += 1;
         Ok(())
+    }
+
+    /// Read the catalog as of now beside the transaction's snapshot ([`crate::later`]).
+    fn renew_catalog(&mut self) -> Result<()> {
+        let head = match fresh_head(self) {
+            // The snapshot can still be read, only writing to such a branch is an error.
+            Err(e) if e == error::branch_changed_under_transaction(&self.branch_name) => return Ok(()),
+            head => head?,
+        };
+        let seq = head.snapshot.commit_seq();
+        let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
+        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+            return Ok(());
+        }
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
+        Ok(())
+    }
+
+    /// The transaction's snapshot with the catalog as of that snapshot too, if a statement may see a newer
+    /// one: catalog tables read as tables show that.
+    pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
+        let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
+        Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// Whether this transaction has written `key`.
+    pub fn has_written_key(&self, key: &[u8]) -> bool {
+        self.overlay.get(key).is_some()
+    }
+
+    /// Whether what this statement knows of the catalog, by its version `keys`, and of truncated tables is
+    /// still true. For transactions that keep their snapshot.
+    pub fn catalog_matches_head(&self, keys: &[&[u8]]) -> Result<bool> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        let same = match &snapshot.later {
+            Some(later) => *later.changed() == changed,
+            None => changed.is_empty(),
+        };
+        Ok(same && self.snapshot_matches_head(Some(keys))?)
     }
 
     /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility
@@ -769,7 +842,7 @@ impl Txn {
             return Ok(None);
         }
         let head = fresh_head(self)?;
-        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() };
+        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None };
         Ok(self.snapshot.replace(latest))
     }
 
@@ -951,6 +1024,7 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         self.stop_running();
+        self.engine.storage_changes.remove_reader(self.id);
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res

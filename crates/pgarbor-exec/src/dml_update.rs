@@ -89,7 +89,7 @@ pub fn update_one(
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
         match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
-            .map_err(|e| rowstore::wait_context(e, td, rowid, "updating"))?
+            .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?
         {
             RowLock::Gone => return Ok(None),
             RowLock::Current(img) => (img, None),

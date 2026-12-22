@@ -32,6 +32,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::RelKind;
+use pgarbor_core::later::StorageChange;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::context::{PlanContext, PlanOptions};
 use pgarbor_plan::explain_fmt::NodeActual;
@@ -280,9 +281,12 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
         {
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
-            rowstore::delete_relation_data_latest(&mut ex, relation)?;
-            for idx in td.indexes.iter().chain(&td.unfinished) {
-                rowstore::delete_relation_data_latest(&mut ex, idx.oid)?;
+            for relid in std::iter::once(relation).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
+                rowstore::delete_relation_data_latest(&mut ex, relid)?;
+                // CONCURRENTLY deletes and inserts rows of the view that is there.
+                if !concurrently {
+                    ex.txn().note_storage_change(relid, StorageChange::Frozen);
+                }
             }
         }
 

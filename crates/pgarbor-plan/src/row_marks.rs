@@ -10,7 +10,7 @@ use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, LockingClause, QueryBody, RangeKind, RowExpr, RulePrivilege,
 };
-use pgarbor_sql::locking::clause_name;
+
 
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
@@ -266,7 +266,7 @@ pub(crate) fn check_outer_joins(plan: &LogicalPlan, marks: &[LockingClause]) -> 
                 if left && within(&j.left) || right && within(&j.right) {
                     return Err(PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("{} cannot be applied to the nullable side of an outer join", clause_name(clause.strength)),
+                        format!("{} cannot be applied to the nullable side of an outer join", clause.strength.clause()),
                     ));
                 }
             }

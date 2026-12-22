@@ -52,10 +52,7 @@ use crate::txn::ExecTxn;
 use crate::tabledesc;
 
 pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
-    // lockcmds.c `LockTableCommand`: modes above ROW EXCLUSIVE are writes.
-    if lock_level(l.mode) > 3 {
-        cx.txn.check_writable("LOCK TABLE")?;
-    }
+    // Every mode is allowed in a read-only transaction (utility.c `ClassifyUtilityCommandAsReadOnly`).
     let core_mode = core_lock_mode(l.mode);
     let mask = lock_acl_mask(l.mode);
     let policy = if l.nowait { WaitPolicy::NoWait } else { WaitPolicy::Block };
@@ -843,7 +840,6 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
 fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
-    cx.txn.check_writable("REINDEX")?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);

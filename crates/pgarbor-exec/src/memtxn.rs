@@ -148,7 +148,7 @@ impl ExecTxn for MemTxn {
         self.put(key, value)
     }
 
-    fn lock_and_read_latest(&mut self, key: &[u8], _mode: LockMode, _policy: WaitPolicy) -> Result<LatestRead> {
+    fn lock_current(&mut self, key: &[u8], _mode: LockMode, _policy: WaitPolicy) -> Result<LatestRead> {
         self.lock_reads += 1;
         let value = self.kv.get(key)?;
         Ok(LatestRead::Locked { value, changed: false })

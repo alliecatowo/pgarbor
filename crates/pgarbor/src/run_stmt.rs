@@ -38,7 +38,7 @@
 //!    default: `NoCopyChannel`, so `COPY ... STDIN/STDOUT` without a channel fails 0A000). `ExecResult` -> `StatementResult` (columns via `column_infos`; for `Rows`
 //!    results from `Query` statements the binder's `OutputColumn` names/types equal the plan's).
 //! 7. **Catalog retry** (READ COMMITTED only): if execution fails with `pgarbor_exec::error::
-//!    is_catalog_retry(&e)` and the isolation level is READ COMMITTED/UNCOMMITTED and fewer than 8
+//!    is_catalog_retry(&e)` and fewer than 8
 //!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
@@ -199,8 +199,12 @@ impl Session {
         // A catalog change can commit before even the nonblocking grant, so
         // validate the binding after every lock has been acquired.
         let catalog_keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
-        let keys = if waited { None } else { Some(&catalog_keys[..]) };
-        if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(keys)? {
+        let current = if waited && txn.isolation().uses_statement_snapshot() {
+            txn.snapshot_matches_head(None)?
+        } else {
+            txn.snapshot_matches_head(Some(&catalog_keys))?
+        };
+        if !current {
             return Err(pgarbor_exec::error::catalog_retry());
         }
         Ok(())
@@ -228,7 +232,6 @@ impl Session {
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && self.read_committed()
                         && !self.mid_statement_commit => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {

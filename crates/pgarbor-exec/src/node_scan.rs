@@ -1063,7 +1063,8 @@ impl VirtualScanSource {
             rows
         } else {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-            let ctx = ScanContext { env: &ex.cx.se.env, session: &info, io_config: &ex.cx.se.io };
+            let env = ex.cx.se.env.as_of_snapshot();
+            let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
             vrel_scan(&ctx, self.oid, &ScanRequest { eq })?
         };
         if !self.system.is_empty() {

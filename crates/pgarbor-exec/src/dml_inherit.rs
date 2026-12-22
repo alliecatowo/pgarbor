@@ -54,7 +54,7 @@ fn concurrent_update() -> PgError {
 /// Lock and read a member row; `None` when it is gone.
 fn lock_member(ex: &mut Executor, mtd: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
     match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
-        .map_err(|e| rowstore::wait_context(e, mtd, rowid, "updating"))?
+        .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?
     {
         RowLock::Gone => Ok(None),
         RowLock::Current(img) => Ok(Some(img)),

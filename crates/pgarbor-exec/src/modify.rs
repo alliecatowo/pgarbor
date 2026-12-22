@@ -172,7 +172,9 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     }
     // PG `ExecCheckXactReadOnly`: a read-only transaction may still write its temporary tables.
     let temp_target = b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.persistence == Persistence::Temp);
-    if !temp_target && !b.cx.se.options.explain_only {
+    // It asks for the rights the statement needs: a MERGE whose actions all do nothing only reads.
+    let writes = n.merge.as_ref().is_none_or(|m| m.actions.iter().any(|a| !matches!(a.kind, MergePlanActionKind::DoNothing)));
+    if writes && !temp_target && !b.cx.se.options.explain_only {
         b.cx.txn.check_writable(command)?;
     }
     let input = b.child(&n.input)?;
