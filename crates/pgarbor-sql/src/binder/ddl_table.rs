@@ -933,7 +933,7 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         inherits: Vec::new(),
         extra: pgarbor_catalog::ddl::spec::CreateTableExtra { on_commit, ..Default::default() },
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false })))
 }
 
 /// A copy of `q` whose top SELECT block no longer carries its `INTO` clause. The statement-level
@@ -996,7 +996,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         inherits: Vec::new(),
         extra: Default::default(),
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true, select_into: true })))
 }
 
 // ---------------------------------------------------------------------------------------------

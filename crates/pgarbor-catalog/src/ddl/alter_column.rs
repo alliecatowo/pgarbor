@@ -581,13 +581,13 @@ impl<'a> CatalogTxn<'a> {
         }
         match expr {
             None => {
-                if col.default.is_none() {
-                    return Ok(());
-                }
+                let Some(oid) = col.default.as_ref().map(|d| d.oid) else { return Ok(()) };
                 self.update_relation(table, |r| {
                     r.columns[idx].default = None;
                     Ok(())
-                })
+                })?;
+                self.record_dropped(ObjectAddress::new(ObjClass::AttrDefault, oid));
+                Ok(())
             }
             Some(e) => {
                 let oid = match &col.default {

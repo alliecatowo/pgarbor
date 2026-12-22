@@ -51,3 +51,22 @@ fn insert_of_composite_literal_checks_domain_field() {
     execute(&mut s, "INSERT INTO tt VALUES ('(1,x)')");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM tt").len(), 1);
 }
+
+#[test]
+fn range_bounds_of_a_domain_subtype_are_checked() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN dsub AS int CHECK (VALUE > 0)");
+    execute(&mut s, "CREATE TYPE drng AS RANGE (subtype = dsub)");
+    execute(&mut s, "CREATE TABLE src(t text)");
+    execute(&mut s, "INSERT INTO src VALUES ('[-7,-6)')");
+    for sql in [
+        "SELECT '[-5,0)'::drng",
+        "SELECT '{[-5,0)}'::drng_multirange",
+        "SELECT '{\"[-5,0)\"}'::drng[]",
+    ] {
+        assert_eq!(error_of(&mut s, sql).0, "23514", "{sql}");
+    }
+    assert_eq!(error_of(&mut s, "SELECT t::drng FROM src"), ("23514".to_string(), None));
+    execute(&mut s, "SELECT '[1,5)'::drng");
+}
