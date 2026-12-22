@@ -1432,6 +1432,18 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_persistence(&mut self, table: Oid, persistence: Persistence) -> Result<()> {
         let action = if persistence == Persistence::Unlogged { "SET UNLOGGED" } else { "SET LOGGED" };
+        // PG applies the same actions to sequences (`ALTER SEQUENCE ... SET LOGGED`).
+        if let Some(mut seq) = self.snapshot()?.sequence(table).cloned() {
+            self.require_owner(&ObjectAddress::relation(table))?;
+            if seq.persistence == Persistence::Temp {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("cannot change logged status of table \"{}\" because it is temporary", seq.name),
+                ));
+            }
+            seq.persistence = persistence;
+            return self.put(CatalogObject::Sequence(seq));
+        }
         let rel = self.alter_target(table, &[RelKind::Table, RelKind::PartitionedTable], action)?;
         if rel.persistence == Persistence::Temp {
             return Err(PgError::new(
