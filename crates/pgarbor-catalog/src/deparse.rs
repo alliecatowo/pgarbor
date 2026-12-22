@@ -424,6 +424,10 @@ fn build_indexdef(
         buf.push_str("INDEX ");
         buf.push_str(&quote_identifier(&idx.name)?);
         buf.push_str(" ON ");
+        // The partitions have indexes of their own.
+        if rel.is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+            buf.push_str("ONLY ");
+        }
         buf.push_str(&tbl);
         buf.push_str(" USING ");
         buf.push_str(&quote_identifier(&index_am_name(env, idx)?)?);

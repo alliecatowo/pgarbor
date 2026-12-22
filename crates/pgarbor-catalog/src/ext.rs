@@ -944,6 +944,29 @@ impl CatalogEnv {
         })
     }
 
+    /// Whether access method `oid` is a table access method: `heap` or a user-defined one.
+    pub fn is_table_access_method(&self, oid: Oid) -> bool {
+        oid == 2 || self.snapshot().user_access_methods().iter().any(|a| a.oid == oid && !a.index)
+    }
+    /// PG `check_default_table_access_method`: what `SET default_table_access_method` accepts.
+    pub fn check_default_table_access_method(&self, name: &str) -> Result<()> {
+        let refused = |detail: String| {
+            let message = format!("invalid value for parameter \"default_table_access_method\": \"{name}\"");
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_detail(detail)
+        };
+        if name.is_empty() {
+            return Err(refused("\"default_table_access_method\" cannot be empty.".to_string()));
+        }
+        match self.access_method_oid(name) {
+            None => Err(refused(format!("Table access method \"{name}\" does not exist."))),
+            Some(oid) if self.is_table_access_method(oid) => Ok(()),
+            Some(_) => Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("access method \"{name}\" is not of type TABLE"),
+            )),
+        }
+    }
+
     // -------------------------------------------------------------- operator families / classes
 
     pub fn opfamily_info(&self, oid: Oid) -> Option<OpFamilyInfo> {

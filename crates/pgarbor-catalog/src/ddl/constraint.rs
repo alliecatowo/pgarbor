@@ -387,6 +387,7 @@ impl<'a> CatalogTxn<'a> {
             ));
         }
         let snap = self.snapshot()?;
+        let env = self.env()?;
         let Some(idx) = self.data.indexes.values().find(|i| i.namespace == rel.namespace && i.name == index_name) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{index_name}\" does not exist")));
         };
@@ -416,8 +417,8 @@ impl<'a> CatalogTxn<'a> {
         if !idx.immediate && !spec.deferrable {
             return Err(unusable(format!("\"{index_name}\" is a deferrable index")));
         }
-        if idx.method != IndexMethod::Btree {
-            return Err(unusable(format!("index \"{index_name}\" is not a btree")));
+        if idx.am_oid() != IndexMethod::Btree.am_oid() {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("index \"{index_name}\" is not a btree")));
         }
         let n_key = usize::from(idx.n_key_columns);
         let mut columns = Vec::with_capacity(n_key);
@@ -431,7 +432,9 @@ impl<'a> CatalogTxn<'a> {
                 include.push(column.name.clone());
                 continue;
             }
-            if key.descending || key.nulls_first {
+            let default_class = crate::index_am::default_opclass(&env, column.type_id.oid, IndexMethod::Btree);
+            let default_order = default_class == Some(key.opclass) && key.collation == column.collation;
+            if key.descending || key.nulls_first || !default_order {
                 return Err(unusable(format!(
                     "index \"{index_name}\" column number {} does not have default sorting behavior",
                     at + 1

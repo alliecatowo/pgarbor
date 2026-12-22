@@ -285,8 +285,11 @@ impl<'a> CatalogTxn<'a> {
     fn index_am(&mut self, method: &str) -> Result<Oid> {
         let env = self.env()?;
         let am = env.access_method_oid(method).ok_or_else(|| access_method_does_not_exist(method))?;
-        if am == 2 {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("access method \"{method}\" is not of type INDEX")));
+        if env.is_table_access_method(am) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("access method \"{method}\" is not of type INDEX"),
+            ));
         }
         Ok(am)
     }

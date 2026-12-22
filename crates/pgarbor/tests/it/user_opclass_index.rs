@@ -200,3 +200,43 @@ fn an_index_has_the_properties_of_the_handler_and_its_classes() {
                         unnest(ARRAY['distance_orderable', 'returnable', 'search_nulls']) p";
     assert_eq!(column(&mut s, columns), "- - - true false true true true true - - - - - - true false true - true - - - -");
 }
+
+#[test]
+fn only_a_default_btree_becomes_a_key() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD tree2 TYPE INDEX HANDLER bthandler;
+         CREATE OPERATOR CLASS int4_tree2 DEFAULT FOR TYPE int4 USING tree2 AS
+             OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4);
+         CREATE TABLE t (id int4, v text, c varchar(9) COLLATE \"C\");
+         CREATE UNIQUE INDEX other ON t USING tree2 (id);
+         CREATE UNIQUE INDEX pattern ON t (v text_pattern_ops);
+         CREATE UNIQUE INDEX collated ON t (v COLLATE \"C\");
+         CREATE UNIQUE INDEX plain ON t (id, v, c)",
+    );
+    let refused = |s: &mut Session, index: &str| failure(s, &format!("ALTER TABLE t ADD UNIQUE USING INDEX {index}"));
+    assert_eq!(refused(&mut s, "other"), ("42809".to_string(), "index \"other\" is not a btree".to_string()));
+    for index in ["pattern", "collated"] {
+        let message = format!("index \"{index}\" column number 1 does not have default sorting behavior");
+        assert_eq!(refused(&mut s, index), ("42809".to_string(), message));
+    }
+    run(&mut s, "ALTER TABLE t ADD PRIMARY KEY USING INDEX plain");
+}
+
+#[test]
+fn a_method_of_the_wrong_kind_is_refused() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    let class = "CREATE OPERATOR CLASS c FOR TYPE int4 USING heap2 AS OPERATOR 1 <";
+    let expected = |name: &str, kind: &str| ("55000".to_string(), format!("access method \"{name}\" is not of type {kind}"));
+    assert_eq!(failure(&mut s, class), expected("heap2", "INDEX"));
+    assert_eq!(failure(&mut s, "SET default_table_access_method = btree"), expected("btree", "TABLE"));
+    let missing = "invalid value for parameter \"default_table_access_method\": \"nope\"".to_string();
+    for sql in ["SET default_table_access_method = nope", "SELECT set_config('default_table_access_method', 'nope', false)"] {
+        assert_eq!(failure(&mut s, sql), ("22023".to_string(), missing.clone()));
+    }
+    run(&mut s, "SET default_table_access_method = heap2");
+}
