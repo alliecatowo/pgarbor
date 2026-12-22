@@ -83,7 +83,10 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
     let env = ctx.env;
     if proc.name == "pg_get_expr" {
         // Expression columns hold canonical text already (see `sysfuncs/mod.rs`).
-        return Ok(args.first().cloned().unwrap_or(Datum::Null));
+        return Ok(match args.first() {
+            Some(Datum::Text(sql)) => Datum::text(deparse::case_layout(sql)),
+            other => other.cloned().unwrap_or(Datum::Null),
+        });
     }
     // Every function here is strict in PostgreSQL; tolerate callers that did not short-circuit.
     if args.iter().any(Datum::is_null) {
