@@ -279,3 +279,44 @@ fn unicode_role_names_are_accepted_in_set() {
     execute(&mut s, "RESET ROLE; SET SESSION AUTHORIZATION U&'read\\0065rs'");
     assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
 }
+
+/// An `aclitem` holds role OIDs: a saved value follows a rename, not a reused name.
+#[test]
+fn saved_aclitem_keeps_role_oids() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let text = |v: &str| vec![vec![Datum::text(v)]];
+    execute(&mut s, "CREATE ROLE \"old role\"; CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; \
+        GRANT EXECUTE ON FUNCTION f() TO \"old role\"");
+    execute(&mut s, "CREATE TABLE saved AS SELECT proacl a FROM pg_proc WHERE proname = 'f'");
+    execute(&mut s, "CREATE TABLE typed (a aclitem); INSERT INTO typed VALUES ('\"old role\"=r/postgres')");
+    execute(&mut s, "ALTER ROLE \"old role\" RENAME TO renamed; CREATE ROLE \"old role\"");
+    assert_eq!(rows(&mut s, "SELECT a::text FROM saved"), text("{=X/postgres,postgres=X/postgres,renamed=X/postgres}"));
+    assert_eq!(rows(&mut s, "SELECT a::text FROM typed"), text("renamed=r/postgres"));
+    assert_eq!(
+        rows(&mut s, "SELECT array_to_string(a, ' '), concat(a[3]) FROM saved"),
+        vec![vec![Datum::text("=X/postgres postgres=X/postgres renamed=X/postgres"), Datum::text("renamed=X/postgres")]]
+    );
+    let written = "renamed=r/postgres";
+    assert_eq!(
+        rows(&mut s, "SELECT format('%s', a), quote_literal(a), concat_ws(',', a), row(a)::text FROM typed"),
+        vec![vec![
+            Datum::text(written),
+            Datum::text(&format!("'{written}'")),
+            Datum::text(written),
+            Datum::text(&format!("({written})")),
+        ]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT grantee::regrole::text FROM typed, aclexplode(ARRAY[a])"),
+        text("renamed")
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT grantee = 'renamed'::regrole FROM saved, aclexplode(a) WHERE grantee <> 0 AND grantee <> 10"),
+        vec![vec![Datum::Bool(true)]]
+    );
+    execute(&mut s, "DROP FUNCTION f(); DROP ROLE renamed");
+    let dropped = rows(&mut s, "SELECT grantee::text FROM typed, aclexplode(ARRAY[a])");
+    let Datum::Text(oid) = &dropped[0][0] else { panic!("grantee text: {dropped:?}") };
+    assert_eq!(rows(&mut s, "SELECT a::text FROM typed"), text(&format!("{oid}=r/postgres")));
+}

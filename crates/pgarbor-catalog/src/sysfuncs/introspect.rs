@@ -26,6 +26,7 @@ use super::CatalogCallCtx;
 use crate::ddl::grant::PRIV_NAMES;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
+use pgarbor_types::extra_types::ACL_ROLE_OID;
 use crate::session::SizeKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -653,7 +654,10 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     if arr.dims.len() > 1 {
         return Err(PgError::new(SqlState(*b"22023"), "ACL arrays must be one-dimensional"));
     }
-    let role_oid = |name: &str| ctx.env.role_oid(name).ok();
+    let role_oid = |name: &str| match name.strip_prefix(ACL_ROLE_OID) {
+        Some(oid) => oid.parse().ok(),
+        None => ctx.env.role_oid(name).ok(),
+    };
     let mut rows = Vec::new();
     for elem in &arr.items {
         let text = match elem {

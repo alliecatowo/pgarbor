@@ -201,6 +201,8 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Float4(_) => TypeId::FLOAT4,
         Datum::Float8(_) => TypeId::FLOAT8,
         Datum::Numeric(_) => TypeId::NUMERIC,
+        // The role OIDs mark an `aclitem`, which must be written with its own output function.
+        Datum::Text(s) if crate::extra_types::is_acl_value(s) => TypeId::of(crate::oids::ACLITEM),
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
         Datum::Bits(_) => TypeId::of(crate::oids::BIT),
