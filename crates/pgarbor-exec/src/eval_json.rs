@@ -8,7 +8,7 @@ use pgarbor_sql::ir::{
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
-use pgarbor_types::jsonpath::exec::{execute, Found};
+use pgarbor_types::jsonpath::exec::{execute, execute_exists, Found};
 use pgarbor_types::jsonpath::{self, Item, JsonPath, Vars};
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 use std::borrow::Cow;
@@ -130,7 +130,8 @@ fn apply(
     let selected = {
         let vars = Vars { named: vars.clone() };
         let zone = Zone { io: &ex.cx.se.io, use_tz: false };
-        execute(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
+        let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
     };
     let result = match selected {
         Ok(Selected::Value(item)) => coerce_item(ex, e, ty, item, row),
