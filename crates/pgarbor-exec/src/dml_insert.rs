@@ -194,7 +194,11 @@ pub fn insert_input_row(
             }
         };
     }
-    let Some(row) = crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])? else { return Ok(None) };
+    let Some(row) =
+        crate::dml_update::before_row_stored(ex, td, TriggerEvent::Insert, None, row, &[], &spec.generated)?
+    else {
+        return Ok(None);
+    };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
