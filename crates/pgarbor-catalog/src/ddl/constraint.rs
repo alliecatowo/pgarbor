@@ -288,7 +288,12 @@ impl<'a> CatalogTxn<'a> {
 
     /// Dispatch one constraint spec (`creating` = inside CREATE TABLE of an empty table).
     fn con_add(&mut self, table: Oid, spec: &ConstraintSpec, creating: bool) -> Result<Vec<Oid>> {
-        if spec.not_valid && !matches!(spec.kind, ConstraintSpecKind::Check { .. } | ConstraintSpecKind::ForeignKey { .. }) {
+        if spec.not_valid
+            && !matches!(
+                spec.kind,
+                ConstraintSpecKind::Check { .. } | ConstraintSpecKind::ForeignKey { .. } | ConstraintSpecKind::NotNull { .. }
+            )
+        {
             return Err(PgError::syntax("NOT VALID is only supported for CHECK and FOREIGN KEY constraints", None));
         }
         if spec.initially_deferred && !spec.deferrable {
@@ -327,7 +332,7 @@ impl<'a> CatalogTxn<'a> {
                 }
                 self.con_add_check(table, spec, expr, columns, *no_inherit, creating)
             }
-            ConstraintSpecKind::NotNull { column } => {
+            ConstraintSpecKind::NotNull { column, no_inherit } => {
                 if spec.deferrable {
                     return Err(PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,
@@ -339,7 +344,52 @@ impl<'a> CatalogTxn<'a> {
                     .column_by_name(column)
                     .map(|c| c.attnum)
                     .ok_or_else(|| errors::column_of_relation_does_not_exist(column, &rel.name))?;
-                let (oid, created) = self.ensure_not_null(table, attnum, spec.name.as_deref(), !creating)?;
+                // CREATE TABLE ignores NOT VALID: there are no rows to leave unchecked.
+                let not_valid = spec.not_valid && !creating;
+                let existing = self
+                    .data
+                    .constraints
+                    .values()
+                    .find(|c| c.table == table && c.kind == ConstraintKind::NotNull && c.columns.first() == Some(&attnum));
+                if let Some(con) = existing {
+                    // PG `AdjustNotNullInheritance`.
+                    if con.no_inherit != *no_inherit {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!(
+                                "cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"",
+                                con.name, rel.name
+                            ),
+                        ));
+                    }
+                    if !con.validated && !not_valid {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("incompatible NOT VALID constraint \"{}\" on relation \"{}\"", con.name, rel.name),
+                        )
+                        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                    }
+                    if spec.name.as_deref().is_some_and(|n| n != con.name) {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!(
+                                "cannot create not-null constraint \"{}\" on column \"{column}\" of table \"{}\"",
+                                spec.name.as_deref().unwrap_or_default(),
+                                rel.name
+                            ),
+                        )
+                        .with_detail(format!("A not-null constraint named \"{}\" already exists for this column.", con.name)));
+                    }
+                }
+                let (oid, created) =
+                    self.ensure_not_null(table, attnum, spec.name.as_deref(), !creating && !not_valid)?;
+                if created && (not_valid || *no_inherit) {
+                    self.update_constraint(oid, |c| {
+                        c.validated = !not_valid;
+                        c.no_inherit = *no_inherit;
+                        Ok(())
+                    })?;
+                }
                 Ok(if created { vec![oid] } else { Vec::new() })
             }
             ConstraintSpecKind::ForeignKey {
@@ -510,6 +560,22 @@ impl<'a> CatalogTxn<'a> {
         // PRIMARY KEY columns become NOT NULL (constraint `t_id_not_null`).
         if primary {
             for a in &attnums {
+                if let Some(con) = self.data.constraints.values().find(|c| {
+                    c.table == table && c.kind == ConstraintKind::NotNull && c.columns.first() == Some(a) && !c.validated
+                }) {
+                    let rel = self.data.relations.get(&table);
+                    let column = rel.and_then(|r| r.column(*a)).map_or("", |c| c.name.as_str());
+                    let rel = rel.map_or("", |r| r.name.as_str());
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("cannot create primary key on column \"{column}\""),
+                    )
+                    .with_detail(format!(
+                        "The constraint \"{}\" on column \"{column}\" of table \"{rel}\", marked NOT VALID, is incompatible with a primary key.",
+                        con.name
+                    ))
+                    .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                }
                 let (oid, new) = self.ensure_not_null(table, *a, None, !creating)?;
                 if new {
                     created.push(oid);
@@ -1081,7 +1147,7 @@ impl<'a> CatalogTxn<'a> {
                 }
                 ConstraintSpecKind::Exclusion { .. } => exclusions.push(s),
                 ConstraintSpecKind::Check { .. } => checks.push(s),
-                ConstraintSpecKind::NotNull { column } => {
+                ConstraintSpecKind::NotNull { column, .. } => {
                     let attnum = rel
                         .column_by_name(column)
                         .map(|c| c.attnum)
@@ -1325,8 +1391,12 @@ impl<'a> CatalogTxn<'a> {
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
-        if !matches!(con.kind, ConstraintKind::Check | ConstraintKind::ForeignKey) {
-            return Err(errors::constraint_not_fk_or_check(name, &rel.name));
+        if !matches!(con.kind, ConstraintKind::Check | ConstraintKind::ForeignKey | ConstraintKind::NotNull) {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("cannot validate constraint \"{name}\" of relation \"{}\"", rel.name),
+            )
+            .with_detail("This operation is not supported for this type of constraint."));
         }
         if !con.enforced {
             return Err(PgError::new(
@@ -1349,6 +1419,10 @@ impl<'a> CatalogTxn<'a> {
                 })?;
             }
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });
+        } else if con.kind == ConstraintKind::NotNull {
+            if let Some(&attnum) = con.columns.first() {
+                self.follow_up(FollowUp::ValidateNotNull { table, attnum });
+            }
         } else {
             self.follow_up(FollowUp::ValidateCheck { table, constraint: con.oid });
         }
@@ -1753,7 +1827,7 @@ mod tests {
         let err = testing::run(&mut kv, &env, |tx| tx.validate_constraint(t, "t_a_key")).err();
         let err = err.expect("must fail");
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
-        assert_eq!(err.message, "constraint \"t_a_key\" of relation \"t\" is not a foreign key or check constraint");
+        assert_eq!(err.message, "cannot validate constraint \"t_a_key\" of relation \"t\"");
 
         let mut chk = ConstraintSpec::new(ConstraintSpecKind::Check {
             expr: StoredExpr::new("(a > 0)"),

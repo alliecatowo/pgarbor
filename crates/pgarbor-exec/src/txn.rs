@@ -268,6 +268,8 @@ pub trait ExecTxn: KvWrite {
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()>;
     /// Remove the data tree of a logical database at commit.
     fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()>;
+    /// Roles of the other sessions connected to database `oid`.
+    fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
@@ -639,6 +641,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
         self.txn_mut().drop_database(oid, name, force)
+    }
+
+    fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
+        self.txn().other_database_session_users(oid)
     }
 
     fn lock_shared_ddl(&mut self) -> Result<()> {

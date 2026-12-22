@@ -377,7 +377,7 @@ fn compare_to_subquery(
         (true, Some(last)) => {
             test_args.push(last);
             let names: Vec<String> = (1..=width).map(|i| format!("f{i}")).collect();
-            BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args: test_args, names })), TypeId::RECORD)
+            BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args: test_args, names, explicit_cast: false })), TypeId::RECORD)
         }
         (_, None) => return Err(PgError::internal("sub-link: missing test expression")),
     };

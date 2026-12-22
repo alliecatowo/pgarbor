@@ -120,8 +120,26 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if opts.analyze {
         analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
     } else {
+        cx.se.options.explain_only = true;
+        let checked = check_privileges_only(cx, &plan);
+        cx.se.options.explain_only = false;
+        checked?;
         pgarbor_plan::explain_plan(&plan, opts, &session)
     }
+}
+
+/// The permission checks of executor startup, which PostgreSQL also runs for a plan it only explains:
+/// view and relation privileges while the operators are built, then `EXECUTE` on every function the
+/// plan calls (execution itself checks those on first use).
+fn check_privileges_only(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
+    open_plan(plan, cx)?;
+    for &oid in &plan.deps.functions {
+        match cx.se.env.snapshot().function(oid) {
+            Some(f) => crate::perm::require_function_privilege(&cx.se, f)?,
+            None => crate::perm::require_builtin_privilege(&cx.se, oid)?,
+        }
+    }
+    Ok(())
 }
 
 /// Step 1: only statements that read or write relation data can be explained (PG: every statement

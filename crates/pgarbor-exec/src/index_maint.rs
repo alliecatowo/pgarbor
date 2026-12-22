@@ -326,14 +326,23 @@ pub fn update_entries(
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
-pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+///
+/// `lock_row = false` (DO NOTHING under READ COMMITTED) leaves the conflicting row of a unique index
+/// unlocked, as PG `ExecCheckIndexConstraints` does: its `ConflictRow::row` is then empty.
+pub fn find_conflict(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    lock_row: bool,
+) -> Result<Option<ConflictRow>> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty() && is_arbiter(i, arbiters));
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
-        let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+        let blocker = match probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)? {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
                 Some(blocker) => blocker,
                 None => return Ok(None),
@@ -445,6 +454,7 @@ fn probe_arbiters(
     td: &TableDesc,
     row: &[Datum],
     arbiters: Option<&[Oid]>,
+    lock_row: bool,
     probed: &mut Vec<Vec<u8>>,
 ) -> Result<Probe> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
@@ -480,6 +490,10 @@ fn probe_arbiters(
             match compared::find_equal(ex, idx, None, row)? {
                 Some((entry, _)) => {
                     crate::exclusion::release_all(ex, td)?;
+                    if !lock_row {
+                        let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
+                        return Ok(Probe::Done(Some(found)));
+                    }
                     return conflicting_row(ex, td, idx, entry.rowid).map(|row| Probe::Done(Some(row)));
                 }
                 None => continue,
@@ -516,6 +530,10 @@ fn probe_arbiters(
             }
         };
         let rowid = index_key::rowid_of_entry_value(&value)?;
+        if !lock_row {
+            crate::exclusion::release_all(ex, td)?;
+            return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
+        }
         // A conflict: no insert follows, and the row may be locked by someone else.
         crate::exclusion::release_all(ex, td)?;
         return conflicting_row(ex, td, idx, rowid).map(|row| Probe::Done(Some(row)));
@@ -794,11 +812,11 @@ mod tests {
         run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
             let rowid = rowstore::insert_heap(ex, &td, &[Datum::Int4(9)])?;
             insert_entries(ex, &td, rowid, &[Datum::Int4(9)])?;
-            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None)?;
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None, true)?;
             let found = found.ok_or_else(|| PgError::internal("expected a conflicting row"))?;
             assert_eq!(found.rowid, rowid);
             assert_eq!(found.row, vec![Datum::Int4(9)]);
-            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None)?.is_none());
+            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None, true)?.is_none());
             Ok(())
         })
     }
@@ -820,7 +838,7 @@ mod tests {
                 .ok_or_else(|| PgError::internal("expected an entry"))?;
             ex.txn().put(&key.key, &index_key::entry_value(1))?;
             // No row is in the heap, so the arbiter is clear; `t_a_key` holds the key.
-            let found = find_conflict(ex, &td, &[Datum::Int4(9)], Some(&[16402]));
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], Some(&[16402]), true);
             assert_eq!(found.err().map(|e| e.sqlstate), Some(SqlState::UNIQUE_VIOLATION));
             Ok(())
         })

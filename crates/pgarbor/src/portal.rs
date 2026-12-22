@@ -759,6 +759,8 @@ struct SqlCursor {
     creation_ms: u64,
     /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
     place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
+    /// Opened with the cursor when its query locks rows.
+    opened: Option<pgarbor_core::overlay::ReadView>,
 }
 
 impl PortalStore {
@@ -815,6 +817,10 @@ impl PortalStore {
 
 impl SqlCursor {
     fn read(&mut self, direction: Direction, moving: bool) -> Result<StatementResult> {
+        if let Some(opened) = &self.opened {
+            let fetched = usize::try_from(self.position).unwrap_or(0);
+            pgarbor_exec::cursors::skip_rewritten(opened, &mut self.place.positions.borrow_mut(), &mut self.rows, fetched);
+        }
         let end = self.rows.len() as i64 + 1;
         let old = self.position;
         let (target, scan) = match direction {
@@ -926,15 +932,20 @@ impl Session {
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
+                let positions = pgarbor_exec::cursors::CursorPositions(positions);
+                let opened = match self.txn.as_mut() {
+                    Some(txn) if positions.locks_rows() => Some(txn.kv("DECLARE CURSOR").open_read_view()),
+                    _ => None,
+                };
                 let shared = self.handle.shared().activity();
                 let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
-                    positions: pgarbor_exec::cursors::CursorPositions(positions),
+                    positions: std::cell::RefCell::new(positions),
                     cur: std::cell::Cell::new(0),
                     held: std::cell::Cell::new(false),
                 });
                 pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
-                    place,
+                    place, opened,
                     columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
@@ -987,6 +998,7 @@ mod sql_cursor_rows_tests {
         let mut store = PortalStore::default();
         for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
             store.cursors.insert(name.to_string(), SqlCursor {
+                opened: None,
                 place: Default::default(),
                 columns: Vec::new(),
                 rows: Vec::new(),

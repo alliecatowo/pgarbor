@@ -8,7 +8,8 @@ use pgarbor_types::tslex::{self, Analyzer, DictOption, Dictionary, OptionValue, 
 
 use crate::acl::RoleGraph;
 use crate::builtin::{BOOTSTRAP_SUPERUSER, PG_CATALOG_NAMESPACE};
-use crate::ddl::ext_spec::{AlterExt, QName, TsArg, TsMapping, TsOptionValue};
+use crate::ddl::ext_spec::{AlterExt, ExtDdl, QName, TsArg, TsMapping, TsOptionValue};
+use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::env::CatalogEnv;
 use crate::model::ext::{TsConfig, TsDict};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
@@ -670,6 +671,48 @@ impl CatalogTxn<'_> {
             self.notice(notice);
         }
         Ok(())
+    }
+
+    /// `ALTER TEXT SEARCH CONFIGURATION|DICTIONARY ... RENAME TO | SET SCHEMA | OWNER TO`, then have
+    /// `rewriter` print the stored expressions that name the object again.
+    // CONTRACT
+    pub fn alter_ts_following(
+        &mut self,
+        stmt: &ExtDdl,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let before = self.env()?;
+        let (addr, regtype) = match stmt {
+            ExtDdl::AlterTsConfig { name, .. } => {
+                let config = before.lookup_ts_config(name)?.ok_or_else(|| missing("configuration", name))?;
+                (address(config.oid), "regconfig")
+            }
+            ExtDdl::AlterTsDictionary { name, .. } => {
+                let dict = before.lookup_ts_dict(name)?.ok_or_else(|| missing("dictionary", name))?;
+                (ObjectAddress::new(ObjClass::TsDictionary, dict.oid), "regdictionary")
+            }
+            _ => return self.run_ext(stmt),
+        };
+        let identity = |env: &CatalogEnv| match addr.class {
+            ObjClass::TsConfig => env.ts_config_by_oid(addr.oid).map(|c| (c.namespace, c.name)),
+            _ => env.ts_dict_by_oid(addr.oid).map(|d| (d.namespace, d.name)),
+        };
+        let old = identity(&before);
+        self.run_ext(stmt)?;
+        let new = identity(&self.env()?);
+        let (Some((old_ns, old_name)), Some((new_ns, new_name))) = (old, new) else { return Ok(()) };
+        if old_ns == new_ns && old_name == new_name {
+            return Ok(());
+        }
+        let change = NameChange::RegObject {
+            regtype,
+            old_schema: self.schema_name(old_ns)?,
+            old: old_name.clone(),
+            new_schema: self.schema_name(new_ns)?,
+            new: new_name,
+        };
+        self.rewrite_dependents(&[addr], &change, rewriter)?;
+        self.rewrite_statement_texts(&before, &old_name, rewriter)
     }
 
     pub fn alter_ts_config(&mut self, name: &QName, action: &AlterExt) -> Result<()> {

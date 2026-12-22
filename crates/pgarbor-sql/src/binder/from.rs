@@ -540,7 +540,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
     }
     // Inside another stored query (matview refresh), this view's names are its own dependencies.
     let _stored = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
-    let _casts = b.env.enter_stored_casts(&view.query.casts);
+    let _casts = b.env.enter_stored_casts(&view.query);
     let raw = parser::parse_one(&view.query.sql).map_err(stored_text_error)?;
     let query: &Query = match raw.as_ast() {
         Some(Statement::Query(q)) => &**q,
@@ -692,24 +692,39 @@ fn bind_function_factor(
     if is_marker_name(name, crate::parser_xml::XML_MARKER) && super::expr_xml::is_table(&args) {
         return bind_xml_table(b, name, args, with_ordinality, alias);
     }
-    let qn = b.qual(name)?;
-    check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
-    if args.len() > 1 && qn.name == "unnest" && qn.schema.is_none() {
-        return bind_multi_unnest(b, args, with_ordinality, table_alias, alias);
-    }
-
-    let func = Function {
-        name: name.clone(),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() }),
-        within_group: Vec::new(),
-        filter: None,
-        null_treatment: None,
-        over: None,
+    let wrapped = match args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] if is_marker_name(name, crate::parser_from_expr::FROM_EXPR_MARKER) => {
+            Some(e.clone())
+        }
+        _ => None,
     };
-    let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+    let (item_name, mut call) = match wrapped {
+        // An expression written like a call (`CAST`, `SUBSTRING`, ..) is named as its output column would be.
+        Some(e) => {
+            let item_name = super::target::figure_colname(b, &e)?;
+            (item_name, super::expr::bind_expr(b, &e, ExprCtx::function_in_from())?)
+        }
+        None => {
+            let qn = b.qual(name)?;
+            check_database(b, &qn)?;
+            if args.len() > 1 && qn.name == "unnest" && qn.schema.is_none() {
+                return bind_multi_unnest(b, args, with_ordinality, table_alias, alias);
+            }
+            let func = Function {
+                name: name.clone(),
+                uses_odbc_syntax: false,
+                parameters: FunctionArguments::None,
+                args: FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() }),
+                within_group: Vec::new(),
+                filter: None,
+                null_treatment: None,
+                over: None,
+            };
+            let call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+            (qn.name, call)
+        }
+    };
     let branch_columns = branch_table_columns(b, &mut call)?;
     let func_oid = match &call.kind {
         ExprKind::FuncCall(fc) => Some(fc.func),
@@ -754,7 +769,7 @@ fn bind_function_factor(
             let ty = types::resolve_data_type(b, dt, None)?.id;
             cols.push(RangeColumn { name: col_name, ty, dropped: false });
         }
-        describe_json_record(b, &qn.name, &mut call, &cols)?;
+        describe_json_record(b, &item_name, &mut call, &cols)?;
         cols
     } else if composite {
         if any_typed {
@@ -776,7 +791,7 @@ fn bind_function_factor(
         // function name (PG `chooseScalarFunctionAlias`).
         let col_name = single_out_name(b, func_oid)
             .or_else(|| table_alias.clone())
-            .unwrap_or_else(|| qn.name.clone());
+            .unwrap_or_else(|| item_name.clone());
         vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
     };
 
@@ -786,7 +801,7 @@ fn bind_function_factor(
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
-        alias: table_alias.unwrap_or_else(|| qn.name.clone()),
+        alias: table_alias.unwrap_or_else(|| item_name.clone()),
         columns: fn_columns,
         lateral: true,
         visible: true,

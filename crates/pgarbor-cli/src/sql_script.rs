@@ -80,7 +80,7 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     let mut parens = 0u32;
     let mut semis = Vec::new();
     let mut meaningful = false;
-    let mut routine = RoutineBody::default();
+    let mut routine = RoutineWords::default();
     while i < c.len() {
         match &mut state {
             LexState::Normal => {
@@ -96,22 +96,16 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
                     if let Some(tag) = dollar_delimiter(&c, i) { i += tag.chars().count(); state = LexState::Dollar(tag); meaningful = true; continue; }
                 }
                 if c[i].is_alphabetic() || c[i] == '_' || !c[i].is_ascii() {
-                    let end = c[i..].iter().position(|&ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$' || !ch.is_ascii())).map_or(c.len(), |n| i + n);
-                    // `E'...'` is a literal prefix, not a word.
-                    if !(end == i + 1 && matches!(c[i], 'e' | 'E') && c.get(end) == Some(&'\'')) {
-                        routine.word(&c[i..end], parens);
-                    }
+                    let start = i;
+                    while i < c.len() && (identifier_char(c[i]) || !c[i].is_ascii() && !c[i].is_whitespace()) { i += 1; }
+                    if parens == 0 { routine.word(&c[start..i]); }
                     meaningful = true;
-                    i = end;
                     continue;
                 }
                 match c[i] {
                     '(' => { parens = parens.saturating_add(1); meaningful = true; }
                     ')' => { parens = parens.saturating_sub(1); meaningful = true; }
-                    ';' if parens == 0 && routine.depth == 0 => {
-                        semis.push(i);
-                        routine = RoutineBody::default();
-                    }
+                    ';' if parens == 0 && routine.begin_depth == 0 => { semis.push(i); routine = RoutineWords::default(); }
                     _ => meaningful = true,
                 }
                 i += 1;
@@ -140,32 +134,32 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     (semis, state, depth, meaningful)
 }
 
-/// psql's tracking of `CREATE [OR REPLACE] {FUNCTION | PROCEDURE}` statements, whose
-/// `BEGIN ATOMIC ... END` bodies hold semicolons that do not end the statement.
+/// psql's rule (psqlscan.l) for the `;` inside `BEGIN ATOMIC ... END`: in a statement that starts
+/// `CREATE [OR REPLACE] {FUNCTION | PROCEDURE}`, `BEGIN` opens a block, `CASE` nests inside one and
+/// `END` closes one.
 #[derive(Default)]
-struct RoutineBody {
-    /// The first four words of the statement, lowercased.
-    head: Vec<String>,
-    /// `BEGIN` and `CASE` blocks still open.
-    depth: u32,
+struct RoutineWords {
+    /// The first letters of the statement's first four words.
+    first: [u8; 4],
+    count: usize,
+    begin_depth: u32,
 }
 
-impl RoutineBody {
-    fn word(&mut self, word: &[char], parens: u32) {
-        let word = word.iter().collect::<String>().to_ascii_lowercase();
-        if self.head.len() < 4 {
-            self.head.push(word.clone());
+impl RoutineWords {
+    fn word(&mut self, word: &[char]) {
+        let word: String = word.iter().map(char::to_ascii_lowercase).collect();
+        if self.count < self.first.len() {
+            if matches!(word.as_str(), "create" | "or" | "replace" | "function" | "procedure") {
+                self.first[self.count] = word.as_bytes()[0];
+            }
+            self.count += 1;
         }
-        let is_routine = |i: usize| self.head.get(i).is_some_and(|w| w == "function" || w == "procedure");
-        let create = self.head.first().is_some_and(|w| w == "create")
-            && (is_routine(1) || (self.head.get(1).is_some_and(|w| w == "or") && self.head.get(2).is_some_and(|w| w == "replace") && is_routine(3)));
-        if !create || parens != 0 {
-            return;
-        }
+        let routine = matches!(self.first, [b'c', b'f' | b'p', ..] | [b'c', b'o', b'r', b'f' | b'p']);
+        if !routine { return; }
         match word.as_str() {
-            "begin" => self.depth = self.depth.saturating_add(1),
-            "case" if self.depth > 0 => self.depth = self.depth.saturating_add(1),
-            "end" => self.depth = self.depth.saturating_sub(1),
+            "begin" => self.begin_depth = self.begin_depth.saturating_add(1),
+            "case" if self.begin_depth > 0 => self.begin_depth = self.begin_depth.saturating_add(1),
+            "end" => self.begin_depth = self.begin_depth.saturating_sub(1),
             _ => {}
         }
     }
@@ -341,14 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn atomic_routine_bodies_keep_their_semicolons() {
-        let items = split_script("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n SELECT CASE WHEN true THEN 1 END;\n SELECT 2;\nEND;\nBEGIN; SELECT 3; END;").expect("script");
-        assert_eq!(items.len(), 4);
-        assert!(items[0].text.ends_with("SELECT 2;\nEND"), "{}", items[0].text);
-        assert_eq!(items[1].text, "BEGIN");
-    }
-
-    #[test]
     fn handles_meta_trailing_and_nested_comments() {
         let items = split_script("\\echo hi\n/* outer /* nested */ end */ select 1").expect("valid script");
         assert_eq!(items.len(), 2);
@@ -501,4 +487,32 @@ pub fn split_script(text: &str) -> Result<Vec<ScriptItem>, CliError> {
     for line in text.split_inclusive('\n') { result.extend(splitter.push_line(line)?); }
     result.extend(splitter.finish()?);
     Ok(result)
+}
+
+#[cfg(test)]
+mod atomic_body_tests {
+    #[test]
+    fn begin_atomic_body_is_one_statement() {
+        let sql = "create or replace procedure p() language sql begin atomic select case when true then 1 end; select 2; end; select 3;";
+        assert_eq!(super::lex(sql).0.len(), 2);
+        assert_eq!(super::lex("begin; select 1; end;").0.len(), 3);
+    }
+
+    #[test]
+    fn atomic_routine_bodies_keep_their_semicolons() {
+        use super::{CliError, ScriptSplitter};
+        let split_script = |text: &str| {
+            let mut splitter = ScriptSplitter::new();
+            let mut items = Vec::new();
+            for line in text.split_inclusive('\n') {
+                items.extend(splitter.push_line(line)?);
+            }
+            items.extend(splitter.finish()?);
+            Ok::<_, CliError>(items)
+        };
+        let items = split_script("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n SELECT CASE WHEN true THEN 1 END;\n SELECT 2;\nEND;\nBEGIN; SELECT 3; END;").expect("script");
+        assert_eq!(items.len(), 4);
+        assert!(items[0].text.ends_with("SELECT 2;\nEND"), "{}", items[0].text);
+        assert_eq!(items[1].text, "BEGIN");
+    }
 }

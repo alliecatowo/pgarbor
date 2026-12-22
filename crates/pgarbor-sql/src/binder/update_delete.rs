@@ -538,7 +538,7 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
         }
     }
     let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
 }
 
 /// Sub-SELECT source: `SubLink{kind: Row}`. The sub-query's output must already have the target

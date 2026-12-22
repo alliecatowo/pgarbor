@@ -526,6 +526,9 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             continue;
         }
         check_similar_columns(a, b, column)?;
+        if !eq {
+            check_comparison_function(if a.is_null() { b } else { a })?;
+        }
         let o = match kind {
             Kind::Row(kinds) if kinds.len() == x.len() => cmp_nullable(env, &kinds[column], a, b, eq)?,
             _ => cmp_nullable(env, &infer_kind(env, if a.is_null() { b } else { a })?, a, b, eq)?,
@@ -535,6 +538,17 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         }
     }
     Ok(Ordering::Equal)
+}
+
+/// PG `record_cmp` looks up the comparison function of a column and names it when the type has
+/// none (`json` and the geometric types).
+fn check_comparison_function(d: &Datum) -> Result<()> {
+    let name = match d {
+        Datum::Json(_) => "json",
+        Datum::Geo(geo) => geo.type_name(),
+        _ => return Ok(()),
+    };
+    Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify a comparison function for type {name}")))
 }
 
 /// Total order of two values of type `ty` (NULLS LAST, NULL = NULL).

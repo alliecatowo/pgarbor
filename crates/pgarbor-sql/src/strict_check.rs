@@ -363,6 +363,19 @@ fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     Ok(())
 }
 
+/// A string constant token of any quoting.
+fn is_string(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::NationalStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+    )
+}
+
 /// gram.y has no production where a string constant is a column label, and an operand (constant,
 /// `)`, `]`, parameter) is never directly followed by another string constant, except in `DO`
 /// (`dostmt_opt_list`). sqlparser reads `'a' 'b'` as `'a' AS 'b'` and then fails at a later string,
@@ -394,11 +407,12 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
             continue;
         }
-        if matches!(pair[1].token, Token::SingleQuotedString(_))
-            && matches!(
-                pair[0].token,
-                Token::SingleQuotedString(_) | Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
-            )
+        if is_string(&pair[1].token)
+            && (is_string(&pair[0].token)
+                || matches!(
+                    pair[0].token,
+                    Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
+                ))
         {
             return Err(at_token(pair[1], src));
         }

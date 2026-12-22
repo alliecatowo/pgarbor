@@ -1,0 +1,16 @@
+use crate::support;
+use serde_json::json;
+use support::*;
+
+#[test]
+fn stored_row_casts_and_inferred_xml_names_survive_rebinding() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TYPE z AS (x int); CREATE TABLE t(a int DEFAULT (row(1)::z).x, b int); INSERT INTO t(b) VALUES (2)",
+    ));
+    assert_eq!(c.rows("main", "SELECT a FROM t"), json!([[1]]));
+    json_ok(c.sql("main", "CREATE VIEW v AS SELECT xmlforest(\"p:a\")::text AS x FROM (SELECT 1 AS \"p:a\") s"));
+    assert_eq!(c.rows("main", "SELECT x FROM v"), json!([["<p_x003A_a>1</p_x003A_a>"]]));
+}

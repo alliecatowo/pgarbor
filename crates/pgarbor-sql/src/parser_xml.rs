@@ -363,7 +363,9 @@ impl Rewriter<'_> {
             }
             let name = w.filter(|w| NAMES.contains(&w.as_str()) && (w != "XMLTABLE" || xmltable_from_position(toks, i)));
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
-            if let (Some(name), false, true) = (name, after_dot, open && !name_position(toks, i)) {
+            // A prepared statement or relation may carry one of these names before its own list.
+            let names_object = out.last().and_then(word).is_some_and(|w| matches!(w.as_str(), "PREPARE" | "EXECUTE" | "INTO" | "TABLE" | "REFERENCES"));
+            if let (Some(name), false, true) = (name, after_dot || names_object, open && !name_position(toks, i)) {
                 if let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
                     let key = std::ptr::from_ref(t);

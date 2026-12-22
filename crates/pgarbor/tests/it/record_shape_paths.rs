@@ -21,10 +21,10 @@ const WIDENED: &str = "WITH RECURSIVE t(n,r) AS (SELECT 1, row(1) UNION ALL \
 fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    // PG returns 2; keying a shapeless record is unsupported, and must not merge the two rows.
+    // DISTINCT compares shapeless records value by value; grouping still needs a key, which they lack.
     assert_eq!(
-        sqlstate(&mut s, &format!("{TRIMMED}SELECT count(*) FROM (SELECT DISTINCT r FROM t WHERE n>1) u")),
-        "0A000"
+        rows(&mut s, &format!("{TRIMMED}SELECT count(*) FROM (SELECT DISTINCT r FROM t WHERE n>1) u")),
+        vec![vec![Datum::Int8(2)]]
     );
     assert_eq!(sqlstate(&mut s, &format!("{WIDENED}SELECT count(*) FROM t GROUP BY r")), "0A000");
     // Each column is copied into the next, so the first one's new shape reaches them all.

@@ -234,7 +234,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
-        let _casts = owner_env.enter_stored_casts(&query.casts);
+        let _casts = owner_env.enter_stored_casts(&query);
         let bctx = BindContext {
             env: &owner_env,
             session: BindSession { database: cx.se.services.database_name() },
