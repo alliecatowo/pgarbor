@@ -52,6 +52,7 @@ use crate::scan_cost::{self, Cost, SortSize};
 use crate::sort_limit::columns_of;
 use crate::wanted::{Equal, Grouping, Share, Then, Wanted};
 use crate::simplify::{simplify_expr, split_conjuncts};
+use crate::subplan;
 
 /// Distinct `Aggref` (level 0) expressions found in `exprs`, in first-appearance order.
 pub fn collect_aggrefs(exprs: &[&BoundExpr]) -> Result<Vec<BoundExpr>> {
@@ -230,8 +231,8 @@ pub fn build_aggregate(
                         }
                     }
                 }
-                // This level's aggregates read the input rows, not the groups.
-                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth))
+                // This level's aggregates read the input rows, not the groups, and so do the grouping expressions.
+                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth) || depth == 0 && group_exprs.contains(n))
             })?;
         }
         if let Some(sets) = &mut grouping_sets {
@@ -310,15 +311,13 @@ pub fn build_aggregate(
 pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<PlanNode> {
     let level = st.cur_level;
     let n = a.group_exprs.len();
-    let mut aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
-    for call in &mut aggs {
-        let exprs = call.args.iter_mut().chain(&mut call.direct_args).chain(&mut call.filter);
-        for e in exprs.chain(call.order_by.iter_mut().map(|k| &mut k.expr)) {
-            crate::subplan::process_sublinks_at(st, e)?;
-        }
-    }
     let wanted = st.wanted.take().unwrap_or_default();
-    let having = crate::subplan::process_sublinks_in(st, a.having.clone())?;
+    let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
+    vars.extend(a.aggrefs.iter().cloned());
+    let mut having = Vec::with_capacity(a.having.len());
+    for h in &a.having {
+        having.push(subplan::process_sublinks_over(st, &vars, h.clone())?);
+    }
     let having = crate::qual_order::filter(st, having);
     let equal = Equal::in_rows_of(&a.input);
     // One of several keys that are always equal tells the groups apart.
@@ -340,9 +339,11 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {
         return Ok(node);
     }
-
-    let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
-    vars.extend(a.aggrefs.iter().cloned());
+    let child = subplan::compute_keys(st, child, a.group_exprs.iter())?;
+    let mut aggs: Vec<AggCall> = Vec::with_capacity(a.aggrefs.len());
+    for call in &a.aggrefs {
+        aggs.push(agg_call(&subplan::process_parts_over(st, &child.vars, call.clone())?)?);
+    }
     let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
 
     let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {

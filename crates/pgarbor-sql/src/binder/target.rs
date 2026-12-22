@@ -143,6 +143,11 @@ pub fn figure_colname(b: &mut Binder, e: &Expr) -> Result<String> {
     Ok(truncate_ident(&name, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(name))
 }
 
+/// PG `FigureIndexColname`: the name an index gives an expression key, `None` when nothing in it has one.
+pub(super) fn figure_index_colname(b: &mut Binder, e: &Expr) -> Result<Option<String>> {
+    Ok(figure_inner(b, e, None)?.1)
+}
+
 /// Origin of a bound expression (module docs).
 pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
     // A VIRTUAL generated column that expands to a bare column is a relabel around it.
@@ -414,6 +419,11 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
                 None => figure_inner(b, root, None)?,
             }
         }
+        // `t.*` that is not expanded: the star is no name, so the relation's is the last one.
+        Expr::QualifiedWildcard(name, _) => match name.0.last().and_then(|p| p.as_ident()) {
+            Some(id) => named_or_none(plain_name(id)),
+            None => (0, None),
+        },
         // Parentheses are transparent in the grammar.
         Expr::Nested(inner) => figure_inner(b, inner, bound)?,
         Expr::Collate { expr: inner, .. } => figure_inner(b, inner, None)?,

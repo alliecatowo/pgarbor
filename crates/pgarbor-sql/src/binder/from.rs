@@ -69,7 +69,7 @@ use sqlparser::ast::{
 use super::context::{Binder, ExprCtx};
 use super::{coerce, cte, expr, expr_func, join, scope, select, types, values};
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
+use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
 use crate::names::QualName;
 use crate::parser;
 
@@ -96,13 +96,25 @@ pub fn bind_from_clause(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<F
 fn bind_from_items(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<FromItem>> {
     let mut out = Vec::with_capacity(from.len());
     for twj in from {
-        let mut item = bind_table_factor(b, &twj.relation, true)?;
-        for j in &twj.joins {
-            item = join::bind_join(b, item, j)?;
-        }
-        out.push(item);
+        out.push(bind_joined(b, twj, true)?);
     }
     Ok(out)
+}
+
+/// Stack PG's `transformFromClauseItem` uses for a join, in bytes.
+const JOIN_FRAME: u32 = 336;
+
+/// A factor followed by its joins. PG binds the outermost join first and its left side below it, so the factor is as deep
+/// as there are joins; 54001 when that is too deep for it.
+fn bind_joined(b: &mut Binder, twj: &TableWithJoins, lateral_ok: bool) -> Result<FromItem> {
+    let frames = u32::try_from(twj.joins.len()).unwrap_or(u32::MAX).saturating_mul(JOIN_FRAME);
+    b.enter(frames)?;
+    let mut item = bind_table_factor(b, &twj.relation, lateral_ok)?;
+    for j in &twj.joins {
+        item = join::bind_join(b, item, j)?;
+        b.leave(JOIN_FRAME);
+    }
+    Ok(item)
 }
 
 /// Bind one table factor (without joins); registers range entry + namespace item in the innermost
@@ -211,10 +223,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
             let base = b.scope()?.namespace.len();
-            let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
-            for j in &table_with_joins.joins {
-                item = join::bind_join(b, item, j)?;
-            }
+            let item = bind_joined(b, table_with_joins, lateral_ok)?;
             if let Some(alias) = alias {
                 join::apply_join_alias(b, base, alias)?;
             }
@@ -476,7 +485,10 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
-    if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
+    // Text that is only stored (a view's query, `keep_virtual_columns`) names the views it reads: they are expanded when
+    // it is read, so making a view costs the same whatever is below it.
+    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    if rel.kind == RelKind::View && !rel.is_virtual() && !stored_only {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {
@@ -493,9 +505,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    // Text that is only stored (a view's query, `keep_virtual_columns`) takes no policy: they apply
-    // when it is read.
-    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    // Stored text takes no policy: they apply when it is read.
     let entry = if stored_only { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }
@@ -970,6 +980,17 @@ fn sample_args(f: &Function) -> Result<Vec<&Expr>> {
     }
 }
 
+/// The table of a range entry, which row security may have put into a sub-select. The planner takes it out again
+/// (`secured_table`), so what is stored there belongs to the level of `entry` itself.
+fn sampled_table(entry: &mut RangeEntry) -> Option<&mut RangeKind> {
+    if !entry.access.rls_wrapper {
+        return Some(&mut entry.kind);
+    }
+    let RangeKind::Subquery { query } = &mut entry.kind else { return None };
+    let QueryBody::Select(sel) = &mut query.body else { return None };
+    sel.range_table.first_mut().map(|table| &mut table.kind)
+}
+
 /// PG `transformRangeTableSample`: check the relation kind, the method and the argument count, then
 /// bind the arguments, which see no other item of this FROM level.
 fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, clause: SampleClause<'_>) -> Result<()> {
@@ -984,7 +1005,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     };
     let FromItem::Range(rt) = item else { return Err(wrong_object()) };
     let index = (*rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("invalid range table index"))?;
-    let oid = match b.scope_mut()?.range_table.get(index).map(|e| &e.kind) {
+    let oid = match b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
         Some(RangeKind::Relation {
             oid, rel_kind: RelKind::Table | RelKind::MatView | RelKind::PartitionedTable, ..
         }) => *oid,
@@ -1049,7 +1070,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
         item.lateral_ok = ok;
     }
     let bound = bound?;
-    if let Some(RangeKind::Relation { sample, .. }) = b.scope_mut()?.range_table.get_mut(index).map(|e| &mut e.kind) {
+    if let Some(RangeKind::Relation { sample, .. }) = b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
         *sample = Some(Box::new(bound));
     }
     Ok(())

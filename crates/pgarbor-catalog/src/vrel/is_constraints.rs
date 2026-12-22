@@ -134,6 +134,7 @@ impl VirtualRelation for IsCheckConstraints {
 /// The current user's view of one snapshot: role graph for `pg_has_role` / privilege checks and
 /// the name of the current database (`current_database()`).
 struct Vis<'a> {
+    env: &'a CatalogEnv,
     snap: &'a CatalogSnapshot,
     graph: RoleGraph,
     user: Oid,
@@ -148,7 +149,7 @@ impl<'a> Vis<'a> {
             .database(db_oid)
             .map(|db| db.name.as_str())
             .ok_or_else(|| PgError::internal(format!("current database {db_oid} is not in the catalog")))?;
-        Ok(Vis { snap, graph: RoleGraph::build(snap, db_oid)?, user: env.current_user(), database })
+        Ok(Vis { env, snap, graph: RoleGraph::build(snap, db_oid)?, user: env.current_user(), database })
     }
 
     /// Schema name of a namespace OID (a missing namespace is catalog corruption).
@@ -498,7 +499,7 @@ fn check_constraints_rows(env: &CatalogEnv) -> Result<Vec<Row>> {
                 continue;
             }
             let clause: Cow<str> = match c.kind {
-                ConstraintKind::Check => Cow::Borrowed(check_of(c)?.sql.as_str()),
+                ConstraintKind::Check => v.env.list_stored(c.text_owner(), check_of(c)?),
                 _ => {
                     // `<column> IS NOT NULL`, or `VALUE IS NOT NULL` for domains (no column).
                     let attname = if c.table != 0 {

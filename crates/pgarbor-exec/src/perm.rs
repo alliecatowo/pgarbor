@@ -107,7 +107,7 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
-            // No grant names a system column.
+            // No grant names a system column: the privilege has to be on the table.
             if attnum < 0 {
                 return Err(permission_denied_for(relation_word(r.kind), &r.name));
             }

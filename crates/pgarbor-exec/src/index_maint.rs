@@ -5,7 +5,8 @@
 //! `access/index/genam.c` (`BuildIndexValueDescription`).
 //!
 //! ## Rules
-//! * Indexes are maintained for every `IndexDesc` of the table (`td.indexes`, PRIMARY KEY first).
+//! * Indexes are maintained for every `IndexDesc` of the table (`td.indexes`, PRIMARY KEY first), then
+//!   those a concurrent build is not done with (`td.unfinished`), by the rules of `index_unfinished`.
 //! * **Unique check** of entry `e` with `e.probe = Some(p)`: `ExecTxn::lock_and_read_latest(p,
 //!   ForUpdate, Block)` (waits for a concurrent inserter/deleter of the same key, then reports the
 //!   latest committed value merged with own writes). `Locked{value: Some(_)}` = a live conflicting
@@ -68,6 +69,7 @@ use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
 use crate::index_method::{self, compared};
+use crate::index_unfinished;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IdxKeyDesc, IndexDesc, TableDesc};
@@ -169,15 +171,29 @@ fn stored_key(ex: &mut Executor, idx: &IndexDesc, e: EntryKey, rowid: u64) -> Re
 /// unique index `index`, must be the only one with its key (module docs, "Deferrable unique indexes").
 pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64) -> Result<()> {
     let td = table_desc(&*ex.cx, table)?;
-    let idx = td.index(index).ok_or_else(|| PgError::internal(format!("cache lookup failed for index {index}")))?;
     let Some(row) = rowstore::get_row(ex, &td, rowid)? else { return Ok(()) };
+    match td.index(index) {
+        Some(idx) => recheck(ex, &td, idx, rowid, &row)?,
+        // REINDEX CONCURRENTLY has given the constraint its new index since.
+        None if index_unfinished::is_unfinished(&td, index) => {
+            for idx in td.indexes.iter().filter(|i| i.deferrable) {
+                recheck(ex, &td, idx, rowid, &row)?;
+            }
+        }
+        None => return Err(PgError::internal(format!("cache lookup failed for index {index}"))),
+    }
+    index_unfinished::settle(ex, &td, rowid, &row)
+}
+
+/// [`fire_unique_recheck`] in one finished index, for the stored image `row`.
+fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     if !idx.exclusion.is_empty() {
-        return crate::exclusion::check(ex, &td, idx, rowid, &row);
+        return crate::exclusion::check(ex, td, idx, rowid, row);
     }
     if idx.is_compared() {
-        return compared::check_unique(ex, &td, idx, rowid, &row);
+        return compared::check_unique(ex, td, idx, rowid, row);
     }
-    let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
+    let Some(e) = index_key::make_entry(ex, idx, rowid, row)? else { return Ok(()) };
     let Some(probe) = &e.probe else { return Ok(()) };
     let own = index_key::with_rowid(probe, rowid);
     if ex.txn().get(&own)?.is_none() {
@@ -219,6 +235,7 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
         }
         check_exclusion(ex, td, idx, rowid, row, &mut rechecks)?;
     }
+    index_unfinished::row_changed(ex, td, rowid, None, Some(row))?;
     Ok(rechecks)
 }
 
@@ -259,7 +276,7 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
             ex.txn().delete_without_existence_read(&key)?;
         }
     }
-    Ok(())
+    index_unfinished::row_changed(ex, td, rowid, Some(old_row), None)
 }
 
 /// Whether an UPDATE assigning `cols` can change the entries of `idx`. Conservative: expression
@@ -331,6 +348,7 @@ pub fn update_entries(
         }
         check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
     }
+    index_unfinished::row_changed(ex, td, rowid, Some(old_row), Some(new_row))?;
     Ok(rechecks)
 }
 
@@ -351,7 +369,22 @@ pub fn find_conflict(
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
-        let blocker = match probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)? {
+        let mut probe = probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)?;
+        if matches!(probe, Probe::Done(None)) && arbiters.is_none() {
+            probe = match index_unfinished::look(ex, td, row)? {
+                index_unfinished::Look::Clear => probe,
+                index_unfinished::Look::Wait(writer) => Probe::Wait(writer),
+                index_unfinished::Look::Conflict(idx, rowid) => {
+                    crate::exclusion::release_all(ex, td)?;
+                    Probe::Done(Some(if lock_row {
+                        conflicting_row(ex, td, idx, rowid)?
+                    } else {
+                        ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false }
+                    }))
+                }
+            };
+        }
+        let blocker = match probe {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
                 Some(blocker) => blocker,
                 None => return Ok(None),
@@ -593,6 +626,18 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     }
 }
 
+/// Write the data of every index of `td` again, after its rows got other images or places. Returns the
+/// sizes of the valid ones.
+pub(crate) fn rebuild_all(ex: &mut Executor, td: &TableDesc) -> Result<Vec<BuiltIndex>> {
+    for idx in td.indexes.iter().chain(&td.unfinished) {
+        rowstore::delete_relation_data(ex, idx.oid)?;
+    }
+    for idx in &td.unfinished {
+        index_unfinished::refill(ex, td, idx)?;
+    }
+    td.indexes.iter().map(|idx| build_index(ex, td, idx)).collect()
+}
+
 /// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
 /// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
 pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
@@ -700,7 +745,9 @@ mod tests {
                 storage: None,
             compression: None,
             }],
+            unfinished: Vec::new(),
             indexes: vec![IndexDesc {
+                valid: true,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,

@@ -38,12 +38,12 @@ use std::rc::Rc;
 
 use pgarbor_common::time::Instant;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_plan::plan::{CteBodyPlan, CteDef, CteScan, OutCol, Plan, PlanNode, WorkTableScan};
+use pgarbor_plan::plan::{BindCtesNode, CteBind, CteBodyPlan, CteDef, CteScan, OutCol, Plan, PlanNode, WorkTableScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
-use crate::eval::eval_opt_qual;
+use crate::eval::{eval, eval_opt_qual};
 use crate::runtime::{CteBodyRt, CteRt, CteState, Executor, RecStream, Row, RowSource, UnionStats};
 use crate::sortutil::row_key_bytes;
 
@@ -122,6 +122,91 @@ impl RowSource for WorkTableScanOp {
         self.pos = 0;
         Ok(())
     }
+}
+
+/// `BindCtes` operator: gives the WITH queries of a query level the outer columns they read.
+struct BindCtesOp {
+    input: Box<dyn RowSource>,
+    binds: Vec<CteBind>,
+    ctes: Vec<u32>,
+    subplans: Vec<u32>,
+    /// The frame the values are of ([`Executor::epoch`]).
+    bound: Option<u64>,
+}
+
+impl BindCtesOp {
+    /// Take the present values of the outer columns, unless they are those of the last time.
+    fn bind(&mut self, ex: &mut Executor) -> Result<()> {
+        let epoch = ex.epoch();
+        if self.bound.replace(epoch) == Some(epoch) {
+            return Ok(());
+        }
+        for id in &self.ctes {
+            let idx = cte_index(ex, *id)?;
+            restart_cte(ex, idx);
+        }
+        for bind in &self.binds {
+            let values = bind.params.iter().map(|p| eval(ex, p, &[])).collect::<Result<Vec<Datum>>>()?;
+            let idx = cte_index(ex, bind.cte_id)?;
+            ex.rt.ctes[idx].params = Some(Rc::new(values));
+        }
+        for id in &self.subplans {
+            let plan = ex.rt.subplans.get_mut(*id as usize);
+            plan.ok_or_else(|| PgError::internal(format!("sub-plan {id} is not in the runtime")))?.cache = None;
+        }
+        Ok(())
+    }
+}
+
+impl RowSource for BindCtesOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if self.bound.is_none() {
+            self.bind(ex)?;
+        }
+        self.input.next(ex)
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.bind(ex)?;
+        self.input.rescan(ex, params)
+    }
+}
+
+/// Builds the operator that gives CTEs their outer columns.
+pub fn build_bind_ctes(n: &BindCtesNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let input = b.child(&n.input)?;
+    Ok(Box::new(BindCtesOp { input, binds: n.binds.clone(), ctes: n.ctes.clone(), subplans: n.subplans.clone(), bound: None }))
+}
+
+/// Forget what CTE `idx` returned: its next reader runs it from the start.
+fn restart_cte(ex: &mut Executor, idx: usize) {
+    let epoch = ex.new_epoch();
+    let cte = &mut ex.rt.ctes[idx];
+    cte.restart |= cte.state != CteState::Pending;
+    cte.state = CteState::Pending;
+    cte.rows = Rc::new(Vec::new());
+    cte.worktable.borrow_mut().clear();
+    cte.stream = RecStream::default();
+    cte.epoch = epoch;
+    let union = cte.union.iter().flat_map(|u| [&u.working, &u.next]);
+    for store in cte.store.iter().chain(union) {
+        store.borrow_mut().clear();
+    }
+}
+
+/// Run `f` as the body of CTE `idx`: with the outer columns it reads, and apart from its readers, for what those do
+/// between two rows does not outdate what the operators of the body have buffered.
+fn in_body<T>(ex: &mut Executor, idx: usize, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+    let readers = std::mem::replace(&mut ex.rt.epoch, ex.rt.ctes[idx].epoch);
+    let params = ex.rt.ctes[idx].params.clone();
+    let framed = params.is_some();
+    ex.rt.outer.extend(params);
+    let result = f(ex);
+    if framed {
+        ex.rt.outer.pop();
+    }
+    ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
+    result
 }
 
 /// Index of CTE `id` in `Runtime::ctes` (normally `id` itself).
@@ -221,6 +306,8 @@ pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
         worktable: Rc::new(RefCell::new(Vec::new())),
         stream: RecStream::default(),
         epoch: 0,
+        params: None,
+        restart: false,
         store: b.cte_store(def),
         union,
     })
@@ -250,13 +337,16 @@ fn keep_row(ex: &mut Executor, idx: usize, row: Row) {
 fn advance_rows(ex: &mut Executor, idx: usize) -> Result<()> {
     let mut body = std::mem::replace(&mut ex.rt.ctes[idx].body, CteBodyRt::Taken);
     ex.rt.ctes[idx].state = CteState::Running;
-    // What the readers do between two rows does not outdate what the operators of the body have buffered.
-    let readers = std::mem::replace(&mut ex.rt.epoch, ex.rt.ctes[idx].epoch);
-    let result = match &mut body {
-        CteBodyRt::Modify(op) | CteBodyRt::Query(op) => op.next(ex),
+    let restart = std::mem::take(&mut ex.rt.ctes[idx].restart);
+    let result = in_body(ex, idx, |ex| match &mut body {
+        CteBodyRt::Modify(op) | CteBodyRt::Query(op) => {
+            if restart {
+                op.rescan(ex, &[])?;
+            }
+            op.next(ex)
+        }
         _ => Err(PgError::internal("CTE body is already being evaluated")),
-    };
-    ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
+    });
     ex.rt.ctes[idx].body = body;
     ex.rt.ctes[idx].state = CteState::Streaming;
     match result? {
@@ -276,15 +366,17 @@ fn advance_recursive(ex: &mut Executor, idx: usize) -> Result<()> {
     ex.rt.ctes[idx].state = CteState::Running;
     let node = ex.rt.ctes[idx].union.as_ref().map(|u| u.node);
     let began = node.map(|_| Instant::now());
-    let readers = std::mem::replace(&mut ex.rt.epoch, ex.rt.ctes[idx].epoch);
-    let result = match &mut body {
+    let restart = std::mem::take(&mut ex.rt.ctes[idx].restart);
+    let result = in_body(ex, idx, |ex| match &mut body {
         CteBodyRt::Recursive { non_recursive, recursive, union_all, collations } => {
+            if restart {
+                non_recursive.rescan(ex, &[])?;
+            }
             step_recursive(ex, idx, &mut **non_recursive, &mut **recursive, *union_all, collations)
         }
         _ => Err(PgError::internal("advance of a CTE that is not recursive")),
-    };
+    });
     ex.rt.ctes[idx].body = body;
-    ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
     if let (Some(began), Some(node)) = (began, node) {
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if let Some(stats) = &ex.rt.stats {
@@ -489,6 +581,8 @@ mod tests {
             worktable: wt,
             stream: RecStream::default(),
             epoch: 0,
+            params: None,
+            restart: false,
             store: None,
             union: None,
         }

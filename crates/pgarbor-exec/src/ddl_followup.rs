@@ -280,6 +280,12 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         }
     }
 
+    // The new indexes are complete, also in place of one that a concurrent build left invalid (PG
+    // `reindex_index`).
+    let invalid: Vec<Oid> = ex.se().env.snapshot().indexes_of(table).iter().filter(|i| !i.valid).map(|i| i.oid).collect();
+    if !invalid.is_empty() {
+        crate::ddl_driver::run_ddl(ex.cx, |ddl| invalid.iter().try_for_each(|index| ddl.set_index_valid(*index, true)))?;
+    }
     let mut td = tabledesc::build_table_desc(ex.se(), table)?;
     // Short rows (stored before an ADD COLUMN) complete with the OLD type's missing value.
     for (attnum, datum) in old_missings {
@@ -329,10 +335,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
 
-    for idx in &td.indexes {
-        rowstore::delete_relation_data(ex, idx.oid)?;
-    }
-    td.indexes.iter().map(|idx| index_maint::build_index(ex, &td, idx)).collect()
+    index_maint::rebuild_all(ex, &td)
 }
 
 /// The change of one composite type's attribute list.
@@ -432,12 +435,7 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
         changed = true;
     }
     if changed {
-        for idx in &td.indexes {
-            rowstore::delete_relation_data(ex, idx.oid)?;
-        }
-        for idx in &td.indexes {
-            index_maint::build_index(ex, &td, idx)?;
-        }
+        index_maint::rebuild_all(ex, &td)?;
     }
     Ok(())
 }

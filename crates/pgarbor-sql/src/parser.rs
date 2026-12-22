@@ -480,6 +480,7 @@ fn stage_tokens(
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
+        let toks = unwrap_left_joins(toks);
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
         let toks = public_before_grantees(toks);
@@ -962,6 +963,54 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
         }
     }
     true
+}
+
+/// `FROM ((((a JOIN b ..) JOIN c ..) JOIN d ..) JOIN e ..)`: parentheses around the left side of a join say what the
+/// grammar does without them, and PG builds the same tree. sqlparser 0.63 reads every one of them as a sub-query first and
+/// goes through all inside it again, so a deep nest takes time that grows with its square. They are left out here when
+/// there are many. A pair is such a side when a join follows it and it holds a join itself.
+fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    /// Nests up to this deep cost nothing to read again.
+    const FEW: usize = 16;
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let is = |k: usize, token: &Token| sig.get(k).is_some_and(|&i| toks[i].token == *token);
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut dropped = std::collections::HashSet::new();
+    let mut k = 0;
+    while k < sig.len() {
+        let first = k + 1;
+        let deep = (is(k, &Token::Comma) || is(first, &Token::LParen) && word(k).as_deref() == Some("FROM"))
+            && (first..=first + FEW).all(|j| is(j, &Token::LParen));
+        if !deep {
+            k += 1;
+            continue;
+        }
+        // The pairs still open, with whether a join has been seen directly inside, up to the end of the first one.
+        let mut open: Vec<(usize, bool)> = Vec::new();
+        let leading = (first..sig.len()).find(|&j| !is(j, &Token::LParen)).unwrap_or(sig.len());
+        k = first;
+        while k < sig.len() {
+            if is(k, &Token::LParen) {
+                open.push((k, false));
+            } else if is(k, &Token::RParen) {
+                let Some((start, joined)) = open.pop() else { break };
+                let join = matches!(word(k + 1).as_deref(), Some("JOIN" | "CROSS" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "NATURAL"));
+                if start < leading && joined && join {
+                    dropped.extend([sig[start], sig[k]]);
+                }
+                if open.is_empty() {
+                    break;
+                }
+            } else if let Some((_, joined)) = open.last_mut() {
+                *joined |= word(k).as_deref() == Some("JOIN");
+            }
+            k += 1;
+        }
+    }
+    if dropped.is_empty() {
+        return toks;
+    }
+    toks.into_iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, t)| t).collect()
 }
 
 /// `GROUP BY GROUPING SETS (a, GROUPING SETS (b, CUBE (c)), ROLLUP (d, e))`: sqlparser 0.63 reads only
@@ -3659,21 +3708,33 @@ fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// `t.* IS DISTINCT FROM u.*`, `t.*::text`: a whole-row star that is an operand is the composite value
-/// (PG `columnref`, which only expands a star that is a whole target item). sqlparser ends a select item
-/// at the `*`, so the reference is parenthesized when an operator follows it.
+/// `t.* IS DISTINCT FROM u.*`, `t.*::text`, `ARRAY[t.*]`: a whole-row star that is an operand or an array
+/// element is the composite value (PG `columnref`, which only expands a star that is a whole target item).
+/// sqlparser ends an expression at the `*`, so the reference is parenthesized there.
 fn parenthesize_operand_star(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is_operator = |j: usize| {
-        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon)
-            || matches!(bare_word(&toks[j].token).as_deref(), Some("IS" | "ISNULL" | "NOTNULL" | "IN"))
+        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon | Token::StringConcat)
+            || matches!(
+                bare_word(&toks[j].token).as_deref(),
+                Some("IS" | "ISNULL" | "NOTNULL" | "IN" | "NOT" | "BETWEEN" | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" | "END" | "OPERATOR")
+            )
     };
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let token = |k: usize| significant.get(k).map(|&i| &toks[i].token);
     let mut opens = Vec::new();
     let mut closes = Vec::new();
-    for k in 2..significant.len() {
-        let star = matches!(token(k), Some(Token::Mul)) && matches!(token(k - 1), Some(Token::Period));
-        if !star || !significant.get(k + 1).is_some_and(|&j| is_operator(j)) {
+    // Whether each open parenthesis or bracket is a bracket.
+    let mut brackets: Vec<bool> = Vec::new();
+    for k in 0..significant.len() {
+        match token(k) {
+            Some(Token::LBracket) => brackets.push(true),
+            Some(Token::LParen) => brackets.push(false),
+            Some(Token::RBracket | Token::RParen) => drop(brackets.pop()),
+            _ => {}
+        }
+        let star = k >= 2 && matches!(token(k), Some(Token::Mul)) && matches!(token(k - 1), Some(Token::Period));
+        let element = brackets.last() == Some(&true);
+        if !star || !(element || significant.get(k + 1).is_some_and(|&j| is_operator(j))) {
             continue;
         }
         // Back over the qualifier: `name`, `schema.name`, `db.schema.name`.

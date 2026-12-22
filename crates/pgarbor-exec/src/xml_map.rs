@@ -107,7 +107,7 @@ fn clause_lock(query: &BoundQuery) -> Option<LockStrength> {
 /// The strength of the outermost row lock below `node`.
 fn node_lock(node: &PlanNode) -> Option<LockStrength> {
     match &node.kind {
-        NodeKind::LockRows(lock) => Some(lock.strength),
+        NodeKind::LockRows(lock) => lock.targets.first().map(|table| table.strength),
         _ => node.children().into_iter().find_map(node_lock),
     }
 }

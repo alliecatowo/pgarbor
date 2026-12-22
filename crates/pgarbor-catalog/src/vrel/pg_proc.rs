@@ -46,6 +46,9 @@
 //! ## pg_language
 //! `builtin::LANGUAGES` (internal 12, c 13, sql 14, plpgsql 13647): `oid, lanname, lanowner,
 //! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
+use crate::env::CatalogEnv;
+use crate::vrel::rowbuild::expr_list;
+use crate::printer::TextOwner;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
@@ -94,7 +97,7 @@ impl VirtualRelation for PgProc {
             if name.map_or(false, |n| f.name != n) || nsp.map_or(false, |n| f.namespace != n) {
                 continue;
             }
-            rows.push(user_proc_row(schema, f)?);
+            rows.push(user_proc_row(ctx.env, schema, f)?);
         }
         Ok(rows)
     }
@@ -369,13 +372,12 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
 }
 
 /// One `pg_proc` row for a user-defined function (module docs, `pg_proc`).
-fn user_proc_row(schema: &'static SystemRel, f: &Function) -> Result<Row> {
+fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> Result<Row> {
     let in_types = f.in_arg_types();
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
     let modes: Vec<u8> = f.args.iter().map(|a| a.mode.as_char()).collect();
     let names: Vec<String> = f.args.iter().map(|a| a.name.clone()).collect();
-    let defaults: Vec<&str> = f.args.iter().filter_map(|a| a.default.as_ref().map(|e| e.sql.as_str())).collect();
-    let joined_defaults = defaults.join(", ");
+    let defaults = expr_list(env, TextOwner::Constant, f.args.iter().filter_map(|a| a.default.as_ref()));
     // PG fills proallargtypes/proargmodes only when some argument is not IN; proargnames whenever
     // any argument is named.
     let (allargtypes, argmodes) = if f.all_in() {
@@ -386,7 +388,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function) -> Result<Row> {
     let argnames = if names.iter().all(|n| n.is_empty()) { Datum::Null } else { d::text_array(&names) };
     let config = if f.config.is_empty() { Datum::Null } else { d::text_array(&f.config) };
     let sqlbody = match &f.sql_body {
-        Some(e) => d::text(&e.sql),
+        Some(e) => d::text(&env.list_stored(TextOwner::Routine(f), e)),
         None => Datum::Null,
     };
     let module = (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten();
@@ -416,7 +418,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function) -> Result<Row> {
         .set("proargnames", argnames)
         .set(
             "proargdefaults",
-            if defaults.is_empty() { Datum::Null } else { d::text(&joined_defaults) },
+            defaults,
         )
         .set("protrftypes", Datum::Null)
         .set("prosrc", d::text(&f.body))
