@@ -194,6 +194,9 @@ pub fn default_opclass(env: &CatalogEnv, type_oid: Oid, method: IndexMethod) -> 
     let coerced = match t {
         1043 => Some(25), // varchar -> text
         650 => Some(869), // cidr -> inet
+        // reg* -> oid: regproc, regprocedure, regoper, regoperator, regclass, regtype, regrole,
+        // regnamespace, regconfig, regdictionary, regcollation.
+        24 | 2202..=2206 | 4096 | 4089 | 3734 | 3769 | 4191 => Some(26),
         _ => None,
     };
     if let Some(o) = coerced.and_then(find) {
@@ -402,7 +405,7 @@ pub fn validate_options(method: IndexMethod, opts: &[String]) -> Result<Vec<Stri
                 parse_bool_option(v).ok_or_else(|| bad_value("boolean", name, v))?;
             }
             OptKind::Int { min, max } => {
-                let n: i64 = v.parse().map_err(|_| bad_value("integer", name, v))?;
+                let n = i64::from(parse_reloption_int(v).ok_or_else(|| bad_value("integer", name, v))?);
                 if !(min..=max).contains(&n) {
                     return Err(errors::option_out_of_bounds(v, name, &min.to_string(), &max.to_string()));
                 }
@@ -425,11 +428,37 @@ pub fn validate_options(method: IndexMethod, opts: &[String]) -> Result<Vec<Stri
     Ok(out)
 }
 
+/// The value of an integer storage parameter (PG `parse_int` without units): decimal, `0x` hexadecimal
+/// or leading-zero octal, or a fraction/exponent spelling rounded half to even. `None` when the text is
+/// not a number or does not fit an `integer`.
+pub fn parse_reloption_int(s: &str) -> Option<i32> {
+    let t = s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let (negative, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) => (16, hex),
+        None if body.len() > 1 && body.starts_with('0') => (8, &body[1..]),
+        None => (10, body),
+    };
+    if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) {
+        let n = i64::from_str_radix(digits, radix).ok()?;
+        return i32::try_from(if negative { -n } else { n }).ok();
+    }
+    if !t.contains(['.', 'e', 'E']) || !body.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let f = t.parse::<f64>().ok()?.round_ties_even();
+    (f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX)).then_some(f as i32)
+}
+
 /// Integer storage parameter `name` of an index, `default` when it is not set.
 pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
     opts.iter()
         .find_map(|o| match split_option(o) {
-            (n, Some(v)) if n == name => v.parse().ok(),
+            (n, Some(v)) if n == name => parse_reloption_int(v).map(i64::from),
             _ => None,
         })
         .unwrap_or(default)
@@ -438,6 +467,16 @@ pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloption_integers_accept_parse_int_spellings() {
+        for (text, value) in [("0x46", 70), ("70.4", 70), ("70.5", 70), ("0106", 70), (" 7e1 ", 70), ("-1", -1), ("0", 0)] {
+            assert_eq!(parse_reloption_int(text), Some(value), "{text}");
+        }
+        for text in ["", "abc", "08", "0x", "--1", "1k", "nan", "3000000000"] {
+            assert_eq!(parse_reloption_int(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn rules_cover_only_implemented_classes() {

@@ -316,10 +316,7 @@ fn check_option_value(name: &str, value: &str, ty: &OptTy) -> Result<()> {
             }
         }
         OptTy::Int(min, max) => {
-            let n: i64 = value.trim().parse().map_err(|_| invalid("integer"))?;
-            if n < i32::MIN as i64 || n > i32::MAX as i64 {
-                return Err(invalid("integer"));
-            }
+            let n = i64::from(crate::index_am::parse_reloption_int(value).ok_or_else(|| invalid("integer"))?);
             if n < *min || n > *max {
                 return Err(errors::option_out_of_bounds(value, name, &min.to_string(), &max.to_string()));
             }
