@@ -197,7 +197,11 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         Some(resolve_column_list(b, &ins.columns, &target)?)
     };
     // sqlparser 0.63 has no OVERRIDING clause in its `Insert` node; the parser strips it and passes it here.
-    let overriding: Option<Overriding> = b.overriding.take();
+    let at = ins.insert_token.0.span.start;
+    let overriding: Option<Overriding> = match b.cte_overriding.iter().find(|(head, _)| *head == at) {
+        Some((_, overriding)) => Some(*overriding),
+        None => b.overriding.take(),
+    };
 
     let mut written_rows = Vec::new();
     let (source, columns, source_coercion) = match ins.source.as_deref() {

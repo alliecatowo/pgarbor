@@ -624,23 +624,43 @@ fn attempt(target: &mut Session, sql: &str) -> Result<std::result::Result<(), Pg
     Ok(outcome)
 }
 
-/// A single statement deleting the old rows of `pending`, so that constraints checked at the end
-/// of a statement see all of them gone, as for rows referring to each other.
-fn delete_together(pending: &[&Pending]) -> Option<String> {
-    let mut keys: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+/// A single statement reaching the final state of `pending`: it deletes the old row of every
+/// delete and update, then inserts the updated and inserted rows. Constraints checked at the end of
+/// a statement see only that state, as for rows referring to each other, and no unique value is
+/// taken while another row still holds it, as when rows swapped values. The caller's comparison
+/// of the parent's rows refuses any referential action the deletes may have fired.
+fn replace_together(pending: &[Pending]) -> Option<String> {
+    let mut old: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+    let mut updated: BTreeMap<u32, (&TableChanges, Vec<&Row>)> = BTreeMap::new();
+    let mut inserts = Vec::new();
     for p in pending {
-        let Some(change) = p.old else { continue };
-        keys.entry(p.table.table.oid).or_insert_with(|| (p.table, Vec::new())).1.push(matching(&p.table.shape, change));
+        let Some(change) = p.old else {
+            inserts.push(p.sql.clone());
+            continue;
+        };
+        let oid = p.table.table.oid;
+        old.entry(oid).or_insert_with(|| (p.table, Vec::new())).1.push(matching(&p.table.shape, change));
+        if let Some(row) = &change.after {
+            updated.entry(oid).or_insert_with(|| (p.table, Vec::new())).1.push(row);
+        }
     }
-    let deletes: Vec<String> = keys.values().enumerate().map(|(n, (t, rows))| {
+    if old.is_empty() {
+        return None;
+    }
+    inserts.extend(updated.values().map(|(t, rows)| insert_statement(t, rows)));
+    let mut ctes: Vec<String> = old.values().enumerate().map(|(n, (t, rows))| {
         format!("d{n} AS (DELETE FROM ONLY {} WHERE {} RETURNING 1)", t.table.sql, any_of(rows))
     }).collect();
-    (!deletes.is_empty()).then(|| format!("WITH {} SELECT count(*) FROM d0", deletes.join(", ")))
+    // A data-modifying CTE runs when first read and the unread ones last, so reading every delete
+    // in the main query puts all of them before the inserts.
+    let counts: Vec<String> = (0..ctes.len()).map(|n| format!("(SELECT count(*) FROM d{n})")).collect();
+    ctes.extend(inserts.iter().enumerate().map(|(n, sql)| format!("i{n} AS ({sql} RETURNING 1)")));
+    Some(format!("WITH {} SELECT {}", ctes.join(", "), counts.join(", ")))
 }
 
 /// Run all row changes, deletes first. A statement that violates a constraint is retried after the
 /// others, so that rows referring to each other can go in any order. When a whole pass makes no
-/// progress, the remaining deletes run as one statement; if that fails too, the error is reported.
+/// progress, the remaining changes run as one statement; if that fails too, the error is reported.
 fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
     let mut pending = Vec::new();
     let order: [fn(&RowChange) -> bool; 2] =
@@ -676,16 +696,14 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             }
         }
         if failed.len() == before {
-            let deletes: Vec<&Pending> =
-                failed.iter().filter(|p| p.old.is_some_and(|c| c.after.is_none())).collect();
-            let together = match delete_together(&deletes) {
+            let together = match replace_together(&failed) {
                 Some(sql) => attempt(target, &sql)?.is_ok(),
                 None => false,
             };
             if !together {
                 return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
             }
-            failed.retain(|p| p.old.is_none_or(|c| c.after.is_some()));
+            break;
         }
         pending = failed;
     }

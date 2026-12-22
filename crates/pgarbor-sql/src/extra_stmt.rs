@@ -476,6 +476,8 @@ pub struct RoutineStmt {
     pub is_return: bool,
     pub parsed: Parsed,
     pub overriding: Option<Overriding>,
+    /// The clause of the `INSERT`s that are CTE bodies.
+    pub(crate) cte_overriding: crate::parser::CteOverriding,
     /// Source text, and where it starts in the submitted string (bytes).
     pub text: String,
     pub byte_start: usize,

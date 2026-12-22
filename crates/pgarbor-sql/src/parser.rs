@@ -110,6 +110,8 @@ pub struct RawStatement {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// The same clause of the `INSERT`s that are CTE bodies, by the position of their keyword.
+    pub cte_overriding: CteOverriding,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry.
     pub table_layout: Option<TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
@@ -263,6 +265,7 @@ pub(crate) fn stage_statement(
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
     let mut overriding = None;
+    let mut cte_overriding = Vec::new();
     let mut table_layout = None;
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
@@ -275,6 +278,8 @@ pub(crate) fn stage_statement(
     } else {
         let (toks, ov) = extract_insert_overriding(toks, src)?;
         overriding = ov;
+        let (toks, cte_ov) = extract_cte_overriding(toks, src)?;
+        cte_overriding = cte_ov;
         policy_as_option(&toks, src)?;
         let (toks, merge_ov) = merge_insert_forms(toks);
         if merge_ov.is_some() {
@@ -325,6 +330,7 @@ pub(crate) fn stage_statement(
         fk_set_groups,
         view_trailer,
         overriding,
+        cte_overriding,
         table_layout,
         schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
@@ -379,6 +385,7 @@ pub(crate) struct Staged {
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    pub(crate) cte_overriding: CteOverriding,
     table_layout: Option<TableLayout>,
     schema_elements: Vec<Staged>,
     pub(crate) text: String,
@@ -397,6 +404,7 @@ impl Staged {
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
             overriding: self.overriding,
+            cte_overriding: self.cte_overriding,
             table_layout: self.table_layout,
             schema_elements: self
                 .schema_elements
@@ -4226,6 +4234,30 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
     (out, overriding)
 }
 
+/// `OVERRIDING` clauses of data-modifying CTEs, keyed by where their `INSERT` keyword starts.
+pub(crate) type CteOverriding = Vec<(sqlparser::tokenizer::Location, crate::ir::stmt::Overriding)>;
+
+/// [`extract_insert_overriding`] for every `AS [[NOT] MATERIALIZED] (INSERT ...)`.
+fn extract_cte_overriding(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWithSpan>, CteOverriding)> {
+    let mut found = Vec::new();
+    let mut at = next_significant(&toks, 0);
+    let mut previous = None;
+    while let Some(i) = at {
+        if matches!(toks[i].token, Token::LParen) && matches!(previous.as_deref(), Some("AS" | "MATERIALIZED")) {
+            if let Some(body) = next_significant(&toks, i + 1) {
+                let (rest, overriding) = extract_insert_overriding(toks.split_off(body), src)?;
+                if let (Some(head), Some(overriding)) = (rest.first(), overriding) {
+                    found.push((head.span.start, overriding));
+                }
+                toks.extend(rest);
+            }
+        }
+        previous = bare_word(&toks[i].token);
+        at = next_significant(&toks, i + 1);
+    }
+    Ok((toks, found))
+}
+
 /// gram.y `insert_rest`: `INSERT INTO t [AS a] [(cols)] OVERRIDING {SYSTEM|USER} VALUE <select>`. sqlparser 0.63
 /// has no such clause, so the three tokens are removed here and returned as an [`Overriding`](crate::ir::stmt::Overriding)
 /// for the binder. `DEFAULT VALUES` takes no OVERRIDING clause (syntax error at `DEFAULT`). A chunk that is not an
@@ -6309,6 +6341,10 @@ mod tests {
 
     #[test]
     fn insert_overriding_clause_is_extracted() {
+        let cte = parse("WITH a AS (INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)), \
+            b AS MATERIALIZED (INSERT INTO t (x) OVERRIDING USER VALUE VALUES (1)) SELECT 1").unwrap();
+        let kinds: Vec<_> = cte[0].cte_overriding.iter().map(|(_, k)| *k).collect();
+        assert_eq!(kinds, [Overriding::System, Overriding::User]);
         use crate::ir::stmt::Overriding;
         let sys = parse("INSERT INTO t (a) OVERRIDING SYSTEM VALUE VALUES (1)").unwrap();
         assert_eq!(sys[0].overriding, Some(Overriding::System));

@@ -867,6 +867,7 @@ impl RoutineStmt {
             table_layout: None,
             schema_elements: Vec::new(),
             overriding: self.overriding,
+            cte_overriding: self.cte_overriding.clone(),
             byte_start: self.byte_start,
             byte_end: self.byte_start + self.text.len(),
             pos: source.pos_of_byte(self.byte_start),

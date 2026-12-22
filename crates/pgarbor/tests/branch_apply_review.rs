@@ -111,3 +111,44 @@ fn rows_referring_to_each_other_are_deleted_together() {
     assert_eq!(rows(&mut main, "SELECT a FROM t"), vec![vec![Datum::Int4(3)]]);
     assert_eq!(rows(&mut main, "SELECT (SELECT count(*) FROM x) + (SELECT count(*) FROM y)"), vec![vec![Datum::Int8(0)]]);
 }
+
+#[test]
+fn swapped_unique_values_are_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE p(id int PRIMARY KEY); INSERT INTO p VALUES (0); \
+        CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int REFERENCES p, u int UNIQUE, \
+            g int GENERATED ALWAYS AS (u * 10) STORED); \
+        CREATE TABLE child(t_id int REFERENCES t); \
+        INSERT INTO t(n, u) VALUES (0, 1), (0, 2); INSERT INTO child VALUES (1), (2)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "UPDATE t SET u = 3 WHERE id = 1; UPDATE t SET u = 1 WHERE id = 2; \
+        UPDATE t SET u = 2 WHERE id = 1");
+    for dry_run in [true, false] {
+        let report = db.apply_branch("feat", dry_run).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!((report.inserted, report.updated, report.deleted), (0, 2, 0));
+    }
+    assert_eq!(rows(&mut main, "SELECT id,u,g FROM t ORDER BY id"), vec![
+        vec![Datum::Int4(1), Datum::Int4(2), Datum::Int4(20)],
+        vec![Datum::Int4(2), Datum::Int4(1), Datum::Int4(10)],
+    ]);
+}
+
+#[test]
+fn unique_swap_never_applies_a_referential_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(id int PRIMARY KEY, u int UNIQUE); \
+        CREATE TABLE child(t_id int REFERENCES t ON DELETE CASCADE); \
+        INSERT INTO t VALUES (1, 1), (2, 2); INSERT INTO child VALUES (1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "UPDATE t SET u = 3 WHERE id = 1; UPDATE t SET u = 1 WHERE id = 2; \
+        UPDATE t SET u = 2 WHERE id = 1");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(!report.applied);
+    assert!(report.conflicts.iter().any(|c| c.contains("public.child")), "{:?}", report.conflicts);
+    assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(1)]]);
+}
