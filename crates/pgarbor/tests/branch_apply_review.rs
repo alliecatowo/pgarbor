@@ -381,3 +381,25 @@ fn a_changed_primary_key_is_an_update_when_replacing_the_row_would_fire_its_casc
         }
     }
 }
+
+#[test]
+fn cascade_triggers_during_replay_leave_sequences_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE SEQUENCE s START 100; CREATE TABLE t(id int PRIMARY KEY); \
+        CREATE TABLE child(id int PRIMARY KEY, t_id int REFERENCES t ON DELETE CASCADE); INSERT INTO t VALUES (1)");
+    execute(&mut main, "CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS \
+        $$BEGIN PERFORM nextval('public.s'); RETURN OLD; END$$");
+    execute(&mut main, "CREATE TRIGGER bump AFTER DELETE ON child FOR EACH ROW EXECUTE FUNCTION bump()");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM t WHERE id = 1");
+    execute(&mut main, "INSERT INTO child VALUES (1, 1)");
+    for dry_run in [true, false] {
+        let report = db.apply_branch("feat", dry_run).unwrap();
+        assert!(!report.applied);
+        assert!(!report.conflicts.is_empty());
+        assert_eq!(rows(&mut main, "SELECT last_value, is_called FROM s"), vec![vec![Datum::Int8(100), Datum::Bool(false)]]);
+        assert_eq!(rows(&mut main, "SELECT count(*) FROM child"), vec![vec![Datum::Int8(1)]]);
+    }
+}
