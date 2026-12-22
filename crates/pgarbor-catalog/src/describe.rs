@@ -124,7 +124,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
                 },
             }
         }
-        ObjClass::Trigger => match snap.data().triggers.get(&addr.oid) {
+        ObjClass::Trigger => match snap.trigger(addr.oid) {
             Some(t) => {
                 let name = quote_identifier(&t.name)?;
                 Ok(relation_description(env, t.relation)?.map(|rel| format!("trigger {name} on {rel}")))
@@ -173,6 +173,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Cast
         | ObjClass::Extension
         | ObjClass::TsConfig
+        | ObjClass::EventTrigger
         | ObjClass::Statistic
         | ObjClass::TsDictionary
         | ObjClass::OpClass
@@ -187,7 +188,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())
         .then_some("rule"),
-        ObjClass::Trigger => None,
+        ObjClass::Trigger => snap.trigger(addr.oid).map(|_| "trigger"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };
     Ok(word)

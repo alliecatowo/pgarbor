@@ -32,7 +32,7 @@
 //! (`find_expr_references_walker`, `recordDependencyOnSingleRelExpr`), `src/backend/catalog/heap.c`
 //! (`StoreRelCheck`, `StoreAttrDefault`), `src/backend/parser/parse_expr.c`.
 use pgarbor_catalog::model::common::ObjClass;
-use pgarbor_catalog::model::{GeneratedKind, RelKind};
+use pgarbor_catalog::model::{GeneratedKind, RelKind, Relation};
 use pgarbor_catalog::{ObjectAddress, StoredCast, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_types::cast::{CastPlan, CastStep};
@@ -85,35 +85,60 @@ pub fn bind_relation_expr(b: &mut Binder, ast: &Expr, rel_oid: Oid, ec: ExprCtx)
     with_relation_scope(b, rel_oid, |b| bind_expr(b, ast, ec))
 }
 
+/// Range entry of a trigger's old row in [`with_transition_scope`].
+pub const OLD_ROW: u32 = 1;
+/// Range entry of a trigger's new row in [`with_transition_scope`].
+pub const NEW_ROW: u32 = 2;
+
+/// Open a `TableExpr` scope holding two rows of `rel`, named `old` and `new` (PG `CreateTriggerFiringOn`),
+/// run `f` in it, pop the scope. `renamed` gives a column (attnum) another name.
+pub(crate) fn with_transition_scope<T>(
+    b: &mut Binder,
+    rel: &Relation,
+    renamed: Option<(i16, &str)>,
+    f: impl FnOnce(&mut Binder) -> Result<T>,
+) -> Result<T> {
+    let (kind, mut columns) = relation_range(rel);
+    if let Some((attnum, name)) = renamed {
+        if let Some(c) = usize::try_from(attnum - 1).ok().and_then(|i| columns.get_mut(i)) {
+            c.name = name.to_string();
+        }
+    }
+    push_table_scope(b, "old", kind.clone(), columns.clone())?;
+    let res = push_range(b, "new", kind, columns, NEW_ROW).and_then(|()| f(b));
+    let _ = b.scopes.pop();
+    res
+}
+
 /// Open a `TableExpr` scope over the columns of relation `rel_oid`, run `f` in it, pop the scope.
 fn with_relation_scope<T>(b: &mut Binder, rel_oid: Oid, f: impl FnOnce(&mut Binder) -> Result<T>) -> Result<T> {
     // Copy the catalog reference out first so no borrow of `b` survives into the scope push.
     let env = b.env;
-    let (name, kind, columns) = {
-        let rel = env
-            .snapshot()
-            .relation(rel_oid)
-            .ok_or_else(|| PgError::internal(format!("could not open relation with OID {rel_oid} for stored expression")))?;
-        let columns: Vec<RangeColumn> = rel
-            .columns
-            .iter()
-            .map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id, dropped: c.dropped })
-            .collect();
-        let kind = RangeKind::Relation {
-            oid: rel_oid,
-            schema: String::new(),
-            name: rel.name.clone(),
-            rel_kind: rel.kind.clone(),
-            only: false,
-            pseudo: None,
-            sample: None,
-        };
-        (rel.name.clone(), kind, columns)
-    };
-    push_table_scope(b, &name, kind, columns)?;
+    let rel = env
+        .snapshot()
+        .relation(rel_oid)
+        .ok_or_else(|| PgError::internal(format!("could not open relation with OID {rel_oid} for stored expression")))?;
+    let (kind, columns) = relation_range(rel);
+    push_table_scope(b, &rel.name, kind, columns)?;
     let res = f(b);
     let _ = b.scopes.pop();
     res
+}
+
+/// The range entry kind and columns of a stored relation.
+fn relation_range(rel: &Relation) -> (RangeKind, Vec<RangeColumn>) {
+    let columns =
+        rel.columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id, dropped: c.dropped }).collect();
+    let kind = RangeKind::Relation {
+        oid: rel.oid,
+        schema: String::new(),
+        name: rel.name.clone(),
+        rel_kind: rel.kind.clone(),
+        only: false,
+        pseudo: None,
+        sample: None,
+    };
+    (kind, columns)
 }
 
 /// Generation expressions of the VIRTUAL generated columns of relation `rel_oid`, bound once and moved
@@ -172,13 +197,17 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
 /// Deparse + dependencies -> `StoredExpr` (module docs, direction 1). `table`: OID of the owning table
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
-    let namer = StoredColumnNamer { names: column_names };
-    let ctx = DeparseCtx {
-        env: b.env as &dyn TypeEnv,
-        catalog: b.env,
-        namer: &namer,
-        opts: DeparseOptions::default(),
-    };
+    store_expr_as(b, bound, table, &StoredColumnNamer { names: column_names })
+}
+
+/// [`store_expr`] with the caller's names for the columns.
+pub(crate) fn store_expr_as(
+    b: &Binder,
+    bound: &BoundExpr,
+    table: Option<Oid>,
+    namer: &dyn ColumnNamer,
+) -> Result<StoredExpr> {
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default() };
     let sql = deparse_expr(&ctx, bound)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();
@@ -377,22 +406,25 @@ fn bind_ddl_expr_impl(
 /// On failure the scope is popped again so the binder state stays balanced.
 fn push_table_scope(b: &mut Binder, table_name: &str, kind: RangeKind, columns: Vec<RangeColumn>) -> Result<()> {
     b.scopes.push(QueryScope::new(ScopeKind::TableExpr));
+    let res = push_range(b, table_name, kind, columns, 1);
+    if res.is_err() {
+        let _ = b.scopes.pop();
+    }
+    res
+}
+
+/// Add range entry `rt_index` to the open scope and register its namespace.
+fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeColumn>, rt_index: u32) -> Result<()> {
     let entry = RangeEntry {
         kind,
-        alias: table_name.to_string(),
+        alias: alias.to_string(),
         columns,
         lateral: false,
         visible: true,
         access: AccessNeeded::default(),
     };
-    let res = match add_range_entry(b, entry) {
-        Ok(_) => add_namespace_for_range(b, 1, true, true),
-        Err(e) => Err(e),
-    };
-    if res.is_err() {
-        let _ = b.scopes.pop();
-    }
-    res
+    add_range_entry(b, entry)?;
+    add_namespace_for_range(b, rt_index, true, true)
 }
 
 /// Parse and bind stored text in the current (already pushed) scope. Any failure is internal: the
