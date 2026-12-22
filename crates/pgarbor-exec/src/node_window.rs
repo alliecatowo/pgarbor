@@ -60,7 +60,7 @@ use crate::eval_call::{call_operator, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{eval_keys, SortKeyRt};
 use crate::store_space::{SharedStore, WindowReads};
-use crate::window_funcs::{eval_window_func, is_pure_window_function, WinFrame, WinPartition};
+use crate::window_funcs::{eval_window_func, is_pure_window_function, ntile_column, WinFrame, WinPartition};
 
 /// PG `ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE` (22013), raised by `nodeWindowAgg.c` for NULL and
 /// negative frame offsets.
@@ -578,6 +578,8 @@ fn process_partition(
                 let head_moves = !matches!(spec.frame.start, FrameBound::UnboundedPreceding);
                 user_window_aggregate(ex, call.func, &call.arg_types, call.result_type, head_moves, &vals, &frames)?
             });
+        } else if call.name == "ntile" {
+            cols.push(ntile_column(ex, call, &part)?);
         } else if is_pure_window_function(&call.name) {
             let mut col = Vec::with_capacity(n);
             for i in 0..n {
