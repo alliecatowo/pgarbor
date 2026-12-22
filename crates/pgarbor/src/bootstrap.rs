@@ -21,9 +21,9 @@
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
-//!      startup assignments (`GucSource::Client`): `application_name`, then each `startup_gucs` entry in
-//!      order (errors fail the connection with the SET error as FATAL), then role/database settings
-//!      (`Role::config` / database config entries `name=value`, source `Database`/`User`), then
+//!      role/database settings (`Role::config` / database config entries `name=value`, source
+//!      `Database`/`User`), then startup assignments (`GucSource::Client`): `application_name`, then each
+//!      `startup_gucs` entry in order (errors fail the connection with the SET error as FATAL), then
 //!      `session_authorization = user`, `is_superuser = on/off` via `force_value`;
 //!   7. PRNG seed from `pgarbor_core::session::random_bytes(8)`;
 //!   8. build the `Session` (block `Idle`, no txn, empty stores, `env: None`).
@@ -95,6 +95,10 @@ enum Login {
 
 fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<Session> {
     let internal = !matches!(login, Login::Client);
+    if internal {
+        // It acts as the role it names, whatever `role` setting is stored for that role or the database.
+        opts.startup_gucs.push(("role".to_string(), "none".to_string()));
+    }
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
     let (branch_id, snapshot) = read_catalog_of(db, branch, POSTGRES_DATABASE_OID)?;
@@ -229,7 +233,7 @@ fn build_session(
         reads_role_oids: false,
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
-        rng: Cell::new(seed),
+        rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
@@ -237,6 +241,7 @@ fn build_session(
         closed: false,
         copy_channel: None,
         deferred: Default::default(),
+        mid_statement_commit: false,
     };
     // Temporary objects a dead process left under this backend id.
     session.remove_temp_objects()?;
@@ -263,15 +268,12 @@ fn apply_login_role(guc: &GucTable, snapshot: &CatalogSnapshot, role: &CatRole, 
     Ok(target)
 }
 
-/// Startup GUC assignments in PG order: `application_name`, `startup_gucs`, database settings, role
-/// settings (PG `process_settings`: database-only before role-only, so the role wins), then
+/// Startup GUC assignments from lowest to highest priority: database settings, role settings (PG
+/// `process_settings`: database-only before role-only, so the role wins), `application_name`,
+/// `startup_gucs`, then
 /// `session_authorization` and `is_superuser` forced from the validated role. A stored setting that
 /// cannot be applied is skipped with a WARNING notice (returned), never a failed connection.
 fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, database: &CatDatabase) -> Result<Vec<PgError>> {
-    guc.apply_startup("application_name", &opts.application_name, GucSource::Client)?;
-    for (name, value) in &opts.startup_gucs {
-        guc.apply_startup(name, value, GucSource::Client)?;
-    }
     let mut notices = Vec::new();
     for entry in &database.config {
         let (name, value) = split_setting(entry)?;
@@ -280,6 +282,14 @@ fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, dat
     for entry in &role.config {
         let (name, value) = split_setting(entry)?;
         notices.extend(guc.apply_stored(name, value, GucSource::User, role.superuser_config.contains(entry)));
+    }
+    // What the client asked for outranks the stored settings (PG `GucSource` order), so it goes on
+    // top and becomes the value RESET returns to.
+    if !opts.application_name.is_empty() {
+        guc.apply_startup("application_name", &opts.application_name, GucSource::Client)?;
+    }
+    for (name, value) in &opts.startup_gucs {
+        guc.apply_startup(name, value, GucSource::Client)?;
     }
     guc.force_value("session_authorization", &opts.user)?;
     guc.force_value("session_authorization_oid", &role.oid.to_string())?;
@@ -336,7 +346,7 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
         return Err(fatal_err(SqlState(*b"XX001"), "database is not initialized".to_string()));
     }
-    bootstrap_branch_of(db, branch)?;
+    bootstrap_branch_of(db, &BranchRef::id(id))?;
     let head = engine.branch_head(&id, database)?;
     let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
     Ok((id, snapshot))

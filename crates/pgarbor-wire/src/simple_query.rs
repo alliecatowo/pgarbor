@@ -8,8 +8,9 @@
 //!    On failure, do not emit CopyDone or CommandComplete.
 //! 3. if `out.error` is `Some(e)`: `send_error_cycle(io, reporter, &out.error_notices, e,
 //!    &out.error_param_status)`. A FATAL error (severity Fatal/Panic, e.g. 57P01 from
-//!    `CancelToken::terminate`) is flushed and returned as `Err(WireError::Pg(e))` WITHOUT
-//!    ReadyForQuery (the connection closes);
+//!    `CancelToken::terminate`) is returned as `Err(WireError::Pg(e))`: the connection sends it and
+//!    closes, WITHOUT ReadyForQuery. So does a COPY that lost track of the client's messages, after its
+//!    own error (`CopyHandle::check_sync`);
 //! 4. `result_encode::finish_cycle(io, reporter, out.status)` (ParameterStatus, `Z`, flush).
 //!
 //! An empty query string yields `StatementResult::Empty` from the session -> EmptyQueryResponse then
@@ -32,8 +33,8 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
     let prepared = std::cell::RefCell::new(None);
-    let out = session.simple_query_streaming_checked(sql, |session, result| {
-        *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, result)?);
+    let out = session.simple_query_streaming_checked(sql, |session, output| {
+        *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, &output.result)?);
         Ok(())
     }, |_, statement| {
         let sent = (|| {
@@ -63,6 +64,10 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
 
     if let Some(err) = &out.error {
         let mut io = ctx.io.borrow_mut();
+        if matches!(err.severity, Severity::Fatal | Severity::Panic) {
+            crate::result_encode::send_notices(&mut io, &out.error_notices)?;
+            return Err(WireError::Pg(err.clone()));
+        }
         crate::result_encode::send_error_cycle(
             &mut io,
             &mut ctx.reporter,
@@ -70,8 +75,8 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
             err,
             &out.error_param_status,
         )?;
-        if matches!(err.severity, Severity::Fatal | Severity::Panic) {
-            return Err(WireError::Pg(err.clone()));
+        if let Some(copy) = &copy {
+            copy.check_sync()?;
         }
     }
 

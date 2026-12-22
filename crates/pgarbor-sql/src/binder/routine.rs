@@ -352,7 +352,9 @@ fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid
         if e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"") {
             e.message = format!("type {} does not exist", type_name_text(dt));
         }
-        e.position = pos;
+        // The relation and column of a `%TYPE` reference are looked up without a source position.
+        let percent_type = matches!(e.sqlstate, SqlState::UNDEFINED_TABLE | SqlState::UNDEFINED_COLUMN);
+        e.position = if percent_type { None } else { pos };
         e
     })
 }
@@ -541,7 +543,15 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
 pub(super) fn find_language(env: &CatalogEnv, name: &str) -> Result<Language> {
     env.snapshot()
         .language_by_name(name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
+        .ok_or_else(|| {
+            let e = PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist"));
+            // PG hints when an extension of that name can be installed (`extension_file_exists`).
+            if name == "plpgsql" {
+                e.with_hint("Use CREATE EXTENSION to load the language into the database.")
+            } else {
+                e
+            }
+        })
 }
 
 /// Planner trust in a LEAKPROOF function is a superuser's decision.
@@ -689,7 +699,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
                 format!("function \"{}\" already exists with same argument types", qn.name),
             ));
         }
-        check_replace(env, old, &function)?;
+        let new_kind = if attrs.window { FuncKind::Window } else { function.kind };
+        check_replace(env, old, &Function { kind: new_kind, ..function.clone() })?;
     }
     if attrs.window {
         // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a
@@ -905,7 +916,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 

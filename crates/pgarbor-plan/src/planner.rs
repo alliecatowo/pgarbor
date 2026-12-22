@@ -107,6 +107,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
+    setrefs::note_function_deps(&mut plan);
     Ok(plan)
 }
 
@@ -321,6 +322,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 quals,
                 with_rowid: scan.with_rowid,
             };
+            let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, None, false)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
@@ -328,6 +330,11 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let width = lp.vars.len() - usize::from(identity);
             node.vars = lp.vars[..width].to_vec();
             node.out = lp.out[..width].to_vec();
+            // A relation that is provably empty is never scanned. Row-identity scans (DML, row locks)
+            // keep their scan: the nodes above locate the table through it.
+            if never && !scan.with_rowid {
+                node = dummy_result(st, node);
+            }
             if identity {
                 let mut exprs = node.vars.clone();
                 exprs.push(BoundExpr::constant(pgarbor_types::Datum::Oid(table.oid), TypeId::OID));
@@ -439,6 +446,13 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
         Some(p) => p,
         None => return Ok(child),
     };
+    let is_relation = matches!(
+        child.kind,
+        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_)
+    );
+    if is_relation && is_const_false(std::slice::from_ref(&predicate)) && !has_row_identity(&child) {
+        return Ok(dummy_result(st, child));
+    }
     let rows = child.est.rows * cost::selectivity(&predicate)?;
     let est = cost::cost_node("filter", rows, child.est.width, &[child.est])?;
     let vars = child.vars.clone();
@@ -449,6 +463,27 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     node.ordering = ordering;
     node.est = est;
     Ok(node)
+}
+
+/// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
+fn is_const_false(quals: &[BoundExpr]) -> bool {
+    matches!(quals, [q] if q.is_false_const() || q.is_null_const())
+}
+
+fn has_row_identity(node: &PlanNode) -> bool {
+    node.vars.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == CTID_ATTNUM))
+}
+
+/// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
+/// node's output layout, so the nodes above resolve their columns as before.
+fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
+    let exprs: Vec<BoundExpr> = node.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
+    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
+    let mut dummy = st.new_node(kind, node.out);
+    dummy.level = node.level;
+    dummy.vars = node.vars;
+    dummy.est.width = node.est.width;
+    dummy
 }
 
 /// `FOR UPDATE` / `FOR SHARE`: the input is passed through; each locked table's rowid slot is located

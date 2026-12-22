@@ -110,6 +110,47 @@ impl AclObject {
     }
 }
 
+/// The `pg_catalog` relations PUBLIC may not read (PG revokes it in `system_views.sql`), with the word
+/// their 42501 uses and whether `pg_read_all_stats` is granted SELECT. `pg_subscription` is absent:
+/// PUBLIC may read every column of it but `subconninfo`.
+const RESTRICTED_CATALOGS: &[(&str, &str, bool)] = &[
+    ("pg_authid", "table", false),
+    ("pg_largeobject", "table", false),
+    ("pg_statistic", "table", false),
+    ("pg_statistic_ext_data", "table", false),
+    ("pg_user_mapping", "table", false),
+    ("pg_aios", "view", true),
+    ("pg_backend_memory_contexts", "view", true),
+    ("pg_config", "view", false),
+    ("pg_file_settings", "view", false),
+    ("pg_hba_file_rules", "view", false),
+    ("pg_ident_file_mappings", "view", false),
+    ("pg_replication_origin_status", "view", false),
+    ("pg_shadow", "view", false),
+    ("pg_shmem_allocations", "view", true),
+    ("pg_shmem_allocations_numa", "view", true),
+];
+
+/// The object word of a 42501 on the built-in relation `name`.
+pub fn catalog_object_word(name: &str) -> &'static str {
+    RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name).map_or("table", |(_, word, _)| word)
+}
+
+/// Whether `role` may `SELECT` the built-in relation `name` without an explicit `GRANT`: the whole
+/// relation (`column` is `None`) or one column of it. `pg_read_all_data` covers all of them.
+pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: Option<&str>) -> Result<bool> {
+    const PG_READ_ALL_STATS: Oid = 3375;
+    const PG_READ_ALL_DATA: Oid = 6181;
+    if name == "pg_subscription" {
+        return Ok(column.is_some_and(|c| c != "subconninfo") || graph.has_privs_of_role(role, PG_READ_ALL_DATA)?);
+    }
+    match RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name) {
+        None => Ok(true),
+        Some(_) if graph.has_privs_of_role(role, PG_READ_ALL_DATA)? => Ok(true),
+        Some(&(_, _, stats)) => Ok(stats && graph.has_privs_of_role(role, PG_READ_ALL_STATS)?),
+    }
+}
+
 /// PG `acldefault` (module docs table).
 // CONTRACT
 pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {

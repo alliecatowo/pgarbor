@@ -23,14 +23,16 @@
 //! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; empty / NULL unless the argument is partitioned or a partition |
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
+use crate::acl::{acldefault, AclObject};
 use crate::ddl::grant::PRIV_NAMES;
+use crate::model::AclItem;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
-use pgarbor_types::extra_types::ACL_ROLE_OID;
 use crate::session::SizeKind;
+use pgarbor_types::extra_types::ACL_ROLE_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
-use pgarbor_types::{io, names, registry, Datum, IoCtx};
+use pgarbor_types::{io, names, registry, Array, Datum, IoCtx};
 
 /// Scalar procs handled here.
 // CONTRACT
@@ -63,6 +65,8 @@ pub const NAMES: &[&str] = &[
     "pg_partition_ancestors",
     "pg_get_catalog_foreign_keys",
     "aclexplode",
+    "makeaclitem",
+    "acldefault",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -90,6 +94,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_table_size" => size_of_oid_arg(ctx, args, SizeKind::Table),
         "pg_indexes_size" => size_of_oid_arg(ctx, args, SizeKind::Indexes),
         "pg_total_relation_size" => size_of_oid_arg(ctx, args, SizeKind::Total),
+        "makeaclitem" => makeaclitem(ctx, args),
+        "acldefault" => acldefault_fn(ctx, args),
         "pg_database_size" => database_size(ctx, proc, args),
         "pg_tablespace_location" => tablespace_location(args),
         "pg_indexam_has_property" => indexam_has_property(args),
@@ -634,6 +640,62 @@ fn keyword_rows() -> Result<Vec<Datum>> {
             ])
         })
         .collect())
+}
+
+/// One item as an `aclitem` value holds it, with its roles as OIDs.
+fn aclitem_text(item: &AclItem) -> String {
+    item.to_text(&|oid| format!("{ACL_ROLE_OID}{oid}"))
+}
+
+/// `makeaclitem(grantee, grantor, privileges, is_grantable)`; the list is comma separated and
+/// case-insensitive (PG `convert_any_priv_string`).
+fn makeaclitem(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(grantee), Some(grantor), Some(list), Some(Datum::Bool(grantable))) =
+        (oid_arg(args, 0), oid_arg(args, 1), text_arg(args, 2), args.get(3))
+    else {
+        return Ok(Datum::Null);
+    };
+    let mut privileges = 0u32;
+    for chunk in list.split(',') {
+        let word = chunk.trim_matches(|c: char| c.is_ascii_whitespace());
+        let name = if word.eq_ignore_ascii_case("TEMPORARY") { "TEMP" } else { word };
+        let Some(bit) = PRIV_NAMES.iter().position(|p| p.eq_ignore_ascii_case(name)) else {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("unrecognized privilege type: \"{word}\""),
+            ));
+        };
+        privileges |= 1u32 << bit;
+    }
+    let grant_options = if *grantable { privileges } else { 0 };
+    Ok(Datum::Text(aclitem_text(&AclItem { grantee, grantor, privileges, grant_options })))
+}
+
+/// `acldefault(objtype, owner)`: the built-in default ACL of an object kind.
+fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(kind), Some(owner)) = (args.first().filter(|d| !d.is_null()), oid_arg(args, 1)) else {
+        return Ok(Datum::Null);
+    };
+    let code = match kind {
+        Datum::Text(s) => s.chars().next().unwrap_or('\0'),
+        Datum::Char(c) => char::from(*c),
+        other => return Err(PgError::internal(format!("acldefault: expected \"char\", got {}", other.variant_name()))),
+    };
+    let kind = match code {
+        'c' => AclObject::Column,
+        'r' => AclObject::Table,
+        's' => AclObject::Sequence,
+        'd' => AclObject::Database,
+        'f' => AclObject::Function,
+        'l' => AclObject::Language,
+        'n' => AclObject::Schema,
+        't' => AclObject::Tablespace,
+        'T' => AclObject::Type,
+        'L' | 'p' | 'F' | 'S' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
+        other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
+    };
+    let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();
+    Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)))
 }
 
 /// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.

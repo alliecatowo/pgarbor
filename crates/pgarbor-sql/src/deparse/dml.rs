@@ -68,7 +68,7 @@ pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
 ) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
-    let mut d = DepCollector { env, out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), outer_table: None };
+    let mut d = DepCollector { env, views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), outer_table: None, stored: true };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
     let mut casts = Vec::new();
     for plan in &d.casts {

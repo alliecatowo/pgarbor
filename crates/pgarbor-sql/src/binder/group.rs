@@ -299,11 +299,12 @@ fn group_member(b: &mut Binder, tl: &mut Vec<TargetEntry>, exprs: &mut Vec<usize
 }
 
 /// Position in `exprs` of target entry `target`, appended (after the equality check) if new.
-fn add_group_index(b: &Binder, exprs: &mut Vec<usize>, target: usize, ty: TypeId, pos: Option<u32>) -> Result<usize> {
+fn add_group_index(b: &mut Binder, exprs: &mut Vec<usize>, target: usize, ty: TypeId, pos: Option<u32>) -> Result<usize> {
     if let Some(k) = exprs.iter().position(|&x| x == target) {
         return Ok(k);
     }
-    ensure_equality(b, ty, pos)?;
+    // Grouping needs an equality operator for the type (42883), an extension's included.
+    super::order::require_equality_op(b, ty, pos)?;
     exprs.push(target);
     Ok(exprs.len() - 1)
 }
@@ -376,22 +377,6 @@ fn check_group_target(e: &BoundExpr, pos: Option<u32>) -> Result<()> {
         return Err(diag::window_not_allowed(ExprClause::GroupBy, pos));
     }
     Ok(())
-}
-
-/// PG `ColumnsCheck` for grouping: the type must have an equality operator (42883).
-fn ensure_equality(b: &Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
-    let candidates = ops::builtin_operator_candidates("=")?;
-    let env = b.env as &dyn TypeEnv;
-    let op_ty = sort_group_type(env, ty);
-    if ops::resolve_operator(env, "=", Some(op_ty.oid), op_ty.oid, &candidates).is_ok() {
-        return Ok(());
-    }
-    let mut err = PgError::new(
-        SqlState::UNDEFINED_FUNCTION,
-        format!("could not identify an equality operator for type {}", b.type_name(ty)),
-    );
-    err.position = pos;
-    Err(err)
 }
 
 // ------------------------------------------------------------------------------------------------

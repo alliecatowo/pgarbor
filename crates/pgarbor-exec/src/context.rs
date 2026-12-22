@@ -26,9 +26,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
 
@@ -42,6 +42,10 @@ pub trait GucAccess {
     /// Current value in `SHOW` text form (`"ISO, MDY"`, `on`, `4MB`), `None` for an unknown name.
     /// Name matching is case-insensitive.
     fn get(&self, name: &str) -> Option<String>;
+    /// The seed of a `SET seed` not yet applied to the session PRNG.
+    fn take_seed(&self) -> Option<f64> {
+        None
+    }
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
@@ -60,6 +64,11 @@ pub trait GucAccess {
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
         Err(PgError::internal("the role can only be set in a session"))
     }
+    /// The session's transaction ended mid-statement (procedure `COMMIT` / `ROLLBACK`): unwind the
+    /// transaction's settings, open the next level and return the default characteristics.
+    fn transaction_boundary(&self, _committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
+        Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    }
     /// Open a nesting level for settings changed by a maintenance operation (guc.c
     /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
     fn push_nest(&self) -> Result<()> {
@@ -76,8 +85,9 @@ pub trait GucAccess {
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
-    /// Whether the current role may remove a stored setting of `name` (PG `validate_option_array_item`
-    /// without a value): 42501 for a superuser-only or custom parameter and an ordinary role.
+    /// Validation of removing a stored `ALTER ... RESET` entry (PG `validate_option_array_item` without
+    /// a value): unknown name 42704, a parameter the current user may not set, or a custom one for an
+    /// ordinary role, 42501 / 55P02. Nothing is assigned.
     fn check_reset(&self, name: &str) -> Result<()>;
     /// Defines a custom placeholder parameter (`a.b`) with an empty value when it is not defined yet:
     /// PG's `ALTER DATABASE ... SET` validation creates it in the issuing session. Existing values are
@@ -119,14 +129,14 @@ impl GucAccess for NoGuc {
             format!("unrecognized configuration parameter \"{name}\""),
         ))
     }
+    fn check_reset(&self, name: &str) -> Result<()> {
+        self.check_setting(name, "")
+    }
     fn check_setting(&self, name: &str, _value: &str) -> Result<()> {
         Err(PgError::new(
             pgarbor_common::SqlState::UNDEFINED_OBJECT,
             format!("unrecognized configuration parameter \"{name}\""),
         ))
-    }
-    fn check_reset(&self, name: &str) -> Result<()> {
-        self.check_setting(name, "")
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         Ok(Vec::new())
@@ -167,6 +177,9 @@ pub struct PlAnalysis {
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
+    /// A transaction ended mid-statement: apply or discard what the session held for it
+    /// (notifications, large object descriptors).
+    fn transaction_ended(&self, _committed: bool) {}
     /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement, `None`
     /// if it has not under this resolved search path, or a catalog change has invalidated that
     /// analysis since (amendment pgarbor-exec-plpgsql-analysis).
@@ -280,11 +293,35 @@ pub struct SessionEnv<'a> {
     pub statement_ts: i64,
     /// `transaction_timestamp()` / `now()`.
     pub txn_ts: i64,
-    /// Session PRNG state (xorshift64*; non-zero), shared across statements so `setseed` persists.
-    pub rng: &'a Cell<u64>,
+    /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
+    pub rng: &'a Cell<u128>,
     /// Notices raised during execution, in order.
     pub notices: RefCell<Vec<PgError>>,
     pub options: ExecOptions,
+}
+
+/// Whether a message of `severity` is sent to a client whose `client_min_messages` is `min`. INFO always
+/// is.
+pub fn reaches_client(severity: Severity, min: &str) -> bool {
+    let level = match severity {
+        Severity::Info => return true,
+        Severity::Debug => 5,
+        Severity::Log => 6,
+        Severity::Notice => 7,
+        _ => 8,
+    };
+    let min = match min {
+        "debug5" => 1,
+        "debug4" => 2,
+        "debug3" => 3,
+        "debug2" => 4,
+        "debug1" => 5,
+        "log" => 6,
+        "notice" => 7,
+        "warning" => 8,
+        _ => 9,
+    };
+    level >= min
 }
 
 impl<'a> SessionEnv<'a> {
@@ -294,7 +331,7 @@ impl<'a> SessionEnv<'a> {
         io: IoConfig,
         guc: &'a dyn GucAccess,
         services: &'a dyn EngineServices,
-        rng: &'a Cell<u64>,
+        rng: &'a Cell<u128>,
         statement_ts: i64,
         txn_ts: i64,
     ) -> SessionEnv<'a> {
@@ -337,18 +374,17 @@ impl<'a> SessionEnv<'a> {
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 
-    /// Next uniform f64 in [0,1) from the session PRNG (xorshift64*).
+    /// `setseed` / `SET seed`: restart the PRNG from `seed` (in [-1, 1]).
+    pub fn reseed(&self, seed: f64) {
+        self.rng.set(pgarbor_types::prng::seeded_from_f64(seed));
+    }
+
+    /// Next uniform f64 in [0,1) from the session PRNG.
     pub fn next_random(&self) -> f64 {
-        let mut x = self.rng.get();
-        if x == 0 {
-            x = 0x9E37_79B9_7F4A_7C15;
+        if let Some(seed) = self.guc.take_seed() {
+            self.reseed(seed);
         }
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng.set(x);
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (r >> 11) as f64 / (1u64 << 53) as f64
+        pgarbor_types::prng::next_f64(self.rng)
     }
 
     /// Wall clock as timestamptz µs since 2000-01-01 UTC (`clock_timestamp()`).
@@ -359,7 +395,6 @@ impl<'a> SessionEnv<'a> {
     }
 }
 
-/// Per-statement bookkeeping.
 /// Statement-trigger bookkeeping of one query level: what its row events share with its operators.
 #[derive(Default)]
 pub(crate) struct StatementTriggers {
@@ -370,9 +405,9 @@ pub(crate) struct StatementTriggers {
     pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
 }
 
+/// Per-statement bookkeeping.
 #[derive(Default)]
 pub struct StmtState {
-    /// Swapped together with `after` when another query level runs.
     pub(crate) statement_triggers: StatementTriggers,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
@@ -402,9 +437,21 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// Running PL/pgSQL exception blocks (subtransactions): no transaction control inside.
+    pub subxact_depth: u32,
+    /// Running PL/pgSQL query loops whose query writes: no transaction control inside.
+    pub writable_loops: u32,
+    /// Catalog as of the last transaction start of a non-atomic `CALL` / `DO`; `ROLLBACK` returns
+    /// to it.
+    pub boundary_env: Option<CatalogEnv>,
+    /// Procedural code committed or rolled back: the statement must not be run again.
+    pub ended_transaction: bool,
     /// Read view of the statement being executed: query scans read through it, so they do not see
     /// the statement's own writes. `None` = read the latest writes.
     pub view: Option<pgarbor_core::overlay::ReadView>,
+    /// The read view of the statement whose AFTER triggers are firing: STABLE and IMMUTABLE trigger
+    /// functions read through it.
+    pub trigger_view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The execution context (module docs).

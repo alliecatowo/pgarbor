@@ -455,7 +455,8 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     let mut pre: Vec<PreKey> = Vec::with_capacity(spec.keys.len() + spec.include.len());
     for ks in &spec.keys {
         let key = resolve_key(env, rel, ks, spec.method)?;
-        index_am::require_key_rule(env, key.opclass, key.type_id)?;
+        let behaves_as = index_am::equivalent_btree_opclass(env, key.opclass).unwrap_or(key.opclass);
+        index_am::require_key_rule(env, behaves_as, key.type_id)?;
         pre.push(key);
     }
     for name in &spec.include {

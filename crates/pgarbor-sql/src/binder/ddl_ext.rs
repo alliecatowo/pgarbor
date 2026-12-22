@@ -671,8 +671,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
         }
         ExtStmt::AlterExtensionMember { name, add, object } => {
             // The member is looked up only after the extension and its ownership are checked, so a
-            // failed lookup travels to the catalog, which reports it at that point.
-            let object = alter_extension_member_ref(b, object).unwrap_or_else(|e| ExtObjRef::Unresolved(Box::new(e)));
+            // failed lookup travels to the catalog, which reports it at that point. PG resolves the member
+            // with `get_object_address`, which has no parse state: its errors carry no position.
+            let object = alter_extension_member_ref(b, object).unwrap_or_else(|e| ExtObjRef::Unresolved(Box::new(unpositioned(e))));
             Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
         ExtStmt::DependsOnExtension { object, no, extension } => {
@@ -718,4 +719,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }
         }
     }
+}
+
+fn unpositioned(mut e: PgError) -> PgError {
+    e.position = None;
+    e
 }

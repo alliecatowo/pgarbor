@@ -2,9 +2,9 @@
 //! collations, extensions; amendment pgarbor-sql-05): one `run_ddl` with `CatalogTxn::run_ext`,
 //! then the outcome's follow-ups (CASCADE drops may remove relations), tag = `ExtDdl::tag`.
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
-use pgarbor_common::Result;
 use pgarbor_catalog::model::ObjClass;
 use pgarbor_core::locks::LockMode;
+use pgarbor_common::{PgError, Result, Severity};
 use pgarbor_sql::rewrite::SqlExprRewriter;
 
 use crate::context::ExecContext;

@@ -152,6 +152,8 @@ fn bind_path(
     }
     let mut path: Vec<Step> = Vec::new();
     let mut cur = col.ty;
+    // PG names the innermost field reached so far as the "column" of the next field step.
+    let mut target_name = col.name.to_string();
     let mut i = 0usize;
     while i < pieces.len() {
         match &pieces[i] {
@@ -221,9 +223,6 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
         return Err(PgError::unimplemented("SQL-28", "subscript assignment into a fixed-length geometric column in INSERT"));
     }
     let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
-    if base == oids::JSONB {
-        return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in INSERT"));
-    }
     let bound = bind_subscripts(b, arg, run, ExprCtx::update_set())?;
     let ty = bound.expr.ty;
     match bound.expr.kind {
@@ -245,7 +244,7 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
 /// Nested assignments receive the old selected value from their parent, so both the outer
 /// container and each subscript expression are evaluated once.
-fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
+pub(super) fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
     let Some((step, rest)) = path.split_first() else { return Ok(value) };
     let container_ty = container.ty;
     let nested = !rest.is_empty();

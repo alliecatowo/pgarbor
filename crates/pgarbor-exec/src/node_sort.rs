@@ -339,7 +339,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut txn = MemTxn::new();
         let mut cx = ExecContext::new(&mut txn, se);

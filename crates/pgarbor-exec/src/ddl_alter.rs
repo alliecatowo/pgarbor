@@ -222,6 +222,13 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
+            } else {
+                // PG validates a RESET only when the role has stored settings (`AlterSetting`).
+                let snapshot = cx.se.env.snapshot();
+                let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
+                if stored.is_some_and(|r| !r.config.is_empty()) {
+                    cx.se.guc.check_reset(guc)?;
+                }
             }
             run_plain(cx, |d| d.set_role_config(role, guc, value.as_deref()))?;
         }
@@ -235,7 +242,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::DatabaseConfig { name, guc, value } => {
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
-            } else {
+            } else if cx.se.env.snapshot().database_by_name(name).is_some_and(|d| !d.config.is_empty()) {
                 cx.se.guc.check_reset(guc)?;
             }
             run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
@@ -252,8 +259,8 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
         }
         AlterAction::DatabaseResetAll { name } => {
-            let guc = cx.se.guc;
-            run_plain(cx, |d| d.reset_database_config_all(name, |setting| guc.check_reset(setting).is_ok()))?;
+            let settings = cx.se.guc;
+            run_plain(cx, |d| d.reset_database_config_all(name, |setting| settings.check_reset(setting).is_ok()))?;
         }
         AlterAction::DatabaseTablespace { name, tablespace } => {
             run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;

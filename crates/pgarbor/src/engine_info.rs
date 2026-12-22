@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, SizeKind, PreparedStatementRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -182,6 +182,16 @@ fn signal_denied_role(terminate: bool) -> PgError {
 }
 
 impl EngineServices for SessionServices<'_> {
+    fn transaction_ended(&self, committed: bool) {
+        let pid = self.shared.id.0;
+        pgarbor_exec::large_object::end_transaction(pid);
+        let mut listen = self.listen.borrow_mut();
+        if committed {
+            listen.at_commit(self.db.notify_hub(), pid);
+        } else {
+            listen.at_abort();
+        }
+    }
     fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &PlSearchPath, snapshot: &CatalogSnapshot) -> Option<bool> {
         let mut seen = self.prepared.plpgsql.borrow_mut();
         let analysis = seen.get_mut(key)?;

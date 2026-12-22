@@ -748,7 +748,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
         perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;
     }
-    perm::require_catalog_select(&b.cx.se, n.table.oid, n.table.check_as)?;
+    perm::require_catalog_select(&b.cx.se, n.table.oid, &n.table.name, &n.table.select_cols, n.table.check_as)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         width: node.width(),
@@ -858,7 +858,7 @@ mod tests {
 
     fn with_exec<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
         let mut txn = MemTxn::new();
         let mut cx = ExecContext::new(&mut txn, se);

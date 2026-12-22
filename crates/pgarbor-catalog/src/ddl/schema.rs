@@ -268,10 +268,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn set_database_config(&mut self, name: &str, guc: &str, value: Option<&str>) -> Result<()> {
         let oid = self.database_config_target(name, "ALTER DATABASE SET")?;
         let current = self.current_user();
-        let superuser = self.snapshot()?.role(current).is_some_and(|r| r.superuser);
+        let trusted = self.snapshot()?.role(current).is_some_and(|r| r.superuser);
         self.update_database(oid, |d| {
             apply_guc(&mut d.config, guc, value);
-            apply_guc(&mut d.superuser_config, guc, if superuser { value } else { None });
+            apply_guc(&mut d.superuser_config, guc, if trusted { value } else { None });
             Ok(())
         })
     }

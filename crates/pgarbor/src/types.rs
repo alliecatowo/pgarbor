@@ -333,6 +333,10 @@ impl CancelToken {
     pub fn terminate(&self) {
         self.shared.interrupts.request_terminate();
     }
+    /// The session has been asked to terminate.
+    pub fn is_terminating(&self) -> bool {
+        self.shared.interrupts.is_terminating()
+    }
     /// Backend pid.
     pub fn pid(&self) -> i32 {
         self.shared.id.0

@@ -25,7 +25,9 @@ fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
     };
     assert!(notices(&mut s, "VACUUM (VERBOSE)").contains(&"vacuuming \"postgres.public.t\"".into()));
     assert!(notices(&mut s, "ANALYZE (VERBOSE)").contains(&"analyzing \"public.t\"".into()));
-    assert_eq!(notices(&mut s, "VACUUM (ANALYZE, VERBOSE) t"), vec![r#"vacuuming "postgres.public.t""#, r#"analyzing "public.t""#]);
+    let both = notices(&mut s, "VACUUM (ANALYZE, VERBOSE) t");
+    let phases: Vec<_> = both.iter().filter(|m| m.starts_with("vacuuming") || m.starts_with("analyzing")).collect();
+    assert_eq!(phases, [r#"vacuuming "postgres.public.t""#, r#"analyzing "public.t""#]);
     let all = notices(&mut s, "VACUUM (ANALYZE, VERBOSE)");
     assert!(all.contains(&r#"vacuuming "postgres.public.t""#.into()));
     assert!(all.contains(&r#"analyzing "public.t""#.into()));

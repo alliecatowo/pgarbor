@@ -116,19 +116,12 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
             }
         }
     }
-    let bind = |b: &mut Binder| match &stmt.parsed {
+    let bind = |b: &mut Binder<'_>| match &stmt.parsed {
         Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
-    let statement = bind(&mut b)?;
-    let statement = match b.also_view.take() {
-        None => super::rule_rewrite::rewrite(&mut b, statement)?,
-        // A statement that only contains the DML (PREPARE) is rewritten when that is bound to run.
-        Some(view) if super::rule_rewrite::is_dml(&statement) => {
-            super::rule_rewrite::rewrite_retargeted(&mut b, view, statement, bind)?
-        }
-        Some(_) => statement,
-    };
+    let levels = super::rule_rewrite::bind_levels(&mut b, bind)?;
+    let statement = super::rule_rewrite::rewrite(&mut b, levels)?;
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views })
 }
@@ -224,6 +217,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
+        ExtraStatement::CreateTableAsExecute { create, execute } => {
+            super::ddl_table::bind_create_table_as_execute(b, create, execute)
+        }
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
         }

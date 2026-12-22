@@ -73,6 +73,7 @@ pub fn update_member(
     rowid: u64,
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
+    rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
     let old_parent = partition::convert_row(&mtd, td, &old_member);
     let new_parent = dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?;
@@ -103,8 +104,10 @@ pub fn update_member(
 }
 
 /// UPDATE the row `rowid` of `mtd`, which belongs to the statement's (or the foreign key's) table
-/// `td`, moving it when it leaves its partition. Returns the partition it moved to (`None`: updated in
-/// place) and the stored row in that relation's layout; `None` when a BEFORE trigger skipped the row.
+/// `td`, moving it when it leaves its partition. `new` needs no stored generated columns: they are
+/// computed with the expressions of the relation that stores the row. Returns the partition it moved
+/// to (`None`: updated in place) and the stored row in that relation's layout; `None` when a BEFORE
+/// trigger skipped the row.
 pub(crate) fn update_or_move(
     ex: &mut Executor,
     td: &TableDesc,
@@ -115,19 +118,18 @@ pub(crate) fn update_or_move(
     modified: &[i16],
 ) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let has_trigger = crate::triggers::has_row_before(ex.cx, mtd.oid, event);
-    let Some(mut new) = crate::triggers::before_row(ex.cx, mtd, event, Some(old), new, modified)? else {
-        return Ok(None);
-    };
-    // With the expressions of the relation that stores the row (PG `ExecComputeStoredGenerated`).
-    dml_update::recompute_generated(ex, &mtd.stored_generated, &mut new)?;
+    let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
+    let Some(new) = new else { return Ok(None) };
     if partition::is_partition(&*ex.cx, mtd.oid)? && !partition::check_partition_constraint(ex, mtd, &new)? {
+        // PG checks the UPDATE policies before the partition constraint; the insert below is checked
+        // only as an INSERT, which this statement has no policies for.
+        crate::constraints::check_rls_wco(ex, mtd, &new, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         if td.kind != RelKind::PartitionedTable {
             return Err(partition::partition_constraint_error(ex, mtd, &new));
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
         let queued = ex.cx.stmt.after.len();
-        if !dml_delete::apply_delete(ex, mtd, rowid, old)? {
+        if !dml_delete::apply_delete(ex, mtd, rowid, old, "deleted")? {
             return Ok(None);
         }
         crate::fk::drop_moved_actions(ex, td.oid, mtd.oid, queued);
@@ -139,18 +141,18 @@ pub(crate) fn update_or_move(
         crate::fk::queue_moved_actions(ex, td, mtd, &leaf, old, &leaf_row)?;
         return Ok(Some((Some(leaf), leaf_row)));
     }
-    let mut written = modified.to_vec();
-    written.extend(mtd.stored_generated.iter().map(|(attnum, _)| *attnum));
-    let hint = if has_trigger { None } else { Some(written.as_slice()) };
-    let stored = dml_update::store_update(ex, mtd, rowid, old, new, hint, modified, LockMode::ForUpdate)?;
+    let written = dml_update::written_columns(ex.cx, mtd, modified);
+    let stored =
+        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated", LockMode::ForUpdate)?;
     Ok(Some((None, stored)))
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.
 pub fn delete_member(ex: &mut Executor, td: &TableDesc, member: Oid, rowid: u64) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
+    dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
-    if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member)? {
+    if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
         return Ok(None);
     }
     Ok(Some((member, partition::convert_row(&mtd, td, &old_member))))

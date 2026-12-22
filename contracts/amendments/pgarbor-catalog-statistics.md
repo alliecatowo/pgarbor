@@ -9,5 +9,10 @@ Supersedes `pgarbor-catalog-07-statistics-fail-closed`.
 - `BoundStatement::Vacuum(BoundVacuum)` replaces `MaintenanceKind::Vacuum` and `::Analyze`;
   the executor (`pgarbor-exec/src/analyze`) collects the statistics.
 
-Limits: tables beyond the sample size are sampled at even intervals, not randomly; relpages is
-computed from the live rows. The `pg_mcv_list` bytes are PGArbor's own.
+Tables beyond the sample size give a uniform random sample of bounded memory. Its generator starts from
+the table's OID, so ANALYZE of the same rows gives the same statistics; PostgreSQL's vary from run to run.
+Even intervals would not do: they see one value of a column that alternates with the row number.
+
+Limits: a TOAST page is taken to hold four chunks, so a table of values shorter than a chunk shows more
+TOAST pages than PostgreSQL. The `pg_mcv_list` bytes are PGArbor's own.
+Btree deduplication and the page splits of GIN, GiST and SP-GiST are not simulated in index sizes.

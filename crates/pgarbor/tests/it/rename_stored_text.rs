@@ -105,6 +105,38 @@ fn column_rename_keeps_create_table_check_usable() {
 }
 
 #[test]
+fn column_rename_keeps_create_table_partition_key_usable() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int) PARTITION BY RANGE ((a + 1))");
+    execute(&mut s, "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10)");
+    execute(&mut s, "ALTER TABLE t RENAME a TO x");
+    assert_eq!(rows(&mut s, "SELECT pg_get_partkeydef('t'::regclass)"), [[Datum::Text("RANGE (((x + 1)))".into())]]);
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT x FROM t1"), [[Datum::Int4(1)]]);
+}
+
+#[test]
+fn partition_key_columns_cannot_be_dropped_or_retyped() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int, c int) PARTITION BY RANGE (c, (a + 1))");
+    for column in ["a", "c"] {
+        for (verb, action) in [("drop", "DROP COLUMN"), ("alter", "ALTER COLUMN")] {
+            let tail = if verb == "drop" { "CASCADE" } else { "TYPE bigint" };
+            let sql = format!("ALTER TABLE t {action} {column} {tail}");
+            let error = s.simple_query(&sql).expect_err("partition key column");
+            assert_eq!(error.sqlstate.code(), "42P16");
+            assert_eq!(
+                error.message,
+                format!("cannot {verb} column \"{column}\" because it is part of the partition key of relation \"t\"")
+            );
+        }
+    }
+    execute(&mut s, "ALTER TABLE t DROP COLUMN b");
+}
+
+#[test]
 fn column_rename_respects_parents_outside_the_renamed_tree() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

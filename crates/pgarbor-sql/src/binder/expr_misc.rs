@@ -206,6 +206,32 @@ pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx)
     build_array(b, exprs, common, pos)
 }
 
+/// `ARRAY[..]::T[]` (PG `transformTypeCast` / `transformArrayExpr` with a target type): every element is
+/// coerced to `T` on its own instead of first finding a common type. A sub-array keeps the array type.
+pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: TypeId, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    let mut exprs = Vec::with_capacity(elems.len());
+    for e in elems {
+        let expr = match e {
+            Expr::Array(inner) if !inner.named => {
+                let inner_pos = b.pos(e);
+                bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?
+            }
+            _ => {
+                let arg = bind_arg(b, e, ec)?;
+                let is_array = arg.ty().oid != elem_type.oid
+                    && registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                let to = if is_array { target } else { elem_type };
+                match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
+                    Some(expr) => expr,
+                    None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
+                }
+            }
+        };
+        exprs.push(expr);
+    }
+    build_array(b, exprs, elem_type, pos)
+}
+
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without
 /// the keyword: sqlparser yields it as an unnamed array expression, which only an element list may hold
 /// (a bare `[` anywhere else is a syntax error, as in PG gram.y).
@@ -388,7 +414,7 @@ fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
 }
 
 /// The composite column that selecting field `field` of a `type_oid` value reads.
-pub(super) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
+pub(crate) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
     let base = registry::base_type(env, type_oid);
     let relid = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID)?;
     Some(ObjectAddress::column(relid, field))
@@ -564,9 +590,14 @@ fn build_array(b: &mut Binder, elements: Vec<BoundExpr>, common: TypeId, pos: Op
         let msg = format!("could not find array type for data type {}", b.type_name(common));
         diag::with_position(PgError::new(SqlState::UNDEFINED_OBJECT, msg), pos)
     })?;
+    // An array of anonymous records keeps the shape its elements share, so that its values compare
+    // by their field types (enum fields by sort order).
+    let first = elements.first().map_or(-1, |e| e.ty.typmod);
+    let shared = common.oid == oids::RECORD && elements.iter().all(|e| e.ty.oid == oids::RECORD && e.ty.typmod == first);
+    let typmod = if shared { first } else { -1 };
     Ok(BoundExpr::new(
         ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: common.oid, multidims: false })),
-        TypeId::of(array_oid),
+        TypeId::new(array_oid, typmod),
     ))
 }
 
@@ -635,6 +666,26 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
     if base == oids::RECORD {
+        // A builtin with OUT parameters describes its record (PG `get_expr_result_type`).
+        if let ExprKind::FuncCall(call) = &arg.kind {
+            let outs = pgarbor_types::catalog_data::builtin_proc(call.func).map(|p| p.out_columns()).unwrap_or_default();
+            if outs.len() > 1 {
+                return Ok(outs
+                    .into_iter()
+                    .map(|(name, oid)| CompositeAttr { name: name.to_string(), ty: TypeId::of(oid), dropped: false })
+                    .collect());
+            }
+        }
+        // A call of a function with several OUT parameters has their row type.
+        if let ExprKind::FuncCall(call) = &arg.kind {
+            let outs = super::from::function_out_columns(b, Some(call.func), arg);
+            if !outs.is_empty() {
+                return Ok(outs
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty: TypeId::of(ty), dropped: false })
+                    .collect());
+            }
+        }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);
@@ -713,33 +764,7 @@ fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec
         let AccessExpr::Subscript(sub) = access else {
             return Err(PgError::internal("bind_subscripts: non-subscript access in a subscript run"));
         };
-        let index = match sub {
-            Subscript::Index { index } => index,
-            Subscript::Slice { .. } => {
-                return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "jsonb subscript does not support slices"));
-            }
-        };
-        let key = bind_arg(b, index, ec)?;
-        let key_pos = key.pos;
-        let key_oid = registry::base_type(b.env, key.ty().oid);
-        let as_int = if key_oid == oids::UNKNOWN {
-            None
-        } else {
-            coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
-        };
-        let as_text = coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)?;
-        let key_expr = match (as_int, as_text) {
-            (Some(expr), None) | (None, Some(expr)) => expr,
-            (as_int, as_text) => {
-                let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
-                let hint = if as_int.is_some() && as_text.is_some() {
-                    "jsonb subscript must be coercible to only one type, integer or text."
-                } else {
-                    "jsonb subscript must be coercible to either integer or text."
-                };
-                return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_hint(hint), key_pos));
-            }
-        };
+        let (key_expr, key_pos) = bind_jsonb_key(b, sub, ec)?;
         // A textual key is read according to each actual container: a key in an object or an
         // integer index in an array.
         let key = coerce::coerce_strict(b, &BoundArg::new(key_expr, key_pos), TypeId::TEXT, CastContext::Explicit, CoercionForm::Implicit)?;
@@ -749,6 +774,58 @@ fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec
     let array = coerce::coerce_strict(b, &cur, jsonb, CastContext::Implicit, CoercionForm::Implicit)?;
     let node = SubscriptExpr { array, subscripts: items, is_slice: false };
     Ok(BoundArg::new(BoundExpr::new(ExprKind::Subscript(Box::new(node)), jsonb), pos))
+}
+
+/// One jsonb subscript as an integer or text expression, with its position.
+fn bind_jsonb_key(b: &mut Binder, sub: &Subscript, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
+    let index = match sub {
+        Subscript::Index { index } => index,
+        Subscript::Slice { lower_bound, upper_bound, .. } => {
+            let err = PgError::new(SqlState::DATATYPE_MISMATCH, "jsonb subscript does not support slices");
+            return Err(match upper_bound.as_ref().or(lower_bound.as_ref()) {
+                Some(bound) => diag::with_position(err, bind_arg(b, bound, ec)?.pos),
+                None => err,
+            });
+        }
+    };
+    let key = bind_arg(b, index, ec)?;
+    let key_pos = key.pos;
+    let key_oid = registry::base_type(b.env, key.ty().oid);
+    let as_int = if key_oid == oids::UNKNOWN {
+        None
+    } else {
+        coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
+    };
+    let as_text = coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)?;
+    match (as_int, as_text) {
+        (Some(expr), None) | (None, Some(expr)) => Ok((expr, key_pos)),
+        (as_int, as_text) => {
+            let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
+            let hint = if as_int.is_some() && as_text.is_some() {
+                "jsonb subscript must be coercible to only one type, integer or text."
+            } else {
+                "jsonb subscript must be coercible to either integer or text."
+            };
+            Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_hint(hint), key_pos))
+        }
+    }
+}
+
+/// The subscripts of an assignment into jsonb.
+pub(super) fn bind_jsonb_assign_subscripts(
+    b: &mut Binder,
+    chain: &[AccessExpr],
+    ec: ExprCtx,
+) -> Result<Vec<SubscriptItem>> {
+    let mut items = Vec::with_capacity(chain.len());
+    for access in chain {
+        let AccessExpr::Subscript(sub) = access else {
+            return Err(PgError::internal("jsonb assignment: non-subscript access"));
+        };
+        let (key, _) = bind_jsonb_key(b, sub, ec)?;
+        items.push(SubscriptItem { lower: Some(key), upper: None });
+    }
+    Ok(items)
 }
 
 /// A run of consecutive `[..]` accesses applied to `cur` (PG groups them into one SubscriptingRef).

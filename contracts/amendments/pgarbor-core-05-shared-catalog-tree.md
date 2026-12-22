@@ -11,6 +11,10 @@ Replaces "one tree per txn". Roles, memberships, databases, comments on shared c
 - `CatalogVersion` also carries the shared version, so a shared change seen from any database
   invalidates cached snapshots and plans.
 
-Not covered: DDL still locks only its database's `cat:version` before re-checking, so two
-databases creating the same role name concurrently meet at the `cat:shared_version` write rather
-than at the start of the statement. CREATE DATABASE has to handle this.
+- `snapshot_matches_head` takes a list of keys. A writer re-checks both catalog versions, so a role
+  change made from another database also rebinds it.
+- DDL locks `cat:version` of its database, then `cat:shared_version` before its first shared row
+  (`ExecTxn::lock_shared_ddl`, taken by `ExecCatalogStore`). Two databases creating the same role
+  name queue there, and the second statement starts again and reports 42710. DDL on local objects
+  never takes the second lock. A retry does not undo rows, so a statement that writes local rows
+  before shared ones (DROP OWNED, REASSIGN OWNED) takes both locks first.

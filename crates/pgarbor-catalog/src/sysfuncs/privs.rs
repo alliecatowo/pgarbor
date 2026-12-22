@@ -498,14 +498,16 @@ fn column_check(
             return Ok(None);
         };
         let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
-        if mask_any(graph, user, rel.owner, &col_acl, mask)? {
+        if mask_any(graph, user, rel.owner, &col_acl, mask)?
+            || builtin_select(snap, graph, user, oid, mask, Some(&col.name))?
+        {
             return Ok(Some(true));
         }
     }
     let Some(table) = class_owned(snap, oid) else {
         return Ok(None);
     };
-    Ok(Some(table.check(graph, user, mask)?))
+    Ok(Some(table.check(graph, user, mask)? || builtin_select(snap, graph, user, oid, mask, None)?))
 }
 
 /// `has_column_privilege(current_user, relation, attnum, 'SELECT')`, as the statistics views use it.
@@ -546,7 +548,25 @@ fn class_privilege(ctx: &CatalogCallCtx, args: &[Datum], words: &[(&str, u32)], 
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(snap, env.database())?;
-    Ok(Datum::Bool(owned.check(&graph, user, mask)?))
+    Ok(Datum::Bool(owned.check(&graph, user, mask)? || builtin_select(snap, &graph, user, oid, mask, None)?))
+}
+
+/// The `SELECT` every role holds on built-in relations, which their stored ACL does not record.
+fn builtin_select(
+    snap: &CatalogSnapshot,
+    graph: &RoleGraph,
+    user: Oid,
+    oid: Oid,
+    mask: PrivMask,
+    column: Option<&str>,
+) -> Result<bool> {
+    if oid >= pgarbor_common::FIRST_NORMAL_OID || mask.plain & acl_mode::SELECT == 0 {
+        return Ok(false);
+    }
+    match snap.relation(oid) {
+        Some(r) => acl::catalog_initial_select(graph, user, &r.name, column),
+        None => Ok(false),
+    }
 }
 
 /// has_any_column_privilege: table-level OR any non-dropped column's ACL.
@@ -569,11 +589,14 @@ fn has_any_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(snap, env.database())?;
-    if table.check(&graph, user, mask)? {
+    if table.check(&graph, user, mask)? || builtin_select(snap, &graph, user, oid, mask, None)? {
         return Ok(Datum::Bool(true));
     }
     if let Some(rel) = snap.relation(oid) {
         for col in rel.columns.iter().filter(|c| !c.dropped) {
+            if builtin_select(snap, &graph, user, oid, mask, Some(&col.name))? {
+                return Ok(Datum::Bool(true));
+            }
             let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
             if mask_any(&graph, user, rel.owner, &col_acl, mask)? {
                 return Ok(Datum::Bool(true));

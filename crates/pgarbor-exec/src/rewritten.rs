@@ -7,10 +7,13 @@ use pgarbor_sql::ir::BoundRewritten;
 use crate::context::ExecContext;
 use crate::result::ExecResult;
 
+/// Check what the statement as written needs on the relations its rules replaced.
+pub fn check_privileges(cx: &ExecContext, rewritten: &BoundRewritten) -> Result<()> {
+    rewritten.requires.iter().try_for_each(|need| crate::perm::require(&cx.se, need))
+}
+
 pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecResult> {
-    for need in &rewritten.requires {
-        crate::perm::require(&cx.se, need)?;
-    }
+    check_privileges(cx, rewritten)?;
     let mut tagged = None;
     let types = cx.se.param_types.clone();
     let values = cx.se.params.clone();

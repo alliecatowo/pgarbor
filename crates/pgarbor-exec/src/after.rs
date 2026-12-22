@@ -122,6 +122,18 @@ impl DeferredState {
         self.events.iter().any(|q| q.fired.is_none() && q.event.table() == table)
     }
 
+    /// The transaction ended while a statement goes on (procedure `COMMIT` / `ROLLBACK`): events
+    /// and modes are gone; open levels stay, now empty.
+    pub fn end_transaction(&mut self) {
+        self.modes = Modes::default();
+        self.events.clear();
+        self.fired = 0;
+        for level in &mut self.levels {
+            level.modes = Modes::default();
+            level.len = 0;
+        }
+    }
+
     /// `SAVEPOINT name`.
     pub fn savepoint(&mut self, name: &str) {
         self.push_level(Some(name.to_string()));
@@ -304,14 +316,13 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
 
 /// End of a query (module docs): fire what is due and hand the rest to the transaction.
 pub fn finish_query(cx: &mut ExecContext) -> Result<()> {
-    let mut done = Ok(());
-    if !cx.stmt.after.is_empty() {
-        // The events read the latest rows, not the snapshot the query ran on.
-        let view = cx.stmt.view.take();
-        done = drain_query(cx);
-        cx.stmt.view = view;
+    if cx.stmt.after.is_empty() {
+        return Ok(());
     }
-    cx.stmt.statement_triggers = Default::default();
+    // The events read the latest rows, not the snapshot the query ran on.
+    let view = cx.stmt.view.take();
+    let done = drain_query(cx);
+    cx.stmt.view = view;
     done
 }
 
