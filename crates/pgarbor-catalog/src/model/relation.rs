@@ -452,6 +452,7 @@ impl Relation {
             partition_of: None,
             had_subclass: false,
             had_index: false,
+            had_trigger: false,
             inherits: Vec::new(),
             of_type: None,
             access_method: self.access_method,
@@ -541,6 +542,9 @@ pub struct Relation {
     pub had_subclass: bool,
     #[serde(default)]
     pub had_index: bool,
+    /// Likewise `relhastriggers`, after the last trigger or foreign key went.
+    #[serde(default)]
+    pub had_trigger: bool,
 }
 
 /// What a foreign table has beyond a table.

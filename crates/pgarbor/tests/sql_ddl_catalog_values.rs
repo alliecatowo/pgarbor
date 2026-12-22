@@ -77,3 +77,18 @@ fn stored_expressions_are_printed_as_postgresql_analyzes_them() {
         vec![vec![text("CREATE STATISTICS public.st ON d, lower(b::text) FROM t")]]
     );
 }
+
+#[test]
+fn relation_flags_stay_set_until_analyze() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (a int PRIMARY KEY)");
+    execute(&mut s, "CREATE TABLE t (b int REFERENCES p)");
+    execute(&mut s, "CREATE INDEX i ON t (b)");
+    execute(&mut s, "DROP INDEX i");
+    execute(&mut s, "ALTER TABLE t DROP CONSTRAINT t_b_fkey");
+    let flags = "SELECT hasindexes, hastriggers FROM pg_tables WHERE tablename = 't'";
+    assert_eq!(rows(&mut s, flags), vec![vec![Datum::Bool(true), Datum::Bool(true)]]);
+    execute(&mut s, "ANALYZE t");
+    assert_eq!(rows(&mut s, flags), vec![vec![Datum::Bool(false), Datum::Bool(false)]]);
+}

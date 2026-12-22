@@ -939,7 +939,7 @@ impl<'a> CatalogTxn<'a> {
         let array_type = self.new_oid()?;
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
         let rel = Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: spec.name.clone(),
             namespace: ns,
