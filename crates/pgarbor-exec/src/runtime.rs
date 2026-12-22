@@ -310,6 +310,10 @@ pub struct Instrumented {
 
 impl Instrumented {
     pub fn new(inner: Box<dyn RowSource>, index: usize, stats: Rc<RefCell<Vec<NodeActual>>>) -> Instrumented {
+        // A node that never runs still shows what it counted: nothing.
+        if let Some(a) = stats.borrow_mut().get_mut(index) {
+            a.scan = inner.scan_counters();
+        }
         Instrumented { inner, index, stats, started: false }
     }
 }

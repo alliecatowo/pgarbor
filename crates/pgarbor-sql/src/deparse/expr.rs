@@ -405,23 +405,13 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
             && s.contains(|c: char| matches!(c, 'e' | 'E' | '.'))
     };
     let needlabel: bool = match ty.oid {
-        oids::INT4 | oids::INT2 => {
+        oids::INT4 => {
             if text.starts_with('-') {
                 simple_quote_literal(out, &text);
                 true
             } else {
                 out.push_str(&text);
                 false
-            }
-        }
-        oids::INT8 => {
-            let fits = text.parse::<i64>().is_ok_and(|v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX));
-            if fits && !text.starts_with('-') {
-                out.push_str(&text);
-                false
-            } else {
-                simple_quote_literal(out, &text);
-                true
             }
         }
         oids::NUMERIC => {

@@ -1019,8 +1019,10 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::BitmapHeapScan(s) => {
-            let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
-            props.push(prop_text("Recheck Cond", text));
+            if !s.recheck.is_empty() {
+                let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
+                props.push(prop_text("Recheck Cond", text));
+            }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::BitmapIndexScan(s) => {

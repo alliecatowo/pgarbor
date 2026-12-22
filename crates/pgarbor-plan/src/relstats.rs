@@ -166,22 +166,30 @@ impl<'a> RelEstimate<'a> {
         let mut sel = self.dependencies(&flat, &mut used);
         let ends: Vec<Option<(i16, bool, f64, bool)>> = flat.iter().map(|q| self.range_end(q)).collect();
         for i in 0..flat.len() {
-            let Some((attnum, lower, low, known)) = ends[i].filter(|_| !used[i]) else { continue };
-            let other = (i + 1..flat.len())
-                .find(|&j| !used[j] && ends[j].is_some_and(|(a, l, ..)| a == attnum && l != lower));
-            let Some((j, (_, _, high, also_known))) = other.and_then(|j| Some((j, ends[j]?))) else { continue };
-            used[i] = true;
-            used[j] = true;
-            sel *= if known && also_known {
-                let nulls = self.column(attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                match low + high - 1.0 + nulls {
-                    s if s > 0.0 => s,
-                    // Contradictory ends select next to nothing; a clearly negative sum is a bad estimate.
-                    s if s < -0.01 => DEFAULT_RANGE_INEQ_SEL,
-                    _ => 1.0e-10,
+            let Some((attnum, ..)) = ends[i].filter(|_| !used[i]) else { continue };
+            // Of several bounds on one side only the most selective counts.
+            let mut sides: [Option<(f64, bool)>; 2] = [None, None];
+            for j in i..flat.len() {
+                let Some((_, lower, share, known)) = ends[j].filter(|(a, ..)| !used[j] && *a == attnum) else { continue };
+                used[j] = true;
+                let side = &mut sides[usize::from(lower)];
+                if side.is_none_or(|(best, _)| share < best) {
+                    *side = Some((share, known));
                 }
-            } else {
-                DEFAULT_RANGE_INEQ_SEL
+            }
+            sel *= match sides {
+                [Some((high, known)), Some((low, also_known))] if known && also_known => {
+                    let nulls = self.column(attnum).map_or(0.0, |c| f64::from(c.null_frac));
+                    match low + high - 1.0 + nulls {
+                        s if s > 0.0 => s,
+                        // Contradictory ends select next to nothing; a clearly negative sum is a bad estimate.
+                        s if s < -0.01 => DEFAULT_RANGE_INEQ_SEL,
+                        _ => 1.0e-10,
+                    }
+                }
+                [Some(_), Some(_)] => DEFAULT_RANGE_INEQ_SEL,
+                [Some((one, _)), None] | [None, Some((one, _))] => one,
+                [None, None] => 1.0,
             };
         }
         for (q, used) in flat.iter().zip(&used) {
