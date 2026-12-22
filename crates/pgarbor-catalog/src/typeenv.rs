@@ -603,7 +603,7 @@ impl CatalogEnv {
                     format!("cross-database references are not implemented: {quote}{}{quote}", names.join(".")),
                 ))
             }
-            _ => Err(too_many_dotted(names)),
+            _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("improper {what} name (too many dotted names): {}", names.join(".")))),
         }
     }
 
