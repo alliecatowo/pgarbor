@@ -89,7 +89,11 @@ pub fn execute_with_channel(
     cx: &mut ExecContext,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
-    crate::event_trigger::around(cx, stmt, |cx| dispatch(stmt, plan, cx, chan))
+    // A statement a function runs fires its triggers for itself, not for the query that called the function.
+    let outer = cx.stmt.trigger_stats.take();
+    let done = crate::event_trigger::around(cx, stmt, |cx| dispatch(stmt, plan, cx, chan));
+    cx.stmt.trigger_stats = outer;
+    done
 }
 
 fn dispatch(

@@ -68,15 +68,17 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
-        if !triggers_fire(ex, fk.oid, td.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+        if !triggers_fire(ex, fk.oid, td.oid, true) {
             continue;
         }
+        // PG `RI_FKey_fk_upd_check_required`: only an UPDATE is looked at now. An INSERT queues the check for a NULL
+        // key too, which then is a pending event and a call.
         if let Some(old) = old {
-            if !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
+            if !needs_parent(&key_vals(new, &fk.cols)?, fk) || !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
                 continue;
             }
         }
-        ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
+        ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid, update: old.is_some() });
     }
     Ok(())
 }

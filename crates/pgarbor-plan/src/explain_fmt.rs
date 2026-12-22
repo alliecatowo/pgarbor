@@ -79,10 +79,60 @@ use crate::plan::{
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
+    pub triggers: TriggerReport,
     pub planning_ms: f64,
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
     pub serialization: Option<Serialization>,
+}
+
+/// The triggers the statement fired, in the order they are listed.
+// CONTRACT
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TriggerReport {
+    pub triggers: Vec<TriggerActual>,
+    /// The statement changed more than one table, so the text format says which one each trigger is on.
+    pub name_tables: bool,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerActual {
+    pub name: String,
+    pub constraint: Option<String>,
+    pub table: String,
+    pub calls: u64,
+    pub total_ms: f64,
+}
+
+impl TriggerActual {
+    fn line(&self, options: &ExplainOptions, name_table: bool) -> String {
+        let mut line = "Trigger".to_string();
+        if options.verbose || self.constraint.is_none() {
+            line.push_str(&format!(" {}", self.name));
+        }
+        if let Some(constraint) = &self.constraint {
+            line.push_str(&format!(" for constraint {constraint}"));
+        }
+        if name_table {
+            line.push_str(&format!(" on {}", self.table));
+        }
+        let time = if options.timing { format!("time={:.3} ", self.total_ms) } else { String::new() };
+        format!("{line}: {time}calls={}", self.calls)
+    }
+
+    fn entries(&self, options: &ExplainOptions) -> Val {
+        let mut entries = vec![("Trigger Name".to_string(), vstr(&self.name))];
+        if let Some(constraint) = &self.constraint {
+            entries.push(("Constraint Name".to_string(), vstr(constraint)));
+        }
+        entries.push(("Relation".to_string(), vstr(&self.table)));
+        if options.timing {
+            entries.push(("Time".to_string(), vnum(self.total_ms, 3)));
+        }
+        entries.push(("Calls".to_string(), vnum(self.calls as f64, 0)));
+        Val::Obj(entries)
+    }
 }
 
 /// The cost of turning the result rows into wire messages.
@@ -229,6 +279,7 @@ fn build_and_emit(
                 if options.summary {
                     lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
                 }
+                lines.extend(a.triggers.triggers.iter().map(|t| t.line(options, a.triggers.name_tables)));
                 if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
                     let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
                     lines.push(format!(
@@ -286,11 +337,8 @@ fn top_entries(
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
         }
-        // PG lists the triggers of the result relations here. A plain query has none; those of a
-        // data-modifying statement are not collected yet, so its group stays out.
-        if root.node_type != "ModifyTable" {
-            top.push(("Triggers".to_string(), Val::EmptyGroup));
-        }
+        let triggers: Vec<Val> = a.triggers.triggers.iter().map(|t| t.entries(options)).collect();
+        top.push(("Triggers".to_string(), if triggers.is_empty() { Val::EmptyGroup } else { Val::Arr(triggers) }));
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
             let mut entries = Vec::new();
             if options.timing {
@@ -1229,6 +1277,7 @@ mod tests {
         let o = ExplainOptions { analyze: true, serialize: Some(ExplainSerialize::Text), ..opts(false) };
         let actual = ActualStats {
             nodes: Vec::new(),
+            triggers: TriggerReport::default(),
             planning_ms: 0.0,
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
@@ -1348,6 +1397,7 @@ mod tests {
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
             serialization: None,
+            triggers: TriggerReport::default(),
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,
