@@ -72,6 +72,7 @@ fn sort_keys_are_not_taken_for_output_columns() {
     for (query, expected, key) in [
         ("SELECT -v AS v, id FROM t ORDER BY t.v", vec![vec![-1, 1], vec![-7, 7]], "ORDER BY t.v;"),
         ("SELECT -id AS id FROM t ORDER BY t.id DESC", vec![vec![-7], vec![-1]], "ORDER BY t.id DESC;"),
+        ("SELECT -id AS id FROM t ORDER BY (t.*).id", vec![vec![-1], vec![-7]], "ORDER BY t.id;"),
         ("SELECT DISTINCT ON (t.v) -v AS v FROM t ORDER BY t.v", vec![vec![-1], vec![-7]], "ORDER BY t.v;"),
         ("SELECT id AS v FROM t ORDER BY id", vec![vec![1], vec![7]], "ORDER BY id;"),
         ("SELECT -v AS v FROM t GROUP BY t.v ORDER BY t.v", vec![vec![-1], vec![-7]], "GROUP BY v\n  ORDER BY t.v;"),

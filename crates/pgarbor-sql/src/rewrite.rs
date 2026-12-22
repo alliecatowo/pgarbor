@@ -741,6 +741,42 @@ mod tests {
         lx.render(&repl)
     }
 
+    /// [`qualify_stored_definitions`] runs on each load, so it would hide a printer that leaves a qualifier out:
+    /// what is printed now must not need it, and must mean the same when it is read back.
+    #[test]
+    fn printed_queries_need_no_repair() {
+        let tables: &[(&str, &[(&str, Oid)])] = &[("t", &[("id", 23), ("v", 23)]), ("other", &[("id", 23), ("k", 23)])];
+        let (env, _) = pgarbor_catalog::testing::with_tables(tables).unwrap();
+        let print = |sql: &str, bare_outer: Option<bool>| {
+            with_binder(&env, sql, |b| {
+                b.storing_definition = true;
+                b.bare_outer = bare_outer;
+                let bound = bind_subselect(b, &*stored_query(sql)?, &[])?;
+                let names: Vec<String> = bound.output.iter().map(|c| c.name.clone()).collect();
+                Ok((deparse_viewdef(&env, &bound, &names, DeparseOptions::default())?, b.bare_outer))
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        };
+        for (sql, part) in [
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM other WHERE other.id = t.id)", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE id IN (SELECT t.id FROM other WHERE other.id = t.id)", "(other.id = t.id)"),
+            ("SELECT id, (SELECT max(k) FROM other WHERE other.id = t.id) AS m FROM t", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM other WHERE other.id = (t.*).id)", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t i WHERE i.id = t.id)", "(i.id = t.id)"),
+            ("SELECT -id AS id FROM t ORDER BY t.id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t).id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t.*).id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t::t).id", "ORDER BY t.id"),
+            ("SELECT DISTINCT ON ((t.*).id) -id AS id FROM t", "DISTINCT ON (t.id)"),
+            ("SELECT (t.*).id FROM t ORDER BY (t.*).id", " SELECT id\n   FROM t\n  ORDER BY id"),
+        ] {
+            let (text, _) = print(sql, None);
+            assert!(text.contains(part), "{sql}: {text}");
+            assert_eq!(print(&text, None).0, text, "read back: {sql}");
+            assert_eq!(print(&text, Some(false)), (text.clone(), Some(false)), "repaired: {sql}");
+        }
+    }
+
     #[test]
     fn split_qualified_handles_quotes() {
         assert_eq!(split_qualified("s2"), Some(vec!["s2".to_string()]));

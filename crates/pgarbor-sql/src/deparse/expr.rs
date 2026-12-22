@@ -69,7 +69,7 @@ use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
 use crate::ir::{
-    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ColumnRef, ExprKind,
+    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
 use super::query::deparse_query_inline;
@@ -437,13 +437,6 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
-            // A field of a whole row is the column itself, as in PostgreSQL's parser.
-            if let ExprKind::Column(c) = &f.arg.kind {
-                if let Some(text) = (c.attnum == 0).then(|| ctx.namer.column(&ColumnRef { attnum: f.field, ..*c })).flatten() {
-                    out.push_str(&text);
-                    return Ok(());
-                }
-            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
