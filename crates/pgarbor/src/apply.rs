@@ -16,7 +16,7 @@ use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
 use pgarbor_catalog::{CatalogSnapshot, snapshot::UserTypeRef, model::{ObjClass, RelKind, Persistence, TypeDef}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
 use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, IoCtx, TypeId};
 use pgarbor_types::keycodec::{self, KeyColumn};
 
 use crate::database::Database;
@@ -496,10 +496,9 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
 }
 
 fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
-    // Keep text for faithfully replaying values, alongside the original typed PK datums for identity.
-    let mut columns: Vec<String> = shape.columns.iter()
-        .map(|c| format!("CASE WHEN pg_catalog.num_nulls({c}) = 0 THEN pg_catalog.format('%s', {c}) END"))
-        .collect();
+    // The typed values are written as text here, for faithfully replaying them, alongside the
+    // original PK datums for identity.
+    let mut columns = shape.columns.clone();
     columns.extend(shape.key.iter().map(|i| shape.columns[*i].clone()));
     let sql = format!("SELECT {} FROM ONLY {}", columns.join(", "), table.sql);
     let Some(StatementResult::Rows { rows: result, columns: desc, .. }) = session.simple_query(&sql)?.pop().map(|o| o.result) else {
@@ -508,16 +507,20 @@ fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
     let key_cols: Vec<KeyColumn> = desc.iter().skip(shape.columns.len())
         .map(|c| KeyColumn::asc(TypeId::new(c.type_oid, c.type_mod))).collect();
     let env = session.env.as_ref().ok_or_else(|| PgError::internal("branch apply query has no catalog environment"))?;
+    // A name would be looked up again on the parent, where it can mean another object.
+    let values_env = env.clone().with_reg_as_oid();
+    let config = crate::guc_derive::io_config(&session.guc)?;
+    let io = IoCtx { env: &values_env, config: &config, now: None };
+    let types: Vec<TypeId> = desc.iter().map(|c| TypeId::new(c.type_oid, c.type_mod)).collect();
     let mut rows = Rows::new();
     for mut data in result {
         if data.len() != shape.columns.len() + shape.key.len() {
             return Err(PgError::internal("branch apply query has unexpected row width"));
         }
         let keys = data.split_off(shape.columns.len());
-        let row: Row = data.into_iter().map(|value| match value {
+        let row: Row = data.iter().zip(&types).map(|(value, &ty)| match value {
             Datum::Null => Ok(None),
-            Datum::Text(text) => Ok(Some(text)),
-            _ => Err(PgError::internal("expected a text column")),
+            value => pgarbor_types::io::output(&io, ty, value).map(Some),
         }).collect::<Result<_>>()?;
         let key = if shape.key.is_empty() {
             RowIdentity::WholeRow(row.clone())

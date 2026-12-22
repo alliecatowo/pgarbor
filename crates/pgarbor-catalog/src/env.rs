@@ -33,6 +33,8 @@ pub struct CatalogEnv {
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
     pub(crate) record_shapes: Arc<RecordShapes>,
+    /// `TypeEnv::reg_as_oid`.
+    pub(crate) reg_as_oid: bool,
 }
 
 impl CatalogEnv {
@@ -76,6 +78,7 @@ impl CatalogEnv {
             committed: None,
             branch_catalogs: None,
             record_shapes: Arc::default(),
+            reg_as_oid: false,
         }
     }
 
@@ -120,6 +123,12 @@ impl CatalogEnv {
     /// Same env with the `row_security` setting.
     pub fn with_record_shapes(mut self, shapes: Arc<RecordShapes>) -> CatalogEnv {
         self.record_shapes = shapes;
+        self
+    }
+
+    /// Same env writing `reg*` values as OIDs (`TypeEnv::reg_as_oid`).
+    pub fn with_reg_as_oid(mut self) -> CatalogEnv {
+        self.reg_as_oid = true;
         self
     }
 

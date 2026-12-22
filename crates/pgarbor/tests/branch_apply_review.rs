@@ -273,3 +273,24 @@ fn a_delete_waits_until_the_rows_leaving_its_cascade_have_moved() {
     assert_eq!(rows(&mut main, "SELECT id, u FROM t"), vec![vec![Datum::Int4(3), Datum::Int4(2)]]);
     assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(3)]]);
 }
+
+#[test]
+fn oid_alias_values_keep_their_oid_when_the_parent_renames_the_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE src(a int); CREATE TYPE e AS ENUM ('x'); CREATE TYPE c AS (r regclass, n int); \
+        CREATE TABLE t(id int PRIMARY KEY, r regclass, a regclass[], c c, y regtype); \
+        INSERT INTO t(id, r) VALUES (1, NULL)");
+    let stored = "SELECT r::oid, a[1]::oid, (c).r::oid, y::oid FROM t ORDER BY id";
+    db.create_branch("feat", "main").unwrap();
+    let mut feat = session(&db, "feat");
+    execute(&mut feat, "UPDATE t SET r = 'src'; \
+        INSERT INTO t VALUES (2, 'src', ARRAY['src']::regclass[], ROW('src', 1), 'e')");
+    let expected = rows(&mut feat, stored);
+    execute(&mut main, "ALTER TABLE src RENAME TO old; CREATE TABLE src(a int); \
+        ALTER TYPE e RENAME TO f; CREATE TYPE e AS ENUM ('x')");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!(rows(&mut main, stored), expected);
+}

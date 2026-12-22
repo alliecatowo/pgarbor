@@ -26,6 +26,9 @@ and nothing is written:
   the rest. Any other constraint violation, or one left over, is the command's error.
 - Column values are written as stored: defaults are not evaluated again, identity values are kept,
   generated columns are computed by the parent.
+- `reg*` values (also inside arrays and composites) are read, replayed and compared as OIDs, so a
+  rename on the parent cannot redirect them. For this `TypeEnv` has `reg_as_oid` (default false) and
+  `CatalogEnv` has `with_reg_as_oid`.
 - A sequence the branch advanced is set on the parent. If both sides advanced it, the value further
   along its direction is kept (a cycling sequence is a conflict). `setval` runs just before COMMIT.
 - The fork point does not move, so applying the same branch again reports the applied rows as

@@ -910,6 +910,9 @@ impl TypeEnv for CatalogEnv {
     fn reg_lookup(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
         self.reg_lookup_impl(kind, name)
     }
+    fn reg_as_oid(&self) -> bool {
+        self.reg_as_oid
+    }
     fn reg_name(&self, kind: RegKind, oid: Oid) -> Option<String> {
         self.reg_name_impl(kind, oid).ok().flatten()
     }
