@@ -140,3 +140,14 @@ fn custom_rules_sort() {
         assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: CAT-EXT-04"), "{rules}");
     }
 }
+
+#[test]
+fn refresh_version_takes_the_actual_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION old (provider = icu, locale = 'und', version = '1.2.3.4')");
+    let version = "SELECT concat_ws('|', collversion, collversion = pg_collation_actual_version(oid)) FROM pg_collation WHERE collname = 'old'";
+    assert_eq!(lines(&mut s, version), ["1.2.3.4|f"]);
+    execute(&mut s, "ALTER COLLATION old REFRESH VERSION");
+    assert_eq!(lines(&mut s, version), ["153.128|t"]);
+}

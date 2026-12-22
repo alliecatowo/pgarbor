@@ -666,8 +666,26 @@ impl<'a> CatalogTxn<'a> {
                 if self.require_owner(&addr).is_err() {
                     return Err(errors::must_be_owner("collation", &name.display()));
                 }
-                self.notice(PgError::notice("version has not changed"));
-                Ok(())
+                // The version of a builtin collation is the actual one.
+                let Some(ExtObject::Collation(mut c)) = self.ext_object(oid) else {
+                    self.notice(PgError::notice("version has not changed"));
+                    return Ok(());
+                };
+                let actual = actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+                match (&c.version, &actual) {
+                    (Some(old), Some(new)) if old != new => {
+                        self.notice(PgError::notice(format!("changing version from {old} to {new}")));
+                        c.version = actual;
+                        self.put_ext(ExtObject::Collation(c))
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        Err(PgError::new(SqlState::INTERNAL_ERROR, "invalid collation version change"))
+                    }
+                    _ => {
+                        self.notice(PgError::notice("version has not changed"));
+                        Ok(())
+                    }
+                }
             }
         }
     }
