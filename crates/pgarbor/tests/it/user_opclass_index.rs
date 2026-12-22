@@ -181,3 +181,26 @@ fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
     assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v === 'ab' ORDER BY v::text COLLATE \"C\""), "a b ab");
     assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v = 'Ab' ORDER BY v::text COLLATE \"C\""), "AB ab");
 }
+
+#[test]
+/// PostgreSQL calls the comparison function with the collation of the index key, which the body of a
+/// user-defined function cannot learn here: such an index is refused, not built in another order.
+#[test]
+fn a_comparison_function_of_the_user_is_refused_under_an_icu_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION my_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT
+             AS 'SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END';
+         CREATE OPERATOR CLASS my_text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =,
+             OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 my_cmp(text, text);
+         CREATE TABLE t (s text);
+         INSERT INTO t VALUES ('b'), ('a'), ('B')",
+    );
+    let (code, message) = failure(&mut s, "CREATE INDEX t_s ON t (s COLLATE \"en-x-icu\" my_text_ops)");
+    assert_eq!(code, "0A000", "{message}");
+    // The refused index leaves nothing behind, and code point order needs no collation.
+    run(&mut s, "CREATE INDEX t_s ON t (s COLLATE \"C\" my_text_ops); SET enable_seqscan = off");
+    assert_eq!(column(&mut s, "SELECT s FROM t ORDER BY s COLLATE \"C\""), "B a b");
+}

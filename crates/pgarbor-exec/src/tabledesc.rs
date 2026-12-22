@@ -534,7 +534,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         })?;
         rules.push(rule);
         support.push(match rule {
-            KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, &i.name)?),
+            KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, k.entry_collation, &i.name)?),
             _ => None,
         });
         keys.push(index_key_desc(se, table, k)?);
@@ -579,12 +579,16 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     })
 }
 
-/// Support function 1 of a user operator class. Like PostgreSQL, index code calls it without looking
-/// at EXECUTE.
-fn support_function(se: &SessionEnv, opclass: Oid, index: &str) -> Result<OpRef> {
+/// Support function 1 of a user operator class. Like PostgreSQL, index code calls it with the collation
+/// of the key (`indcollation`; 0 for those in code point order) and without looking at EXECUTE.
+fn support_function(se: &SessionEnv, opclass: Oid, collation: Oid, index: &str) -> Result<OpRef> {
     let proc = support_proc(&se.env, opclass, 1)
         .ok_or_else(|| PgError::internal(format!("missing support function 1 for index \"{index}\"")))?;
-    Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation: 0 })
+    // The body of a user-defined routine does not learn the collation of its call.
+    if collation != 0 && proc >= crate::eval_call::FIRST_USER_OID {
+        return Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"));
+    }
+    Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation })
 }
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
