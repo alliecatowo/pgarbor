@@ -12,7 +12,7 @@
 //! guarded by the row's `tableoid`: that is NULL only for a missing row.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
-use sqlparser::ast::SelectItem;
+use sqlparser::ast::{SelectItem, Spanned};
 
 use super::context::{Binder, ExprCtx};
 use super::rule_walk::walk_expr;
@@ -66,12 +66,18 @@ pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>, target_rt: u
         new_rt = add_row_version(b, target_rt, "new".to_string(), PseudoRelation::New)?;
     }
 
+    let first_pos = items.first().and_then(|item| b.pos_span(item.span()));
     let srf_before = b.scope()?.has_target_srfs;
     let items = bind_target_list(b, items, ExprCtx::returning(), false)?;
     if !srf_before && b.scope()?.has_target_srfs {
         return Err(diag::srf_not_allowed(ExprClause::Other("RETURNING"), None));
     }
     let mut items = items;
+    // A list of only `*` over a relation without columns (PG `transformReturningClause`).
+    if items.is_empty() {
+        let e = PgError::new(SqlState::SYNTAX_ERROR, "RETURNING must have at least one column");
+        return Err(diag::with_position(e, first_pos));
+    }
     let read = version_reads(&mut items, &[old_rt, new_rt])?;
     let used = close_row_versions(b, target_rt, &[old_rt, new_rt], read)?;
     Ok(if used { BoundReturning { items, old_rt, new_rt } } else { BoundReturning { items, old_rt: 0, new_rt: 0 } })
@@ -93,6 +99,8 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
             *pseudo = Some(which);
             *oid
         }
+        // A view whose rows go to INSTEAD OF triggers is scanned as its query.
+        RangeKind::Subquery { .. } if item.view.is_none() => 0,
         _ => return Err(missing()),
     };
     entry.alias = alias.clone();

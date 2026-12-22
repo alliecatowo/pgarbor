@@ -226,6 +226,32 @@ pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: V
     Ok(Some(row))
 }
 
+/// Fire the INSTEAD OF UPDATE or DELETE triggers of a view for its row `old`. For an UPDATE `new` is the
+/// proposed row and each trigger receives the row the previous one returned. `None`: a trigger returned
+/// NULL, so the row does not count. A DELETE returns the old row.
+pub(crate) fn instead_of_change(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    old: &[Datum],
+    mut new: Option<Vec<Datum>>,
+) -> Result<Option<Vec<Datum>>> {
+    let event = if new.is_some() { TriggerEvent::Update } else { TriggerEvent::Delete };
+    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
+    for trigger in &triggers {
+        match run_trigger(cx, trigger, td, event, Some(old), new.as_deref(), &[])? {
+            None => return Ok(None),
+            Some(values) => {
+                if let Some(row) = new.as_mut() {
+                    for (slot, value) in row.iter_mut().zip(values) {
+                        *slot = value;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(new.unwrap_or_else(|| old.to_vec())))
+}
+
 /// Fire the BEFORE STATEMENT triggers of one event.
 pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
     let triggers = select(cx, relation, TriggerTiming::Before, false, event, updated);

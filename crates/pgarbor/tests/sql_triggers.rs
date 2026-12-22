@@ -145,3 +145,25 @@ fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
     let found = rows(&mut s, "SELECT body, tsv::text FROM m");
     assert_eq!(found, vec![vec![Datum::Text("b c".into()), Datum::Text("'b':1 'c':2".into())]]);
 }
+
+#[test]
+fn instead_of_triggers_receive_the_rows_an_update_or_delete_reads_from_a_view() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE base(id int, n int);
+         INSERT INTO base VALUES (1, 10), (2, 20);
+         CREATE VIEW totals AS SELECT id, sum(n)::int AS total FROM base GROUP BY id;
+         CREATE FUNCTION write_total() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF TG_OP = 'DELETE' THEN DELETE FROM base WHERE id = OLD.id; RETURN OLD; END IF;
+             UPDATE base SET n = NEW.total WHERE id = OLD.id; RETURN NEW;
+           END $$;
+         CREATE TRIGGER t INSTEAD OF UPDATE OR DELETE ON totals FOR EACH ROW EXECUTE FUNCTION write_total();
+         UPDATE totals SET total = total + 1 WHERE id = 1",
+    );
+    let found = rows(&mut s, "DELETE FROM totals WHERE total = 20 RETURNING id");
+    assert_eq!(found, vec![vec![Datum::Int4(2)]]);
+    assert_eq!(rows(&mut s, "SELECT id, n FROM base"), vec![vec![Datum::Int4(1), Datum::Int4(11)]]);
+}
