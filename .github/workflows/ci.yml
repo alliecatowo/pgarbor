@@ -74,8 +74,17 @@ jobs:
           persist-credentials: false
       - name: Show repository toolchain
         run: rustup show active-toolchain
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-nextest@0.9.151
       - name: Test engine, bindings and wire protocol from a clean target
-        run: cargo test --locked --workspace --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
+        run: cargo nextest run --locked --workspace --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
+      - name: Doctests (nextest does not run them)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --doc --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
+      - name: Lints denied in Cargo.toml
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --lib --bins --target-dir "$RUNNER_TEMP/engine" -- -A warnings
 
   wasm-demo:
     name: WASM demo build & Node smoke
@@ -150,7 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           # One invocation: building these separately recompiles every pgarbor crate.
-          cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case
+          cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case --bin pgarbor
           cd bindings/python
           PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" uv run --no-project --with pytest python -m pytest tests -v
 

@@ -54,6 +54,8 @@ pub struct Session {
     /// Naming context of the last statement start (snapshot + resolved search_path); reused for
     /// statements that need no catalog (transaction control in a failed block).
     pub(crate) env: Option<CatalogEnv>,
+    /// Anonymous record descriptors named by the typmods of this session's plans.
+    pub(crate) record_shapes: std::sync::Arc<pgarbor_types::anon_record::RecordShapes>,
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).

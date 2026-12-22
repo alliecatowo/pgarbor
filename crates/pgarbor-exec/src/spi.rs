@@ -298,7 +298,8 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     let path = pgarbor_catalog::search_path::SearchPath::parse(&value)?;
     let env = pgarbor_catalog::CatalogEnv::new(cx.se.env.snapshot().clone(), &path, cx.se.env.current_user())?
         .with_session(cx.se.env.session_user(), cx.se.env.database())
-        .with_committed(cx.se.env.committed().cloned());
+        .with_committed(cx.se.env.committed().cloned())
+        .with_record_shapes(cx.se.env.shared_record_shapes());
     cx.se.env = env;
     cx.stmt.tables.borrow_mut().clear();
     Ok(())
