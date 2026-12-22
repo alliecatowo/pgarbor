@@ -82,7 +82,13 @@ impl CatalogEnv {
     pub fn lookup_class(&self, schema: Option<&str>, name: &str) -> Result<Option<ClassRef>> {
         match schema {
             Some(s) => match self.explicit_namespace(s) {
-                Some(ns) => Ok(self.class_in_ns(ns, name)),
+                Some(ns) => {
+                    // PG `LookupExplicitNamespace`. Stored text was checked by whoever wrote it.
+                    if !self.binds_stored_text() {
+                        self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
+                    }
+                    Ok(self.class_in_ns(ns, name))
+                }
                 None => Ok(None),
             },
             None => {
@@ -217,8 +223,8 @@ impl CatalogEnv {
         };
         let eff = crate::acl::effective_acl(crate::acl::AclObject::Schema, schema.owner, schema.acl.as_ref())?;
         let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        let predefined_usage = mode == crate::model::acl_mode::USAGE && graph.predefined_data_privileges(cur) != 0;
-        if predefined_usage || crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
+        let data_role = mode == crate::model::acl_mode::USAGE && crate::acl::data_role_uses_schemas(&graph, cur)?;
+        if data_role || crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
             Ok(())
         } else {
             Err(crate::errors::permission_denied_for("schema", &schema.name))

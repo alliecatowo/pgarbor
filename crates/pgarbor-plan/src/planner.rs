@@ -102,6 +102,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         ctes: std::mem::take(&mut st.ctes),
         output,
         param_types: ctx.param_types.clone(),
+        view_access: std::mem::take(&mut st.view_access),
         deps,
         catalog_version: ctx.env.snapshot().version(),
     };
@@ -354,7 +355,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let mut items = Vec::with_capacity(funcs.len());
             for f in funcs {
                 let expr = subplan::process_sublinks(st, f.expr.clone())?;
-                items.push(FunctionItem { expr, columns: f.columns.clone() });
+                items.push(FunctionItem { expr, columns: f.columns.clone(), names: f.names.clone() });
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;

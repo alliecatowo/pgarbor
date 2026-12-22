@@ -33,7 +33,7 @@
 //! 7. **DISTINCT / ORDER BY / LIMIT / locking**: `sort_limit::build_sort_limit_distinct` appends
 //!    `Distinct`/`Sort`/`Limit` and a final projection dropping junk entries (`n_visible`), `LockRows`
 //!    for `q.locking` (applied above step 3, see `wrap_lock_rows`; LIMIT without ORDER BY then locks
-//!    only the rows pulled, but ORDER BY + LIMIT locks every filtered row before sorting).
+//!    only the rows pulled; with ORDER BY the rows are sorted below `LockRows`, so the same holds).
 //! `QueryBody::Values` -> a `Values` scan wrapped by sort/limit; `QueryBody::SetOp` ->
 //! `setop::build_setop` then sort/limit. CTEs of the query are registered first with
 //! `cte::register_ctes` (they must be available to every reference, including from sub-queries).
@@ -118,6 +118,9 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     }
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
+    if sort_limit::sorts_below_lock(sel, q) {
+        plan = sort_limit::sort_below_lock(plan, sel, q)?;
+    }
     plan = wrap_lock_rows(plan, sel, q)?;
     let grouped = sel.has_aggs || sel.having.is_some() || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
     if grouped || !sel.windows.is_empty() {
@@ -299,7 +302,22 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 _ => None,
             })
         }
-        RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => {
+            let mut query = query.clone();
+            if let QueryBody::Select(sel) = &mut query.body {
+                if let Some(table) = sel.range_table.first_mut() {
+                    table.access.select_cols = entry.access.select_cols.clone();
+                }
+            }
+            ScanSource::Subquery(build_query(st, &query)?)
+        }
+        RangeKind::Subquery { query } => {
+            if let Some(view) = entry.access.view {
+                let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+            }
+            ScanSource::Subquery(build_query(st, query)?)
+        }
         RangeKind::Function { funcs, with_ordinality } => {
             let mut items: Vec<FunctionItem> = Vec::with_capacity(funcs.len());
             for f in funcs {
@@ -318,6 +336,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 items.push(FunctionItem {
                     expr: f.expr.clone(),
                     columns: f.columns.iter().map(|c| c.ty).collect(),
+                    names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });
             }
             ScanSource::Function {

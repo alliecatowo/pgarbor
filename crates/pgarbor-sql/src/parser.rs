@@ -185,6 +185,54 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     parse_ranges(src, &tokens, split_statements(&tokens))
 }
 
+/// The session settings that change how a client's query string is lexed. Stored definitions are
+/// always written with standard strings and are read with [`parse`].
+#[derive(Clone, Copy, Debug)]
+pub struct Lexing {
+    pub standard_conforming_strings: bool,
+    pub escape_string_warning: bool,
+}
+
+impl Default for Lexing {
+    fn default() -> Self {
+        Lexing { standard_conforming_strings: true, escape_string_warning: true }
+    }
+}
+
+/// [`parse`] for a query string sent by a client; lexer warnings are appended to `warnings`.
+pub fn parse_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Vec<RawStatement>> {
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_client(sql, &src, lexing, warnings)?;
+    parse_ranges(src, &tokens, split_statements(&tokens))
+}
+
+pub(crate) fn tokenize_client(
+    sql: &str,
+    src: &SourceMap,
+    lexing: Lexing,
+    warnings: &mut Vec<PgError>,
+) -> Result<Vec<TokenWithSpan>> {
+    if lexing.standard_conforming_strings {
+        return tokenize_batch(sql, src);
+    }
+    let masked = crate::legacy_strings::mask(sql, src, lexing.escape_string_warning, warnings)?;
+    let dialect = PostgreSqlDialect {};
+    let tokens = match Tokenizer::new(&dialect, &masked.text).tokenize_with_location() {
+        Ok(t) => t,
+        Err(e) => return Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
+    };
+    let mut tokens = scan_operators(tokens, &SourceMap::new(&masked.text))?;
+    for t in &mut tokens {
+        if matches!(t.token, Token::SingleQuotedString(_) | Token::NationalStringLiteral(_)) {
+            let (start, _) = token_bytes(src, &t.span)?;
+            if let Some(value) = masked.values.get(&start) {
+                t.token = Token::SingleQuotedString(value.clone());
+            }
+        }
+    }
+    Ok(tokens)
+}
+
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {

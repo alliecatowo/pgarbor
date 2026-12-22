@@ -89,6 +89,8 @@ pub struct Interp {
     pub out_vars: Vec<usize>,
     pub found_var: usize,
     pub ret_type: TypeId,
+    /// The caller's column definition list, for a function returning `record` in FROM.
+    pub record_desc: Option<Vec<(String, TypeId)>>,
     pub retset: bool,
     pub is_procedure: bool,
     pub is_inline: bool,
@@ -154,6 +156,7 @@ impl Interp {
             out_vars: Vec::new(),
             found_var: 0,
             ret_type: TypeId::of(oids::VOID),
+            record_desc: None,
             retset: false,
             is_procedure: false,
             is_inline: false,

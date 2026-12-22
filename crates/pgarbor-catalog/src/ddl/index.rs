@@ -154,6 +154,15 @@ impl<'a> CatalogTxn<'a> {
         Ok(Some(oid))
     }
 
+    /// `indisvalid` of `index`: an invalid index is catalogued but neither used nor maintained.
+    // CONTRACT
+    pub fn set_index_valid(&mut self, index: Oid, valid: bool) -> Result<()> {
+        self.update_index(index, |i| {
+            i.valid = valid;
+            Ok(())
+        })
+    }
+
     /// Lower-level index creation shared with constraints: `spec` is a fully validated
     /// `IndexSpec` whose `name` is `Some`; `constraint` links the owning constraint OID;
     /// `primary` marks `indisprimary`; `immediate` is `indimmediate`. Performs the key resolution

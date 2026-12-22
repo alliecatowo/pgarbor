@@ -130,6 +130,13 @@ struct MaterializeOp {
     /// Epoch recorded when the buffer started to be filled; `None` when the buffer is invalid
     /// (never filled, or discarded by a rescan).
     epoch: Option<u64>,
+    /// The child reads no outer parameters, so the buffer stays valid across parameter frames.
+    param_free: bool,
+}
+
+/// A `MaterializeOp` over `child`; see the fields for `param_free`.
+pub(crate) fn materialize(child: Box<dyn RowSource>, param_free: bool) -> Box<dyn RowSource> {
+    Box::new(MaterializeOp { child, buf: Vec::new(), pos: 0, child_done: false, epoch: None, param_free })
 }
 
 impl RowSource for MaterializeOp {
@@ -159,7 +166,7 @@ impl RowSource for MaterializeOp {
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
-        if self.epoch == Some(ex.epoch()) {
+        if self.epoch.is_some() && (self.param_free || self.epoch == Some(ex.epoch())) {
             // Same parameter frame as when the buffer was filled: replay from memory. The child is
             // not touched; if it was only partially consumed, the next pull continues it.
             self.pos = 0;
@@ -170,6 +177,10 @@ impl RowSource for MaterializeOp {
         self.child_done = false;
         self.epoch = None;
         self.child.rescan(ex, params)
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.child.removed_by_filter()
     }
 }
 
@@ -197,7 +208,7 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
 /// Builds a Materialize operator (module docs).
 pub fn build_materialize(_node: &PlanNode, n: &MaterializeNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let child = b.child(&n.input)?;
-    Ok(Box::new(MaterializeOp { child, buf: Vec::new(), pos: 0, child_done: false, epoch: None }))
+    Ok(materialize(child, false))
 }
 
 #[cfg(test)]
@@ -322,6 +333,7 @@ mod tests {
                 pos: 0,
                 child_done: false,
                 epoch: None,
+                param_free: false,
             };
             let first = drain(&mut op, ex)?;
             assert_eq!(first, vec![int_row(1), int_row(2), int_row(3)]);
@@ -347,6 +359,7 @@ mod tests {
                 pos: 0,
                 child_done: false,
                 epoch: None,
+                param_free: false,
             };
             assert_eq!(op.next(ex)?, Some(int_row(1)));
             op.rescan(ex, &[])?;
@@ -371,6 +384,7 @@ mod tests {
                 pos: 0,
                 child_done: false,
                 epoch: None,
+                param_free: false,
             };
             let first = drain(&mut op, ex)?;
             assert_eq!(first, vec![int_row(7)]);
@@ -394,6 +408,7 @@ mod tests {
                 pos: 0,
                 child_done: false,
                 epoch: None,
+                param_free: false,
             };
             assert_eq!(op.next(ex)?, None);
             let pulls_after_fill = pulls.get();

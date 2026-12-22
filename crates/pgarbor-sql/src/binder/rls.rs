@@ -47,7 +47,7 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     }
     let env = b.env;
     let snap = env.snapshot();
-    let user = env.current_user();
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
     if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
         return Ok(false);
     }
@@ -73,7 +73,7 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
 /// sorted by name (PG reads pg_policy through its (polrelid, polname) index).
 fn policies_for<'r>(b: &Binder, rel: &'r Relation, cmd: RlsCmd) -> Result<(Vec<&'r Policy>, Vec<&'r Policy>)> {
     let env = b.env;
-    let user = env.current_user();
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let mut perm: Vec<&Policy> = Vec::new();
     let mut restr: Vec<&Policy> = Vec::new();
@@ -284,8 +284,9 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
     inner.alias = rel.name.clone();
     inner.visible = true;
     inner.lateral = false;
-    // The wrapper hides which columns the statement references, so the scan requires all of them.
-    inner.access.select_cols = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.attnum).collect();
+    // The columns the statement references are recorded on the wrapper as they are bound; the
+    // planner hands them to this scan. Columns only the policies read need no privilege.
+    inner.access.select_cols = Vec::new();
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(rel.columns.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(rel.columns.len());
     for (i, c) in rel.columns.iter().enumerate() {
@@ -332,6 +333,6 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         columns: entry.columns,
         lateral: entry.lateral,
         visible: entry.visible,
-        access: AccessNeeded::default(),
+        access: AccessNeeded { rls_wrapper: true, ..AccessNeeded::default() },
     })
 }

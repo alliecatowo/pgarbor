@@ -318,7 +318,8 @@ fn outgoing_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     tables.extend(snap.partition_ancestors(oid));
     for table in tables {
         for c in snap.constraints_of(table) {
-            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+            // A derived key is enforced through the constraint it comes from.
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced || c.parent != 0 {
                 continue;
             }
             let mut fk = fk_desc(snap, c)?;
@@ -342,7 +343,7 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     tables.extend(snap.partition_ancestors(oid));
     for table in tables {
         for c in snap.foreign_keys_referencing(table) {
-            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced || c.parent != 0 {
                 continue;
             }
             let mut fk = fk_desc(snap, c)?;

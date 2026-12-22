@@ -99,9 +99,12 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli:
     let mut settings = ShellSettings::default();
     for item in items {
         match item.kind {
-            ItemKind::Statement => {
+            ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
                 let started = Instant::now();
+                let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
+                session.set_copy_channel(None);
+                if ctx.out.write_all(&copy.take()).is_err() { return Exit::FAILURE; }
                 for statement in &out.statements {
                     if let Err(e) = render::print_result(ctx, session, statement, fmt) {
                         e.render(ctx);
@@ -116,11 +119,6 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli:
                     failed = true;
                     if !continue_on_error { return Exit::FAILURE; }
                 }
-            }
-            ItemKind::CopyFromStdin { .. } => {
-                let e = PgError::unimplemented("CLI-08", "COPY FROM stdin is not supported in the shell yet");
-                let _ = render::print_error(ctx, &item.text, &e);
-                return Exit::UNSUPPORTED;
             }
             ItemKind::Meta => {
                 let branch = session.branch_name();
@@ -239,9 +237,12 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str)
 fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {
     for item in items {
         match item.kind {
-            ItemKind::Statement => {
+            ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
                 let start = Instant::now();
+                let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
+                session.set_copy_channel(None);
+                ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
                 for statement in &out.statements {
                     render::print_result(ctx, session, statement, crate::cli::FormatArg::Table)?;
                 }
@@ -249,10 +250,6 @@ fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
                     render::print_error(ctx, &item.text, &err)?;
                 }
                 if settings.timing { ctx.info(&format!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0)); }
-            }
-            ItemKind::CopyFromStdin { .. } => {
-                let err = PgError::unimplemented("CLI-08", "COPY FROM stdin is not supported in the shell yet");
-                render::print_error(ctx, &item.text, &err)?;
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
