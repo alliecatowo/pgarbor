@@ -746,27 +746,44 @@ impl Interp {
     }
 
     /// INTO handling shared by SQL statements and EXECUTE.
-    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool) -> Result<()> {
+    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool, detail: Option<String>) -> Result<()> {
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
         let n = r.rows.len();
         if n == 0 {
             if strict {
-                return Err(PgError::new(sqlstate("P0002"), "query returned no rows"));
+                let e = PgError::new(sqlstate("P0002"), "query returned no rows");
+                return Err(with_optional_detail(e, detail));
             }
             return self.assign_nulls(cx, targets, &types, &names);
         }
         if n > 1 && (strict || is_dml) {
-            let e = PgError::new(sqlstate("P0003"), "query returned more than one row");
+            let mut e = PgError::new(sqlstate("P0003"), "query returned more than one row");
             // EXECUTE reports the bare error; static statements add the hint.
-            return Err(if dynamic {
-                e
-            } else {
-                e.with_hint("Make sure the query returns a single row, or use LIMIT 1.")
-            });
+            if !dynamic {
+                e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.");
+            }
+            return Err(with_optional_detail(e, detail));
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
+    }
+
+    /// `print_strict_params`: the DETAIL of a failed STRICT statement, listing parameter values.
+    fn strict_params_detail(&self, cx: &ExecContext, params: &[(String, TypeId, Datum)]) -> Result<Option<String>> {
+        if self.options.print_strict_params != Some(true) || params.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(params.len());
+        for (name, ty, v) in params {
+            let text = if v.is_null() {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", self.to_text(cx, v, *ty)?.replace('\'', "''"))
+            };
+            parts.push(format!("{name} = {text}"));
+        }
+        Ok(Some(format!("parameters: {}", parts.join(", "))))
     }
 
     fn exec_sql(&mut self, cx: &mut ExecContext, sql: &PlSql, into: Option<&(bool, Vec<PlTarget>)>, first_word: &str) -> Result<Flow> {
@@ -790,7 +807,13 @@ impl Interp {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
                 }
                 let any = !r.rows.is_empty();
-                self.store_into(cx, r, *strict, targets, is_dml, false)?;
+                let detail = if *strict {
+                    let params = self.last_refs.clone();
+                    self.strict_params_detail(cx, &params)?
+                } else {
+                    None
+                };
+                self.store_into(cx, r, *strict, targets, is_dml, false, detail)?;
                 self.set_found(any);
             }
             None => {
@@ -824,7 +847,13 @@ impl Interp {
             if !r.returns_rows {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
             }
-            self.store_into(cx, r, *strict, targets, false, true)?;
+            let detail = if *strict {
+                let params: Vec<(String, TypeId, Datum)> = args.iter().enumerate().map(|(k, (v, t))| (format!("${}", k + 1), *t, v.clone())).collect();
+                self.strict_params_detail(cx, &params)?
+            } else {
+                None
+            };
+            self.store_into(cx, r, *strict, targets, false, true, detail)?;
         }
         Ok(Flow::Normal)
     }
@@ -1256,4 +1285,12 @@ fn resolve_relation(cx: &mut ExecContext, text: &str) -> Result<pgarbor_common::
         PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{text}\" does not exist"))
     })?;
     Ok(ty.oid)
+}
+
+/// Attach a DETAIL line when there is one.
+fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
+    match detail {
+        Some(d) => e.with_detail(d),
+        None => e,
+    }
 }
