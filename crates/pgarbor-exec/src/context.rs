@@ -42,6 +42,11 @@ pub trait GucAccess {
     /// Current value in `SHOW` text form (`"ISO, MDY"`, `on`, `4MB`), `None` for an unknown name.
     /// Name matching is case-insensitive.
     fn get(&self, name: &str) -> Option<String>;
+    /// Parameters `EXPLAIN (SETTINGS)` lists: those that influence planning and differ from their
+    /// built-in defaults, in the order they were first set, with their `SHOW` values.
+    fn explain_settings(&self) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
     fn take_seed(&self) -> Option<f64> {
         None

@@ -67,6 +67,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
 
+use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
     AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
@@ -107,15 +108,31 @@ pub struct NodeActual {
     pub removed_by_filter: Option<f64>,
 }
 
+/// What the rendering shows of the session besides the plan itself.
+#[derive(Clone, Debug, Default)]
+pub struct ExplainSession {
+    /// The planner switches the plan was made with: a node of a kind that is switched off was used for
+    /// want of an alternative and is marked `Disabled`.
+    pub planner: PlanOptions,
+    /// `EXPLAIN (SETTINGS)`: planner-relevant parameters that differ from their built-in defaults, with
+    /// their `SHOW` values.
+    pub settings: Vec<(String, String)>,
+}
+
 /// Render the plan (module docs). Dispatches on `options.format`.
-pub fn render(plan: &Plan, options: &ExplainOptions) -> Result<Vec<String>> {
-    build_and_emit(plan, options, None)
+pub fn render(plan: &Plan, options: &ExplainOptions, session: &ExplainSession) -> Result<Vec<String>> {
+    build_and_emit(plan, options, session, None)
 }
 
 /// Render with ANALYZE actuals (`(actual time=0.010..0.020 rows=5 loops=1)` appended after the cost
 /// annotation; `Planning Time:` / `Execution Time:` footer lines).
-pub fn render_analyze(plan: &Plan, options: &ExplainOptions, actual: &ActualStats) -> Result<Vec<String>> {
-    build_and_emit(plan, options, Some(actual))
+pub fn render_analyze(
+    plan: &Plan,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: &ActualStats,
+) -> Result<Vec<String>> {
+    build_and_emit(plan, options, session, Some(actual))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -136,6 +153,8 @@ struct TNode {
     heading: Option<String>,
     cost: Option<Estimate>,
     actual: Option<NodeActual>,
+    /// The planner had to use a node of a kind that is switched off.
+    disabled: bool,
     props: Vec<Prop>,
     children: Vec<TNode>,
 }
@@ -163,13 +182,19 @@ fn vnum(x: f64, digits: usize) -> Val {
     }
 }
 
-fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualStats>) -> Result<Vec<String>> {
+fn build_and_emit(
+    plan: &Plan,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: Option<&ActualStats>,
+) -> Result<Vec<String>> {
     if options.format == ExplainFormat::Xml {
         return Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML"));
     }
     let mut builder = Builder {
         plan,
         opts: options,
+        session,
         actual,
         want_labels: options.format == ExplainFormat::Text,
         next_index: 0,
@@ -180,6 +205,10 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
         ExplainFormat::Text => {
             let mut lines = Vec::new();
             text_node(&mut lines, &root, None, options);
+            if options.settings && !session.settings.is_empty() {
+                let list: Vec<String> = session.settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
+                lines.push(format!("Settings: {}", list.join(", ")));
+            }
             if let Some(a) = actual {
                 if options.summary {
                     lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
@@ -199,14 +228,14 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
             Ok(lines)
         }
         ExplainFormat::Json => {
-            let doc = Val::Arr(vec![Val::Obj(top_entries(&root, options, actual))]);
+            let doc = Val::Arr(vec![Val::Obj(top_entries(&root, options, session, actual))]);
             let mut s = String::new();
             json_write(&doc, 0, &mut s);
             Ok(s.split('\n').map(str::to_string).collect())
         }
         ExplainFormat::Yaml => {
             let mut lines = Vec::new();
-            yaml_obj(&top_entries(&root, options, actual), 2, Some("- "), &mut lines);
+            yaml_obj(&top_entries(&root, options, session, actual), 2, Some("- "), &mut lines);
             Ok(lines)
         }
         ExplainFormat::Xml => Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML")),
@@ -220,9 +249,18 @@ fn serialize_name(format: ExplainSerialize) -> &'static str {
     }
 }
 
-/// Entries of the single top-level object: `Plan`, then the footer keys (ANALYZE only).
-fn top_entries(root: &TNode, options: &ExplainOptions, actual: Option<&ActualStats>) -> Vec<(String, Val)> {
+/// Entries of the single top-level object: `Plan`, `Settings`, then the footer keys (ANALYZE only).
+fn top_entries(
+    root: &TNode,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: Option<&ActualStats>,
+) -> Vec<(String, Val)> {
     let mut top = vec![("Plan".to_string(), node_val(root, options))];
+    if options.settings {
+        let entries = session.settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
+        top.push(("Settings".to_string(), Val::Obj(entries)));
+    }
     if let Some(a) = actual {
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
@@ -252,6 +290,7 @@ fn top_entries(root: &TNode, options: &ExplainOptions, actual: Option<&ActualSta
 struct Builder<'a> {
     plan: &'a Plan,
     opts: &'a ExplainOptions,
+    session: &'a ExplainSession,
     actual: Option<&'a ActualStats>,
     /// Labels come from `node_label` only for the text format.
     want_labels: bool,
@@ -295,6 +334,7 @@ impl<'a> Builder<'a> {
                         heading: Some(heading),
                         cost: first.cost,
                         actual: None,
+                        disabled: false,
                         props: Vec::new(),
                         children: vec![first, second],
                     }
@@ -405,6 +445,7 @@ impl<'a> Builder<'a> {
                     heading: None,
                     cost,
                     actual: None,
+                    disabled: false,
                     props: Vec::new(),
                     children: vec![inner],
                 });
@@ -428,6 +469,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual,
+            disabled: is_disabled(&node.kind, &self.session.planner),
             props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
             children,
         })
@@ -536,6 +578,25 @@ impl<'a> Builder<'a> {
             }
         };
         Ok((name.to_string(), extra))
+    }
+}
+
+/// Whether nodes of this kind are switched off by an `enable_*` parameter.
+fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
+    match kind {
+        NodeKind::SeqScan(s) => s.sample.is_none() && !on.enable_seqscan,
+        NodeKind::VirtualScan(_) => !on.enable_seqscan,
+        NodeKind::IndexScan(_) => !on.enable_indexscan,
+        NodeKind::BitmapHeapScan(_) => !on.enable_bitmapscan,
+        NodeKind::NestedLoop(_) => !on.enable_nestloop,
+        NodeKind::HashJoin(_) => !on.enable_hashjoin,
+        NodeKind::MergeJoin(_) => !on.enable_mergejoin,
+        NodeKind::Aggregate(a) => matches!(a.strategy, AggStrategy::Hashed) && !on.enable_hashagg,
+        NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed) && !on.enable_hashagg,
+        NodeKind::SetOp(_) => !on.enable_hashagg,
+        NodeKind::Sort(_) => !on.enable_sort,
+        NodeKind::Materialize(_) => !on.enable_material,
+        _ => false,
     }
 }
 
@@ -755,6 +816,9 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     }
     out.push(line);
     let pad = " ".repeat(props_col);
+    if t.disabled {
+        out.push(format!("{pad}Disabled: true"));
+    }
     for p in &t.props {
         out.push(format!("{}{}: {}", pad, p.key, prop_text(&p.value)));
     }
@@ -841,7 +905,7 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
         o.push(("Actual Rows".to_string(), vnum(a.rows, row_digits)));
         o.push(("Actual Loops".to_string(), Val::Num(a.loops.to_string())));
     }
-    o.push(("Disabled".to_string(), Val::Bool(false)));
+    o.push(("Disabled".to_string(), Val::Bool(t.disabled)));
     for p in &t.props {
         o.push((p.key.clone(), prop_val(&p.value)));
     }
@@ -908,12 +972,9 @@ fn json_write(v: &Val, indent: usize, out: &mut String) {
             out.push(']');
         }
         Val::Obj(entries) => {
-            if entries.is_empty() {
-                out.push_str("{}");
-                return;
-            }
+            // PG closes a group on a line of its own even when nothing is in it.
             out.push_str("{\n");
-            let last = entries.len() - 1;
+            let last = entries.len().saturating_sub(1);
             for (i, (k, item)) in entries.iter().enumerate() {
                 out.push_str(&" ".repeat(indent + 2));
                 out.push_str(&json_quote(k));
@@ -1004,6 +1065,7 @@ mod tests {
             heading: None,
             cost: None,
             actual: None,
+            disabled: false,
             props: props
                 .iter()
                 .map(|(k, v)| Prop { key: k.to_string(), value: PropValue::Text(v.to_string()) })
@@ -1061,7 +1123,7 @@ mod tests {
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
         };
-        let entries = top_entries(&tn("Result", &[], vec![]), &o, Some(&actual));
+        let entries = top_entries(&tn("Result", &[], vec![]), &o, &ExplainSession::default(), Some(&actual));
         let mut json = String::new();
         json_write(&Val::Obj(entries), 0, &mut json);
         assert!(json.contains("\"Output Volume\": 2"), "{json}");
@@ -1181,18 +1243,18 @@ mod tests {
             execution_ms: 0.2,
         };
         let off = ExplainOptions { analyze: true, summary: false, timing: false, ..opts(false) };
-        let lines = render_analyze(&seq_scan_plan(), &off, &actual).expect("render");
+        let lines = render_analyze(&seq_scan_plan(), &off, &ExplainSession::default(), &actual).expect("render");
         assert!(lines.iter().all(|l| !l.starts_with("Execution Time") && !l.starts_with("Planning Time")));
         assert!(lines[0].ends_with("(actual rows=2.00 loops=1)"), "got {:?}", lines[0]);
         let on = ExplainOptions { analyze: true, summary: true, timing: false, ..opts(false) };
-        let lines = render_analyze(&seq_scan_plan(), &on, &actual).expect("render");
+        let lines = render_analyze(&seq_scan_plan(), &on, &ExplainSession::default(), &actual).expect("render");
         assert_eq!(lines.last().map(String::as_str), Some("Execution Time: 0.200 ms"));
     }
 
     #[test]
     fn json_seq_scan_matches_doc_fixture() {
         let o = ExplainOptions { format: ExplainFormat::Json, ..opts(false) };
-        let lines = render(&seq_scan_plan(), &o).expect("render");
+        let lines = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect("render");
         let expected = [
             "[",
             "  {",
@@ -1214,7 +1276,7 @@ mod tests {
 
     #[test]
     fn yaml_seq_scan_matches_doc_fixture() {
-        let lines = render(&seq_scan_plan(), &ExplainOptions { format: ExplainFormat::Yaml, ..opts(false) })
+        let lines = render(&seq_scan_plan(), &ExplainOptions { format: ExplainFormat::Yaml, ..opts(false) }, &ExplainSession::default())
             .expect("render");
         let expected = [
             "- Plan: ",
@@ -1233,13 +1295,13 @@ mod tests {
     #[test]
     fn xml_is_reported_as_unimplemented() {
         let o = ExplainOptions { format: ExplainFormat::Xml, ..opts(false) };
-        let err = render(&seq_scan_plan(), &o).expect_err("xml");
+        let err = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect_err("xml");
         assert!(err.message.contains("EXPLAIN FORMAT XML"), "{}", err.message);
     }
 
     #[test]
     fn text_seq_scan_from_plan_uses_node_label() {
-        let lines = render(&seq_scan_plan(), &opts(false)).expect("render");
+        let lines = render(&seq_scan_plan(), &opts(false), &ExplainSession::default()).expect("render");
         assert_eq!(lines, vec!["Seq Scan on t".to_string(), "  Filter: (a = 5)".to_string()]);
     }
 
