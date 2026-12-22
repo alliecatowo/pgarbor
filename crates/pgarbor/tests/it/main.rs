@@ -15,6 +15,7 @@ mod enum_rename_persistence;
 mod enum_uncommitted_label;
 mod group_by_row;
 mod hash_record_array;
+mod inheritance_not_null;
 mod large_objects;
 mod record_shape_paths;
 mod record_shape_reassign;

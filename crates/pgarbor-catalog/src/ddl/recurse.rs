@@ -151,8 +151,9 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             })?;
+            // Only this edge: the column recursion below counts every edge under `child`.
             if let Some(nn) = &pnn {
-                self.propagate_not_null(child, &spec.name, &nn.name)?;
+                self.inherit_not_null(child, &spec.name, &nn.name)?;
             }
             if pcol.identity.is_some() {
                 self.follow_up(FollowUp::RewriteTable { table: child });
@@ -250,10 +251,21 @@ impl<'a> CatalogTxn<'a> {
         self.not_null_recursing(table, column, only, |ddl| ddl.set_not_null(table, column))
     }
 
-    /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one.
+    /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one;
+    /// a constraint new to `child` is inherited further down.
     fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str) -> Result<()> {
+        if self.inherit_not_null(child, column, name)? {
+            for grandchild in self.rec_children(child)? {
+                self.propagate_not_null(grandchild, column, name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Count one inheritance source of NOT NULL on `child` alone. True when the constraint is new.
+    fn inherit_not_null(&mut self, child: Oid, column: &str, name: &str) -> Result<bool> {
         let rel = self.rec_rel(child)?;
-        let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(()) };
+        let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(false) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
             if con.no_inherit {
                 return Err(self.no_inherit_conflict(&con)?);
@@ -261,11 +273,12 @@ impl<'a> CatalogTxn<'a> {
             if !con.validated {
                 self.follow_up(FollowUp::ValidateNotNull { table: child, attnum });
             }
-            return self.update_constraint(con.oid, |c| {
+            self.update_constraint(con.oid, |c| {
                 c.inh_count += 1;
                 c.validated = true;
                 Ok(())
-            });
+            })?;
+            return Ok(false);
         }
         let (oid, _) = self.ensure_not_null(child, attnum, Some(name), true)?;
         self.update_constraint(oid, |c| {
@@ -273,10 +286,7 @@ impl<'a> CatalogTxn<'a> {
             c.inh_count = 1;
             Ok(())
         })?;
-        for grandchild in self.rec_children(child)? {
-            self.propagate_not_null(grandchild, column, name)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// ALTER COLUMN DROP NOT NULL with recursion.
