@@ -557,7 +557,7 @@ pub enum AlterAction {
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
-    /// `ALTER PROCEDURE` / `ALTER ROUTINE`: runs `inner` (a function action) but reports `tag`.
+    /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
     Routine { tag: &'static str, inner: Box<AlterAction> },
 }
 

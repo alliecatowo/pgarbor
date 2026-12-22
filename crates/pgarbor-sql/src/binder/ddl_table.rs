@@ -438,10 +438,15 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
         return Err(syntax_near(&opt.to_string(), None));
     };
     let name = fold_ident(key);
+    let raw = value.to_string();
     if name != "fillfactor" {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\"")));
+        // Other heap parameters (autovacuum_*, vacuum_*, parallel_workers, ...) are checked by the catalog.
+        // A quoted value ('off') is the same value as the bare word.
+        let text = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or(raw.as_str(), |t| t).replace("''", "'");
+        pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
+        return Ok(format!("{name}={text}"));
     }
-    let text = value.to_string();
+    let text = raw;
     let n: i64 = match text.trim().parse() {
         Ok(n) => n,
         Err(_) => {
@@ -1008,8 +1013,8 @@ mod tests {
         let err = storage_option(&kv("fillfactor", "5")).err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(SqlState::INVALID_PARAMETER_VALUE));
         assert_eq!(err.map(|e| e.message).as_deref(), Some("value 5 out of bounds for option \"fillfactor\""));
-        let err = storage_option(&kv("autovacuum_enabled", "on")).err();
-        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"autovacuum_enabled\""));
+        let err = storage_option(&kv("nosuch_parameter", "on")).err();
+        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"nosuch_parameter\""));
     }
 
     #[test]

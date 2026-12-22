@@ -22,6 +22,7 @@ use sqlparser::ast::{Expr, Values};
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr;
+use super::expr_misc;
 use crate::diag;
 use crate::ir::{BoundExpr, BoundValues, ExprKind, OutputColumn};
 
@@ -32,6 +33,8 @@ pub struct InsertTargetCol {
     pub attnum: i16,
     pub name: String,
     pub ty: TypeId,
+    /// Source position of the column name in the INSERT column list (`None` for an implicit list).
+    pub pos: Option<u32>,
     /// `Some` when the cell assigns into a part of the column (`INSERT (a[1]) ..`): it is coerced with
     /// the subscript/field wording (see `insert_target::coerce_indirect`). `ty` is then the part's type.
     pub indirect: Option<Indirect>,
@@ -76,6 +79,12 @@ pub fn values_output_columns(values: &BoundValues, aliases: &[String]) -> Vec<Ou
             origin: None,
         })
         .collect()
+}
+
+/// True when `ty` is a composite (row) type, the only target a ROW literal is field-coerced into.
+fn is_composite_type(b: &Binder, ty: TypeId) -> bool {
+    let env: &dyn pgarbor_types::TypeEnv = b.env;
+    env.type_info(ty.oid).is_some_and(|t| t.typtype == b'c')
 }
 
 /// `DEFAULT` as sqlparser produces it in expression position: an unquoted identifier spelled
@@ -159,9 +168,18 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
-        for e in &row.content {
+        for (i, e) in row.content.iter().enumerate() {
             if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
+            } else if let (Expr::Tuple(elems), Some(target)) = (e, targets.get(i)) {
+                // A ROW literal for a composite column keeps its unknown fields unknown so each one
+                // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
+                if is_composite_type(b, target.ty) {
+                    let row_expr = expr_misc::bind_composite_row_literal(b, elems, ExprCtx::values())?;
+                    cells.push(Cell::Value(BoundArg::new(row_expr, b.pos(e))));
+                } else {
+                    cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
+                }
             } else {
                 cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
             }
@@ -172,7 +190,9 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
             return Err(diag::insert_too_many_expressions(pos));
         }
         if cells.len() < targets.len() {
-            return Err(diag::insert_too_many_columns(None));
+            // Position = first target column without an expression (PG `exprLocation` of the
+            // unmatched column in the INSERT column list).
+            return Err(diag::insert_too_many_columns(targets.get(cells.len()).and_then(|t| t.pos)));
         }
         let mut out: Vec<BoundExpr> = Vec::with_capacity(cells.len());
         for (cell, target) in cells.into_iter().zip(targets.iter()) {
@@ -232,8 +252,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None, pos: Some(9) },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None, pos: Some(12) },
         ]
     }
 
@@ -257,6 +277,7 @@ mod tests {
         let targets = int_text_targets();
         let err = bind("values (default)", Some(&targets[..])).err().expect("too few cells");
         assert_eq!(err.message, "INSERT has more target columns than expressions");
+        assert_eq!(err.position, Some(12));
     }
 
     #[test]

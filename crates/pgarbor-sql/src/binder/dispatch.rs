@@ -245,6 +245,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterIndex { if_exists, name, actions } => {
             ddl_alter::bind_alter_index_options(b, *if_exists, name, actions)
         }
+        ExtraStatement::AlterIndexColumnOptions { if_exists, name, set } => {
+            ddl_alter::bind_alter_index_column_options(b, *if_exists, name, *set)
+        }
         ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
@@ -287,6 +290,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Maintenance { vacuum, options, targets } => utility::bind_vacuum(b, *vacuum, options, targets),
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
+        }
+        ExtraStatement::CommentConstraint { name, table, domain, comment } => {
+            ddl_drop::bind_comment_constraint(b, name, table, *domain, comment.as_deref())
         }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
