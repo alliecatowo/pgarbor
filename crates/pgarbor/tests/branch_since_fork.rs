@@ -106,3 +106,15 @@ fn missing_fork_points_are_55000() {
     }
     assert_eq!(ids(&mut session(&db, "child")), expected_ids(&[1, 2, 3]));
 }
+
+#[test]
+fn reset_to_fork_rewinds_cached_sequences() {
+    let db = Database::in_memory().unwrap();
+    execute(&mut session(&db, "main"), "CREATE SEQUENCE s");
+    execute(&mut session(&db, "main"), "SELECT nextval('s')");
+    db.create_branch("child", "main").unwrap();
+    let first = rows(&mut session(&db, "child"), "SELECT nextval('s')");
+    execute(&mut session(&db, "child"), "SELECT nextval('s')");
+    db.reset_branch("child", ResetTarget::ForkPoint, false).unwrap();
+    assert_eq!(rows(&mut session(&db, "child"), "SELECT nextval('s')"), first);
+}
