@@ -482,7 +482,7 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
         ));
     }
     let mut tn = TypeName::default();
-    let (last, last_q) = parts.pop().unwrap();
+    let Some((last, last_q)) = parts.pop() else { return Err(p.err_here()) };
     tn.quoted = last_q;
     tn.name = last;
     if let Some((sch, _)) = parts.pop() {

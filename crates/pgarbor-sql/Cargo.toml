@@ -13,3 +13,6 @@ pgarbor-catalog = { workspace = true }
 sqlparser = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

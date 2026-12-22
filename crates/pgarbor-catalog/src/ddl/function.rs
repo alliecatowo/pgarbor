@@ -558,6 +558,18 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Function(f))
     }
 
+    /// ALTER FUNCTION ... [NO] DEPENDS ON EXTENSION (PG `ExecAlterObjectDependsStmt`). Repeating either form
+    /// changes nothing.
+    pub fn function_depends_on_extension(&mut self, func: Oid, extension: Oid, remove: bool) -> Result<()> {
+        let mut f = self.function_or_err(func)?;
+        self.require_owner(&ObjectAddress::proc(func))?;
+        f.extensions.retain(|e| *e != extension);
+        if !remove {
+            f.extensions.push(extension);
+        }
+        self.put(CatalogObject::Function(f))
+    }
+
     /// ALTER FUNCTION ... RENAME TO.
     // CONTRACT
     pub fn rename_function(&mut self, func: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
@@ -791,6 +803,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
