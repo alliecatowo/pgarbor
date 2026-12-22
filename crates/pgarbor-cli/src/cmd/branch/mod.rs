@@ -1,6 +1,6 @@
 //! `pgarbor branch ...` dispatch and shared helpers. Frozen index, not leased (fully implemented).
 //!
-//! While `pgarbor serve` holds the file, create, list, rename, set-default, delete, restore, purge and
+//! While `pgarbor serve` holds the file, create, list, rename, set-default, delete, restore, purge, apply and
 //! the snapshot commands run inside the serving process ([`crate::branch_ops`]), and `branch exec`
 //! gets a listener from it. The other subcommands still need the file and fail with exit 4.
 //! `--json` output types are in `reports.rs`.

@@ -357,6 +357,9 @@ fn run_branch_op(
             );
         }
     }
+    // Apply changes rows, not branches, and may wait for a client's table locks: do not keep
+    // listeners waiting on it.
+    let entries = (!matches!(forwarded.op, crate::branch_ops::BranchOp::Apply { .. })).then_some(entries);
     let response = crate::branch_ops::serve(&state.db, forwarded);
     drop(entries);
     response

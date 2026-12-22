@@ -97,3 +97,22 @@ fn branch_commands_run_inside_the_serving_process() {
     let text = String::from_utf8_lossy(&listed.stdout);
     assert!(text.contains("two") && text.contains("main") && !text.contains("gone"), "{text}");
 }
+
+#[test]
+fn apply_runs_inside_the_serving_process() {
+    let c = Cli::new();
+    c.init();
+    let db = path(&c.db).to_owned();
+    json_ok(c.sql("main", "CREATE TABLE t(id int PRIMARY KEY)"));
+    ok(c.run(&["branch", "create", "feature", "--db", &db]));
+    json_ok(c.sql("feature", "INSERT INTO t VALUES (1)"));
+    let _server = Serve::start(&c);
+
+    let dry = ok(c.run(&["branch", "apply", "feature", "--dry-run", "--db", &db]));
+    let text = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(text.contains("would apply") && text.contains(r#"INSERT INTO "public"."t" ("id") VALUES ('1');"#), "{text}");
+    let applied = ok(c.run(&["branch", "apply", "feature", "--db", &db]));
+    assert!(String::from_utf8_lossy(&applied.stdout).starts_with("applied "), "{applied:?}");
+    // The rows are on the parent now, so they count as changed on both sides.
+    code(&c.run(&["branch", "apply", "feature", "--db", &db]), 7);
+}
