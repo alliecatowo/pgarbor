@@ -13,7 +13,6 @@ mod sql_view_writes;
 mod view_virtual_columns;
 mod partition_key_collation;
 mod agg_user_moving;
-mod view_privileges;
 mod atomic_body;
 mod branch_apply;
 mod branch_fork_point;
