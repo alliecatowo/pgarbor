@@ -961,6 +961,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        self.retype_exclusion_operators(table, attnum, new_type.oid)?;
         for (coid, pf, pp, ff) in fk_updates {
             self.update_constraint(coid, move |c| {
                 if let Some(fk) = c.fk.as_mut() {

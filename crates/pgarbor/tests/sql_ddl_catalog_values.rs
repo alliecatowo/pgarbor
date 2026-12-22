@@ -47,3 +47,14 @@ fn pretty_constraint_and_index_definitions_drop_redundant_parentheses() {
         vec![vec![text("CREATE INDEX i ON t USING btree ((f + 1)) WHERE f > 0 AND f IS NOT NULL")]]
     );
 }
+
+#[test]
+fn type_change_looks_up_exclusion_operators_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (c int, EXCLUDE USING btree (c WITH =))");
+    execute(&mut s, "INSERT INTO t VALUES (1), (2)");
+    execute(&mut s, "ALTER TABLE t ALTER COLUMN c TYPE numeric(12,4)");
+    let e = s.simple_query("INSERT INTO t VALUES (1.0)").expect_err("conflict");
+    assert_eq!(e.sqlstate.code(), "23P01");
+}
