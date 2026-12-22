@@ -11,7 +11,7 @@
 //! - bitwise: `int{2,4,8}{and,or,xor,not,shl,shr}`;
 //! - casts: `i2toi4`, `i4toi2`, `int48` (int4→int8), `int84` (int8→int4), `int28`, `int82`;
 //! - `int4gcd`, `int8gcd`, `int4lcm`, `int8lcm`; `int4random`/`int8random` (random(min,max) via
-//!   `ctx.session.random_f64()`, uniform inclusive; error if min > max: 22023
+//!   `ctx.session.random_through`, uniform inclusive; error if min > max: 22023
 //!   `lower bound must be less than or equal to upper bound`);
 //! - `in_range_int{2,4,8}_int{2,4,8}` (window RANGE offsets; `in_range(val, base, offset, sub, less)`,
 //!   negative offset → 22013 `invalid preceding or following size in window function`);
@@ -122,7 +122,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "int2abs" => op_abs::<O2>,
         "int4abs" => op_abs::<O4>,
         "int8abs" => op_abs::<O8>,
-        "int4inc" => op_inc,
+        "int4inc" => op_inc::<O4>,
+        "int8inc" | "int8inc_any" => op_inc::<O8>,
+        "int8dec" | "int8dec_any" => op_dec8,
         "int2larger" => op_larger::<O2>,
         "int4larger" => op_larger::<O4>,
         "int8larger" => op_larger::<O8>,
@@ -346,9 +348,14 @@ fn op_abs<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_abs(), O::W)
 }
 
-/// `int4inc`: x + 1.
-fn op_inc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    fit(int_arg(args, 0)?.checked_add(1), Width::W4)
+/// `int4inc`, `int8inc`, `int8inc_any`: x + 1 (the `_any` form ignores its second argument).
+fn op_inc<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_add(1), O::W)
+}
+
+/// `int8dec` / `int8dec_any`: state - 1.
+fn op_dec8(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_sub(1), Width::W8)
 }
 
 fn op_larger<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -479,16 +486,8 @@ fn random_in_range(ctx: &FuncCtx, lo: i64, hi: i64) -> Result<i64> {
             "lower bound must be less than or equal to upper bound",
         ));
     }
-    let span = i128::from(hi) - i128::from(lo) + 1;
-    let r = ctx.session.random_f64();
-    let mut off = (r * span as f64) as i128;
-    if off < 0 {
-        off = 0;
-    }
-    if off >= span {
-        off = span - 1;
-    }
-    Ok((i128::from(lo) + off) as i64)
+    let offset = ctx.session.random_through(hi.wrapping_sub(lo) as u64);
+    Ok(lo.wrapping_add(offset as i64))
 }
 
 fn op_random4(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -733,7 +732,7 @@ mod tests {
         assert_eq!(run(op_larger::<O4>, &[Datum::Int4(3), Datum::Int4(9)]).unwrap(), Datum::Int4(9));
         assert_eq!(run(op_smaller::<O2>, &[Datum::Int2(3), Datum::Int2(9)]).unwrap(), Datum::Int2(3));
         assert_eq!(
-            err(run(op_inc, &[Datum::Int4(i32::MAX)])),
+            err(run(op_inc::<O4>, &[Datum::Int4(i32::MAX)])),
             ("22003".to_string(), "integer out of range".to_string())
         );
     }

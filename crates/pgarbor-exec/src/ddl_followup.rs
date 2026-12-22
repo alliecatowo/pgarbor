@@ -507,7 +507,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(7u64);
+        let rng = Cell::new(7u128);
         let mut txn = MemTxn::new();
         txn.seq_create(20000, &seq_params("s"))?;
         {
@@ -530,7 +530,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(7u64);
+        let rng = Cell::new(7u128);
         let mut txn = MemTxn::new();
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
@@ -548,7 +548,7 @@ mod tests {
         let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let namespace = env.creation_namespace()?;
         let owner = env.current_user();
-        let rng = Cell::new(7u64);
+        let rng = Cell::new(7u128);
         let mut txn = MemTxn::new();
         txn.kv = kv;
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);

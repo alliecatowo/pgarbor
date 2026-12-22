@@ -231,6 +231,21 @@ impl TsVector {
             })
     }
 
+    /// Append bytes whose order and equality are those of [`TsVector::pg_cmp`].
+    pub(crate) fn key_body(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.pg_size() as u64).to_be_bytes());
+        out.extend_from_slice(&(self.len() as u64).to_be_bytes());
+        for l in &self.lexemes {
+            out.push(u8::from(l.positions.is_empty()));
+            crate::keycodec::put_bytes(out, l.word.as_bytes());
+            out.extend_from_slice(&(!(l.positions.len() as u64)).to_be_bytes());
+            for &p in &l.positions {
+                out.extend_from_slice(&(!pos_of(p)).to_be_bytes());
+                out.extend_from_slice(&(!weight_of(p)).to_be_bytes());
+            }
+        }
+    }
+
     pub fn strip(&self) -> TsVector {
         TsVector {
             lexemes: self.lexemes.iter().map(|l| Lexeme { word: l.word.clone(), positions: Vec::new() }).collect(),
@@ -395,5 +410,26 @@ impl Scanner<'_> {
             }
         }
         Ok(Some((word, positions)))
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use crate::tsearch::query::TsQuery;
+
+    #[test]
+    fn keys_order_like_pg_cmp() {
+        let texts = ["", "a", "b", "a:A", "!a", "a & b", "a | b", "a <-> b", "a <2> b", "a & b & c", "(a | b) & c"];
+        let queries: Vec<TsQuery> = texts.iter().map(|t| TsQuery::parse(t).expect("tsquery")).collect();
+        let key = |q: &TsQuery| {
+            let mut out = Vec::new();
+            q.key_body(&mut out);
+            out
+        };
+        for a in &queries {
+            for b in &queries {
+                assert_eq!(key(a).cmp(&key(b)), a.pg_cmp(b), "{a:?} {b:?}");
+            }
+        }
     }
 }

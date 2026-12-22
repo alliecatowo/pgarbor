@@ -4,6 +4,7 @@
 mod support;
 
 mod agg_distinct_order;
+mod agg_user_moving;
 mod atomic_body;
 mod branch_apply;
 mod branch_fork_point;
@@ -18,6 +19,7 @@ mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
 mod rename_stored_text;
+mod shared_catalog_ddl;
 mod sql_analyze_statistics;
 mod window_user_aggregate;
 mod sql_branch_admin;

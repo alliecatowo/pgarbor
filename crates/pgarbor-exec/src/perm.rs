@@ -323,7 +323,7 @@ mod tests {
     fn check_rel(env: &CatalogEnv, rel: Oid, mode: u32, columns: &[i16]) -> Result<()> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
         require_relation_privilege(&se, rel, mode, columns)
     }
@@ -331,7 +331,7 @@ mod tests {
     fn check_seq(env: &CatalogEnv, seq: Oid, mode: u32) -> Result<()> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
         require_sequence_privilege(&se, seq, mode)
     }

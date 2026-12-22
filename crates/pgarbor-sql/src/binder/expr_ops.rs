@@ -979,21 +979,24 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let (compare_op, right, op_pos) = match (compare_op, right) {
-        (BinaryOperator::PGRegexMatch, Expr::Tuple(items))
-            if matches!(items.first(), Some(Expr::Identifier(id))
-                if id.value == crate::parser::QUANTIFIED_MULTIPLY_MARKER) =>
-        {
-            match items.as_slice() {
-                [marker, operand] => (&BinaryOperator::Multiply, operand, b.pos(marker).or(op_pos)),
-                _ => return Err(diag::syntax_error_near(",", op_pos)),
-            }
-        }
-        _ => (compare_op, right, op_pos),
+    // The parser carries an operator sqlparser cannot quantify in a marked tuple.
+    let marked = match (compare_op, right) {
+        (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) => match items.first() {
+            Some(marker @ Expr::Identifier(id)) => id
+                .value
+                .strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)
+                .map(|name| (name, marker, items.as_slice())),
+            _ => None,
+        },
+        _ => None,
     };
-    let name = match binary_op_name(compare_op) {
-        Some(n) => n,
-        None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
+    let (name, right, op_pos) = match marked {
+        Some((name, marker, [_, operand])) => (name, operand, b.pos(marker).or(op_pos)),
+        Some(_) => return Err(diag::syntax_error_near(",", op_pos)),
+        None => match binary_op_name(compare_op) {
+            Some(name) => (name, right, op_pos),
+            None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
+        },
     };
     let l = bind_operand(b, left, ec)?;
     let r = bind_operand(b, right, ec)?;
@@ -1166,6 +1169,20 @@ pub fn bind_is_test(
     }
 }
 
+/// Position of the last `AT TIME ZONE` written before the zone expression at `zone_pos`.
+fn at_time_zone_pos(src: &crate::source::SourceMap, zone_pos: Option<u32>) -> Option<u32> {
+    let end = (zone_pos? as usize).checked_sub(1)?;
+    let text = src.text();
+    let end = text.char_indices().nth(end).map_or(text.len(), |(byte, _)| byte);
+    let before = text[..end].to_ascii_lowercase();
+    let ats: Vec<usize> = before.match_indices("at").map(|(i, _)| i).collect();
+    let at = ats.into_iter().rev().find(|&i| {
+        before[..i].ends_with(|c: char| !c.is_alphanumeric() && c != '_')
+            && before[i..].split_whitespace().take(3).eq(["at", "time", "zone"])
+    })?;
+    Some(src.pos_of_byte(at))
+}
+
 /// `AtTimeZone { timestamp, time_zone }` is `timezone(time_zone, timestamp)`.
 pub fn bind_at_time_zone(
     b: &mut Binder,
@@ -1173,7 +1190,8 @@ pub fn bind_at_time_zone(
     time_zone: &Expr,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let pos = b.pos(timestamp);
+    // The grammar locates the call at the `AT` keyword.
+    let pos = at_time_zone_pos(b.src, b.pos(time_zone)).or_else(|| b.pos(timestamp));
     let zone = bind_operand(b, time_zone, ec)?;
     let ts = bind_operand(b, timestamp, ec)?;
     expr_func::call_function_by_name(b, "timezone", vec![zone, ts], pos, ec)

@@ -42,7 +42,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 
 use super::context::Binder;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_casts, query_dependencies};
+use crate::deparse::query::{deparse_viewdef, query_casts, view_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -180,7 +180,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
     let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
 
-    let mut deps = query_dependencies(&bq)?;
+    let mut deps = view_dependencies(&bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {
             deps.push(dep);
@@ -232,6 +232,13 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
 pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: bool, with_data: bool) -> Result<BoundStatement> {
     let qn = b.qual(name)?;
     check_catalog_qualifier(b, &qn)?;
+    // A utility command looks the schema up first (PG `LookupExplicitNamespace`), so a missing one is
+    // 3F000 rather than a missing relation.
+    if let Some(schema) = qn.schema_str() {
+        if schema != "pg_temp" && b.env.lookup_namespace(schema).is_none() {
+            return Err(pgarbor_catalog::errors::schema_does_not_exist(schema));
+        }
+    }
     let oid = match b.env.resolve_class(qn.schema_str(), &qn.name)? {
         ClassRef::Relation(oid) => oid,
         _ => {

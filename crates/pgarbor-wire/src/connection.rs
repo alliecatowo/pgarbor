@@ -136,7 +136,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
-    let copy_handle = crate::copy::install(&mut session, &shared_io);
+    let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
     let mut ctx = crate::session_loop::SessionCtx::new(
         std::rc::Rc::clone(&shared_io), shared, &initial_params,
     );

@@ -77,6 +77,14 @@ pub fn ddl_lock_key() -> Vec<u8> {
     persist::keys::version_key()
 }
 
+/// The key a DDL statement locks before its first write of a shared row (role, membership, database
+/// or their comments), after [`ddl_lock_key`]: `cat:shared_version`. The other key serializes the
+/// writers of one database only; without this one two databases could commit the same role name.
+// CONTRACT
+pub fn shared_ddl_lock_key() -> Vec<u8> {
+    persist::keys::shared_version_key()
+}
+
 /// DDL writer for one statement (module docs).
 pub struct CatalogTxn<'a> {
     pub(crate) store: &'a mut dyn CatalogStore,

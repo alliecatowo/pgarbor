@@ -59,7 +59,7 @@ pub struct Session {
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
-    pub(crate) rng: Cell<u64>,
+    pub(crate) rng: Cell<u128>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
@@ -137,6 +137,14 @@ impl Session {
     /// `StatementOutput::notices`).
     pub fn take_notices(&mut self) -> Vec<PgError> {
         std::mem::take(&mut self.pending_notices)
+    }
+
+    /// [`Session::take_notices`] without those below `client_min_messages`. The wire layer sends them
+    /// before the error of a failed extended-protocol message, and before the ReadyForQuery of a Sync.
+    pub fn take_client_notices(&mut self) -> Vec<PgError> {
+        let mut notices = self.take_notices();
+        self.filter_client_notices(&mut notices);
+        notices
     }
 
     /// Drain asynchronous notifications queued for this session (LISTEN/NOTIFY). The wire layer calls
