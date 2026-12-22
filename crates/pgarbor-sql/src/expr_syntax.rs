@@ -183,10 +183,15 @@ fn from_list_items(sig: &[&TokenWithSpan], words: &[String]) -> Vec<bool> {
             (Token::RParen, _) => clause = outer.pop().unwrap_or_default(),
             (Token::SemiColon, _) => clause = Clause::default(),
             (_, "from") if i > 0 && words[i - 1] == "distinct" => {}
+            // Part of a qualified name (`s.set`, `s.select`), not the start of a clause.
+            _ if i > 0 && matches!(sig[i - 1].token, Token::Period) => {}
             (_, "from" | "using") => clause.here = clause.from,
             (_, "select") => clause = Clause { here: false, from: true },
             (_, "delete" | "update" | "merge") => clause.from = true,
-            (_, "where" | "by" | "having" | "returning" | "set" | "values") => clause.here = false,
+            (_, "where" | "having" | "returning") => clause.here = false,
+            // `BY` is unreserved, so a table or alias may have the name. `SET` and `VALUES` may too, and
+            // need no case: no comma of their lists is followed by `name * alias`.
+            (_, "by") if i > 0 && matches!(words[i - 1].as_str(), "order" | "group") => clause.here = false,
             _ => {}
         }
         items.push(words[i] == "join" || (clause.here && (matches!(words[i].as_str(), "from" | "using") || matches!(t.token, Token::Comma))));
@@ -363,6 +368,12 @@ mod tests {
             "SELECT * FROM t * nullif(x)",
             "SELECT * FROM s.t * nullif(x)",
             "SELECT * FROM u *, t * nullif(x)",
+            "SELECT * FROM s.set, t * nullif(x)",
+            "SELECT * FROM s.where, t * nullif(x)",
+            "SELECT * FROM s.select, t * nullif(x)",
+            "SELECT * FROM set, t * nullif(x)",
+            "SELECT * FROM by, t * nullif(x)",
+            "SELECT * FROM values, t * nullif(x)",
             "SELECT * FROM u JOIN t * nullif(x) ON true",
             "SELECT a, b FROM u JOIN v ON u.a = v.a, t * nullif(x)",
             "UPDATE u SET a = 1 FROM v, t * nullif(x)",
@@ -385,6 +396,8 @@ mod tests {
             "SELECT trim(both 'a' FROM b * nullif(x))",
             "SELECT * FROM t WHERE a IN (1, b * nullif(x))",
             "SELECT * FROM t ORDER BY a, b * nullif(x)",
+            "SELECT * FROM t GROUP BY a, b * nullif(x)",
+            "INSERT INTO t SELECT * FROM s ON CONFLICT (a) DO UPDATE SET a = 1, b = c * nullif(x)",
         ] {
             assert!(parse(sql).is_err(), "{sql}");
         }
