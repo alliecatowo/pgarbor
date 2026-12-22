@@ -712,8 +712,8 @@ fn bound_row_expr(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<
 /// `se.io`, `se.statement_ts`, no declared params) and a throwaway `Binder`
 /// (`pgarbor_sql::binder::stored::bind_stored_expr`, `ExprCtx::check()`/`column_default()` as
 /// appropriate). Columns bind to `Column{levels_up:0, rt_index:1, attnum}`; apply
-/// [`columns_to_input_refs`] to make the result executable over a table row. Bind failure of stored
-/// text is an internal error XX000 `could not bind stored expression`.
+/// [`columns_to_input_refs`] to make the result executable over a table row. Class 42 bind errors
+/// are reported as they are; any other failure is XX000 `could not bind stored expression`.
 pub fn bind_stored_text(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     bind_stored_text_as(se, stored, rel_oid, None)
 }
@@ -753,6 +753,13 @@ fn bind_stored_text_as(
         Ok(expr) => expr,
         // Unimplemented features of a stored expression keep their 0A000 so they are not masked.
         Err(e) if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED => return Err(e),
+        // An expression that no longer type-checks after `ALTER COLUMN TYPE` reports what parsing
+        // it anew reports (class 42), as PG does when it rebuilds constraints and indexes. The
+        // position would point into the stored text, so it is dropped.
+        Err(mut e) if e.sqlstate.class() == "42" => {
+            e.position = None;
+            return Err(e);
+        }
         Err(_) => return Err(PgError::internal("could not bind stored expression")),
     };
     let bound = match env.snapshot().relation(rel_oid) {

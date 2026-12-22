@@ -164,13 +164,21 @@ pub fn coerce_column_default(b: &mut Binder, arg: &BoundArg, col_name: &str, col
 /// PG `coerce_to_boolean` coerces with `COERCION_ASSIGNMENT` (not implicit), so the cast context
 /// used here is `Assignment`.
 pub fn coerce_to_boolean(b: &mut Binder, arg: &BoundArg, what: &str) -> Result<BoundExpr> {
-    if arg.ty().oid == oids::BOOL {
-        return Ok(arg.expr.clone());
+    let coerced = if arg.ty().oid == oids::BOOL {
+        arg.expr.clone()
+    } else {
+        match try_coerce(b, arg, TypeId::BOOL, CastContext::Assignment, CoercionForm::Implicit)? {
+            Some(e) => e,
+            None => return Err(diag::not_boolean(what, &b.type_name(arg.ty()), arg.pos)),
+        }
+    };
+    if coerced.contains_srf() {
+        return Err(diag::with_position(
+            PgError::new(SqlState::DATATYPE_MISMATCH, format!("argument of {what} must not return a set")),
+            b.last_srf_pos,
+        ));
     }
-    match try_coerce(b, arg, TypeId::BOOL, CastContext::Assignment, CoercionForm::Implicit)? {
-        Some(e) => Ok(e),
-        None => Err(diag::not_boolean(what, &b.type_name(arg.ty()), arg.pos)),
-    }
+    Ok(coerced)
 }
 
 /// Coerce to a specific type with implicit casting, producing the standard

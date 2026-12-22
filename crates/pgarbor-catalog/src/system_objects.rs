@@ -83,6 +83,7 @@ fn constraint(oid: Oid, name: &str, kind: ConstraintKind, table: Oid, columns: V
         index,
         deferrable: false,
         initially_deferred: false,
+        detached: false,
         validated: true,
         enforced: true,
         is_local: true,

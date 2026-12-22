@@ -101,6 +101,33 @@ struct Progress {
     seen: HashSet<(pgarbor_common::Oid, u64)>,
     conflict: ConflictState,
     ticks: u32,
+    /// Set when a data-modifying CTE queued AFTER events while the input was read.
+    order: Option<EventOrder>,
+}
+
+/// PG writes each row as the plan below produces it, so a row's AFTER events precede whatever the
+/// plan queues afterwards (the rest of a CTE's rows and its AFTER STATEMENT triggers). The input is
+/// read whole here, so each row remembers where its events belong.
+struct EventOrder {
+    /// Length of the AFTER queue when each remaining input row arrived.
+    marks: std::vec::IntoIter<usize>,
+    /// Events moved forward so far.
+    moved: usize,
+}
+
+impl EventOrder {
+    /// Move the events queued since the queue was `queued` long to where the current row arrived.
+    fn place<T>(&mut self, after: &mut Vec<T>, queued: usize) {
+        let Some(mark) = self.marks.next() else { return };
+        let at = mark + self.moved;
+        if at < queued && queued <= after.len() {
+            let added = after.len() - queued;
+            if let Some(tail) = after.get_mut(at..) {
+                tail.rotate_right(added);
+                self.moved += added;
+            }
+        }
+    }
 }
 
 /// What the statement needs besides writing its target table: reading it, and the views it came through.
@@ -280,10 +307,14 @@ impl ModifyTableOp {
         // Halloween protection: nothing is written before the whole input has been read.
         let mut input_rows: Vec<Row> = Vec::new();
         let mut ticks: u32 = 0;
+        let queued = ex.cx.stmt.after.len();
+        let mut marks = Vec::new();
         while let Some(row) = self.input.next(ex)? {
             ex.tick(&mut ticks)?;
             input_rows.push(row);
+            marks.push(ex.cx.stmt.after.len());
         }
+        let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 
         let mut p = Progress {
             td,
@@ -293,6 +324,7 @@ impl ModifyTableOp {
             seen: HashSet::new(),
             conflict: ConflictState::default(),
             ticks,
+            order,
         };
         if self.op == ModifyOp::Merge {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
@@ -485,9 +517,13 @@ impl ModifyTableOp {
                 return self.finish(ex, &p);
             };
             ex.tick(&mut p.ticks)?;
+            let queued = ex.cx.stmt.after.len();
             if let Some(row) = self.apply(ex, &mut p, &input_row)? {
                 let out = eval::eval_exprs(ex, &self.returning, &row)?;
                 self.queue.push_back(out);
+            }
+            if let Some(order) = &mut p.order {
+                order.place(&mut ex.cx.stmt.after, queued);
             }
         }
         self.progress = Some(p);

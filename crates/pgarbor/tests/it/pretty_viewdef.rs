@@ -98,3 +98,14 @@ fn a_qualified_operator_is_not_arithmetic() {
         assert_eq!(pretty(&mut s, expr), expr);
     }
 }
+
+#[test]
+fn definition_is_qualified_for_the_search_path_of_the_reader() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "SET search_path = ''");
+    execute(&mut s, "CREATE VIEW public.seen AS SELECT b FROM public.nums");
+    let read = "SELECT pg_catalog.pg_get_viewdef('public.seen')";
+    assert_eq!(rows(&mut s, read), vec![vec![Datum::Text(" SELECT b\n   FROM public.nums;".into())]]);
+    execute(&mut s, "SET search_path = public");
+    assert_eq!(rows(&mut s, read), vec![vec![Datum::Text(" SELECT b\n   FROM nums;".into())]]);
+}

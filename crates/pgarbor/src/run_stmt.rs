@@ -176,8 +176,10 @@ impl Session {
             .env
             .as_ref()
             .ok_or_else(|| PgError::internal("statement bound without a catalog environment"))?;
-        let ctx = self.bind_context(env, declared.to_vec())?;
-        pgarbor_sql::bind(raw, &ctx)
+        let mut lost = Vec::new();
+        let bound = self.bind_context(env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(raw, &ctx, &mut lost));
+        self.pending_notices.append(&mut lost);
+        bound
     }
 
     /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and

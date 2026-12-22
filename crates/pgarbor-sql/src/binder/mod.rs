@@ -102,3 +102,5 @@ use pgarbor_common::Result;
 pub fn bind(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutput> {
     dispatch::bind_statement(stmt, ctx)
 }
+
+pub use dispatch::bind_statement_keeping as bind_keeping_notices;

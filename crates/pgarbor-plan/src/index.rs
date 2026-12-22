@@ -1670,6 +1670,7 @@ mod tests {
                     opclass: None,
                     collation: None,
                     descending: false,
+                    sort_written: false,
                     nulls_first: None,
                 })
                 .collect();

@@ -21,18 +21,18 @@
 //! reconverts, with an explicit cast `::typename` only for types whose literal would otherwise be
 //! ambiguous: none in v1). Text output comes from `Session::encode_value(.., FormatCode::Text)`.
 //!
-//! ## COPY mode (`--copy`; needs pgarbor-wire-01 for `MemChannel`)
-//! `COPY s.t (a, b) FROM stdin;` then rows produced by running `COPY (SELECT ..) TO STDOUT` through
-//! a memory channel, then `\.` on its own line. Until `pgarbor::MemChannel` is available return
-//! exit 8 `dump --copy needs COPY streaming (not implemented yet)`.
+//! ## COPY mode (`--copy`)
+//! `COPY s.t (a, b) FROM stdin;`, then the rows `COPY s.t (a, b) TO STDOUT` sends to the client,
+//! then `\.` on its own line. The SELECT above still runs when relations are omitted, to find
+//! stored references to them.
 //!
 //! Returns the number of rows written.
-use pgarbor_common::PgError;
 use std::io::Write;
 
 use pgarbor::{ColumnInfo, Datum, FormatCode, Session, StatementResult, TypeId};
 
 use crate::ctx::CliError;
+use crate::sql_script::{ItemKind, ScriptItem};
 
 /// What to dump for one table.
 // CONTRACT
@@ -65,14 +65,15 @@ pub fn dump_table_data(
     blockers: &mut Vec<String>,
     out: &mut dyn Write,
 ) -> Result<u64, CliError> {
-    if copy {
-        return Err(CliError::from(PgError::unimplemented("CLI-27", "dump --copy needs COPY streaming (not implemented yet)")));
-    }
     if table.columns.is_empty() {
         return Ok(0);
     }
     let columns = table.columns.iter().map(|c| crate::cmd::dump::quote_ident(c)).collect::<Result<Vec<_>, _>>()?.join(", ");
-    let sql = format!("SELECT {columns} FROM ONLY {}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
+    let target = format!("{}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
+    if copy && omitted.is_empty() {
+        return copy_table_data(session, &target, &columns, out);
+    }
+    let sql = format!("SELECT {columns} FROM ONLY {target}");
     let outputs = session.simple_query(&sql).map_err(CliError::from)?;
     let mut rows: &[Vec<Datum>] = &[];
     let mut column_info: &[ColumnInfo] = &[];
@@ -104,13 +105,39 @@ pub fn dump_table_data(
             }
             values.push(literal_from_bytes(col.type_oid, encoded)?);
         }
+        if copy {
+            continue;
+        }
         let overriding = if table.identity_always.is_empty() { "" } else { " OVERRIDING SYSTEM VALUE" };
         let statement = format!("INSERT INTO {}.{} ({columns}){overriding} VALUES ({});\n",
             crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?, values.join(", "));
         out.write_all(statement.as_bytes()).map_err(|e| CliError::io("write dump data", &e))?;
         count += 1;
     }
+    if copy {
+        return copy_table_data(session, &target, &columns, out);
+    }
     Ok(count)
+}
+
+/// One COPY block; nothing is written for an empty table.
+fn copy_table_data(session: &mut Session, target: &str, columns: &str, out: &mut dyn Write) -> Result<u64, CliError> {
+    let text = format!("COPY {target} ({columns}) TO STDOUT");
+    let item = ScriptItem { kind: ItemKind::Statement, text, line: 1, index: 0 };
+    let channel = crate::copy_io::install(session, &item);
+    let result = session.simple_query(&item.text);
+    session.set_copy_channel(None);
+    result.map_err(CliError::from)?;
+    let data = channel.take();
+    if data.is_empty() {
+        return Ok(0);
+    }
+    // Text format escapes every newline inside a value, so each line is one row.
+    let rows = data.iter().filter(|b| **b == b'\n').count() as u64;
+    for part in [format!("COPY {target} ({columns}) FROM stdin;\n").as_bytes(), &data, b"\\.\n"] {
+        out.write_all(part).map_err(|e| CliError::io("write dump data", &e))?;
+    }
+    Ok(rows)
 }
 
 /// SQL literal for one value (module docs).
@@ -135,6 +162,8 @@ fn literal_from_text(oid: u32, text: Option<&str>) -> String {
         16 => match text { "t" | "true" => "true".to_owned(), _ => "false".to_owned() },
         21 | 23 | 20 | 26 => text.to_owned(),
         700 | 701 | 1700 if matches!(text, "NaN" | "Infinity" | "-Infinity") => quote_literal_text(text),
+        // A bare `-0` is read as the negation of the integer 0, which has no sign to keep.
+        700 | 701 if text == "-0" => quote_literal_text(text),
         700 | 701 | 1700 => text.to_owned(),
         17 if text.starts_with("\\x") => format!("'{}'", text.replace('\'', "''")),
         _ => quote_literal_text(text),
@@ -171,6 +200,8 @@ mod tests {
         assert_eq!(literal_from_text(16, Some("t")), "true");
         assert_eq!(literal_from_text(23, None), "NULL");
         assert_eq!(literal_from_text(701, Some("NaN")), "'NaN'");
+        assert_eq!(literal_from_text(700, Some("-0")), "'-0'");
+        assert_eq!(literal_from_text(701, Some("-0.5")), "-0.5");
         assert_eq!(literal_from_text(701, Some("Infinity")), "'Infinity'");
         assert_eq!(literal_from_text(1700, Some("1.25")), "1.25");
         assert_eq!(literal_from_text(1700, Some("Infinity")), "'Infinity'");

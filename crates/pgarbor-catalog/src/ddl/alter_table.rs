@@ -115,7 +115,8 @@ use pgarbor_types::TypeId;
 pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
@@ -825,8 +826,8 @@ impl<'a> CatalogTxn<'a> {
                 let ft = type_of(c.table, *fa).ok_or_else(|| errors::cache_lookup_failed("column", c.table))?;
                 let pt = type_of(fk.ref_table, *pa).ok_or_else(|| errors::cache_lookup_failed("column", fk.ref_table))?;
                 if !fk_types_compatible(&env, ft, pt) {
-                    let fts = pgarbor_types::names::format_type(&env, ft, -1)?;
-                    let pts = pgarbor_types::names::format_type(&env, pt, -1)?;
+                    let fts = pgarbor_types::names::display_name(&env, ft);
+                    let pts = pgarbor_types::names::display_name(&env, pt);
                     return Err(errors::fk_cannot_be_implemented(
                         &c.name,
                         &col_name_of(c.table, *fa),
@@ -874,7 +875,7 @@ impl<'a> CatalogTxn<'a> {
                     match index_am::default_opclass_of(&env, new_type.oid, ix.am_oid()) {
                         Some(o) => o,
                         None => {
-                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            let tn = pgarbor_types::names::display_name(&env, new_type.oid);
                             let am = env.access_method_display_name(ix.am_oid()).unwrap_or_default();
                             return Err(errors::no_default_opclass(&tn, &am));
                         }
@@ -883,7 +884,7 @@ impl<'a> CatalogTxn<'a> {
                     // A class that was named stays, if it takes the new type.
                     if let Some(class) = env.opclass_info(key.opclass) {
                         if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
-                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            let tn = pgarbor_types::names::display_name(&env, new_type.oid);
                             return Err(PgError::new(
                                 SqlState::DATATYPE_MISMATCH,
                                 format!("operator class \"{}\" does not accept data type {tn}", class.name),
@@ -961,6 +962,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        self.retype_exclusion_operators(table, attnum, new_type.oid)?;
         for (coid, pf, pp, ff) in fk_updates {
             self.update_constraint(coid, move |c| {
                 if let Some(fk) = c.fk.as_mut() {
@@ -1012,7 +1014,7 @@ impl<'a> CatalogTxn<'a> {
 }
 
 /// Whether a column is a partition key column of `rel`, directly or inside a key expression.
-fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
+pub fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
     let addr = ObjectAddress::column(rel.oid, attnum);
     rel.partition_key
         .as_ref()

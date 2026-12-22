@@ -31,9 +31,9 @@
 //! `GeneratedKind::as_char` or 0; `attisdropped`; `attislocal`; `attinhcount`; `attcollation`;
 //! `attstattarget` = `stat_target` as Int2 or NULL (PG 18 NULL = default); `attacl`; `attoptions`
 //! (text[] or NULL); `attfdwoptions` from `Relation::foreign`.
-//! Dropped columns: `attname` = `Column::dropped_name`, `atttypid` 0, `attlen` 0, `attbyval` false,
-//! `attalign` 'i', `attstorage` 'p', `attisdropped` true, `attnotnull` false (PG keeps the old
-//! `attlen`/`attalign`; PGArbor does not retain them: documented divergence).
+//! Dropped columns: `attname` = `Column::dropped_name`, `atttypid` 0, `attlen`, `attbyval`,
+//! `attalign`, `attstorage`, `attcompression` and `attcollation` as the column had them, `attisdropped`
+//! true, `attnotnull` false.
 //! Index rows: per key `IndexKey` (`attnum` = 1..n): `attname` = `IndexKey::name`, `atttypid`/typmod
 //! from the key, `attcollation` = key collation, `attnotnull` false, storage/len/align from the type,
 //! no system columns. Sequence rows: attnum 1..3 as above, `attnotnull` true.
@@ -263,18 +263,19 @@ fn push_relation_rows(ctx: &ScanContext, schema: &'static SystemRel, rel: &Relat
 fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<AttrFields<'a>> {
     if col.dropped {
         // PG heap.c RemoveAttributeById clears the type, not-null, missing, statistics, acl and
-        // options; PGArbor does not keep the old attlen/attalign (module docs).
+        // options; the physical layout, compression and collation stay.
+        let (len, byval, align, storage) = col.dropped_layout.unwrap_or((0, false, b'i', b'p'));
         return Ok(AttrFields {
             relid,
             name: col.name.as_str(),
             attnum: col.attnum,
             type_oid: 0,
             typmod: col.type_id.typmod,
-            len: 0,
-            byval: false,
-            align: b'i',
-            storage: b'p',
-            compression: 0,
+            len,
+            byval,
+            align,
+            storage,
+            compression: col.compression.unwrap_or(0),
             ndims: col.ndims as i16,
             not_null: false,
             has_def: false,
@@ -404,6 +405,7 @@ fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid,
 
 /// One row per index key and INCLUDE column (attnum 1..n), never NOT NULL.
 fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, out: &mut Vec<Row>) -> Result<()> {
+    let table = ctx.env.snapshot().relation(ix.table);
     for (i, key) in ix.keys.iter().enumerate() {
         let declared = key.type_id;
         // An index column has the type the index stores (PG `ConstructTupleDescriptor`): the operator
@@ -421,6 +423,8 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
         let (type_oid, typmod) =
             if stored == 0 || stored == declared.oid { (declared.oid, declared.typmod) } else { (stored, -1) };
         let info = type_meta(ctx, type_oid)?;
+        // A column key has the column's dimensions, an expression has none.
+        let ndims = key.column.and_then(|a| table.and_then(|t| t.column(a))).map_or(0, |c| c.ndims as i16);
         out.push(attr_row(
             schema,
             AttrFields {
@@ -434,7 +438,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 align: info.align,
                 storage: info.storage,
                 compression: 0,
-                ndims: 0,
+                ndims,
                 not_null: false,
                 has_def: false,
                 has_missing: false,

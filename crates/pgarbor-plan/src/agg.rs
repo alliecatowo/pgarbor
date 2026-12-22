@@ -651,7 +651,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, e)| TargetEntry { expr: e, name: format!("c{i}"), junk: false, origin: None })
                 .collect(),
-            group_by: GroupBy { exprs: group, sets: None },
+            group_by: GroupBy { exprs: group, sets: None, written: Vec::new() },
             having,
             distinct: DistinctSpec::None,
             windows: Vec::new(),

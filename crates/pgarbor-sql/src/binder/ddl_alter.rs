@@ -66,6 +66,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr, T
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::registry;
 use pgarbor_types::cast::apply_cast;
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
@@ -124,9 +125,9 @@ fn alter_constraint_cmd(b: &mut Binder, marked: &Ident) -> Result<AlterTableCmd>
         _ => None,
     });
     let mut next = || flags.next().flatten();
-    let (deferrable, initially_deferred, enforced, quoted) = (next(), next(), next(), next());
+    let (deferrable, initially_deferred, enforced, inherit, quoted) = (next(), next(), next(), next(), next());
     let written = Ident { value: name.to_string(), quote_style: (quoted == Some(true)).then_some('"'), span: marked.span };
-    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced })
+    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced, inherit })
 }
 
 fn is_system_column(name: &str) -> bool {
@@ -361,7 +362,8 @@ fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::CompositeType => "composite types",
         RelKind::ForeignTable => "foreign tables",
@@ -848,7 +850,14 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     )
                 })?;
                 reject_regrole_constants(&bound)?;
-                let (fast, volatile) = fast_default_of(b, &bound)?;
+                let (fast, mut volatile) = fast_default_of(b, &bound)?;
+                // A value the binder cannot compute, such as `current_user`, is computed when the
+                // statement runs. A domain's constraints make PostgreSQL rewrite the table instead.
+                if volatile && bound.volatility() != Volatility::Volatile {
+                    let is_domain = registry::type_info(b.env, ty.oid)?.is_domain();
+                    spec.default_is_stable = !is_domain;
+                    volatile = is_domain;
+                }
                 spec.default = Some(stored);
                 spec.fast_default = fast;
                 spec.default_is_volatile = volatile;
@@ -982,6 +991,16 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
+    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
+    // `ATExecAddColumn`), which may well name that very column.
+    let mut bare;
+    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+        bare = cd.clone();
+        bare.options.clear();
+        &bare
+    } else {
+        cd
+    };
     let BoundColDef { spec, constraints } = bind_column_def(b, cd, ev)?;
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
@@ -1358,6 +1377,16 @@ fn cmd_alter_column(
                     b.pos_span(column.span),
                 ));
             }
+            // A partition key column is refused before its new type or USING clause is looked at.
+            if let Some(rel) = b.env.snapshot().relation(ev.oid) {
+                let key = rel.column_by_name(&col).is_some_and(|c| pgarbor_catalog::ddl::alter_table::in_partition_key(rel, c.attnum));
+                if key {
+                    return Err(diag::with_position(
+                        pgarbor_catalog::errors::column_in_partition_key("alter", &col, &ev.rel_name),
+                        b.pos_span(column.span),
+                    ));
+                }
+            }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
         }
@@ -1495,6 +1524,14 @@ fn cmd_alter_expression(
             Ok(())
         }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
+            // Only a generated column has an expression to replace; say so before binding the new one.
+            let plain = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.column_by_name(col).is_some_and(|c| c.generated.is_none()));
+            if plain {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{col}\" of relation \"{}\" is not a generated column", ev.rel_name),
+                ));
+            }
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
             let scope = ev.scope_cols();
@@ -2079,6 +2116,8 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
             }
             other => {
                 if let Some(action) = disallowed_action(kind, other) {
+                    // `lookup_target` calls every index an `Index`; the refusal names the real kind.
+                    let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k);
                     return Err(errors::alter_action_not_supported(
                         action,
                         &qn.name,
@@ -2370,27 +2409,39 @@ pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::Catal
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
 }
 
-/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`.
+/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`. The index
+/// name is looked up in the table's namespace; a partitioned table takes no cluster mark.
 fn cluster_command(b: &mut Binder, rel: Oid, rel_name: &str, index: Option<&Ident>) -> Result<AlterTableCmd> {
+    let namespace = b.env.snapshot().relation(rel).map(|r| r.namespace);
     let target = match index {
         None => None,
         Some(id) => {
             let idx_name = b.ident(id);
-            let found = b.env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
-            match found {
-                Some(i) => {
+            let class = namespace.and_then(|ns| b.env.lookup_class_in_namespace(ns, &idx_name));
+            let Some(class) = class else {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("index \"{idx_name}\" for table \"{rel_name}\" does not exist"),
+                ));
+            };
+            match class {
+                ClassRef::Index(i) if b.env.snapshot().index(i).is_some_and(|x| x.table == rel) => {
                     check_index_is_clusterable(b.env.snapshot(), i)?;
                     Some(i)
                 }
-                None => {
+                ClassRef::Index(_) | ClassRef::SystemIndex(_) => {
                     return Err(PgError::new(
-                        SqlState::UNDEFINED_OBJECT,
-                        format!("index \"{idx_name}\" for table \"{}\" does not exist", rel_name),
+                        SqlState::WRONG_OBJECT_TYPE,
+                        format!("\"{idx_name}\" is not an index for table \"{rel_name}\""),
                     ))
                 }
+                _ => return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{idx_name}\" is not an index"))),
             }
         }
     };
+    if b.env.snapshot().relation(rel).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot mark index clustered in partitioned table"));
+    }
     Ok(AlterTableCmd::ClusterOn { index: target })
 }
 
@@ -2405,7 +2456,7 @@ pub fn bind_alter_table_cluster(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match lookup_target(b, &qn)? {
-        Some((oid, RelKind::Table)) | Some((oid, RelKind::MatView)) => oid,
+        Some((oid, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "table or materialized view")),
         None if if_exists => {
             return Ok(BoundStatement::Noop {

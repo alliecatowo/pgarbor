@@ -91,11 +91,11 @@ use pgarbor_types::text::format::quote_identifier;
 
 // ---------------------------------------------------------------- small text helpers
 
-/// PG `simple_quote_literal`: single quotes, doubling `'` and `\`.
+/// PG `simple_quote_literal` with `standard_conforming_strings` on: only `'` is doubled.
 fn simple_quote_literal(out: &mut String, s: &str) {
     out.push('\'');
     for ch in s.chars() {
-        if ch == '\'' || ch == '\\' {
+        if ch == '\'' {
             out.push(ch);
         }
         out.push(ch);
@@ -371,6 +371,68 @@ fn index_am_name(env: &CatalogEnv, idx: &Index) -> Result<String> {
     env.access_method_display_name(idx.am_oid()).ok_or_else(|| errors::cache_lookup_failed("access method", idx.am_oid()))
 }
 
+/// PG `appendContextKeyword`: end the line and indent, wrapping the indentation past 40.
+fn case_line(out: &mut String, level: usize) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\n');
+    let amount = if level < 40 { level } else { (40 + (level - 40) / 4) % 40 };
+    out.extend(std::iter::repeat_n(' ', amount));
+}
+
+/// Stored expression text with its `CASE`s laid out as PG's deparser prints them outside error
+/// messages (`PRETTYFLAG_INDENT`, which every `pg_get_*def` and `pg_get_expr` sets): each `CASE`,
+/// `WHEN`, `ELSE` and `END` starts a line, one step of four further for each enclosing `CASE`.
+pub(crate) fn case_layout(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut level = 0usize;
+    let mut chars = sql.char_indices().peekable();
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    while let Some((start, c)) = chars.next() {
+        if c == '\'' || c == '"' {
+            // In `E'...'` a backslash also escapes the next character.
+            let escapes = c == '\'' && out.ends_with('E');
+            out.push(c);
+            while let Some((_, q)) = chars.next() {
+                out.push(q);
+                if escapes && q == '\\' {
+                    out.extend(chars.next().map(|(_, next)| next));
+                } else if q == c {
+                    // A doubled quote reopens the literal on the next turn.
+                    break;
+                }
+            }
+        } else if word_char(c) {
+            let mut end = start + c.len_utf8();
+            while let Some(&(at, next)) = chars.peek() {
+                if !word_char(next) {
+                    break;
+                }
+                end = at + next.len_utf8();
+                chars.next();
+            }
+            let word = &sql[start..end];
+            match word {
+                "CASE" => {
+                    case_line(&mut out, level);
+                    level += 4;
+                }
+                "WHEN" | "ELSE" if level > 0 => case_line(&mut out, level),
+                "END" if level > 0 => {
+                    level -= 4;
+                    case_line(&mut out, level);
+                }
+                _ => {}
+            }
+            out.push_str(word);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn build_indexdef(
     env: &CatalogEnv,
     idx: &Index,
@@ -452,7 +514,7 @@ fn build_indexdef(
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    buf.push_str(&index_expr_key_text(&env.print_stored(TextOwner::Relation(idx.table), e, PrintStyle::new(pretty))?));
+                    buf.push_str(&index_expr_key_text(&case_layout(&env.print_stored(TextOwner::Relation(idx.table), e, PrintStyle::new(pretty))?)));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
@@ -504,7 +566,7 @@ fn build_indexdef(
             buf.push(')');
         }
         if let Some(p) = &idx.predicate {
-            let text = env.print_stored(TextOwner::Relation(idx.table), p, PrintStyle::new(pretty))?;
+            let text = case_layout(&env.print_stored(TextOwner::Relation(idx.table), p, PrintStyle::new(pretty))?);
             if exclusion_ops.is_some() {
                 buf.push_str(&format!(" WHERE ({text})"));
             } else {
@@ -599,7 +661,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
                 .as_ref()
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
-            buf.push_str(&env.print_stored(c.text_owner(), e, PrintStyle::new(pretty))?);
+            buf.push_str(&case_layout(&env.print_stored(c.text_owner(), e, PrintStyle::new(pretty))?));
             buf.push(')');
             if c.no_inherit {
                 buf.push_str(" NO INHERIT");
@@ -931,16 +993,11 @@ pub fn function_result(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
 fn guc_is_list_quote(name: &str) -> bool {
     const NAMES: &[&str] = &[
         "search_path",
-        "datestyle",
         "temp_tablespaces",
         "local_preload_libraries",
         "session_preload_libraries",
         "shared_preload_libraries",
-        "synchronous_standby_names",
-        "debug_io_direct",
         "unix_socket_directories",
-        "listen_addresses",
-        "oauth_validator_libraries",
     ];
     NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -1322,7 +1379,7 @@ mod tests {
         assert!(flatten_reloptions(&[]).unwrap().is_none());
         let mut s = String::new();
         simple_quote_literal(&mut s, "a'b\\c");
-        assert_eq!(s, "'a''b\\\\c'");
+        assert_eq!(s, "'a''b\\c'");
     }
 
     #[test]
@@ -1472,7 +1529,7 @@ mod tests {
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
         Relation {
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.into(),
             namespace,
@@ -1528,5 +1585,19 @@ mod tests {
             support: 0,
             extensions: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod case_layout_tests {
+    use super::case_layout;
+
+    #[test]
+    fn each_case_keyword_starts_a_line_outside_literals() {
+        assert_eq!(
+            case_layout("((x > 0) AND CASE WHEN (x = 1) THEN CASE y WHEN 'CASE END'::text THEN 2 END ELSE 3 END)"),
+            "((x > 0) AND\nCASE\n    WHEN (x = 1) THEN\n    CASE y\n        WHEN 'CASE END'::text THEN 2\n    END\n    ELSE 3\nEND)"
+        );
+        assert_eq!(case_layout("(\"CASE\" = E'\\' END')"), "(\"CASE\" = E'\\' END')");
     }
 }

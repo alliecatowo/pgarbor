@@ -352,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -939,7 +940,7 @@ impl<'a> CatalogTxn<'a> {
         let array_type = self.new_oid()?;
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
         let rel = Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: spec.name.clone(),
             namespace: ns,
@@ -1157,23 +1158,19 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
                 let old_owner = t.owner;
-                // A range type takes its multirange type along (PG `AlterTypeOwnerInternal`).
-                let multirange = match &t.def {
-                    TypeDef::Range(def) => Some(def.multirange),
-                    _ => None,
-                };
-                for target in std::iter::once(ty).chain(multirange) {
-                    self.update_type(target, |t| {
-                        t.owner = new_owner;
-                        let new_acl = match t.acl.as_ref() {
-                            Some(a) => Some(crate::acl::aclnewowner(a, old_owner, new_owner)?),
-                            None => None,
-                        };
-                        t.acl = new_acl;
-                        Ok(())
-                    })?;
+                // The multirange type follows its range type (PG `AlterTypeOwnerInternal`).
+                if let TypeDef::Range(range) = &t.def {
+                    self.change_type_owner(range.multirange, new_owner, schema_create)?;
                 }
-                Ok(())
+                self.update_type(ty, |t| {
+                    t.owner = new_owner;
+                    let new_acl = match t.acl.as_ref() {
+                        Some(a) => Some(crate::acl::aclnewowner(a, old_owner, new_owner)?),
+                        None => None,
+                    };
+                    t.acl = new_acl;
+                    Ok(())
+                })
             }
         }
     }
