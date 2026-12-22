@@ -155,3 +155,19 @@ fn a_plpgsql_call_writes_back_into_positional_parameters() {
     );
     assert_eq!(rows(&mut s, "SELECT * FROM f(5)"), vec![vec![Datum::Int4(7), Datum::Text("z".into())]]);
 }
+
+#[test]
+fn prepare_parameter_type_errors_point_past_comments() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "PREPARE p(/* note */ nonexistent_type) AS SELECT $1",
+        "PREPARE p(int, -- c, (\n  /* a /* nested */ , */ nonexistent_type) AS SELECT $1",
+        "PREPARE /* (x, */ p(nonexistent_type) AS SELECT $1",
+        "PREPARE \"(,\"(numeric(4, 2), nonexistent_type) AS SELECT $1",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        let at = sql.find("nonexistent_type").expect("type") as u32 + 1;
+        assert_eq!(error.position, Some(at), "{sql}");
+    }
+}
