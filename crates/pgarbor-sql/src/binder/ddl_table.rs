@@ -433,7 +433,7 @@ fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
 
 /// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
 /// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
-fn storage_option(opt: &SqlOption) -> Result<String> {
+pub(super) fn storage_option(opt: &SqlOption) -> Result<String> {
     let SqlOption::KeyValue { key, value } = opt else {
         return Err(syntax_near(&opt.to_string(), None));
     };
@@ -636,14 +636,15 @@ fn bind_column_clauses(
                     let mut refs: Vec<i16> = Vec::new();
                     let ty = columns[i].type_id.clone();
                     let (bound_default, stored_default) =
-                        stored::bind_ddl_expr_with_source(
+                        stored::bind_ddl_column_default(
                             b,
                             expr,
-                            ExprCtx::column_default(),
-                            Some(ty),
+                            ty,
                             None,
+                            &col_name,
                             &mut refs,
                             &names_fn,
+                            false,
                         )?;
                     stored::reject_regrole_constants(&bound_default)?;
                     columns[i].default = Some(stored_default);
