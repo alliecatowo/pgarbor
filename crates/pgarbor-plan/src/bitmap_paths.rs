@@ -22,6 +22,7 @@ use crate::logical::LogicalScan;
 use crate::plan::{BitmapHeapScan, BitmapIndexScan, Estimate, NodeKind, OutCol, PlanNode, TableRef};
 use crate::relstats::{clamp_rows, RelEstimate};
 use crate::scan_cost::{self, Cost};
+use crate::qual_order::in_order;
 use crate::wanted::Wanted;
 use crate::simplify::{make_and, split_conjuncts};
 
@@ -211,7 +212,7 @@ impl<'c> Path<'c> {
             table: table.clone(),
             source: self.node(st, table, &vars, rel),
             recheck,
-            filter: make_and(filter),
+            filter: make_and(in_order(st, &scan.policies, filter)),
             with_rowid: scan.with_rowid,
             system: scan.system.clone(),
             needed: vec![true; out.len()],
@@ -244,10 +245,11 @@ pub(crate) fn best<'c>(
 ) -> Result<Option<Path<'c>>> {
     let once = all.iter().enumerate().filter(|(i, c)| !all[..*i].iter().any(|b| b.idx.oid == c.idx.oid));
     let mut paths: Vec<Path> = once.filter_map(|(_, c)| Path::of_index(rel, c.clone())).collect();
-    let others = searches(st, table, scan.rt_index, &scan.quals, vars)?;
+    let quals = index::allowed(st.ctx.env, scan);
+    let others = searches(st, table, scan.rt_index, &quals, vars)?;
     paths.extend(others.into_iter().map(|s| Path::of_other_method(rel, s)));
     let look = Look { scan, table, vars, rel };
-    paths.extend(look.or_paths(st, &scan.quals)?);
+    paths.extend(look.or_paths(st, &quals)?);
     Ok(choose_and(rel, &scan.quals, paths))
 }
 
@@ -289,7 +291,9 @@ impl Look<'_> {
         let others = &self.scan.quals;
         let mut quals = conds.clone();
         quals.extend(others.iter().filter(|q| !conds.contains(q)).cloned());
+        // The arm itself may be evaluated before the policies, as the whole OR may.
         let arm_scan = LogicalScan { quals, ..self.scan.clone() };
+        let allowed = index::allowed(st.ctx.env, &arm_scan);
         let mut paths = Vec::new();
         for c in index::candidates(st, &arm_scan, self.table, &Wanted::default())? {
             // The search has to tell this arm from the others.
@@ -298,7 +302,7 @@ impl Look<'_> {
                 paths.extend(Path::of_index(self.rel, c));
             }
         }
-        for s in searches(st, self.table, self.scan.rt_index, &arm_scan.quals, self.vars)? {
+        for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars)? {
             if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied_by(others, p)) {
                 paths.push(Path::of_other_method(self.rel, s));
             }

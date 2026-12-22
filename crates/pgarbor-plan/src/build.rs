@@ -49,6 +49,7 @@
 //! run inside the level opened by `build_query`.
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::rls::security_levels;
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
 use crate::planner::{system_column, CTID_ATTNUM};
 use pgarbor_sql::ir::{
@@ -62,9 +63,10 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanReads, ScanSource};
+use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
+use crate::qual_order;
 use crate::setop;
 use crate::simplify;
 use crate::sort_limit;
@@ -338,6 +340,14 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
+    let secured;
+    let (entry, policies) = match secured_table(entry, rt_index)? {
+        Some((table, levels)) => {
+            secured = table;
+            (&secured, qual_order::policies(st, levels)?)
+        }
+        None => (entry, Vec::new()),
+    };
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;
@@ -360,7 +370,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         is_virtual: true,
                     },
                     quals: Vec::new(),
-                    with_rowid: false, system: Vec::new(), reads: None,
+                    with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
                 });
             }
             let rel = env
@@ -401,15 +411,6 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 RangeKind::Relation { sample, .. } => sample.clone(),
                 _ => None,
             })
-        }
-        RangeKind::Subquery { query } if entry.access.rls_wrapper => {
-            let mut query = query.clone();
-            if let QueryBody::Select(sel) = &mut query.body {
-                if let Some(table) = sel.range_table.first_mut() {
-                    table.access.select_cols = entry.access.select_cols.clone();
-                }
-            }
-            ScanSource::Subquery(build_query(st, &query)?)
         }
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
@@ -465,8 +466,56 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         quals: Vec::new(),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
-        reads: extras.columns_known.then(|| ScanReads { columns: extras.columns_of(rt_index), ..ScanReads::default() }),
+        reads: match extras.columns_known {
+            true => Some(ScanReads { columns: read_columns(rt_index, extras, &policies)?, ..ScanReads::default() }),
+            false => None,
+        },
+        policies,
     })
+}
+
+/// The table behind the sub-select that stands for a table with row security, and its conditions, one for each
+/// security level, over range entry `rt_index`.
+fn secured_table(entry: &RangeEntry, rt_index: u32) -> Result<Option<(RangeEntry, Vec<BoundExpr>)>> {
+    let RangeKind::Subquery { query } = &entry.kind else { return Ok(None) };
+    let QueryBody::Select(sel) = &query.body else { return Ok(None) };
+    let [table] = sel.range_table.as_slice() else { return Ok(None) };
+    if !entry.access.rls_wrapper {
+        return Ok(None);
+    }
+    let mut table = RangeEntry { alias: entry.alias.clone(), columns: entry.columns.clone(), ..table.clone() };
+    // The statement reads these; the columns that only the conditions read need no privilege.
+    table.access.select_cols = entry.access.select_cols.clone();
+    let mut levels = sel.where_.clone().map(security_levels).unwrap_or_default();
+    for qual in &mut levels {
+        walk_expr(qual, 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == depth
+            {
+                c.rt_index = rt_index;
+            }
+            Ok(false)
+        })?;
+    }
+    Ok(Some((table, levels)))
+}
+
+/// Columns of range entry `rt` that the statement or its row security conditions read, ascending.
+fn read_columns(rt: u32, extras: &ScanExtras, policies: &[Policy]) -> Result<Vec<i16>> {
+    let mut columns = extras.columns_of(rt);
+    for p in policies {
+        walk_expr(&mut p.qual.clone(), 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == depth
+            {
+                columns.push(c.attnum);
+            }
+            Ok(false)
+        })?;
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    Ok(columns)
 }
 
 /// Convert one FROM tree item (leaf or explicit join) to a logical plan.
@@ -589,7 +638,7 @@ fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -
             rt_index: 0,
             source: ScanSource::Values { rows },
             quals: Vec::new(),
-            with_rowid: false, system: Vec::new(), reads: None,
+            with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
         };
         let plan = LogicalPlan {
             node: LogicalNode::Scan(Box::new(scan)),
@@ -653,7 +702,7 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
                 rt_index: 0,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(), reads: None,
+                with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             };
             scan_to_plan(st, &sel.range_table, scan)
         }
@@ -756,7 +805,7 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     for clause in &q.locking {
         if clause.of.is_empty() {
             for (i, entry) in sel.range_table.iter().enumerate() {
-                if matches!(entry.kind, RangeKind::Relation { .. }) {
+                if matches!(entry.kind, RangeKind::Relation { .. }) || entry.access.rls_wrapper {
                     out.push((i + 1) as u32);
                 }
             }
@@ -779,7 +828,8 @@ fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> R
         };
         for rt_index in indexes {
             let entry = entry_at(&sel.range_table, rt_index)?;
-            match &entry.kind {
+            let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
+            match &secured.as_ref().unwrap_or(entry).kind {
                 RangeKind::Relation { oid, .. } => tables.push((*oid, rt_index)),
                 _ if clause.of.is_empty() => {}
                 _ => return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a subquery or function in FROM")),
@@ -966,7 +1016,7 @@ mod tests {
             rt_index: 0,
             source: ScanSource::OneRow,
             quals: Vec::new(),
-            with_rowid: false, system: Vec::new(), reads: None,
+            with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
         };
         let plan = scan_to_plan(&mut st, &[], scan)?;
         assert!(plan.vars.is_empty());

@@ -52,7 +52,7 @@ pub(crate) fn by_index(
     let foreign = |q: &BoundExpr| {
         q.contains_sublink() || q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0))
     };
-    if scan.with_rowid || !scan.system.is_empty() || st.is_inherit_scan(a.input.level, scan.rt_index) || scan.quals.iter().any(foreign) {
+    if scan.with_rowid || !scan.system.is_empty() || st.is_inherit_scan(a.input.level, scan.rt_index) || scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(foreign) {
         return Ok(None);
     }
     let Some(calls) = a.aggrefs.iter().map(as_first).collect::<Option<Vec<_>>>() else { return Ok(None) };
@@ -130,7 +130,7 @@ pub(crate) fn by_index(
 fn first_row(st: &mut PlannerState, scan: &LogicalScan, arg: &BoundExpr, descending: bool) -> Result<Option<PlanNode>> {
     let test = NullTest { arg: arg.clone(), is_null: false, row_semantics: false };
     let mut quals = vec![BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL)];
-    quals.extend(scan.quals.iter().filter(|q| **q != quals[0]).cloned().collect::<Vec<_>>());
+    quals.extend(scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).filter(|q| **q != quals[0]).cloned().collect::<Vec<_>>());
     crate::planner::drop_null_tests(st, scan, &mut quals);
     let reads = scan.reads.as_ref().map(|_| ScanReads { columns: columns_of(std::slice::from_ref(arg)), ..ScanReads::default() });
     let scan = LogicalScan { quals, reads, ..scan.clone() };

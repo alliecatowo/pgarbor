@@ -235,7 +235,7 @@ mod tests {
                 rt_index: 0,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(), reads: None,
+                with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             })),
             vars: types.iter().map(|t| konst(*t)).collect(),
             out: names

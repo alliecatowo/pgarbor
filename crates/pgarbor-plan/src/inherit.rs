@@ -19,7 +19,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use crate::index;
-use crate::logical::{LogicalPlan, LogicalScan, ScanReads, ScanSource};
+use crate::logical::{LogicalPlan, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
 use crate::planner::rowid_slot;
 use crate::subplan;
@@ -66,7 +66,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
     let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
     let shown = lp.vars.len() - usize::from(identity);
     let width = shown.saturating_sub(scan.system.len());
-    let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+    let (policies, quals) = crate::planner::scan_conditions(st, scan)?;
     let mut out_vars: Vec<BoundExpr> = lp.vars.clone();
     let mut out_cols: Vec<OutCol> = lp.out.clone();
     if scan.with_rowid {
@@ -108,6 +108,10 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             quals: mquals,
             with_rowid: scan.with_rowid,
             system: scan.system.clone(),
+            policies: policies
+                .iter()
+                .map(|p| Ok(Policy { level: p.level, qual: map_columns(p.qual.clone(), rt, &map)? }))
+                .collect::<Result<_>>()?,
             reads: match &scan.reads {
                 Some(reads) => Some(member_reads(reads, rt, &map)?),
                 None => None,

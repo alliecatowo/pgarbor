@@ -688,10 +688,12 @@ fn dml_input(
     entries: &[RangeEntry],
     target_rt: u32,
     from: &[FromItem],
+    policies: &[BoundExpr],
     where_: Option<&BoundExpr>,
     extras: &build::ScanExtras,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
+    scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
     let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
     scan.with_rowid &= !catalog;
@@ -1016,9 +1018,9 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     st.note_relation(target.oid)?;
     check_update_targets(target, &upd.assignments)?;
 
-    let read: Vec<&BoundExpr> = upd.where_.iter().chain(upd.assignments.iter().map(|a| &a.value)).collect();
+    let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value)).collect();
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
-    let (input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, upd.where_.as_ref(), &extras)?;
+    let (input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
 
     let mut assignments = Vec::new();
     for a in &upd.assignments {
@@ -1066,9 +1068,9 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let ncols = target.columns.len() as u32;
     st.note_relation(target.oid)?;
 
-    let read: Vec<&BoundExpr> = del.where_.iter().collect();
+    let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
     let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
-    let (input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, del.where_.as_ref(), &extras)?;
+    let (input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
     let ret_map = |c: &ColumnRef| {

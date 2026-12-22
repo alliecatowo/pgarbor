@@ -73,6 +73,7 @@ use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexOnly, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, TidSearch, TidTest, VirtualScan,
 };
+use crate::qual_order::{in_order, may_go_first};
 use crate::relstats::RelEstimate;
 use crate::scan_cost::{self, Cost, SortSize};
 use crate::simplify::{make_and, simplify_expr, split_conjuncts};
@@ -992,7 +993,7 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     let pages = (base * f64::from(width) / 8192.0).max(1.0);
     let node = SeqScan {
         table: table.clone(),
-        filter: make_and(scan.quals.clone()),
+        filter: make_and(in_order(st, &scan.policies, scan.quals.clone())),
         with_rowid: scan.with_rowid,
         system: scan.system.clone(),
         needed: vec![true; ncols],
@@ -1033,7 +1034,7 @@ fn tid_scan_node(
         n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..n.est };
     }
     if let NodeKind::SeqScan(s) = &mut n.kind {
-        s.filter = make_and(tid::left(&search, &scan.quals));
+        s.filter = make_and(in_order(st, &scan.policies, tid::left(&search, &scan.quals)));
         s.tid = Some(Box::new(search));
     }
     Ok(n)
@@ -1085,7 +1086,7 @@ fn index_scan_node(
         index_cond,
         tested,
         recheck_index_cond: false,
-        filter: make_and(remaining),
+        filter: make_and(in_order(st, &scan.policies, remaining)),
         direction,
         with_rowid: scan.with_rowid,
         system: scan.system.clone(),
@@ -1158,7 +1159,8 @@ pub(crate) fn candidates<'c>(
 ) -> Result<Vec<Candidate<'c>>> {
     let env: &'c CatalogEnv = st.ctx.env;
     let rt = scan.rt_index;
-    let infos = collect_infos(env, &scan.quals, rt, false);
+    let allowed = allowed(env, scan);
+    let infos = collect_infos(env, &allowed, rt, false);
     let mut simplified = Vec::with_capacity(wanted.keys.len());
     for k in &wanted.keys {
         simplified.push(simplify_expr(st, k.expr.clone())?);
@@ -1171,7 +1173,10 @@ pub(crate) fn candidates<'c>(
             continue;
         }
         let Some(usable) = index_usable(st, idx, table.oid, rt, &scan.quals)? else { continue };
-        let m = build_match(env, idx, &usable, &scan.quals, &infos, rt, false);
+        let mut m = build_match(env, idx, &usable, &allowed, &infos, rt, false);
+        if let Some(m) = &mut m {
+            m.remaining.extend(scan.quals.iter().filter(|q| !allowed.contains(q)).cloned());
+        }
         let fixed = m.as_ref().map_or(0, |m| m.bounds.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
         let ordering =
             |dir| index_ordering(env, idx.key_columns(), &usable.exprs, fixed, rt, dir, table, &wanted.keys, &simplified);
@@ -1306,6 +1311,11 @@ fn best_way<'c>(
     ways.best(wanted, size, groups, !options.enable_sort)
 }
 
+/// The conditions of `scan` that may be evaluated before its row security conditions.
+pub(crate) fn allowed(env: &CatalogEnv, scan: &LogicalScan) -> Vec<BoundExpr> {
+    scan.quals.iter().filter(|q| may_go_first(env, &scan.policies, q)).cloned().collect()
+}
+
 fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted, lookup: bool) -> Result<Option<PlanNode>> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
@@ -1349,7 +1359,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted, lookup: bo
         let node = VirtualScan {
             table: table.clone(),
             eq_filters: virtual_eq_filters(st.ctx.env, quals, rt),
-            filter: make_and(quals.clone()),
+            filter: crate::qual_order::filter(st, quals.clone()),
         };
         let mut n = st.new_node(NodeKind::VirtualScan(node), out);
         n.vars = vars;
@@ -1359,7 +1369,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted, lookup: bo
         return Ok(Some(n));
     }
 
-    let mut tids = tid::searches(quals, rt);
+    let mut tids = tid::searches(&allowed(st.ctx.env, scan), rt);
     if tids.iter().any(|t| t.tests.contains(&TidTest::Current)) {
         return tid_scan_node(st, scan, table, out, vars, base, tids.remove(0)).map(Some);
     }
@@ -1658,7 +1668,7 @@ mod tests {
                 is_virtual: false,
             },
             quals,
-            with_rowid: false, system: Vec::new(), reads: None,
+            with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
         }
     }
 

@@ -56,13 +56,13 @@ use crate::cost;
 use crate::explain;
 use crate::index;
 use crate::join;
-use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
+use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
 use crate::wanted::{Share, Wanted};
-use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
+use crate::{qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
@@ -206,7 +206,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n
     } else {
         let mut est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
-        est.total_cost += cost::projection_cost(&exprs, child_est.rows);
+        est.total_cost += cost::projection_cost(st, &exprs, child_est.rows);
         let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), outs);
         n.est = est;
         n
@@ -365,15 +365,14 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual {
                 st.note_relation(table.oid)?;
             }
-            let mut quals = scan.quals.clone();
-            drop_null_tests(st, scan, &mut quals);
-            let quals = subplan::process_sublinks_in(st, quals)?;
+            let (policies, quals) = scan_conditions(st, scan)?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
                 quals,
                 with_rowid: scan.with_rowid,
                 system: scan.system.clone(),
+                policies,
                 reads: scan.reads.clone(),
             };
             let never = is_const_false(&scan_with_quals.quals);
@@ -430,7 +429,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let kind = NodeKind::FunctionScan(FunctionScan {
                 funcs: items,
                 with_ordinality: *with_ordinality,
-                filter: simplify::make_and(quals),
+                filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "function", rows)
         }
@@ -441,19 +440,19 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::ValuesScan(ValuesScan { rows: cells, filter: simplify::make_and(quals) });
+            let kind = NodeKind::ValuesScan(ValuesScan { rows: cells, filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "values", est_rows)
         }
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
+            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
+            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::Transition { name, table } => {
@@ -462,13 +461,13 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let kind = NodeKind::TransitionScan(TransitionScan {
                 name: name.clone(),
                 table: table.clone(),
-                filter: simplify::make_and(quals),
+                filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::OneRow => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
-            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: simplify::make_and(quals) });
+            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "result", 1.0)
         }
     }
@@ -491,7 +490,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         .collect();
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
     let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
-    est.total_cost += cost::projection_cost(&child_exprs, child_est.rows);
+    est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
     let kind = NodeKind::Project(Box::new(ProjectNode { input: child, exprs: child_exprs }));
     let mut node = st.new_node(kind, lp.out.clone());
     // The projection's expressions are the child's (its own level's) terms.
@@ -514,7 +513,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
             Ok(e)
         })?;
     }
-    let predicate = match simplify::make_and(quals) {
+    let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(node),
     };
@@ -533,7 +532,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
     let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
-    let predicate = match simplify::make_and(quals) {
+    let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),
     };
@@ -557,6 +556,23 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 }
 
 /// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
+/// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
+pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
+    let mut quals = scan.quals.clone();
+    drop_null_tests(st, scan, &mut quals);
+    let mut policies = scan.policies.clone();
+    for p in &mut policies {
+        p.qual = subplan::process_sublinks(st, p.qual.clone())?;
+    }
+    let quals = subplan::process_sublinks_in(st, quals)?;
+    let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
+    all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
+    if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
+        return Ok((Vec::new(), vec![never.clone()]));
+    }
+    Ok((policies, all))
+}
+
 /// Decide the tests for NULL among the conditions of a table scan that ask about a column that cannot be NULL
 /// (PG `restriction_is_always_true`, `restriction_is_always_false`).
 pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut Vec<BoundExpr>) {

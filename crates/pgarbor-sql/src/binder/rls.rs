@@ -195,6 +195,20 @@ fn with_check_options(
     Ok(())
 }
 
+/// The WHERE clause of the wrapper [`wrap_select`] builds: an AND with one argument for each security level.
+fn by_level(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
+    let and = BoolExpr { op: BoolOp::And, args: quals };
+    (!and.args.is_empty()).then(|| BoundExpr::new(ExprKind::Bool(Box::new(and)), TypeId::BOOL))
+}
+
+/// The conditions of a [`wrap_select`] wrapper, one for each security level.
+pub fn security_levels(where_: BoundExpr) -> Vec<BoundExpr> {
+    match where_.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::And => b.args,
+        kind => vec![BoundExpr { kind, ..where_ }],
+    }
+}
+
 /// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that
 /// requires ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects,
 /// where each table with row security sits in the wrapper built by [`wrap_select`].
@@ -210,16 +224,9 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
             }
             let mut quals = Vec::new();
             security_quals(b, rel, RlsCmd::Update, &mut quals)?;
-            quals.extend(sel.where_.take());
+            quals.extend(sel.where_.take().map(security_levels).unwrap_or_default());
             sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
-            sel.where_ = match quals.len() {
-                0 => None,
-                1 => quals.pop(),
-                _ => Some(BoundExpr::new(
-                    ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })),
-                    TypeId::BOOL,
-                )),
-            };
+            sel.where_ = by_level(quals);
             return Ok(());
         }
     }
@@ -297,11 +304,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         target_list.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
         output.push(OutputColumn { name, ty, origin });
     }
-    let where_ = match quals.len() {
-        0 => None,
-        1 => quals.pop(),
-        _ => Some(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })), TypeId::BOOL)),
-    };
+    let where_ = by_level(quals);
     let has_sublinks = where_.as_ref().is_some_and(|w| w.contains_sublink());
     let sel = BoundSelect {
         range_table: vec![inner],

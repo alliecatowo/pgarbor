@@ -312,14 +312,15 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let n = a.group_exprs.len();
     let aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
     let wanted = st.wanted.take().unwrap_or_default();
-    let having = make_and(crate::subplan::process_sublinks_in(st, a.having.clone())?);
+    let having = crate::subplan::process_sublinks_in(st, a.having.clone())?;
+    let having = crate::qual_order::filter(st, having);
     let equal = Equal::in_rows_of(&a.input);
     // One of several keys that are always equal tells the groups apart.
     let keys = group_sort_keys(&equal.distinct(&a.group_exprs), &wanted.keys);
     if n > 0 && a.grouping_sets.is_none() {
         let grouping = Grouping {
             attnums: columns_of(&a.group_exprs),
-            transitions: transitions(a),
+            transitions: transitions(st, a),
             aggregates: !a.aggrefs.is_empty(),
             hashes: !a.group_exprs.iter().any(|g| matches!(g.ty.oid, oids::BIT | oids::VARBIT)),
             hash_disabled: !st.ctx.options.enable_hashagg,
@@ -330,7 +331,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping) });
     }
     let child = plan_logical(st, &a.input)?;
-    if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(a), having.as_ref())? {
+    if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {
         return Ok(node);
     }
 
@@ -412,13 +413,14 @@ fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> 
     let rows = child.est.rows;
     let groups = rel.groups(&columns_of(&a.group_exprs), rows);
     let size = SortSize { rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
-    Ok(scan_cost::sorts_to_group(input, size, groups, a.group_exprs.len(), transitions(a)))
+    Ok(scan_cost::sorts_to_group(input, size, groups, a.group_exprs.len(), transitions(st, a)))
 }
 
 /// Operators the aggregates evaluate per row.
-fn transitions(a: &LogicalAggregate) -> f64 {
+fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
+    let per_row = |e: &BoundExpr| crate::qual_order::per_row(st.ctx.env, &st.subplans, e);
     let of_call = |e: &BoundExpr| match &e.kind {
-        ExprKind::Aggref(agg) => 1.0 + agg.args.iter().map(scan_cost::operators).sum::<f64>(),
+        ExprKind::Aggref(agg) => 1.0 + agg.args.iter().map(per_row).sum::<f64>(),
         _ => 0.0,
     };
     a.aggrefs.iter().map(of_call).sum()
@@ -618,7 +620,7 @@ mod tests {
                 rt_index: 1,
                 source: ScanSource::Values { rows: Vec::new() },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(), reads: None,
+                with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             })),
             vars: vec![col(1), col(2), col(3)],
             out,

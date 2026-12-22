@@ -109,7 +109,10 @@ pub(crate) fn output_width(columns: &[crate::plan::OutCol]) -> u32 {
 pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
     if let ScanSource::Table { table, is_virtual: false } = &scan.source {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
-            return Ok(rel.rows(&scan.quals));
+            // `planner::plan_scan` has put the policies among the conditions already.
+            let policies = scan.policies.iter().map(|p| &p.qual).filter(|p| !scan.quals.contains(p));
+            let quals: Vec<BoundExpr> = policies.chain(&scan.quals).cloned().collect();
+            return Ok(rel.rows(&quals));
         }
     }
     let base = table_rows(st, scan)?;
@@ -388,8 +391,8 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
 }
 
 /// Cost of evaluating a target list over `rows` input rows (`cost_qual_eval` of the targets).
-pub(crate) fn projection_cost(exprs: &[BoundExpr], rows: f64) -> f64 {
-    rows * exprs.iter().map(crate::scan_cost::operators).sum::<f64>() * CPU_OPERATOR_COST
+pub(crate) fn projection_cost(st: &PlannerState, exprs: &[BoundExpr], rows: f64) -> f64 {
+    rows * exprs.iter().map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e)).sum::<f64>() * CPU_OPERATOR_COST
 }
 
 /// Cost estimate of common node shapes: returns `Estimate` with startup/total cost filled from the
@@ -522,7 +525,7 @@ mod tests {
             ncols: 1,
             col_types: vec![TypeId::INT4],
         };
-        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new(), reads: None }
+        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None }
     }
 
     #[test]

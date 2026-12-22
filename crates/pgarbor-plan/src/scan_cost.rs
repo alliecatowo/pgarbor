@@ -101,17 +101,6 @@ pub(crate) struct IndexSearch {
     correlation: f64,
 }
 
-/// Operator evaluations per row (`cost_qual_eval`).
-pub(crate) fn operators(e: &BoundExpr) -> f64 {
-    match &e.kind {
-        ExprKind::Op(o) => 1.0 + o.args.iter().map(operators).sum::<f64>(),
-        ExprKind::FuncCall(f) => 1.0 + f.args.iter().map(operators).sum::<f64>(),
-        ExprKind::Bool(b) => b.args.iter().map(operators).sum(),
-        ExprKind::ScalarArrayOp(s) => array_length(&s.right) * 0.5 + operators(&s.left),
-        _ => 0.0,
-    }
-}
-
 pub(crate) fn array_length(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Array(a) => a.elements.len() as f64,
@@ -120,17 +109,17 @@ pub(crate) fn array_length(e: &BoundExpr) -> f64 {
     }
 }
 
-fn row_cost<'q>(quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
-    CPU_TUPLE_COST + quals.into_iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST
+fn row_cost<'q>(rel: &RelEstimate, quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
+    CPU_TUPLE_COST + quals.into_iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST
 }
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
-    Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(quals) }
+    Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(rel, quals) }
 }
 
 /// `cost_tidscan` and `cost_tidrangescan`: a page per row looked up, or the pages of the range in order.
 pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) -> Cost {
-    let test = tid.conds.iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST;
+    let test = tid.conds.iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST;
     let (io, rows) = if tid.is_range() {
         let share = rel.conjunction(&tid.conds);
         let pages = (share * rel.pages).ceil().max(1.0);
@@ -140,7 +129,7 @@ pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) 
         let rows = tid.tests.iter().map(found).sum::<f64>();
         (rows * RANDOM_PAGE_COST, rows)
     };
-    Cost { startup: test, total: test + io + rows * (row_cost(quals) - test) }
+    Cost { startup: test, total: test + io + rows * (row_cost(rel, quals) - test) }
 }
 
 /// How many of the conditions of `m` bound the entries that are read, and how often the tree is descended (the boundary
@@ -326,7 +315,7 @@ pub(crate) fn index_scan<'q>(
         _ => 0.0,
     };
     let io = scattered + search.correlation * search.correlation * (clustered - scattered);
-    Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(filter) }
+    Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(rel, filter) }
 }
 
 /// `cost_bitmap_heap_scan`: the whole bitmap first, which costs `startup` and has the share `selectivity` of the rows,
@@ -340,5 +329,5 @@ pub(crate) fn bitmap_scan(rel: &RelEstimate, startup: f64, selectivity: f64, qua
     } else {
         RANDOM_PAGE_COST
     };
-    Cost { startup, total: startup + read * per_page + rows * row_cost(quals) }
+    Cost { startup, total: startup + read * per_page + rows * row_cost(rel, quals) }
 }

@@ -462,7 +462,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
 
 fn plan_nested_loop_no_keys(st: &mut PlannerState, j: &LogicalJoin, left: PlanNode, right: PlanNode, residual: Vec<BoundExpr>) -> Result<PlanNode> {
     let nother = residual.len();
-    let qual = simplify::make_and(residual);
+    let qual = crate::qual_order::filter(st, residual);
     let swapped = j.join_type == JoinType::Right;
     let (outer, inner, jt) = if swapped {
         (right, left, JoinType::Left)
@@ -510,7 +510,7 @@ fn plan_merge_join(
     let left = ensure_sorted(st, left, &lkeys)?;
     let right = ensure_sorted(st, right, &rkeys)?;
     let nother = residual.len();
-    let qual = simplify::make_and(residual);
+    let qual = crate::qual_order::filter(st, residual);
     let left_keys: Vec<MergeKey> = lkeys
         .iter()
         .map(|e| MergeKey { expr: e.clone(), descending: false, nulls_first: false })
@@ -563,7 +563,7 @@ fn plan_hash_join(
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
     let eq_ops: Vec<OpRef> = keys.iter().map(|k| k.op.clone()).collect();
     let nother = residual.len();
-    let qual = simplify::make_and(residual);
+    let qual = crate::qual_order::filter(st, residual);
     let (outer, inner, outer_keys, inner_keys) = if swap {
         (right, left, rkeys, lkeys)
     } else {
@@ -655,6 +655,7 @@ fn try_index_nested_loop(
         convs.push(mark_outer(p.clone())?);
     }
     let mut scan2: LogicalScan = scan.clone();
+    (scan2.policies, scan2.quals) = planner::scan_conditions(st, scan)?;
     for k in keys {
         let marked = mark_outer(k.left.clone())?;
         scan2.quals.push(op_conjunct(k.op.clone(), k.right.clone(), marked));
@@ -687,7 +688,7 @@ fn try_index_nested_loop(
     let mut qual_parts: Vec<BoundExpr> = keys.iter().map(key_conjunct).collect();
     qual_parts.extend(residual.iter().cloned());
     let nother = residual.len();
-    let qual = simplify::make_and(qual_parts);
+    let qual = crate::qual_order::filter(st, qual_parts);
     // Keep the trailing slots `planner` gives a plain scan. A MERGE target can be the inner side.
     if scan.with_rowid {
         let (var, col) = crate::planner::rowid_slot(scan.rt_index);
@@ -738,7 +739,7 @@ fn try_bitmap_nested_loop(st: &mut PlannerState, j: &LogicalJoin, residual: &[Bo
             Ok(BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: index as u32 }), ty))
         })?;
         let jt = if j.join_type == JoinType::Right { JoinType::Left } else { j.join_type };
-        let qual = simplify::make_and(lookup.rest);
+        let qual = crate::qual_order::filter(st, lookup.rest);
         let node = build_nested_loop(st, jt, outer, inner, qual, params, 0, residual.len())?;
         return finish_join(st, j, node, swapped).map(Some);
     }
@@ -817,7 +818,7 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
         .collect();
     let nother = j.quals.len();
-    let qual = simplify::make_and(j.quals.clone());
+    let qual = crate::qual_order::filter(st, j.quals.clone());
     let inner = if param_exprs.is_empty() { maybe_materialize(st, right)? } else { right };
     let node = build_nested_loop(st, j.join_type, left, inner, qual, param_exprs, 0, nother)?;
     Ok(node)
@@ -1080,7 +1081,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(), reads: None,
+                with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             })),
             vars: Vec::new(),
             out: Vec::new(),
@@ -1106,7 +1107,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Table { table, is_virtual: false },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(), reads: None,
+                with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
             out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),

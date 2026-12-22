@@ -474,7 +474,11 @@ fn conditions(plan: &LogicalPlan, level: u32, out: &mut Vec<BoundExpr>) {
     }
     let mut add = |quals: &[BoundExpr]| out.extend(quals.iter().flat_map(|q| split_conjuncts(q.clone())));
     match &plan.node {
-        LogicalNode::Scan(s) => add(&s.quals),
+        LogicalNode::Scan(s) => {
+            let policies: Vec<BoundExpr> = s.policies.iter().map(|p| p.qual.clone()).collect();
+            add(&policies);
+            add(&s.quals);
+        }
         LogicalNode::Filter(f) => {
             add(&f.quals);
             conditions(&f.input, level, out);

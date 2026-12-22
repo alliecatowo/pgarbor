@@ -148,6 +148,11 @@ impl<'a> RelEstimate<'a> {
         clamp_rows((distinct * (1.0 - missed)).ceil()).min(rows.max(1.0))
     }
 
+    /// Cost of evaluating `e` for a row, in operators.
+    pub fn per_row(&self, e: &BoundExpr) -> f64 {
+        crate::qual_order::per_row(self.env, &[], e)
+    }
+
     /// Bytes of a row of the columns `attnums`, `None` for all of them.
     pub fn width(&self, attnums: Option<&[i16]>) -> f64 {
         let Some(rel) = self.env.snapshot().relation(self.table) else { return 0.0 };

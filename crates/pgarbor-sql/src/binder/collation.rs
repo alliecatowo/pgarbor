@@ -576,6 +576,7 @@ impl Assign<'_, '_> {
                 a.set_ranges(&mut u.range_table)?;
                 u.from.iter_mut().try_for_each(|item| a.from_item(item))?;
                 a.apart(u.assignments.iter_mut().map(|x| &mut x.value))?;
+                a.apart(&mut u.policies)?;
                 a.apart(&mut u.where_)?;
                 a.targets(&mut u.returning).map(drop)
             }),
@@ -583,6 +584,7 @@ impl Assign<'_, '_> {
                 a.set_ctes(&mut d.ctes)?;
                 a.set_ranges(&mut d.range_table)?;
                 d.using.iter_mut().try_for_each(|item| a.from_item(item))?;
+                a.apart(&mut d.policies)?;
                 a.apart(&mut d.where_)?;
                 a.targets(&mut d.returning).map(drop)
             }),
