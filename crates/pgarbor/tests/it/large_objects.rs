@@ -64,3 +64,28 @@ fn read_only_descriptors_ignore_later_commits_by_other_sessions() {
     assert_eq!(text(&mut s, "SELECT encode(loread(0, 10), 'escape')"), "old");
     execute(&mut s, "COMMIT");
 }
+
+#[test]
+fn a_rolled_back_exception_block_closes_its_descriptors() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SELECT lo_from_bytea(7003, 'abc'::bytea)");
+    let outcome = format!(
+        "{:?}",
+        s.simple_query(
+            "DO $$DECLARE fd int; BEGIN
+                BEGIN fd := lo_open(7003, 262144); RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN NULL; END;
+                PERFORM loread(fd, 3);
+            END$$"
+        )
+    );
+    assert!(outcome.contains("invalid large-object descriptor: 0"), "{outcome}");
+    // A block that completes hands its descriptors to the enclosing level.
+    execute(
+        &mut s,
+        "DO $$DECLARE fd int; BEGIN
+            BEGIN fd := lo_open(7003, 262144); EXCEPTION WHEN OTHERS THEN NULL; END;
+            PERFORM loread(fd, 3);
+        END$$",
+    );
+}

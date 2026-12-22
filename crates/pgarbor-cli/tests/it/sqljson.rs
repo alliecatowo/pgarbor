@@ -36,3 +36,13 @@ fn is_json_check_constraint_is_enforced() {
     sqlstate(c.sql("main", "INSERT INTO t VALUES ('{\"a\": 1, \"a\": 2}')"), "23514");
     sqlstate(c.sql("main", "INSERT INTO t VALUES ('[1]')"), "23514");
 }
+
+#[test]
+fn empty_array_fallback_becomes_a_sql_array() {
+    let c = Cli::new();
+    c.init();
+    assert_eq!(
+        c.rows("main", "SELECT JSON_QUERY(jsonb '{}', '$.missing' RETURNING int[] EMPTY ARRAY ON EMPTY)::text"),
+        json!([["{}"]])
+    );
+}

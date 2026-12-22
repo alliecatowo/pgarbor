@@ -429,16 +429,16 @@ impl PlanStream {
         Ok(out)
     }
 
-    /// Run the data-modifying CTEs, then the whole plan. Their row events share one queue: the
-    /// stream's, which `fetch` has installed.
+    /// Run the whole plan, which runs a data-modifying CTE when it first reads it, then the CTEs it
+    /// never read. Their row events share one queue: the stream's, which `fetch` has installed.
     fn run_to_completion(&mut self, cx: &mut ExecContext) -> Result<()> {
         let mut ex = Executor::new(&mut self.rt, cx);
-        crate::node_cte::run_modify_ctes(&mut ex)?;
         let mut rows = Vec::new();
         while let Some(row) = self.root.next(&mut ex)? {
             rows.push(row);
         }
         let affected = self.root.affected_rows();
+        crate::node_cte::run_modify_ctes(&mut ex)?;
         self.root = Box::new(Completed { rows: rows.into_iter(), affected });
         self.ran = true;
         Ok(())

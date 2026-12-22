@@ -190,3 +190,18 @@ fn after_triggers_of_a_cte_fire_once() {
     s.sync().unwrap();
     assert_eq!(logged(&mut s), [0, 0, 4, 5]);
 }
+
+#[test]
+fn unread_modifying_ctes_run_after_the_statement_last_first() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE log(n serial, v text); CREATE TABLE k(v int PRIMARY KEY, c int CHECK (c > 0))");
+    // The outer statement's error is the one reported.
+    assert_eq!(code(&mut s, "WITH a AS (INSERT INTO k VALUES (1, 0)) INSERT INTO c VALUES (1 / 0, 1)"), "22012");
+    execute(
+        &mut s,
+        "WITH a AS (INSERT INTO log(v) VALUES ('a')), b AS (INSERT INTO log(v) VALUES ('b'))
+         INSERT INTO log(v) VALUES ('main')",
+    );
+    let order = rows(&mut s, "SELECT string_agg(v, ',' ORDER BY n) FROM log");
+    assert_eq!(order, vec![vec![Datum::Text("main,b,a".to_string())]]);
+}
