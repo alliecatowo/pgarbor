@@ -89,3 +89,21 @@ fn routine_placeholder_setting_requires_single_value() {
     let e=s.simple_query("CREATE FUNCTION f() RETURNS int LANGUAGE sql SET myapp.mode TO 'a','b' AS 'SELECT 1'").unwrap_err();
     assert_eq!(e.sqlstate.code(), "42601");
 }
+
+#[test]
+fn routine_bodies_defer_named_arbiter_checks_until_execution() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int, CONSTRAINT uq UNIQUE(a) DEFERRABLE)");
+    execute(&mut s,"CREATE PROCEDURE p() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT uq DO NOTHING'");
+    execute(&mut s,"CREATE PROCEDURE q() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES(2) ON CONFLICT ON CONSTRAINT uq DO NOTHING; END");
+    for call in ["CALL p()","CALL q()"] {
+        assert_eq!(s.simple_query(call).unwrap_err().sqlstate.code(), "55000");
+    }
+    execute(&mut s,"DROP PROCEDURE q()");
+    execute(&mut s,"ALTER TABLE t DROP CONSTRAINT uq, ADD CONSTRAINT uq UNIQUE(a)");
+    execute(&mut s,"CALL p()");
+    assert_eq!(rows(&mut s,"SELECT a FROM t"),vec![vec![Datum::Int4(1)]]);
+    let missing="CREATE PROCEDURE r() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT nope DO NOTHING'";
+    assert_eq!(s.simple_query(missing).unwrap_err().sqlstate.code(), "42704");
+}

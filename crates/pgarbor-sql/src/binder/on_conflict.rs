@@ -225,6 +225,12 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
             "constraint in ON CONFLICT clause has no associated index",
         ));
     }
+    let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
+    if super::plhook::defer_arbiter_inference(b.src) {
+        // PG looks only the name up at parse analysis; `infer_arbiter_indexes` and the executor
+        // check the index itself.
+        return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
     let idx = match snap.index(constraint.index) {
         Some(i) if i.valid => i,
         _ => return Err(no_arbiter_error()),
@@ -236,7 +242,6 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         ));
     }
     check_arbiters_immediate(&[idx], target)?;
-    let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
     Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
 }
 
