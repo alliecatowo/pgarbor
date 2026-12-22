@@ -569,7 +569,9 @@ fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Resul
             if if_exists {
                 return Ok(Resolved::Skip(notice(format!("database \"{}\" does not exist, skipping", q.name))));
             }
-            Err(at(errors::database_does_not_exist(&q.name), q.pos))
+            // PG only warns for a missing database: the COMMENT itself succeeds without effect.
+            let warning = errors::database_does_not_exist(&q.name).with_severity(Severity::Warning);
+            Ok(Resolved::Skip(warning))
         }
     }
 }
