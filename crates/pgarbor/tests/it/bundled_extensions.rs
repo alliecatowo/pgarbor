@@ -396,3 +396,15 @@ fn extension_scripts_create_in_pg_catalog() {
         &[],
     );
 }
+
+#[test]
+fn no_extension_update_path_leads_backwards() {
+    check(
+        &["CREATE EXTENSION pg_trgm"],
+        &[],
+        &[(
+            "ALTER EXTENSION pg_trgm UPDATE TO '1.3'",
+            r#"22023 extension "pg_trgm" has no update path from version "1.6" to version "1.3""#,
+        )],
+    );
+}

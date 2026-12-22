@@ -928,7 +928,12 @@ impl<'a> CatalogTxn<'a> {
             self.notice(PgError::notice(format!("version \"{cur_version}\" of extension \"{name}\" is already installed")));
             return Ok(());
         }
-        if contrib::control(name).is_some_and(|c| c.versions.contains(&target.as_str()) && c.versions.contains(&cur_version.as_str())) {
+        // The bundled update scripts only lead forward, through `versions` in order.
+        let upgrade = contrib::control(name).is_some_and(|c| {
+            let position = |v: &str| c.versions.iter().position(|known| *known == v);
+            matches!((position(&cur_version), position(&target)), (Some(from), Some(to)) if from < to)
+        });
+        if upgrade {
             return Err(PgError::unimplemented(
                 "CAT-EXT-05",
                 format!("updating extension \"{name}\" from version \"{cur_version}\" to version \"{target}\""),
