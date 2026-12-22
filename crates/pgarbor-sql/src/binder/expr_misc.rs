@@ -278,12 +278,16 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     };
     let root_pos = b.pos(&**root);
     let mut rest: &[AccessExpr] = access_chain.as_slice();
-    // `(t).col` is read as the column reference `t.col` (PG's grammar gives a bare identifier in
-    // parentheses followed by `.field` the same column-reference path), so `col` keeps its origin.
+    // `(t).col` where `t` is not a column is a field of the whole row of `t`, which PG turns into the
+    // plain column `t.col`, so `col` keeps its origin. A column named `t` wins (PG `transformColumnRef`).
     let ident_root = match &**root {
         Expr::Identifier(id) => Some((id, root_pos)),
         Expr::Nested(inner) => match (&**inner, rest.first()) {
-            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => Some((id, b.pos(&**inner))),
+            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => {
+                let pos = b.pos(&**inner);
+                let name = b.ident(id);
+                (!super::scope::names_column(b, &name, pos)?).then_some((id, pos))
+            }
             _ => None,
         },
         _ => None,

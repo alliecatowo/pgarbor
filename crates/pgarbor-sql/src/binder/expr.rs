@@ -723,7 +723,7 @@ mod tests {
         let generated = clause_system_column_error(ExprCtx::generated(), Some("xmin"), unsupported(), Some(54));
         assert!(generated.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
         assert_eq!(generated.message, "cannot use system column \"xmin\" in column generation expression");
-        assert_eq!(generated.position, None);
+        assert_eq!(generated.position, Some(54));
         let select = clause_system_column_error(ExprCtx::where_(), Some("xmin"), unsupported(), Some(8));
         assert!(select.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
         assert_eq!(select.message, "system column \"xmin\" is not supported by PGArbor yet");

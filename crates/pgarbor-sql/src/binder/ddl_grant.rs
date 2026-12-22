@@ -997,9 +997,27 @@ mod tests {
         Ok(())
     }
 
+    /// [`error_of`] for statements only PGArbor's own front end parses.
+    fn extra_error_of(env: &CatalogEnv, sql: &str) -> PgError {
+        let run = || -> Result<()> {
+            let raw = crate::parser::parse_one(sql)?;
+            let ctx = BindContext {
+                env,
+                session: BindSession { database: "postgres".to_string() },
+                io_config: IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+            };
+            crate::binder::dispatch::bind_statement(&raw, &ctx)?;
+            Ok(())
+        };
+        run().err().unwrap_or_else(|| PgError::internal("expected an error"))
+    }
+
     #[test]
     fn alter_default_privileges_validation_errors_match_pg() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
+        let error_of = extra_error_of;
         let e = error_of(&env, "alter default privileges grant fooo on tables to postgres");
         assert_eq!(e.sqlstate.code(), "42601");
         assert_eq!(e.message, "unrecognized privilege type \"fooo\"");
@@ -1017,7 +1035,7 @@ mod tests {
     #[test]
     fn alter_default_privileges_valid_statement_is_unsupported() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let e = error_of(&env, "alter default privileges grant select on tables to postgres");
+        let e = extra_error_of(&env, "alter default privileges grant select on tables to postgres");
         assert_eq!(e.sqlstate.code(), "0A000");
         Ok(())
     }

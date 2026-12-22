@@ -582,13 +582,13 @@ mod tests {
         let e = parse("COPY t TO STDOUT (FORMAT csv, QUOTE 'ab')").expect_err("quote");
         assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("0A000", "COPY quote must be a single one-byte character", None));
         let e = parse("COPY t FROM STDIN (ON_ERROR nope)").expect_err("on_error");
-        assert_eq!((e.sqlstate.code(), e.position), ("22023", Some(21)));
+        assert_eq!((e.sqlstate.code(), e.position), ("22023", Some(20)));
         let e = parse("COPY t FROM STDIN (REJECT_LIMIT 5)").expect_err("reject_limit");
         assert_eq!(e.sqlstate.code(), "22023");
         let e = parse("COPY t FROM STDIN (FORMAT binary, ON_ERROR ignore)").expect_err("binary");
         assert_eq!(e.sqlstate.code(), "42601");
         let e = parse("COPY t FROM STDIN WHERE id IN (SELECT 1)").expect_err("subquery");
-        assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(29)));
+        assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(28)));
         let e = parse("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE *, FORCE_QUOTE *)").expect_err("dup");
         assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("42601", "conflicting or redundant options", Some(46)));
         let e = parse("COPY t FROM STDIN (ON_ERROR ignore)").expect_err("supported-later");

@@ -149,26 +149,24 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
 /// PG `RoleSpec` of `DROP ROLE`: `public` (any quoting) and unquoted `CURRENT_USER` / `SESSION_USER` /
 /// `CURRENT_ROLE` are special specifiers, not role names (`DropRole`: 22023, even with IF EXISTS).
 /// Names are checked left to right, as PG does: an earlier missing role (without IF EXISTS) wins.
+/// Lists without a specifier are left to execution, which checks permissions before existence.
 fn role_special_specifiers(b: &mut Binder, names: &[ObjectName], if_exists: bool) -> Result<()> {
-    for name in names {
-        if let [ObjectNamePart::Identifier(id)] = name.0.as_slice() {
-            let special = if id.value == "public" {
-                true
-            } else if id.quote_style.is_none() {
-                matches!(id.value.to_ascii_lowercase().as_str(), "current_user" | "session_user" | "current_role")
-            } else {
-                false
-            };
-            if special {
-                return Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"));
-            }
+    let is_special = |name: &ObjectName| match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => {
+            id.value == "public"
+                || (id.quote_style.is_none()
+                    && matches!(id.value.to_ascii_lowercase().as_str(), "current_user" | "session_user" | "current_role"))
         }
-        let q = plain_name(b, name)?;
-        if !if_exists {
+        _ => false,
+    };
+    let Some(first) = names.iter().position(is_special) else { return Ok(()) };
+    if !if_exists {
+        for name in names.iter().take(first) {
+            let q = plain_name(b, name)?;
             b.env.role_oid(&q.name)?;
         }
     }
-    Ok(())
+    Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"))
 }
 
 /// Argument type OIDs of a routine's written argument list. OUT arguments are not part of the
