@@ -373,7 +373,9 @@ pub fn name_components(s: &str) -> Vec<String> {
             } else {
                 cur.push(c);
             }
-        } else if c == '"' {
+        } else if c == '"' && !part_quoted && cur.trim().is_empty() {
+            // Only a quote that opens a component quotes it; inside one it is an ordinary character.
+            cur.clear();
             in_quotes = true;
             part_quoted = true;
         } else if c == '.' {
