@@ -803,3 +803,32 @@ impl Session {
         })
     }
 }
+
+#[cfg(test)]
+mod sql_cursor_rows_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_rows_report_flags_and_statement_in_name_order() {
+        let mut store = PortalStore::default();
+        for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
+            store.cursors.insert(name.to_string(), SqlCursor {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                position: 0,
+                scroll,
+                hold,
+                depth: Some(0),
+                statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
+                creation_ms: 946_684_800_000,
+            });
+        }
+        let rows = store.cursor_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(rows[0].is_scrollable && !rows[0].is_holdable && !rows[0].is_binary);
+        assert!(rows[1].is_holdable && !rows[1].is_scrollable);
+        assert_eq!(rows[0].statement, "DECLARE a CURSOR FOR SELECT 1");
+        assert_eq!(rows[0].creation_time, 0);
+    }
+}
