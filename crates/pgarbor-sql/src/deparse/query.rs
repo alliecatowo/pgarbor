@@ -595,27 +595,6 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
-    /// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
-    /// the column definition list written after it.
-    fn needs_coldefs(&self, e: &BoundExpr) -> bool {
-        let ExprKind::FuncCall(fc) = &e.kind else { return false };
-        // The branch table functions take their columns from that branch's table and accept no list.
-        if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
-            return false;
-        }
-        let outs = if fc.func < 16384 {
-            builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
-        } else {
-            self.env.snapshot().function(fc.func).map_or(0, |f| {
-                f.args
-                    .iter()
-                    .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
-                    .count()
-            })
-        };
-        outs == 0
-    }
-
     /// `(name type, ..)`.
     fn push_coldefs(&mut self, columns: &[RangeColumn]) -> Result<()> {
         let mut parts = Vec::with_capacity(columns.len());
@@ -1114,7 +1093,7 @@ impl<'e> Printer<'e> {
                 if funcs.is_empty() {
                     return Err(PgError::internal("function FROM item without a function"));
                 }
-                let coldefs: Vec<bool> = funcs.iter().map(|f| self.needs_coldefs(&f.expr)).collect();
+                let coldefs: Vec<bool> = funcs.iter().map(|f| needs_coldefs(self.env, &f.expr)).collect();
                 // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
                 let wrap_single = *with_ordinality && coldefs.contains(&true);
                 if funcs.len() == 1 && !wrap_single {
@@ -1936,6 +1915,27 @@ fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut
     }
 }
 
+/// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
+/// the column definition list written after it.
+fn needs_coldefs(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr) -> bool {
+    let ExprKind::FuncCall(fc) = &e.kind else { return false };
+    // The branch table functions take their columns from that branch's table and accept no list.
+    if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
+        return false;
+    }
+    let outs = if fc.func < 16384 {
+        builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
+    } else {
+        env.snapshot().function(fc.func).map_or(0, |f| {
+            f.args
+                .iter()
+                .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
+                .count()
+        })
+    };
+    outs == 0
+}
+
 fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
     match &entry.kind {
         RangeKind::Relation { oid, sample, .. } => {
@@ -1955,7 +1955,14 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             None => collect_query(query, stack, d),
         },
-        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
+        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| {
+            // The stored text names the types of a column definition list, whether or not anything
+            // reads those columns.
+            if needs_coldefs(d.env, &f.expr) {
+                f.columns.iter().for_each(|c| d.add_type(c.ty.oid));
+            }
+            collect_expr(&f.expr, stack, d)
+        }),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
         RangeKind::Transition { table, .. } if !d.stored => {

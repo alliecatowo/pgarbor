@@ -215,3 +215,25 @@ fn search_and_cycle_columns_are_not_distinct_keys_of_the_recursive_term() {
         }
     }
 }
+
+#[test]
+fn a_view_depends_on_the_types_of_its_column_definitions() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for (n, from) in [
+        "json_to_record('{}') AS r(x d0)",
+        "ROWS FROM (json_to_record('{}') AS (x d1[]), generate_series(1, 2)) r",
+        "JSON_TABLE('{}'::jsonb, '$' COLUMNS (x d2)) r",
+    ]
+    .iter()
+    .enumerate()
+    {
+        execute(&mut s, &format!("CREATE DOMAIN d{n} AS text"));
+        execute(&mut s, &format!("CREATE VIEW v{n} AS SELECT 1 AS one FROM {from}"));
+        let error = s.simple_query(&format!("DROP DOMAIN d{n}")).expect_err(from);
+        assert_eq!(error.sqlstate.code(), "2BP01", "{from}");
+        execute(&mut s, &format!("DROP DOMAIN d{n} CASCADE"));
+        let error = s.simple_query(&format!("SELECT * FROM v{n}")).expect_err(from);
+        assert_eq!(error.sqlstate.code(), "42P01", "{from}");
+    }
+}
