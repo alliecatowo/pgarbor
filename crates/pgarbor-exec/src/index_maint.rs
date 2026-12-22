@@ -57,6 +57,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
 use crate::index_method;
@@ -373,17 +374,22 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     }
 }
 
-/// Populate a NEW index from the table's rows (module docs, "Building"). Returns the number of
-/// entries written. The build runs under `pg_catalog, pg_temp` (PG `RestrictSearchPath` in
-/// `DefineIndex` and `reindex_index`), so expression index functions see that search_path.
-pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
-    let owner = ex.cx.se.env.current_user();
+/// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
+/// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
+pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
     let rt = &mut *ex.rt;
     let cx = &mut *ex.cx;
-    crate::ctas::with_restricted_search_path(cx, owner, false, |cx| build_index_in(&mut Executor::new(rt, cx), td, idx))
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut ex = Executor::new(rt, cx);
+        let entries = build_index_in(&mut ex, td, idx)?;
+        let key_size = if entries == 0 { 0 } else { sizes::key_size(&mut ex, td, idx)? };
+        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
+    })
 }
 
-/// The index build itself, with the search_path already restricted by [].
+/// The index build itself, already running as the owner (see [`build_index`]).
 fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
     if !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;

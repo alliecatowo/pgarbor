@@ -286,6 +286,10 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
             other => run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
     }
+    // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
+    if !concurrently {
+        crate::analyze::sizes::record_refresh(cx, view)?;
+    }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }
 

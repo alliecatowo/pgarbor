@@ -413,6 +413,12 @@ fn delete_row_summaries(ex: &mut Executor, idx: &IndexDesc, range: u64) -> Resul
     }
 }
 
+/// Ranges of a heap of `heap_pages` pages; an empty heap still has its first one.
+pub(crate) fn range_count(idx: &IndexDesc, heap_pages: u32) -> u32 {
+    let per_range = int_option(&idx.options, "pages_per_range", DEFAULT_PAGES_PER_RANGE);
+    heap_pages.div_ceil(u32::try_from(per_range).unwrap_or(1).max(1)).max(1)
+}
+
 /// Create the index data: range sizes, then a summary for every range that has rows, or for the first
 /// range of an empty table.
 pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {

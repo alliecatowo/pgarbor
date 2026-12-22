@@ -211,9 +211,8 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
 
 /// Run `f` with search_path `pg_catalog, pg_temp` (PG `RestrictSearchPath`), as PG does for
 /// maintenance operations and index builds. `security_restricted` also marks the statement as a
-/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view and
-/// table-population maintenance; index builds only restrict the path). Stored expression text keeps
-/// binding with the caller's env (`SessionEnv::stored_env`).
+/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view
+/// maintenance, index builds, VACUUM and ANALYZE). Stored expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
 pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
