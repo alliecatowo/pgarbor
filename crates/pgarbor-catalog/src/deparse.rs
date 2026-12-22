@@ -75,6 +75,8 @@
 //!   `"t" is not a view` 42809 for tables: return `Err(errors::not_a(name, "view"))`).
 use crate::builtin::SYSTEM_RELS;
 use crate::system_objects;
+use crate::builtin::proc_support;
+use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, BuiltinProc};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -1033,16 +1035,72 @@ fn split_guc_list(s: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `pg_get_functiondef` of a built-in routine. The SQL-language ones are implemented natively and
+/// have no body to print.
+fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
+    let kind = p.kind.as_char();
+    if kind == 'a' {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
+    }
+    if p.lang == builtin::LANG_SQL {
+        return Err(PgError::unimplemented("SQL-34", "pg_get_functiondef of a built-in SQL function"));
+    }
+    let pv = proc_view(env, p.oid).ok_or_else(|| errors::cache_lookup_failed("function", p.oid))?;
+    let mut buf = String::from("CREATE OR REPLACE FUNCTION ");
+    buf.push_str(&quote_qualified(&namespace_name(env, p.namespace)?, p.name)?);
+    buf.push('(');
+    print_function_arguments(env, &pv, false, true, &mut buf)?;
+    buf.push_str(")\n RETURNS ");
+    buf.push_str(&print_function_rettype(env, &pv)?);
+    let lang = env.snapshot().language(p.lang).ok_or_else(|| errors::cache_lookup_failed("language", p.lang))?;
+    buf.push_str("\n LANGUAGE ");
+    buf.push_str(&quote_identifier(&lang.name)?);
+    buf.push('\n');
+    let oldlen = buf.len();
+    if kind == 'w' {
+        buf.push_str(" WINDOW");
+    }
+    match p.volatility.as_char() {
+        'i' => buf.push_str(" IMMUTABLE"),
+        's' => buf.push_str(" STABLE"),
+        _ => {}
+    }
+    // As `pg_proc` reports every built-in routine.
+    buf.push_str(" PARALLEL SAFE");
+    if p.strict {
+        buf.push_str(" STRICT");
+    }
+    if builtin_leakproof(p.oid) {
+        buf.push_str(" LEAKPROOF");
+    }
+    let cost = builtin_cost(p.oid);
+    if cost != 1.0 {
+        buf.push_str(" COST ");
+        buf.push_str(&fmt_g(f64::from(cost)));
+    }
+    let support = proc_support::builtin(p.oid);
+    if support != 0 {
+        buf.push_str(" SUPPORT ");
+        buf.push_str(&function_name(env, support)?);
+    }
+    if buf.len() != oldlen {
+        buf.push('\n');
+    }
+    buf.push_str("AS ");
+    if builtin::PLPGSQL_HANDLERS.contains(&p.oid) {
+        buf.push_str("'$libdir/plpgsql', ");
+    }
+    buf.push_str(&format!("$function${}$function$\n", p.prosrc));
+    Ok(buf)
+}
+
 /// `pg_get_functiondef` (user functions; builtin -> 42809 `"x" is an aggregate function`-style
 /// errors are `internal`: builtin functions have no source: `Err(errors::cache_lookup_failed)`).
 // CONTRACT
 pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(f) = snap.function(func) else {
-        if builtin_proc(func).is_some() {
-            return Err(errors::cache_lookup_failed("function", func));
-        }
-        return Ok(None);
+        return builtin_proc(func).map(|p| builtin_functiondef(env, p)).transpose();
     };
     if f.kind == FuncKind::Aggregate {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));

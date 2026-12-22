@@ -441,6 +441,10 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
+    // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
+    if matches!(r.oid, 12053 | 12058 | 12063) {
+        c.reloptions = d::text_array(&["security_barrier=true".to_string()]);
+    }
     if r.kind == b'r' {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;
