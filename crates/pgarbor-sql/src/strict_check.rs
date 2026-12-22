@@ -599,6 +599,15 @@ mod tests {
     }
 
     #[test]
+    fn parameter_junk_and_string_after_operand_are_syntax_errors() {
+        assert_eq!(reject("PREPARE p1 AS SELECT $1a"), ("trailing junk after parameter at or near \"$1a\"".into(), Some(22)));
+        assert_eq!(reject("SELECT 'a' 'b'"), ("syntax error at or near \"'b'\"".into(), Some(12)));
+        assert_eq!(reject("SELECT 1 'x'"), ("syntax error at or near \"'x'\"".into(), Some(10)));
+        // `DO LANGUAGE 'plpgsql' 'body'` is valid (dostmt_opt_list), so the check must not fire there.
+        assert!(parse("DO LANGUAGE 'plpgsql' 'BEGIN END'").is_ok());
+    }
+
+    #[test]
     fn numeric_literal_trailing_junk_is_syntax_error() {
         assert_eq!(reject("SELECT 123abc"), ("trailing junk after numeric literal at or near \"123abc\"".into(), Some(8)));
         assert_eq!(reject("SELECT 1b"), ("trailing junk after numeric literal at or near \"1b\"".into(), Some(8)));
