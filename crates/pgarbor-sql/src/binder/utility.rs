@@ -1106,29 +1106,42 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
     let mut targets: Vec<Oid> = Vec::new();
     match table {
         Some(name) => {
-            let (rel, pos) = resolve_relation(b, name)?;
+            // cluster.c raises these errors itself, so none of them carries a statement position.
+            let qn = b.qual(name)?;
+            check_database(b, &qn)?;
+            let env: &CatalogEnv = b.env;
+            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
             if !is_table_like(rel.kind) {
-                let err = PgError::new(
+                return Err(PgError::new(
                     SqlState::WRONG_OBJECT_TYPE,
                     format!("\"{}\" is not a table or materialized view", rel.name),
-                );
-                return Err(diag::with_position(err, pos));
+                ));
             }
-            let env: &CatalogEnv = b.env;
             targets.push(rel.oid);
             match index {
                 Some(idx) => {
-                    // Looked up on the search path; the index must index this table (cluster.c).
+                    // The index name is looked up in the table's namespace, not the search path
+                    // (`get_relname_relid(indexname, RelationGetNamespace(rel))`).
                     let idx_name = b.ident(idx);
-                    match env.lookup_class(None, &idx_name)? {
-                        Some(ClassRef::Index(oid))
-                            if env.snapshot().index(oid).is_some_and(|i| i.table == rel.oid) =>
-                        {
+                    match env.lookup_class_in_namespace(rel.namespace, &idx_name) {
+                        Some(ClassRef::Index(oid)) => {
+                            if !env.snapshot().index(oid).is_some_and(|i| i.table == rel.oid) {
+                                return Err(PgError::new(
+                                    SqlState::WRONG_OBJECT_TYPE,
+                                    format!("\"{idx_name}\" is not an index for table \"{}\"", rel.name),
+                                ));
+                            }
                             // `targets[1]` is the index that becomes indisclustered (exec records it).
                             targets.push(oid);
                         }
                         Some(ClassRef::SystemIndex(_)) => {}
-                        _ => {
+                        Some(_) => {
+                            return Err(PgError::new(
+                                SqlState::WRONG_OBJECT_TYPE,
+                                format!("\"{idx_name}\" is not an index"),
+                            ));
+                        }
+                        None => {
                             return Err(PgError::new(
                                 SqlState::UNDEFINED_OBJECT,
                                 format!("index \"{idx_name}\" for table \"{}\" does not exist", rel.name),
