@@ -96,6 +96,8 @@ pub struct Interp {
     pub atomic: bool,
     /// Bound statements of the function, looked up on first use.
     pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
+    /// The query that runs next is a cursor's: note its row positions for `WHERE CURRENT OF`.
+    pub opening_cursor: bool,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.
     pub retval_fields: Option<Vec<(String, TypeId)>>,
@@ -157,6 +159,7 @@ impl Interp {
             is_inline: false,
             atomic: true,
             statements: std::cell::OnceCell::new(),
+            opening_cursor: false,
             retval: None,
             retval_fields: None,
             returned: false,

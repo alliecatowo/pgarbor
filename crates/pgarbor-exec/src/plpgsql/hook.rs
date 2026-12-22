@@ -223,6 +223,14 @@ impl Interp {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
+    /// Ask the execution that follows for its row positions when it is a cursor's query.
+    fn note_positions(&mut self, cx: &mut ExecContext) {
+        if std::mem::take(&mut self.opening_cursor) {
+            cx.stmt.positions.clear();
+            cx.stmt.for_cursor = true;
+        }
+    }
+
     /// Bind one statement of the body, or reuse its earlier binding while that still holds: PG keeps
     /// the analyzed statement for the session (`plancache.c`), so a constant such as `'now'` keeps
     /// the value of the first execution. Only queries and data changes are kept.
@@ -304,7 +312,10 @@ impl Interp {
             values.push(v.clone());
         }
         let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
-        let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values).map_err(|e| decorate(e, false || !simple))?;
+        self.note_positions(cx);
+        let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
+        cx.stmt.for_cursor = false;
+        let r = r.map_err(|e| decorate(e, false || !simple))?;
         Ok((r, simple))
     }
 
@@ -503,6 +514,7 @@ impl Interp {
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+            self.note_positions(cx);
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
         })();
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));

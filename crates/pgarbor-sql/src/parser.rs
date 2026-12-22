@@ -5282,22 +5282,83 @@ fn reject_using_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     Ok(())
 }
 
-/// `WHERE CURRENT OF cursor` (UPDATE or DELETE positioned on a cursor) is PostgreSQL grammar that
-/// sqlparser 0.63 does not read and PGArbor does not execute yet (lease SQL-28), so it fails here
-/// with its own 0A000 instead of a syntax error.
-fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
+/// Function name standing for `CURRENT OF` in `WHERE CURRENT OF cursor`; its argument is the cursor's name.
+pub const CURRENT_OF_MARKER: &str = "\0pgarbor current of";
+
+/// Rewrite the `WHERE CURRENT OF cursor` of an UPDATE or DELETE (gram.y `where_or_current_clause`)
+/// into `WHERE "<CURRENT_OF_MARKER>"(cursor)`. It is the whole WHERE clause: anywhere else, and in
+/// front of more conditions, the words stay as they are and are a syntax error.
+fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
-    for i in 0..toks.len() {
-        if !word(i, "WHERE") {
+    let mut out = Vec::with_capacity(toks.len() + 2);
+    // Per open parenthesis: the statement there takes the clause.
+    let mut positioned = vec![false];
+    let mut previous: Option<usize> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i].token {
+            Token::Whitespace(_) => {
+                out.push(toks[i].clone());
+                i += 1;
+                continue;
+            }
+            Token::LParen => positioned.push(false),
+            Token::RParen if positioned.len() > 1 => {
+                positioned.pop();
+            }
+            Token::SemiColon => positioned = vec![false],
+            _ => {}
+        }
+        // `FOR UPDATE`, `ON DELETE` and `DO UPDATE` do not start a statement.
+        let starts = !previous.is_some_and(|p| ["FOR", "ON", "DO", "KEY", "THEN"].iter().any(|w| word(p, w)));
+        if let Some(top) = positioned.last_mut() {
+            if word(i, "SELECT") || word(i, "INSERT") || word(i, "MERGE") || (word(i, "DO") && previous.is_some()) {
+                *top = false;
+            } else if starts && (word(i, "UPDATE") || word(i, "DELETE")) {
+                *top = true;
+            }
+        }
+        previous = Some(i);
+        out.push(toks[i].clone());
+        i += 1;
+        if !word(i - 1, "WHERE") || positioned.last() != Some(&true) {
             continue;
         }
-        let Some(current) = next_significant(toks, i + 1) else { continue };
+        let Some(current) = next_significant(toks, i) else { continue };
         let Some(of) = next_significant(toks, current + 1) else { continue };
-        if word(current, "CURRENT") && word(of, "OF") {
-            return Err(PgError::unimplemented("SQL-01", "WHERE CURRENT OF cursor"));
+        let Some(name) = next_significant(toks, of + 1) else { continue };
+        if !word(current, "CURRENT") || !word(of, "OF") {
+            continue;
         }
+        if !matches!(toks[name].token, Token::Word(_)) {
+            return Err(unexpected_token(toks, name, src));
+        }
+        if let Some(after) = next_significant(toks, name + 1) {
+            if !matches!(toks[after].token, Token::SemiColon | Token::RParen | Token::EOF) && !word(after, "RETURNING") {
+                return Err(unexpected_token(toks, after, src));
+            }
+        }
+        out.push(synth(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), toks[current].span));
+        out.push(marker_word(CURRENT_OF_MARKER, toks[current].span));
+        out.push(synth(Token::LParen, toks[of].span));
+        out.push(toks[name].clone());
+        out.push(synth(Token::RParen, toks[name].span));
+        previous = Some(name);
+        i = name + 1;
     }
-    Ok(())
+    Ok(out)
+}
+
+/// 42601 at a token, or at the end of the text.
+fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgError {
+    if matches!(toks[at].token, Token::EOF) {
+        return PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, "syntax error at end of input");
+    }
+    let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+    match src.char_pos(toks[at].span.start) {
+        Some(pos) => err.with_position(pos),
+        None => err,
+    }
 }
 
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
@@ -5864,7 +5925,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
-    reject_where_current_of(&toks)?;
+    let toks = mark_where_current_of(&toks, src)?;
     reject_using_alias(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
     reject_alter_constraint(&toks, src)?;
@@ -6305,9 +6366,25 @@ mod tests {
     }
 
     #[test]
-    fn where_current_of_is_leased_0a000() {
-        let err = parse_one("DELETE FROM t WHERE CURRENT OF c").err();
-        assert!(err.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
+    fn where_current_of_is_the_whole_clause_of_update_and_delete() {
+        for sql in [
+            "DELETE FROM t WHERE CURRENT OF c",
+            "UPDATE t SET a = 1 WHERE CURRENT OF \"C c\" RETURNING a",
+            "WITH q AS (DELETE FROM t WHERE CURRENT OF c RETURNING a) SELECT * FROM q",
+        ] {
+            assert!(parse_one(sql).is_ok(), "{sql}");
+        }
+        for (sql, near) in [
+            ("SELECT * FROM t WHERE CURRENT OF c", "OF"),
+            ("DELETE FROM t WHERE CURRENT OF c AND a = 1", "AND"),
+            ("DELETE FROM t WHERE a = 1 AND CURRENT OF c", "OF"),
+            ("DELETE FROM t WHERE CURRENT OF 'x'", "'x'"),
+            ("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 1 WHERE CURRENT OF c", "OF"),
+        ] {
+            let err = parse_one(sql).err();
+            assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(pgarbor_common::SqlState::SYNTAX_ERROR), "{sql}");
+            assert_eq!(err.map(|e| e.message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
+        }
     }
 
 

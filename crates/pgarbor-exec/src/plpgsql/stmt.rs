@@ -518,12 +518,36 @@ impl Interp {
     pub fn loop_over_rows(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, body: &[PlStmt]) -> Result<Flow> {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
+        let mut rows = rows.rows.into_iter();
+        self.loop_over(cx, label, targets, &types, &names, &mut |_| Ok(rows.next()), body)
+    }
+
+    /// Run `body` for each row `next` gives, assigned to `targets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_over(
+        &mut self,
+        cx: &mut ExecContext,
+        label: &Option<String>,
+        targets: &[PlTarget],
+        types: &[TypeId],
+        names: &[String],
+        next: &mut dyn FnMut(&mut ExecContext) -> Result<Option<Vec<Datum>>>,
+        body: &[PlStmt],
+    ) -> Result<Flow> {
         let mut found = false;
         self.push_scope(label.clone());
         let mut out = Ok(Flow::Normal);
-        for row in rows.rows {
+        loop {
+            let row = match next(cx) {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    out = Err(e);
+                    break;
+                }
+            };
             found = true;
-            if let Err(e) = self.assign_row(cx, targets, row, &types, &names) {
+            if let Err(e) = self.assign_row(cx, targets, row, types, names) {
                 out = Err(e);
                 break;
             }
@@ -649,8 +673,11 @@ impl Interp {
                 Ok(())
             }),
             PlQuery::Execute { query, using } => {
+                // The query string and the arguments are not the cursor's query.
+                let opening = std::mem::take(&mut self.opening_cursor);
                 let text = self.eval_query_string(cx, query)?;
                 let args = self.eval_using(cx, using)?;
+                self.opening_cursor = opening;
                 self.run_dynamic(cx, &text, &args, &|_| Ok(()))
             }
         }

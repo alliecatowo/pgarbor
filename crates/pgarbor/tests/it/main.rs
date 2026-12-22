@@ -45,6 +45,7 @@ mod sql_session_contract;
 mod sql_statement_snapshot;
 mod sql_text_search_config;
 mod sql_trigger_rows;
+mod sql_where_current_of;
 mod sql_user_casts;
 mod sql_variadic_any_contract;
 mod sql_variadic_contract;
