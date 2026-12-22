@@ -687,7 +687,9 @@ pub fn bind_create_type(
                     return Err(PgError::new(
                         SqlState::UNIQUE_VIOLATION,
                         "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"",
-                    ));
+                    )
+                    .with_table("pg_catalog", "pg_enum")
+                    .with_constraint("pg_enum_typid_label_index"));
                 }
             }
             Ok(BoundStatement::CreateEnum(CreateEnumSpec { namespace, name: type_name, owner, labels: out }))
