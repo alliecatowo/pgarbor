@@ -1,6 +1,7 @@
 //! DDL error codes, texts and check order that differed from PostgreSQL 18.6.
 use crate::support::*;
 use pgarbor::Database;
+use pgarbor_types::Datum;
 
 /// Runs `setup`, then expects `sql` to fail with this SQLSTATE and message.
 fn fails(setup: &str, sql: &str, code: &str, message: &str) {
@@ -96,4 +97,22 @@ fn type_names_and_replaced_view_columns_read_as_in_postgresql() {
         "42P16",
         "cannot change name of view column \"a\" to \"b\"",
     );
+}
+
+#[test]
+fn alter_constraint_changes_whether_a_not_null_is_inherited() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int, CONSTRAINT nn NOT NULL a NO INHERIT); CREATE TABLE c() INHERITS (p)");
+    execute(&mut s, "CREATE TABLE g() INHERITS (c)");
+    let state = "SELECT conrelid::regclass::text, coninhcount::int, conislocal, connoinherit FROM pg_constraint \
+                 WHERE conname = 'nn' ORDER BY 1";
+    let row = |t: &str, n: i32, local: bool, no: bool| vec![Datum::Text(t.into()), Datum::Int4(n), Datum::Bool(local), Datum::Bool(no)];
+    execute(&mut s, "ALTER TABLE ONLY p ALTER CONSTRAINT nn INHERIT");
+    assert_eq!(rows(&mut s, state), [row("c", 1, false, false), row("g", 1, false, false), row("p", 0, true, false)]);
+    let error = s.simple_query("ALTER TABLE c ALTER CONSTRAINT nn NO INHERIT").expect_err("inherited");
+    assert_eq!(error.sqlstate.code(), "55000");
+    assert_eq!(error.message, "cannot alter inherited constraint \"nn\" on relation \"c\"");
+    execute(&mut s, "ALTER TABLE p ALTER CONSTRAINT nn NO INHERIT");
+    assert_eq!(rows(&mut s, state), [row("c", 0, true, false), row("g", 1, false, false), row("p", 0, true, true)]);
 }

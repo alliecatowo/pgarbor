@@ -272,6 +272,37 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// `ALTER CONSTRAINT ... [NO] INHERIT` on a NOT NULL constraint whose status changes: the
+    /// children start inheriting it (gaining one where they have none, all the way down), or the
+    /// direct children keep theirs as their own.
+    pub(crate) fn set_not_null_inheritability(&mut self, rel: &Relation, con: &Constraint, inherit: bool) -> Result<()> {
+        self.update_constraint(con.oid, |c| {
+            c.no_inherit = !inherit;
+            Ok(())
+        })?;
+        let column = con
+            .columns
+            .first()
+            .and_then(|a| rel.column(*a))
+            .map(|c| c.name.clone())
+            .ok_or_else(|| PgError::internal("a NOT NULL constraint without its column"))?;
+        for child in self.rec_children(rel.oid)? {
+            if inherit {
+                self.propagate_not_null(child, &column, &con.name, con.validated)?;
+                continue;
+            }
+            let Some(attnum) = self.rec_rel(child)?.column_by_name(&column).map(|c| c.attnum) else { continue };
+            if let Some(below) = self.rec_not_null(child, attnum)? {
+                self.update_constraint(below.oid, |c| {
+                    c.inh_count -= 1;
+                    c.is_local = true;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one;
     /// a constraint new to `child` is inherited further down.
     fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<()> {

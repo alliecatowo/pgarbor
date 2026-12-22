@@ -124,9 +124,9 @@ fn alter_constraint_cmd(b: &mut Binder, marked: &Ident) -> Result<AlterTableCmd>
         _ => None,
     });
     let mut next = || flags.next().flatten();
-    let (deferrable, initially_deferred, enforced, quoted) = (next(), next(), next(), next());
+    let (deferrable, initially_deferred, enforced, inherit, quoted) = (next(), next(), next(), next(), next());
     let written = Ident { value: name.to_string(), quote_style: (quoted == Some(true)).then_some('"'), span: marked.span };
-    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced })
+    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced, inherit })
 }
 
 fn is_system_column(name: &str) -> bool {

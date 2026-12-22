@@ -1502,6 +1502,7 @@ impl<'a> CatalogTxn<'a> {
         deferrable: Option<bool>,
         initially_deferred: Option<bool>,
         enforced: Option<bool>,
+        inherit: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
         let Some(con) = self.con_find(table, name) else {
@@ -1516,6 +1517,29 @@ impl<'a> CatalogTxn<'a> {
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("cannot alter enforceability of constraint \"{name}\" of relation \"{}\"", rel.name),
             ));
+        }
+        if inherit.is_some() && con.kind != ConstraintKind::NotNull {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("constraint \"{name}\" of relation \"{}\" is not a not-null constraint", rel.name),
+            ));
+        }
+        if inherit == Some(false) && con.inh_count > 0 {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot alter inherited constraint \"{name}\" on relation \"{}\"", rel.name),
+            ));
+        }
+        if inherit == Some(false) && rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("not-null constraint \"{name}\" on partitioned table \"{}\" cannot be NO INHERIT", rel.name),
+            ));
+        }
+        if let Some(inherit) = inherit {
+            if inherit == con.no_inherit {
+                self.set_not_null_inheritability(&rel, &con, inherit)?;
+            }
         }
         if con.parent != 0 {
             return Err(PgError::new(
@@ -1897,7 +1921,7 @@ mod tests {
         let (mut kv, env) = setup()?;
         let t = rel_oid(&env, "t");
         let (_, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(t, &unique(&["a"])).map(|_| ()))?;
-        let err = testing::run(&mut kv, &env, |tx| tx.alter_constraint(t, "t_a_key", Some(true), None, None)).err();
+        let err = testing::run(&mut kv, &env, |tx| tx.alter_constraint(t, "t_a_key", Some(true), None, None, None)).err();
         let err = err.expect("must fail");
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
         assert_eq!(err.message, "constraint \"t_a_key\" of relation \"t\" is not a foreign key constraint");

@@ -6851,9 +6851,8 @@ fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 
 /// `ALTER TABLE t ALTER CONSTRAINT name { [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY .. }` (gram.y
 /// `AlterConstraintStmt`, `ConstraintAttributeSpec`). sqlparser lacks it, so the item becomes
-/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred and enforced
-/// (`y`, `n`, or `-` when not written) and one for a quoted name. `INHERIT` / `NO INHERIT` / `NOT VALID`
-/// stay 0A000.
+/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred, enforced and
+/// inherit (`y`, `n`, or `-` when not written) and one for a quoted name. `NOT VALID` is refused here.
 fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -6872,14 +6871,32 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         let conflict = |j: usize| {
             PgError::syntax("conflicting constraint properties", pos(j))
         };
-        // [deferrable, initially deferred, enforced]
-        let mut flags: [Option<bool>; 3] = [None; 3];
+        // [deferrable, initially deferred, enforced, inherit]
+        let mut flags: [Option<bool>; 4] = [None; 4];
         let mut j = k + 3;
         let mut last = k + 2;
-        while j < sig.len() {
+        // `INHERIT` is a form of its own; `NO INHERIT` is one of the attributes.
+        if word(j).as_deref() == Some("INHERIT") {
+            flags[3] = Some(true);
+            last = j;
+            j += 1;
+            if !matches!(sig.get(j).map(|&i| &toks[i].token), None | Some(Token::Comma | Token::SemiColon)) {
+                let written = sig.get(j).map(|&i| toks[i].token.to_string()).unwrap_or_default();
+                return Err(PgError::syntax(format!("syntax error at or near \"{written}\""), pos(j)));
+            }
+        }
+        while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
-            let at = j + usize::from(not);
+            let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if not && word(at).as_deref() == Some("VALID") {
+                let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
+                return Err(match pos(j) {
+                    Some(p) => err.with_position(p),
+                    None => err,
+                });
+            }
             let (slot, value, end) = match word(at).as_deref() {
+                Some("INHERIT") if word(j).as_deref() == Some("NO") => (3, false, at),
                 Some("DEFERRABLE") => (0, !not, at),
                 Some("ENFORCED") => (2, !not, at),
                 Some("INITIALLY") if !not => match word(at + 1).as_deref() {
@@ -6912,10 +6929,11 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
             None => '-',
         };
         let marked = format!(
-            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}:{}",
+            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}{}:{}",
             flag(flags[0]),
             flag(flags[1]),
             flag(flags[2]),
+            flag(flags[3]),
             flag(Some(name.quote_style.is_some())),
             name.value
         );
@@ -8509,7 +8527,8 @@ mod tests {
         let e = parse("SELECT U&\"x\\zz\"").err().expect("bad escape");
         assert_eq!(e.sqlstate.code(), "42601");
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne ENFORCED").is_ok());
-        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").err().expect("unsupported");
+        assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
     }
 
