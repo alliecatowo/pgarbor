@@ -62,7 +62,7 @@ use pgarbor_types::oids;
 use pgarbor_catalog::index_am;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, AggKind, CastContext, ProcKind};
-use pgarbor_types::compare::is_orderable;
+use pgarbor_types::compare::{self, is_orderable};
 use pgarbor_types::resolve::func::ResolvedFunc;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
@@ -270,6 +270,19 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     let mut order_by: Vec<SortExpr> = Vec::with_capacity(sort_items.len());
     for ((item, kpos), expr) in sort_items.iter().copied().zip(key_positions).zip(key_out) {
         order_by.push(make_sort(b, item, expr, kpos)?);
+    }
+
+    // PG `addTargetToGroupList` needs equality for a DISTINCT argument, then sorts the input.
+    if distinct {
+        for (arg, out) in agg_args.iter().zip(&agg_out) {
+            super::order::require_equality_op(b, out.ty, arg.pos)?;
+            if !compare::has_default_comparison(b.env, out.ty.oid) {
+                let msg = format!("could not identify an ordering operator for type {}", b.type_name(out.ty));
+                let e = PgError::new(SqlState::UNDEFINED_FUNCTION, msg)
+                    .with_detail("Aggregates with DISTINCT must be able to sort their inputs.");
+                return Err(at(e, arg.pos));
+            }
+        }
     }
 
     // Level and nesting (PG `check_agg_arguments`).
@@ -856,7 +869,7 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
             (index_am::ordering_operator(b.env, op.op).unwrap_or(op_name == ">"), Some(op))
         }
     };
-    if using_op.is_none() && !is_orderable(b.env, ty)? {
+    if using_op.is_none() && (!is_orderable(b.env, ty)? || !compare::has_default_comparison(b.env, ty.oid)) {
         let msg = format!("could not identify an ordering operator for type {}", b.type_name(ty));
         return Err(at(PgError::new(SqlState::UNDEFINED_FUNCTION, msg), pos));
     }

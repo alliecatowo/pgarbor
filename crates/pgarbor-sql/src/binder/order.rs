@@ -51,6 +51,7 @@
 //! `(limit, offset, with_ties)`.
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::compare;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
@@ -667,7 +668,7 @@ pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos:
 fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<()> {
     let lt = if descending { ">" } else { "<" };
     let op_ty = sort_group_type(b.env, ty);
-    if lookup_op(b, lt, op_ty, pos)?.is_none() {
+    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, op_ty.oid) {
         return Err(no_ordering_op(b.type_name(ty), pos));
     }
     check_equality_op(b, ty, pos)
@@ -680,7 +681,8 @@ pub(super) fn require_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) 
 
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
     let op_ty = sort_group_type(b.env, ty);
-    if lookup_op(b, "=", op_ty, pos)?.is_none() {
+    // `=` on an array or composite resolves whatever it holds; the type has equality only if that does.
+    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, op_ty.oid) {
         return Err(no_equality_op(b.type_name(ty), pos));
     }
     Ok(())
