@@ -38,6 +38,8 @@ const NON_COLID_KEYWORDS: &[&str] = &[
 /// Run the checks for one statement chunk (`toks` ends with `Token::EOF`).
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     numeric_junk(toks, src)?;
+    param_junk(toks, src)?;
+    string_after_operand(toks, src)?;
     let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
     let word = |i: usize| -> String {
         match sig.get(i).map(|t| &t.token) {
@@ -249,6 +251,56 @@ fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// scan.l `param_junk` (`\$[0-9]+{ident_start}`): a parameter run straight into an identifier
+/// character is one bad token, `trailing junk after parameter`, whatever the grammar would say.
+fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    for t in toks {
+        let Token::Placeholder(text) = &t.token else { continue };
+        let digits = match text.strip_prefix('$') {
+            Some(rest) => rest.chars().take_while(|c| c.is_ascii_digit()).count(),
+            None => 0,
+        };
+        if digits == 0 {
+            continue;
+        }
+        if text.chars().nth(digits + 1).is_some_and(is_ident_start) {
+            let near: String = text.chars().take(digits + 2).collect();
+            return Err(diag::syntax(format!("trailing junk after parameter at or near \"{near}\""), src.char_pos(t.span.start)));
+        }
+    }
+    Ok(())
+}
+
+/// gram.y has no production where a string constant is a column label, and an operand (constant,
+/// `)`, `]`, parameter) is never directly followed by another string constant, except in `DO`
+/// (`dostmt_opt_list`). sqlparser reads `'a' 'b'` as `'a' AS 'b'` and then fails at a later string,
+/// so the error is raised here at the second string. Only statements whose operands are expressions
+/// are checked, so `DO LANGUAGE 'x' 'body'` keeps working.
+fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let expr_statement = match sig.first().map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => matches!(
+            w.value.to_ascii_uppercase().as_str(),
+            "SELECT" | "VALUES" | "TABLE" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "PREPARE" | "EXPLAIN" | "DECLARE"
+        ),
+        _ => false,
+    };
+    if !expr_statement {
+        return Ok(());
+    }
+    for pair in sig.windows(2) {
+        if matches!(pair[1].token, Token::SingleQuotedString(_))
+            && matches!(
+                pair[0].token,
+                Token::SingleQuotedString(_) | Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
+            )
+        {
+            return Err(at_token(pair[1], src));
         }
     }
     Ok(())
