@@ -468,6 +468,11 @@ impl Session {
                 let value = self.refresh_env()?.ts_config_setting(&single_value(name, &values)?)?;
                 self.guc.set_internal(name, &value, scope)?;
             }
+            "default_table_access_method" if values.is_some() => {
+                let value = single_value(name, &values.unwrap_or_default())?;
+                self.refresh_env()?.check_default_table_access_method(&value)?;
+                self.guc.set(name, &[value], scope)?;
+            }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
             _ => {

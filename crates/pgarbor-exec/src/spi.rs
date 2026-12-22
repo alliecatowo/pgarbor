@@ -364,6 +364,9 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
         cx.se.guc.set_resolved(name, &value, local)?;
         return Ok(value);
     }
+    if name.eq_ignore_ascii_case("default_table_access_method") {
+        cx.se.env.check_default_table_access_method(value)?;
+    }
     if !name.eq_ignore_ascii_case("role") {
         let rights = ParameterRights::of(&cx.se.env)?;
         cx.se.guc.set_parameter_rights(rights);

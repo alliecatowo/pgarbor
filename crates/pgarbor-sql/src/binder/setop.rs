@@ -34,12 +34,13 @@ use sqlparser::ast::{Query, SetExpr, SetOperator, SetQuantifier};
 use super::coerce;
 use super::context::{Binder, BoundArg};
 use super::order;
+use super::rule_walk;
 use super::scope::ScopeKind;
 use super::select::{self, QueryCtx};
 use super::values;
 use crate::diag;
 use crate::ir::{
-    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, CoercionForm, FromItem, OutputColumn, QueryBody,
+    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, CoercionForm, ExprKind, FromItem, OutputColumn, QueryBody,
     RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, TargetEntry,
 };
 
@@ -131,6 +132,13 @@ fn plain_query(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery {
     }
 }
 
+/// Put `query` under a [`derived_select`] in place.
+pub(super) fn wrap_in_select(query: &mut BoundQuery) -> Result<()> {
+    let empty = plain_query(QueryBody::Select(Box::new(BoundSelect::empty())), Vec::new());
+    *query = derived_select(std::mem::replace(query, empty))?;
+    Ok(())
+}
+
 /// Bind one side of a set operation as an independent query.
 fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
     match set {
@@ -158,13 +166,24 @@ fn bind_children(b: &mut Binder, left: &SetExpr, right: &SetExpr) -> Result<(Bou
     Ok((l, r))
 }
 
-/// A nested set operation has no target list to cast, so it is put under a derived SELECT
-/// (`SELECT #1.c1, .., #1.cN FROM (<set operation>) unnamed_subquery`) whose target entries can be
-/// cast like any SELECT body. Other bodies are returned unchanged.
-fn wrap_set_operation(child: BoundQuery) -> BoundQuery {
-    if !matches!(child.body, QueryBody::SetOp(_)) {
-        return child;
-    }
+/// A nested set operation has no target list to cast, so it is put under a derived SELECT. Other
+/// bodies are returned unchanged.
+fn wrap_set_operation(child: BoundQuery) -> Result<BoundQuery> {
+    if matches!(child.body, QueryBody::SetOp(_)) { derived_select(child) } else { Ok(child) }
+}
+
+/// `SELECT #1.c1, .., #1.cN FROM (<child>) unnamed_subquery`: the rows of `child` with a target list,
+/// whose entries can be cast like those of any SELECT body. `child` moves one query level down, away
+/// from the queries around it.
+fn derived_select(mut child: BoundQuery) -> Result<BoundQuery> {
+    rule_walk::walk_query(&mut child, 1, &mut |e, depth| {
+        if let ExprKind::Column(c) = &mut e.kind {
+            if c.levels_up >= depth {
+                c.levels_up += 1;
+            }
+        }
+        Ok(false)
+    })?;
     let output = child.output.clone();
     let target_list: Vec<TargetEntry> = child
         .output
@@ -193,7 +212,7 @@ fn wrap_set_operation(child: BoundQuery) -> BoundQuery {
     });
     select.from.push(FromItem::Range(1));
     select.target_list = target_list;
-    plain_query(QueryBody::Select(Box::new(select)), output)
+    Ok(plain_query(QueryBody::Select(Box::new(select)), output))
 }
 
 /// Index into `target_list` of the `i`-th non-junk entry.
@@ -324,8 +343,8 @@ pub fn bind_set_operation(
     let lpos = column_positions(b, left, width);
     let rpos = column_positions(b, right, width);
 
-    let mut l = wrap_set_operation(l);
-    let mut r = wrap_set_operation(r);
+    let mut l = wrap_set_operation(l)?;
+    let mut r = wrap_set_operation(r)?;
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
     for i in 0..width {
         let lrep = column_rep(&mut l, i)?;
@@ -379,7 +398,7 @@ pub fn bind_recursive_union(
     }
     let positions = column_positions(b, recursive_ast, width);
     let nonrec = non_recursive;
-    let mut rec = wrap_set_operation(recursive);
+    let mut rec = wrap_set_operation(recursive)?;
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
     for i in 0..width {
         let ntype = nonrec
@@ -455,7 +474,7 @@ mod tests {
 
     #[test]
     fn plain_child_is_not_wrapped() {
-        let q = wrap_set_operation(leaf(2));
+        let q = wrap_set_operation(leaf(2)).unwrap();
         assert!(matches!(q.body, QueryBody::Values(_)));
         assert_eq!(q.output.len(), 2);
     }
@@ -472,7 +491,7 @@ mod tests {
                 types: vec![TypeId::BOOL; 2], collations: Vec::new() }),
             output,
         );
-        let wrapped = wrap_set_operation(inner);
+        let wrapped = wrap_set_operation(inner).unwrap();
         match &wrapped.body {
             QueryBody::Select(sel) => {
                 assert_eq!(sel.target_list.len(), 2);

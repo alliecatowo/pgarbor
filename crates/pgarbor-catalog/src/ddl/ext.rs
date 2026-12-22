@@ -161,7 +161,9 @@ impl<'a> CatalogTxn<'a> {
             }
             Some(ExtObject::OpClass(c)) => {
                 if env.all_opclasses().iter().any(|o| o.namespace == ns && o.method == c.method && o.name == name) {
-                    let am = env.access_method_name(c.method).unwrap_or("?");
+                    let am = env
+                        .access_method_display_name(c.method)
+                        .ok_or_else(|| errors::cache_lookup_failed("access method", c.method))?;
                     return Err(PgError::new(
                         SqlState::DUPLICATE_OBJECT,
                         format!("operator class \"{name}\" for access method \"{am}\" already exists in schema \"{ns_name}\""),
@@ -170,7 +172,9 @@ impl<'a> CatalogTxn<'a> {
             }
             Some(ExtObject::OpFamily(f)) => {
                 if env.all_opfamilies().iter().any(|o| o.namespace == ns && o.method == f.method && o.name == name) {
-                    let am = env.access_method_name(f.method).unwrap_or("?");
+                    let am = env
+                        .access_method_display_name(f.method)
+                        .ok_or_else(|| errors::cache_lookup_failed("access method", f.method))?;
                     return Err(PgError::new(
                         SqlState::DUPLICATE_OBJECT,
                         format!(
