@@ -757,7 +757,7 @@ fn run_merge(
                         count += 1;
                         crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
-                            kept.push(ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", td.oid));
+                            kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", td.oid))?);
                         }
                     }
                 }
