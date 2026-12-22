@@ -15,6 +15,34 @@ pub enum Item<'a> {
     Datetime(Dt),
 }
 
+fn arithmetic_step<'a>(op: Arith, left: &[Item<'a>], right: &[Item<'a>]) -> Exec<Item<'a>> {
+    let sym = match op {
+        Arith::Add => "+",
+        Arith::Sub => "-",
+        Arith::Mul => "*",
+        Arith::Div => "/",
+        Arith::Mod => "%",
+    };
+    let single = |v: &[Item<'a>], side: &str| -> Exec<Numeric> {
+        match v {
+            [one] => one.number().cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| soft(b"22038", format!("{side} operand of jsonpath operator {sym} is not a single numeric value")))
+    };
+    let x = single(left, "left")?;
+    let y = single(right, "right")?;
+    let r = match op {
+        Arith::Add => arith::add(&x, &y),
+        Arith::Sub => arith::sub(&x, &y),
+        Arith::Mul => arith::mul(&x, &y),
+        Arith::Div => arith::div(&x, &y),
+        Arith::Mod => arith::modulo(&x, &y),
+    }
+    .map_err(Fail::Soft)?;
+    Ok(Item::owned(Jsonb::Number(r)))
+}
+
 impl<'a> Item<'a> {
     pub fn owned(j: Jsonb) -> Item<'a> {
         Item::Json(Cow::Owned(j))
@@ -191,7 +219,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                 }
                 done?;
             }
-            Node::Arith(op, a, b) => out.push(self.arithmetic(*op, a, b, cur)?),
+            Node::Arith(..) => out.push(self.arithmetic(node, cur)?),
             Node::Plus(a) | Node::Minus(a) => {
                 let minus = matches!(node, Node::Minus(_));
                 for item in self.unwrapped(a, cur)? {
@@ -239,34 +267,20 @@ impl<'v, 'a> Walker<'v, 'a> {
         Ok(out)
     }
 
-    fn arithmetic(&mut self, op: Arith, a: &Node, b: &Node, cur: &Item<'a>) -> Exec<Item<'a>> {
-        let sym = match op {
-            Arith::Add => "+",
-            Arith::Sub => "-",
-            Arith::Mul => "*",
-            Arith::Div => "/",
-            Arith::Mod => "%",
-        };
-        let left = self.unwrapped(a, cur)?;
-        let right = self.unwrapped(b, cur)?;
-        let single = |v: &[Item<'a>], side: &str| -> Exec<Numeric> {
-            match v {
-                [one] => one.number().cloned(),
-                _ => None,
-            }
-            .ok_or_else(|| soft(b"22038", format!("{side} operand of jsonpath operator {sym} is not a single numeric value")))
-        };
-        let x = single(&left, "left")?;
-        let y = single(&right, "right")?;
-        let r = match op {
-            Arith::Add => arith::add(&x, &y),
-            Arith::Sub => arith::sub(&x, &y),
-            Arith::Mul => arith::mul(&x, &y),
-            Arith::Div => arith::div(&x, &y),
-            Arith::Mod => arith::modulo(&x, &y),
+    /// Evaluate a chain of arithmetic operators from its leftmost operand, without recursing down it.
+    fn arithmetic(&mut self, top: &Node, cur: &Item<'a>) -> Exec<Item<'a>> {
+        let mut spine = Vec::new();
+        let mut leftmost = top;
+        while let Node::Arith(op, a, b) = leftmost {
+            spine.push((*op, b.as_ref()));
+            leftmost = a;
         }
-        .map_err(Fail::Soft)?;
-        Ok(Item::owned(Jsonb::Number(r)))
+        let mut left = self.unwrapped(leftmost, cur)?;
+        for (op, b) in spine.into_iter().rev() {
+            let right = self.unwrapped(b, cur)?;
+            left = vec![arithmetic_step(op, &left, &right)?];
+        }
+        left.pop().ok_or_else(|| PgError::internal("jsonpath: arithmetic without a result").into())
     }
 
     /// Run a predicate; soft errors make it unknown.
@@ -279,22 +293,27 @@ impl<'v, 'a> Walker<'v, 'a> {
 
     fn test_inner(&mut self, node: &Node, cur: &Item<'a>) -> Exec<Tri> {
         Ok(match node {
-            Node::And(a, b) => match self.test(a, cur)? {
-                Tri::False => Tri::False,
-                l => match (l, self.test(b, cur)?) {
-                    (_, Tri::False) => Tri::False,
-                    (Tri::True, Tri::True) => Tri::True,
-                    _ => Tri::Unknown,
-                },
-            },
-            Node::Or(a, b) => match self.test(a, cur)? {
-                Tri::True => Tri::True,
-                l => match (l, self.test(b, cur)?) {
-                    (_, Tri::True) => Tri::True,
-                    (Tri::False, Tri::False) => Tri::False,
-                    _ => Tri::Unknown,
-                },
-            },
+            Node::And(..) | Node::Or(..) => {
+                let mut spine = Vec::new();
+                let mut leftmost = node;
+                while let Node::And(a, b) | Node::Or(a, b) = leftmost {
+                    spine.push((matches!(leftmost, Node::And(..)), b.as_ref()));
+                    leftmost = a;
+                }
+                let mut l = self.test(leftmost, cur)?;
+                for (and, b) in spine.into_iter().rev() {
+                    // False decides AND, true decides OR; the other side is then not run.
+                    let decides = if and { Tri::False } else { Tri::True };
+                    if l == decides {
+                        continue;
+                    }
+                    let r = self.test(b, cur)?;
+                    if r == decides || l != Tri::Unknown {
+                        l = r;
+                    }
+                }
+                l
+            }
             Node::Not(a) => match self.test(a, cur)? {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
