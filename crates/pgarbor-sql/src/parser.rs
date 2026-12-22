@@ -274,6 +274,7 @@ fn stage_tokens(
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
             text: src.slice(byte_start, byte_end).to_string(),
