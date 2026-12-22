@@ -297,7 +297,7 @@ fn on_behavior(
     row: &[Datum],
 ) -> Result<Datum> {
     // An empty container becomes the returning type the same way a matched one does.
-    let container = |ex: &mut Executor, j: Jsonb| coerce_item(ex, e, Some(Item::Json(Cow::Owned(j))), row);
+    let container = |ex: &mut Executor, j: Jsonb| coerce_item(ex, e, ty, Some(Item::Json(Cow::Owned(j))), row);
     match behavior {
         None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, ty, false, row),
         None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),

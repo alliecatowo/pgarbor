@@ -42,7 +42,7 @@
 //! yields NULL.
 use pgarbor_catalog::sysfuncs;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
 use pgarbor_types::context::FuncCtx;
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::{Datum, TypeId};
