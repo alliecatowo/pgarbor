@@ -295,14 +295,8 @@ fn on_behavior(
     cause: Option<PgError>,
     row: &[Datum],
 ) -> Result<Datum> {
-    let container = |ex: &mut Executor, j: Jsonb| {
-        if e.coerce_from.oid == oids::JSONB {
-            finish(ex, e, Datum::Jsonb(j), row)
-        } else {
-            let text = pgarbor_types::json::io::format_jsonb(&j)?;
-            coerce_text(ex, e, &text, row)
-        }
-    };
+    // An empty container becomes the returning type the same way a matched one does.
+    let container = |ex: &mut Executor, j: Jsonb| coerce_item(ex, e, Some(Item::Json(Cow::Owned(j))), row);
     match behavior {
         None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, ty, false, row),
         None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),
