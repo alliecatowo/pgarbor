@@ -31,8 +31,10 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
+use crate::sysfuncs::session_fns::{timezone_clock, utc_offset};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::array::Array;
+use pgarbor_types::datetime::tz;
 use pgarbor_types::{oids, Datum};
 
 /// `regtype[]` (element OID 2206). Empty input gives the empty array, not NULL.
@@ -263,6 +265,60 @@ impl VirtualRelation for PgCursors {
     }
 }
 
+/// Producer for `pg_timezone_names`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgTimezoneNames;
+
+impl VirtualRelation for PgTimezoneNames {
+    fn oid(&self) -> Oid {
+        relid::PG_TIMEZONE_NAMES
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        tz::zones_at(timezone_clock(ctx.session)?)?
+            .iter()
+            .map(|z| {
+                let mut b = RowBuilder::new(schema);
+                b.set("name", d::text(z.name));
+                set_zone(&mut b, z);
+                b.finish()
+            })
+            .collect()
+    }
+}
+
+/// Producer for `pg_timezone_abbrevs`: what the session's zone calls an abbreviation wins over the
+/// configured set; sorted by abbreviation.
+#[derive(Clone, Copy, Debug)]
+pub struct PgTimezoneAbbrevs;
+
+impl VirtualRelation for PgTimezoneAbbrevs {
+    fn oid(&self) -> Oid {
+        relid::PG_TIMEZONE_ABBREVS
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let now = timezone_clock(ctx.session)?;
+        let mut listed = tz::session_abbrevs_at(&ctx.io_config.time_zone, now)?;
+        let mut configured = tz::default_abbrevs_at(now)?;
+        configured.retain(|c| listed.iter().all(|z| z.abbrev != c.abbrev));
+        listed.extend(configured);
+        listed.sort_by(|a, b| a.abbrev.cmp(&b.abbrev));
+        listed
+            .iter()
+            .map(|z| {
+                let mut b = RowBuilder::new(schema);
+                set_zone(&mut b, z);
+                b.finish()
+            })
+            .collect()
+    }
+}
+
+fn set_zone(b: &mut RowBuilder, z: &tz::ZoneListing) {
+    b.set("abbrev", d::text(&z.abbrev)).set("utc_offset", utc_offset(z)).set("is_dst", d::bool_(z.is_dst));
+}
+
 /// Producer for `pg_stat_ssl`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
@@ -314,8 +370,17 @@ impl VirtualRelation for PgStatGssapi {
 
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] =
-    &[&PgSettings, &PgStatActivity, &PgLocks, &PgPreparedStatements, &PgCursors, &PgStatSsl, &PgStatGssapi];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[
+    &PgSettings,
+    &PgStatActivity,
+    &PgLocks,
+    &PgPreparedStatements,
+    &PgCursors,
+    &PgStatSsl,
+    &PgStatGssapi,
+    &PgTimezoneNames,
+    &PgTimezoneAbbrevs,
+];
 
 #[cfg(test)]
 mod tests {
