@@ -121,7 +121,7 @@ fn encode_typed_value(
     anon_record::check_shape(col.ty)?;
     let tag_pos = out.len();
     out.push(TAG_VALUE);
-    let body = match (anon_record::field_types(env, col.ty), value) {
+    let body = match (anon_record::comparable_field_types(env, col.ty), value) {
         (Some(types), Datum::Record(fields)) => put_anonymous_record(env, &types, fields, out),
         _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };

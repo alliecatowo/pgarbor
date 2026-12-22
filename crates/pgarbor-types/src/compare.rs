@@ -117,7 +117,7 @@ impl Kind {
 /// [`classify`], knowing the field types of an anonymous record when its typmod names them.
 fn classify_type(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
     anon_record::check_shape(ty)?;
-    match anon_record::field_types(env, ty) {
+    match anon_record::comparable_field_types(env, ty) {
         Some(fields) => Ok(Kind::Anonymous(fields)),
         None => classify(env, ty.oid),
     }

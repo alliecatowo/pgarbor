@@ -40,6 +40,7 @@ use pgarbor_sql::ir::{
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
     ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
+use pgarbor_types::anon_record;
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
@@ -453,7 +454,7 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         Some(h) => h,
         None => return Ok(None),
     };
-    let types = [s.left.ty, TypeId::of(arr.elem)];
+    let types = [s.left.ty, anon_record::element_type(s.right.ty, arr.elem)];
     let mut has_null = false;
     for item in &arr.items {
         let r = invoke(ctx, &h, &[lv.clone(), item.clone()], &types, TypeId::BOOL)?;

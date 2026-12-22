@@ -8,7 +8,7 @@ use pgarbor_sql::plpgsql::{
     DiagItem, PlBlock, PlCondition, PlDecl, PlQuery, PlSql, PlStmt, PlStmtKind, PlTarget, PlType, RaiseLevel,
     RaiseOption, RaiseWhat,
 };
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
 use crate::context::ExecContext;
@@ -686,7 +686,9 @@ impl Interp {
                     }
                     if is_rec {
                         let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
+                        let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                         let mut vars = self.vars.borrow_mut();
+                        vars[*i].ty = ty;
                         vars[*i].value = Datum::Record(row);
                         vars[*i].rec_fields = Some(rec_fields);
                         return Ok(());

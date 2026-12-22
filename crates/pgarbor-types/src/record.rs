@@ -483,7 +483,7 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     let ty = comparison_type(ctx, a, b)?;
     // A known column type says how to compare NULLs, so only a shapeless record needs the
     // first-NULL handling below.
-    if ty.oid != oids::RECORD || anon_record::field_types(ctx.env, ty).is_some() {
+    if ty.oid != oids::RECORD || anon_record::comparable_field_types(ctx.env, ty).is_some() {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
@@ -537,14 +537,15 @@ fn comparison_type(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<TypeId> {
         && x.iter().zip(y).all(|(a, b)| a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b));
     let shaped = [first, second]
         .into_iter()
-        .find(|&ty| anon_record::field_types(ctx.env, ty).is_some_and(|types| types.len() == x.len()));
+        .find(|&ty| anon_record::comparable_field_types(ctx.env, ty).is_some_and(|types| types.len() == x.len()));
     Ok(shaped.filter(|_| alike).unwrap_or(TypeId::RECORD))
 }
 
-/// The column types of two anonymous operands, when both are known and they are not the same.
+/// The column types of two anonymous operands, when both are known and they are not the same or
+/// hold an `unknown` column.
 fn differing_shapes(ctx: &FuncCtx) -> Option<(Shape, Shape)> {
     let (l, r) = (*ctx.arg_types.first()?, *ctx.arg_types.get(1)?);
-    if l == r {
+    if l == r && !anon_record::has_unknown(ctx.env, l) {
         return None;
     }
     Some((anon_record::field_types(ctx.env, l)?, anon_record::field_types(ctx.env, r)?))
@@ -569,6 +570,10 @@ fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Da
                 ),
             ));
         }
+        if l.oid == oids::UNKNOWN {
+            let what = if eq { "an equality operator" } else { "a comparison function" };
+            return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify {what} for type unknown")));
+        }
         // Nested records of different or unknown shapes follow the same rules as the operands.
         let nested = l.oid == oids::RECORD && l != r;
         let order = match (a.is_null(), b.is_null()) {
@@ -576,7 +581,7 @@ fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Da
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
             (false, false) => match (anon_record::field_types(env, l), anon_record::field_types(env, r)) {
-                (Some(ln), Some(rn)) if l != r => shaped_cmp(env, &ln, &rn, a, b, eq)?,
+                (Some(ln), Some(rn)) if l != r || anon_record::has_unknown(env, l) => shaped_cmp(env, &ln, &rn, a, b, eq)?,
                 _ => {
                     let ty = if nested { TypeId::RECORD } else { l };
                     if !eq {

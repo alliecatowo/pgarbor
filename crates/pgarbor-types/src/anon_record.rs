@@ -50,9 +50,6 @@ impl RecordShapes {
             .into_iter()
             .map(|ty| if ty.oid == oids::RECORD { ty } else { TypeId::of(ty.oid) })
             .collect();
-        if fields.iter().any(|ty| ty.oid == oids::UNKNOWN) {
-            return Ok(TypeId::RECORD);
-        }
         let poisoned = || PgError::internal("record descriptor registry is poisoned");
         // Most rows repeat a known shape, which needs only the shared lock.
         if let Some(&typmod) = self.0.read().map_err(|_| poisoned())?.ids.get(&fields) {
@@ -110,6 +107,17 @@ pub fn field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[TypeId]>> {
 
 /// 54000 for a record type whose shape could not be registered: its values must not be compared or
 /// keyed as if their column types had never been declared.
+/// Whether a column anywhere in the shape is `unknown`. PG cannot compare such a column.
+pub fn has_unknown(env: &dyn TypeEnv, ty: TypeId) -> bool {
+    field_types(env, ty).is_some_and(|fields| fields.iter().any(|&f| f.oid == oids::UNKNOWN || has_unknown(env, f)))
+}
+
+/// [`field_types`] of a record whose columns can all be compared and encoded by their types;
+/// otherwise the record is handled by its values.
+pub fn comparable_field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[TypeId]>> {
+    field_types(env, ty).filter(|_| !has_unknown(env, ty))
+}
+
 pub fn check_shape(ty: TypeId) -> Result<()> {
     if ty.oid == oids::RECORD && ty.typmod == OVERFLOW_TYPMOD {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct record types"));
@@ -122,8 +130,17 @@ pub fn check_shape(ty: TypeId) -> Result<()> {
 pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
     match ty.oid {
         oids::RECORD => field_types(env, ty).is_some_and(|fields| fields.iter().all(|&f| has_key_shape(env, f))),
-        oids::RECORD_ARRAY => false,
+        oids::RECORD_ARRAY | oids::UNKNOWN => false,
         _ => true,
+    }
+}
+
+/// The type of one element of an `ANY`/`ALL` operand: a `record[]` expression may name the shape its
+/// elements share.
+pub fn element_type(array: TypeId, elem: u32) -> TypeId {
+    match (array.oid, elem) {
+        (oids::RECORD_ARRAY, oids::RECORD) => TypeId::new(elem, array.typmod),
+        _ => TypeId::of(elem),
     }
 }
 

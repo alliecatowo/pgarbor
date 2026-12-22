@@ -43,6 +43,7 @@
 use pgarbor_catalog::sysfuncs;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
+use pgarbor_types::anon_record;
 use pgarbor_types::context::FuncCtx;
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::{Datum, TypeId};
@@ -239,6 +240,7 @@ fn any_all_values(
     left: &Datum,
     left_ty: TypeId,
     right: &Datum,
+    right_ty: TypeId,
 ) -> Result<Datum> {
     let arr = match right {
         Datum::Null => return Ok(Datum::Null),
@@ -253,7 +255,7 @@ fn any_all_values(
         return Ok(Datum::Null);
     }
     let handle = resolve_handle(ex, op.proc, &op.name)?;
-    let types = [left_ty, TypeId::of(arr.elem)];
+    let types = [left_ty, anon_record::element_type(right_ty, arr.elem)];
     let mut saw_null = false;
     let mut ticks: u32 = 0;
     for item in arr.items.iter() {
@@ -277,7 +279,7 @@ fn any_all_values(
 pub fn eval_scalar_array_op(ex: &mut Executor, s: &ScalarArrayOp, row: &[Datum]) -> Result<Datum> {
     let left = eval::eval(ex, &s.left, row)?;
     let right = eval::eval(ex, &s.right, row)?;
-    any_all_values(ex, &s.op, s.use_or, &left, s.left.ty, &right)
+    any_all_values(ex, &s.op, s.use_or, &left, s.left.ty, &right, s.right.ty)
 }
 
 /// Row comparison core (module docs, RowCompare). `operand(ex, i)` yields the values of column pair
@@ -448,12 +450,12 @@ mod tests {
         let eq = op(INT4EQ_OPER, INT4EQ_PROC, "=", true);
         let arr = int_array(vec![Datum::Int4(1), Datum::Null, Datum::Int4(2)]);
         let ty = TypeId::INT4;
-        let two = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(2), ty, &arr)).expect("2 = any");
+        let two = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(2), ty, &arr, TypeId::of(oids::INT4_ARRAY))).expect("2 = any");
         assert_eq!(two, Datum::Bool(true));
-        let three = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(3), ty, &arr)).expect("3 = any");
+        let three = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(3), ty, &arr, TypeId::of(oids::INT4_ARRAY))).expect("3 = any");
         assert_eq!(three, Datum::Null);
         let empty = Datum::Array(Box::new(Array::empty(oids::INT4)));
-        let none = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(3), ty, &empty)).expect("3 = any('{}')");
+        let none = with_exec(|ex| any_all_values(ex, &eq, true, &Datum::Int4(3), ty, &empty, TypeId::of(oids::INT4_ARRAY))).expect("3 = any('{}')");
         assert_eq!(none, Datum::Bool(false));
     }
 
@@ -461,7 +463,7 @@ mod tests {
     fn all_with_not_equal() {
         let ne = op(INT4NE_OPER, INT4NE_PROC, "<>", true);
         let arr = int_array(vec![Datum::Int4(1), Datum::Int4(2)]);
-        let v = with_exec(|ex| any_all_values(ex, &ne, false, &Datum::Int4(3), TypeId::INT4, &arr)).expect("3 <> all");
+        let v = with_exec(|ex| any_all_values(ex, &ne, false, &Datum::Int4(3), TypeId::INT4, &arr, TypeId::of(oids::INT4_ARRAY))).expect("3 <> all");
         assert_eq!(v, Datum::Bool(true));
     }
 
