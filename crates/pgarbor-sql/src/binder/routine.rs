@@ -826,6 +826,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
     };
     let source = Arc::new(SourceMap::new(b.src.text()));
+    let dep_mark = b.deps.len();
     let mut stmts: Vec<(BoundStatement, bool)> = Vec::with_capacity(written.len());
     for w in written {
         let raw = w.to_raw(&source);
@@ -847,7 +848,8 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         stmts.push((bound, w.is_return));
     }
     let sql = deparse_routine_body(b.env, atomic, &stmts)?;
-    let mut depends_on = Vec::new();
+    // What binding alone sees: fields selected from composite values, views before expansion.
+    let mut depends_on = b.deps.split_off(dep_mark.min(b.deps.len()));
     let mut casts = Vec::new();
     for (stmt, _) in &stmts {
         let (deps, used) = statement_references(b.env, stmt)?;
