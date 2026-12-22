@@ -333,7 +333,10 @@ fn open(db: &Database, branch: &str) -> Result<Session> {
         guc("extra_float_digits", "1"),
         guc("bytea_output", "hex"),
     ];
-    crate::bootstrap::connect_internal(db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() })
+    crate::bootstrap::connect_internal(
+        db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() },
+        pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER,
+    )
 }
 
 fn query(session: &mut Session, sql: &str) -> Result<Vec<Row>> {
