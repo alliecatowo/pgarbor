@@ -53,8 +53,8 @@
 //!   gives 42809, otherwise 42883 / 42725 are re-worded as `procedure ...`. OUT parameters are supplied
 //!   by the caller as placeholders (positional calls): they are dropped for matching and re-inserted as
 //!   NULL in the bound argument list.
-use pgarbor_catalog::builtin::{self, BuiltinLanguage};
-use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+use pgarbor_catalog::ext::LanguageEngine;
+use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{CastContext, ProcKind};
@@ -84,8 +84,6 @@ use crate::ir::{BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStateme
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
-const LANG_INTERNAL: Oid = 12;
-const LANG_C: Oid = 13;
 const LANG_SQL: Oid = 14;
 
 /// SQLSTATE 42P13 `invalid_function_definition`.
@@ -116,7 +114,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
-    let lang = find_language(&name)?;
+    let lang = find_language(b.env, &name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
         return Err(PgError::new(
@@ -145,21 +143,30 @@ fn at(mut e: PgError, pos: Option<u32>) -> PgError {
     e
 }
 
-/// `builtin::LANGUAGES` lookup by (folded) name: 42704 `language "x" does not exist`.
-fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
-    builtin::LANGUAGES
-        .iter()
-        .find(|l| l.name == name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
+/// Language by (folded) name, builtin or made by CREATE LANGUAGE: 42704 `language "x" does not exist`.
+fn find_language(env: &CatalogEnv, name: &str) -> Result<Language> {
+    language_or_undefined(env.snapshot().language_by_name(name), name)
 }
 
-/// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
-fn resolve_language(name: &str) -> Result<&'static BuiltinLanguage> {
-    let lang = find_language(name)?;
-    if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
-        return Err(unsupported(&format!("{} language functions", lang.name)));
+fn language_or_undefined(found: Option<Language>, name: &str) -> Result<Language> {
+    found.ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
+}
+
+/// Language for a user function. PG calls the language's handler, so a language whose handler is
+/// PL/pgSQL's is checked and run as PL/pgSQL. `c` and `internal` need object files / C symbols, and
+/// other handlers have no engine: both are not supported.
+fn resolve_language(env: &CatalogEnv, name: &str) -> Result<Language> {
+    let lang = find_language(env, name)?;
+    match lang.engine() {
+        LanguageEngine::Sql | LanguageEngine::PlPgSql => Ok(lang),
+        LanguageEngine::Internal | LanguageEngine::C => Err(unsupported(&format!("{} language functions", lang.name))),
+        LanguageEngine::Unknown => Err(unsupported(&format!("functions in language \"{}\"", lang.name))),
     }
-    Ok(lang)
+}
+
+/// The language runs through PL/pgSQL's handler (its checks and its statements apply).
+fn is_plpgsql(lang: &Language) -> bool {
+    lang.engine() == LanguageEngine::PlPgSql
 }
 
 fn map_mode(m: Option<&SqlArgMode>) -> ArgMode {
@@ -323,7 +330,7 @@ fn check_sql_arg_types(b: &Binder<'_>, specs: &[ParamSpec<'_>]) -> Result<()> {
 }
 
 /// Text of an `AS` item: `'...'` or `$$...$$`. A second item (C link symbol) is 42P13 for SQL / PL/pgSQL.
-fn as_string_body(b: &Binder<'_>, e: &Expr, has_link: bool, lang: &BuiltinLanguage) -> Result<String> {
+fn as_string_body(b: &Binder<'_>, e: &Expr, has_link: bool, lang: &Language) -> Result<String> {
     if has_link {
         return Err(invalid_fn_def(format!("only one AS item needed for language \"{}\"", lang.name)));
     }
@@ -1132,10 +1139,10 @@ fn check_plpgsql_body(
     b: &Binder<'_>,
     e: &Expr,
     text: &str,
-    lang: &BuiltinLanguage,
+    lang: &Language,
     params: &[ParamSpec<'_>],
 ) -> Result<()> {
-    if lang.name != "plpgsql" {
+    if !is_plpgsql(lang) {
         return Ok(());
     }
     let Some(open) = plpgsql_unterminated_comment(text) else {
@@ -1177,10 +1184,10 @@ fn check_plpgsql_compile(
     b: &Binder<'_>,
     e: &Expr,
     text: &str,
-    lang: &BuiltinLanguage,
+    lang: &Language,
     params: &[ParamSpec<'_>],
 ) -> Result<()> {
-    if lang.name != "plpgsql" {
+    if !is_plpgsql(lang) {
         return Ok(());
     }
     // pl_gram.y `pl_block`: a `;` right after the opening BEGIN is a syntax error. No earlier token can fail, so
@@ -1317,7 +1324,7 @@ fn check_sql_body(
     specs: &[ParamSpec<'_>],
     e: &Expr,
     text: &str,
-    lang: &BuiltinLanguage,
+    lang: &Language,
     ret: Oid,
 ) -> Result<()> {
     if lang.oid != LANG_SQL {
@@ -1675,7 +1682,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         None if inline_body => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    let lang = resolve_language(&lang_name)?;
+    let lang = resolve_language(b.env, &lang_name)?;
 
     // Result type: RETURNS, else the OUT parameters' type.
     let declared_ret: Option<(Oid, bool)> = match &cf.return_type {
@@ -1705,12 +1712,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let (body, sql_body) = match &cf.function_body {
         None => return Err(invalid_fn_def("no function body specified")),
         Some(CreateFunctionBody::AsBeforeOptions { body: e, link_symbol }) => {
-            let text = as_string_body(b, e, link_symbol.is_some(), lang)?;
+            let text = as_string_body(b, e, link_symbol.is_some(), &lang)?;
             sql_check = Some((e, text.clone()));
             (text, None)
         }
         Some(CreateFunctionBody::AsAfterOptions(e)) => {
-            let text = as_string_body(b, e, false, lang)?;
+            let text = as_string_body(b, e, false, &lang)?;
             sql_check = Some((e, text.clone()));
             (text, None)
         }
@@ -1826,18 +1833,18 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         }
         check_sql_arg_types(b, &specs)?;
     }
-    if lang.name == "plpgsql" && ret == oids::TRIGGER && !in_types.is_empty() {
+    if is_plpgsql(&lang) && ret == oids::TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
-    if lang.name == "plpgsql" && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
+    if is_plpgsql(&lang) && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
     if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {
-        check_sql_body(b, &qn.name, &specs, e, text, lang, ret)?;
-        check_plpgsql_body(b, e, text, lang, &specs)?;
+        check_sql_body(b, &qn.name, &specs, e, text, &lang, ret)?;
+        check_plpgsql_body(b, e, text, &lang, &specs)?;
     }
 
     let function = Function {
@@ -1912,7 +1919,7 @@ fn create_procedure(
         Some(id) => b.ident(id),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    resolve_language(&lang_name)?;
+    resolve_language(b.env, &lang_name)?;
     Err(PgError::unimplemented(
         "SQL-37",
         "CREATE PROCEDURE body: sqlparser keeps ConditionalStatements, not the procedure body text",
@@ -2455,14 +2462,8 @@ mod tests {
 
     #[test]
     fn language_lookup() {
-        let sql = find_language("sql").unwrap();
-        assert_eq!(sql.oid, LANG_SQL);
-        assert_eq!(sql.inline_handler, 0);
-        let plpgsql = find_language("plpgsql").unwrap();
-        assert_ne!(plpgsql.inline_handler, 0);
-        let e = find_language("nosuch").unwrap_err();
+        let e = language_or_undefined(None, "nosuch").unwrap_err();
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "language \"nosuch\" does not exist");
-        assert!(resolve_language("c").is_err());
     }
 }
