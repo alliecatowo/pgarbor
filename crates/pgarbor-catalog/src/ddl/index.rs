@@ -99,7 +99,12 @@ impl<'a> CatalogTxn<'a> {
         match rel.kind {
             RelKind::Table | RelKind::MatView => {}
             RelKind::PartitionedTable => {
-                return Err(PgError::unimplemented("CAT-13", "CREATE INDEX on a partitioned table"));
+                if spec.concurrently {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("cannot create index on partitioned table \"{}\" concurrently", rel.name),
+                    ));
+                }
             }
             other => {
                 return Err(errors::operation_not_supported_for(
@@ -120,6 +125,10 @@ impl<'a> CatalogTxn<'a> {
         }
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
+        if matches!(rel.kind, RelKind::PartitionedTable) {
+            check_partitioned_unique(&rel, spec, &keys, n_key)?;
+            return Err(PgError::unimplemented("CAT-13", "CREATE INDEX on a partitioned table"));
+        }
         let snap = env.snapshot();
         let name = match &spec.name {
             Some(n) => {
@@ -267,6 +276,39 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Index(index))?;
         Ok(oid)
     }
+}
+
+/// `DefineIndex` on a partitioned table: a UNIQUE index must contain every partitioning column of the
+/// key (0A000, DETAIL names the first partition-key column missing from the index key columns).
+/// INCLUDE columns do not count. An expression partition key is not checked yet (0A000).
+fn check_partitioned_unique(rel: &Relation, spec: &IndexSpec, keys: &[IndexKey], n_key: u16) -> Result<()> {
+    if !spec.unique {
+        return Ok(());
+    }
+    let Some(pk) = rel.partition_key.as_ref() else {
+        return Err(PgError::internal("partitioned table without a partition key"));
+    };
+    let key_columns: Vec<Option<i16>> = keys.iter().take(usize::from(n_key)).map(|k| k.column).collect();
+    for &attnum in &pk.columns {
+        if attnum == 0 {
+            return Err(PgError::unimplemented("CAT-13", "unique index on a partitioned table with an expression partition key"));
+        }
+        if key_columns.contains(&Some(attnum)) {
+            continue;
+        }
+        let Some(col) = rel.column(attnum) else {
+            return Err(PgError::internal("partition key refers to a missing column"));
+        };
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "unique constraint on partitioned table must include all partitioning columns",
+        )
+        .with_detail(format!(
+            "UNIQUE constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.",
+            rel.name, col.name
+        )));
+    }
+    Ok(())
 }
 
 /// The relation a DDL operation targets (virtual system relations included).
