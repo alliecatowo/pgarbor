@@ -58,6 +58,7 @@
 //! for the whole statement). Multiple targets with IF EXISTS: every missing one gets its own NOTICE
 //! in argument order, then the existing ones are dropped.
 use crate::builtin::{INFORMATION_SCHEMA_NAMESPACE, PG_CATALOG_NAMESPACE};
+use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
@@ -475,8 +476,10 @@ impl<'a> CatalogTxn<'a> {
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
         if cand.oid < FIRST_NORMAL_OID {
-            // Built-in routines are never dropped by a user statement.
-            return Err(errors::system_catalog_permission("pg_proc"));
+            // Built-in routines are pinned: PG's dependency check names the routine (format_procedure) and
+            // refuses with 2BP01 before any other drop work.
+            let desc = format_signature(env, PG_CATALOG_NAMESPACE, &cand.name, &cand.arg_types, false)?;
+            return Err(errors::required_by_system(&format!("function {desc}")));
         }
         let addr = ObjectAddress::proc(cand.oid);
         self.require_owner(&addr)?;
