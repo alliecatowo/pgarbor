@@ -348,7 +348,7 @@ impl Interp {
             }
             PlStmtKind::Perform { query } => {
                 let text = format!("SELECT {}", query.text);
-                let r = self.run_sql(cx, &text, &|_| Ok(()))?;
+                let r = self.run_sql(cx, &text, query.offset, &|_| Ok(()))?;
                 self.row_count = r.processed;
                 self.set_found(r.processed > 0);
                 Ok(Flow::Normal)
@@ -627,7 +627,7 @@ impl Interp {
     /// Run the query of FOR / RETURN QUERY / OPEN.
     pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
         match q {
-            PlQuery::Static(sql) => self.run_sql(cx, &sql.text, &|stmt| {
+            PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
                 }
@@ -795,7 +795,7 @@ impl Interp {
         if first_word == "call" {
             return self.exec_call_stmt(cx, sql);
         }
-        let r = self.run_sql(cx, &sql.text, &|stmt| {
+        let r = self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
             if let BoundStatement::Copy(c) = stmt {
                 if matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot COPY to/from client in PL/pgSQL"));
@@ -1188,8 +1188,8 @@ impl Interp {
 
     /// CALL inside PL/pgSQL: INOUT / OUT arguments that are variables receive the results.
     fn exec_call_stmt(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Flow> {
-        let targets = self.call_targets(cx, &sql.text)?;
-        let r = self.run_sql(cx, &sql.text, &|_| Ok(()))?;
+        let targets = self.call_targets(cx, sql)?;
+        let r = self.run_sql(cx, &sql.text, sql.offset, &|_| Ok(()))?;
         if r.returns_rows {
             // The output row holds the OUT / INOUT arguments in declared order.
             if let Some(row) = r.rows.into_iter().next() {

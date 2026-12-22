@@ -679,3 +679,18 @@ fn trigger_toggles_do_not_block_readers() {
     assert_eq!(error.sqlstate.code(), "55P03");
     execute(&mut reader, "ROLLBACK");
 }
+
+#[test]
+fn plpgsql_equal_static_statements_are_analysed_each_at_their_own_place() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(x int, touched bool DEFAULT false)");
+    execute(&mut s,"INSERT INTO t(x) VALUES (NULL)");
+    execute(&mut s,"CREATE PROCEDURE p(hit bool, INOUT result bool) LANGUAGE plpgsql AS $$BEGIN result := coalesce(hit, false); END$$");
+    let branch="UPDATE t SET touched = true WHERE t.x = NULL; GET DIAGNOSTICS n = ROW_COUNT; CALL p(x = NULL, called); OPEN c(x = NULL); FETCH c INTO opened; CLOSE c;";
+    execute(&mut s,&format!("CREATE FUNCTION f(second bool, x int) RETURNS text LANGUAGE plpgsql AS $$DECLARE n int; called bool; opened bool; c CURSOR (v bool) FOR SELECT coalesce(v, false); BEGIN IF second THEN {branch} ELSE {branch} END IF; RETURN format('%s %s %s', n, called, opened); END$$"));
+    let text=|v: &str| Datum::Text(v.to_string());
+    execute(&mut s,"SET transform_null_equals=off");
+    assert_eq!(rows(&mut s,"SELECT f(false, NULL)"),vec![vec![text("0 f f")]]);
+    execute(&mut s,"SET transform_null_equals=on");
+    assert_eq!(rows(&mut s,"SELECT f(true, NULL), f(false, NULL)"),vec![vec![text("1 t t"),text("0 f f")]]);
+}
