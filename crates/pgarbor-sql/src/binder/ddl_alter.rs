@@ -1873,6 +1873,11 @@ pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition:
     let Some((oid, kind)) = lookup_target(b, &qn)? else {
         return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
     };
+    // `lookup_target` reports every index as `Index`; the catalog knows the partitioned ones.
+    let kind = match kind {
+        RelKind::Index => b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k),
+        other => other,
+    };
     match kind {
         RelKind::PartitionedIndex => {}
         RelKind::Index => return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind))),
