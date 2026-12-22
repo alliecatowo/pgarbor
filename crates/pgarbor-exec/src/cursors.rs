@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_core::overlay::ReadView;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 
+use crate::rowstore::row_key;
 use crate::runtime::{Executor, RowPosition};
 
 /// `FETCH_ALL`.
@@ -38,17 +40,19 @@ pub struct Portal {
     pub statement: String,
     pub creation_ms: i64,
     pub positions: Rc<CursorPositions>,
+    /// Opened with the cursor when its query locks rows (see [`skip_rewritten`]).
+    pub opened: Option<ReadView>,
 }
 
 /// The table rows behind each row of a cursor, for `WHERE CURRENT OF`: entry 0 is the state before
 /// the first row and names the tables alone. Empty when the cursor's query is not a plain SELECT.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CursorPositions(pub Vec<Vec<RowPosition>>);
 
 /// Where a cursor kept by the session (SQL `DECLARE`) stands.
 #[derive(Debug, Default)]
 pub struct CursorPlace {
-    pub positions: CursorPositions,
+    pub positions: RefCell<CursorPositions>,
     /// As [`Portal::cur`].
     pub cur: Cell<usize>,
     /// WITH HOLD, and its transaction has committed.
@@ -97,7 +101,30 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     if place.held.get() {
         return Err(cursor_state(format!("cursor \"{name}\" is held from a previous transaction")));
     }
-    place.positions.row_of(&name, place.cur.get(), table, &table_name)
+    place.positions.borrow().row_of(&name, place.cur.get(), table, &table_name)
+}
+
+/// PostgreSQL locks a `FOR UPDATE`/`FOR SHARE` cursor's rows as it fetches them, and passes over a
+/// row the cursor's own transaction has updated or deleted since the cursor opened
+/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows among those not fetched yet;
+/// `fetched` counts the rows already passed.
+pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize) {
+    // Entry 0 of the positions precedes the first row; entry `i + 1` belongs to `rows[i]`.
+    if positions.0.len() <= rows.len() {
+        return;
+    }
+    let mut i = fetched.min(rows.len());
+    while i < rows.len() {
+        let rewritten = positions.0[i + 1]
+            .iter()
+            .any(|p| p.locked && p.rowid.is_some_and(|rowid| opened.written(&row_key(p.table, rowid))));
+        if rewritten {
+            rows.remove(i);
+            positions.0.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn cursor_state(message: String) -> PgError {
@@ -105,6 +132,11 @@ fn cursor_state(message: String) -> PgError {
 }
 
 impl CursorPositions {
+    /// Whether the cursor's query has a locking clause.
+    pub fn locks_rows(&self) -> bool {
+        self.0.first().is_some_and(|tables| tables.iter().any(|p| p.locked))
+    }
+
     fn row_of(&self, name: &str, cur: usize, table: Oid, table_name: &str) -> Result<Option<u64>> {
         let Some(tables) = self.0.first() else {
             return Err(cursor_state(format!("cursor \"{name}\" is not a SELECT query")));
@@ -146,6 +178,7 @@ impl Portal {
             statement: String::new(),
             creation_ms: 0,
             positions: Rc::default(),
+            opened: None,
         }
     }
 
@@ -220,6 +253,9 @@ impl Portal {
     pub fn fetch(&mut self, dir: Direction, count: i64, fetch_rows: bool) -> Result<(Vec<Vec<Datum>>, u64)> {
         let mut out: Option<Vec<Vec<Datum>>> = if fetch_rows { Some(Vec::new()) } else { None };
         let mut none: Option<Vec<Vec<Datum>>> = None;
+        if let Some(opened) = &self.opened {
+            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur);
+        }
         let mut dir = dir;
         let mut count = count;
         match dir {

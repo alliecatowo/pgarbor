@@ -32,6 +32,8 @@ mod inheritance_not_null;
 mod large_objects;
 mod explain_plan_shapes;
 mod explain_settings;
+mod locking_cursor;
+mod conflict_concurrency;
 mod pretty_viewdef;
 mod relation_size;
 mod toast_catalog;

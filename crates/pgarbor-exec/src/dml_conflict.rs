@@ -8,7 +8,8 @@
 //! 2. No conflict: `dml_insert::insert_row`; a 23505 from it propagates (no retry: the partial write of
 //!    a failed attempt would stay in the heap); success -> `Inserted`. Record the new rowid in
 //!    `state.touched`.
-//! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row).
+//! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row); under READ COMMITTED the row
+//!    is not locked.
 //! 4. Conflict + `DoUpdate{assignments, where_}`:
 //!    * the conflicting row was already inserted/updated by THIS statement (`rowid` in
 //!      `state.touched`) -> `error::on_conflict_affects_row_twice()` (21000);
@@ -23,6 +24,7 @@
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_core::IsolationLevel;
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
@@ -71,8 +73,12 @@ pub fn insert_or_resolve(
     // from a non-arbiter index, or from a row that was not visible to the probe. It is a real violation,
     // so it propagates and the statement aborts. Retrying would find the entries this attempt already
     // wrote to the heap and to the other indexes, and would turn them into phantom rows.
-    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-        return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
+    // DO NOTHING only needs to know that the row is there. Under REPEATABLE READ and SERIALIZABLE the
+    // row lock is what raises 40001 for a row another transaction changed.
+    let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing)
+        || matches!(ex.txn().isolation(), IsolationLevel::RepeatableRead | IsolationLevel::Serializable);
+    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {
+        return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
     }
     let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
     state.touched.insert((td.oid, rowid));
