@@ -78,3 +78,11 @@ fn a_partitions_own_index_constraint_can_be_renamed() {
     assert_eq!(c.rows("main", "SELECT indexname FROM pg_indexes WHERE tablename = 'p1'"), json!([["k"]]));
     sqlstate(c.sql("main", "ALTER TABLE p1 RENAME CONSTRAINT p_b_check TO z"), "42P16");
 }
+
+#[test]
+fn a_view_of_a_table_without_columns_has_none() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t0(a int); ALTER TABLE t0 DROP COLUMN a; CREATE VIEW v AS SELECT * FROM t0"));
+    assert_eq!(c.rows("main", "SELECT relnatts FROM pg_class WHERE relname = 'v'"), json!([[0]]));
+}
