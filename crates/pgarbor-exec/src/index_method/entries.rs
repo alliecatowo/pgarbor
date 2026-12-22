@@ -14,6 +14,7 @@
 //! | `GinArray` | each distinct element (`keycodec`, NULL elements too) |
 //! | `GinJsonb` | each object key and string element, each other scalar |
 //! | `GinJsonbPath` | for each scalar, a 64-bit hash of the object keys above it and the scalar |
+//! | `GinTsvector` | each distinct lexeme (text encoding); a search reads every entry and is rechecked |
 //!
 //! A key without items (empty array, `{}`) has the single item [`EMPTY`]. A NULL key has no entry: every
 //! operator these methods answer is strict. An item longer than [`MAX_ITEM`] is cut and completed with a
@@ -173,6 +174,12 @@ fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(
         (KeyRule::GinJsonb, Datum::Jsonb(j)) => json_items(env, j, true, &mut out, &mut cut)?,
         (KeyRule::GinJsonbPath, Datum::Jsonb(j)) => json_paths(env, j, 0, &mut out)?,
         (KeyRule::GinJsonb | KeyRule::GinJsonbPath, _) => return Err(unexpected("a jsonb document")),
+        (KeyRule::GinTsvector, Datum::TsVector(t)) => {
+            for lexeme in t.lexemes() {
+                add(&mut out, encoded(env, TypeId::TEXT, &Datum::text(lexeme.word.clone()))?, &mut cut)?;
+            }
+        }
+        (KeyRule::GinTsvector, _) => return Err(unexpected("a tsvector")),
         (KeyRule::Ordered | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
     }
     Ok((out, cut))
@@ -272,6 +279,7 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
             return Ok(Query::Any { items, recheck: true });
         }
         (KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath, SearchTest::Op(s, v)) => (*s, v),
+        (KeyRule::GinTsvector, SearchTest::Op(s, v)) => (*s, v),
         _ => return Err(unknown()),
     };
     let everything_or = |items: Items, recheck: bool| {
@@ -317,6 +325,8 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
             }
             _ => Err(unexpected("text")),
         },
+        // `@@` and `@@@`: the lexemes of a tsquery are not split into entries, so every entry is read.
+        (KeyRule::GinTsvector, 1 | 2) => Ok(Query::Everything { recheck: true }),
         (KeyRule::GinJsonb, 10 | 11) => {
             let mut items = Items::new();
             for e in elements(value)? {

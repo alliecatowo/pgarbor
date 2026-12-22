@@ -65,6 +65,8 @@ pub enum KeyRule {
     GinJsonb,
     /// One entry per path from the root to a scalar of a jsonb document; always rechecked.
     GinJsonbPath,
+    /// One entry per distinct lexeme of a tsvector; every search reads all entries and is rechecked.
+    GinTsvector,
 }
 
 impl KeyRule {
@@ -78,6 +80,8 @@ impl KeyRule {
             // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
             KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
             KeyRule::GinJsonbPath => strategy == 7,
+            // `@@` and `@@@` (tsvector, tsquery).
+            KeyRule::GinTsvector => matches!(strategy, 1 | 2),
         }
     }
     /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
@@ -180,6 +184,7 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
             "array_ops" => Some(KeyRule::GinArray),
             "jsonb_ops" => Some(KeyRule::GinJsonb),
             "jsonb_path_ops" => Some(KeyRule::GinJsonbPath),
+            "tsvector_ops" => Some(KeyRule::GinTsvector),
             _ => None,
         },
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
@@ -208,7 +213,7 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
             let base = pgarbor_types::registry::base_type(env, ty.oid);
             env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
         }
-        KeyRule::Ordered | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
+        KeyRule::Ordered | KeyRule::GinJsonb | KeyRule::GinJsonbPath | KeyRule::GinTsvector => return Ok(rule),
     };
     match stored {
         Some(oid) if keycodec::can_encode(env, oid) => Ok(rule),
@@ -336,6 +341,7 @@ mod tests {
         assert_eq!(key_rule(10064), Some(KeyRule::GinArray));
         assert_eq!(key_rule(10090), Some(KeyRule::GinJsonb));
         assert_eq!(key_rule(10091), Some(KeyRule::GinJsonbPath));
+        assert_eq!(key_rule(10073), Some(KeyRule::GinTsvector));
         for row in builtin_opclass_rows() {
             let rule = key_rule(row.oid);
             match row.method {
@@ -354,6 +360,7 @@ mod tests {
     #[test]
     fn strategies_come_from_the_operator_family() {
         assert_eq!(search_strategy(10064, 2751), Some(2)); // anyarray @> anyarray
+        assert_eq!(search_strategy(10073, 3636), Some(1)); // tsvector @@ tsquery
         assert_eq!(search_strategy(10090, 3246), Some(7)); // jsonb @> jsonb
         assert_eq!(search_strategy(10064, 96), None); // int4 = int4
     }
