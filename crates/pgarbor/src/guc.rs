@@ -511,6 +511,13 @@ impl pgarbor_exec::GucAccess for GucTable {
     fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
         self.set_internal(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
+    fn set_outlives_local(&self, name: &str) -> bool {
+        // A plain SET entry at the current level (PG: a session value, not GUC_SET_LOCAL) replaced the
+        // local one, so it is what stays in force.
+        let inner = self.inner.borrow();
+        let level = inner.levels.len();
+        inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
+    }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
     }

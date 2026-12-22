@@ -204,8 +204,11 @@ fn with_proconfig<T>(
 ) -> Result<T> {
     let config = apply_proconfig(cx, f)?;
     let out = body(cx);
+    // A plain SET made by the body outlives the SET clause when the call succeeds; when the call
+    // fails, the statement's rollback puts the caller's value back.
+    let keep_session = out.is_ok();
     // The body's own error wins over one from putting the settings back.
-    let restored = restore_proconfig(cx, config);
+    let restored = restore_proconfig(cx, config, keep_session);
     out.and_then(|v| restored.map(|()| v))
 }
 
@@ -221,7 +224,7 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSettin
         let user = cx.se.env.current_user();
         if let Err(e) = spi::set_setting(cx, name, value, true) {
             // Put back what was already applied: a handler may carry on after this error.
-            let _ = restore_proconfig(cx, saved);
+            let _ = restore_proconfig(cx, saved, false);
             return Err(e);
         }
         saved.push((name.to_string(), old, user));
@@ -229,10 +232,13 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSettin
     Ok(saved)
 }
 
-fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>) -> Result<()> {
+fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>, keep_session: bool) -> Result<()> {
     let mut restored = Ok(());
     for (name, old, user) in saved.into_iter().rev() {
         let Some(v) = old else { continue };
+        if keep_session && cx.se.guc.set_outlives_local(&name) {
+            continue;
+        }
         // The caller's role was authorized when it was set: it is not checked again. Every other
         // setting is put back even if one fails.
         let result = if name.eq_ignore_ascii_case("role") {

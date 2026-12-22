@@ -49,6 +49,12 @@ pub trait GucAccess {
     fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
         self.set(name, value, is_local).map(|_| ())
     }
+    /// True when a plain `SET` (not `SET LOCAL`) has replaced a local setting of `name` in the current
+    /// level: when a function's `SET` clause ends, such a value stays in force. Adapters without a
+    /// setting stack say no.
+    fn set_outlives_local(&self, _name: &str) -> bool {
+        false
+    }
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
