@@ -3439,7 +3439,7 @@ fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(do_kw) = next_significant(toks, conflict + 1) else { continue };
@@ -3477,7 +3477,7 @@ fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> 
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
