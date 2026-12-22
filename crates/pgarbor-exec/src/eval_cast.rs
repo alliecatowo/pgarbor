@@ -66,7 +66,8 @@ use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::array::Array;
 use pgarbor_types::cast::{apply_cast, plan_cast, record_field_casts, CastContext, CastPlan, CastStep};
 use pgarbor_types::datum::type_mismatch;
-use pgarbor_types::{Datum, TypeEnv, TypeId};
+use pgarbor_types::range::Range;
+use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 
 use crate::context::{EngineServices, ExecContext, SessionEnv};
 use crate::eval::eval;
@@ -84,6 +85,14 @@ pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Da
         return Ok(Datum::Null);
     }
     let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type)?;
+    // An I/O conversion builds its result as the target's input function does, which checks every
+    // domain inside the value. The outer domain's check is already in the cast plan.
+    if c.plan.steps.iter().any(|s| matches!(s, CastStep::ViaIo { .. }))
+        && registry::contains_domain(&ex.se().env, result_type.oid)
+    {
+        let base = registry::base_type(&ex.se().env, result_type.oid);
+        check_container_parts(ex, base, &out)?;
+    }
     check_cast_domains(ex, &c.plan.steps, &out)?;
     Ok(out)
 }
@@ -229,7 +238,23 @@ fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()
                 }
             }
         }
+        Datum::Range(range) if info.is_range() => check_range_bounds(ex, ty, range)?,
+        Datum::Multirange(multi) if info.is_multirange() => {
+            for range in &multi.ranges {
+                check_range_bounds(ex, range.type_oid, range)?;
+            }
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The bounds of a range are values of its subtype, which may be or hold a domain.
+fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> Result<()> {
+    if let Some(subtype) = pgarbor_types::range::range_subtype_of(&ex.se().env, ty) {
+        for bound in range.values() {
+            check_value_domains(ex, subtype, bound)?;
+        }
     }
     Ok(())
 }

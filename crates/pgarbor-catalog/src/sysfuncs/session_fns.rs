@@ -175,7 +175,8 @@ fn branch_admin(ctx: &CatalogCallCtx, function: &str, args: &[Datum]) -> Result<
             }
         }
     };
-    ctx.session.branch_admin(op)?;
+    let role = snap.role(ctx.env.current_user()).ok_or_else(|| PgError::internal("the current role does not exist"))?;
+    ctx.session.branch_admin(op, &role.name)?;
     Ok(Datum::text(result))
 }
 

@@ -271,22 +271,55 @@ impl<'a> CatalogTxn<'a> {
             self.alter_database_owner(&name, new_owner)?;
         }
 
-        let text_search: Vec<_> = self
+        // Aggregates belong to their functions; casts and transforms have no owner.
+        let owned: Vec<ExtObject> = self
             .data()
             .ext
             .values()
-            .filter_map(|obj| match obj {
-                ExtObject::TsConfig(c) if old_roles.contains(&c.owner) => {
-                    Some(ExtObject::TsConfig(crate::model::ext::TsConfig { owner: new_owner, ..c.clone() }))
-                }
-                ExtObject::TsDict(d) if old_roles.contains(&d.owner) => {
-                    Some(ExtObject::TsDict(crate::model::ext::TsDict { owner: new_owner, ..d.clone() }))
-                }
-                _ => None,
+            .filter(|obj| {
+                let owner = match obj {
+                    ExtObject::Operator(o) => o.owner,
+                    ExtObject::OpClass(c) => c.owner,
+                    ExtObject::OpFamily(f) => f.owner,
+                    ExtObject::Conversion(c) => c.owner,
+                    ExtObject::Collation(c) => c.owner,
+                    ExtObject::Extension(e) => e.owner,
+                    ExtObject::TsConfig(c) => c.owner,
+                    ExtObject::TsDict(d) => d.owner,
+                    ExtObject::Language(l) => l.owner,
+                    ExtObject::EventTrigger(t) => t.owner,
+                    ExtObject::Aggregate(_)
+                    | ExtObject::Cast(_)
+                    | ExtObject::Transform(_) => return false,
+                };
+                old_roles.contains(&owner)
             })
+            .cloned()
             .collect();
-        for object in text_search {
-            self.put_ext(object)?;
+        for object in owned {
+            let oid = object.oid();
+            let class = match object {
+                ExtObject::EventTrigger(mut trigger) => {
+                    self.set_event_trigger_owner(&mut trigger, new_owner)?;
+                    self.put_ext(ExtObject::EventTrigger(trigger))?;
+                    continue;
+                }
+                ExtObject::Language(mut language) => {
+                    language.owner = new_owner;
+                    self.put_ext(ExtObject::Language(language))?;
+                    continue;
+                }
+                ExtObject::Operator(_) => ObjClass::Operator,
+                ExtObject::OpClass(_) => ObjClass::OpClass,
+                ExtObject::OpFamily(_) => ObjClass::OpFamily,
+                ExtObject::Conversion(_) => ObjClass::Conversion,
+                ExtObject::Collation(_) => ObjClass::Collation,
+                ExtObject::Extension(_) => ObjClass::Extension,
+                ExtObject::TsConfig(_) => ObjClass::TsConfig,
+                ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                _ => continue,
+            };
+            self.alter_ext_owner(&ObjectAddress::new(class, oid), new_owner)?;
         }
 
         for oid in self.large_objects_owned_by(old_roles)? {

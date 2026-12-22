@@ -42,7 +42,7 @@
 //! yields NULL.
 use pgarbor_catalog::sysfuncs;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
 use pgarbor_types::context::FuncCtx;
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::{Datum, TypeId};
@@ -111,6 +111,19 @@ fn invoke(
     arg_types: &[TypeId],
     result_type: TypeId,
 ) -> Result<Datum> {
+    invoke_collated(ex, handle, strict, args, arg_types, result_type, 0)
+}
+
+/// [`invoke`] with the input collation the call resolved to (0 = the database default).
+fn invoke_collated(
+    ex: &mut Executor,
+    handle: &FuncHandle,
+    strict: bool,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    collation: u32,
+) -> Result<Datum> {
     let proc = handle.proc;
     match handle.imp {
         FuncImpl::Scalar(_) | FuncImpl::External => {}
@@ -135,7 +148,7 @@ fn invoke(
             ));
         }
     }
-    with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, ctx))
+    with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, &FuncCtx { collation, ..*ctx }))
 }
 
 /// Evaluate expressions left to right, collecting their values and static types.
@@ -199,7 +212,8 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             None => {}
         }
     }
-    invoke(ex, &handle, f.strict, &args, &arg_types, result_type)
+    let collation = f.args.iter().find_map(BoundExpr::explicit_result_collation).unwrap_or(0);
+    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, collation)
 }
 
 /// Evaluate an `Op` expression node over `row`.

@@ -631,6 +631,18 @@ struct Ident {
     args: Vec<String>,
 }
 
+/// The identity of a rule or policy: `name on schema.table`.
+fn relation_member(env: &CatalogEnv, namespace: Oid, table: &str, name: &str) -> Result<Ident> {
+    let schema = nsname(env, namespace);
+    Ok(Ident {
+        schema: None,
+        name: None,
+        identity: format!("{} on {}", qi(name)?, qual(&schema, table)?),
+        names: vec![schema, table.to_string(), name.to_string()],
+        args: Vec::new(),
+    })
+}
+
 /// `getObjectTypeDescription` for an object that does not exist.
 fn missing_type_word(class: ObjClass) -> &'static str {
     match class {
@@ -650,6 +662,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Extension => "extension",
         ObjClass::Rewrite => "rule",
         ObjClass::Trigger => "trigger",
+        ObjClass::Policy => "policy",
         ObjClass::Tablespace => "tablespace",
         ObjClass::OpClass => "operator class",
         ObjClass::OpFamily => "operator family",
@@ -823,7 +836,14 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args,
             }))
         }
+        ObjClass::Policy => {
+            let Some((rel, policy)) = describe::user_policy(snap, addr.oid) else { return Ok(None) };
+            Ok(Some(relation_member(env, rel.namespace, &rel.name, &policy.name)?))
+        }
         ObjClass::Rewrite => {
+            if let Some((rel, rule)) = describe::user_rule(snap, addr.oid) {
+                return Ok(Some(relation_member(env, rel.namespace, &rel.name, &rule.name)?));
+            }
             let Some(r) = snap.relation(addr.oid) else { return Ok(None) };
             if !matches!(r.kind, RelKind::View | RelKind::MatView) {
                 return Ok(None);
@@ -859,6 +879,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::Trigger => {
+            let Some(t) = snap.data().triggers.get(&addr.oid) else { return Ok(None) };
+            let Some((ns, table, _)) = snap.class_identity(t.relation) else { return Ok(None) };
+            let schema = nsname(env, ns);
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("{} on {}", qi(&t.name)?, qual(&schema, table)?),
+                names: vec![schema, table.to_string(), t.name.clone()],
+                args: Vec::new(),
+            }))
+        }
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator
@@ -866,7 +898,6 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         | ObjClass::Language
         | ObjClass::AccessMethod
         | ObjClass::Extension
-        | ObjClass::Trigger
         | ObjClass::Tablespace
         | ObjClass::OpClass
         | ObjClass::OpFamily

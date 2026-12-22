@@ -18,7 +18,7 @@ use super::types;
 use crate::diag;
 use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn,
-    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp,
+    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp, SubLinkKind,
 };
 use crate::parser_sqljson::{IS_JSON_MARKER, SQLJSON_MARKER};
 
@@ -117,7 +117,8 @@ fn context_item(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     // An unknown literal stays text, so that malformed input is reported when the query runs.
     let arg = BoundArg::new(coerce::resolve_unknown_output(b, &arg)?, arg.pos);
     let ty = if ty.oid == oids::UNKNOWN { arg.ty() } else { ty };
-    if ty.oid != oids::JSONB && ty.oid != oids::JSON && !is_string(b.env, ty.oid) {
+    let base = base_type_and_typmod(b.env, ty.oid, -1).0;
+    if base != oids::JSONB && base != oids::JSON && !is_string(b.env, ty.oid) {
         return Err(at(diag::cannot_cast(&b.type_name(ty), "jsonb", None), arg.pos));
     }
     coerce::coerce_strict(b, &arg, TypeId::of(oids::JSONB), CastContext::Explicit, CoercionForm::Implicit)
@@ -307,8 +308,28 @@ fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExp
             e
         }
     })?;
-    let returning = match number(&call.spec, "returning") {
-        Some(i) => call.returning(b, Some(i))?,
+    let explicit = match number(&call.spec, "returning") {
+        Some(i) => Some(call.returning(b, Some(i))?),
+        None => None,
+    };
+    // An array or composite column is aggregated without building an array of the rows.
+    let nested = match &array.expr.kind {
+        ExprKind::SubLink(link) => link.subquery.output.first().is_some_and(|c| {
+            c.ty == TypeId::RECORD
+                || pgarbor_types::registry::element_type_of(b.env, c.ty.oid).is_some()
+                || pgarbor_types::registry::type_category(b.env, c.ty.oid) == b'C'
+        }),
+        _ => false,
+    };
+    if nested {
+        let mut expr = array.expr;
+        let ExprKind::SubLink(link) = &mut expr.kind else { return Err(broken()) };
+        link.kind = SubLinkKind::JsonArray;
+        expr.ty = TypeId::of(oids::JSON);
+        return cast_ctor_result(b, expr, explicit.unwrap_or(TypeId::of(oids::JSON)));
+    }
+    let returning = match explicit {
+        Some(ty) => ty,
         None if registry_is_jsonb_array(b.env, array.ty().oid) => TypeId::of(oids::JSONB),
         None => TypeId::of(oids::JSON),
     };
@@ -329,8 +350,18 @@ fn registry_is_jsonb_array(env: &dyn TypeEnv, oid: u32) -> bool {
 pub(super) fn finish_ctor(b: &mut Binder, ctor: JsonCtorExpr, returning: TypeId) -> Result<BoundExpr> {
     let natural = TypeId::of(if returning.oid == oids::JSONB { oids::JSONB } else { oids::JSON });
     let node = BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), natural);
-    if returning == natural {
+    cast_ctor_result(b, node, returning)
+}
+
+/// Convert a constructor's `json` (or `jsonb`) result to its `RETURNING` type.
+fn cast_ctor_result(b: &mut Binder, node: BoundExpr, returning: TypeId) -> Result<BoundExpr> {
+    if returning == node.ty {
         return Ok(node);
+    }
+    if returning.oid == oids::BYTEA {
+        // `absent_on_null` tells deparse that the encoding is the constructor's own `RETURNING`.
+        let ctor = JsonCtorExpr { kind: JsonCtorKind::Encode, args: vec![node], absent_on_null: true, unique_keys: false };
+        return Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), returning));
     }
     let arg = BoundArg::new(node, None);
     coerce::coerce_strict(b, &arg, returning, CastContext::Explicit, CoercionForm::Explicit)

@@ -5,6 +5,15 @@ use crate::numeric::io::parse_numeric;
 use pgarbor_common::{PgError, Result, SqlState};
 
 const MAX_DEPTH: u32 = 128;
+/// Most binary operators in one left-deep chain, which bounds its height (PostgreSQL accepts a
+/// flat chain of 10000 and reports a stack overflow at 30000).
+const MAX_OPERATORS: u32 = 16_000;
+
+fn depth_error() -> PgError {
+    PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(
+        "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
+    )
+}
 
 /// Parse a `jsonpath` literal.
 pub fn parse(src: &str) -> Result<JsonPath> {
@@ -32,13 +41,19 @@ pub fn parse(src: &str) -> Result<JsonPath> {
 /// `@` outside a filter and `last` outside a subscript are rejected (PG `flattenJsonPathParseItem`).
 fn check(node: &Node, in_filter: bool, in_subscript: bool) -> Result<()> {
     let go = |n: &Node| check(n, in_filter, in_subscript);
+    if node.operands().is_some() {
+        let mut rights = Vec::new();
+        let mut left = node;
+        while let Some((a, b)) = left.operands() {
+            rights.push(b);
+            left = a;
+        }
+        go(left)?;
+        return rights.into_iter().rev().try_for_each(go);
+    }
     match node {
         Node::Current if !in_filter => Err(syntax("@ is not allowed in root expressions")),
         Node::Last if !in_subscript => Err(syntax("LAST is allowed only in array subscripts")),
-        Node::And(a, b) | Node::Or(a, b) | Node::Compare(_, a, b) | Node::StartsWith(a, b) | Node::Arith(_, a, b) => {
-            go(a)?;
-            go(b)
-        }
         Node::Not(a) | Node::IsUnknown(a) | Node::Exists(a) | Node::Plus(a) | Node::Minus(a) => go(a),
         Node::LikeRegex { expr, .. } => go(expr),
         Node::Chain(head, steps) => {
@@ -61,6 +76,23 @@ fn check(node: &Node, in_filter: bool, in_subscript: bool) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+fn left_chain_depth(mut node: &Node) -> u32 {
+    let mut depth = 0;
+    while let Some((left, _)) = node.operands() {
+        depth += 1;
+        node = left;
+    }
+    depth
+}
+
+fn push_operator(operators: &mut u32) -> Result<()> {
+    *operators += 1;
+    if *operators > MAX_OPERATORS {
+        return Err(depth_error());
+    }
+    Ok(())
 }
 
 struct Parser {
@@ -130,7 +162,9 @@ impl Parser {
 
     fn or(&mut self) -> Result<Node> {
         let mut left = self.and()?;
+        let mut operators = left_chain_depth(&left);
         while matches!(self.peek(), Tok::Punct("||")) {
+            push_operator(&mut operators)?;
             left = self.predicate(left)?;
             self.pos += 1;
             let right = self.and()?;
@@ -141,7 +175,9 @@ impl Parser {
 
     fn and(&mut self) -> Result<Node> {
         let mut left = self.comparison()?;
+        let mut operators = left_chain_depth(&left);
         while matches!(self.peek(), Tok::Punct("&&")) {
+            push_operator(&mut operators)?;
             left = self.predicate(left)?;
             self.pos += 1;
             let right = self.comparison()?;
@@ -206,12 +242,14 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Node> {
         let mut left = self.multiplicative()?;
+        let mut operators = left_chain_depth(&left);
         loop {
             let op = match self.peek() {
                 Tok::Punct("+") => Arith::Add,
                 Tok::Punct("-") => Arith::Sub,
                 _ => return Ok(left),
             };
+            push_operator(&mut operators)?;
             left = self.value(left)?;
             self.pos += 1;
             let right = self.multiplicative()?;
@@ -221,6 +259,7 @@ impl Parser {
 
     fn multiplicative(&mut self) -> Result<Node> {
         let mut left = self.unary()?;
+        let mut operators = left_chain_depth(&left);
         loop {
             let op = match self.peek() {
                 Tok::Punct("*") => Arith::Mul,
@@ -228,6 +267,7 @@ impl Parser {
                 Tok::Punct("%") => Arith::Mod,
                 _ => return Ok(left),
             };
+            push_operator(&mut operators)?;
             left = self.value(left)?;
             self.pos += 1;
             let right = self.unary()?;
@@ -258,7 +298,7 @@ impl Parser {
     fn enter(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
+            return Err(depth_error());
         }
         Ok(())
     }

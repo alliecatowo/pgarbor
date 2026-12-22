@@ -350,6 +350,8 @@ pub enum PolicyStmt {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateTableAs {
+    /// Written as `SELECT ... INTO`, which event triggers see under its own tag.
+    pub select_into: bool,
     /// Columns from the query output (names after any column list), no constraints.
     pub table: CreateTableSpec,
     pub query: Box<BoundQuery>,

@@ -197,12 +197,20 @@ impl Session {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
             let needs_snapshot = match raw.as_extra() {
-                // Changing the mode of ALL reads nothing unless postponed checks are waiting for it.
-                Some(ExtraStatement::SetConstraints { names: None, .. }) => self.deferred.has_pending(),
+                // Changing constraint modes reads only the catalog, unless postponed checks are waiting.
+                Some(ExtraStatement::SetConstraints { .. }) => self.deferred.has_pending(),
                 _ => statement_needs_snapshot(raw),
             };
             if needs_snapshot {
                 self.live_txn()?.begin_statement()?;
+            }
+            // Constraint names are resolved against the current catalog even without a snapshot,
+            // so the environment of an earlier statement must not be reused.
+            if !needs_snapshot
+                && matches!(raw.as_extra(), Some(ExtraStatement::SetConstraints { names: Some(_), .. }))
+                && !self.live_txn()?.has_snapshot()
+            {
+                self.env = None;
             }
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?

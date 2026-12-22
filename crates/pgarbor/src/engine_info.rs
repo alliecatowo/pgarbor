@@ -28,7 +28,9 @@ use pgarbor_core::{diag, Engine, SessionId, SessionShared};
 use pgarbor_exec::EngineServices;
 use std::sync::Arc;
 
+use crate::bootstrap::read_catalog;
 use crate::database::Database;
+use pgarbor_catalog::acl::RoleGraph;
 use crate::notify::ListenState;
 use crate::prepared::{PreparedStatement, PreparedStore};
 
@@ -42,6 +44,32 @@ pub struct SessionServices<'a> {
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
     pub read_only: bool,
+}
+
+impl SessionServices<'_> {
+    /// The parent of branch `name`, while that parent still exists.
+    fn parent_branch(&self, name: &str) -> Result<Option<String>> {
+        let branches = self.db.list_branches(false)?;
+        let parent = branches.iter().find(|b| b.name == name).and_then(|b| b.parent.clone());
+        Ok(parent.filter(|parent| branches.iter().any(|b| b.name == *parent)))
+    }
+
+    /// `role` must be superuser, or own this database, in the catalog of `branch`.
+    fn require_branch_admin(&self, branch: &str, role: &str) -> Result<()> {
+        let (_, catalog) = read_catalog(self.db, branch)?;
+        let allowed = match (catalog.role_by_name(role), catalog.database_by_name(&self.database_name)) {
+            (Some(role), _) if role.superuser => true,
+            (Some(role), Some(database)) => {
+                RoleGraph::build(&catalog, database.oid)?.has_privs_of_role(role.oid, database.owner)?
+            }
+            _ => false,
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for branch \"{branch}\""))
+            .with_detail("Only superusers and the database owner of a branch may change or copy it."))
+    }
 }
 
 /// PostgreSQL epoch (2000-01-01 00:00:00 UTC) in unix microseconds.
@@ -191,7 +219,7 @@ impl EngineServices for SessionServices<'_> {
         });
         Ok(rows.collect())
     }
-    fn branch_admin(&self, op: BranchOp) -> Result<()> {
+    fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         let what = match &op {
             BranchOp::Create { .. } => "CREATE BRANCH",
             BranchOp::Rename { .. } => "RENAME BRANCH",
@@ -221,6 +249,24 @@ impl EngineServices for SessionServices<'_> {
             }
             Ok(())
         };
+        // Roles are per branch: rights in this one say nothing about another.
+        let touched = match &op {
+            BranchOp::Create { from: Some(from), .. } => vec![from.clone()],
+            BranchOp::Create { from: None, .. } => Vec::new(),
+            BranchOp::Rename { name, .. } | BranchOp::Delete { name } => vec![name.clone()],
+            BranchOp::Snapshot { branch, .. } => vec![branch.clone()],
+            BranchOp::Reset { name, from, snapshot } => {
+                let source = match (from, snapshot) {
+                    (_, Some(_)) => None,
+                    (Some(from), None) => Some(from.clone()),
+                    (None, None) => self.parent_branch(name)?,
+                };
+                std::iter::once(name.clone()).chain(source).collect()
+            }
+        };
+        for branch in touched {
+            self.require_branch_admin(&branch, role)?;
+        }
         match op {
             BranchOp::Create { name, from, snapshot } => {
                 let from = match from {
@@ -336,6 +382,27 @@ mod tests {
         // Huge inputs saturate instead of wrapping.
         let v = unix_ms_to_timestamptz(u64::MAX);
         assert!(v > 0);
+    }
+
+    #[test]
+    fn target_superuser_can_administer_branch_without_matching_database() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("CREATE ROLE plain").expect("create role");
+        db.create_branch("dev", "main").expect("create branch");
+        let shared = s.handle.shared().clone();
+        let svc = SessionServices {
+            db: &db,
+            shared: &shared,
+            prepared: &s.prepared,
+            listen: &s.listen,
+            database_name: "missing".to_string(),
+            in_block: false,
+            read_only: false,
+        };
+        svc.require_branch_admin("dev", "postgres").expect("target superuser");
+        assert_eq!(svc.require_branch_admin("dev", "plain").unwrap_err().sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(svc.require_branch_admin("dev", "absent").unwrap_err().sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
     }
 
     #[test]

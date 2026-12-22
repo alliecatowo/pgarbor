@@ -18,7 +18,8 @@
 //! * `session_fns`: `nextval` needs `USAGE` or `UPDATE` on the sequence, `currval` `SELECT` or `USAGE`,
 //!   `setval` `UPDATE`.
 //! Foreign-key checks run with the privileges of the table OWNER (no check); catalog-owned virtual
-//! relations (`oid < 16384`) are readable by everyone.
+//! relations (`oid < 16384`) are readable by everyone, except the restricted ones
+//! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
 //! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
 //! apply to the underlying tables (security-definer semantics of plain views) - v1 checks the view itself
@@ -70,11 +71,16 @@ pub(crate) fn require_relation_privilege_as(
     if mode == 0 {
         return Ok(());
     }
-    // pg_catalog-style relations are readable by everyone (PG grants PUBLIC SELECT on them).
-    if rel < FIRST_NORMAL_OID && mode & !acl_mode::SELECT == 0 {
+    let snap = se.env.snapshot();
+    let restricted = if rel < FIRST_NORMAL_OID {
+        snap.relation(rel).and_then(|r| RESTRICTED_CATALOGS.iter().find(|(name, ..)| *name == r.name))
+    } else {
+        None
+    };
+    // PostgreSQL grants PUBLIC SELECT on ordinary catalog relations.
+    if rel < FIRST_NORMAL_OID && restricted.is_none() && mode & !acl_mode::SELECT == 0 {
         return Ok(());
     }
-    let snap = se.env.snapshot();
     let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
     if graph.is_superuser(user) {
@@ -87,6 +93,12 @@ pub(crate) fn require_relation_privilege_as(
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
 
+    // pg_read_all_data grants SELECT on every relation independently of its ACL. The
+    // predefined stats role separately receives SELECT on the restricted statistics views.
+    if mode & acl_mode::SELECT != 0 && (graph.has_privs_of_role(user, PG_READ_ALL_DATA)?
+        || (restricted.is_some_and(|(_, stats)| *stats) && graph.has_privs_of_role(user, PG_READ_ALL_STATS)?)) {
+        return Ok(());
+    }
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
     if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
         return Ok(());
@@ -113,6 +125,38 @@ pub(crate) fn require_relation_privilege_as(
     Err(permission_denied_for(relation_word(r.kind), &r.name))
 }
 
+/// The `pg_catalog` relations PUBLIC may not read (PG revokes it in `system_views.sql`), with
+/// whether `pg_read_all_stats` is granted SELECT. `pg_subscription` is absent:
+/// PUBLIC may read every column of it but `subconninfo`.
+const RESTRICTED_CATALOGS: &[(&str, bool)] = &[
+    ("pg_authid", false),
+    ("pg_largeobject", false),
+    ("pg_statistic", false),
+    ("pg_statistic_ext_data", false),
+    ("pg_user_mapping", false),
+    ("pg_aios", true),
+    ("pg_backend_memory_contexts", true),
+    ("pg_config", false),
+    ("pg_file_settings", false),
+    ("pg_hba_file_rules", false),
+    ("pg_ident_file_mappings", false),
+    ("pg_replication_origin_status", false),
+    ("pg_shadow", false),
+    ("pg_shmem_allocations", true),
+    ("pg_shmem_allocations_numa", true),
+];
+
+const PG_READ_ALL_DATA: Oid = 6181;
+const PG_READ_ALL_STATS: Oid = 3375;
+
+/// Catalog scans share the ordinary relation privilege check, including inherited role grants.
+pub(crate) fn require_catalog_select(se: &SessionEnv, rel: Oid, check_as: Option<Oid>) -> Result<()> {
+    if rel >= FIRST_NORMAL_OID {
+        return Ok(());
+    }
+    require_relation_privilege_as(se, rel, acl_mode::SELECT, &[], check_as)
+}
+
 /// Require ANY of the privilege bits `mode` on sequence `seq` (`USAGE | UPDATE` for nextval ...).
 ///
 /// Superusers pass; otherwise the sequence's ACL (`acldefault(Sequence)` when `Sequence::acl` is None)
@@ -131,6 +175,9 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
         return Ok(());
     }
     let s = snap.sequence(seq).ok_or_else(|| missing_relation(seq))?;
+    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
+        return Ok(());
+    }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;
     if privilege_mask(&graph, user, s.owner, &acl, mode, false)? != 0 {
         return Ok(());

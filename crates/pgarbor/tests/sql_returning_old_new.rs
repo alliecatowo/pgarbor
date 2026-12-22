@@ -27,3 +27,19 @@ fn missing_row_versions_read_as_null_in_every_form() {
     let got = rows(&mut s, "DELETE FROM t RETURNING (old).n, new IS NULL");
     assert_eq!(got, vec![vec![Datum::Int4(4), Datum::Bool(true)]]);
 }
+
+#[test]
+fn sub_query_view_columns_read_the_row_version() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s(id int, x int); INSERT INTO s VALUES (1,10),(2,20)");
+    execute(&mut s, "CREATE TABLE t(id int, a int); INSERT INTO t VALUES (1,1)");
+    execute(&mut s, "CREATE VIEW v AS SELECT id, a, (SELECT x FROM s WHERE s.id = t.a) m FROM t");
+
+    let got = rows(&mut s, "UPDATE v SET a = 2 RETURNING old.m, new.m");
+    assert_eq!(got, vec![vec![Datum::Int4(10), Datum::Int4(20)]]);
+    let got = rows(&mut s, "INSERT INTO v(id, a) VALUES (5, 1) RETURNING old.m");
+    assert_eq!(got, vec![vec![Datum::Null]]);
+    let got = rows(&mut s, "DELETE FROM v WHERE id = 5 RETURNING new.m");
+    assert_eq!(got, vec![vec![Datum::Null]]);
+}

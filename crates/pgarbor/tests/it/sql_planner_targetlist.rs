@@ -110,3 +110,19 @@ fn explain_scan_uses_filter_selectivity_and_fixed_type_widths() {
         assert!(line.contains(expected), "{query}: {line}");
     }
 }
+
+#[test]
+fn a_whole_row_missing_from_an_outer_join_is_null() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = crate::support::session(&db, "main");
+    // A row of NULLs that exists is still a row; one the join did not find is NULL.
+    for (source, missing) in [
+        ("(SELECT 1 AS x, 2 AS y WHERE false) s ON true", true),
+        ("(SELECT NULL::int AS x OFFSET 0) s ON false", true),
+        ("(VALUES (NULL::int, NULL::int)) s(x, y) ON true", false),
+    ] {
+        let sql = format!("SELECT s::text FROM (SELECT 1) a LEFT JOIN {source}");
+        let row = crate::support::rows(&mut s, &sql).remove(0);
+        assert_eq!(row[0] == pgarbor_types::Datum::Null, missing, "{sql}");
+    }
+}

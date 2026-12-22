@@ -174,3 +174,19 @@ fn tables_with_pending_events_cannot_be_altered() {
     // The constraint goes with the referenced table, and its pending check with it.
     execute(&mut s, "BEGIN; INSERT INTO c VALUES (1, 7); DROP TABLE p CASCADE; COMMIT");
 }
+
+#[test]
+fn naming_a_constraint_takes_no_transaction_snapshot() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "CREATE TABLE p(id int primary key)",
+        "CREATE TABLE c(id int, CONSTRAINT c_fk FOREIGN KEY (id) REFERENCES p DEFERRABLE)",
+        "BEGIN",
+        "SET CONSTRAINTS c_fk DEFERRED",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "COMMIT",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+}

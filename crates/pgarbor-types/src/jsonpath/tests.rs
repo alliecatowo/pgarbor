@@ -89,3 +89,43 @@ fn methods_and_predicates() {
     );
     assert_eq!(run("[1,2,3]", "strict $[2 to 1]").unwrap_err(), "jsonpath array subscript is out of bounds");
 }
+
+#[test]
+fn long_operator_chains_do_not_overflow_the_stack() {
+    let sum = format!("${}", " + 1".repeat(10_000));
+    let printed = parse(&sum).unwrap().to_text().unwrap();
+    assert!(printed.ends_with(" + 1)"));
+    assert_eq!(run("1", &sum).unwrap(), ["10001"]);
+    let any = format!("$ ? (@ == 0{})", " || @ == 1".repeat(5_000));
+    assert_eq!(run("1", &any).unwrap(), ["1"]);
+    let long = format!("${}", " + 1".repeat(200_000));
+    assert_eq!(parse(&long).unwrap_err().message, "stack depth limit exceeded");
+}
+
+#[test]
+fn wide_independent_index_expressions_are_not_a_deep_operator_chain() {
+    let path = format!("$[{}]", vec!["0+0"; 16_001].join(","));
+    assert!(parse(&path).is_ok());
+}
+
+#[test]
+fn radix_literals_are_arbitrary_precision() {
+    assert_eq!(run("1", "0x100000000000000000000000000000000").unwrap(), ["340282366920938463463374607431768211456"]);
+}
+
+
+#[test]
+fn lax_existence_checks_stop_at_the_first_item() {
+    let exists = |doc: &str, path: &str| {
+        let doc = parse_jsonb(doc).ok()?;
+        let path = parse(path).ok()?;
+        let vars = Vars::default();
+        let io = IoConfig::default();
+        let zone = Zone { io: &io, use_tz: false };
+        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, false).ok().map(|f| !f.items.is_empty())
+    };
+    assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
+    assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));
+    assert_eq!(exists(r#"["x", 1]"#, "$[*].abs()"), None);
+    assert_eq!(exists(r#"[1, "x"]"#, "strict $[*].abs()"), None);
+}

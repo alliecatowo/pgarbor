@@ -572,7 +572,7 @@ impl<'a> CatalogTxn<'a> {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     true
                 }
-                ObjClass::AccessMethod | ObjClass::Tablespace => {
+                ObjClass::AccessMethod | ObjClass::Tablespace | ObjClass::Policy => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };

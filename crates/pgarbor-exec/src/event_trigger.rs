@@ -33,6 +33,7 @@ fn excluded(addr: &ObjectAddress) -> bool {
 fn event_tag(stmt: &BoundStatement) -> Option<String> {
     use BoundStatement as S;
     let tag = match stmt {
+        S::CreateTableAs(c) if c.select_into => "SELECT INTO".to_string(),
         S::CreateTableAs(_) => "CREATE TABLE AS".to_string(),
         S::Comment { addr, .. } if excluded(addr) => return None,
         S::Grant { specs, .. }

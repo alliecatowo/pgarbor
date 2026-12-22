@@ -351,7 +351,12 @@ pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, tab
             .ok_or_else(|| PgError::unimplemented("EXE-35", "DROP TRIGGER target relation"))?;
         let trigger = ddl.data().triggers.values().find(|t| t.relation == relation && t.name == name);
         match trigger {
-            Some(t) => ddl.remove(ObjKind::Trigger, t.oid),
+            Some(t) => {
+                let oid = t.oid;
+                ddl.remove(ObjKind::Trigger, oid)?;
+                ddl.record_dropped(ObjectAddress::new(ObjClass::Trigger, oid));
+                Ok(())
+            }
             None => {
                 let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                 if if_exists {

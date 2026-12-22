@@ -169,8 +169,8 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn branches(&self) -> Result<Vec<BranchRow>> {
         self.se.services.branches()
     }
-    fn branch_admin(&self, op: BranchOp) -> Result<()> {
-        self.se.services.branch_admin(op)
+    fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
+        self.se.services.branch_admin(op, role)
     }
     fn backend_pid(&self) -> i32 {
         self.se.services.backend_pid()

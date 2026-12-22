@@ -8,7 +8,7 @@ use pgarbor_sql::ir::{
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
-use pgarbor_types::jsonpath::exec::{execute, Found};
+use pgarbor_types::jsonpath::exec::{execute, execute_exists, Found};
 use pgarbor_types::jsonpath::{self, Item, JsonPath, Vars};
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 use std::borrow::Cow;
@@ -130,7 +130,8 @@ fn apply(
     let selected = {
         let vars = Vars { named: vars.clone() };
         let zone = Zone { io: &ex.cx.se.io, use_tz: false };
-        execute(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
+        let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
     };
     let result = match selected {
         Ok(Selected::Value(item)) => coerce_item(ex, e, ty, item, row),
@@ -295,14 +296,8 @@ fn on_behavior(
     cause: Option<PgError>,
     row: &[Datum],
 ) -> Result<Datum> {
-    let container = |ex: &mut Executor, j: Jsonb| {
-        if e.coerce_from.oid == oids::JSONB {
-            finish(ex, e, Datum::Jsonb(j), row)
-        } else {
-            let text = pgarbor_types::json::io::format_jsonb(&j)?;
-            coerce_text(ex, e, &text, row)
-        }
-    };
+    // An empty container becomes the returning type the same way a matched one does.
+    let container = |ex: &mut Executor, j: Jsonb| coerce_item(ex, e, ty, Some(Item::Json(Cow::Owned(j))), row);
     match behavior {
         None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, ty, false, row),
         None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),

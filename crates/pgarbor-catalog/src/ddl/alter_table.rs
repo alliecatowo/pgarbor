@@ -94,6 +94,8 @@
 //!   new type's defaults; custom bounds out of range -> 22023 `MAXVALUE (...) is out of range for
 //!   sequence data type smallint`);
 //! - queues `FollowUp::RewriteTable{table}` when `needs_rewrite` (indexes are rebuilt by the rewrite).
+use std::collections::BTreeSet;
+
 use super::common::{is_system_column_name, validate_column_specs, MAX_COLUMNS};
 use super::spec::*;
 use crate::env::CatalogEnv;
@@ -251,23 +253,53 @@ impl<'a> CatalogTxn<'a> {
         Ok(StoredExpr::new(sql).with_deps(vec![ObjectAddress::relation(seq)]))
     }
 
-    /// Composite type changed: every table column declared with it must be empty (executor check).
-    fn queue_composite_followups(&mut self, composite: &Relation) -> Result<()> {
+    /// Every table column that stores values of `composite`, directly or inside an array, domain,
+    /// range, multirange or other composite type (PG `find_composite_type_dependencies`).
+    fn columns_storing(&mut self, composite: &Relation) -> Result<Vec<(Oid, i16)>> {
         let snap = self.snapshot()?;
-        let mut ups = Vec::new();
-        for r in snap.user_relations() {
-            if !matches!(r.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::MatView) {
-                continue;
-            }
-            for c in r.visible_columns() {
-                let t = c.type_id.oid;
-                if t == composite.rowtype || (composite.array_type != 0 && t == composite.array_type) {
-                    ups.push(FollowUp::RequireEmptyTable { table: r.oid, attnum: c.attnum, type_oid: composite.rowtype });
+        let mut containing = BTreeSet::from([composite.rowtype]);
+        if composite.array_type != 0 {
+            containing.insert(composite.array_type);
+        }
+        loop {
+            let before = containing.len();
+            for ty in self.data().types.values() {
+                let holds = match &ty.def {
+                    TypeDef::Domain { base, .. } => containing.contains(&base.oid),
+                    TypeDef::Range(range) => containing.contains(&range.subtype),
+                    TypeDef::Multirange { range, .. } => containing.contains(range),
+                    _ => false,
+                };
+                if holds {
+                    containing.insert(ty.oid);
+                    if ty.array_type != 0 {
+                        containing.insert(ty.array_type);
+                    }
                 }
             }
+            for r in snap.user_relations().filter(|r| r.kind == RelKind::CompositeType) {
+                if r.visible_columns().any(|c| containing.contains(&c.type_id.oid)) {
+                    containing.insert(r.rowtype);
+                    if r.array_type != 0 {
+                        containing.insert(r.array_type);
+                    }
+                }
+            }
+            if containing.len() == before {
+                break;
+            }
         }
-        for u in ups {
-            self.follow_up(u);
+        Ok(snap
+            .user_relations()
+            .filter(|r| matches!(r.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::MatView))
+            .flat_map(|r| r.visible_columns().filter(|c| containing.contains(&c.type_id.oid)).map(|c| (r.oid, c.attnum)))
+            .collect())
+    }
+
+    /// Composite type changed: every table column that stores it must be empty (executor check).
+    fn queue_composite_followups(&mut self, composite: &Relation) -> Result<()> {
+        for (table, attnum) in self.columns_storing(composite)? {
+            self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype });
         }
         Ok(())
     }
@@ -886,7 +918,13 @@ impl<'a> CatalogTxn<'a> {
         })?;
 
         if rel.kind == RelKind::CompositeType {
-            self.queue_composite_followups(&rel)?;
+            // PostgreSQL refuses this whether or not the tables have rows.
+            if let Some(&(user, attnum)) = self.columns_storing(&rel)?.first() {
+                let table = self.data().relations.get(&user);
+                let column = table.and_then(|t| t.visible_columns().find(|c| c.attnum == attnum).map(|c| format!("{}.{}", t.name, c.name)));
+                let column = column.ok_or_else(|| PgError::internal(format!("cache lookup failed for relation {user}")))?;
+                return Err(errors::cannot_alter_type_column_uses_it(&rel.name, &column));
+            }
         } else if needs_rewrite && rel.kind.has_storage() {
             self.follow_up(FollowUp::RewriteTable { table });
         }

@@ -9,10 +9,14 @@
 //! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS DISTINCT FROM "\0isjson.."`.
 //! * `FORMAT JSON` on a constructor argument becomes a `::json` cast; `JSON(x ..)` with clauses
 //!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
+use std::collections::HashSet;
+
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::numeric::Numeric;
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
@@ -126,6 +130,41 @@ fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
+/// Mark CTE names with column lists in a `WITH [RECURSIVE]` clause. Their parentheses resemble
+/// function arguments, but an `AS materialized` output or table alias can follow a real call.
+fn mark_cte_names(toks: &[TokenWithSpan], with: usize, names: &mut HashSet<usize>) {
+    let mut c = Cursor { toks, at: with + 1 };
+    c.eat("RECURSIVE");
+    while matches!(c.peek(), Some(Token::Word(_))) {
+        let name = c.at;
+        c.at += 1;
+        let columns = matches!(c.peek(), Some(Token::LParen));
+        if columns {
+            let Some(end) = close_of(toks, c.at) else { break };
+            c.at = end + 1;
+        }
+        if !c.eat("AS") {
+            break;
+        }
+        if c.eat("NOT") && !c.is(0, "MATERIALIZED") {
+            break;
+        }
+        c.eat("MATERIALIZED");
+        if !matches!(c.peek(), Some(Token::LParen)) {
+            break;
+        }
+        let Some(end) = close_of(toks, c.at) else { break };
+        if columns {
+            names.insert(name);
+        }
+        c.at = end + 1;
+        if !matches!(c.peek(), Some(Token::Comma)) {
+            break;
+        }
+        c.at += 1;
+    }
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut out = Vec::new();
     let mut c = Cursor { toks, at: 0 };
@@ -226,10 +265,14 @@ impl Rewriter<'_> {
             return Err(PgError::new(pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
         }
         let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        let mut cte_names = HashSet::new();
         let mut i = 0;
         while i < toks.len() {
             let t = &toks[i];
             let w = word(t);
+            if w.as_deref() == Some("WITH") {
+                mark_cte_names(toks, i, &mut cte_names);
+            }
             if w.as_deref() == Some("IS") {
                 if let Some((marker, used)) = is_json(&toks[i..]) {
                     out.push(t.clone());
@@ -241,8 +284,12 @@ impl Rewriter<'_> {
                 }
             }
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
-            let call = !qualified && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
-            if let (true, Some(name), Some(end)) = (call, w.as_deref(), close_of(toks, i + 1)) {
+            // `AS name(...)` is an alias, not a call.
+            let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
+            let call = !qualified && !alias && !cte_names.contains(&i)
+                && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            let end = if call { close_of(toks, i + 1) } else { None };
+            if let (Some(name), Some(end)) = (w.as_deref(), end) {
                 let inner = &toks[i + 2..end];
                 let replaced = match name {
                     "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {
@@ -264,7 +311,8 @@ impl Rewriter<'_> {
                     "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
                         let inner = self.expand(inner)?;
                         let mut call = vec![t.clone(), toks[i + 1].clone()];
-                        call.extend(format_as_cast(&inner));
+                        let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
+                        call.extend(format_as_cast(&inner, object));
                         call.push(toks[end].clone());
                         Some(call)
                     }
@@ -596,6 +644,9 @@ impl Rewriter<'_> {
         if list.is_empty() {
             return Err(self.near(c, name));
         }
+        if matches!(body.last().map(|t| &t.token), Some(Token::Comma)) {
+            return Err(self.near(&Cursor { toks: c.toks, at: end }, name));
+        }
         Ok(Jsonb::Array(list))
     }
 
@@ -647,22 +698,53 @@ impl Rewriter<'_> {
     }
 }
 
-/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `value::json`.
-fn format_as_cast(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(toks.len());
+/// Parse the object key as an expression. The first unconsumed token is the separator, if any;
+/// identifiers named VALUE inside the key are consumed by the expression parser.
+fn object_key_separator(toks: &[TokenWithSpan], start: usize) -> Option<usize> {
+    let mut c = Cursor { toks, at: start };
+    let pair = c.until(|c| matches!(c.peek(), Some(Token::Comma)));
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).with_recursion_limit(crate::parser::RECURSION_LIMIT)
+        .with_tokens_with_locations(pair.to_vec());
+    parser.parse_expr().ok()?;
+    let sep = parser.next_token();
+    (matches!(sep.token, Token::Colon) || word(&sep).as_deref() == Some("VALUE"))
+        .then(|| start + parser.get_current_index())
+}
+
+/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `CAST(value AS json)`, where
+/// `value` is the whole argument. `object` says that `:` and `VALUE` separate a key from its value.
+fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut c = Cursor { toks, at: 0 };
+    let mut depth = 0usize;
+    // Where the current argument starts in `out`.
+    let mut start = 0;
+    let mut separator = if object { object_key_separator(toks, 0) } else { None };
     while let Some(t) = toks.get(c.at) {
         // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
         let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
-        if eat_format(&mut c) {
+        if depth == 0 && eat_format(&mut c) {
             if !after_returning {
-                out.push(synth(Token::DoubleColon, t));
-                out.push(keyword("JSON", t));
+                let value = out.split_off(start);
+                out.extend([keyword("CAST", t), synth(Token::LParen, t)]);
+                out.extend(value);
+                out.extend([keyword("AS", t), keyword("JSON", t), synth(Token::RParen, t)]);
             }
             continue;
         }
         out.push(t.clone());
         c.at += 1;
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                start = out.len();
+                separator = if object { object_key_separator(toks, c.at) } else { None };
+            }
+            _ if depth == 0 && separator == Some(c.at - 1) => start = out.len(),
+            _ => {}
+        }
     }
     out
 }
@@ -689,4 +771,24 @@ fn is_json(toks: &[TokenWithSpan]) -> Option<(String, usize)> {
         c.eat("KEYS");
     }
     Some((format!("{IS_JSON_MARKER} {} {kind} {}", u8::from(negated), u8::from(unique)), c.at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::tokenizer::Tokenizer;
+
+    #[test]
+    fn nested_json_array_queries_keep_one_copy_per_level() -> Result<()> {
+        let levels = 8;
+        let query = format!("SELECT {}1{}", "JSON_ARRAY(SELECT ".repeat(levels), ")".repeat(levels));
+        let src = SourceMap::new(&query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &query)
+            .tokenize_with_location().expect("tokenize");
+        let rewritten = rewrite(&tokens, &src)?.expect("rewritten");
+        let calls = rewritten.iter().filter(|t| matches!(&t.token,
+            Token::Word(w) if w.quote_style == Some('"') && w.value == SQLJSON_MARKER)).count();
+        assert_eq!(calls, levels);
+        Ok(())
+    }
 }

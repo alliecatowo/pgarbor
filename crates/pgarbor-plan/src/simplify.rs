@@ -38,7 +38,7 @@ use std::cmp::Ordering;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
-    ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
+    CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
@@ -110,8 +110,12 @@ pub fn make_and(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 /// Simplify `e` bottom-up. `case_val` is the constant simple-CASE operand that `CaseTestValue`
 /// placeholders read (PG `context->case_val`); `None` outside a constant-operand CASE.
 fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    let collation = match &e.kind {
+        ExprKind::Case(_) | ExprKind::Coalesce(_) => e.explicit_result_collation(),
+        _ => None,
+    };
     let BoundExpr { kind, ty } = e;
-    match kind {
+    let simplified = match kind {
         ExprKind::CaseTestValue => Ok(match case_val {
             Some(d) => BoundExpr::constant(d.clone(), ty),
             None => BoundExpr { kind: ExprKind::CaseTestValue, ty },
@@ -125,7 +129,15 @@ fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<Bou
             }
             Ok(rewrite(e))
         }
+    }?;
+    // CASE and COALESCE determine their result collation before pruning unreachable inputs.
+    // The selected expression may carry no explicit collation even when the original did.
+    if let Some(collation) = collation {
+        if simplified.explicit_result_collation() != Some(collation) {
+            return Ok(BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: simplified, collation })), ty));
+        }
     }
+    Ok(simplified)
 }
 
 /// PG `eval_const_expressions` CASE handling (clauses.c, `T_CaseExpr`).

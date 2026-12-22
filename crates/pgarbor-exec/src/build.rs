@@ -9,8 +9,8 @@
 //!    resulting `PlanStream::actuals()` vector onto the plan in exactly that order);
 //! 3. builds a `SubPlanRt` per `Plan::subplans` entry and a `CteRt` per `Plan::ctes` entry;
 //! 4. returns the resumable [`PlanStream`]. Nothing has executed yet: a plan that writes runs as a
-//!    whole on the first fetch, data-modifying CTEs first (PG runs them to completion even when
-//!    unreferenced).
+//!    whole on the first fetch; data-modifying CTEs run when first read, the unread ones last (PG
+//!    runs them to completion even when unreferenced).
 //! Per-node builders live in the `node_*` modules and have the signature
 //! `fn(node: &PlanNode, spec: &<NodeStruct>, b: &mut BuildCtx) -> Result<Box<dyn RowSource>>`:
 //! they COPY what they need out of the plan node (module `runtime` docs: operators own their data)

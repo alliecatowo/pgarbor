@@ -15,6 +15,34 @@ pub enum Item<'a> {
     Datetime(Dt),
 }
 
+fn arithmetic_step<'a>(op: Arith, left: &[Item<'a>], right: &[Item<'a>]) -> Exec<Item<'a>> {
+    let sym = match op {
+        Arith::Add => "+",
+        Arith::Sub => "-",
+        Arith::Mul => "*",
+        Arith::Div => "/",
+        Arith::Mod => "%",
+    };
+    let single = |v: &[Item<'a>], side: &str| -> Exec<Numeric> {
+        match v {
+            [one] => one.number().cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| soft(b"22038", format!("{side} operand of jsonpath operator {sym} is not a single numeric value")))
+    };
+    let x = single(left, "left")?;
+    let y = single(right, "right")?;
+    let r = match op {
+        Arith::Add => arith::add(&x, &y),
+        Arith::Sub => arith::sub(&x, &y),
+        Arith::Mul => arith::mul(&x, &y),
+        Arith::Div => arith::div(&x, &y),
+        Arith::Mod => arith::modulo(&x, &y),
+    }
+    .map_err(Fail::Soft)?;
+    Ok(Item::owned(Jsonb::Number(r)))
+}
+
 impl<'a> Item<'a> {
     pub fn owned(j: Jsonb) -> Item<'a> {
         Item::Json(Cow::Owned(j))
@@ -104,6 +132,8 @@ impl<'a> Vars<'a> {
 enum Fail {
     Soft(PgError),
     Hard(PgError),
+    /// An existence check has its first item: nothing more needs evaluating.
+    Stop,
 }
 
 impl From<PgError> for Fail {
@@ -156,6 +186,10 @@ struct Walker<'v, 'a> {
     last: Option<usize>,
     /// Number of objects `.keyvalue()` has generated, for their ids.
     generated: i64,
+    /// Only whether the path yields an item matters (lax existence checks).
+    first_only: bool,
+    /// How many `eval` calls are active; the path's own result list is filled at depth one.
+    nesting: u32,
 }
 
 const MAX_DEPTH: u32 = 512;
@@ -170,7 +204,19 @@ impl<'v, 'a> Walker<'v, 'a> {
         if self.strict && !self.ignore_structural { Err(soft(code, msg)) } else { Ok(()) }
     }
 
+    /// Stop an existence check that has just added an item to the path's own result list.
+    fn halt(&self) -> Exec<()> {
+        if self.first_only && self.nesting == 1 { Err(Fail::Stop) } else { Ok(()) }
+    }
+
     fn eval(&mut self, node: &Node, cur: &Item<'a>, out: &mut Vec<Item<'a>>) -> Exec<()> {
+        self.nesting += 1;
+        let result = self.eval_node(node, cur, out);
+        self.nesting -= 1;
+        result
+    }
+
+    fn eval_node(&mut self, node: &Node, cur: &Item<'a>, out: &mut Vec<Item<'a>>) -> Exec<()> {
         match node {
             Node::Null => out.push(Item::owned(Jsonb::Null)),
             Node::Bool(b) => out.push(Item::owned(Jsonb::Bool(*b))),
@@ -191,7 +237,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                 }
                 done?;
             }
-            Node::Arith(op, a, b) => out.push(self.arithmetic(*op, a, b, cur)?),
+            Node::Arith(..) => out.push(self.arithmetic(node, cur)?),
             Node::Plus(a) | Node::Minus(a) => {
                 let minus = matches!(node, Node::Minus(_));
                 for item in self.unwrapped(a, cur)? {
@@ -201,6 +247,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                     };
                     let v = if minus { arith::neg(n)? } else { n.clone() };
                     out.push(Item::owned(Jsonb::Number(v)));
+                    self.halt()?;
                 }
             }
             predicate => {
@@ -239,34 +286,20 @@ impl<'v, 'a> Walker<'v, 'a> {
         Ok(out)
     }
 
-    fn arithmetic(&mut self, op: Arith, a: &Node, b: &Node, cur: &Item<'a>) -> Exec<Item<'a>> {
-        let sym = match op {
-            Arith::Add => "+",
-            Arith::Sub => "-",
-            Arith::Mul => "*",
-            Arith::Div => "/",
-            Arith::Mod => "%",
-        };
-        let left = self.unwrapped(a, cur)?;
-        let right = self.unwrapped(b, cur)?;
-        let single = |v: &[Item<'a>], side: &str| -> Exec<Numeric> {
-            match v {
-                [one] => one.number().cloned(),
-                _ => None,
-            }
-            .ok_or_else(|| soft(b"22038", format!("{side} operand of jsonpath operator {sym} is not a single numeric value")))
-        };
-        let x = single(&left, "left")?;
-        let y = single(&right, "right")?;
-        let r = match op {
-            Arith::Add => arith::add(&x, &y),
-            Arith::Sub => arith::sub(&x, &y),
-            Arith::Mul => arith::mul(&x, &y),
-            Arith::Div => arith::div(&x, &y),
-            Arith::Mod => arith::modulo(&x, &y),
+    /// Evaluate a chain of arithmetic operators from its leftmost operand, without recursing down it.
+    fn arithmetic(&mut self, top: &Node, cur: &Item<'a>) -> Exec<Item<'a>> {
+        let mut spine = Vec::new();
+        let mut leftmost = top;
+        while let Node::Arith(op, a, b) = leftmost {
+            spine.push((*op, b.as_ref()));
+            leftmost = a;
         }
-        .map_err(Fail::Soft)?;
-        Ok(Item::owned(Jsonb::Number(r)))
+        let mut left = self.unwrapped(leftmost, cur)?;
+        for (op, b) in spine.into_iter().rev() {
+            let right = self.unwrapped(b, cur)?;
+            left = vec![arithmetic_step(op, &left, &right)?];
+        }
+        left.pop().ok_or_else(|| PgError::internal("jsonpath: arithmetic without a result").into())
     }
 
     /// Run a predicate; soft errors make it unknown.
@@ -279,22 +312,27 @@ impl<'v, 'a> Walker<'v, 'a> {
 
     fn test_inner(&mut self, node: &Node, cur: &Item<'a>) -> Exec<Tri> {
         Ok(match node {
-            Node::And(a, b) => match self.test(a, cur)? {
-                Tri::False => Tri::False,
-                l => match (l, self.test(b, cur)?) {
-                    (_, Tri::False) => Tri::False,
-                    (Tri::True, Tri::True) => Tri::True,
-                    _ => Tri::Unknown,
-                },
-            },
-            Node::Or(a, b) => match self.test(a, cur)? {
-                Tri::True => Tri::True,
-                l => match (l, self.test(b, cur)?) {
-                    (_, Tri::True) => Tri::True,
-                    (Tri::False, Tri::False) => Tri::False,
-                    _ => Tri::Unknown,
-                },
-            },
+            Node::And(..) | Node::Or(..) => {
+                let mut spine = Vec::new();
+                let mut leftmost = node;
+                while let Node::And(a, b) | Node::Or(a, b) = leftmost {
+                    spine.push((matches!(leftmost, Node::And(..)), b.as_ref()));
+                    leftmost = a;
+                }
+                let mut l = self.test(leftmost, cur)?;
+                for (and, b) in spine.into_iter().rev() {
+                    // False decides AND, true decides OR; the other side is then not run.
+                    let decides = if and { Tri::False } else { Tri::True };
+                    if l == decides {
+                        continue;
+                    }
+                    let r = self.test(b, cur)?;
+                    if r == decides || l != Tri::Unknown {
+                        l = r;
+                    }
+                }
+                l
+            }
             Node::Not(a) => match self.test(a, cur)? {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
@@ -412,7 +450,7 @@ impl<'v, 'a> Walker<'v, 'a> {
     fn walk(&mut self, steps: &[Step], item: Item<'a>, cur: &Item<'a>, out: &mut Vec<Item<'a>>, depth: u32) -> Exec<()> {
         let Some((step, rest)) = steps.split_first() else {
             out.push(item);
-            return Ok(());
+            return self.halt();
         };
         if depth > MAX_DEPTH {
             return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").into());
@@ -840,6 +878,16 @@ pub struct Found<'a> {
 
 /// Evaluate `path` against `root`. With `silent`, suppressible errors end the sequence quietly.
 pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, silent, false)
+}
+
+/// Like [`execute`] for callers that only ask whether anything matches: lax mode stops at the
+/// first item, so nothing after it can raise. Strict mode still evaluates the whole path.
+pub fn execute_exists<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, silent, !path.strict)
+}
+
+fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool, first_only: bool) -> Result<Found<'a>> {
     let mut walker = Walker {
         strict: path.strict,
         root: root.clone(),
@@ -848,10 +896,12 @@ pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<
         ignore_structural: false,
         last: None,
         generated: vars.named.len() as i64,
+        first_only,
+        nesting: 0,
     };
     let mut items = Vec::new();
     match walker.eval(&path.expr, &root, &mut items) {
-        Ok(()) => Ok(Found { items, suppressed: false }),
+        Ok(()) | Err(Fail::Stop) => Ok(Found { items, suppressed: false }),
         Err(Fail::Soft(_)) if silent => Ok(Found { items, suppressed: true }),
         Err(Fail::Soft(e) | Fail::Hard(e)) => Err(e),
     }

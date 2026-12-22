@@ -131,7 +131,7 @@ pub trait EngineServices {
     fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
     }
-    fn branch_admin(&self, _op: BranchOp) -> Result<()> {
+    fn branch_admin(&self, _op: BranchOp, _role: &str) -> Result<()> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {

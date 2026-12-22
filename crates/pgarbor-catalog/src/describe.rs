@@ -126,6 +126,13 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
                 },
             }
         }
+        ObjClass::Policy => match user_policy(snap, addr.oid) {
+            Some((rel, policy)) => match relation_description(env, rel.oid)? {
+                Some(rel_desc) => Ok(Some(format!("policy {} on {rel_desc}", quote_identifier(&policy.name)?))),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        },
         ObjClass::Trigger => match snap.data().triggers.get(&addr.oid) {
             Some(t) => {
                 let name = quote_identifier(&t.name)?;
@@ -188,7 +195,8 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())
         .then_some("rule"),
-        ObjClass::Trigger => None,
+        ObjClass::Trigger => snap.data().triggers.get(&addr.oid).map(|_| "trigger"),
+        ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };
     Ok(word)
@@ -197,7 +205,11 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
 // ---------------------------------------------------------------- helpers
 
 /// The user rule with OID `oid` and the relation that owns it.
-fn user_rule(snap: &crate::snapshot::CatalogSnapshot, oid: Oid) -> Option<(&crate::model::Relation, &crate::model::Rule)> {
+pub(crate) fn user_policy(snap: &crate::snapshot::CatalogSnapshot, oid: Oid) -> Option<(&crate::model::Relation, &crate::model::Policy)> {
+    snap.user_relations().into_iter().find_map(|r| r.policies.iter().find(|x| x.oid == oid).map(|x| (r, x)))
+}
+
+pub(crate) fn user_rule(snap: &crate::snapshot::CatalogSnapshot, oid: Oid) -> Option<(&crate::model::Relation, &crate::model::Rule)> {
     snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == oid).map(|x| (r, x)))
 }
 

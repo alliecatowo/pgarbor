@@ -16,6 +16,8 @@
 //!   sign: 8h WEST, SHOW prints `<-08>+08` (the binder converts these forms before calling
 //!   `fixed_offset_setting(secs_east)`).
 //! - `LOCAL` / `DEFAULT` → the configured default (UTC).
+use super::interval::parse_interval;
+use crate::context::{IoConfig, IoCtx};
 use super::zone::{self, Zone};
 use super::{DtErr, TZDISP_LIMIT};
 use crate::context::TimeZoneSetting;
@@ -292,31 +294,26 @@ fn fixed_setting_checked(secs_east: i64, value: &str) -> Result<TimeZoneSetting>
     Ok(TimeZoneSetting::Fixed { name: posix_bracket_name(i64::from(secs)), secs_east: secs })
 }
 
-/// `SET TIME ZONE INTERVAL '...'`-style values: the body is ISO-signed `[+-]hh[:mm[:ss]]`.
+/// `interval '...'` setting values (PG `check_timezone`): one quoted literal and nothing after it,
+/// read as interval input, ISO-signed.
 fn interval_setting(value: &str) -> Result<TimeZoneSetting> {
     let inner = value
         .get(8..)
         .unwrap_or("")
         .trim_start()
         .strip_prefix('\'')
-        .and_then(|r| r.split_once('\''))
-        // Field qualifiers (`HOUR TO MINUTE`) may follow the literal.
-        .filter(|(_, rest)| rest.bytes().all(|c| c.is_ascii_alphabetic() || c == b' '))
-        .map(|(inner, _)| inner)
+        .and_then(|r| r.strip_suffix('\''))
+        .filter(|body| !body.contains('\''))
         .ok_or_else(|| tz_invalid(value))?;
-    if inner.bytes().any(|c| c.is_ascii_alphabetic()) {
-        return Err(PgError::unimplemented("TYP-25", "INTERVAL-form TimeZone values with units"));
+    let config = IoConfig::default();
+    let interval = parse_interval(inner, &IoCtx::new(crate::registry::builtin_env(), &config))?;
+    if interval.months != 0 {
+        return Err(tz_invalid(value).with_detail("Cannot specify months in time zone interval."));
     }
-    let east = match inner.as_bytes().first() {
-        Some(b'-') => signed_hms(&inner[1..], true),
-        Some(b'+') => signed_hms(&inner[1..], false),
-        _ => signed_hms(inner, false),
-    };
-    match east {
-        Ok(secs) => fixed_setting_checked(i64::from(secs), value),
-        Err(DtErr::TzDispOverflow) => Err(tz_range_error(value)),
-        Err(_) => Err(tz_invalid(value)),
+    if interval.days != 0 {
+        return Err(tz_invalid(value).with_detail("Cannot specify days in time zone interval."));
     }
+    fixed_setting_checked(interval.micros / 1_000_000, value)
 }
 
 /// strtod-style decimal number (hours) for the numeric GUC form; `None` if the whole string is not one.
@@ -659,6 +656,13 @@ mod tests {
         assert_eq!(parse_timezone_setting("-8").expect("numeric"), fixed("<-08>+08", -28800));
         assert_eq!(parse_timezone_setting("8").expect("numeric"), fixed("<+08>-08", 28800));
         assert_eq!(parse_timezone_setting("interval '-08:00'").expect("interval"), fixed("<-08>+08", -28800));
+    }
+
+    #[test]
+    fn interval_settings_reject_trailing_text() {
+        assert!(parse_timezone_setting("INTERVAL '02:00' nonsense").is_err());
+        assert!(parse_timezone_setting("INTERVAL '02:00' HOUR TO MINUTE").is_err());
+        assert_eq!(parse_timezone_setting("INTERVAL '1 hour'").expect("unit"), fixed("<+01>-01", 3600));
     }
 
     #[test]

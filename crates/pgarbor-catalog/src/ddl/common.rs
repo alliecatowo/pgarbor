@@ -162,6 +162,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::AccessMethod => "access method",
         ObjClass::Extension => "extension",
         ObjClass::Trigger => "trigger",
+        ObjClass::Policy => "policy",
         ObjClass::Tablespace => "tablespace",
         ObjClass::OpClass => "operator class",
         ObjClass::OpFamily => "operator family",

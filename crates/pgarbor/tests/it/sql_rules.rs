@@ -248,3 +248,44 @@ fn ddl_that_postgres_refuses_is_refused() {
     execute(&mut s, "DO $$ BEGIN NULL; END $$ LANGUAGE pl_renamed");
     execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE pl_renamed AS 'begin return 1; end'");
 }
+
+#[test]
+fn an_update_rule_alone_blocks_on_conflict() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1)");
+    execute(&mut s, "CREATE RULE r AS ON UPDATE TO t DO INSTEAD NOTHING");
+    let sql = "INSERT INTO t VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET v = 9";
+    let error = s.simple_query(sql).expect_err(sql);
+    assert_eq!(error.sqlstate.code(), "0A000");
+    assert_eq!(rows(&mut s, "SELECT v FROM t"), vec![vec![Datum::Int4(1)]]);
+}
+
+#[test]
+fn a_rule_action_may_be_a_table_command() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (a int)");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO src DO ALSO TABLE src");
+}
+
+
+#[test]
+fn pretty_rule_text_qualifies_a_shadowed_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s1.t (a int)",
+        "CREATE TABLE s2.t (a int)",
+        "CREATE RULE r AS ON INSERT TO s2.t DO INSTEAD NOTHING",
+        "SET search_path = s1, s2",
+    ] {
+        execute(&mut s, sql);
+    }
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r'");
+    let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
+    assert!(def.contains("ON INSERT TO s2.t"), "{def}");
+}

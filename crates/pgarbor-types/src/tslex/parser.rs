@@ -335,7 +335,7 @@ fn rules(state: S) -> &'static [Rule] {
         ],
         S::VerVersion => table![POP_EOF, r(Digit, RerunClear, S::SVerVersion), POP],
         S::SVerVersion => table![
-            Rule(Digit, EmitClear(SPACE), Some(S::UInt), Special::Rewind),
+            Rule(Digit, EmitClear(SPACE), Some(S::Base), Special::Rewind),
             stay(Any, Next),
         ],
         S::VersionFirst => table![POP_EOF, r(Digit, Commit, S::Version), POP],
@@ -760,9 +760,11 @@ impl<'a> Machine<'a> {
                 self.current.byte -= self.current.token_len;
             }
             Special::Hyphen => self.current.byte -= self.current.token_len,
+            // A signed version number: the sign (one ASCII byte) is a blank of
+            // its own and the digits are read again as an unsigned number.
             Special::Rewind => {
-                self.current.byte -= self.current.token_len;
-                self.current.token_len = 0;
+                self.current.byte = start + 1;
+                self.current.token_len = 1;
             }
         }
     }
@@ -837,6 +839,10 @@ impl<'a> Machine<'a> {
                 self.current.state = to;
             }
             if let Some((kind, len)) = found {
+                // An empty token that moves nothing would be found forever.
+                if len == 0 && self.current.byte == start {
+                    return Err(PgError::internal("text search parser made no progress"));
+                }
                 let text = text.get(start..start + len).ok_or_else(|| PgError::internal("text search token bounds"))?;
                 return Ok(Some(Token { kind, text }));
             }
@@ -861,4 +867,15 @@ pub fn parse(text: &str) -> Result<Vec<Token<'_>>> {
         out.push(token);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod signed_version_tests {
+    #[test]
+    fn sign_is_a_blank_before_a_version() {
+        for (input, expected) in [("-1.2.3", vec!["-", "1.2.3"]), ("+1.2.3.4", vec!["+", "1.2.3.4"])] {
+            let tokens: Vec<_> = super::parse(input).unwrap().iter().map(|t| t.text).collect();
+            assert_eq!(tokens, expected);
+        }
+    }
 }
