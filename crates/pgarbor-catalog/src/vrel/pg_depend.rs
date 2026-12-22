@@ -31,6 +31,7 @@ use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use crate::depend::{self, DepGraph, SharedDepKind};
+use crate::model::DepType;
 use crate::model::{class_oid, DescriptionKey};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
@@ -120,7 +121,7 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
     let mut edges: Vec<_> = graph
         .entries()
         .iter()
-        .filter(|e| !e.referenced.is_pinned())
+        .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();
     edges.sort_by_key(|e| {

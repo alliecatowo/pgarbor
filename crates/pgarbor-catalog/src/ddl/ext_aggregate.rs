@@ -667,6 +667,7 @@ impl<'a> CatalogTxn<'a> {
             rows: 0.0,
             body: "aggregate_dummy".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: existing.as_ref().and_then(|f| f.acl.clone()),
             depends_on: Vec::new(),

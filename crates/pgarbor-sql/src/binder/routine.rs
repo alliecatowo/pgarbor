@@ -628,6 +628,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         rows: rows.unwrap_or(if retset { 1000.0 } else { 0.0 }),
         body: String::new(),
         sql_body: None,
+        extensions: Vec::new(),
         config: Vec::new(),
         acl: None,
         depends_on: Vec::new(),

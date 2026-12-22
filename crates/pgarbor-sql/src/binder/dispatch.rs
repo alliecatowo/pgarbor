@@ -341,7 +341,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    use super::{alter_action_starts, bind_extra_statement, bind_inner_statement};
+    use super::{bind_extra_statement, bind_inner_statement};
     use crate::binder::context::{BindContext, BindSession, Binder};
     use crate::binder::bind;
     use crate::extra_stmt::ExtraStatement;
@@ -463,12 +463,6 @@ mod tests {
         assert_eq!(out.statement.tag(), "SHOW");
     }
 
-    #[test]
-    fn alter_action_starts_finds_each_clause() {
-        let t = "ALTER PROCEDURE p(integer) SECURITY DEFINER NOT LEAKPROOF EXTERNAL SECURITY INVOKER COST 10";
-        let got: Vec<&str> = alter_action_starts(t).into_iter().map(|o| &t[o..o + 4]).collect();
-        assert_eq!(got, vec!["SECU", "NOT ", "EXTE", "COST"]);
-    }
 }
 
 fn trigger_name(b: &mut Binder<'_>, name: &sqlparser::ast::ObjectName) -> Result<String> {

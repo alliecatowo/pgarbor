@@ -56,7 +56,6 @@
 //! `pg_get_function_identity_arguments` + name: types via `pgarbor_types::names::format_type`,
 //! separated by `,` WITHOUT space (`g(integer,integer[])`), qualified with the schema only when the
 //! function is not visible in the search path (`qualified = true` forces it).
-use crate::model::ext::ExtObject;
 use super::spec::{ExprRewriter, NameChange};
 use crate::acl::RoleGraph;
 use crate::env::CatalogEnv;
@@ -537,16 +536,13 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER FUNCTION ... [NO] DEPENDS ON EXTENSION (PG `ExecAlterObjectDependsStmt`). Repeating either form
     /// changes nothing.
     pub fn function_depends_on_extension(&mut self, func: Oid, extension: Oid, remove: bool) -> Result<()> {
-        let address = ObjectAddress::proc(func);
-        self.require_owner(&address)?;
-        let Some(mut e) = self.snapshot()?.user_extensions().find(|e| e.oid == extension).cloned() else {
-            return Err(PgError::internal(format!("extension {extension} is not in the catalog")));
-        };
-        e.auto_dependents.retain(|m| *m != address);
+        let mut f = self.function_or_err(func)?;
+        self.require_owner(&ObjectAddress::proc(func))?;
+        f.extensions.retain(|e| *e != extension);
         if !remove {
-            e.auto_dependents.push(address);
+            f.extensions.push(extension);
         }
-        self.put_ext(ExtObject::Extension(e))
+        self.put(CatalogObject::Function(f))
     }
 
     /// ALTER FUNCTION ... RENAME TO.
@@ -779,6 +775,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

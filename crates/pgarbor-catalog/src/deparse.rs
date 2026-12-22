@@ -1046,6 +1046,10 @@ pub fn routine_body_display(f: &Function, sql: &str) -> Result<String> {
         .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
         .map(|a| a.name.as_str())
         .collect();
+    restore_param_names(&f.name, &params, sql)
+}
+
+fn restore_param_names(routine: &str, params: &[&str], sql: &str) -> Result<String> {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     // Inside a literal or quoted identifier: the quote, and whether backslash escapes (E'...').
@@ -1076,7 +1080,7 @@ pub fn routine_body_display(f: &Function, sql: &str) -> Result<String> {
             match name {
                 Some(name) if !name.is_empty() => {
                     if digits.starts_with('0') {
-                        out.push_str(&quote_identifier(&f.name)?);
+                        out.push_str(&quote_identifier(routine)?);
                         out.push('.');
                     }
                     out.push_str(&quote_identifier(name)?);
@@ -1121,6 +1125,13 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_body_parameter_names() -> Result<()> {
+        let shown = restore_param_names("fn", &["a", ""], "SELECT $1, $01, $2, '$1''$1', E'\\'$1', \"$1\"")?;
+        assert_eq!(shown, "SELECT a, fn.a, $2, '$1''$1', E'\\'$1', \"$1\"");
+        Ok(())
+    }
 
     #[test]
     fn function_detection() {
@@ -1197,6 +1208,7 @@ mod tests {
             rows: 0.0,
             body: "select a".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
@@ -1220,6 +1232,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
