@@ -121,3 +121,16 @@ fn an_enforced_check_does_not_merge_into_a_not_enforced_child_check() {
         vec![vec![Datum::Bool(false), Datum::Int2(1)]]
     );
 }
+
+#[test]
+fn a_local_not_enforced_check_does_not_merge_with_an_enforced_inherited_one() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int, CONSTRAINT k CHECK (a > 0))");
+    let error = s
+        .simple_query("CREATE TABLE c(a int, CONSTRAINT k CHECK (a > 0) NOT ENFORCED) INHERITS (p)")
+        .expect_err("enforcement mismatch");
+    assert_eq!(error.sqlstate.code(), "42P17");
+    assert_eq!(error.message, "constraint \"k\" conflicts with NOT ENFORCED constraint on relation \"c\"");
+    execute(&mut s, "CREATE TABLE d(a int, CONSTRAINT k CHECK (a > 0)) INHERITS (p)");
+}
