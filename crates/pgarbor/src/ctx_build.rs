@@ -76,6 +76,9 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
     for c in cols {
         // PG `SendRowDescriptionMessage`: a domain-typed column is described by its base type and typmod.
         let (oid, type_mod) = base_type_and_typmod(env, c.type_id.oid, c.type_id.typmod);
+        // The typmod of an anonymous record is internal (`anon_record`); PostgreSQL reports -1.
+        let record = matches!(oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
+        let type_mod = if record { -1 } else { type_mod };
         let info = env
             .type_info(oid)
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
@@ -114,7 +117,8 @@ impl Session {
             let sp = guc_derive::search_path(&self.guc)?;
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_session(self.session_user_oid, self.database_oid)
-                .with_row_security(guc_derive::row_security(&self.guc)?);
+                .with_row_security(guc_derive::row_security(&self.guc)?)
+                .with_record_shapes(self.record_shapes.clone());
             self.env = Some(env.clone());
             return Ok(env);
         }
@@ -172,7 +176,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_committed(Some(committed));
+        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_committed(Some(committed)).with_record_shapes(self.record_shapes.clone());
         self.env = Some(env.clone());
         Ok(env)
     }

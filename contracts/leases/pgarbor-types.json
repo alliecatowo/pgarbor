@@ -221,7 +221,8 @@
     "TYPE-11"
    ],
    "files": [
-    "crates/pgarbor-types/src/keycodec.rs"
+    "crates/pgarbor-types/src/keycodec.rs",
+    "crates/pgarbor-types/src/anon_record.rs"
    ],
    "model_tier": "sonnet",
    "summary": "[north-star] Memcomparable index key encoding (on-disk format v1).",

@@ -196,7 +196,8 @@ fn with_restricted_search_path<T>(
     let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
-        .with_committed(caller.committed().cloned());
+        .with_committed(caller.committed().cloned())
+        .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.
     cx.se.guc.push_nest()?;
     if cx.se.guc.get("search_path").is_some() {
