@@ -270,7 +270,7 @@ fn stage_statement(
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
-        let toks = strip_like_options(toks);
+        let toks = rewrite_like_clauses(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
@@ -720,56 +720,107 @@ fn strip_frame_exclusion(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect()
 }
 
-/// `CREATE TABLE t (LIKE src INCLUDING ALL EXCLUDING COMMENTS ...)`: PG's `TableLikeOptionList`. sqlparser
-/// 0.63 only reads a lone `INCLUDING|EXCLUDING DEFAULTS`, so any other option list is removed from the
-/// tokens here (an unknown option word is left in place and stays a syntax error). The LIKE clause itself
-/// is still rejected by the binder (`CREATE TABLE ... LIKE`, 0A000), so the options are not needed yet.
-fn strip_like_options(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    const OPTS: [&str; 10] = [
-        "ALL", "COMMENTS", "COMPRESSION", "CONSTRAINTS", "DEFAULTS", "GENERATED", "IDENTITY", "INDEXES",
-        "STATISTICS", "STORAGE",
-    ];
+/// PG's `TableLikeOption` words, in bit order of the `LIKE` option mask.
+const LIKE_OPTS: [&str; 9] = [
+    "COMMENTS", "COMPRESSION", "CONSTRAINTS", "DEFAULTS", "GENERATED", "IDENTITY", "INDEXES", "STATISTICS",
+    "STORAGE",
+];
+
+/// Column name marking a `LIKE` element rewritten by [`rewrite_like_clauses`]; the option mask follows.
+/// A NUL cannot occur in a PostgreSQL identifier, so no user column can collide with it.
+pub const LIKE_MARKER: &str = "\0pgarbor like ";
+
+/// `CREATE TABLE t (..., LIKE src [{INCLUDING|EXCLUDING} option]..., ...)`. sqlparser 0.63 reads neither
+/// PG's option list nor `LIKE` mixed with column definitions, so every such element becomes the column
+/// entry `"<LIKE_MARKER><mask>" INT REFERENCES src`, which the binder expands in place. A malformed
+/// element is left as written and stays a syntax error.
+fn rewrite_like_clauses(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     if word(0).as_deref() != Some("CREATE") {
         return toks;
     }
-    let Some(l) = (0..sig.len().saturating_sub(1))
-        .find(|&k| matches!(toks[sig[k]].token, Token::LParen) && word(k + 1).as_deref() == Some("LIKE"))
-    else {
+    let Some(open) = (1..sig.len()).find(|&k| matches!(token(k), Some(Token::LParen))) else {
         return toks;
     };
-    // Source name: words and dots.
-    let mut k = l + 2;
-    while k < sig.len() && matches!(toks[sig[k]].token, Token::Word(_) | Token::Period) {
-        if bare_word(&toks[sig[k]].token).is_some_and(|w| w == "INCLUDING" || w == "EXCLUDING") {
-            break;
-        }
-        k += 1;
+    // Typed tables and partitions (`OF`) have no LIKE element.
+    if !(1..open).any(|k| word(k).as_deref() == Some("TABLE")) || (1..open).any(|k| word(k).as_deref() == Some("OF")) {
+        return toks;
     }
-    let opts_start = k;
-    let mut remove = Vec::new();
-    while k + 1 < sig.len() {
-        let w = word(k);
-        if !matches!(w.as_deref(), Some("INCLUDING") | Some("EXCLUDING")) {
-            break;
-        }
-        match word(k + 1) {
-            Some(o) if OPTS.contains(&o.as_str()) => {
-                remove.push(sig[k]);
-                remove.push(sig[k + 1]);
-                k += 2;
+    // (first token of the element, first token of the source name, first token after it, end, mask)
+    let mut clauses: Vec<(usize, usize, usize, usize, u16)> = Vec::new();
+    let mut depth = 0usize;
+    for k in open..sig.len() {
+        match token(k) {
+            Some(Token::LParen) => depth += 1,
+            Some(Token::RParen) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
             }
-            _ => return toks,
+            _ => {}
+        }
+        let starts_element = depth == 1 && matches!(token(k), Some(Token::LParen | Token::Comma));
+        if !starts_element || word(k + 1).as_deref() != Some("LIKE") {
+            continue;
+        }
+        let name = k + 2;
+        if !matches!(token(name), Some(Token::Word(_))) {
+            continue;
+        }
+        let mut j = name + 1;
+        while matches!(token(j), Some(Token::Period)) && matches!(token(j + 1), Some(Token::Word(_))) {
+            j += 2;
+        }
+        let name_end = j;
+        let mut mask = 0u16;
+        while let Some(verb @ ("INCLUDING" | "EXCLUDING")) = word(j).as_deref() {
+            let bits = match word(j + 1).as_deref() {
+                Some("ALL") => (1 << LIKE_OPTS.len()) - 1,
+                Some(o) => match LIKE_OPTS.iter().position(|x| *x == o) {
+                    Some(bit) => 1 << bit,
+                    None => break,
+                },
+                None => break,
+            };
+            if verb == "INCLUDING" {
+                mask |= bits;
+            } else {
+                mask &= !bits;
+            }
+            j += 2;
+        }
+        if matches!(token(j), Some(Token::Comma | Token::RParen)) {
+            clauses.push((k + 1, name, name_end, j, mask));
         }
     }
-    if remove.is_empty() || !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::RParen)) {
+    if clauses.is_empty() {
         return toks;
     }
-    if remove.len() == 2 && word(opts_start + 1).as_deref() == Some("DEFAULTS") {
-        return toks;
+    let mut out = Vec::with_capacity(toks.len() + 2 * clauses.len());
+    let mut copied = 0;
+    for (start, name, name_end, end, mask) in clauses {
+        let like = &toks[sig[start]];
+        let synth = |value: String, quote_style| {
+            let mut w = sqlparser::tokenizer::Word { value, quote_style, keyword: sqlparser::keywords::Keyword::NoKeyword };
+            if quote_style.is_none() {
+                if let Token::Word(made) = Token::make_word(&w.value, None) {
+                    w = made;
+                }
+            }
+            TokenWithSpan { token: Token::Word(w), span: like.span }
+        };
+        out.extend_from_slice(&toks[copied..sig[start]]);
+        out.push(synth(format!("{LIKE_MARKER}{mask}"), Some('"')));
+        out.push(synth("INT".into(), None));
+        out.push(synth("REFERENCES".into(), None));
+        out.extend_from_slice(&toks[sig[name]..=sig[name_end - 1]]);
+        copied = sig[end];
     }
-    toks.into_iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t).collect()
+    out.extend_from_slice(&toks[copied..]);
+    out
 }
 
 fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
@@ -5683,14 +5734,26 @@ mod tests {
     }
 
     #[test]
-    fn like_option_lists_reach_the_binder() {
-        let sql = "create table d (like s including all excluding comments including indexes)";
-        let src = SourceMap::new(sql);
-        let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
-        let stripped = strip_like_options(toks);
-        let words: Vec<String> = stripped.iter().filter_map(|t| bare_word(&t.token)).collect();
-        assert!(!words.iter().any(|w| w == "INCLUDING" || w == "EXCLUDING"));
-        let _ = src;
+    fn like_elements_become_marker_columns() {
+        let rewrite = |sql: &str| -> Vec<String> {
+            let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
+            rewrite_like_clauses(toks)
+                .into_iter()
+                .filter_map(|t| match t.token {
+                    Token::Word(w) => Some(w.value),
+                    _ => None,
+                })
+                .collect()
+        };
+        let words = rewrite("create table d (a int, like x.s including all excluding comments, like t)");
+        let marker = |mask: u16| format!("{LIKE_MARKER}{mask}");
+        // Everything but COMMENTS (bit 0), then no options.
+        assert_eq!(words[5..10], [marker(510), "INT".into(), "REFERENCES".into(), "x".into(), "s".into()]);
+        assert_eq!(words[10..], [marker(0), "INT".into(), "REFERENCES".into(), "t".into()]);
+        // Partitions take no LIKE element, and an unknown option stays for the parser to reject.
+        for sql in ["create table d partition of p (like s)", "create table d (like s including nothing)"] {
+            assert!(!rewrite(sql).contains(&"REFERENCES".to_string()), "{sql}");
+        }
     }
 
     #[test]
