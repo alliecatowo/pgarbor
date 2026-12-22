@@ -160,7 +160,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     for n in &bound.notices {
         cx.notice(n.clone());
     }
-    with_restricted_search_path(cx, owner, |cx| {
+    with_restricted_search_path(cx, owner, true, |cx| {
         let plan = {
             let pctx = PlanContext {
                 env: &cx.se.env,
@@ -195,11 +195,15 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     })
 }
 
-/// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations. Stored
-/// expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
-fn with_restricted_search_path<T>(
+/// Run `f` with search_path `pg_catalog, pg_temp` (PG `RestrictSearchPath`), as PG does for
+/// maintenance operations and index builds. `security_restricted` also marks the statement as a
+/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view and
+/// table-population maintenance; index builds only restrict the path). Stored expression text keeps
+/// binding with the caller's env (`SessionEnv::stored_env`).
+pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
+    security_restricted: bool,
     f: impl FnOnce(&mut ExecContext) -> Result<T>,
 ) -> Result<T> {
     const RESTRICTED: &str = "pg_catalog, pg_temp";
@@ -223,7 +227,8 @@ fn with_restricted_search_path<T>(
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
     cx.se.env = restricted;
     cx.stmt.tables.borrow_mut().clear();
-    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, true);
+    let now_restricted = security_restricted || cx.stmt.security_restricted;
+    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, now_restricted);
     let guard = RestrictedPath { cx, caller, outer_stored, outer_restricted };
     f(&mut *guard.cx)
 }

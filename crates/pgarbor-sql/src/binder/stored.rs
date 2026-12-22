@@ -324,6 +324,21 @@ pub fn bind_ddl_column_default(
     bind_ddl_expr_impl(b, e, ec, Some(target), table, columns_ref, column_names, strip_pos, Some(column))
 }
 
+/// [`bind_ddl_expr`] for ALTER TABLE generation expressions (`ADD COLUMN .. GENERATED ALWAYS AS`,
+/// `SET EXPRESSION AS`): PG cooks them with a parse state that has no source text, so every error
+/// raised while binding carries no cursor position.
+pub fn bind_alter_generated_expr(
+    b: &mut Binder,
+    e: &sqlparser::ast::Expr,
+    ec: ExprCtx,
+    target: Option<TypeId>,
+    table: Option<Oid>,
+    columns_ref: &mut Vec<i16>,
+    column_names: &dyn Fn(i16) -> Option<String>,
+) -> Result<(BoundExpr, StoredExpr)> {
+    bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, true, None)
+}
+
 /// [`bind_ddl_expr`] for CREATE TABLE column clauses and CREATE DOMAIN DEFAULT: both are cooked with
 /// the query string (`AddRelationNewConstraints`, `cookDefault`), so DEFAULT errors keep their cursor position.
 pub fn bind_ddl_expr_with_source(

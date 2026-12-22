@@ -547,6 +547,9 @@ fn bound_positions(src: &crate::source::SourceMap, start: usize) -> BoundPositio
     // PartitionBoundSpec.location: the word after `FOR VALUES`, or `DEFAULT`.
     let spec = if toks[k].0 == "FOR" { toks.get(k + 2).unwrap_or(&toks[k]) } else { &toks[k] };
     out.spec = pos(spec.1);
+    if toks[k].0 == "FOR" && toks.get(k + 1).is_some_and(|t| t.0 == "VALUES") {
+        out.bound_keyword = toks.get(k + 2).and_then(|t| pos(t.1));
+    }
     // Items of the parenthesized list starting at token index `open`.
     let items = |open: usize| -> Vec<Option<u32>> {
         let mut v = Vec::new();
