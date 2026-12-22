@@ -170,6 +170,7 @@ fn redefine_statistics(cx: &mut ExecContext, table: Oid, commands: &[AlterTableC
                 io_config: cx.se.io.clone(),
                 statement_timestamp: cx.se.statement_ts,
                 declared_params: Vec::new(),
+                transform_null_equals: false,
             };
             let src = SourceMap::new(&stored.sql);
             match rebind_statistics_expression(&mut Binder::new(&bctx, &src), table, stored)? {
