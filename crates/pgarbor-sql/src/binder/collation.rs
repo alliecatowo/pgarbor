@@ -77,7 +77,7 @@ struct Assign<'b, 'a> {
 
 /// Assign the collations of a whole statement.
 pub(super) fn assign_statement(b: &Binder, statement: &mut BoundStatement) -> Result<()> {
-    Assign { b, levels: Vec::new(), case_operands: Vec::new() }.statement(statement)
+    Assign { b, levels: Vec::new(), case_operands: Vec::new() }.statement(statement).map(drop)
 }
 
 /// Assign the collations of an expression over the relation in the innermost scope.
@@ -404,10 +404,7 @@ impl Assign<'_, '_> {
                     }
                     self.query(q)?
                 }
-                CteBody::Modify(s) => {
-                    self.statement(s)?;
-                    Vec::new()
-                }
+                CteBody::Modify(s) => self.statement(s)?,
             };
             self.set_cte(i, columns);
         }
@@ -544,9 +541,10 @@ impl Assign<'_, '_> {
         Ok(columns)
     }
 
-    fn statement(&mut self, statement: &mut BoundStatement) -> Result<()> {
+    /// The states of the rows the statement returns, which a `WITH` query is made of.
+    fn statement(&mut self, statement: &mut BoundStatement) -> Result<Vec<State>> {
         match statement {
-            BoundStatement::Query(q) => self.query(q).map(drop),
+            BoundStatement::Query(q) => self.query(q),
             BoundStatement::Insert(i) => self.nested(|a| {
                 a.set_ctes(&mut i.ctes)?;
                 a.set_ranges(&mut i.range_table)?;
@@ -559,7 +557,7 @@ impl Assign<'_, '_> {
                     a.apart(assignments.iter_mut().map(|x| &mut x.value))?;
                     a.apart(where_)?;
                 }
-                a.targets(&mut i.returning).map(drop)
+                a.targets(&mut i.returning)
             }),
             BoundStatement::Update(u) => self.nested(|a| {
                 a.set_ctes(&mut u.ctes)?;
@@ -567,14 +565,14 @@ impl Assign<'_, '_> {
                 u.from.iter_mut().try_for_each(|item| a.from_item(item))?;
                 a.apart(u.assignments.iter_mut().map(|x| &mut x.value))?;
                 a.apart(&mut u.where_)?;
-                a.targets(&mut u.returning).map(drop)
+                a.targets(&mut u.returning)
             }),
             BoundStatement::Delete(d) => self.nested(|a| {
                 a.set_ctes(&mut d.ctes)?;
                 a.set_ranges(&mut d.range_table)?;
                 d.using.iter_mut().try_for_each(|item| a.from_item(item))?;
                 a.apart(&mut d.where_)?;
-                a.targets(&mut d.returning).map(drop)
+                a.targets(&mut d.returning)
             }),
             BoundStatement::Merge(m) => self.nested(|a| {
                 a.set_ctes(&mut m.ctes)?;
@@ -590,10 +588,14 @@ impl Assign<'_, '_> {
                         MergeActionKind::Delete | MergeActionKind::DoNothing => {}
                     }
                 }
-                a.targets(&mut m.returning).map(drop)
+                a.targets(&mut m.returning)
             }),
-            BoundStatement::Rewritten(r) => r.queries.iter_mut().try_for_each(|q| self.statement(q)),
-            BoundStatement::CreateTableAs(c) => self.query(&mut c.query).map(drop),
+            // The rows returned are those of the one query that has a RETURNING list.
+            BoundStatement::Rewritten(r) => r.queries.iter_mut().try_fold(Vec::new(), |returned, q| {
+                let states = self.statement(q)?;
+                Ok(if states.is_empty() { returned } else { states })
+            }),
+            BoundStatement::CreateTableAs(c) => self.query(&mut c.query),
             BoundStatement::Explain(e) => self.statement(&mut e.statement),
             BoundStatement::Prepare(p) => self.statement(&mut p.statement),
             BoundStatement::Copy(c) => match &mut c.target {
@@ -603,10 +605,10 @@ impl Assign<'_, '_> {
                     self.levels.push(Level { ranges, ctes: Vec::new() });
                     let done = self.apart(&mut c.where_);
                     self.levels.pop();
-                    done
+                    done.map(|()| Vec::new())
                 }
             },
-            _ => Ok(()),
+            _ => Ok(Vec::new()),
         }
     }
 }

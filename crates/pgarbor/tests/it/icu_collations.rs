@@ -309,3 +309,20 @@ fn citext_equality_ignores_the_collation() {
         FROM (VALUES ('e'), ('é'), ('E')) x(v)) d";
     assert_eq!(lines(&mut s, hashed), ["2"]);
 }
+
+#[test]
+fn returning_lists_of_cte_statements_keep_their_collations() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    for dml in [
+        "INSERT INTO q VALUES (7, 'x') RETURNING (SELECT 'A'::text COLLATE ci) AS s",
+        "UPDATE q SET k = k WHERE id = 1 RETURNING (SELECT 'A'::text COLLATE ci) AS s",
+        "DELETE FROM q WHERE id = 2 RETURNING (SELECT 'A'::text COLLATE ci) AS s",
+        "MERGE INTO q USING (SELECT 3) v(i) ON q.id = v.i WHEN MATCHED THEN UPDATE SET k = k
+           RETURNING (SELECT 'A'::text COLLATE ci) AS s",
+    ] {
+        let sql = format!("WITH w AS ({dml}) SELECT (s = 'a')::text FROM w");
+        assert_eq!(lines(&mut s, &sql), ["true"], "{sql}");
+    }
+}
