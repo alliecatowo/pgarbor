@@ -558,3 +558,15 @@ fn exclusion_on_conflict_probe_holds_no_lock_while_it_waits() {
         assert_eq!(rows(&mut a, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(2)]], "{table} {probe}");
     }
 }
+
+#[test]
+fn reindex_concurrently_rebuilds_temporary_exclusion_indexes() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TEMP TABLE t(k int, CONSTRAINT t_ex EXCLUDE USING btree (k WITH =))");
+    execute(&mut s,"INSERT INTO t VALUES (1)");
+    execute(&mut s,"REINDEX INDEX CONCURRENTLY t_ex");
+    execute(&mut s,"REINDEX TABLE CONCURRENTLY t");
+    assert_eq!(s.simple_query("INSERT INTO t VALUES (1)").expect_err("conflict").sqlstate.code(),"23P01");
+    execute(&mut s,"CREATE TABLE kept(k int, CONSTRAINT kept_ex EXCLUDE USING btree (k WITH =))");
+    assert_eq!(s.simple_query("REINDEX INDEX CONCURRENTLY kept_ex").expect_err("permanent").sqlstate.code(),"0A000");
+}

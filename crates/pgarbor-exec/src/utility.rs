@@ -18,7 +18,7 @@
 //!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
 //!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
-use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, RelKind};
+use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, Persistence, RelKind};
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -497,6 +497,10 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
             return Err(error::relation_lock_not_available(&item.name));
         }
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
+        // PG rebuilds a temporary relation's indexes the ordinary way even under CONCURRENTLY.
+        let snap = ex.se().env.snapshot();
+        let rel = snap.relation(item.table).ok_or_else(|| error::relation_vanished(item.table))?;
+        let concurrently = concurrently && rel.persistence != Persistence::Temp;
         for &index_oid in &item.indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
             if concurrently && !idx.exclusion.is_empty() {
