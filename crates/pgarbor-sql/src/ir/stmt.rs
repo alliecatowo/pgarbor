@@ -602,8 +602,9 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `set_role_config(role, guc, value)` (`None` = RESET).
-    RoleConfig { role: Oid, guc: String, value: Option<String> },
+    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
+    /// `from_current` stores the session's current value.
+    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.
@@ -963,6 +964,8 @@ pub struct BoundPrepare {
     pub statement: Box<BoundStatement>,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
+    /// The whole submitted string, which `pg_prepared_statements.statement` shows.
+    pub query_string: String,
 }
 
 /// EXECUTE name (args). Arguments are bound in an empty scope; the SESSION coerces them to the
@@ -1148,6 +1151,7 @@ pub enum BoundStatement {
     Grant { specs: Vec<GrantSpec>, revoke: bool },
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
+    AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
     /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
     RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
@@ -1250,6 +1254,7 @@ impl BoundStatement {
             BoundStatement::Ext(e) => e.tag().into(),
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
+            BoundStatement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
             BoundStatement::RevokeRole { .. } => "REVOKE ROLE".into(),
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),

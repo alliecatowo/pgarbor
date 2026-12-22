@@ -7,9 +7,9 @@
 //! a sequence's `Sequence::acl` (`AclObject::Sequence`), column ACLs `Column::acl`.
 //!
 //! ## Where it is called (the callers' docs state it too)
-//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = attnums whose
-//!   `needed` flag is set; if the table-level privilege is missing PG falls back to requiring `SELECT` on
-//!   EVERY referenced column);
+//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = the attnums the
+//!   query references; if the table-level privilege is missing PG falls back to requiring `SELECT` on
+//!   EVERY referenced column, or on ANY column when it references none);
 //! * `modify::build_modify_table`: `INSERT` (columns = supplied attnums), `UPDATE` (columns = assigned
 //!   attnums), `DELETE`; additionally `SELECT` on columns read by WHERE/RETURNING is checked by the SCAN
 //!   nodes below it;
@@ -21,9 +21,8 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (security-definer semantics of plain views) - v1 checks the view itself
-//! only because the binder expands views inline (known gap).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
+//! `check_as` = the view owner, unless the view is `security_invoker`.
 use pgarbor_catalog::acl::{
     catalog_initial_select, catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -93,6 +92,9 @@ pub(crate) fn require_relation_privilege_as(
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
+    if graph.predefined_data_privileges(user) & mode != 0 {
+        return Ok(());
+    }
 
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
     if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
@@ -211,6 +213,9 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
         return Ok(());
     }
     let s = snap.sequence(seq).ok_or_else(|| missing_relation(seq))?;
+    if graph.predefined_data_privileges(user) & mode != 0 {
+        return Ok(());
+    }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;
     if privilege_mask(&graph, user, s.owner, &acl, mode, false)? != 0 {
         return Ok(());

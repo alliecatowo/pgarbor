@@ -383,6 +383,7 @@ enum RelWant {
     MatView,
     Index,
     Sequence,
+    ForeignTable,
 }
 
 /// COMMENT ON TABLE / VIEW / MATERIALIZED VIEW / INDEX / SEQUENCE (PG `get_object_address_relobject`:
@@ -399,7 +400,7 @@ fn comment_relation(b: &mut Binder, name: &ObjectName, want: RelWant, if_exists:
                 let msg = format!("relation \"{}\" does not exist, skipping", q.display());
                 return Ok(Resolved::Skip(notice(msg)));
             }
-            return Err(at(errors::relation_does_not_exist(schema, &q.name), q.pos));
+            return Err(at(env.missing_relation(schema, &q.name), q.pos));
         }
     };
     let (oid, kind_ok) = match class {
@@ -409,6 +410,7 @@ fn comment_relation(b: &mut Binder, name: &ObjectName, want: RelWant, if_exists:
                 (RelWant::Table, Some(RelKind::Table | RelKind::PartitionedTable)) => true,
                 (RelWant::View, Some(RelKind::View)) => true,
                 (RelWant::MatView, Some(RelKind::MatView)) => true,
+                (RelWant::ForeignTable, Some(RelKind::ForeignTable)) => true,
                 _ => false,
             };
             (oid, ok)
@@ -419,6 +421,7 @@ fn comment_relation(b: &mut Binder, name: &ObjectName, want: RelWant, if_exists:
     if !kind_ok {
         let word = match want {
             RelWant::Table => "table",
+            RelWant::ForeignTable => "foreign table",
             RelWant::View => "view",
             RelWant::MatView => "materialized view",
             RelWant::Index => "index",
@@ -639,7 +642,7 @@ fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Resul
 
 /// COMMENT resolves its object through `get_object_address`, which has no parse location: only syntax
 /// errors carry a position.
-fn drop_comment_position(mut e: PgError) -> PgError {
+pub(super) fn drop_comment_position(mut e: PgError) -> PgError {
     if e.sqlstate != SqlState::SYNTAX_ERROR {
         e.position = None;
     }
@@ -698,6 +701,7 @@ pub(super) fn extension_member_address(b: &mut Binder, object: &ObjectRef) -> Re
                 "MATERIALIZED VIEW" => RelWant::MatView,
                 "INDEX" => RelWant::Index,
                 "SEQUENCE" => RelWant::Sequence,
+                "FOREIGN TABLE" => RelWant::ForeignTable,
                 _ => return Ok(None),
             };
             comment_relation(b, name, want, false)?

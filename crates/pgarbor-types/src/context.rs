@@ -95,6 +95,11 @@ pub trait TypeEnv {
     fn composite_fields(&self, _type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         None
     }
+    /// Whether the table of row type `child` inherits, directly or not, from the table of row type
+    /// `parent` (PG `typeInheritsFrom`).
+    fn rowtype_inherits(&self, _child: Oid, _parent: Oid) -> bool {
+        false
+    }
     /// `pg_range` row of a range type, or None if `oid` is not a range type.
     fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
         range::builtin_range_info(oid)

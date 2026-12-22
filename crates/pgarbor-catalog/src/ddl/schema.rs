@@ -16,8 +16,8 @@
 //! - rename to `pg_x` -> 42939 as above. Renaming/altering `pg_catalog`, `pg_toast`,
 //!   `information_schema`: they are builtin (not in the persisted data): 42501
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
-use super::spec::{ExprRewriter, NameChange};
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
+use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -226,16 +226,31 @@ impl<'a> CatalogTxn<'a> {
             ns.name = new_name.to_string();
             Ok(())
         })?;
-        // Stored query text prints the schema qualifier: rewrite whatever depends on a member.
-        let members: Vec<ObjectAddress> = self
-            .data
+        // Stored expressions are text that may spell the schema name: re-deparse every one that
+        // depends on an object of the schema (PG stores OIDs and gets this for free).
+        let targets = self.schema_members(oid)?;
+        let change = NameChange::Schema { oid, old: old_name.to_string(), new: new_name.to_string() };
+        self.rewrite_dependents(&targets, &change, rewriter)
+    }
+
+    fn schema_members(&mut self, schema: Oid) -> Result<Vec<ObjectAddress>> {
+        let snap = self.snapshot()?;
+        let data = &self.data;
+        let relations = data.relations.values().filter(|r| r.namespace == schema).map(|r| ObjectAddress::relation(r.oid));
+        let sequences =
+            data.sequences.values().filter(|s| s.namespace == schema).map(|s| ObjectAddress::relation(s.oid));
+        let types = data.types.values().filter(|t| t.namespace == schema).map(|t| ObjectAddress::type_(t.oid));
+        let rowtypes = data
             .relations
             .values()
-            .filter(|r| r.namespace == oid)
-            .map(|r| ObjectAddress::relation(r.oid))
-            .collect();
-        let change = NameChange::Schema { oid, old: old_name.to_string(), new: new_name.to_string() };
-        self.rewrite_dependents(&members, &change, rewriter)
+            .filter(|r| r.namespace == schema && r.rowtype != 0 && snap.relation(r.oid).is_some())
+            .map(|r| ObjectAddress::type_(r.rowtype));
+        let functions = data
+            .functions
+            .values()
+            .filter(|f| f.namespace == schema)
+            .map(|f| ObjectAddress::new(ObjClass::Proc, f.oid));
+        Ok(relations.chain(sequences).chain(types).chain(rowtypes).chain(functions).collect())
     }
 
     /// ALTER SCHEMA `name` OWNER TO `new_owner`: must be owner (or superuser) AND member of

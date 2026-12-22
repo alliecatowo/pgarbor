@@ -301,6 +301,35 @@ impl VirtualRelation for PgConversion {
     }
 }
 
+/// Producer for `pg_default_acl`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgDefaultAcl;
+
+impl VirtualRelation for PgDefaultAcl {
+    fn oid(&self) -> Oid {
+        relid::PG_DEFAULT_ACL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let oid = req.oid_eq_on(0);
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for acl in snap.default_acls() {
+            if oid.is_some_and(|x| x != acl.oid) {
+                continue;
+            }
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(acl.oid))
+                .set("defaclrole", d::oid(acl.role))
+                .set("defaclnamespace", d::oid(acl.namespace))
+                .set("defaclobjtype", d::char_(acl.objtype))
+                .set("defaclacl", d::acl_array(Some(&acl.acl), snap));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Registry slice.
 /// Producer for `pg_event_trigger`.
 #[derive(Clone, Copy, Debug)]
@@ -334,4 +363,4 @@ impl VirtualRelation for PgEventTrigger {
     }
 }
 
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgEventTrigger];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgDefaultAcl, &PgEventTrigger];

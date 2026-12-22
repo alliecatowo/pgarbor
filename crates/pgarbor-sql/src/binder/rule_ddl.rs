@@ -157,8 +157,11 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         return Err(crate::diag::no_such_parameter(b.params.max_referenced, None));
     }
     match &bound.stmt {
-        BoundStatement::Query(_) | BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_) => {}
-        BoundStatement::Notify { .. } => return Err(PgError::unimplemented("SQL-28", "NOTIFY as a rule action")),
+        BoundStatement::Query(_)
+        | BoundStatement::Insert(_)
+        | BoundStatement::Update(_)
+        | BoundStatement::Delete(_)
+        | BoundStatement::Notify { .. } => {}
         _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
     }
     Ok(BoundPart { bound, rows, notices: b.notices })

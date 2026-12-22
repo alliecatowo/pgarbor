@@ -224,19 +224,27 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             run_plain(cx, |d| d.rename_role(role, new_name))?;
         }
-        AlterAction::RoleConfig { role, guc, value } => {
+        AlterAction::RoleConfig { role, database, guc, value, from_current } => {
             let role = *role;
-            if let Some(v) = value {
-                cx.se.guc.check_setting(guc, v)?;
-            } else {
-                // PG validates a RESET only when the role has stored settings (`AlterSetting`).
-                let snapshot = cx.se.env.snapshot();
-                let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
-                if stored.is_some_and(|r| !r.config.is_empty()) {
-                    cx.se.guc.check_reset(guc)?;
+            let mut value = value.clone();
+            if let Some(guc) = guc {
+                if *from_current {
+                    value = Some(cx.se.guc.get(guc).ok_or_else(|| {
+                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
+                    })?);
+                } else if let Some(v) = &value {
+                    cx.se.guc.check_setting(guc, v)?;
+                    cx.se.guc.define_placeholder(guc)?;
+                } else {
+                    // PG validates a RESET only when the role has stored settings (`AlterSetting`).
+                    let snapshot = cx.se.env.snapshot();
+                    let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
+                    if stored.is_some_and(|r| !r.config.is_empty()) {
+                        cx.se.guc.check_reset(guc)?;
+                    }
                 }
             }
-            run_plain(cx, |d| d.set_role_config(role, guc, value.as_deref()))?;
+            run_plain(cx, |d| d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref()))?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
             run_plain(cx, |d| d.rename_database(name, new_name))?;

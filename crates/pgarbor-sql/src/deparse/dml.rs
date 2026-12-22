@@ -107,6 +107,17 @@ impl<'e> Printer<'e> {
             }
             BoundStatement::Merge(m) => self
                 .dml(&m.range_table, &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+            BoundStatement::Notify { channel, payload } => {
+                // `get_utility_query_def`
+                self.keyword("", 0, PRETTYINDENT_STD, 1);
+                self.buf.push_str("NOTIFY ");
+                self.buf.push_str(&quote_identifier(channel)?);
+                if let Some(payload) = payload {
+                    self.buf.push_str(", ");
+                    crate::deparse::expr::simple_quote_literal(&mut self.buf, payload);
+                }
+                Ok(())
+            }
             other => Err(not_a_query(other)),
         }
     }
@@ -461,6 +472,7 @@ pub(super) fn collect_statement<'q>(
         BoundStatement::Update(u) => (&u.range_table, &u.ctes),
         BoundStatement::Delete(x) => (&x.range_table, &x.ctes),
         BoundStatement::Merge(m) => (&m.range_table, &m.ctes),
+        BoundStatement::Notify { .. } => return Ok(()),
         other => return Err(not_a_query(other)),
     };
     stack.push(range_table);

@@ -53,9 +53,11 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
+use sqlparser::ast::Spanned;
 use sqlparser::ast::{
     AccessExpr, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, IntervalFields, Subscript,
 };
+use sqlparser::tokenizer::Token;
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
@@ -89,6 +91,16 @@ fn case_mismatch_position(env: &dyn TypeEnv, results: &[BoundArg]) -> Option<u32
     None
 }
 
+/// Position of the `WHEN` that introduces `condition`, else of the condition itself.
+fn when_position(b: &Binder, condition: &Expr) -> Option<u32> {
+    let keyword = b.src.byte_offset(condition.span().start).and_then(|end| {
+        let head = b.src.slice(0, end).trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+        let start = head.len().checked_sub(4)?;
+        head.get(start..).filter(|word| word.eq_ignore_ascii_case("when")).map(|_| b.src.pos_of_byte(start))
+    });
+    keyword.or_else(|| b.pos(condition))
+}
+
 /// `Expr::Case`.
 pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let Expr::Case { operand, conditions, else_result, .. } = e else {
@@ -110,7 +122,8 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         let cond = match &arg {
             Some(op_expr) => {
                 let w = bind_arg(b, &cw.condition, ec)?;
-                let p = b.pos(&cw.condition);
+                // PG builds the comparison at the WHEN keyword (`makeSimpleA_Expr` with the arm's location).
+                let p = when_position(b, &cw.condition);
                 let placeholder = BoundExpr::new(ExprKind::CaseTestValue, op_expr.ty);
                 make_op(b, "=", Some(BoundArg::new(placeholder, None)), w, p)?
             }
@@ -201,7 +214,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[Expr], pos: Option<u3
 /// `Expr::Array`.
 pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if elems.is_empty() {
-        return Err(empty_array_error(pos));
+        return Err(empty_array_error(pos.or_else(|| only_empty_array_pos(b.src))));
     }
     let bound = bind_array_elems(b, elems, ec)?;
     // PG transformArrayExpr: the element type is the common type of the elements (context ARRAY).
@@ -377,7 +390,14 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
                 let expr = bind_column_ref(b, ids, root_pos, ec)?;
                 BoundArg::new(expr, root_pos)
             }
-            other => bind_arg(b, other, ec)?,
+            other => {
+                // PG has no node for parentheses: the value is located inside them.
+                let mut inner = other;
+                while let Expr::Nested(e) = inner {
+                    inner = e;
+                }
+                bind_arg(b, inner, ec)?
+            }
         }
     };
 
@@ -613,14 +633,29 @@ fn empty_array_error(pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
 }
 
+/// The AST of `ARRAY[]` carries no span. When the statement spells exactly one, that is the one.
+fn only_empty_array_pos(src: &crate::source::SourceMap) -> Option<u32> {
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&dialect, src.text()).tokenize_with_location().ok()?;
+    let significant: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let mut found = significant.windows(3).filter(|w| {
+        matches!(&w[0].token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("array"))
+            && w[1].token == Token::LBracket
+            && w[2].token == Token::RBracket
+    });
+    let first = found.next()?;
+    match found.next() {
+        None => src.char_pos(first[0].span.start),
+        Some(_) => None,
+    }
+}
+
 /// 2202E `multidimensional arrays must have array expressions with matching dimensions`.
-fn matching_dims_error(pos: Option<u32>) -> PgError {
-    diag::with_position(
-        PgError::new(
-            SqlState::ARRAY_SUBSCRIPT_ERROR,
-            "multidimensional arrays must have array expressions with matching dimensions",
-        ),
-        pos,
+fn matching_dims_error() -> PgError {
+    // PostgreSQL finds this while building the value, so there is no position.
+    PgError::new(
+        SqlState::ARRAY_SUBSCRIPT_ERROR,
+        "multidimensional arrays must have array expressions with matching dimensions",
     )
 }
 
@@ -677,7 +712,7 @@ fn sibling_dims(elements: &[BoundExpr], pos: Option<u32>) -> Result<Option<Vec<u
                 None => false,
             };
             if mismatch {
-                return Err(matching_dims_error(pos));
+                return Err(matching_dims_error());
             }
             if common.is_none() {
                 common = Some(d);

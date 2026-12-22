@@ -210,6 +210,7 @@ pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
 /// never goes to the setting store unchecked.
 pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -> Result<String> {
     if name.eq_ignore_ascii_case("session_authorization") {
+        reject_restricted_identity_change(cx, "session_authorization")?;
         return Err(PgError::unimplemented("EXE-06", "set_config('session_authorization') or SET inside a function"));
     }
     if name.eq_ignore_ascii_case("default_text_search_config") {
@@ -222,18 +223,7 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
         refresh_search_path(cx, name)?;
         return Ok(new_value);
     }
-    if cx.stmt.security_restricted {
-        return Err(PgError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            "cannot set parameter \"role\" within security-restricted operation",
-        ));
-    }
-    if cx.stmt.security_definer_depth > 0 {
-        return Err(PgError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            "cannot set parameter \"role\" within security-definer function",
-        ));
-    }
+    reject_restricted_identity_change(cx, "role")?;
     let session_user = cx.se.env.session_user();
     let user = if value == "none" {
         session_user
@@ -249,6 +239,22 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     };
     switch_role(cx, value, user, local)?;
     Ok(value.to_string())
+}
+
+/// PG `set_config_option` for `role` and `session_authorization`: neither may change while the
+/// current user is one a function or a maintenance command imposed.
+fn reject_restricted_identity_change(cx: &ExecContext, name: &str) -> Result<()> {
+    let context = if cx.stmt.security_restricted {
+        "security-restricted operation"
+    } else if cx.stmt.security_definer_depth > 0 {
+        "security-definer function"
+    } else {
+        return Ok(());
+    };
+    Err(PgError::new(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        format!("cannot set parameter \"{name}\" within {context}"),
+    ))
 }
 
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
@@ -323,9 +329,12 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
         }
+        S::SetSessionAuthorization { .. } => {
+            reject_restricted_identity_change(cx, "session_authorization")?;
+            Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
+        }
         S::Reset(_)
         | S::Show(None)
-        | S::SetSessionAuthorization { .. }
         | S::Prepare(_)
         | S::Execute(_)
         | S::Deallocate(_)

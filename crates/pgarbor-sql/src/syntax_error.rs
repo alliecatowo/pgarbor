@@ -283,6 +283,20 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
         return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00");
     }
 
+    // A malformed `U&'..'` escape (scan.l, state xus): PostgreSQL points at the escape's backslash.
+    if message.contains("hex digit in escaped unicode string") {
+        let pos = loc_off
+            .and_then(|off| text.get(..off))
+            .and_then(|head| head.rfind('\\'))
+            .map(|i| src.pos_of_byte(i));
+        let mut e = PgError::syntax("invalid Unicode escape", None)
+            .with_hint("Unicode escapes must be \\XXXX or \\+XXXXXX.");
+        if let Some(pos) = pos {
+            e = diag::with_position(e, Some(pos));
+        }
+        return e;
+    }
+
     if message.contains("Unterminated string literal") || message.contains("Unterminated encoded string literal") {
         return match loc_off {
             Some(off) => diag::unterminated("unterminated quoted string", src.submitted(off, text.len()), loc_pos),
