@@ -44,7 +44,7 @@ use pgarbor_types::tsearch::funcs;
 use pgarbor_catalog::sysfuncs;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
-use pgarbor_types::context::FuncCtx;
+use pgarbor_types::context::{FuncCtx, TypeEnv};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::{Datum, TypeId};
@@ -291,7 +291,8 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
     if f.func == 1269 && f.packed_arg {
-        if let (Some(value @ (Datum::Text(_) | Datum::Bytea(_))), Some(ty)) = (args.first(), arg_types.first()) {
+        let varlena = arg_types.first().is_some_and(|t| ex.se().env.type_info(t.oid).is_some_and(|i| i.len == -1));
+        if let (true, Some(value), Some(ty)) = (varlena, args.first().filter(|v| !v.is_null()), arg_types.first()) {
             let size = pgarbor_types::physical::stored_size(&ex.se().env, ty.oid, value)?;
             return Ok(Datum::Int4(i32::try_from(size).unwrap_or(i32::MAX)));
         }
