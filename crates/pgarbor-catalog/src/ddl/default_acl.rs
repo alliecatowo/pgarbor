@@ -262,7 +262,8 @@ mod tests {
         };
         let (_, env) = testing::run(&mut kv, &env, |t| {
             t.alter_default_privileges(&spec(true))?;
-            t.create_schema("granted", t.current_user(), false)
+            let owner = t.current_user();
+            t.create_schema("granted", owner, false).map(|_| ())
         })?;
         let snap = env.snapshot();
         assert_eq!(snap.default_acls().count(), 1);
