@@ -156,6 +156,16 @@ fn role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
     env.role_oid(&name)
 }
 
+/// Role named in a CREATE ROLE membership clause. The new role's own name is not an existing role
+/// yet; PostgreSQL still resolves it to the role being created, so it is passed as InvalidOid (0)
+/// and `create_role` substitutes the new OID (which then fails as self-membership, 0LP01).
+fn new_role_or_oid(b: &mut Binder, id: &Ident, own_name: &str) -> Result<Oid> {
+    if b.ident(id) == own_name {
+        return Ok(0);
+    }
+    role_oid(b, id)
+}
+
 /// An integer literal with its sign folded in (`-5` is `UnaryOp(Minus, 5)`), if the expression is one.
 fn signed_number(e: &Expr) -> Option<(bool, &str)> {
     match e {
@@ -942,13 +952,13 @@ fn create_role_spec(b: &mut Binder, kind: RoleStmtKind, name: &Ident, options: &
         };
     }
     for id in in_roles {
-        spec.in_roles.push(role_oid(b, id)?);
+        spec.in_roles.push(new_role_or_oid(b, id, &spec.name)?);
     }
     for id in members {
-        spec.members.push(role_oid(b, id)?);
+        spec.members.push(new_role_or_oid(b, id, &spec.name)?);
     }
     for id in admins {
-        spec.admins.push(role_oid(b, id)?);
+        spec.admins.push(new_role_or_oid(b, id, &spec.name)?);
     }
     Ok(spec)
 }
