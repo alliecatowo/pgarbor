@@ -56,10 +56,11 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     join_quals.extend(&m.target_quals);
     let ctids = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &join_quals)?;
     build::check_ctid_scans(st, &target_lp, &ctids)?;
-    // The actions and RETURNING read the source's `ctid` from the joined row too. The target's own
+    // The WHEN conditions, actions and RETURNING read the source's `ctid` from the joined row too. The target's own
     // there is that of a row version, which the source scan does not provide.
     let mut read: Vec<&BoundExpr> = join_quals;
     for w in &m.whens {
+        read.extend(&w.condition);
         match &w.action {
             MergeActionKind::Update { assignments } => read.extend(assignments.iter().map(|a| &a.value)),
             MergeActionKind::Insert { values, .. } => read.extend(values),
