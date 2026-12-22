@@ -27,6 +27,7 @@
 //! - Session-zone lookups for a fixed or UTC zone are exact without date context. For a named (IANA)
 //!   zone the date anchor comes from the transaction timestamp (`0` = 2000-01-01 when absent); named
 //!   zones are unsupported in v1 and fail inside `tz`.
+use super::calendar::tm2timestamp;
 use super::{decode, encode, out_of_range, tz, Tm, MAX_TIMESTAMP_PRECISION, TZDISP_LIMIT, USECS_PER_DAY};
 use super::{USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};
 use crate::catalog_data::BuiltinProc;
@@ -74,6 +75,12 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         let tod = tm_to_time(&d.tm);
         let zone = match d.tz {
             Some(z) => z,
+            // A date written with the time picks the offset (DST) of that day.
+            None if d.tm.mon != 0 && d.tm.mday != 0 => {
+                let mut local = d.tm;
+                local.fsec = 0;
+                -tz::offset_at_local(&ctx.config.time_zone, tm2timestamp(&local, None)?)?
+            }
             None => session_offset_west(&ctx.config.time_zone, ctx.now, tod)?,
         };
         Ok(Datum::TimeTz(adjust_time_precision(tod, ty.typmod)?, zone))
@@ -433,10 +440,10 @@ fn float_time_overflows(hour: i32, min: i32, sec: f64) -> bool {
 /// C `%g` (precision 6) for the `make_time` error message.
 fn c_fmt_g(x: f64) -> String {
     if x.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if x.is_infinite() {
-        return if x > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+        return if x > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
     }
     if x == 0.0 {
         return "0".to_string();
@@ -789,6 +796,19 @@ mod tests {
         let ctx = io_ctx(&cfg);
         // 13:01:02.5
         assert_eq!(output(&ctx, TypeId::TIME, &Datum::Time(46_862_500_000)).unwrap(), "13:01:02.5");
+    }
+
+    #[test]
+    fn timetz_date_picks_the_offset() {
+        let config = crate::context::IoConfig {
+            time_zone: tz::parse_timezone_setting("Europe/London").unwrap(),
+            ..Default::default()
+        };
+        let ctx = IoCtx::new(crate::registry::builtin_env(), &config);
+        let read = |s: &str| input(&ctx, TypeId::new(oids::TIMETZ, -1), s).unwrap();
+        // PostgreSQL 18.6: '2024-07-01 12:00'::timetz is 12:00:00+01, in January +00.
+        assert_eq!(read("2024-07-01 12:00"), Datum::TimeTz(43_200_000_000, -3600));
+        assert_eq!(read("2024-01-01 12:00"), Datum::TimeTz(43_200_000_000, 0));
     }
 
     #[test]

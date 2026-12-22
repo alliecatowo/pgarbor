@@ -365,66 +365,9 @@ fn description(env: &CatalogEnv, objoid: Oid, classoid: Oid, objsubid: i32) -> D
 
 // ------------------------------------------------------------------ names
 
-/// PG `stringToQualifiedNameList`: dots outside double quotes separate, unquoted parts are folded to
-/// lower case, quotes are stripped (`""` is a literal quote).
+/// PG `stringToQualifiedNameList`.
 fn split_qualified_name(s: &str) -> Result<Vec<String>> {
-    let bad = || PgError::new(SqlState::INVALID_NAME, "invalid name syntax");
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut parts = Vec::new();
-    loop {
-        while i < len && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            return Err(bad());
-        }
-        let mut cur = String::new();
-        if chars[i] == '"' {
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if chars[i] == '"' {
-                    if i + 1 < len && chars[i + 1] == '"' {
-                        cur.push('"');
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-            }
-            if !closed || cur.is_empty() {
-                return Err(bad());
-            }
-        } else {
-            while i < len && chars[i] != '.' && !chars[i].is_whitespace() {
-                cur.push(chars[i].to_ascii_lowercase());
-                i += 1;
-            }
-            if cur.is_empty() {
-                return Err(bad());
-            }
-        }
-        parts.push(cur);
-        while i < len && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if chars[i] == '.' {
-            i += 1;
-        } else {
-            return Err(bad());
-        }
-    }
-    Ok(parts)
+    crate::typeenv::parse_names(s, pgarbor_types::text::encoding::UTF8)
 }
 
 /// Resolve a relation name given as text (`RangeVarGetRelid(.., missing_ok = false)`); also returns

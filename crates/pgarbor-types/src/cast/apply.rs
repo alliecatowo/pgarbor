@@ -85,7 +85,24 @@ const OID_DATUM_TYPES: &[Oid] = &[
 /// Run one step of `plan` on a non-NULL value.
 fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
     match step {
-        CastStep::Relabel => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), value)),
+        CastStep::Relabel => {
+            let target = base_type(ctx.env, plan.to.oid);
+            Ok(match value {
+                // A binary-coercible array takes the target's element type (PG ExecEvalArrayCoerce):
+                // comparisons and concatenation look at the one the value carries.
+                Datum::Array(mut array) => {
+                    if let Some(elem) = crate::registry::element_type_of(ctx.env, target) {
+                        if array.elem != elem {
+                            array.elem = elem;
+                            let items = std::mem::take(&mut array.items);
+                            array.items = items.into_iter().map(|item| relabel_variant(elem, item)).collect();
+                        }
+                    }
+                    Datum::Array(array)
+                }
+                other => relabel_variant(target, other),
+            })
+        }
         CastStep::DomainCheck { .. } => Ok(value),
         CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
         CastStep::ViaIo { from, to } => {
@@ -125,13 +142,19 @@ fn apply_func(plan: &CastPlan, proc_oid: Oid, nargs: u8, value: Datum, ctx: &Fun
         })
         .collect();
     let fctx = ctx.with_types(&declared, plan.to);
-    match nargs {
+    let out = match nargs {
         0 | 1 => handle.call(std::slice::from_ref(&value), &fctx),
         2 => handle.call(&[value, Datum::Int4(plan.to.typmod)], &fctx),
         _ => {
             let explicit = plan.context == CastContext::Explicit;
             handle.call(&[value, Datum::Int4(plan.to.typmod), Datum::Bool(explicit)], &fctx)
         }
+    }?;
+    // pg_cast reaches `oid` and the `reg*` types from `int2` through `int4(int2)`, whose result is
+    // binary-coercible to the target.
+    match out {
+        Datum::Int4(_) => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), out)),
+        other => Ok(other),
     }
 }
 

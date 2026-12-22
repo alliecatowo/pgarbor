@@ -516,20 +516,31 @@ pub fn bind_cast(
             }
         }
     }
-    // `ARRAY[..]::T[]` over composite `T`: the elements take `T` directly, so `ROW(..)` can become `T`.
+    // `ARRAY[..]::T[]` (PG transformTypeCast): each element is coerced to `T` on its own, with no common
+    // type of the elements first; the cast to the named type (a domain, a typmod) follows. Not through
+    // parentheses: stored text prints a cast of a whole array value as `(ARRAY[..])::T[]`, and reading
+    // it back must not move the cast into the elements.
+    let mut array_operand = None;
     if let Expr::Array(arr) = operand {
         if arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
-            let element = pgarbor_types::registry::element_type_of(b.env as &dyn pgarbor_types::TypeEnv, target.oid);
-            if let Some(element) = element.filter(|t| pgarbor_types::TypeEnv::composite_fields(b.env, *t).is_some()) {
-                return expr_misc::bind_array_as(b, &arr.elem, target, pgarbor_types::TypeId::of(element), pos, ec);
+            let env = b.env as &dyn pgarbor_types::TypeEnv;
+            let (base, typmod) = pgarbor_types::registry::base_type_and_typmod(env, target.oid, target.typmod);
+            if let Some(element) = pgarbor_types::registry::element_type_of(env, base) {
+                let element = pgarbor_types::TypeId::new(element, typmod);
+                let base = pgarbor_types::TypeId::new(base, typmod);
+                array_operand = Some(expr_misc::bind_array_as(b, &arr.elem, base, element, arg_pos(b, operand), ec)?);
             }
         }
     }
     // A row constructor cast to a composite type keeps its unknown literals unknown, so each is read
     // as its field's type.
-    let operand_expr = match expr_misc::row_literal_elems(operand) {
+    let row_fields = match array_operand {
+        Some(_) => None,
+        None => expr_misc::row_literal_elems(operand),
+    };
+    let operand_expr = match row_fields {
         Some(fields) => {
             let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
             if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
@@ -538,7 +549,10 @@ pub fn bind_cast(
                 bind_expr(b, operand, ec)?
             }
         }
-        None => bind_expr(b, operand, ec)?,
+        None => match array_operand {
+            Some(array) => array,
+            None => bind_expr(b, operand, ec)?,
+        },
     };
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
     let separator = cast_separator_after(b.src, operand);
@@ -555,8 +569,13 @@ pub fn bind_cast(
     }
     // A missing cast pathway is reported at the cast itself. Input errors during an available cast still
     // use the operand location carried by BoundArg.
-    coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
-        .ok_or_else(|| {
+    // Not even an untyped constant has a path to `internal`.
+    let coerced = if resolved.id.oid == pgarbor_types::oids::INTERNAL && arg.is_unknown() {
+        None
+    } else {
+        coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
+    };
+    coerced.ok_or_else(|| {
             // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
             let cast_pos = match kind {
                 CastKind::DoubleColon => separator
@@ -566,7 +585,7 @@ pub fn bind_cast(
                 _ => cast_keyword_pos(b.src, operand).or(arg.pos),
             };
             diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(resolved.id), cast_pos)
-        })
+    })
 }
 
 /// Sub-links are forbidden in some clauses (`cannot use subquery in {clause}`, 0A000).

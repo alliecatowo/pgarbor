@@ -1,47 +1,148 @@
-//! Type send routines called as SQL functions: `float8send(float8)`, `int4send(int4)`, `textsend(text)`.
+//! Type I/O routines called as SQL functions: `int4out(1)`, `int4in('1')`, `textsend(text)`,
+//! `numerictypmodin('{10,2}')`, `numerictypmodout(655366)`.
 //!
 //! The generated proc table gives these procs `ImplModule::Unsupported` because type I/O is normally
-//! reached through `crate::io`. A proc belongs here when it is the `typsend` routine of its single
-//! argument type and returns `bytea`, which is exactly what PostgreSQL's `send` functions are. The
-//! implementation is `crate::io::send` on the argument type, so it matches `typsend` by construction.
+//! reached through `crate::io` and `crate::typmod`. A proc belongs here when `pg_type` names its
+//! `prosrc` as the input, output or send routine of a type and its signature has that role's shape, or
+//! when it is a type's typmod routine. The implementation is the same code the casts use, so it
+//! matches by construction. Receive routines take `internal` and cannot be called from SQL.
 
 use super::{FuncImpl, ScalarFn};
 use crate::catalog_data::{BuiltinProc, TYPES};
 use crate::context::FuncCtx;
 use crate::datum::{Datum, TypeId};
-use crate::io;
-use pgarbor_common::{Oid, PgError, Result};
+use crate::{io, oids, typmod};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 /// `bytea`, the return type of every `typsend` routine.
 const BYTEA: Oid = 17;
+/// `cstring`, the argument of an input routine and the result of an output routine.
+const CSTRING: Oid = 2275;
 
-/// Matches a proc whose `prosrc` is the `typsend` routine of its one argument type.
+/// The `typmodin` / `typmodout` implementations of one type, keyed by the stem of the routine names.
+macro_rules! typmod_routines {
+    ($prosrc:expr, $($stem:literal => $oid:path),+) => {
+        match $prosrc {
+            $(
+                concat!($stem, "typmodin") => Some(typmod_input::<{ $oid }> as ScalarFn),
+                concat!($stem, "typmodout") => Some(typmod_output::<{ $oid }> as ScalarFn),
+            )+
+            _ => None,
+        }
+    };
+}
+
+fn typmod_routine(prosrc: &str) -> Option<ScalarFn> {
+    typmod_routines!(
+        prosrc,
+        "bpchar" => oids::BPCHAR,
+        "varchar" => oids::VARCHAR,
+        "numeric" => oids::NUMERIC,
+        "bit" => oids::BIT,
+        "varbit" => oids::VARBIT,
+        "time" => oids::TIME,
+        "timetz" => oids::TIMETZ,
+        "timestamp" => oids::TIMESTAMP,
+        "timestamptz" => oids::TIMESTAMPTZ,
+        "interval" => oids::INTERVAL
+    )
+}
+
+/// Matches a proc that is the typinput, typoutput, typsend or typmod routine of a type.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
-    if proc.ret != BYTEA || proc.nargs != 1 {
-        return None;
-    }
-    let arg = *proc.arg_types.first()?;
-    let ty = TYPES.iter().find(|t| t.oid == arg)?;
-    if ty.send != proc.prosrc {
-        return None;
-    }
-    let f: ScalarFn = send;
+    let first = *proc.arg_types.first()?;
+    let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA
+        // The array, range and record routines serve a pseudo-type argument.
+        && TYPES.iter().any(|t| {
+            t.send == proc.prosrc
+                || t.oid == first && ["array_send", "range_send", "multirange_send"].contains(&proc.prosrc)
+        })
+    {
+        send
+    } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| t.output == proc.prosrc) {
+        output
+    } else if first == CSTRING
+        && matches!(proc.nargs, 1 | 3)
+        // A routine shared by many types (`array_in`, `enum_in`, ...) does not name its result type.
+        && TYPES.iter().any(|t| t.oid == proc.ret && t.input == proc.prosrc)
+    {
+        input
+    } else {
+        typmod_routine(proc.prosrc)?
+    };
     Some(FuncImpl::Scalar(f))
 }
 
+fn argument<'a>(args: &'a [Datum], ctx: &FuncCtx) -> Result<(&'a Datum, TypeId)> {
+    match (args.first(), ctx.arg_types.first()) {
+        (Some(d), Some(ty)) => Ok((d, *ty)),
+        _ => Err(PgError::internal("type I/O function called without a resolved argument")),
+    }
+}
+
 fn send(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let [d] = args else {
-        return Err(PgError::internal("send function called with an unexpected argument count"));
-    };
+    let (d, ty) = argument(args, ctx)?;
     if d.is_null() {
         return Ok(Datum::Null);
     }
-    let ty: TypeId = *ctx
-        .arg_types
-        .first()
-        .ok_or_else(|| PgError::internal("send function called without a resolved argument type"))?;
-    let bytes = io::send(&ctx.io_ctx(), ty, d)?;
-    Ok(Datum::Bytea(bytes))
+    Ok(Datum::Bytea(io::send(&ctx.io_ctx(), ty, d)?))
+}
+
+fn output(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let (d, ty) = argument(args, ctx)?;
+    if d.is_null() {
+        return Ok(Datum::Null);
+    }
+    Ok(Datum::Text(io::output(&ctx.io_ctx(), ty, d)?))
+}
+
+/// `typinput(cstring [, typioparam oid, typmod int4])`.
+fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let text = match args.first() {
+        Some(Datum::Text(text)) => text,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => return Err(PgError::internal("type input function expected a cstring argument")),
+    };
+    let typmod = match args.get(2) {
+        Some(Datum::Int4(typmod)) => *typmod,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => -1,
+    };
+    io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)
+}
+
+fn typmod_input<const OID: Oid>(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let array = match args.first() {
+        Some(Datum::Array(array)) => array,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => return Err(PgError::internal("typmodin function expected a cstring array")),
+    };
+    if array.dims.len() > 1 {
+        return Err(PgError::new(SqlState(*b"2202E"), "typmod array must be one-dimensional"));
+    }
+    let mut mods = Vec::with_capacity(array.items.len());
+    for elem in &array.items {
+        let Datum::Text(text) = elem else {
+            return Err(PgError::new(SqlState(*b"22004"), "typmod array must not contain nulls"));
+        };
+        match io::input(&ctx.io_ctx(), TypeId::of(oids::INT4), text)? {
+            Datum::Int4(v) => mods.push(v),
+            _ => return Err(PgError::internal("int4 input returned another type")),
+        }
+    }
+    let (typmod, warnings) = typmod::typmod_in(OID, &mods)?;
+    for warning in warnings {
+        ctx.session.notice(warning);
+    }
+    Ok(Datum::Int4(typmod))
+}
+
+fn typmod_output<const OID: Oid>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    match args.first() {
+        Some(Datum::Int4(v)) => Ok(Datum::Text(typmod::typmod_out(OID, *v)?)),
+        Some(Datum::Null) => Ok(Datum::Null),
+        _ => Err(PgError::internal("typmodout function expected an int4 argument")),
+    }
 }
 
 #[cfg(test)]
@@ -50,10 +151,14 @@ mod tests {
     use crate::catalog_data::PROCS;
 
     #[test]
-    fn typsend_routines_resolve_and_other_io_routines_do_not() {
-        let send = PROCS.iter().find(|p| p.prosrc == "float8send");
-        assert!(send.is_some_and(|p| lookup(p).is_some()));
-        let out = PROCS.iter().find(|p| p.prosrc == "float8out");
-        assert!(out.is_some_and(|p| lookup(p).is_none()));
+    fn io_routines_resolve_by_role_and_signature() {
+        let found = |src: &str| PROCS.iter().find(|p| p.prosrc == src).is_some_and(|p| lookup(p).is_some());
+        for src in ["float8send", "float8out", "int4in", "varcharin", "textout", "record_out", "numerictypmodin"] {
+            assert!(found(src), "{src}");
+        }
+        // Receive routines take `internal`; `array_in` cannot name its result type.
+        for src in ["float8recv", "array_in"] {
+            assert!(!found(src), "{src}");
+        }
     }
 }

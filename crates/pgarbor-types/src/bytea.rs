@@ -766,11 +766,9 @@ fn f_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn f_cmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = arg_bytes(arg(args, 0)?)?;
     let b = arg_bytes(arg(args, 1)?)?;
-    let common = a.len().min(b.len());
-    for i in 0..common {
-        if a[i] != b[i] {
-            return Ok(Datum::Int4(a[i] as i32 - b[i] as i32));
-        }
+    let common = crate::compare::pg_memcmp(a.as_ref(), b.as_ref());
+    if common != 0 {
+        return Ok(Datum::Int4(common));
     }
     let r = match a.len().cmp(&b.len()) {
         std::cmp::Ordering::Less => -1,

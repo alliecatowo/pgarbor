@@ -148,7 +148,8 @@ impl Ctype {
                 }
                 _ if !alnum => out.push(c),
                 Ctype::Ascii => out.push(if in_word { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }),
-                Ctype::Unicode => out.push(if in_word { simple_lower(c) } else { simple_title(c) }),
+                // libc and the builtin C.UTF-8 capitalize with the uppercase mapping, also for digraphs.
+                Ctype::Unicode => out.push(if in_word { simple_lower(c) } else { simple_upper(c) }),
             }
             in_word = alnum;
         }

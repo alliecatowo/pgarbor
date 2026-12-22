@@ -23,7 +23,7 @@
 //! (`error::relation_vanished`).
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule};
+use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -117,6 +117,8 @@ pub struct IndexDesc {
     /// Support function 1 of the user operator class of each key whose rule calls it (`Compared`,
     /// `HashBy`), parallel to `keys`.
     pub support: Vec<Option<OpRef>>,
+    /// Keys each operator class refuses, parallel to `keys`; empty when none does.
+    pub checks: Vec<Option<KeyCheck>>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
@@ -545,6 +547,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
     let mut rules = Vec::with_capacity(i.key_columns().len());
     let mut support = Vec::with_capacity(i.key_columns().len());
+    let mut checks = Vec::with_capacity(i.key_columns().len());
     for k in i.key_columns() {
         // CREATE INDEX accepts only operator classes that have a rule.
         let rule = key_rule(&se.env, k.opclass).ok_or_else(|| {
@@ -555,6 +558,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
             KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, &i.name)?),
             _ => None,
         });
+        checks.push(key_check(&se.env, k.opclass));
         keys.push(index_key_desc(se, table, k)?);
         key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
     }
@@ -578,6 +582,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         });
     }
     Ok(IndexDesc {
+        checks,
         exclusion,
         oid: i.oid,
         name: i.name.clone(),

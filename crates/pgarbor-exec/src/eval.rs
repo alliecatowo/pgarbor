@@ -52,7 +52,8 @@ use pgarbor_sql::ir::{
     MinMaxExpr, NullIfExpr, NullTest, SqlValueOp, SubPlanRef,
 };
 use pgarbor_types::cast::{cast_datum, CastContext};
-use pgarbor_types::compare::cmp_datums;
+use pgarbor_types::compare::{cmp_datums, has_default_comparison};
+use pgarbor_types::names::display_name;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::logic::{and3, bool3_to_datum, datum_to_bool3, is_false, is_true, is_unknown, not3, or3, qualifies};
 use pgarbor_types::{Datum, TypeId};
@@ -284,6 +285,11 @@ fn eval_nullif(ex: &mut Executor, n: &NullIfExpr, row: &[Datum]) -> Result<Datum
 
 /// GREATEST / LEAST: NULLs are skipped; ties keep the first non-NULL argument.
 fn eval_minmax(ex: &mut Executor, m: &MinMaxExpr, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
+    // PG looks up the comparison of the result type before it evaluates an argument, and names it.
+    if !has_default_comparison(&ex.se().env, e.ty.oid) {
+        let name = display_name(&ex.se().env, e.ty.oid);
+        return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify a comparison function for type {name}")));
+    }
     let mut best: Option<Datum> = None;
     for a in &m.args {
         let v = eval(ex, a, row)?;

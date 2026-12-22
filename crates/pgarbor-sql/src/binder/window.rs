@@ -500,7 +500,7 @@ fn bind_sort_item(b: &mut Binder, item: &OrderByExpr) -> Result<SortExpr> {
     };
     let nulls_first = item.options.nulls_first.unwrap_or(default_nulls_first);
     let env: &dyn TypeEnv = b.env;
-    if !compare::is_orderable(env, expr.ty)? {
+    if !compare::is_orderable(env, expr.ty)? || !compare::has_default_comparison(env, expr.ty.oid) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify an ordering operator for type {}", b.type_name(expr.ty)),
@@ -515,31 +515,13 @@ fn bind_partition_item(b: &mut Binder, e: &Expr) -> Result<BoundExpr> {
     let expr = bind_expr(b, e, ExprCtx::window_def(ExprClause::PartitionBy))?;
     let expr = if expr.ty.oid == oids::UNKNOWN { resolve_unknown_output(b, &BoundArg::new(expr, pos))? } else { expr };
     let env: &dyn TypeEnv = b.env;
-    if !has_equality(env, expr.ty.oid) {
+    if !compare::has_equality(env, expr.ty.oid) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify an equality operator for type {}", b.type_name(expr.ty)),
         ));
     }
     Ok(expr)
-}
-
-/// Whether values of the type have an equality operator. json and xml have none; arrays and
-/// composites inherit the restriction from their elements / fields.
-fn has_equality(env: &dyn TypeEnv, oid: Oid) -> bool {
-    let base = registry::base_type(env, oid);
-    if base == oids::JSON || base == oids::XML {
-        return false;
-    }
-    if let Some(info) = env.type_info(base) {
-        if info.is_array() {
-            return has_equality(env, info.elem);
-        }
-    }
-    if let Some(fields) = env.composite_fields(base) {
-        return fields.iter().filter(|f| !f.dropped).all(|f| has_equality(env, f.type_id.oid));
-    }
-    true
 }
 
 /// One frame bound (`start` or `end`); offsets are bound and typed here.

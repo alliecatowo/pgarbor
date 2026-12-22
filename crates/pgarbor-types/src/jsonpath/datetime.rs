@@ -165,7 +165,10 @@ impl Dt {
                 Dt::TimestampTz(shift(t, west)?, west)
             }
             (Dt::TimestampTz(t, _), Kind::Date | Kind::Time | Kind::Timestamp | Kind::TimeTz) => {
-                need_tz(z, from, to)?;
+                // PG converts to `timetz` without asking for the `_tz` functions.
+                if to != Kind::TimeTz {
+                    need_tz(z, from, to)?;
+                }
                 let west = tz::offset_at_utc(&z.io.time_zone, t)?.wrapping_neg();
                 let local = shift(t, -west)?;
                 match to {
