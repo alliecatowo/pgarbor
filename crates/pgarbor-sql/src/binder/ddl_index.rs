@@ -11,28 +11,30 @@
 //! * Name: optional; `None` -> `IndexSpec.name = None` (catalog generates `<table>_<cols>_idx`). Index
 //!   lives in the TABLE's schema. A qualified index name is a GRAMMAR error in PG (oracle):
 //!   `create index public.zi on t(b)` -> 42601 `syntax error at or near "."` (position of the dot).
-//! * Method (`USING`): `btree` (default) -> `IndexMethod::Btree`; `hash`/`gist`/`gin`/`brin`/`spgist`
-//!   -> 0A000 `index method "gin"` unsupported by PGArbor (still recognized, catalog supports only btree);
-//!   unknown -> 42704 `access method "foo" does not exist`.
+//! * Method (`USING`): `btree` (default), `hash`, `gist`, `gin`, `brin`, `spgist`; unknown -> 42704
+//!   `access method "foo" does not exist`. What a method cannot do (UNIQUE, INCLUDE, several key
+//!   columns, ASC/DESC, NULLS FIRST/LAST) is 0A000 with PG's wording (`pgarbor_catalog::index_am`).
 //! * Keys (`IndexColumn { column: OrderByExpr, operator_class }`): a bare column name -> `column:
 //!   Some(name)` (42703 `column "x" does not exist`); anything else is an expression key: bind in the
 //!   table scope with `ExprCtx::index_expr()` (functions must be IMMUTABLE: 42P17 `functions in index
 //!   expression must be marked IMMUTABLE`; no aggregates/windows/sub-selects/SRFs), store with
 //!   `stored::store_expr` (canonical text like `lower(name)`), `expr_type` = result type,
 //!   `expr_func_name` = function name for a top-level call (drives the attribute name). `COLLATE`,
-//!   operator class (`name_ops` — resolve by name among builtin btree opclasses: `text_pattern_ops`,
-//!   `varchar_pattern_ops`, `bpchar_pattern_ops`, `int4_ops`...; unknown 42704 `operator class "x" does
-//!   not exist for access method "btree"`), `ASC|DESC`, `NULLS FIRST|LAST` (explicit only).
+//!   operator class (`name_ops` — resolved by name among the builtin opclasses of the method:
+//!   `text_pattern_ops`, `int4_ops`, `jsonb_path_ops`...; unknown 42704 `operator class "x" does not
+//!   exist for access method "btree"`), `ASC|DESC`, `NULLS FIRST|LAST` (explicit only).
 //!   More than 32 key columns: 54011 `cannot use more than 32 columns in an index`.
 //! * `INCLUDE (cols)`, `NULLS [NOT] DISTINCT` (`nulls_not_distinct`), `WHERE predicate` (boolean,
 //!   immutable functions only: 42P17 `functions in index predicate must be marked IMMUTABLE`; column refs
-//!   of the table; stored canonical text), `WITH (opt=value)` -> `options` (`fillfactor`,
-//!   `deduplicate_items`; others 22023 `unrecognized parameter "x"`), `CONCURRENTLY` -> `concurrently`,
+//!   of the table; stored canonical text), `WITH (opt=value)` -> `options` (names and values are
+//!   checked by the catalog, per method), `CONCURRENTLY` -> `concurrently`,
 //!   `IF NOT EXISTS`, `UNIQUE`. Tablespace, `ONLY`, `CREATE INDEX .. ON ONLY`: 0A000.
 //! * Duplicate index definitions are allowed (PG warns nothing).
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
 use pgarbor_catalog::errors as catalog_errors;
+use pgarbor_catalog::ext::opclass_does_not_exist;
+use pgarbor_catalog::index_am::builtin_opclass_rows;
 use pgarbor_catalog::model::index::IndexMethod;
 use pgarbor_catalog::{CatalogEnv, Column, RelKind, Relation, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -108,7 +110,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
 
     let mut keys = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
-        keys.push(bind_key(b, rel, ic)?);
+        keys.push(bind_key(b, rel, ic, method)?);
     }
     let include = bind_include(b, rel, &ci.include)?;
     let predicate = match &ci.predicate {
@@ -178,50 +180,34 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     Ok(rel)
 }
 
-/// Access method from `USING` (module docs): btree only; other known methods 0A000; unknown 42704.
+/// Access method from `USING` (module docs). DefineIndex checks the capabilities of the method before
+/// anything is built.
 fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> Result<IndexMethod> {
     let name: String = match using {
-        None => return Ok(IndexMethod::Btree),
-        Some(t) => match t {
-            IndexType::BTree => return Ok(IndexMethod::Btree),
-            IndexType::Hash => "hash".to_string(),
-            IndexType::GIN => "gin".to_string(),
-            IndexType::GiST => "gist".to_string(),
-            IndexType::SPGiST => "spgist".to_string(),
-            IndexType::BRIN => "brin".to_string(),
-            IndexType::Bloom => "bloom".to_string(),
-            IndexType::Custom(id) => b.ident(id),
-        },
+        None | Some(IndexType::BTree) => "btree".to_string(),
+        Some(IndexType::Hash) => "hash".to_string(),
+        Some(IndexType::GIN) => "gin".to_string(),
+        Some(IndexType::GiST) => "gist".to_string(),
+        Some(IndexType::SPGiST) => "spgist".to_string(),
+        Some(IndexType::BRIN) => "brin".to_string(),
+        Some(IndexType::Bloom) => "bloom".to_string(),
+        Some(IndexType::Custom(id)) => b.ident(id),
     };
-    match IndexMethod::from_name(&name) {
-        Some(IndexMethod::Btree) => Ok(IndexMethod::Btree),
-        Some(_) => {
-            // DefineIndex checks the access method's capabilities before anything is built.
-            let key_count = ci.columns.len();
-            let (multicol, unique, include) = match name.as_str() {
-                "hash" => (false, false, false),
-                "spgist" => (false, false, true),
-                "gist" => (true, false, true),
-                _ => (true, false, false),
-            };
-            let fail = |what: &str| PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("access method \"{name}\" does not support {what}"));
-            if key_count > 1 && !multicol {
-                return Err(fail("multicolumn indexes"));
-            }
-            if ci.unique && !unique {
-                return Err(fail("unique indexes"));
-            }
-            if !ci.include.is_empty() && !include {
-                return Err(fail("included columns"));
-            }
-            Err(unsupported(&format!("index method \"{name}\""), None))
-        }
-        None => Err(catalog_errors::access_method_does_not_exist(&name)),
+    let method = IndexMethod::from_name(&name).ok_or_else(|| catalog_errors::access_method_does_not_exist(&name))?;
+    if ci.unique && !method.can_unique() {
+        return Err(method.unsupported("unique indexes"));
     }
+    if !ci.include.is_empty() && !method.can_include() {
+        return Err(method.unsupported("included columns"));
+    }
+    if ci.columns.len() > 1 && !method.can_multicol() {
+        return Err(method.unsupported("multicolumn indexes"));
+    }
+    Ok(method)
 }
 
 /// One key column (module docs): a bare column name or an expression, with opclass, COLLATE and order.
-fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn) -> Result<IndexKeySpec> {
+fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMethod) -> Result<IndexKeySpec> {
     let (descending, nulls_first) = sort_options(b, &ic.column)?;
     let (base, collation) = match &ic.column.expr {
         Expr::Collate { expr, collation } => (&**expr, Some(collation)),
@@ -243,9 +229,10 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn) -> Result<IndexKey
             None => None,
         };
         let opclass = match &ic.operator_class {
-            Some(n) => Some(resolve_opclass(b, n, key_type)?),
+            Some(n) => Some(resolve_opclass(b, n, key_type, method)?),
             None => None,
         };
+        check_sort_options(&ic.column, method)?;
         return Ok(IndexKeySpec {
             column: Some(name),
             expr: None,
@@ -273,9 +260,10 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn) -> Result<IndexKey
     };
     let expr_type = bound.ty;
     let opclass = match &ic.operator_class {
-        Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid))?),
+        Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), method)?),
         None => None,
     };
+    check_sort_options(&ic.column, method)?;
     Ok(IndexKeySpec {
         column: None,
         expr: Some(stored_expr),
@@ -300,6 +288,21 @@ fn sort_options(b: &Binder, oe: &OrderByExpr) -> Result<(bool, Option<bool>)> {
     Ok((descending, oe.options.nulls_first))
 }
 
+/// An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they name
+/// the default (`ComputeIndexAttrs`).
+fn check_sort_options(oe: &OrderByExpr, method: IndexMethod) -> Result<()> {
+    if method.can_order() {
+        return Ok(());
+    }
+    if oe.options.sort.is_some() {
+        return Err(method.unsupported("ASC/DESC options"));
+    }
+    if oe.options.nulls_first.is_some() {
+        return Err(method.unsupported("NULLS FIRST/LAST options"));
+    }
+    Ok(())
+}
+
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).
 fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
@@ -310,54 +313,26 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
     Ok(oid)
 }
 
-/// Operator class by name among the builtin btree opclasses (module docs). `key_type` (when known)
-/// must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not accept
-/// data type y`).
-fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>) -> Result<Oid> {
+/// Operator class of `method` by name among the builtin opclasses (module docs). `key_type` (when
+/// known) must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not
+/// accept data type y`).
+fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method: IndexMethod) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
-    let mut found: Option<&'static [Option<&'static str>]> = None;
-    for row in builtin::OPCLASSES.rows.iter() {
-        // Column order: oid, opcmethod, opcname, opcnamespace, opcowner, opcfamily, opcintype, opcdefault, opckeytype.
-        if cell(row, 1) != Some("403") || cell(row, 2) != Some(qn.name.as_str()) {
-            continue;
-        }
-        if let Some(s) = qn.schema_str() {
-            if s != "pg_catalog" {
-                continue;
-            }
-        }
-        found = Some(*row);
-        break;
-    }
-    let row = match found {
-        Some(r) => r,
-        None => {
-            // PG raises these without parser_errposition: no POSITION field.
-            return Err(PgError::new(
-                SqlState::UNDEFINED_OBJECT,
-                format!("operator class \"{}\" does not exist for access method \"btree\"", qn.display()),
-            ));
-        }
-    };
-    let oid: Oid = cell(row, 0)
-        .and_then(|s| s.parse::<Oid>().ok())
-        .ok_or_else(|| PgError::internal("builtin btree opclass row without an OID"))?;
-    let intype: Oid = cell(row, 6)
-        .and_then(|s| s.parse::<Oid>().ok())
-        .ok_or_else(|| PgError::internal("builtin opclass row without opcintype"))?;
+    let visible = qn.schema_str().is_none_or(|s| s == "pg_catalog");
+    let am = method.am_oid();
+    let row = builtin_opclass_rows()
+        .iter()
+        .find(|r| visible && r.method == am && r.name == qn.name)
+        // PG raises these without parser_errposition: no POSITION field.
+        .ok_or_else(|| opclass_does_not_exist(&qn.display(), method.name()))?;
     if let Some(kt) = key_type {
         let env: &dyn TypeEnv = b.env;
-        if !is_binary_coercible(env, kt, intype)? {
+        if !is_binary_coercible(env, kt, row.input_type)? {
             let msg = format!("operator class \"{}\" does not accept data type {}", qn.display(), b.type_name(TypeId::of(kt)));
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
     }
-    Ok(oid)
-}
-
-/// Text cell of a builtin catalog row.
-fn cell(row: &[Option<&'static str>], i: usize) -> Option<&'static str> {
-    row.get(i).copied().flatten()
+    Ok(row.oid)
 }
 
 /// INCLUDE columns: plain existing columns (42703 otherwise).
@@ -391,8 +366,8 @@ fn bind_predicate(b: &mut Binder, rel: &Relation, e: &Expr) -> Result<StoredExpr
     Ok(stored_expr)
 }
 
-/// `WITH (name = value, ...)` -> `name=value` strings (module docs). Validation follows PG reloptions
-/// for the btree options `fillfactor` (10..=100) and `deduplicate_items` (boolean).
+/// `WITH (name = value, ...)` -> `name=value` strings; a bare name means `true` (PG `defGetString`).
+/// The catalog checks names and values.
 fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(with.len());
     for e in with {
@@ -402,39 +377,10 @@ fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
                 Expr::Identifier(id) => (id, value_text(b, right, pos)?),
                 _ => return Err(diag::syntax("syntax error", pos)),
             },
-            // `WITH (name)` is the boolean `true` (PG `defGetString` of a bare option).
             Expr::Identifier(id) => (id, "true".to_string()),
             _ => return Err(diag::syntax("syntax error", pos)),
         };
-        let name = b.ident(id);
-        match name.as_str() {
-            "fillfactor" => {
-                let v = match value.trim().parse::<i64>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let msg = format!("invalid value for integer option \"fillfactor\": {value}");
-                        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-                    }
-                };
-                if !(10..=100).contains(&v) {
-                    let msg = format!("value {value} out of bounds for option \"fillfactor\"");
-                    let err = PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
-                        .with_detail("Valid values are between \"10\" and \"100\".");
-                    return Err(err);
-                }
-            }
-            "deduplicate_items" => {
-                if parse_bool_option(&value).is_none() {
-                    let msg = format!("invalid value for boolean option \"deduplicate_items\": {value}");
-                    return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-                }
-            }
-            _ => {
-                let msg = format!("unrecognized parameter \"{name}\"");
-                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-            }
-        }
-        out.push(format!("{name}={value}"));
+        out.push(format!("{}={value}", b.ident(id)));
     }
     Ok(out)
 }
@@ -451,30 +397,6 @@ fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
         Expr::Identifier(id) => Ok(b.ident(id)),
         _ => Err(diag::syntax("syntax error", pos)),
     }
-}
-
-/// PG `parse_bool`: `true false yes no on off 1 0` and unique prefixes thereof, case-insensitive.
-fn parse_bool_option(v: &str) -> Option<bool> {
-    let lower = v.to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    const WORDS: [(&str, bool); 8] = [
-        ("true", true),
-        ("false", false),
-        ("yes", true),
-        ("no", false),
-        ("on", true),
-        ("off", false),
-        ("1", true),
-        ("0", false),
-    ];
-    for (word, val) in WORDS.iter() {
-        if word.starts_with(lower.as_str()) {
-            return Some(*val);
-        }
-    }
-    None
 }
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
@@ -534,18 +456,6 @@ mod tests {
             Some(sqlparser::ast::Statement::CreateIndex(ci)) => ci,
             other => panic!("expected CREATE INDEX in test input, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn bool_option_words_and_prefixes() {
-        assert_eq!(parse_bool_option("on"), Some(true));
-        assert_eq!(parse_bool_option("OFF"), Some(false));
-        assert_eq!(parse_bool_option("t"), Some(true));
-        assert_eq!(parse_bool_option("fa"), Some(false));
-        assert_eq!(parse_bool_option("yes"), Some(true));
-        assert_eq!(parse_bool_option("0"), Some(false));
-        assert_eq!(parse_bool_option("maybe"), None);
-        assert_eq!(parse_bool_option(""), None);
     }
 
     #[test]

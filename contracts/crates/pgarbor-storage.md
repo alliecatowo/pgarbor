@@ -1,6 +1,6 @@
 # pgarbor-storage — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-storage.json` (STO-01..STO-21).
+Status: RATIFIED skeleton (contract freeze). Feature ids: (STO-01..STO-21).
 Amendments: `contracts/amendments/pgarbor-storage-01-root-resolver.md`,
 `contracts/amendments/pgarbor-storage-02-vfs-and-lock-io.md`,
 `contracts/amendments/pgarbor-storage-03-safe-publication-and-recovery.md` (accepted safety refinements).

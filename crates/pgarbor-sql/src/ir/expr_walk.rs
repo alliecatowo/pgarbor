@@ -49,6 +49,10 @@ impl BoundExpr {
                 }
             }
             ExprKind::Coalesce(args) => args.iter().for_each(f),
+            ExprKind::SqlJson(e) => e.visit(f),
+            ExprKind::JsonTable(e) => e.visit(f),
+            ExprKind::IsJson(e) => f(&e.arg),
+            ExprKind::JsonCtor(e) => e.args.iter().for_each(f),
             ExprKind::NullIf(e) => {
                 f(&e.left);
                 f(&e.right);
@@ -70,6 +74,11 @@ impl BoundExpr {
                         f(u);
                     }
                 }
+            }
+            ExprKind::SubscriptAssign(e) => {
+                f(&e.container);
+                e.subscripts.iter().for_each(&mut *f);
+                f(&e.value);
             }
             ExprKind::ScalarArrayOp(e) => {
                 f(&e.left);
@@ -143,6 +152,10 @@ impl BoundExpr {
                 }
             }
             ExprKind::Coalesce(args) => args.iter_mut().for_each(f),
+            ExprKind::SqlJson(e) => e.visit_mut(f),
+            ExprKind::JsonTable(e) => e.visit_mut(f),
+            ExprKind::IsJson(e) => f(&mut e.arg),
+            ExprKind::JsonCtor(e) => e.args.iter_mut().for_each(f),
             ExprKind::NullIf(e) => {
                 f(&mut e.left);
                 f(&mut e.right);
@@ -164,6 +177,11 @@ impl BoundExpr {
                         f(u);
                     }
                 }
+            }
+            ExprKind::SubscriptAssign(e) => {
+                f(&mut e.container);
+                e.subscripts.iter_mut().for_each(&mut *f);
+                f(&mut e.value);
             }
             ExprKind::ScalarArrayOp(e) => {
                 f(&mut e.left);
@@ -282,6 +300,22 @@ impl BoundExpr {
                 ExprKind::Case(e)
             }
             ExprKind::Coalesce(args) => ExprKind::Coalesce(map_vec(args, f)?),
+            ExprKind::SqlJson(mut e) => {
+                e.try_map(&mut |x| map_one(x, f))?;
+                ExprKind::SqlJson(e)
+            }
+            ExprKind::JsonTable(mut e) => {
+                e.try_map(&mut |x| map_one(x, f))?;
+                ExprKind::JsonTable(e)
+            }
+            ExprKind::IsJson(mut e) => {
+                e.arg = map_one(std::mem::replace(&mut e.arg, placeholder()), f)?;
+                ExprKind::IsJson(e)
+            }
+            ExprKind::JsonCtor(mut e) => {
+                e.args = map_vec(std::mem::take(&mut e.args), f)?;
+                ExprKind::JsonCtor(e)
+            }
             ExprKind::NullIf(mut e) => {
                 e.left = map_one(std::mem::replace(&mut e.left, placeholder()), f)?;
                 e.right = map_one(std::mem::replace(&mut e.right, placeholder()), f)?;
@@ -332,6 +366,12 @@ impl BoundExpr {
                 }
                 e.subscripts = out;
                 ExprKind::Subscript(e)
+            }
+            ExprKind::SubscriptAssign(mut e) => {
+                e.container = map_one(std::mem::replace(&mut e.container, placeholder()), f)?;
+                e.subscripts = map_vec(std::mem::take(&mut e.subscripts), f)?;
+                e.value = map_one(std::mem::replace(&mut e.value, placeholder()), f)?;
+                ExprKind::SubscriptAssign(e)
             }
             ExprKind::ScalarArrayOp(mut e) => {
                 e.left = map_one(std::mem::replace(&mut e.left, placeholder()), f)?;
@@ -434,6 +474,7 @@ impl BoundExpr {
             let v = match &e.kind {
                 ExprKind::FuncCall(f) => f.volatility,
                 ExprKind::Op(o) => o.op.volatility,
+                ExprKind::Cast(c) => c.plan.user_volatility(),
                 ExprKind::DistinctFrom(d) => d.eq.volatility,
                 ExprKind::NullIf(n) => n.eq.volatility,
                 ExprKind::ScalarArrayOp(s) => s.op.volatility,
@@ -460,6 +501,75 @@ impl BoundExpr {
         });
     }
 }
+
+/// Child visitors of the SQL/JSON nodes; `$($m:tt)?` selects shared or mutable access.
+macro_rules! json_children {
+    ($visit_sql:ident, $visit_level:ident, $($m:tt)?) => {
+        impl SqlJsonExpr {
+            pub fn $visit_sql<'a>(&'a $($m)? self, f: &mut dyn FnMut(&'a $($m)? BoundExpr)) {
+                f(& $($m)? self.context);
+                f(& $($m)? self.path);
+                for (_, e) in & $($m)? self.passing {
+                    f(e);
+                }
+                if let Some(c) = & $($m)? self.coercion {
+                    f(c);
+                }
+                for b in [& $($m)? self.on_empty, & $($m)? self.on_error] {
+                    if let Some(JsonBehavior::Default(e)) = b {
+                        f(e);
+                    }
+                }
+            }
+        }
+
+        fn $visit_level<'a>(level: &'a $($m)? JsonTableLevel, f: &mut dyn FnMut(&'a $($m)? BoundExpr)) {
+            for c in & $($m)? level.columns {
+                match c {
+                    JsonTableColumn::Ordinality { .. } => {}
+                    JsonTableColumn::Value { expr, .. } => expr.$visit_sql(f),
+                    JsonTableColumn::Nested(n) => $visit_level(n, f),
+                }
+            }
+        }
+
+        impl JsonTableExpr {
+            pub fn $visit_sql<'a>(&'a $($m)? self, f: &mut dyn FnMut(&'a $($m)? BoundExpr)) {
+                f(& $($m)? self.context);
+                for (_, e) in & $($m)? self.passing {
+                    f(e);
+                }
+                $visit_level(& $($m)? self.root, f);
+            }
+        }
+    };
+}
+
+json_children!(visit, visit_level,);
+json_children!(visit_mut, visit_level_mut, mut);
+
+/// Replace every child with `f(child)`, stopping at the first error.
+macro_rules! json_try_map {
+    ($t:ty) => {
+        impl $t {
+            fn try_map(&mut self, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
+                let mut failed = None;
+                self.visit_mut(&mut |e| {
+                    if failed.is_none() {
+                        match f(std::mem::replace(e, placeholder())) {
+                            Ok(new) => *e = new,
+                            Err(err) => failed = Some(err),
+                        }
+                    }
+                });
+                failed.map_or(Ok(()), Err)
+            }
+        }
+    };
+}
+
+json_try_map!(SqlJsonExpr);
+json_try_map!(JsonTableExpr);
 
 fn placeholder() -> BoundExpr {
     BoundExpr::bool_const(false)

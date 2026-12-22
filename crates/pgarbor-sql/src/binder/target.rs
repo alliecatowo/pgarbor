@@ -376,7 +376,8 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             Some(id) => {
                 let n = plain_name(id);
                 // `JSON_OBJECTAGG(.. WITH UNIQUE KEYS)` carries a NUL-suffixed marker name (see the parser).
-                let n = n.split('\0').next().unwrap_or_default().to_string();
+                let n = super::expr_sqljson::column_name(f)
+                    .unwrap_or_else(|| n.split('\0').next().unwrap_or_default().to_string());
                 // PG parses TRIM(x) as the function btrim.
                 if n == "trim" {
                     named("btrim")
@@ -428,7 +429,7 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
         Expr::Ceil { .. } => named("ceil"),
         Expr::Floor { .. } => named("floor"),
         Expr::Position { .. } => named("position"),
-        Expr::Substring { .. } => named("substring"),
+        Expr::Substring { shorthand, .. } => named(if *shorthand { "substr" } else { "substring" }),
         Expr::Trim { trim_where, .. } => match trim_where {
             Some(TrimWhereField::Leading) => named("ltrim"),
             Some(TrimWhereField::Trailing) => named("rtrim"),

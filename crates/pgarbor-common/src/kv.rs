@@ -52,6 +52,8 @@ impl SpaceId {
     pub const CATALOG: SpaceId = SpaceId(1);
     pub const SEQUENCES: SpaceId = SpaceId(2);
     pub const BRANCH_META: SpaceId = SpaceId(3);
+    /// Large objects: metadata and data pages (layout owned by pgarbor-catalog::large_object).
+    pub const LARGE_OBJECTS: SpaceId = SpaceId(4);
 
     pub fn prefix(self) -> [u8; 4] {
         self.0.to_be_bytes()

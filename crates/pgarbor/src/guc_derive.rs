@@ -80,6 +80,7 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
     Ok(PlanOptions {
         enable_seqscan: bool_setting(g, "enable_seqscan")?,
         enable_indexscan: bool_setting(g, "enable_indexscan")?,
+        enable_bitmapscan: bool_setting(g, "enable_bitmapscan")?,
         enable_hashjoin: bool_setting(g, "enable_hashjoin")?,
         enable_mergejoin: bool_setting(g, "enable_mergejoin")?,
         enable_nestloop: bool_setting(g, "enable_nestloop")?,
