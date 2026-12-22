@@ -446,6 +446,10 @@ pub fn function_does_not_exist(signature: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {signature} does not exist"))
 }
 
+pub fn procedure_does_not_exist(signature: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("procedure {signature} does not exist"))
+}
+
 /// NOTICE 00000 `function nosuch(pg_catalog.int4) does not exist, skipping` — NOTE PG prints the
 /// argument types with `format_type_be_qualified`-like internal names here (oracle-verified).
 pub fn function_does_not_exist_skipping(signature_internal: &str) -> PgError {

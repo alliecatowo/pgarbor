@@ -370,3 +370,22 @@ fn xmlexists_operands_may_be_named_passing() {
     let sql="SELECT XMLEXISTS('/a' PASSING passing) FROM (VALUES ('<a/>'::xml)) d(passing)";
     assert_eq!(rows(&mut s,sql),vec![vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn alter_extension_names_the_written_signature_of_a_missing_routine() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE EXTENSION citext");
+    execute(&mut s, "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    for (member, state, message) in [
+        ("PROCEDURE nosuch(integer)", "42883", "procedure nosuch(integer) does not exist"),
+        ("PROCEDURE nosuch()", "42883", "procedure nosuch() does not exist"),
+        ("PROCEDURE nosuch", "42883", "could not find a procedure named \"nosuch\""),
+        ("ROUTINE nosuch(int4, text[])", "42883", "function nosuch(integer, text[]) does not exist"),
+        ("ROUTINE nosuch", "42883", "could not find a function named \"nosuch\""),
+        ("PROCEDURE f(int)", "42809", "f(integer) is not a procedure"),
+    ] {
+        let sql = format!("ALTER EXTENSION citext ADD {member}");
+        let e = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
+    }
+}

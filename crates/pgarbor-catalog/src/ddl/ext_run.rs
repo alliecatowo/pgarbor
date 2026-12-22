@@ -345,16 +345,25 @@ fn resolve_routine_member(env: &CatalogEnv, keyword: &str, func: &FuncRef) -> Re
         None => None,
     };
     let cands = env.function_candidates(func.name.schema.as_deref(), &func.name.name)?;
+    // PG names the signature whenever an argument list was written, even an empty one.
+    let signature = types.as_ref().map(|t| crate::ddl::ext_operator::func_signature(env, &func.name, t));
+    let written = signature.as_deref().unwrap_or(&shown);
     let mut found = cands.iter().filter(|c| match &types {
         Some(t) => c.arg_types == *t,
         None => !procedure || c.kind == ProcKind::Procedure,
     });
     match (found.next(), found.next()) {
-        (Some(c), None) if procedure && c.kind != ProcKind::Procedure => {
-            Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{shown} is not a procedure")))
-        }
+        (Some(c), None) if procedure && c.kind != ProcKind::Procedure => Err(errors::wrong_routine_kind(written, "procedure")),
         (Some(c), None) => Ok(ObjectAddress::proc(c.oid)),
         (Some(_), Some(_)) => Err(errors::function_name_not_unique(&shown)),
-        _ => Err(errors::no_function_named(if procedure { "procedure" } else { "routine" }, &shown)),
+        _ => {
+            // PG words a missing ROUTINE as a missing function.
+            let kind = if procedure { "procedure" } else { "function" };
+            Err(match &signature {
+                Some(s) if procedure => errors::procedure_does_not_exist(s),
+                Some(s) => errors::function_does_not_exist(s),
+                None => errors::no_function_named(kind, &shown),
+            })
+        }
     }
 }
