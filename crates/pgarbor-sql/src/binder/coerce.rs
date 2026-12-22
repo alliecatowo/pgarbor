@@ -282,6 +282,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
             let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            if let Datum::TsQuery(q) = &datum {
+                if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
+                    b.notice(n);
+                }
+            }
             let literal = BoundExpr::constant(datum, input_ty);
             // `io::input` cannot evaluate constraints: a literal of an array or composite type with a
             // domain inside carries a node that makes the executor check its parts.
@@ -332,6 +337,11 @@ fn coerce_expr_to(
 ) -> Result<Option<BoundExpr>> {
     let env: &dyn TypeEnv = b.env;
     if is_domain(env, target.oid) {
+        // PG `coerce_type` returns a node already of the target type unchanged: no CoerceToDomain,
+        // so its value is not re-checked against the domain constraints.
+        if expr.ty.oid == target.oid {
+            return Ok(Some(expr.clone()));
+        }
         let base = domain_base(env, target);
         return Ok(coerce_plain(env, expr, base, cctx, form)?.map(|inner| wrap_domain(inner, target, form)));
     }

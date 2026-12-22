@@ -64,6 +64,8 @@ enum Kind {
     Bpchar,
     Bytea,
     Bits,
+    TsVector,
+    TsQuery,
     Uuid,
     Inet,
     MacAddr,
@@ -100,6 +102,8 @@ impl Kind {
             Kind::Text | Kind::Bpchar | Kind::Enum(_) => "Text",
             Kind::Bytea => "Bytea",
             Kind::Bits => "Bits",
+            Kind::TsVector => "TsVector",
+            Kind::TsQuery => "TsQuery",
             Kind::Uuid => "Uuid",
             Kind::Inet => "Inet",
             Kind::MacAddr => "MacAddr",
@@ -133,6 +137,8 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
         oids::BPCHAR => Kind::Bpchar,
         oids::BYTEA => Kind::Bytea,
         oids::BIT | oids::VARBIT => Kind::Bits,
+        oids::TSVECTOR => Kind::TsVector,
+        oids::TSQUERY => Kind::TsQuery,
         oids::UUID => Kind::Uuid,
         oids::INET | oids::CIDR => Kind::Inet,
         oids::MACADDR => Kind::MacAddr,
@@ -194,6 +200,8 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Text(_) => Kind::Text,
         Datum::Bytea(_) => Kind::Bytea,
         Datum::Bits(_) => Kind::Bits,
+        Datum::TsVector(_) => Kind::TsVector,
+        Datum::TsQuery(_) => Kind::TsQuery,
         Datum::Geo(geo) => Kind::Unsupported(geo.type_name().to_string()),
         Datum::Uuid(_) => Kind::Uuid,
         Datum::Inet(_) => Kind::Inet,
@@ -292,6 +300,8 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         },
         (Datum::Bytea(x), Datum::Bytea(y)) => Ok(x.as_slice().cmp(y.as_slice())),
         (Datum::Bits(x), Datum::Bits(y)) => Ok(x.compare(y)),
+        (Datum::TsVector(x), Datum::TsVector(y)) => Ok(x.pg_cmp(y)),
+        (Datum::TsQuery(x), Datum::TsQuery(y)) => Ok(x.pg_cmp(y)),
         (Datum::Uuid(x), Datum::Uuid(y)) => Ok(x.cmp(y)),
         (Datum::Inet(x), Datum::Inet(y)) => Ok(x.pg_cmp(y)),
         (Datum::MacAddr(x), Datum::MacAddr(y)) => Ok(x.cmp(y)),
@@ -576,6 +586,8 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             state.write_u32(bits.len());
             state.write(bits.bytes());
         }
+        Datum::TsVector(v) => state.write(&v.send()),
+        Datum::TsQuery(q) => state.write(&q.send()),
         // No geometric type has a default equality operator, so no hash lookup can depend on this.
         Datum::Geo(_) => {}
         Datum::Uuid(u) => state.write(u),

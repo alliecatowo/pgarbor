@@ -161,6 +161,15 @@ pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
             }
         }
     }
+    // `(t).f` or `(t).*` over the whole-row reference of a plain relation is the relation's column `f`
+    // (PG expands a whole-row Var of a relation into its column Vars, so the origin follows the column).
+    if let ExprKind::FieldSelect(fs) = &cur.kind {
+        if matches!(&fs.arg.kind, ExprKind::Column(wr) if wr.attnum == 0) {
+            return Ok(origin_of(b, &fs.arg)?
+                .filter(|o| o.attnum == 0)
+                .map(|o| ColumnOrigin { table: o.table, attnum: fs.field }));
+        }
+    }
     let cr = match &cur.kind {
         ExprKind::Column(cr) => *cr,
         // A VIRTUAL generated column reads as its expansion but still reports its stored column.

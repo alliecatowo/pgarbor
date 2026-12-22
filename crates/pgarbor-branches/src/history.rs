@@ -71,11 +71,11 @@ pub fn drop_snapshot(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, lab
 ///   the same branch is allowed and only bumps the generation).
 /// - `Parent` → parent's current head; no parent / parent deleted → 55000
 ///   `branch "<name>" has no parent` / `parent of branch "<name>" has been deleted`.
-/// If `opts.recovery_snapshot = Some(l)`: validate `l`, it must not already exist
-/// (`snapshot_exists`), limit check, and append `NamedSnapshot{label: l, root: previous data_root,
+///   If `opts.recovery_snapshot = Some(l)`: validate `l`, it must not already exist
+///   (`snapshot_exists`), limit check, and append `NamedSnapshot{label: l, root: previous data_root,
 /// kind: ResetRecovery, created_seq: ctx.commit_seq, ..}` BEFORE switching roots.
-/// Then: `data_root = new_root`, `head_seq = ctx.commit_seq`, `generation += 1`,
-/// `updated_unix_ms = now`; store. Parent pointer is unchanged.
+///   Then: `data_root = new_root`, `head_seq = ctx.commit_seq`, `generation += 1`,
+///   `updated_unix_ms = now`; store. Parent pointer is unchanged.
 ///
 /// Fork point (only for a branch with a parent): "since the fork" must keep meaning "changed by this
 /// branch", so it moves whenever the branch takes over someone else's state. `Branch` and `Parent`

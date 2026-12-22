@@ -61,6 +61,8 @@ pub struct PlanContext<'a> {
     /// Optional row-count hints per table OID (approximate live row counts supplied by the engine,
     /// e.g. from storage tree metadata). Missing entries use `options.default_table_rows`.
     pub table_rows: HashMap<Oid, f64>,
+    /// Notices raised by functions folded at plan time; the caller reports them.
+    pub notices: std::cell::RefCell<Vec<pgarbor_common::PgError>>,
 }
 
 /// One WITH list visible to a query level: the bound CTEs and the first `CteDef` id reserved for its

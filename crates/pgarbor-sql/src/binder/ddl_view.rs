@@ -326,7 +326,7 @@ fn reject_query_forms(q: &Query) -> Result<()> {
 fn check_catalog_qualifier(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if cat.as_str() != b.ctx.session.database.as_str() => {
-            Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos))
         }
         _ => Ok(()),
     }

@@ -359,12 +359,11 @@ impl ExportBuilder {
         self.finished = true;
         // Keep the lock until the name has been removed. Unlock-then-unlink allows
         // recovery to recycle the name and makes us remove another builder's file.
-        if let Some(file) = self.file.as_ref() {
-            if !self.vfs.is_current_file(&self.tmp_path, file.as_ref())
+        if let Some(file) = self.file.as_ref()
+            && !self.vfs.is_current_file(&self.tmp_path, file.as_ref())
                 .map_err(|e| error::open_failed(&self.tmp_path, &e))? {
                 return Ok(());
             }
-        }
         match self.vfs.remove_file(&self.tmp_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -376,11 +375,10 @@ impl ExportBuilder {
 impl Drop for ExportBuilder {
     fn drop(&mut self) {
         if !self.finished {
-            if let Some(file) = self.file.as_ref() {
-                if self.vfs.is_current_file(&self.tmp_path, file.as_ref()).unwrap_or(false) {
+            if let Some(file) = self.file.as_ref()
+                && self.vfs.is_current_file(&self.tmp_path, file.as_ref()).unwrap_or(false) {
                     let _ = self.vfs.remove_file(&self.tmp_path);
                 }
-            }
             self.file = None;
         }
     }

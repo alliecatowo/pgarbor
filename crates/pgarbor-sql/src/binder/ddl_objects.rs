@@ -124,7 +124,7 @@ fn target_name(b: &mut Binder, name: &ObjectName) -> Result<(Option<String>, Str
     if let Some(cat) = &q.catalog {
         if *cat != b.ctx.session.database {
             let full = format!("{}.{}.{}", cat, q.schema.as_deref().unwrap_or(""), q.name);
-            return Err(diag::cross_database(&full, q.pos));
+            return Err(diag::cross_database_relation(&full, q.pos));
         }
     }
     Ok((q.schema, q.name, q.pos))
@@ -257,7 +257,7 @@ fn bind_owned_by(b: &mut Binder, name: &ObjectName) -> Result<Option<(Oid, i16)>
     if name.0.len() < 2 {
         let e = PgError::new(SqlState::SYNTAX_ERROR, "invalid OWNED BY option")
             .with_hint("Specify OWNED BY table.column or OWNED BY NONE.");
-        return Err(diag::with_position(e, pos));
+        return Err(e);
     }
     let column = match &name.0[name.0.len() - 1] {
         ObjectNamePart::Identifier(id) => b.ident(id),
@@ -266,7 +266,9 @@ fn bind_owned_by(b: &mut Binder, name: &ObjectName) -> Result<Option<(Oid, i16)>
     let table_name = ObjectName(name.0[..name.0.len() - 1].to_vec());
     let (schema, table, tpos) = target_name(b, &table_name)?;
     let env = b.env;
-    let class = env.resolve_class(schema.as_deref(), &table).map_err(|e| diag::with_position(e, tpos))?;
+    let class = env
+        .lookup_class(schema.as_deref(), &table)?
+        .ok_or_else(|| env.missing_relation(schema.as_deref(), &table))?;
     match class {
         ClassRef::Relation(oid) => {
             let rel = env
@@ -340,7 +342,8 @@ pub fn bind_create_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundState
     if name.starts_with("pg_") {
         return Err(errors::reserved_schema_name(&name));
     }
-    Ok(BoundStatement::CreateSchema { name, owner, if_not_exists: *if_not_exists })
+    let elements = std::mem::take(&mut b.schema_elements);
+    Ok(BoundStatement::CreateSchema { name, owner, if_not_exists: *if_not_exists, elements })
 }
 
 /// Positions of the options of `CREATE SEQUENCE name <options>`, in written order (PG's `DefElem`
@@ -726,12 +729,17 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
     stored::table_expr_scope(b, domain_name, &columns)?;
     let mut refs: Vec<i16> = Vec::new();
     let names = |_: i16| -> Option<String> { Some("value".to_string()) };
+    // PG cooks domain CHECKs with a parse state that has no source text, so their errors carry no
+    // position (DEFAULT, by contrast, keeps one).
     let result = stored::bind_ddl_expr(b, e, ExprCtx::check(), None, None, &mut refs, &names);
     b.scopes.pop();
-    let (bound, stored_expr) = result?;
+    let (bound, stored_expr) = result.map_err(|mut err| {
+        err.position = None;
+        err
+    })?;
     if bound.ty.oid != oids::BOOL {
         let shown = b.type_name(bound.ty);
-        return Err(diag::not_boolean("CHECK", &shown, expr_pos(b, e, None)));
+        return Err(diag::not_boolean("CHECK", &shown, None));
     }
     Ok(stored_expr)
 }
@@ -741,7 +749,7 @@ fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<StoredE
     let mut refs: Vec<i16> = Vec::new();
     let no_names = |_: i16| -> Option<String> { None };
     let (_bound, stored_expr) =
-        stored::bind_ddl_expr(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
+        stored::bind_ddl_expr_with_source(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
     Ok(stored_expr)
 }
 
