@@ -592,6 +592,7 @@ mod tests {
             columns,
             checks: Vec::new(),
             wco: Vec::new(),
+            check_as: None,
         }
     }
 

@@ -250,7 +250,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
         columns,
         lateral: false,
         visible: true,
-        access: select_access(),
+        access: AccessNeeded { check_as: b.check_as, ..select_access() },
     })
 }
 
@@ -409,7 +409,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
-                access: select_access(),
+                access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {
                 apply_column_aliases(b, &mut entry, a)?;

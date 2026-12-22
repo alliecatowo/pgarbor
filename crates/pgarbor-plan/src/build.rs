@@ -212,6 +212,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                     rt_index,
                     source: ScanSource::Table {
                         table: TableRef {
+                            check_as: entry.access.check_as,
                             oid: *oid,
                             schema: schema.clone(),
                             name: name.clone(),
@@ -247,6 +248,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .collect();
             ScanSource::Table {
                 table: TableRef {
+                    check_as: entry.access.check_as,
                     oid: *oid,
                     schema: schema.clone(),
                     name: name.clone(),

@@ -322,6 +322,8 @@ pub struct TableRef {
     pub ncols: u32,
     /// Column types by attnum-1 (dropped: `TypeId::of(0)`).
     pub col_types: Vec<TypeId>,
+    /// The role whose privileges the scan or write checks instead of the current user's (rule actions).
+    pub check_as: Option<Oid>,
 }
 
 /// `Result`: evaluates `exprs` once (over no input row; `OuterRef`/`Param` allowed). If

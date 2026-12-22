@@ -75,6 +75,9 @@ pub struct AccessNeeded {
     pub select_cols: Vec<i16>,
     pub insert_cols: Vec<i16>,
     pub update_cols: Vec<i16>,
+    /// The role whose privileges the check uses instead of the current user's: the owner of the
+    /// relation whose rule names this entry (PG `checkAsUser`).
+    pub check_as: Option<pgarbor_common::Oid>,
 }
 
 /// A column visible through a range entry (after any column-alias list).

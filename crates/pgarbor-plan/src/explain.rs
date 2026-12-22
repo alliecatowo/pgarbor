@@ -1066,6 +1066,7 @@ mod tests {
 
     fn tref(name: &str, alias: &str) -> TableRef {
         TableRef {
+            check_as: None,
             oid: 16384,
             schema: "public".to_string(),
             name: name.to_string(),

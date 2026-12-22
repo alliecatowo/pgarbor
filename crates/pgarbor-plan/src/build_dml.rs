@@ -179,6 +179,7 @@ pub(crate) fn column_of(target: &TargetTable, attnum: i16) -> Result<&TargetColu
 
 pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
     TableRef {
+        check_as: target.check_as,
         oid: target.oid,
         schema: target.schema.clone(),
         name: target.name.clone(),
@@ -866,6 +867,7 @@ mod tests {
             columns,
             checks: Vec::new(),
             wco: Vec::new(),
+            check_as: None,
         }
     }
 

@@ -391,6 +391,7 @@ mod tests {
     /// Plain table scan with `ncols` int4 columns (range table entry 1).
     fn scan(ncols: usize) -> LogicalPlan {
         let table = TableRef {
+            check_as: None,
             oid: 16384,
             schema: "public".to_string(),
             name: "t".to_string(),
