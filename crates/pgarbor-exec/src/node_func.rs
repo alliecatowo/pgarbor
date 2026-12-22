@@ -410,7 +410,7 @@ mod tests {
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: None,
             })),
             ty,
             collation: 0,
