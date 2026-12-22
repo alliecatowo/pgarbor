@@ -10,6 +10,7 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_sql::plpgsql::ReturnShape;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
@@ -942,7 +943,8 @@ impl Interp {
             return Ok(Flow::Return);
         };
         let is_void = self.ret_type.oid == oids::VOID;
-        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
+        let shape = ReturnShape { retset: self.retset, has_out: !self.out_vars.is_empty(), is_procedure: self.is_procedure, is_void };
+        if let Some(msg) = shape.value_rejection() {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
         let (v, t) = self.eval_expr(cx, e, None)?;

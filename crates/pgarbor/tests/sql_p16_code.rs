@@ -111,3 +111,33 @@ fn rules_leave_the_tag_and_on_conflict_of_the_statement_as_postgresql_does() {
         .collect();
     assert_eq!(tags, ["DELETE 0"]);
 }
+
+#[test]
+fn plpgsql_compile_errors_carry_postgresql_codes_and_texts() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (sql, code, message) in [
+        ("DO $$ begin continue; end $$", "42601", "CONTINUE cannot be used outside a loop"),
+        (
+            "DO $$ declare x int not null; begin end $$",
+            "22004",
+            "variable \"x\" must have a default value, since it's declared NOT NULL",
+        ),
+        ("DO $$ begin for i in reverse loop end loop; end $$", "42601", "missing expression at or near \"loop\""),
+        ("DO $$ begin return next 1; end $$", "42804", "cannot use RETURN NEXT in a non-SETOF function"),
+        ("DO $$ declare c refcursor; begin open c; end $$", "42601", "syntax error, expected \"FOR\" at or near \";\""),
+        (
+            "CREATE FUNCTION g() RETURNS SETOF int LANGUAGE plpgsql AS $$ begin return 1; end $$",
+            "42804",
+            "RETURN cannot have a parameter in function returning set",
+        ),
+        (
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ begin return 1; end $$",
+            "42601",
+            "RETURN cannot have a parameter in a procedure",
+        ),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message), "{sql}");
+    }
+}
