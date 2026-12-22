@@ -982,6 +982,16 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
+    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
+    // `ATExecAddColumn`), which may well name that very column.
+    let mut bare;
+    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+        bare = cd.clone();
+        bare.options.clear();
+        &bare
+    } else {
+        cd
+    };
     let BoundColDef { spec, constraints } = bind_column_def(b, cd, ev)?;
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();

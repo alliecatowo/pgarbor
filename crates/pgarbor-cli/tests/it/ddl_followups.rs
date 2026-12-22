@@ -94,3 +94,14 @@ fn a_domain_over_an_array_type_accepts_null() {
     json_ok(c.sql("main", "CREATE DOMAIN d AS int[] NULL"));
     assert_eq!(c.rows("main", "SELECT typnotnull FROM pg_type WHERE typname = 'd'"), json!([[false]]));
 }
+
+#[test]
+fn add_column_if_not_exists_skips_the_constraints_of_an_existing_column() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE t(o int); ALTER TABLE t ADD COLUMN IF NOT EXISTS o boolean DEFAULT true CHECK (o::text <> '')",
+    ));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass"), json!([[0]]));
+}
