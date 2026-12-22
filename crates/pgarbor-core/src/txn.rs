@@ -377,6 +377,19 @@ impl Txn {
         }
     }
 
+    /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
+    /// whatever the statement snapshot is.
+    pub fn scan_latest(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let head = fresh_head(self)?;
+        let base = head.tree.scan(lower, upper)?;
+        crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
+    }
+
     /// Whether this transaction already holds a row lock at least as strong as `mode` on `key`.
     pub(crate) fn holds_row_lock(&self, key: &[u8], mode: LockMode) -> bool {
         self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode))

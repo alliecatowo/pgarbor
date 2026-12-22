@@ -241,7 +241,25 @@ pub fn exec_revoke_role(cx: &mut ExecContext, specs: &[MembershipSpec], admin_op
     })
 }
 
+/// The locks `REFRESH MATERIALIZED VIEW` holds. PG `RefreshMatViewByOid` takes EXCLUSIVE when
+/// CONCURRENTLY (readers continue; the difference is then applied as DML) and ACCESS EXCLUSIVE
+/// otherwise, where the heap swap and index rebuild add EXCLUSIVE and SHARE.
+fn lock_for_refresh(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<()> {
+    use pgarbor_core::locks::LockMode::{AccessExclusive, AccessShare, Exclusive, RowExclusive, Share};
+    let indexed = !cx.se.env.snapshot().indexes_of(view).is_empty();
+    let modes: &[_] = match (concurrently, with_data && indexed) {
+        (true, _) => &[Exclusive, AccessShare, RowExclusive],
+        (false, true) => &[AccessExclusive, Exclusive, Share],
+        (false, false) => &[AccessExclusive, Exclusive],
+    };
+    for &mode in modes {
+        crate::rel_locks::lock_relation(cx, view, mode)?;
+    }
+    Ok(())
+}
+
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
+    lock_for_refresh(cx, view, with_data, concurrently)?;
     ddl_command(cx, "REFRESH MATERIALIZED VIEW", |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),

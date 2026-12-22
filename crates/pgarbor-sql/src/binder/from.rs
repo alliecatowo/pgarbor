@@ -505,6 +505,9 @@ fn expand_view(
             b.deps.push(dep);
         }
     }
+    if !b.views.contains(&rel.oid) {
+        b.views.push(rel.oid);
+    }
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
     b.expanding_views.pop();

@@ -163,7 +163,7 @@ pub(crate) fn call_checked_function(
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
             }
-            Some(LanguageEngine::C) => Err(PgError::unimplemented("EXE-06", "C language functions")),
+            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set),
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
             }

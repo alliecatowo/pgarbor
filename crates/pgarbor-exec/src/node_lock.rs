@@ -46,6 +46,7 @@ struct LockTargetRt {
 
 /// The `LockRows` operator (module docs). Owns copies of everything it needs.
 struct LockRowsOp {
+    tables_locked: bool,
     input: Box<dyn RowSource>,
     strength: LockStrength,
     wait: LockWait,
@@ -83,11 +84,20 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         }
         targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols });
     }
-    Ok(Box::new(LockRowsOp { input, strength: n.strength, wait: n.wait, targets }))
+    Ok(Box::new(LockRowsOp { input, strength: n.strength, wait: n.wait, targets, tables_locked: false }))
 }
 
 impl RowSource for LockRowsOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        // The table-level ROW SHARE lock of a locking clause (NOWAIT / SKIP LOCKED cover rows only).
+        if !self.tables_locked {
+            for t in &self.targets {
+                if !ex.txn().lock_relation(t.td.oid, LockMode::RowShare, WaitPolicy::Block)? {
+                    return Err(crate::error::relation_lock_not_available(&t.td.name));
+                }
+            }
+            self.tables_locked = true;
+        }
         loop {
             let mut row = match self.input.next(ex)? {
                 Some(r) => r,

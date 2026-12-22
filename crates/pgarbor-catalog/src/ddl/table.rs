@@ -129,7 +129,7 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
                 }
             }
             ConstraintSpecKind::Check { .. } => {}
-            ConstraintSpecKind::Exclusion => {}
+            ConstraintSpecKind::Exclusion { .. } => {}
         }
         if let Some(n) = &c.name {
             if !names.insert(n.as_str()) {
@@ -428,7 +428,7 @@ impl<'a> CatalogTxn<'a> {
                 specs.push(c.clone());
             }
         }
-        specs.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::Exclusion)).cloned());
+        specs.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::Exclusion { .. })).cloned());
         let foreign_keys: Vec<ConstraintSpec> =
             spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::ForeignKey { .. })).cloned().collect();
         // The objects of LIKE clauses come between the table's own indexes and its foreign keys.

@@ -12,8 +12,11 @@
 //! as moved out of line, as PostgreSQL does when compression does not help.
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
+use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::range::{range_info, range_of_multirange, Range};
+use crate::tsearch::query::Node;
 use pgarbor_common::{Oid, PgError, Result};
 
 /// `BLCKSZ`.
@@ -96,9 +99,63 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             }
             tuple_size_untoasted(env, &types, fields)? - 4
         }
+        // `inet_struct`: family, mask bits and the address.
+        Datum::Inet(i) => 2 + if i.v6 { 16 } else { 4 },
+        // `RangeType`: the range type OID, the finite bounds and a flags byte.
+        Datum::Range(r) => {
+            let elem = shape(env, range_info(env, r.type_oid)?.subtype)?;
+            range_bounds_end(env, r, &elem, 8)? + 1 - 4
+        }
+        // `MultirangeType`: type OID, range count, item offsets, one flags byte per range, then the bounds.
+        Datum::Multirange(m) => {
+            let range = range_of_multirange(env, m.type_oid)?;
+            let elem = shape(env, range_info(env, range)?.subtype)?;
+            let n = m.ranges.len();
+            let mut at = align_up(12 + 4 * n.saturating_sub(1) + n, elem.align);
+            for r in &m.ranges {
+                at = range_bounds_end(env, r, &elem, at)?;
+            }
+            at - 4
+        }
+        // Entry count and a 4-byte entry per lexeme; positions are a 2-byte aligned count and array.
+        Datum::TsVector(v) => {
+            let data = v.lexemes().iter().fold(0, |at, l| match l.positions.len() {
+                0 => at + l.word.len(),
+                n => align_up(at + l.word.len(), 2) + 2 + 2 * n,
+            });
+            4 + 4 * v.lexemes().len() + data
+        }
+        Datum::TsQuery(q) => 4 + q.root.as_ref().map_or(0, query_size),
+        Datum::Geo(g) => match g.as_ref() {
+            Geo::Path { points, .. } => 12 + 16 * points.len(),
+            Geo::Polygon(points) => 36 + 16 * points.len(),
+            _ => return Err(PgError::internal("fixed-width geometric value of a varlena type")),
+        },
         // A fixed-width variant under a varlena type cannot occur (datum.rs table).
         other => return Err(PgError::internal(format!("{} value of a varlena type", other.variant_name()))),
     })
+}
+
+/// End offset after writing the finite bounds of `r` from offset `at` (`range_serialize`).
+fn range_bounds_end(env: &dyn TypeEnv, r: &Range, elem: &Shape, mut at: usize) -> Result<usize> {
+    let Some((lower, upper)) = &r.bounds else { return Ok(at) };
+    let subtype = range_info(env, r.type_oid)?.subtype;
+    for value in [lower, upper].into_iter().filter_map(|b| b.value.as_ref()) {
+        let size = stored_size(env, subtype, value)?;
+        // A varlena with a 1-byte header is not aligned.
+        let packed = elem.len == -1 && size <= MAX_SHORT + 1 && elem.storage != b'p';
+        at = (if packed { at } else { align_up(at, elem.align) }) + size;
+    }
+    Ok(at)
+}
+
+/// A `QueryItem` (12 bytes) per node, and each operand's text with its terminator.
+fn query_size(node: &Node) -> usize {
+    12 + match node {
+        Node::Val(v) => v.word.len() + 1,
+        Node::Not(a) => query_size(a),
+        Node::And(a, b) | Node::Or(a, b) | Node::Phrase(a, b, _) => query_size(a) + query_size(b),
+    }
 }
 
 /// Size of a value on its own: `typlen`, or the varlena size with a full 4-byte header
@@ -303,6 +360,10 @@ mod tests {
         assert_eq!(size(1562, "101010101010"), 7);
         assert_eq!(size(16, "t"), 1);
         assert_eq!(size(1186, "1 day"), 16);
+        assert_eq!(size(869, "1.2.3.4"), 7);
+        assert_eq!(size(869, "::1"), 19);
+        assert_eq!(size(3904, "[1,5)"), 14);
+        assert_eq!(size(3904, "empty"), 6);
     }
 
     #[test]

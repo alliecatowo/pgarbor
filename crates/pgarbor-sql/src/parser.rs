@@ -470,8 +470,8 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
 /// parameter list in sqlparser 0.63, and `DEFAULT` is not an operator class name (syntax error at it).
 /// For the GiST `tsvector_ops` class the parameter list is validated here like PG's reloption parser
-/// (`parse_one_reloption`: 22023) and then removed from the tokens, so the statement reaches the binder
-/// (which rejects the GiST method with 0A000). Other operator classes keep their tokens.
+/// (`parse_one_reloption`: 22023) and then removed from the tokens: the index builds no signature, so the
+/// length changes no result. Known gap: it is not recorded, so `pg_get_indexdef` omits it.
 fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -5099,7 +5099,7 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     words.push("NULL");
                     for (n, word) in words.into_iter().enumerate() {
                         if n > 0 {
-                            out.push(TokenWithSpan::new(Token::Whitespace(Whitespace::Space), span));
+                            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
                         }
                         out.push(TokenWithSpan::new(Token::make_word(word, None), span));
                     }

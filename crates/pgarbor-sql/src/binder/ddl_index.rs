@@ -223,6 +223,10 @@ fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> 
 }
 
 /// One key column (module docs): a bare column name or an expression, with opclass, COLLATE and order.
+pub(crate) fn resolve_table_opclass(b: &mut Binder, n: &ObjectName, key_type: Oid, method: IndexMethod) -> Result<Oid> {
+    resolve_opclass(b, n, Some(key_type), method)
+}
+
 fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMethod) -> Result<IndexKeySpec> {
     let (descending, nulls_first) = sort_options(b, &ic.column)?;
     let (base, collation) = match &ic.column.expr {
