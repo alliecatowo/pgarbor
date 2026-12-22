@@ -91,6 +91,9 @@ pub struct NodeActual {
     pub loops: u64,
     pub startup_ms: f64,
     pub total_ms: f64,
+    /// Tuples removed by the node's own `Filter` over all loops (`Rows Removed by Filter`). `None`
+    /// when the operator does not count them, so no line is shown.
+    pub removed_by_filter: Option<f64>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
@@ -387,7 +390,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual,
-            props: node.props.clone(),
+            props: with_removed_by_filter(&node.props, actual),
             children,
         })
     }
@@ -726,6 +729,22 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
             None => text_node(out, c, Some(props_col), opts),
         }
     }
+}
+
+/// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
+/// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
+/// no extra line.
+fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>) -> Vec<Prop> {
+    let mut out = props.to_vec();
+    let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops)));
+    if let (Some((total, loops)), Some(pos)) = (removed, props.iter().position(|p| p.key == "Filter")) {
+        let per_loop = if loops == 0 { 0.0 } else { total / loops as f64 };
+        out.insert(
+            pos + 1,
+            Prop { key: "Rows Removed by Filter".to_string(), value: PropValue::Int(per_loop.round() as i64) },
+        );
+    }
+    out
 }
 
 fn prop_text(v: &PropValue) -> String {
@@ -1079,17 +1098,17 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02 });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0 });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
     #[test]
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0 }],
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None }],
             planning_ms: 0.1,
             execution_ms: 0.2,
         };
