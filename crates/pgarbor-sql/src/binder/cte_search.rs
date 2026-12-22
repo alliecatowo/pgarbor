@@ -282,6 +282,8 @@ impl Clauses {
             })
             .collect();
 
+        // PG builds these clauses from the built-in functions, types and operators themselves, so the
+        // generated text names them in `pg_catalog`: the search path must not choose others.
         let w = |c: &String| format!("\"*w*\".{}", quote(c));
         let row = |names: &[String]| format!("ROW({})", names.iter().map(w).collect::<Vec<_>>().join(", "));
         let mut left_items = vec!["\"*w*\".*".to_string()];
@@ -302,12 +304,14 @@ impl Clauses {
             let cols = s.columns.iter().map(w).collect::<Vec<_>>().join(", ");
             if s.breadth {
                 // The depth is the first field of the previous `ROW(depth, columns..)`.
-                left_items.push(format!("ROW(0::int8, {cols}) AS {seq}"));
-                right_items
-                    .push(format!("ROW(split_part(ltrim({prev}::text, '('), ',', 1)::int8 + 1, {cols}) AS {seq}"));
+                left_items.push(format!("ROW(0::pg_catalog.int8, {cols}) AS {seq}"));
+                let depth = format!(
+                    "pg_catalog.split_part(pg_catalog.ltrim({prev}::pg_catalog.text, '('), ',', 1)::pg_catalog.int8"
+                );
+                right_items.push(format!("ROW({depth} OPERATOR(pg_catalog.+) 1, {cols}) AS {seq}"));
             } else {
                 left_items.push(format!("ARRAY[{}] AS {seq}", row(&s.columns)));
-                right_items.push(format!("array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
+                right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
             }
         }
         let mut stop = None;
@@ -320,8 +324,8 @@ impl Clauses {
             left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
             right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {to} ELSE {default} END AS {mark}"));
-            right_items.push(format!("array_cat({prev}, ARRAY[{key}]) AS {path}"));
-            stop = Some(format!("SELECT {}.{mark} <> {to}", quote(&alias)));
+            right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{key}]) AS {path}"));
+            stop = Some(format!("SELECT {}.{mark} OPERATOR(pg_catalog.<>) {to}", quote(&alias)));
         }
         inner_columns.extend(hidden);
         for sql in previous {

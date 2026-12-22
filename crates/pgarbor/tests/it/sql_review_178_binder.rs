@@ -61,3 +61,41 @@ fn a_sql_function_that_is_not_inlined_keeps_its_declared_volatility() {
     execute(&mut s, "CREATE FUNCTION plain() RETURNS int LANGUAGE sql AS 'SELECT 1'");
     execute(&mut s, "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (plain()) STORED)");
 }
+
+// PG builds SEARCH and CYCLE from the built-in functions themselves, not from their names.
+#[test]
+fn search_and_cycle_ignore_functions_and_types_that_shadow_the_built_ins() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE SCHEMA mine",
+        "SET search_path = mine, pg_catalog",
+        "CREATE FUNCTION array_cat(anycompatiblearray, anycompatiblearray) RETURNS anycompatiblearray LANGUAGE sql AS 'SELECT $1'",
+        "CREATE FUNCTION split_part(text, text, int) RETURNS text LANGUAGE sql AS $$SELECT '0'$$",
+        "CREATE FUNCTION ltrim(text, text) RETURNS text LANGUAGE sql AS $$SELECT '0'$$",
+        "CREATE DOMAIN int8 AS pg_catalog.text",
+        "CREATE TABLE e(a int, b int)",
+        "INSERT INTO e VALUES (1, 2), (2, 3), (3, 2)",
+    ] {
+        execute(&mut s, sql);
+    }
+    // LIMIT: a traversal that misses its cycle would not end.
+    let walk = |clauses: &str, columns: &str| {
+        format!(
+            "WITH RECURSIVE w(a, b) AS (SELECT * FROM e WHERE a = 1 UNION ALL \
+             SELECT e.* FROM e, w WHERE e.a = w.b) {clauses} CYCLE a SET m USING p \
+             SELECT {columns} FROM w LIMIT 10"
+        )
+    };
+    let depth = walk("SEARCH DEPTH FIRST BY a SET o", "o::pg_catalog.text, m, p::pg_catalog.text");
+    let expected = [("{(1)}", false), ("{(1),(2)}", false), ("{(1),(2),(3)}", false), ("{(1),(2),(3),(2)}", true)];
+    let expected: Vec<Vec<Datum>> = expected
+        .iter()
+        .map(|(path, cycle)| vec![Datum::Text((*path).into()), Datum::Bool(*cycle), Datum::Text((*path).into())])
+        .collect();
+    assert_eq!(rows(&mut s, &depth), expected);
+    let breadth = walk("SEARCH BREADTH FIRST BY a SET o", "o::pg_catalog.text");
+    let expected: Vec<Vec<Datum>> =
+        ["(0,1)", "(1,2)", "(2,3)", "(3,2)"].iter().map(|o| vec![Datum::Text((*o).into())]).collect();
+    assert_eq!(rows(&mut s, &breadth), expected);
+}
