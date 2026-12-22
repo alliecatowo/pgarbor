@@ -286,6 +286,16 @@ fn nsname(env: &CatalogEnv, ns: Oid) -> String {
     env.snapshot().namespace(ns).map(|n| n.name.clone()).unwrap_or_default()
 }
 
+/// PG `get_namespace_name_or_temp`: object identities and addresses name the session's own temporary
+/// schema `pg_temp`. The `schema` column of `pg_identify_object` keeps the physical name.
+fn nsname_or_temp(env: &CatalogEnv, ns: Oid) -> String {
+    if env.existing_temp_namespace() == Some(ns) {
+        "pg_temp".to_string()
+    } else {
+        nsname(env, ns)
+    }
+}
+
 /// `(classid, objid, objsubid)` argument triple. Unknown class -> XX000 like `getObjectDescription`.
 fn address_args(args: &[Datum]) -> Result<Option<ObjectAddress>> {
     let (Some(classid), Some(objid), Some(sub)) = (arg_oid(args, 0), arg_oid(args, 1), arg_int(args, 2)) else {
@@ -677,7 +687,7 @@ struct Ident {
 
 /// The identity of a rule or policy: `name on schema.table`.
 fn relation_member(env: &CatalogEnv, namespace: Oid, table: &str, name: &str) -> Result<Ident> {
-    let schema = nsname(env, namespace);
+    let schema = nsname_or_temp(env, namespace);
     Ok(Ident {
         schema: None,
         name: None,
@@ -730,7 +740,7 @@ fn type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if info.namespace == crate::builtin::PG_CATALOG_NAMESPACE {
         return pgarbor_types::names::format_type(env, oid, -1);
     }
-    qual(&nsname(env, info.namespace), &info.name)
+    qual(&nsname_or_temp(env, info.namespace), &info.name)
 }
 
 fn simple_ident(schema: Option<String>, name: &str) -> Result<Ident> {
@@ -748,12 +758,12 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
     match addr.class {
         ObjClass::Relation => {
             let Some((ns, name, _)) = snap.class_identity(addr.oid) else { return Ok(None) };
-            let schema = nsname(env, ns);
+            let schema = nsname_or_temp(env, ns);
             let name = name.to_string();
             let rel = qual(&schema, &name)?;
             if addr.sub_id == 0 {
                 return Ok(Some(Ident {
-                    schema: Some(schema.clone()),
+                    schema: Some(nsname(env, ns)),
                     name: Some(name.clone()),
                     identity: rel,
                     names: vec![schema, name],
@@ -766,7 +776,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 .filter(|c| !c.dropped);
             let Some(col) = col else { return Ok(None) };
             Ok(Some(Ident {
-                schema: Some(schema.clone()),
+                schema: Some(nsname(env, ns)),
                 name: Some(name.clone()),
                 identity: format!("{rel}.{}", qi(&col.name)?),
                 names: vec![schema, name, col.name.clone()],
@@ -809,7 +819,10 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             }))
         }
         ObjClass::Namespace => match snap.namespace(addr.oid) {
-            Some(n) => Ok(Some(simple_ident(None, &n.name)?)),
+            Some(n) => {
+                let ident = simple_ident(None, &nsname_or_temp(env, addr.oid))?;
+                Ok(Some(Ident { name: Some(n.name.clone()), ..ident }))
+            }
             None => Ok(None),
         },
         ObjClass::Role => match snap.role_name(addr.oid) {
@@ -825,12 +838,12 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let schema = nsname(env, c.namespace);
             let (owner_schema, owner_name) = if c.table != 0 {
                 match snap.class_identity(c.table) {
-                    Some((ns, n, _)) => (nsname(env, ns), n.to_string()),
+                    Some((ns, n, _)) => (nsname_or_temp(env, ns), n.to_string()),
                     None => return Ok(None),
                 }
             } else {
                 match env.type_info(c.domain) {
-                    Some(t) => (nsname(env, t.namespace), t.name.to_string()),
+                    Some(t) => (nsname_or_temp(env, t.namespace), t.name.to_string()),
                     None => return Ok(None),
                 }
             };
@@ -848,7 +861,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                     if c.dropped || c.default.as_ref().map(|d| d.oid) != Some(addr.oid) {
                         continue;
                     }
-                    let schema = nsname(env, r.namespace);
+                    let schema = nsname_or_temp(env, r.namespace);
                     return Ok(Some(Ident {
                         schema: None,
                         name: None,
@@ -877,7 +890,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 schema: Some(schema.clone()),
                 name: None,
                 identity: format!("{}({})", qual(&schema, &name)?, args.join(",")),
-                names: vec![schema, name],
+                names: vec![nsname_or_temp(env, ns), name],
                 args,
             }))
         }
@@ -893,7 +906,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             if !matches!(r.kind, RelKind::View | RelKind::MatView) {
                 return Ok(None);
             }
-            let schema = nsname(env, r.namespace);
+            let schema = nsname_or_temp(env, r.namespace);
             Ok(Some(Ident {
                 schema: None,
                 name: Some("_RETURN".to_string()),
@@ -904,9 +917,9 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::TsConfig => {
             let Some(config) = env.ts_config_by_oid(addr.oid) else { return Ok(None) };
-            let schema = nsname(env, config.namespace);
+            let schema = nsname_or_temp(env, config.namespace);
             Ok(Some(Ident {
-                schema: Some(schema.clone()),
+                schema: Some(nsname(env, config.namespace)),
                 identity: qual(&schema, &config.name)?,
                 name: Some(config.name.clone()),
                 names: vec![schema, config.name],
@@ -916,7 +929,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         ObjClass::Trigger => {
             let Some(t) = snap.trigger(addr.oid) else { return Ok(None) };
             let Some((ns, table, _)) = snap.class_identity(t.relation) else { return Ok(None) };
-            let schema = nsname(env, ns);
+            let schema = nsname_or_temp(env, ns);
             Ok(Some(Ident {
                 schema: None,
                 name: None,
@@ -927,9 +940,9 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::Statistic => {
             let Some(s) = env.snapshot().statistic_ext(addr.oid) else { return Ok(None) };
-            let schema = nsname(env, s.namespace);
+            let schema = nsname_or_temp(env, s.namespace);
             Ok(Some(Ident {
-                schema: Some(schema.clone()),
+                schema: Some(nsname(env, s.namespace)),
                 identity: qual(&schema, &s.name)?,
                 name: Some(s.name.clone()),
                 names: vec![schema, s.name.clone()],
@@ -938,9 +951,9 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::TsDictionary => {
             let Some(dict) = env.ts_dict_by_oid(addr.oid) else { return Ok(None) };
-            let schema = nsname(env, dict.namespace);
+            let schema = nsname_or_temp(env, dict.namespace);
             Ok(Some(Ident {
-                schema: Some(schema.clone()),
+                schema: Some(nsname(env, dict.namespace)),
                 identity: qual(&schema, &dict.name)?,
                 name: Some(dict.name.clone()),
                 names: vec![schema, dict.name],
@@ -950,7 +963,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         ObjClass::Trigger => {
             let Some(t) = snap.data().triggers.get(&addr.oid) else { return Ok(None) };
             let Some((ns, table, _)) = snap.class_identity(t.relation) else { return Ok(None) };
-            let schema = nsname(env, ns);
+            let schema = nsname_or_temp(env, ns);
             Ok(Some(Ident {
                 schema: None,
                 name: None,
