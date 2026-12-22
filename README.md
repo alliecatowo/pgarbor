@@ -19,6 +19,8 @@ it checks that compatibility by running the same tests against a pinned, real Po
 
 **Documentation and browser demo:** <https://alliecatowo.github.io/pgarbor/>
 
+**What comes next:** [roadmap](docs/ROADMAP.md) and [PostgreSQL parity tracker](docs/PARITY.md)
+
 ![PGArbor CLI creating a single-file database, running SQL, and isolating writes on a branch](docs/media/hero.webp)
 
 ## Key features
