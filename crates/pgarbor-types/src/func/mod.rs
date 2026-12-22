@@ -175,9 +175,11 @@ const LARGE_OBJECT_PROCS: &[&str] = &[
     "lo_put",
 ];
 
-/// Builtin C trigger functions. Called directly (outside a trigger) they fail with 39P01; the
-/// executor runs them as triggers (`exec::triggers`). Routed to the executor like large objects.
-pub const TRIGGER_PROCS: &[&str] = &["suppress_redundant_updates_trigger"];
+/// Builtin C trigger functions. Called directly (outside a trigger) they raise their own error;
+/// the executor runs `suppress_redundant_updates_trigger` as a trigger (`exec::triggers`), and
+/// the tsvector triggers are not supported as triggers yet. Routed to the executor like large objects.
+pub const TRIGGER_PROCS: &[&str] =
+    &["suppress_redundant_updates_trigger", "tsvector_update_trigger", "tsvector_update_trigger_column"];
 
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
