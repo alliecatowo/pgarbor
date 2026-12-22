@@ -54,6 +54,8 @@ pub(crate) struct Conflict {
     pub row: Vec<Datum>,
     values: Vec<Datum>,
     new_values: Vec<Datum>,
+    /// The stored bytes of the version that conflicts.
+    image: Vec<u8>,
 }
 
 /// Held by a transaction that writes row `rowid`, until it ends.
@@ -114,7 +116,7 @@ pub(crate) fn look(
         if let Some(writer) = pending_writer(ex, td, idx, &new_values)? {
             return Ok(Look::Wait(writer));
         }
-        let Some((conflict, image)) = search(ex, td, idx, own, &new_values)? else {
+        let Some(conflict) = search(ex, td, idx, own, &new_values)? else {
             if let Some(rowid) = own {
                 if announce {
                     publish(ex, td, idx, rowid)?;
@@ -128,7 +130,7 @@ pub(crate) fn look(
             return Ok(Look::Wait(writer));
         }
         // The writer may have committed between the search and the check.
-        if latest_image(ex, td, conflict.rowid)?.is_some_and(|now| now == image) {
+        if latest_image(ex, td, conflict.rowid)?.is_some_and(|now| now == conflict.image) {
             release(ex, idx)?;
             return Ok(Look::Conflict(conflict));
         }
@@ -187,14 +189,15 @@ fn latest_image(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<
     Ok(ex.txn().latest_scan_vec(range.0, range.1, 1)?.pop().map(|(_, image)| image))
 }
 
-/// 40001 if a transaction snapshot cannot see the conflicting row (PG `ExecCheckTIDVisible`). The
+/// 40001 if a transaction snapshot cannot see the conflicting row version (PG
+/// `ExecCheckTIDVisible`): a later delete or update of the row does not matter. The
 /// row is not locked: a conflict with a row someone else has only locked is skipped at once.
 pub(crate) fn check_visible(ex: &mut Executor, td: &TableDesc, c: &Conflict) -> Result<()> {
     if ex.txn().isolation() == IsolationLevel::ReadCommitted {
         return Ok(());
     }
     let key = rowstore::row_key(td.oid, c.rowid);
-    if ex.txn().get(&key)? != latest_image(ex, td, c.rowid)? {
+    if ex.txn().get(&key)?.as_ref() != Some(&c.image) {
         return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
     }
     Ok(())
@@ -233,14 +236,14 @@ fn pending_writer(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, new_values
     Ok(None)
 }
 
-/// The first latest-committed row other than `own` that conflicts, with its stored bytes.
+/// The first latest-committed row other than `own` that conflicts.
 fn search(
     ex: &mut Executor,
     td: &TableDesc,
     idx: &IndexDesc,
     own: Option<u64>,
     new_values: &[Datum],
-) -> Result<Option<(Conflict, Vec<u8>)>> {
+) -> Result<Option<Conflict>> {
     let prefix = rowstore::row_key(td.oid, 0)[..4].to_vec();
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;
@@ -260,8 +263,8 @@ fn search(
             let other = rowstore::decode_row(td, value, None)?;
             let Some(values) = values_of(ex, idx, &other)? else { continue };
             if conflicts(ex, idx, &values, new_values)? {
-                let conflict = Conflict { rowid, row: other, values, new_values: new_values.to_vec() };
-                return Ok(Some((conflict, value.clone())));
+                let (new_values, image) = (new_values.to_vec(), value.clone());
+                return Ok(Some(Conflict { rowid, row: other, values, new_values, image }));
             }
         }
         if batch.len() < SCAN_BATCH {
@@ -310,4 +313,82 @@ pub(crate) fn check_all(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
+    use crate::runtime::Runtime;
+    use pgarbor_core::{Engine, EngineOptions, SessionRequest, TxnKind, TxnOptions};
+    use pgarbor_types::IoConfig;
+    use pgarbor_catalog::model::RelKind;
+    use pgarbor_common::kv::{KvRead, KvWrite};
+    use std::cell::Cell;
+
+    #[test]
+    fn visibility_is_judged_on_the_version_that_conflicted() {
+        let path = std::env::temp_dir().join(format!("pgarbor-exclusion-visible-{}.pga", std::process::id()));
+        let engine = Engine::create(&path, &EngineOptions::default()).unwrap();
+        let session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let other = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let (guc, services, cell) = (NoGuc, NoServices, Cell::new(1));
+        let td = TableDesc {
+            oid: 16400,
+            schema: "public".to_string(),
+            name: "t".to_string(),
+            kind: RelKind::Table,
+            cols: Vec::new(),
+            indexes: Vec::new(),
+            checks: Vec::new(),
+            virtual_not_null: Vec::new(),
+            stored_generated: Vec::new(),
+            fks_out: Vec::new(),
+            fks_in: Vec::new(),
+        };
+        let key = rowstore::row_key(td.oid, 1);
+        // Another session writes the row, or deletes it, and commits.
+        let write = |value: Option<&[u8]>| {
+            let mut txn = engine.begin(&other, &TxnOptions::default()).unwrap();
+            txn.begin_statement().unwrap();
+            let mut kv = txn.kv("UPDATE");
+            match value {
+                Some(value) => kv.put(&key, value).unwrap(),
+                None => drop(kv.delete(&key).unwrap()),
+            }
+            txn.commit().unwrap();
+        };
+        write(Some(b"old"));
+
+        let options = TxnOptions {
+            kind: TxnKind::Explicit,
+            isolation: IsolationLevel::RepeatableRead,
+            ..TxnOptions::default()
+        };
+        let mut txn = engine.begin(&session, &options).unwrap();
+        txn.begin_statement().unwrap();
+        let mut kv = txn.kv("INSERT");
+        assert_eq!(kv.get(&key).unwrap().as_deref(), Some(&b"old"[..]));
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &cell, 0, 0);
+        let mut cx = ExecContext::new(&mut kv, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        let conflict = |image: &[u8]| Conflict {
+            rowid: 1,
+            row: Vec::new(),
+            values: Vec::new(),
+            new_values: Vec::new(),
+            image: image.to_vec(),
+        };
+
+        // Deleted after the conflict was found: the snapshot still sees what conflicted.
+        write(None);
+        check_visible(&mut ex, &td, &conflict(b"old")).unwrap();
+        // A version from after the snapshot is not visible, whatever became of the row since.
+        let error = check_visible(&mut ex, &td, &conflict(b"new")).unwrap_err();
+        assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+        drop(engine);
+        let _ = std::fs::remove_file(&path);
+    }
 }
