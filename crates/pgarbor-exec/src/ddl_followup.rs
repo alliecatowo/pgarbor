@@ -106,7 +106,10 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                crate::event_trigger::table_rewrite(&mut *cx)?;
+                // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
+                // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
+                let defaults = rw.iter().any(|r| !matches!(r, ColumnRewrite::Using { .. }));
+                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 sizes::record_rewrite(&mut *cx, *table, &built)?;
             }

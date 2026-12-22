@@ -149,7 +149,7 @@ impl ExprRewriter for SqlExprRewriter {
         if !rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
             return Ok(rule.clone());
         }
-        reprint_rule(old, new, table, rule)
+        reprint_rule(old, new, table, rule, DeparseOptions::default())
     }
 }
 
@@ -1111,6 +1111,12 @@ fn stored_names_env(sql: &str, env: &CatalogEnv, deps: &[ObjectAddress]) -> Cata
     } else {
         env.for_stored_text(sql, deps)
     }
+}
+
+/// `rule` of relation `table` with the texts `pg_get_ruledef(oid, true)` prints.
+pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+    let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
+    reprint_rule(env, env, table, rule, opts)
 }
 
 /// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored

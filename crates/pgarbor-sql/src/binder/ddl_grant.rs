@@ -586,7 +586,23 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         }
     }
 
-    Ok(BoundStatement::Grant { specs, revoke: input.revoke })
+    let routine = b.scratch.get(GRANT_ROUTINE_KEY).is_some_and(|k| matches!(k.as_str(), "routine" | "all routines"));
+    let objects = match stmt_kind {
+        ObjType::Table => "TABLE",
+        ObjType::Sequence => "SEQUENCE",
+        ObjType::Database => "DATABASE",
+        ObjType::Schema => "SCHEMA",
+        ObjType::Function if routine => "ROUTINE",
+        ObjType::Function => "FUNCTION",
+        ObjType::Procedure => "PROCEDURE",
+        ObjType::Language => "LANGUAGE",
+        ObjType::Type => "TYPE",
+        ObjType::Domain => "DOMAIN",
+        ObjType::LargeObject => "LARGE OBJECT",
+        ObjType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
+        ObjType::ForeignServer => "FOREIGN SERVER",
+    };
+    Ok(BoundStatement::Grant { specs, revoke: input.revoke, objects })
 }
 
 /// Maps one sqlparser privilege to its acl bit and optional column list. Privileges that PostgreSQL
@@ -999,15 +1015,19 @@ fn routine_signature(b: &Binder, qn: &QualName, arg_oids: &[Oid]) -> String {
 }
 
 /// `ALL ROUTINES IN SCHEMA s` (PG `objectsInSchemaToOids`, OBJECT_ROUTINE): one object target per
-/// function, aggregate and procedure of the schema, in OID order. Builtin schemas are system catalogs
-/// (42501 like `ALL FUNCTIONS`), checked here because the catalog's schema-wide targets exclude
-/// procedures.
+/// function, aggregate and procedure of the schema, in OID order. Listed here because the catalog's
+/// schema-wide targets exclude procedures.
 fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName, out: &mut Vec<Resolved>) -> Result<()> {
-    let (name, oid) = schema_target(b, env, schema)?;
-    let data = env.snapshot().data();
-    if !data.namespaces.contains_key(&oid) {
-        return Err(cat_errors::system_catalog_permission(&name));
+    let (_, oid) = schema_target(b, env, schema)?;
+    for p in env.snapshot().builtin_routines(oid) {
+        out.push(Resolved {
+            target: GrantTarget::Object(ObjectAddress::proc(p.oid)),
+            name: p.name.to_string(),
+            is_sequence: false,
+            relation: None,
+        });
     }
+    let data = env.snapshot().data();
     for f in data.functions.values().filter(|f| f.namespace == oid) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(f.oid)),

@@ -56,6 +56,7 @@ pub mod dml_delete;
 pub mod dml_insert;
 pub mod dml_update;
 pub mod error;
+mod event_commands;
 mod event_trigger;
 pub mod eval;
 pub(crate) mod exclusion;

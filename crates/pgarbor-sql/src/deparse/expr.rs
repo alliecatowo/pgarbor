@@ -1145,7 +1145,7 @@ mod tests {
                         sql_extract,
                         sql_normalize: false,
                         input_collation: 0,
-                        packed_arg: false,
+                        packed_arg: None,
                     })),
                     TypeId::FLOAT8,
                 )
@@ -1174,7 +1174,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract: false,
-                        packed_arg: false,
+                        packed_arg: None,
                         sql_normalize,
                         input_collation: 0,
                     })),
@@ -1204,7 +1204,7 @@ mod tests {
                     sql_extract: false,
                     sql_normalize: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: None,
                 })),
                 TypeId::TEXT,
             );
@@ -1222,7 +1222,7 @@ mod tests {
                     sql_extract: false,
                     sql_normalize: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: None,
                 })),
                 TypeId::new(1184, -1),
             );

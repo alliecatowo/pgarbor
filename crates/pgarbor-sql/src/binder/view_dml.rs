@@ -731,7 +731,7 @@ fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Re
 /// existing row are already bound to base columns.
 fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins: &mut BoundInsert) -> Result<()> {
     let Some(oc) = ins.on_conflict.as_mut() else { return Ok(()) };
-    if let ArbiterSpec::Inferred { elements, predicate } = &mut oc.arbiter.spec {
+    if let ArbiterSpec::Inferred { elements, predicate, quals } = &mut oc.arbiter.spec {
         // The inference elements and predicate were bound over the view's columns (rt 1).
         let mut attnums: Vec<i16> = Vec::with_capacity(elements.len());
         let mut exprs: Vec<BoundExpr> = Vec::new();
@@ -754,7 +754,7 @@ fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins:
             substitute_view_columns(info, predicate, 1)?;
         }
         attnums.sort_unstable();
-        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &exprs, predicate.as_ref())?;
+        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &exprs, predicate.as_ref(), (elements, quals))?;
     }
     let excluded_rt = oc.excluded_rt;
     let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };

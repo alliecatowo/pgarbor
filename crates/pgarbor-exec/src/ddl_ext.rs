@@ -119,7 +119,9 @@ fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
         for raw in spi::parse(text)? {
             let bound = spi::bind(cx, &raw, &[], None)?;
             let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])?;
+            crate::event_trigger::in_extension(|| {
+                spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])
+            })?;
         }
     }
     run_ddl(cx, |ddl| ddl.adopt_script_objects(plan, &before)).map(|_| ())

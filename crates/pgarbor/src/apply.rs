@@ -739,7 +739,7 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
             ExtObject::RoleSetting(_) => unaddressed.insert(format!("role setting with OID {oid}")),
             ExtObject::DroppedBuiltin(_) => unaddressed.insert(format!("dropped built-in object with OID {oid}")),
             _ => {
-                changed.extend(ext_address(object));
+                changed.extend(object.address());
                 false
             }
         };
@@ -777,37 +777,6 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
         }
     }
     Ok(names)
-}
-
-fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
-    let class = match object {
-        ExtObject::Operator(_) => ObjClass::Operator,
-        // Keyed by the OID of its function.
-        ExtObject::Aggregate(_) => ObjClass::Proc,
-        // Keyed by the OID of the built-in routine whose ACL it replaces.
-        ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
-        ExtObject::TypeAcl(_) => ObjClass::Type,
-        ExtObject::OpFamily(_) => ObjClass::OpFamily,
-        ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,
-        ExtObject::BuiltinNamed(_) => ObjClass::OpClass,
-        ExtObject::OpClass(_) => ObjClass::OpClass,
-        ExtObject::Cast(_) => ObjClass::Cast,
-        ExtObject::Conversion(_) => ObjClass::Conversion,
-        ExtObject::Collation(_) => ObjClass::Collation,
-        ExtObject::Extension(_) => ObjClass::Extension,
-        ExtObject::TsConfig(_) => ObjClass::TsConfig,
-        ExtObject::Statistic(_) => ObjClass::Statistic,
-        ExtObject::TsDict(_) => ObjClass::TsDictionary,
-        ExtObject::Language(_) => ObjClass::Language,
-        ExtObject::Transform(_) => ObjClass::Transform,
-        ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
-        ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
-        ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
-        ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
-        ExtObject::UserMapping(_) => ObjClass::UserMapping,
-        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
-    };
-    Some(ObjectAddress::new(class, object.oid()))
 }
 
 /// Whether two catalogs define the same objects. What ANALYZE collected is not part of a definition.

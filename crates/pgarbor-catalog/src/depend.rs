@@ -240,6 +240,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
             }
+            ExtObject::BuiltinSchemaAcl(a) => {
+                note(ObjectAddress::namespace(a.oid), None, Some(&a.acl));
+                continue;
+            }
             ExtObject::TypeAcl(a) => {
                 // The owner of a row type is recorded for its relation.
                 if snapshot.type_owner_acl(a.oid).is_some_and(|(owner, _)| owner != role) {
@@ -733,6 +737,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, proc(t.func), DepType::Normal);
         }
         // A built-in routine depends on nothing that can be dropped.
+        ExtObject::BuiltinSchemaAcl(_) => {}
         ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) | ExtObject::BuiltinNamed(_) => {}
         // Removed with the relation (`CatalogTxn::remove`).
         ExtObject::TypeAcl(_) => {}

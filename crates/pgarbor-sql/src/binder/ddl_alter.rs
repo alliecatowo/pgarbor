@@ -71,6 +71,8 @@ use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatil
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
 use pgarbor_types::io::output_opt;
 use pgarbor_types::{oids, Datum, TypeId};
+use sqlparser::parser::Parser;
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::ast::{
     AlterColumnOperation, AlterIndexOperation, AlterTable, AlterTableOperation, ColumnDef,
     ColumnOption, ColumnOptionDef, DataType, DropBehavior as AstDropBehavior, Expr, GeneratedAs,
@@ -1649,6 +1651,16 @@ fn bind_op(
             out.push(cluster_command(b, ev.oid, &ev.rel_name, index.as_ref())?);
             Ok(())
         }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(crate::parser::INHERIT_MARKER) => {
+            let mut written = name.value[crate::parser::INHERIT_MARKER.len()..].chars();
+            let inherit = written.next() == Some('i');
+            let parent = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(written.as_str())
+                .and_then(|mut p| p.parse_object_name(false))
+                .map_err(|_| PgError::internal("could not parse the parent table name"))?;
+            out.push(AlterTableCmd::Inherit { parent: inherit_parent(b, &parent)?, inherit });
+            Ok(())
+        }
         AlterTableOperation::ValidateConstraint { name } => {
             let cname = b.ident(name);
             out.push(AlterTableCmd::ValidateConstraint { name: cname });
@@ -2291,9 +2303,6 @@ pub fn bind_alter_index_options(
             RelOptionAction::SetTablespace(id) => check_index_tablespace(b, id)?,
         }
     }
-    if set.is_empty() && reset.is_empty() {
-        return Ok(BoundStatement::Noop { tag: "ALTER INDEX".to_string(), notices: Vec::new() });
-    }
     Ok(BoundStatement::Alter(Box::new(AlterAction::IndexOptions { index: oid, set, reset })))
 }
 
@@ -2430,17 +2439,21 @@ pub fn bind_alter_table_inherit(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
-    let pn = qualify(b, parent)?;
-    let parent = match lookup_target(b, &pn)? {
-        Some((p, _)) => p,
-        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
-    };
+    let parent = inherit_parent(b, parent)?;
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
         relation: oid,
         keyword: AlterRelKeyword::Table,
         commands: vec![AlterTableCmd::Inherit { parent, inherit }],
         only: false,
     })))
+}
+
+fn inherit_parent(b: &mut Binder, parent: &ObjectName) -> Result<Oid> {
+    let pn = qualify(b, parent)?;
+    match lookup_target(b, &pn)? {
+        Some((p, _)) => Ok(p),
+        None => Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    }
 }
 
 /// The CHECK that a concurrent detach leaves on the former partition, repeating its partition

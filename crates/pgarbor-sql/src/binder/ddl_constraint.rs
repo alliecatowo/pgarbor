@@ -167,13 +167,51 @@ fn exclusion_parts(
     let mut keys = Vec::with_capacity(x.elements.len());
     let mut operators = Vec::with_capacity(x.elements.len());
     for element in &x.elements {
-        let base = &element.column.column.expr;
-        let Expr::Identifier(id) = base else {
-            return Err(PgError::unimplemented("SQL-16", "expressions in exclusion constraints"));
+        // Parentheses and COLLATE clauses are not part of the key; the outermost collation wins.
+        let mut base = &element.column.column.expr;
+        let mut explicit = None;
+        loop {
+            match base {
+                Expr::Nested(e) => base = e,
+                Expr::Collate { expr, collation } => {
+                    explicit = explicit.or(Some(collation));
+                    base = expr;
+                }
+                _ => break,
+            }
+        }
+        let column = match base {
+            Expr::Identifier(id) => Some(b.ident(id)),
+            _ => None,
         };
-        let column = b.ident(id);
-        let Some(ty) = tctx.columns.iter().find(|c| c.0 == column).map(|c| c.1) else {
-            return Err(diag::undefined_column(None, &column, None));
+        let mut collation = match explicit {
+            Some(c) => Some(super::ddl_index::resolve_collation(b, c, am.method)?),
+            None => None,
+        };
+        let (mut expr, mut expr_func_name, mut expr_type) = (None, None, None);
+        let ty = match &column {
+            Some(column) => match tctx.columns.iter().find(|c| &c.0 == column) {
+                Some(c) => c.1,
+                None => return Err(diag::undefined_column(None, column, None)),
+            },
+            None => {
+                super::ddl_index::reject_system_expr(b, base, ExprCtx::index_expr())?;
+                let names = |attnum: i16| -> Option<String> { column_name_of(tctx, attnum) };
+                let mut attnums: Vec<i16> = Vec::new();
+                let (bound, stored_expr) =
+                    stored::bind_ddl_expr(b, base, ExprCtx::index_expr(), None, tctx.table_oid, &mut attnums, &names)?;
+                super::ddl_index::ensure_immutable(b, &bound, "index expression")?;
+                collation = collation.or(Some(bound.collation).filter(|c| *c != 0));
+                if let Some(c) = collation {
+                    super::ddl_index::check_key_collation(b, c, am.method, None)?;
+                }
+                if let ExprKind::FuncCall(f) = &bound.kind {
+                    expr_func_name = (!f.is_cast_call).then(|| f.name.clone());
+                }
+                expr = Some(stored_expr);
+                expr_type = Some(bound.ty);
+                bound.ty
+            }
         };
         let opclass = match &element.column.operator_class {
             Some(n) => Some(super::ddl_index::resolve_table_opclass(b, n, ty.oid, am)?),
@@ -191,12 +229,12 @@ fn exclusion_parts(
         };
         let options = &element.column.column.options;
         keys.push(IndexKeySpec {
-            column: Some(column),
-            expr: None,
-            expr_func_name: None,
-            expr_type: None,
+            column,
+            expr,
+            expr_func_name,
+            expr_type,
             opclass,
-            collation: None,
+            collation,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
             nulls_first: options.nulls_first,
         });
