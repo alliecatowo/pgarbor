@@ -87,7 +87,9 @@ fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> 
     match step {
         CastStep::Relabel => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), value)),
         CastStep::DomainCheck { .. } => Ok(value),
-        CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
+        // `int2 -> oid` and `reg*` is the `int4(int2)` function, its result then binary coercible.
+        CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx)
+            .map(|out| relabel_variant(base_type(ctx.env, plan.to.oid), out)),
         CastStep::ViaIo { from, to } => {
             let text = io::output(&ctx.io_ctx(), *from, &value)?;
             let out = io::input(&ctx.io_ctx(), *to, &text)?;
