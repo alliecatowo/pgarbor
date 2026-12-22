@@ -323,7 +323,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Unknown => return Err(unknown_err(eq)),
         Kind::Extension(order) => {
             return match (a, b) {
-                (Datum::Text(x), Datum::Text(y)) => order.compare(x, y),
+                (Datum::Text(x), Datum::Text(y)) => order.compare(env.database_text().ctype, x, y),
                 _ => Err(PgError::internal("value of an extension type is not text")),
             };
         }
@@ -700,7 +700,7 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             let Datum::Text(value) = d else {
                 return Err(PgError::internal("value of an extension type is not text"));
             };
-            state.write(&order.key(value)?);
+            state.write(&order.key(env.database_text().ctype, value)?);
             return Ok(());
         }
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
