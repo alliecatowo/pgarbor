@@ -316,6 +316,13 @@ impl<'a> CatalogTxn<'a> {
             };
             merged.extend(found);
         }
+        if let Some(t) = snap.triggers_of(child).find(|t| t.row && (t.old_table.is_some() || t.new_table.is_some())) {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("trigger \"{}\" prevents table \"{}\" from becoming a partition", t.name, crel.name),
+            )
+            .with_detail("ROW triggers with transition tables are not supported on partitions."));
+        }
         self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
         let text = of.bound.to_sql(&partition::key_types(&prel));
         self.update_relation(child, |r| {
