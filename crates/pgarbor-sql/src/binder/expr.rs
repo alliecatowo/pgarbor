@@ -64,7 +64,11 @@ use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
-pub fn bind_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_expr(b: &mut Binder, mut e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+    // Redundant parentheses are not nesting: they do not count against the depth limit.
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
     b.enter()?;
     let result = dispatch(b, e, ec);
     b.leave();

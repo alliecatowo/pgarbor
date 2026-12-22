@@ -307,11 +307,11 @@ impl TsQuery {
 
     /// Parse `tsquery` input. An empty result is valid; the caller reports PostgreSQL's notice.
     pub fn parse(input: &str) -> Result<TsQuery> {
-        let mut parser = Parser { input, at: 0, nodes: 0, depth: 0 };
+        let mut parser = Parser { input, at: 0, nodes: 0 };
         if input.chars().all(super::is_space) {
             return Ok(TsQuery::default());
         }
-        let root = parser.expression(0)?;
+        let root = parser.expression()?;
         parser.skip_space();
         if parser.at < input.len() {
             return Err(syntax_error("tsquery", input));
@@ -405,7 +405,14 @@ struct Parser<'a> {
     input: &'a str,
     at: usize,
     nodes: usize,
-    depth: usize,
+}
+
+/// What an operand or operator is still waiting for.
+#[derive(PartialEq)]
+enum Pending {
+    Not,
+    Paren,
+    Binary(Op),
 }
 
 impl Parser<'_> {
@@ -441,9 +448,8 @@ impl Parser<'_> {
     }
 
     /// The binary operator at the cursor, if any, with the cursor moved past it.
-    fn operator(&mut self, min: u8) -> Result<Option<Op>> {
+    fn operator(&mut self) -> Result<Option<Op>> {
         self.skip_space();
-        let start = self.at;
         let op = match self.peek() {
             Some('&') => {
                 self.bump();
@@ -481,59 +487,77 @@ impl Parser<'_> {
             }
             _ => return Ok(None),
         };
-        if op.priority() < min {
-            self.at = start;
-            return Ok(None);
-        }
         Ok(Some(op))
     }
 
-    fn expression(&mut self, min: u8) -> Result<Node> {
-        let mut left = self.operand()?;
-        while let Some(op) = self.operator(min)? {
-            self.count()?;
-            let right = self.expression(op.priority() + 1)?;
-            left = match op {
-                Op::Or => Node::or(left, right),
-                Op::Phrase(d) => Node::phrase(left, right, d),
-                _ => Node::and(left, right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn operand(&mut self) -> Result<Node> {
-        self.skip_space();
-        self.count()?;
-        self.depth += 1;
-        if self.depth > MAX_NODES / 4 {
-            return Err(too_long("tsquery is nested too deeply".into()));
-        }
-        let node = match self.peek() {
-            None => {
-                return Err(PgError::new(
-                    SqlState::SYNTAX_ERROR,
-                    format!("no operand in tsquery: \"{}\"", self.input),
-                ))
+    /// An explicit stack rather than recursion: parentheses may nest far deeper than the call
+    /// stack allows.
+    fn expression(&mut self) -> Result<Node> {
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut operands: Vec<Node> = Vec::new();
+        loop {
+            self.skip_space();
+            match self.peek() {
+                None => {
+                    return Err(PgError::new(
+                        SqlState::SYNTAX_ERROR,
+                        format!("no operand in tsquery: \"{}\"", self.input),
+                    ))
+                }
+                Some('!') => {
+                    self.count()?;
+                    self.bump();
+                    pending.push(Pending::Not);
+                    continue;
+                }
+                Some('(') => {
+                    self.bump();
+                    pending.push(Pending::Paren);
+                    continue;
+                }
+                Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
+                Some(_) => {
+                    self.count()?;
+                    operands.push(Node::Val(self.value()?));
+                }
             }
-            Some('!') => {
-                self.bump();
-                Node::negate(self.operand()?)
-            }
-            Some('(') => {
-                self.bump();
-                let inner = self.expression(0)?;
+            // An operand is complete: apply what was waiting for it, up to the next operator.
+            loop {
+                while pending.last() == Some(&Pending::Not) {
+                    pending.pop();
+                    let a = operands.pop().ok_or_else(|| self.fail())?;
+                    operands.push(Node::negate(a));
+                }
+                let next = self.operator()?;
+                let min = next.map_or(0, Op::priority);
+                while let Some(&Pending::Binary(op)) = pending.last() {
+                    if op.priority() < min {
+                        break;
+                    }
+                    pending.pop();
+                    let (Some(right), Some(left)) = (operands.pop(), operands.pop()) else {
+                        return Err(self.fail());
+                    };
+                    operands.push(match op {
+                        Op::Or => Node::or(left, right),
+                        Op::Phrase(d) => Node::phrase(left, right, d),
+                        _ => Node::and(left, right),
+                    });
+                }
+                if let Some(op) = next {
+                    self.count()?;
+                    pending.push(Pending::Binary(op));
+                    break;
+                }
+                if pending.pop().is_none() {
+                    return operands.pop().ok_or_else(|| self.fail());
+                }
                 self.skip_space();
                 if !self.eat(')') {
                     return Err(self.fail());
                 }
-                inner
             }
-            Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
-            Some(_) => Node::Val(self.value()?),
-        };
-        self.depth -= 1;
-        Ok(node)
+        }
     }
 
     fn value(&mut self) -> Result<Operand> {
@@ -581,5 +605,18 @@ impl Parser<'_> {
             }
         }
         Ok(operand)
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::TsQuery;
+
+    #[test]
+    fn deep_parentheses_and_right_nesting_parse() {
+        let parens = format!("{}a{}", "(".repeat(2000), ")".repeat(2000));
+        assert_eq!(TsQuery::parse(&parens).map(|q| q.numnode()).ok(), Some(1));
+        let nested = format!("{}c{}", "a&(b|(".repeat(900), "))".repeat(900));
+        assert_eq!(TsQuery::parse(&nested).map(|q| q.numnode()).ok(), Some(3601));
     }
 }

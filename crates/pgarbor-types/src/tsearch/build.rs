@@ -371,7 +371,8 @@ fn web_tokens(input: &str) -> Vec<WebToken> {
 /// `websearch_to_tsquery`.
 pub fn web_query(morph: &mut Morph, input: &str) -> TsResult<Option<Draft>> {
     let tokens = web_tokens(input);
-    if tokens.len() > MAX_NODES / 2 {
+    // Operators are tokens too; the finished query's node count is checked again.
+    if tokens.len() > MAX_NODES * 2 {
         return Err(too_long("tsquery is too large".into()));
     }
     let mut ors: Option<Draft> = None;
