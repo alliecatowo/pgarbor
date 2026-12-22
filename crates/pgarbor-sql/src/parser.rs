@@ -6154,18 +6154,29 @@ fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgErr
 /// before it (see [`mark_cte_search_cycle`]; folded back by `binder::cte_search`).
 pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
 
+/// Remove the `SEARCH` / `CYCLE` marker separators `\x1e` and `\x1f` from a field, reversibly.
+fn escape_marker_field(field: &str) -> String {
+    field.replace('\x1b', "\x1b0").replace('\x1e', "\x1b1").replace('\x1f', "\x1b2")
+}
+
+/// The inverse of [`escape_marker_field`].
+pub(crate) fn unescape_marker_field(field: &str) -> String {
+    field.replace("\x1b1", "\x1e").replace("\x1b2", "\x1f").replace("\x1b0", "\x1b")
+}
+
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
 /// [TO v DEFAULT d] USING path` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, so
 /// the clauses become an extra item `, "name" AS (SELECT 1)`, the name holding their parts: separated by `\x1f`, a
 /// `search` record is (`S`, position, `B`|`D`, column, columns..) and a `cycle` record is (`C`, position,
-/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Anything else is left for
-/// the parser to reject.
+/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Names and texts are escaped
+/// ([`escape_marker_field`]), since quoted names and literals may hold either separator. Anything else is left
+/// for the parser to reject.
 fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let is = |k: usize, w: &str| word(k).as_deref() == Some(w);
-    let name = |k: usize| tok(k).and_then(ident_text);
+    let name = |k: usize| tok(k).and_then(ident_text).map(|n| escape_marker_field(&n));
     let pos = |k: usize| sig.get(k).and_then(|&i| src.char_pos(toks[i].span.start)).unwrap_or(0);
     // `a, b, c SET`: the names and the index of `SET`.
     let names_then_set = |mut k: usize| -> Option<(Vec<String>, usize)> {
@@ -6179,7 +6190,10 @@ fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<Token
             }
         }
     };
-    let text = |from: usize, to: usize| -> String { sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect() };
+    let text = |from: usize, to: usize| -> String {
+        let written: String = sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect();
+        escape_marker_field(&written)
+    };
     let search = |k: usize| -> Option<(String, usize)> {
         let order = match word(k + 1).as_deref() {
             Some("BREADTH") => "B",

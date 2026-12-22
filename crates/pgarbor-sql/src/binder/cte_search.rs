@@ -12,7 +12,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use super::context::Binder;
-use crate::parser::CTE_SEARCH_CYCLE_MARKER;
+use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER};
 
 struct Search {
     position: u32,
@@ -113,23 +113,23 @@ impl Clauses {
         let mut out = Clauses { search: None, cycle: None };
         for record in marked.split('\x1e').filter(|r| !r.is_empty()) {
             let fields: Vec<&str> = record.split('\x1f').collect();
-            let owned = |from: usize| fields.iter().skip(from).map(|s| s.to_string()).collect::<Vec<_>>();
+            let owned = |from: usize| fields.iter().skip(from).map(|s| unescape_marker_field(s)).collect::<Vec<_>>();
             match fields.as_slice() {
                 ["S", position, order, sequence, ..] => {
                     out.search = Some(Search {
                         position: position.parse().map_err(|_| malformed())?,
                         breadth: *order == "B",
-                        sequence: sequence.to_string(),
+                        sequence: unescape_marker_field(sequence),
                         columns: owned(4),
                     });
                 }
                 ["C", position, mark, path, to, default, ..] => {
                     out.cycle = Some(Cycle {
                         position: position.parse().map_err(|_| malformed())?,
-                        mark: mark.to_string(),
-                        path: path.to_string(),
-                        to: to.to_string(),
-                        default: default.to_string(),
+                        mark: unescape_marker_field(mark),
+                        path: unescape_marker_field(path),
+                        to: unescape_marker_field(to),
+                        default: unescape_marker_field(default),
                         columns: owned(6),
                     });
                 }
