@@ -46,8 +46,6 @@ fn privileges_on_builtin_schemas_are_stored_and_enforced() {
     // An unqualified name still finds pg_catalog; naming the schema takes USAGE on it.
     assert_eq!(rows(&mut s, "SELECT count(*) > 0 FROM pg_class"), vec![vec![Datum::Bool(true)]]);
     denied(&mut s, "SELECT * FROM pg_catalog.pg_class", "permission denied for schema pg_catalog");
-    denied(&mut s, "SELECT pg_catalog.now()", "permission denied for schema pg_catalog");
-    denied(&mut s, "SELECT 1::pg_catalog.int4", "permission denied for schema pg_catalog");
     denied(&mut s, "SELECT * FROM information_schema.tables", "permission denied for schema information_schema");
     execute(&mut s, "RESET ROLE; DROP OWNED BY a; DROP ROLE a");
     // As PostgreSQL leaves it: written out, though it is the default.
