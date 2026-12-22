@@ -201,7 +201,7 @@ impl ModifyTableOp {
                 events
             }
             ModifyOp::Update => {
-                let updated = self.update.as_ref().map(dml_update::trigger_columns).transpose()?.unwrap_or_default();
+                let updated = self.update.as_ref().map(|u| dml_update::trigger_columns(ex.cx, oid, u)).unwrap_or_default();
                 vec![(TriggerEvent::Update, updated)]
             }
             ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
@@ -217,7 +217,7 @@ impl ModifyTableOp {
                         MergePlanActionKind::Delete => has_delete = true,
                         MergePlanActionKind::Update(u) => {
                             has_update = true;
-                            for attnum in dml_update::trigger_columns(u)? {
+                            for attnum in dml_update::trigger_columns(ex.cx, oid, u) {
                                 if !updated.contains(&attnum) {
                                     updated.push(attnum);
                                 }
