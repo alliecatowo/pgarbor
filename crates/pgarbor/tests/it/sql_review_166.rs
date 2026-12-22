@@ -1057,3 +1057,34 @@ fn only_folding_an_inlined_sql_body_fails_during_inlining() {
         assert_eq!(e.context.is_some_and(|c| c.contains("during inlining")), inlining, "{call}");
     }
 }
+
+#[test]
+fn xmlexists_and_xmltable_operands_are_c_expr() {
+    let (_db,mut s)=setup();
+    // The oracle reports each at the first token that cannot continue a `c_expr`.
+    for (sql, near) in [
+        ("SELECT xmlexists('/' || 'r' PASSING ('<r/>'::xml))", "||"),
+        ("SELECT xmlexists('/r'::text PASSING xml '<r/>')", "::"),
+        ("SELECT xmlexists('/r' COLLATE \"C\" PASSING xml '<r/>')", "COLLATE"),
+        ("SELECT xmlexists(-1 PASSING xml '<r/>')", "-"),
+        ("SELECT xmlexists('/r' PASSING '<r/>'::xml)", "::"),
+        ("SELECT xmlexists('/r' PASSING BY REF '<r/>' || '' BY REF)", "||"),
+        ("SELECT * FROM xmltable('/' || 'r' PASSING xml '<r/>' COLUMNS a text)", "||"),
+        ("SELECT * FROM xmltable('/r' PASSING '<r/>'::xml COLUMNS a text)", "::"),
+    ] {
+        let error=s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(),"42601","{sql}");
+        assert_eq!(error.message,format!("syntax error at or near \"{near}\""),"{sql}");
+    }
+    execute(&mut s,"CREATE TABLE d(at text, between xml)");
+    execute(&mut s,"INSERT INTO d VALUES ('/r', '<r/>')");
+    for sql in [
+        "SELECT xmlexists(('/' || 'r') PASSING ('<r/>'::xml))",
+        "SELECT xmlexists(at PASSING between) FROM d",
+        "SELECT xmlexists(d.at PASSING BY REF d.between BY REF) FROM d",
+        "SELECT xmlexists(CASE WHEN 1 = 1 THEN '/r' END PASSING xmlparse(DOCUMENT '<r/>'))",
+        "SELECT xmlexists(cast('/r' AS text) PASSING xml '<r/>')",
+    ] {
+        assert_eq!(rows(&mut s,sql),vec![vec![Datum::Bool(true)]],"{sql}");
+    }
+}

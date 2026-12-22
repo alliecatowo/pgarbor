@@ -451,6 +451,54 @@ impl Rewriter<'_> {
         self.expand(toks, depth + 1)
     }
 
+    /// An operand gram.y reads as `c_expr`: no operator may stand outside its own parentheses,
+    /// brackets or `CASE`.
+    fn operand(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> Result<Vec<TokenWithSpan>> {
+        let mut nesting = 0usize;
+        let mut after_dot = false;
+        for (i, t) in toks.iter().enumerate() {
+            let keyword = word(t);
+            let operator = match &t.token {
+                Token::LParen | Token::LBracket => {
+                    nesting += 1;
+                    false
+                }
+                Token::RParen | Token::RBracket => {
+                    nesting = nesting.saturating_sub(1);
+                    false
+                }
+                // A keyword after a dot is a field name.
+                Token::Word(_) if after_dot => false,
+                Token::Word(_) => match keyword.as_deref() {
+                    Some("CASE") => {
+                        nesting += 1;
+                        false
+                    }
+                    Some("END") => {
+                        nesting = nesting.saturating_sub(1);
+                        false
+                    }
+                    Some("NOT") => true,
+                    // Past the start these continue an expression; at the start they name it.
+                    Some(
+                        "AND" | "OR" | "IS" | "ISNULL" | "NOTNULL" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" | "BETWEEN"
+                        | "OVERLAPS" | "COLLATE" | "AT" | "OPERATOR",
+                    ) => i > 0,
+                    _ => false,
+                },
+                Token::Period | Token::Number(..) => false,
+                Token::Mul if after_dot => false,
+                // Every other constant and parameter starts with a letter, a quote or `$`.
+                other => !other.to_string().starts_with(|c: char| c.is_alphanumeric() || c == '\'' || c == '$'),
+            };
+            if operator && nesting == 0 {
+                return Err(self.syntax(t));
+            }
+            after_dot = t.token == Token::Period;
+        }
+        self.expr(toks, close, depth)
+    }
+
     /// Does this prefix form one complete expression, ending before the next XMLTABLE option?
     fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> bool {
         use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
@@ -602,7 +650,7 @@ impl Rewriter<'_> {
         }
         call.spec.push(names.len().to_string());
         call.spec.append(&mut names);
-        call.args.push(self.expr(row, close, depth)?);
+        call.args.push(self.operand(row, close, depth)?);
         let rest = &body[passing + 1..];
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
@@ -619,7 +667,7 @@ impl Rewriter<'_> {
         }
         let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(strip(prefix, &mechanism), close, depth);
         let columns = Self::clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
-        call.args.push(self.expr(strip(&rest[..columns], &mechanism), close, depth)?);
+        call.args.push(self.operand(strip(&rest[..columns], &mechanism), close, depth)?);
         for column in split_commas(&rest[columns + 1..]) {
             self.table_column(column, close, depth, call)?;
         }
@@ -732,9 +780,9 @@ impl Rewriter<'_> {
         out.push(synth(Token::Period, head));
         out.push(quoted("xmlexists", head));
         out.push(synth(Token::LParen, head));
-        out.extend(self.expr(&body[..passing], close, depth)?);
+        out.extend(self.operand(&body[..passing], close, depth)?);
         out.push(synth(Token::Comma, head));
-        out.extend(self.expr(document, close, depth)?);
+        out.extend(self.operand(document, close, depth)?);
         out.push(synth(Token::RParen, close));
         Ok(())
     }
