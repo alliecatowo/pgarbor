@@ -1253,6 +1253,15 @@ fn cmd_alter_column(
                     return cmd_alter_identity(&col, &calls, out);
                 }
             }
+            if let Some((marker, args)) = marker_call(value) {
+                let reset = marker == crate::parser::RESET_COLUMN_OPTIONS_MARKER;
+                if reset || marker == crate::parser::SET_COLUMN_OPTIONS_MARKER {
+                    let items = args.iter().map(|a| option_value_text(a)).collect::<Result<Vec<_>>>()?;
+                    let attr = if reset { ColumnAttribute::ResetOptions(items) } else { ColumnAttribute::Options(items) };
+                    out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr });
+                    return Ok(());
+                }
+            }
             if let Some((marker, arg)) = expression_marker(value) {
                 return cmd_alter_expression(b, ev, idx, &col, marker, arg, out);
             }
@@ -1589,6 +1598,13 @@ fn bind_op(
             }
             let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
             out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(crate::parser::CLUSTER_MARKER) => {
+            let mut written = name.value[crate::parser::CLUSTER_MARKER.len()..].chars();
+            let quoted = written.next();
+            let index = quoted.map(|q| Ident { value: written.as_str().to_string(), quote_style: (q == 'q').then_some('"'), span: name.span });
+            out.push(cluster_command(b, ev.oid, &ev.rel_name, index.as_ref())?);
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } => {
@@ -2258,6 +2274,30 @@ pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::Catal
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
 }
 
+/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`.
+fn cluster_command(b: &mut Binder, rel: Oid, rel_name: &str, index: Option<&Ident>) -> Result<AlterTableCmd> {
+    let target = match index {
+        None => None,
+        Some(id) => {
+            let idx_name = b.ident(id);
+            let found = b.env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
+            match found {
+                Some(i) => {
+                    check_index_is_clusterable(b.env.snapshot(), i)?;
+                    Some(i)
+                }
+                None => {
+                    return Err(PgError::new(
+                        SqlState::UNDEFINED_OBJECT,
+                        format!("index \"{idx_name}\" for table \"{}\" does not exist", rel_name),
+                    ))
+                }
+            }
+        }
+    };
+    Ok(AlterTableCmd::ClusterOn { index: target })
+}
+
 /// `ExtraStatement::AlterTableCluster`: `ALTER TABLE [IF EXISTS] t CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
 /// The index is looked up in the table's namespace and must index this table (tablecmds.c
 /// `ATExecClusterOn`: 42704 `index "i" for table "t" does not exist`).
@@ -2279,29 +2319,11 @@ pub fn bind_alter_table_cluster(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
-    let target = match index {
-        None => None,
-        Some(id) => {
-            let idx_name = b.ident(id);
-            let found = b.env.snapshot().indexes_of(oid).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
-            match found {
-                Some(i) => {
-                    check_index_is_clusterable(b.env.snapshot(), i)?;
-                    Some(i)
-                }
-                None => {
-                    return Err(PgError::new(
-                        SqlState::UNDEFINED_OBJECT,
-                        format!("index \"{idx_name}\" for table \"{}\" does not exist", qn.name),
-                    ))
-                }
-            }
-        }
-    };
+    let command = cluster_command(b, oid, &qn.name, index)?;
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
         relation: oid,
         keyword: AlterRelKeyword::Table,
-        commands: vec![AlterTableCmd::ClusterOn { index: target }],
+        commands: vec![command],
         only: false,
     })))
 }

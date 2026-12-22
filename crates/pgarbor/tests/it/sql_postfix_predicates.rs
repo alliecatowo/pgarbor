@@ -1,4 +1,4 @@
-use crate::support::{rows, session};
+use crate::support::{execute, rows, session};
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 
@@ -26,4 +26,19 @@ fn common_subexpressions_are_from_items() {
         rows(&mut s, "SELECT int4, substring, btrim, x FROM cast(1 AS int), substring('abc' FROM 2), trim(' a '), coalesce(2) AS x"),
         vec![vec![Datum::Int4(1), t("bc"), t("a"), Datum::Int4(2)]]
     );
+}
+
+#[test]
+fn column_options_and_cluster_in_alter_table_lists() {
+    let (_db, mut s) = setup();
+    for sql in [
+        "CREATE TABLE t(a int)",
+        "CREATE INDEX i ON t(a)",
+        "ALTER TABLE t ALTER COLUMN a SET (n_distinct = 1)",
+        "ALTER TABLE t ALTER a RESET (n_distinct)",
+        "ALTER TABLE t CLUSTER ON i, ADD COLUMN b int",
+        "ALTER TABLE t ADD COLUMN c int, SET WITHOUT CLUSTER",
+    ] {
+        execute(&mut s, sql);
+    }
 }
