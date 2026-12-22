@@ -288,3 +288,15 @@ fn call_rejects_a_variadic_argument_after_a_named_one() {
         assert_eq!(e.position, Some(sql.find("ARRAY").expect("array") as u32 + 1), "{sql}");
     }
 }
+
+#[test]
+fn xmltable_operands_may_be_columns_named_like_its_clause_keywords() {
+    let (_db, mut s) = setup();
+    for sql in [
+        "XMLTABLE(d.passing PASSING BY VALUE d.columns BY REF COLUMNS columns int PATH '.')",
+        "XMLTABLE(passing PASSING columns COLUMNS x int PATH '.')",
+    ] {
+        let got = rows(&mut s, &format!("SELECT x.* FROM (SELECT '/r'::text AS passing, '<r>1</r>'::xml AS columns) d, {sql} x"));
+        assert_eq!(got, vec![vec![Datum::Int4(1)]], "{sql}");
+    }
+}

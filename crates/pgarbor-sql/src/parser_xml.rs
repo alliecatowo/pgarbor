@@ -432,10 +432,16 @@ impl Rewriter<'_> {
     /// namespaces and their names, then per column its name and option letters; the arguments are the
     /// namespace URIs, the row path, the document and per column a typed NULL, path and default.
     fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
-        let at = |name: &str, toks: &[TokenWithSpan]| {
-            top_level(toks, |t| word(t).as_deref() == Some(name)).first().copied()
+        // A column may be spelled like the clause keyword (`d.columns`), so the keyword is the first
+        // such word that follows a complete expression.
+        let clause = |name: &str, toks: &[TokenWithSpan], operand: &dyn Fn(&[TokenWithSpan]) -> bool| {
+            let found = top_level(toks, |t| word(t).as_deref() == Some(name));
+            found.iter().copied().find(|&k| operand(&toks[..k])).or_else(|| found.first().copied())
         };
-        let passing = at("PASSING", body).ok_or_else(|| self.syntax(close))?;
+        let row_ends = |prefix: &[TokenWithSpan]| {
+            split_commas(prefix).last().is_some_and(|row| self.complete_expr(row, close, depth))
+        };
+        let passing = clause("PASSING", body, &row_ends).ok_or_else(|| self.syntax(close))?;
         let head = split_commas(&body[..passing]);
         let (namespaces, row) = match head.as_slice() {
             [row] => (None, *row),
@@ -469,19 +475,23 @@ impl Rewriter<'_> {
         call.spec.append(&mut names);
         call.args.push(self.expr(row, close, depth)?);
         let rest = &body[passing + 1..];
-        let columns = at("COLUMNS", rest).ok_or_else(|| self.syntax(close))?;
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
                 && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
         };
-        let mut document = &rest[..columns];
-        if document.len() > 2 && mechanism(&document[..2]) {
-            document = &document[2..];
-        }
-        if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
-            document = &document[..document.len() - 2];
-        }
-        call.args.push(self.expr(document, close, depth)?);
+        let strip = |mut document: &[TokenWithSpan]| {
+            if document.len() > 2 && mechanism(&document[..2]) {
+                document = &document[2..];
+            }
+            if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
+                document = &document[..document.len() - 2];
+            }
+            document.to_vec()
+        };
+        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(&strip(prefix), close, depth);
+        let columns = clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
+        let document = strip(&rest[..columns]);
+        call.args.push(self.expr(&document, close, depth)?);
         for column in split_commas(&rest[columns + 1..]) {
             self.table_column(column, close, depth, call)?;
         }
