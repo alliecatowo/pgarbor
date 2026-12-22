@@ -127,6 +127,15 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
+            if b.ctx.transform_null_equals && matches!(op, BinaryOperator::Eq) {
+                // Parentheses are transparent to the grammar, so `(NULL)` counts as a literal too.
+                if is_null_literal(left) {
+                    return expr_ops::bind_is_test(b, right, "null", false, ec);
+                }
+                if is_null_literal(right) {
+                    return expr_ops::bind_is_test(b, left, "null", false, ec);
+                }
+            }
             let op_pos = binary_op_pos(b.src, left);
             check_nonassoc_comparison(b, left, op, op_pos)?;
             expr_ops::bind_binary_op(b, left, op, right, op_pos, ec)
@@ -415,6 +424,15 @@ fn skip_blank(text: &str, mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// A bare `NULL` literal, looking through parentheses.
+fn is_null_literal(e: &Expr) -> bool {
+    let mut inner = e;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    matches!(inner, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null))
 }
 
 /// Comparison operators are `%nonassoc` in the grammar, so an unparenthesized comparison may not
@@ -725,6 +743,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(sql);
         let expr = parse(sql);
@@ -855,6 +874,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let statement = crate::parser::parse_one("select a.b.c").expect("parses");
         let err = crate::binder::dispatch::bind_statement(&statement, &ctx).err().expect("rejected");

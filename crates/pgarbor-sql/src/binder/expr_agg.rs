@@ -776,6 +776,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         Ok(crate::bind(&crate::parse_one(sql)?, &ctx)?.statement)
     }

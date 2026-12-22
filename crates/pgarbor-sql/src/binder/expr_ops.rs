@@ -1245,6 +1245,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for (sql, message) in [
             ("SELECT 33 * ANY ('{1,2,3}')", "op ANY/ALL (array) requires operator to yield boolean"),
@@ -1272,6 +1273,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for sql in [
             "SELECT 'a_c'::bytea LIKE 'a$__'::bytea ESCAPE '$'::bytea",

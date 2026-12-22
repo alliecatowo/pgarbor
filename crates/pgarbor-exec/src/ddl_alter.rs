@@ -322,6 +322,7 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.statement_ts,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&bctx, &src);

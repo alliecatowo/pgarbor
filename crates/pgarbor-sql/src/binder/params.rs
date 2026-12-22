@@ -221,6 +221,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: declared,
+            transform_null_equals: false,
         }
     }
 

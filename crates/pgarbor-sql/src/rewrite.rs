@@ -485,6 +485,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         io_config: IoConfig::default(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(&new_sql);
     let mut b = Binder::new(&ctx, &src);
@@ -923,6 +924,7 @@ fn bind_view_with(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, nam
         io_config: IoConfig::default(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
