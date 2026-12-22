@@ -6,7 +6,8 @@
 //! called`. Scans merge with `overlay::merge_scan`.
 //!
 //! Writes (`put`/`delete`), in order:
-//! 1. `txn.check_not_failed()`; read-only → `error::read_only_transaction(self.command)`.
+//! 1. `txn.check_not_failed()`; read-only → `error::read_only_transaction(self.command)`, except for the
+//!    data of temporary relations (`Txn::set_temp_relations`).
 //! 2. Key lock: `txn.lock_key(key, ForNoKeyUpdate if self.no_key_update else ForUpdate, Block)`;
 //!    under RR/SERIALIZABLE a `Changed` outcome raises 40001 (update/delete wording per
 //!    `Txn::lock_key_for_write`); under RC the write proceeds (callers that need EvalPlanQual call
@@ -136,7 +137,9 @@ impl<'t> TxnKv<'t> {
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
     fn prepare_write(&mut self, key: &[u8], lock: bool, overwrite: bool) -> Result<()> {
         self.txn.check_not_failed()?;
-        if self.txn.read_only {
+        // A relation's data keys start with its oid; catalog and other shared spaces never match.
+        let temp_data = key.first_chunk().is_some_and(|oid| self.txn.is_temp_relation(u32::from_be_bytes(*oid)));
+        if self.txn.read_only && !temp_data {
             return Err(error::read_only_transaction(self.command));
         }
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
