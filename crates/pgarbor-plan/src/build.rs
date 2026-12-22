@@ -32,8 +32,9 @@
 //!    `has_srf` from `sel.has_target_srfs`.
 //! 7. **DISTINCT / ORDER BY / LIMIT / locking**: `sort_limit::build_sort_limit_distinct` appends
 //!    `Distinct`/`Sort`/`Limit` and a final projection dropping junk entries (`n_visible`), `LockRows`
-//!    for `q.locking` (applied above step 3, see `wrap_lock_rows`; LIMIT without ORDER BY then locks
-//!    only the rows pulled, but ORDER BY + LIMIT locks every filtered row before sorting).
+//!    for `q.locking` (applied above step 3, see `wrap_lock_rows`). With locking and ORDER BY, a
+//!    `Sort` sits below `LockRows` and `Limit` pulls from the lock, as in PostgreSQL, so SKIP LOCKED
+//!    skips held rows before LIMIT counts them.
 //! `QueryBody::Values` -> a `Values` scan wrapped by sort/limit; `QueryBody::SetOp` ->
 //! `setop::build_setop` then sort/limit. CTEs of the query are registered first with
 //! `cte::register_ctes` (they must be available to every reference, including from sub-queries).
@@ -107,8 +108,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
     }
+    // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
+    if sort_limit::sorted_below_lock(Some(sel), q) {
+        plan = sort_below_lock(st, plan, sel, q)?;
+    }
     plan = wrap_lock_rows(plan, sel, q)?;
     let grouped = sel.has_aggs || sel.having.is_some() || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
     if grouped || !sel.windows.is_empty() {
@@ -614,6 +619,16 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
 /// One `LogicalLockRows` per locking clause (PG `create_lockrows_path`), each locking the tables the
 /// clause names (`of` empty = every base table of the block). Only base tables carry a row identity;
 /// a subquery or function in a locking clause is not supported yet.
+/// Sort the FROM/WHERE rows by the ORDER BY target expressions, below LockRows.
+fn sort_below_lock(st: &mut PlannerState, plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let mut targets: Vec<BoundExpr> = Vec::with_capacity(sel.target_list.len());
+    for target in &sel.target_list {
+        targets.push(simplify::simplify_expr(st, target.expr.clone())?);
+    }
+    let keys = sort_limit::sort_key_specs(&q.order_by, &targets)?;
+    Ok(sort_limit::wrap_sort(plan, keys))
+}
+
 fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     for clause in &q.locking {
         let mut tables: Vec<(Oid, u32)> = Vec::new();
