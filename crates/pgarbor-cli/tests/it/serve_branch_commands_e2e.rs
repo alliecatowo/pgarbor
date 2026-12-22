@@ -116,3 +116,25 @@ fn apply_runs_inside_the_serving_process() {
     // The rows are on the parent now, so they count as changed on both sides.
     code(&c.run(&["branch", "apply", "feature", "--db", &db]), 7);
 }
+
+#[test]
+fn a_served_file_reports_the_same_next_steps() {
+    let c = Cli::new();
+    c.init();
+    let db = path(&c.db).to_owned();
+    let _server = Serve::start(&c);
+    let failed = |args: &[&str]| {
+        let out = c.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let value: serde_json::Value = serde_json::from_str(stderr.trim()).expect("JSON error");
+        (out.status.code(), value["error"].clone())
+    };
+
+    let (exit, error) = failed(&["--json", "branch", "exec", "mian", "--db", &db, "--", "true"]);
+    assert_eq!((exit, &error["hint"]), (Some(5), &serde_json::json!("did you mean \"main\"?")), "{error}");
+    assert_eq!(error["sqlstate"], "42704");
+
+    let (exit, error) = failed(&["--json", "branch", "diff", "main", "--db", &db]);
+    assert_eq!(exit, Some(4), "{error}");
+    assert_eq!(error["hint"], "stop the process that has the file open, then run this command again");
+}

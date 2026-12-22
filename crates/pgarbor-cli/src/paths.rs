@@ -151,7 +151,7 @@ pub fn bind_listener_branch(db: &Database, target: &Target) -> CliResult<BoundBr
 /// The active branch called `name`.
 pub(crate) fn find_active(branches: &[BranchInfo], name: &str) -> CliResult<BoundBranch> {
     let found = branches.iter().find(|b| b.name == name)
-        .ok_or_else(|| CliError::not_found(format!("branch \"{name}\" does not exist")))?;
+        .ok_or_else(|| CliError::from(pgarbor_branches::error::branch_not_found(name)))?;
     let id = BranchId::parse(&found.id).ok_or_else(|| CliError::internal(format!("branch \"{name}\" has a malformed id")))?;
     Ok(BoundBranch { id, name: found.name.clone() })
 }
@@ -174,7 +174,11 @@ pub(crate) fn check_handle_database(handle_uuid: &str, db_uuid: &str) -> CliResu
 pub(crate) fn select_branch(branches: &[BranchInfo], name: Option<&str>, handle: Option<(&str, &str)>) -> CliResult<String> {
     if let Some((id, hint)) = handle {
         let current = branches.iter().find(|b| b.id == id)
-            .ok_or_else(|| CliError::not_found(format!("branch \"{hint}\" no longer exists")))?;
+            .ok_or_else(|| {
+                CliError::not_found(format!("branch \"{hint}\" no longer exists")).with_hint(format!(
+                    "restore it with: pgarbor branch restore {id}, or link the handle to another branch with: pgarbor branch link"
+                ))
+            })?;
         return Ok(name.unwrap_or(&current.name).to_string());
     }
     if let Some(name) = name { return Ok(name.to_string()); }

@@ -56,7 +56,8 @@ pub struct Forwarded {
 }
 
 fn execute(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {
-    dispatch(ctx, db, path, op).map_err(|e| hints::explain_branch_error(e, db))
+    let restoring = matches!(op, BranchOp::Restore { .. });
+    dispatch(ctx, db, path, op).map_err(|e| hints::explain_branch_error(e, db, restoring))
 }
 
 fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {

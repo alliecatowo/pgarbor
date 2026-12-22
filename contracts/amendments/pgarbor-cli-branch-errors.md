@@ -24,6 +24,17 @@ about the way out.
 - A database served by another process keeps the existing messages from `open.rs`
   (exit 4, the `pgarbor serve` pid and branch, and the `branch exec` hint).
 
+## Extension (w3b-012)
+
+- Every `pgarbor branch` command adds the hints, including reset, compare, diff, apply,
+  release-fork, detach, export, link and exec (local and through a serving process).
+- Also hinted: a deleted branch of the asked name (restore command), `restore` suggestions from
+  deleted names, unknown and taken snapshot labels, and a branch other sessions are using.
+- Commands the serving process does not run for the client (reset, compare, diff, apply, ...) now
+  say to stop the process holding the file, not to use `branch exec`.
+- The control socket's `listen` failure reply carries `hint`, `detail` and `sqlstate` when present,
+  so `branch exec` against a served file reports the same facts, `--json` included.
+
 ## Tests
 
 - `crates/pgarbor-cli/tests/branch_error_hints.rs`: suggestion in text and JSON, the fallback

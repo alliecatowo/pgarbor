@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 
 use pgarbor::Database;
 use pgarbor_wire::{Server, ServerConfig};
+use crate::cmd::branch::hints::explain;
 use crate::cli::BranchExecArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -82,7 +83,7 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
     match open::open_database(&target.db_path, &open::OpenSpec::existing()) {
         Ok(db) => {
             cleanup.db = Some(db.clone());
-            let bound = paths::bind_listener_branch(&db, &target)?;
+            let bound = paths::bind_listener_branch(&db, &target).map_err(explain(&db))?;
             let config = ServerConfig::loopback(&bound.name).with_branch_id(bound.id);
             branch = bound.name;
             let server = Server::start(db.clone(), config).map_err(CliError::from)?;
