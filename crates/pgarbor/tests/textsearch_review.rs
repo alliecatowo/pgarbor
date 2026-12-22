@@ -142,3 +142,17 @@ fn ts_rewrite_output_order_and_matching_follow_postgresql() {
     check(&from("!x", "(1,'x','b'),(2,'!b','z')"), "!'b'");
     check(&from("a & b & c", "(1,'c',''),(2,'a & b','z')"), "'b' & 'a'");
 }
+
+#[test]
+fn headline_merges_or_matches_instead_of_expanding_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let many = "SELECT ts_headline('simple','x alpha y beta z',array_to_string(array_fill('(alpha | beta)'::text,ARRAY[13]),' & ')::tsquery)";
+    assert_eq!(rows(&mut s, many), vec![vec![Datum::text("<b>alpha</b> y <b>beta</b>")]]);
+    let doc = "'alpha one two three four five six beta c d e f g h i j k l m gamma','(alpha & beta) | gamma'";
+    let sql = format!("SELECT ts_headline('simple',{doc},'MaxWords=5,MinWords=2')");
+    assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text("j k l m <b>gamma</b>")]]);
+    let sql = format!("SELECT ts_headline('simple',{doc},'MaxFragments=3,MaxWords=5,MinWords=2')");
+    let expected = "<b>alpha</b> one two three four ... five six <b>beta</b> ... <b>gamma</b>";
+    assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(expected)]]);
+}

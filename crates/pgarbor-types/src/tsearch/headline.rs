@@ -210,20 +210,24 @@ impl Source for Span<'_, '_, '_> {
     }
 }
 
-/// Alternative sets of conjunctive match spans. Keep the AND terms in each OR branch together
-/// so a candidate cover for `(a & b) | c` can include both `a` and `b`.
-fn locations(root: &Node, source: &Span) -> TsResult<Vec<Vec<Rc<Matches>>>> {
+/// Room for the match lists of a query, counted in lists plus positions.
+const MAX_LOCATION_ENTRIES: usize = 1 << 22;
+
+/// The match lists a cover must each hit, as PostgreSQL's `TS_execute_locations` builds them:
+/// AND concatenates the lists of its sides, OR merges every pair of them, so that
+/// `(a & b) | c` becomes `(a | c) & (b | c)`. `None` when the node does not match.
+fn locations(root: &Node, source: &Span) -> TsResult<Option<Vec<Rc<Matches>>>> {
     // A chain of `&` or `|` is a deep tree, so this keeps its own stack instead of recursing.
     let mut work = vec![(root, false)];
-    let mut done: Vec<Vec<Vec<Rc<Matches>>>> = Vec::new();
+    let mut done: Vec<Option<Vec<Rc<Matches>>>> = Vec::new();
     while let Some((node, ready)) = work.pop() {
         let found = match node {
             Node::Val(_) | Node::Phrase(..) => {
                 let mut found = Matches::default();
                 if phrase(node, source, &mut found) != Tri::Yes {
-                    Vec::new()
+                    None
                 } else {
-                    vec![if found.negated { Vec::new() } else { vec![Rc::new(found)] }]
+                    Some(if found.negated { Vec::new() } else { vec![Rc::new(found)] })
                 }
             }
             Node::Not(a) if !ready => {
@@ -234,31 +238,60 @@ fn locations(root: &Node, source: &Span) -> TsResult<Vec<Vec<Rc<Matches>>>> {
                 work.extend([(node, true), (&**b, false), (&**a, false)]);
                 continue;
             }
-            Node::Not(_) => {
-                if done.pop().unwrap_or_default().is_empty() { vec![Vec::new()] } else { Vec::new() }
-            }
+            Node::Not(_) => done.pop().flatten().is_none().then(Vec::new),
             Node::And(..) => {
-                let right = done.pop().unwrap_or_default();
-                let left = done.pop().unwrap_or_default();
-                if left.len().saturating_mul(right.len()) > super::query::MAX_NODES {
-                    return Err(super::too_long("too many headline match alternatives".into()));
-                }
-                left.iter().flat_map(|l| right.iter().map(|r| {
-                    let mut terms = l.clone();
-                    terms.extend_from_slice(r);
-                    terms
-                })).collect()
+                let right = done.pop().flatten();
+                let left = done.pop().flatten();
+                left.zip(right).map(|(mut left, right)| {
+                    left.extend(right);
+                    left
+                })
             }
             Node::Or(..) => {
-                let right = done.pop().unwrap_or_default();
-                let mut left = done.pop().unwrap_or_default();
-                left.extend(right);
-                left
+                let right = done.pop().flatten();
+                let left = done.pop().flatten();
+                merge_alternatives(left, right)?
             }
         };
         done.push(found);
     }
-    Ok(done.pop().unwrap_or_default())
+    Ok(done.pop().flatten())
+}
+
+/// The match lists of an OR of the two sides.
+fn merge_alternatives(
+    left: Option<Vec<Rc<Matches>>>,
+    right: Option<Vec<Rc<Matches>>>,
+) -> TsResult<Option<Vec<Rc<Matches>>>> {
+    if left.is_none() && right.is_none() {
+        return Ok(None);
+    }
+    let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+    if left.is_empty() {
+        return Ok(Some(right));
+    }
+    if right.is_empty() {
+        return Ok(Some(left));
+    }
+    let entries = |side: &[Rc<Matches>]| side.iter().map(|m| m.positions.len()).sum::<usize>();
+    let size = left
+        .len()
+        .saturating_mul(right.len())
+        .saturating_add(left.len().saturating_mul(entries(&right)))
+        .saturating_add(right.len().saturating_mul(entries(&left)));
+    if size > MAX_LOCATION_ENTRIES {
+        return Err(super::too_long("too many headline match alternatives".into()));
+    }
+    let mut out = Vec::with_capacity(left.len() * right.len());
+    for l in &left {
+        for r in &right {
+            let mut positions = [l.positions.as_slice(), r.positions.as_slice()].concat();
+            positions.sort_unstable();
+            positions.dedup();
+            out.push(Rc::new(Matches { positions, width: l.width.max(r.width), negated: false }));
+        }
+    }
+    Ok(Some(out))
 }
 
 struct Headline<'w, 'a, 'q> {
@@ -295,16 +328,7 @@ impl Headline<'_, '_, '_> {
     }
 
     /// The next shortest word range matching the query, at or after lexeme position `next`.
-    fn cover(&self, alternatives: &[Vec<Rc<Matches>>], next: &mut i32) -> Option<(usize, usize)> {
-        let (range, after) = alternatives.iter().filter_map(|terms| {
-            let mut candidate = *next;
-            self.cover_branch(terms, &mut candidate).map(|range| (range, candidate))
-        }).min_by_key(|(range, _)| *range)?;
-        *next = after;
-        Some(range)
-    }
-
-    fn cover_branch(&self, terms: &[Rc<Matches>], next: &mut i32) -> Option<(usize, usize)> {
+    fn cover(&self, terms: &[Rc<Matches>], next: &mut i32) -> Option<(usize, usize)> {
         let mut from = *next;
         loop {
             let mut last = -1;
@@ -374,7 +398,7 @@ impl Headline<'_, '_, '_> {
         end
     }
 
-    fn select_one(&mut self, terms: &[Vec<Rc<Matches>>]) {
+    fn select_one(&mut self, terms: &[Rc<Matches>]) {
         let count = self.words.len();
         let (min_words, max_words) = (self.options.min_words, self.options.max_words);
         // (begin, end, interesting words, includes the whole cover)
@@ -442,7 +466,7 @@ impl Headline<'_, '_, '_> {
         self.mark(begin, end);
     }
 
-    fn select_fragments(&mut self, terms: &[Vec<Rc<Matches>>]) {
+    fn select_fragments(&mut self, terms: &[Rc<Matches>]) {
         let max_words = self.options.max_words;
         struct Fragment {
             start: usize,
@@ -589,7 +613,7 @@ pub fn headline(
     let empty = Node::Val(Operand { word: String::new(), weight: 0, prefix: false });
     let root = query.root.as_ref().unwrap_or(&empty);
     let terms = if query.root.is_some() && !options.highlight_all {
-        locations(root, &Span { words: &words, operands: &operands })?
+        locations(root, &Span { words: &words, operands: &operands })?.unwrap_or_default()
     } else {
         Vec::new()
     };
