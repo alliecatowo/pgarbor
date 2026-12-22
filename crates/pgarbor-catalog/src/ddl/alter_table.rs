@@ -115,7 +115,8 @@ use pgarbor_types::TypeId;
 pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::View => "views",
         RelKind::MatView => "materialized views",

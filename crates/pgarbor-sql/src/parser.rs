@@ -3161,7 +3161,7 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     ];
                     let operand_end = match prev {
                         Some(Token::Word(w)) => w.quote_style.is_some() || !STOP.contains(&w.value.to_ascii_uppercase().as_str()),
-                        Some(Token::RParen) | Some(Token::Number(..)) | Some(Token::SingleQuotedString(_)) => true,
+                        Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)) => true,
                         _ => false,
                     };
                     if operand_end {

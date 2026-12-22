@@ -143,6 +143,13 @@ pub fn figure_colname(b: &mut Binder, e: &Expr) -> Result<String> {
     Ok(truncate_ident(&name, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(name))
 }
 
+/// The name an index or exclusion-constraint key expression gives its column (PG
+/// `FigureIndexColname`): that of `figure_colname`, or `None` where it would be `?column?`.
+pub(super) fn figure_index_colname(b: &mut Binder, e: &Expr) -> Result<Option<String>> {
+    let name = figure_inner(b, e, None)?.1;
+    Ok(name.map(|n| truncate_ident(&n, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(n)))
+}
+
 /// Origin of a bound expression (module docs).
 pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
     // A VIRTUAL generated column that expands to a bare column is a relabel around it.

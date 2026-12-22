@@ -176,13 +176,10 @@ fn view_options(spec: &ViewSpec) -> Result<(Vec<String>, Option<String>)> {
 }
 
 /// Output columns of a view as stored: attnum = position + 1, collation = the explicit one or the
-/// type's default. Checks zero columns, the 1600 limit, duplicate names (42701) and pseudo-type
+/// type's default. A view may have no columns (of a table with none). Checks the 1600 limit, duplicate names (42701) and pseudo-type
 /// columns (42P16). System column names are allowed for views (PG `CheckAttributeNamesTypes`
 /// skips them for `RELKIND_VIEW`).
 fn view_columns(env: &CatalogEnv, columns: &[ColumnSpec]) -> Result<Vec<Column>> {
-    if columns.is_empty() {
-        return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, "view must have at least one column"));
-    }
     if columns.len() > MAX_COLUMNS {
         return Err(errors::too_many_columns());
     }
@@ -602,11 +599,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_and_duplicate_columns_are_rejected() -> Result<()> {
+    fn duplicate_columns_are_rejected() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let e = expect_err(testing::run(&mut kv, &env, |t| t.create_view(&view_spec("v", vec![], false)).map(|_| ())));
-        assert_eq!(e.sqlstate.code(), "42P16");
-        assert_eq!(e.message, "view must have at least one column");
         let dup = vec![int_col("a"), int_col("a")];
         let e = expect_err(testing::run(&mut kv, &env, |t| t.create_view(&view_spec("v", dup, false)).map(|_| ())));
         assert_eq!(e.sqlstate.code(), "42701");

@@ -12,7 +12,7 @@
 //!   (PG 10+); column names = the optional column list (`CREATE VIEW v(a,b)`: more names than columns
 //!   42601 `CREATE VIEW specifies more column names than columns`; FEWER names than columns is accepted and
 //!   the remaining columns keep their query names - oracle) else the query's output names;
-//!   duplicate output names: 42701 `column "x" specified more than once`; a view must have >= 1 column.
+//!   duplicate output names: 42701 `column "x" specified more than once`.
 //! * `ViewSpec.columns` = `ColumnSpec::new(name, ty)` for each output (collation from the query output
 //!   type's default), `ViewSpec.query` = `StoredExpr { sql: deparse::query::deparse_viewdef(&bound),
 //!   depends_on: <relations, columns, functions, types referenced> }` in `pg_get_viewdef` format

@@ -244,7 +244,16 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
                 rel.name
             )));
         }
-        AlterTableCmd::RenameConstraint { old, .. } if con_of(old).is_some_and(|n| n > 0) => {
+        // Only CHECK and NOT NULL names are tied to the parent's (PG `rename_constraint_internal`);
+        // a partition's own index or foreign-key constraint may be renamed.
+        AlterTableCmd::RenameConstraint { old, .. }
+            if snap.constraints_of(table).into_iter().any(|c| {
+                c.name == *old
+                    && c.inh_count > 0
+                    && !c.no_inherit
+                    && matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull)
+            }) =>
+        {
             return Err(invalid_table_definition(format!("cannot rename inherited constraint \"{old}\"")));
         }
         _ => {}

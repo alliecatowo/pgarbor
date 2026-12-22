@@ -361,7 +361,8 @@ fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::CompositeType => "composite types",
         RelKind::ForeignTable => "foreign tables",
@@ -982,6 +983,16 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
+    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
+    // `ATExecAddColumn`), which may well name that very column.
+    let mut bare;
+    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+        bare = cd.clone();
+        bare.options.clear();
+        &bare
+    } else {
+        cd
+    };
     let BoundColDef { spec, constraints } = bind_column_def(b, cd, ev)?;
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
@@ -2079,6 +2090,8 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
             }
             other => {
                 if let Some(action) = disallowed_action(kind, other) {
+                    // `lookup_target` calls every index an `Index`; the refusal names the real kind.
+                    let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k);
                     return Err(errors::alter_action_not_supported(
                         action,
                         &qn.name,

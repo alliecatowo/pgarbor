@@ -507,11 +507,18 @@ fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeCo
     add_namespace_for_range(b, rt_index, true, true)
 }
 
-/// Parse and bind stored text in the current (already pushed) scope. Any failure is internal: the
-/// text came from our own deparser (XX000 `could not bind stored expression`).
+/// Parse and bind stored text in the current (already pushed) scope. The text came from our own
+/// deparser, so a failure is internal (XX000 `could not bind stored expression`), except that an
+/// expression which stopped type-checking (a column changed type) reports its class 42 error.
 fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExpr> {
     let ast = parse_expr_text(sql).map_err(internal_stored)?;
-    bind_expr(b, &ast, ec).map_err(internal_stored)
+    bind_expr(b, &ast, ec).map_err(|mut e| {
+        if e.sqlstate.class() != "42" {
+            return internal_stored(e);
+        }
+        e.position = None;
+        e
+    })
 }
 
 fn internal_stored(e: PgError) -> PgError {
