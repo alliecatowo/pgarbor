@@ -127,7 +127,7 @@ impl Interp {
         })
     }
 
-    /// Types and values of `$1..$n` (the input parameters).
+    /// Types and values of `$1..$n` (the routine's parameters).
     pub fn param_values(&self) -> (Vec<TypeId>, Vec<Datum>) {
         let vars = self.vars.borrow();
         let mut t = Vec::with_capacity(self.param_slots.len());
@@ -307,8 +307,12 @@ impl Interp {
         let refs = hook.refs.borrow();
         let mut targets = Vec::with_capacity(call.outputs.len());
         for (name, arg) in names.iter().zip(call.outputs.iter()) {
+            // `$1..$base` name the routine's own parameters; higher slots are the hook's variables.
             let var = match arg.kind {
-                pgarbor_sql::ir::ExprKind::Param(p) => p.checked_sub(hook.base + 1).and_then(|i| refs.get(i as usize)).cloned(),
+                pgarbor_sql::ir::ExprKind::Param(p) => match p.checked_sub(hook.base + 1) {
+                    Some(i) => refs.get(i as usize).cloned(),
+                    None => p.checked_sub(1).and_then(|i| self.param_slots.get(i as usize)).map(|&i| VarRef::Var(i)),
+                },
                 _ => None,
             };
             match var {

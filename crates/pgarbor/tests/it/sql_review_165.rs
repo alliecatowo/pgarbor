@@ -134,3 +134,24 @@ fn a_local_not_enforced_check_does_not_merge_with_an_enforced_inherited_one() {
     assert_eq!(error.message, "constraint \"k\" conflicts with NOT ENFORCED constraint on relation \"c\"");
     execute(&mut s, "CREATE TABLE d(a int, CONSTRAINT k CHECK (a > 0)) INHERITS (p)");
 }
+
+#[test]
+fn a_plpgsql_call_writes_back_into_positional_parameters() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE PROCEDURE ip(INOUT a int) LANGUAGE plpgsql AS $$ BEGIN a := a + 1; END $$");
+    execute(&mut s, "CREATE PROCEDURE w(INOUT x int) LANGUAGE plpgsql AS $$ BEGIN CALL ip($1); END $$");
+    assert_eq!(rows(&mut s, "CALL w(1)"), vec![vec![Datum::Int4(2)]]);
+    // An IN parameter is assignable too, and `$n` counts the OUT parameters.
+    execute(&mut s, "CREATE PROCEDURE i(x int, INOUT r int) LANGUAGE plpgsql AS $$ BEGIN CALL ip($1); r := x; END $$");
+    assert_eq!(rows(&mut s, "CALL i(5, NULL)"), vec![vec![Datum::Int4(6)]]);
+    execute(&mut s, "CREATE PROCEDURE b(OUT o int, INOUT v int) LANGUAGE plpgsql AS $$ BEGIN v := 10; CALL ip($2); o := $2; END $$");
+    assert_eq!(rows(&mut s, "CALL b(NULL, 1)"), vec![vec![Datum::Int4(11), Datum::Int4(11)]]);
+    execute(&mut s, "CREATE PROCEDURE q(OUT o int) LANGUAGE plpgsql AS $$ BEGIN o := 3; CALL ip($1); END $$");
+    assert_eq!(rows(&mut s, "CALL q(NULL)"), vec![vec![Datum::Int4(4)]]);
+    execute(
+        &mut s,
+        "CREATE FUNCTION f(OUT o int, a int, OUT p text) LANGUAGE plpgsql AS $$ DECLARE z ALIAS FOR $3; BEGIN o := $2 + 1; z := 'z'; CALL ip($1); END $$",
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM f(5)"), vec![vec![Datum::Int4(7), Datum::Text("z".into())]]);
+}
