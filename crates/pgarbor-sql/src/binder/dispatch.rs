@@ -284,8 +284,8 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_alter_other::bind_alter_type_rename_attribute(b, name, old, new, *cascade)
         }
         ExtraStatement::DropOwned { .. } | ExtraStatement::ReassignOwned { .. } => ddl_drop::bind_owned(b, stmt),
-        ExtraStatement::Maintenance { vacuum, options, table, columns } => {
-            utility::bind_maintenance_options(b, *vacuum, options, table.as_ref(), columns)
+        ExtraStatement::Maintenance { vacuum, options, tables } => {
+            utility::bind_maintenance_options(b, *vacuum, options, tables)
         }
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
@@ -428,7 +428,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-40 and SQL-06"]
     fn begin_binds_without_catalog() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -438,7 +437,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and SQL-06"]
     fn select_one_has_no_params() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -447,7 +445,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and SQL-06"]
     fn select_cast_param_is_int4() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -457,7 +454,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-40 and SQL-06"]
     fn show_search_path_binds() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);

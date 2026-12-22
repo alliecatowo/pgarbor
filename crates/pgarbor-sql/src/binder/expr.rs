@@ -775,7 +775,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-08 (literal binding)"]
     fn nested_literal_is_int4() {
         with_binder("(1)", |b, e| {
             let out = bind_expr(b, e, ExprCtx::select_list()).expect("binds");
@@ -784,7 +783,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-08 (literal binding) and SQL-09 (coercion)"]
     fn unknown_literal_cast_to_bigint() {
         with_binder("('1')::bigint", |b, e| {
             let out = bind_expr(b, e, ExprCtx::select_list()).expect("binds");
@@ -793,7 +791,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07 (type resolution)"]
     fn unknown_cast_type_is_42704() {
         with_binder("1::notatype", |b, e| {
             let err = bind_expr(b, e, ExprCtx::select_list()).err().expect("rejected");
@@ -802,11 +799,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05 (column resolution)"]
     fn three_part_name_without_relation_is_42p01() {
-        with_binder("a.b.c", |b, e| {
-            let err = bind_expr(b, e, ExprCtx::select_list()).err().expect("rejected");
-            assert!(err.sqlstate == SqlState::UNDEFINED_TABLE);
-        });
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let statement = crate::parser::parse_one("select a.b.c").expect("parses");
+        let err = crate::binder::dispatch::bind_statement(&statement, &ctx).err().expect("rejected");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_TABLE);
+        assert_eq!(err.message, "missing FROM-clause entry for table \"b\"");
     }
 }

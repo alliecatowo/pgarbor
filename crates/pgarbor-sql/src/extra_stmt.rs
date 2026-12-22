@@ -46,6 +46,17 @@ pub struct MaintenanceOption {
     pub pos: Option<u32>,
 }
 
+/// One entry of a `VACUUM` / `ANALYZE` table list (PG `relation_expr` plus `opt_name_list`):
+/// `[ONLY] name [*] [(column, ...)]` or `ONLY (name)`. `*` (include inheritance children) is the default
+/// and is not recorded; `only` is kept because it decides which relations PG reports.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintenanceTable {
+    pub name: ObjectName,
+    pub only: bool,
+    pub columns: Vec<Ident>,
+}
+
 /// Object kind named by `COMMENT ON FUNCTION`, `PROCEDURE` or `ROUTINE`.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,10 +219,11 @@ pub enum ExtraStatement {
     Cluster { table: Option<ObjectName>, index: Option<Ident> },
     /// `CHECKPOINT`.
     Checkpoint,
-    /// `VACUUM` (`vacuum` true) or `ANALYZE` written with an option list `(...)` or a legacy option
-    /// keyword (`VACUUM FULL|FREEZE|VERBOSE|ANALYZE`, `ANALYZE VERBOSE`), then `[table [(column, ...)]]`.
-    /// Legacy keywords become options without a value, as PG's grammar does.
-    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, table: Option<ObjectName>, columns: Vec<Ident> },
+    /// `VACUUM` (`vacuum` true) or `ANALYZE` written with an option list `(...)`, a legacy option
+    /// keyword (`VACUUM FULL|FREEZE|VERBOSE|ANALYZE`, `ANALYZE VERBOSE`), or a table list (commas, `ONLY`
+    /// or `*`), then `[table_and_columns [, ...]]`. Legacy keywords become options without a value, as PG's
+    /// grammar does.
+    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, tables: Vec<MaintenanceTable> },
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS {'text' | NULL}`. `args` is
     /// `None` when the argument list was omitted; argument modes and names are kept (the binder ignores
     /// them for identity).

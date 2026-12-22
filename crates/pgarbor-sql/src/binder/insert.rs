@@ -63,7 +63,7 @@ use crate::diag;
 use crate::ir::{
     AccessNeeded, BoundExpr, BoundInsert, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, ExprKind, FromItem,
     GroupBy, InsertSource, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, TargetColumn,
-    TargetEntry, TargetTable,
+    TargetEntry, TargetTable, ConflictAction, WcoKind,
 };
 
 /// SQLSTATE 428C9 (`GENERATED_ALWAYS`): a non-DEFAULT value for an identity ALWAYS or generated column.
@@ -90,10 +90,16 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     } else {
         let env = b.env;
         if let Some(rel) = env.snapshot().relation(bound.target.oid) {
-            let reads = bound.range_table.first().is_some_and(|e| e.access.select || !e.access.select_cols.is_empty());
-            let wco = super::rls::target_wcos(b, rel, super::rls::RlsCmd::Insert, reads)?;
-            if !wco.is_empty() && matches!(&bound.on_conflict, Some(oc) if matches!(oc.action, crate::ir::ConflictAction::DoUpdate { .. })) {
-                return Err(PgError::unimplemented("SQL-26", "INSERT ... ON CONFLICT DO UPDATE on a table with row-level security"));
+            // PG requires SELECT on the target once ON CONFLICT names an arbiter, so the proposed row
+            // must then pass the SELECT policies too.
+            let do_update = bound.on_conflict.as_ref().is_some_and(|c| matches!(c.action, ConflictAction::DoUpdate { .. }));
+            let reads = do_update
+                || bound.range_table.first().is_some_and(|e| e.access.select || !e.access.select_cols.is_empty());
+            let mut wco = super::rls::target_wcos(b, rel, super::rls::RlsCmd::Insert, reads)?;
+            if do_update {
+                let cmd = super::rls::RlsCmd::Update;
+                wco.extend(super::rls::existing_row_checks(b, rel, cmd, WcoKind::RlsConflict, true)?);
+                wco.extend(super::rls::target_wcos(b, rel, cmd, true)?);
             }
             bound.target.wco.extend(wco);
         }

@@ -665,7 +665,6 @@ mod tests {
 
     /// `1 IN (select ...)` with rows {2, NULL} is NULL, {1, NULL} TRUE, no rows FALSE.
     #[test]
-    #[ignore = "needs EXE-06"]
     fn in_subquery_three_valued() {
         let pulled = Rc::new(Cell::new(0));
         let rescans = Rc::new(Cell::new(0));
@@ -706,7 +705,6 @@ mod tests {
 
     /// `x > ALL (select ...)` over an empty sub-plan is TRUE.
     #[test]
-    #[ignore = "needs EXE-06"]
     fn all_over_empty_is_true() {
         let pulled = Rc::new(Cell::new(0));
         let rescans = Rc::new(Cell::new(0));
@@ -733,7 +731,6 @@ mod tests {
 
     /// An uncorrelated init-plan used by an ANY probe runs once for many probes.
     #[test]
-    #[ignore = "needs EXE-06"]
     fn initplan_any_runs_once() {
         let pulled = Rc::new(Cell::new(0));
         let rescans = Rc::new(Cell::new(0));

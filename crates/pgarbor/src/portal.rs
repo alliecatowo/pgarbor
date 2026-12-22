@@ -645,7 +645,6 @@ mod tests {
     // contexts, API-11 prepared statements) and run centrally once those leases land.
 
     #[test]
-    #[ignore = "needs API-04/08/09/11"]
     fn three_row_suspension_follows_pg_completion_rule() {
         // Execute(max_rows=1) over `SELECT x FROM (VALUES (1),(2),(3)) t(x)`: Suspended, Suspended,
         // Suspended, then Complete{"SELECT 3"} with zero rows (PG pquery.c: atEnd only when fewer rows
@@ -653,7 +652,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04/08/09/11"]
     fn portals_disappear_at_commit() {}
 }
 

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -79,6 +79,11 @@ pub trait GucAccess {
     }
     /// All settings as `pg_settings` rows (for `pg_settings`, `SHOW ALL`, `pg_show_all_settings`).
     fn settings(&self) -> Result<Vec<SettingRow>>;
+    /// Values changed from their defaults that a user may set, custom parameters included: what
+    /// `pgarbor_table_at` hands to its reader.
+    fn session_overrides(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// Boolean GUC helper: `on`/`true`/`yes`/`1` (case-insensitive) = true; unknown/other = false.
     fn get_bool(&self, name: &str) -> bool {
         matches!(self.get(name).map(|v| v.to_ascii_lowercase()).as_deref(), Some("on" | "true" | "yes" | "1" | "t"))
@@ -137,6 +142,10 @@ pub trait EngineServices {
     }
     fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
+    }
+    /// `pgarbor_table_at`; `settings` are the session's values the read should inherit.
+    fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }
     fn branch_admin(&self, _op: BranchOp) -> Result<()> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))

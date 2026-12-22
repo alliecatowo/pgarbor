@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, SelectItem, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -59,12 +59,11 @@ use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
 use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
-use super::target::bind_target_list;
 use super::target_table::{open_target_table, DmlKind};
-use crate::diag::{self, ExprClause};
+use crate::diag;
 use crate::ir::{
     AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, ExprKind,
-    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable,
+    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetTable,
 };
 
 /// SQLSTATE 428C9 `generated_always` (PG `ERRCODE_GENERATED_ALWAYS`).
@@ -239,6 +238,21 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     Ok(BoundStatement::Delete(Box::new(del)))
 }
 
+/// A policy qual bound over rt 1, moved to the target's range-table index.
+pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
+    if target_rt == 1 {
+        return Ok(e);
+    }
+    e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        if let ExprKind::Column(c) = &x.kind {
+            if c.levels_up == 0 && c.rt_index == 1 {
+                return Ok(BoundExpr::column(0, target_rt, c.attnum, x.ty));
+            }
+        }
+        Ok(x)
+    })
+}
+
 /// Row-level security for an UPDATE/DELETE target (binder::rls): the policy quals go in front of the
 /// WHERE clause; UPDATE also gets its WITH CHECK options.
 fn apply_rls(
@@ -262,22 +276,9 @@ fn apply_rls(
     if quals.is_empty() {
         return Ok(());
     }
-    let shift = |e: BoundExpr| -> Result<BoundExpr> {
-        if target_rt == 1 {
-            return Ok(e);
-        }
-        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-            if let ExprKind::Column(c) = &x.kind {
-                if c.levels_up == 0 && c.rt_index == 1 {
-                    return Ok(BoundExpr::column(0, target_rt, c.attnum, x.ty));
-                }
-            }
-            Ok(x)
-        })
-    };
     let mut parts: Vec<BoundExpr> = Vec::with_capacity(quals.len() + 1);
     for q in quals {
-        parts.push(shift(q)?);
+        parts.push(over_target(q, target_rt)?);
     }
     if let Some(w) = where_.take() {
         parts.push(w);

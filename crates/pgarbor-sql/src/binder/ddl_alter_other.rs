@@ -1016,7 +1016,6 @@ fn rel_kind_plural(kind: &RelKind) -> &'static str {
 
 /// Current catalog values of a sequence, copied out of the snapshot.
 struct SeqCur {
-    oid: Oid,
     name: String,
     owner: Oid,
     namespace: Oid,
@@ -1034,7 +1033,6 @@ struct SeqCur {
 fn seq_cur(env: &CatalogEnv, oid: Oid) -> Result<SeqCur> {
     let s = env.snapshot().sequence(oid).ok_or_else(|| errors::cache_lookup_failed("sequence", oid))?;
     Ok(SeqCur {
-        oid,
         name: s.name.clone(),
         owner: s.owner,
         namespace: s.namespace,

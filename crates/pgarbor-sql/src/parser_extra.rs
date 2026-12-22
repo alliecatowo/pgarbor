@@ -29,6 +29,7 @@ pub mod routine;
 use crate::diag;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ExtraStatement, MaintenanceOption,
+    MaintenanceTable,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -865,12 +866,14 @@ fn maintenance_kind(tokens: &[TokenWithSpan]) -> Option<bool> {
     let mut sig = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_)));
     let first = sig.next()?;
     let second = sig.next()?;
+    // A column list, a table list (commas), `ONLY` or `*` is not expressible in sqlparser's VACUUM and ANALYZE.
+    let list_form = tokens.iter().any(|t| matches!(t.token, Token::LParen | Token::Comma | Token::Mul) || is_word(t, "ONLY"));
     if is_word(first, "VACUUM") {
         let legacy = ["FULL", "FREEZE", "VERBOSE", "ANALYZE"].iter().any(|kw| is_word(second, kw));
-        return (matches!(second.token, Token::LParen) || legacy).then_some(true);
+        return (matches!(second.token, Token::LParen) || legacy || list_form).then_some(true);
     }
     if is_word(first, "ANALYZE") {
-        return (matches!(second.token, Token::LParen) || is_word(second, "VERBOSE")).then_some(false);
+        return (matches!(second.token, Token::LParen) || is_word(second, "VERBOSE") || list_form).then_some(false);
     }
     None
 }
@@ -885,25 +888,51 @@ fn parse_maintenance(cx: &mut Cx<'_>, vacuum: bool) -> Result<ExtraStatement> {
         options = cx.comma_list(maintenance_option)?;
         cx.expect_token(&Token::RParen)?;
     } else {
+        // PG's grammar reads each keyword at most once and in this order: `opt_full opt_freeze opt_verbose
+        // opt_analyze`. `VACUUM ANALYZE FULL t` leaves FULL in the table position, which is a syntax error.
         let keywords: &[&str] = if vacuum { &["FULL", "FREEZE", "VERBOSE", "ANALYZE"] } else { &["VERBOSE"] };
-        loop {
+        for kw in keywords {
             let t = cx.peek();
-            let Some(kw) = keywords.iter().copied().find(|kw| is_word(&t, kw)) else { break };
-            cx.p.next_token();
-            options.push(MaintenanceOption { name: kw.to_string(), value: None, pos: cx.src.pos_of_span(t.span.clone()) });
+            if is_word(&t, kw) {
+                cx.p.next_token();
+                options.push(MaintenanceOption { name: kw.to_string(), value: None, pos: cx.src.pos_of_span(t.span.clone()) });
+            }
+        }
+        let t = cx.peek();
+        if keywords.iter().any(|kw| is_word(&t, kw)) {
+            return Err(cx.fail_at(&t));
         }
     }
-    let mut table = None;
-    let mut columns = Vec::new();
+    let mut tables = Vec::new();
     if !is_eof(&cx.peek()) {
-        table = Some(cx.object_name()?);
-        if cx.token(&Token::LParen) {
-            columns = cx.comma_list(|c| c.ident())?;
-            cx.expect_token(&Token::RParen)?;
-        }
+        tables = cx.comma_list(maintenance_table)?;
     }
     cx.finish()?;
-    Ok(ExtraStatement::Maintenance { vacuum, options, table, columns })
+    Ok(ExtraStatement::Maintenance { vacuum, options, tables })
+}
+
+/// One entry of a `VACUUM` / `ANALYZE` table list (PG `relation_expr` and `opt_name_list`): `ONLY name`,
+/// `ONLY (name)`, or `name [*]`, then an optional column list. `ONLY` and `*` do not combine, so `*` after
+/// `ONLY name` is left for the caller to reject.
+fn maintenance_table(cx: &mut Cx<'_>) -> Result<MaintenanceTable> {
+    let only = cx.word("ONLY");
+    let name = if only && cx.token(&Token::LParen) {
+        let name = cx.object_name()?;
+        cx.expect_token(&Token::RParen)?;
+        name
+    } else {
+        let name = cx.object_name()?;
+        if !only {
+            cx.token(&Token::Mul);
+        }
+        name
+    };
+    let mut columns = Vec::new();
+    if cx.token(&Token::LParen) {
+        columns = cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+    }
+    Ok(MaintenanceTable { name, only, columns })
 }
 
 /// One entry of a `VACUUM` / `ANALYZE` option list (PG `utility_option_elem`): `name [value]`. The name is
@@ -2812,25 +2841,37 @@ mod tests {
 
     #[test]
     fn maintenance_option_lists_and_routine_comment_args() {
-        let ExtraStatement::Maintenance { vacuum, options, table, columns } = ok("VACUUM (ANALYZE, verbose off) vst (v, w)")
+        let ExtraStatement::Maintenance { vacuum, options, tables } = ok("VACUUM (ANALYZE, verbose off) vst (v, w)")
         else {
             panic!("VACUUM option list parses as Maintenance");
         };
         assert!(vacuum);
         let shown: Vec<(&str, Option<&str>)> = options.iter().map(|o| (o.name.as_str(), o.value.as_deref())).collect();
         assert_eq!(shown, vec![("ANALYZE", None), ("VERBOSE", Some("off"))]);
-        assert_eq!(table, Some(name(&["vst"])));
-        assert_eq!(columns, vec![ident("v"), ident("w")]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, name(&["vst"]));
+        assert!(!tables[0].only);
+        assert_eq!(tables[0].columns, vec![ident("v"), ident("w")]);
 
-        let ExtraStatement::Maintenance { vacuum, options, table, .. } = ok("analyze verbose") else {
+        let ExtraStatement::Maintenance { vacuum, options, tables } = ok("analyze verbose") else {
             panic!("ANALYZE VERBOSE parses as Maintenance");
         };
         assert!(!vacuum);
         assert_eq!(options.len(), 1);
-        assert!(table.is_none());
+        assert!(tables.is_empty());
         // Plain forms stay with sqlparser.
         assert!(!is_extra("ANALYZE an_b"));
-        assert!(!is_extra("VACUUM SORT ONLY t"));
+        assert!(is_extra("VACUUM t (a)"));
+        assert!(err("VACUUM ANALYZE FULL t").position.is_some());
+        // Table lists, ONLY and * are parsed here, as PG's grammar accepts them.
+        let ExtraStatement::Maintenance { tables, .. } = ok("VACUUM ONLY a, b (x), c *") else {
+            panic!("VACUUM table list parses as Maintenance");
+        };
+        let shown: Vec<(bool, Vec<Ident>)> = tables.iter().map(|t| (t.only, t.columns.clone())).collect();
+        assert_eq!(shown, vec![(true, vec![]), (false, vec![ident("x")]), (false, vec![])]);
+        assert!(is_extra("VACUUM SORT ONLY t"));
+        // PG rejects `*` after `ONLY name`, at the `*`.
+        assert_eq!(err("VACUUM ONLY a, ONLY b *").position, Some(23));
 
         let ExtraStatement::CommentRoutine { kind, args, comment, .. } =
             ok("COMMENT ON ROUTINE cmt(x int, OUT text) IS NULL")

@@ -33,6 +33,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod acl;
+pub mod branch_read;
 pub mod builtin;
 pub mod cache;
 pub mod data;
