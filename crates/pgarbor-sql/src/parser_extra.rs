@@ -79,6 +79,36 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
 /// a syntax error at the first extra token. `DO`: the code is the single string literal (any form
 /// `Parser::parse_literal_string` accepts, incl. `$$..$$`), optional `LANGUAGE ident` before or after.
 /// Numbers in `SequenceOptionAst` keep sign and digits as text (`- 5` with the unary minus folded in).
+/// `SERVER name [OPTIONS (...)]` up to the end of the statement.
+pub(crate) fn parse_server_clause(
+    tokens: Vec<TokenWithSpan>,
+    src: &SourceMap,
+) -> Result<(Ident, Vec<crate::ext_stmt::OptionElem>)> {
+    let dialect = PostgreSqlDialect {};
+    let mut cx = Cx {
+        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        tokens,
+        src,
+    };
+    ext::server_clause(&mut cx)
+}
+
+/// `OPTIONS (name 'value', ...)`, all of `tokens`.
+pub(crate) fn parse_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<crate::ext_stmt::OptionElem>> {
+    let dialect = PostgreSqlDialect {};
+    let mut cx = Cx {
+        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        tokens,
+        src,
+    };
+    ext::create_options(&mut cx)
+}
+
+/// Does ALTER [FOREIGN] TABLE have an `OPTIONS (...)` action?
+pub(crate) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
+    ext::alters_table_options(tokens)
+}
+
 pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
     // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`; trigger
     // statements (amendment triggers-01): `parser_trigger`.
@@ -271,7 +301,6 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
-    (&["CREATE", "FOREIGN", "TABLE"], "CREATE FOREIGN TABLE"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -283,12 +312,10 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
     (&["ALTER", "TABLESPACE"], "ALTER TABLESPACE"),
-    (&["ALTER", "FOREIGN", "TABLE"], "ALTER FOREIGN TABLE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
-    (&["DROP", "FOREIGN", "TABLE"], "DROP FOREIGN TABLE"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),

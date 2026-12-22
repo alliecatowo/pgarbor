@@ -164,3 +164,104 @@ fn owners_and_usage_decide_who_may_change_what() {
         assert!(detail.lines().any(|l| l == line), "{line} in {detail}");
     }
 }
+
+#[test]
+fn a_foreign_table_without_a_handler_exists_but_cannot_be_read() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FOREIGN DATA WRAPPER fw;
+         CREATE SERVER fs FOREIGN DATA WRAPPER fw;
+         CREATE FOREIGN TABLE ft (a int OPTIONS (c 'x', user 'y') NOT NULL, b text DEFAULT 'z', CHECK (a > 0))
+           SERVER fs OPTIONS (t 'y');
+         CREATE FOREIGN TABLE IF NOT EXISTS ft (a int) SERVER fs;
+         CREATE VIEW fv AS SELECT a FROM ft;
+         PREPARE p AS SELECT * FROM ft",
+    );
+    for sql in [
+        "SELECT * FROM ft",
+        "SELECT * FROM fv",
+        "SELECT * FROM ft WHERE false",
+        "EXPLAIN SELECT * FROM ft",
+        "EXECUTE p",
+        "INSERT INTO ft VALUES (1)",
+        "UPDATE ft SET a = 1",
+        "DELETE FROM ft",
+        "TRUNCATE ft",
+        "ANALYZE ft",
+    ] {
+        expect(&mut s, sql, "55000", "foreign-data wrapper \"fw\" has no handler");
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT relkind, relfilenode, relam, reltuples, relreplident FROM pg_class WHERE relname = 'ft'"),
+        ["f|0|0|-1|n"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT attname, attnotnull, attfdwoptions FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0"),
+        ["a|t|{c=x,user=y}", "b|f|NULL"]
+    );
+    run(
+        &mut s,
+        "ALTER FOREIGN TABLE ft OPTIONS (SET t 'q', u 'v');
+         ALTER FOREIGN TABLE ft ALTER COLUMN a OPTIONS (DROP c, DROP user, d 'w');
+         ALTER FOREIGN TABLE ft ADD COLUMN c int;
+         ALTER FOREIGN TABLE ft RENAME TO ft9",
+    );
+    assert_eq!(rows(&mut s, "SELECT ftoptions FROM pg_foreign_table"), ["{t=q,u=v}"]);
+    assert_eq!(
+        rows(&mut s, "SELECT table_name, column_name, option_name, option_value FROM information_schema.column_options"),
+        ["ft9|a|d|w"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT foreign_table_name, foreign_server_name FROM information_schema.foreign_tables"),
+        ["ft9|fs"]
+    );
+    let e = s.simple_query("DROP SERVER fs").err().expect("dependents");
+    assert_eq!(e.detail.as_deref(), Some("foreign table ft9 depends on server fs\nview fv depends on foreign table ft9"));
+    let e = s.simple_query("DROP TABLE ft9").err().expect("wrong kind");
+    assert_eq!((e.message.as_str(), e.hint.as_deref()), ("\"ft9\" is not a table", Some("Use DROP FOREIGN TABLE to remove a foreign table.")));
+    run(&mut s, "DROP FOREIGN TABLE ft9 CASCADE; DROP FOREIGN TABLE IF EXISTS ft9; DROP SERVER fs");
+}
+
+#[test]
+fn foreign_tables_take_part_in_hierarchies_and_refuse_keys() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FOREIGN DATA WRAPPER fw;
+         CREATE SERVER fs FOREIGN DATA WRAPPER fw;
+         CREATE TABLE src (a int PRIMARY KEY, b text DEFAULT 'q', c int GENERATED ALWAYS AS IDENTITY);
+         CREATE FOREIGN TABLE f1 (LIKE src INCLUDING ALL) SERVER fs;
+         CREATE TABLE par (a int) PARTITION BY LIST (a);
+         CREATE TABLE plain (a int)",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT attname, attnotnull, attidentity FROM pg_attribute WHERE attrelid = 'f1'::regclass AND attnum > 0"),
+        ["a|t|", "b|f|", "c|t|"]
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM par"), ["0"]);
+    run(&mut s, "CREATE FOREIGN TABLE fp PARTITION OF par FOR VALUES IN (1) SERVER fs OPTIONS (x 'y')");
+    for sql in ["SELECT * FROM par", "INSERT INTO par VALUES (1)"] {
+        expect(&mut s, sql, "55000", "foreign-data wrapper \"fw\" has no handler");
+    }
+    for (sql, kind, position) in [
+        ("CREATE FOREIGN TABLE t (a int PRIMARY KEY) SERVER fs", "primary key", 31),
+        ("CREATE FOREIGN TABLE t (a int CONSTRAINT zz UNIQUE) SERVER fs", "unique", 31),
+        ("CREATE FOREIGN TABLE t (a int REFERENCES src) SERVER fs", "foreign key", 31),
+        ("CREATE FOREIGN TABLE t (a int, EXCLUDE (a WITH =)) SERVER fs", "exclusion", 32),
+    ] {
+        let e = s.simple_query(sql).err().expect(sql);
+        assert_eq!(e.sqlstate.code(), "0A000", "{sql}");
+        assert_eq!(e.message, format!("{kind} constraints are not supported on foreign tables"));
+        assert_eq!(e.position, Some(position), "{sql}");
+    }
+    expect(&mut s, "CREATE FOREIGN TABLE t (a int) SERVER nosuch", "42704", "server \"nosuch\" does not exist");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relname = 't'"), ["0"]);
+    expect(&mut s, "CREATE FOREIGN TABLE t (a int) WITH (fillfactor = 50) SERVER fs", "42601", "syntax error at or near \"WITH\"");
+    expect(&mut s, "CREATE FOREIGN TABLE t (a int)", "42601", "syntax error at end of input");
+    expect(&mut s, "ALTER FOREIGN TABLE plain ADD COLUMN c int", "42809", "\"plain\" is not a foreign table");
+    expect(&mut s, "ALTER TABLE plain OPTIONS (a 'b')", "42809", "ALTER action OPTIONS cannot be performed on relation \"plain\"");
+    expect(&mut s, "DROP FOREIGN TABLE plain", "42809", "\"plain\" is not a foreign table");
+}

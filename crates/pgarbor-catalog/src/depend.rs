@@ -287,6 +287,9 @@ fn push_expr_normal(out: &mut Vec<DepEntry>, dependent: ObjectAddress, expr: &St
 fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::relation(r.oid);
     push(out, me, ObjectAddress::namespace(r.namespace), DepType::Normal);
+    if let Some(f) = &r.foreign {
+        push(out, me, ObjectAddress::new(ObjClass::ForeignServer, f.server), DepType::Normal);
+    }
 
     if r.rowtype != 0 && r.kind.has_rowtype() {
         let rt = ObjectAddress::type_(r.rowtype);
@@ -864,6 +867,7 @@ mod derive_tests {
             force_row_security: false,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,

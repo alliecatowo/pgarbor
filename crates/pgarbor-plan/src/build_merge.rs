@@ -40,7 +40,7 @@ fn same_col(v: &BoundExpr, c: &ColumnRef) -> bool {
 fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let target = &m.target;
     let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid);
+    st.note_relation(target.oid)?;
 
     let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
     let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);

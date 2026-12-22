@@ -164,7 +164,18 @@ impl<'a> PlannerState<'a> {
         n
     }
     /// Record a relation dependency (dedup).
-    pub fn note_relation(&mut self, oid: Oid) {
+    ///
+    /// 55000 `foreign-data wrapper "x" has no handler` for a foreign table: planning needs its wrapper.
+    pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
+        let snap = self.ctx.env.snapshot();
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
+        self.note_dependency(oid);
+        Ok(())
+    }
+    /// Record a relation an expression names, without opening it.
+    pub fn note_dependency(&mut self, oid: Oid) {
         if !self.dep_relations.contains(&oid) {
             self.dep_relations.push(oid);
         }

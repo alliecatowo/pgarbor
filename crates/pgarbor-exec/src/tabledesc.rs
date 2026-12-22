@@ -267,6 +267,9 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     // so its (partitioned) indexes and outgoing foreign keys are maintained on the partitions.
     // A view has no rows either, but its triggers are handed the view's row shape.
     let triggered_view = rel.kind == RelKind::View && snap.triggers_of(oid).next().is_some();
+    if rel.kind == RelKind::ForeignTable {
+        return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+    }
     if !triggered_view && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
         return Err(relation_vanished(oid));
     }

@@ -366,6 +366,7 @@ impl<'a> CatalogTxn<'a> {
             force_row_security: false,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: Some(ViewDef {
                 query: Self::bind_self_deps(&spec.query, oid),
                 check_option,

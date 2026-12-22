@@ -72,6 +72,8 @@ pub(super) const EXPLAIN_BODY_POS_KEY: &str = "explain body pos";
 /// `Binder::scratch` key set for a GRANT/REVOKE whose object keyword is `ROUTINE` (`"routine"`) or
 /// `ALL ROUTINES IN SCHEMA` (`"all routines"`); the parser rewrites both to the sqlparser FUNCTION forms
 /// (`parser::routine_grant_as_function`). Read by `ddl_grant::resolve_objects`.
+/// Set for `DROP FOREIGN TABLE`, which arrives as DROP TABLE.
+pub(super) const DROP_FOREIGN_TABLE_KEY: &str = "drop foreign table";
 pub(super) const GRANT_ROUTINE_KEY: &str = "grant routine";
 
 /// `Binder::scratch` key set for `DROP ROUTINE` (the parser turns it into `Statement::DropFunction`, see
@@ -111,6 +113,9 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         if matches!(&**ast, Statement::Drop { .. }) && is_drop_domain_text(&stmt.text) {
             b.scratch.insert(DROP_DOMAIN_KEY, "domain".to_string());
         }
+        if matches!(&**ast, Statement::Drop { .. }) && crate::parser::is_foreign_table_text(&stmt.text, "DROP") {
+            b.scratch.insert(DROP_FOREIGN_TABLE_KEY, "foreign table".to_string());
+        }
         if matches!(&**ast, Statement::Grant(_) | Statement::Revoke(_)) {
             if let Some(kind) = grant_routine_text(&stmt.text) {
                 b.scratch.insert(GRANT_ROUTINE_KEY, kind.to_string());
@@ -122,7 +127,10 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
     let levels = super::rule_rewrite::bind_levels(&mut b, bind)?;
-    let statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    let mut statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    if crate::parser::is_foreign_table_text(&stmt.text, "ALTER") {
+        super::ddl_alter::require_foreign_table(b.env, &mut statement)?;
+    }
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views })
 }

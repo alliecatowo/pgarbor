@@ -366,6 +366,27 @@ fn kind_plural(kind: RelKind) -> &'static str {
     }
 }
 
+/// ALTER FOREIGN TABLE arrives as ALTER TABLE: give it its own keyword, and refuse other kinds of relation.
+pub(super) fn require_foreign_table(env: &CatalogEnv, stmt: &mut BoundStatement) -> Result<()> {
+    let (rel, keyword) = match stmt {
+        BoundStatement::AlterTable(t) => (t.relation, &mut t.keyword),
+        BoundStatement::Alter(action) => match action.as_mut() {
+            AlterAction::RenameRelation { rel, keyword, .. }
+            | AlterAction::SetRelationSchema { rel, keyword, .. }
+            | AlterAction::RelationOwner { rel, keyword, .. } => (*rel, keyword),
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let snap = env.snapshot();
+    let relation = snap.relation(rel).ok_or_else(|| PgError::internal(format!("could not open relation with OID {rel}")))?;
+    if relation.kind != RelKind::ForeignTable {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a foreign table", relation.name)));
+    }
+    *keyword = AlterRelKeyword::ForeignTable;
+    Ok(())
+}
+
 fn is_keyword(name: &Ident, keyword: &str) -> bool {
     name.quote_style.is_none() && name.value.eq_ignore_ascii_case(keyword)
 }

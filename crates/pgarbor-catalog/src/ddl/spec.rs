@@ -329,6 +329,16 @@ pub struct CreateTableExtra {
     pub like_objects: Vec<LikeObject>,
     /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
     pub comments: Vec<LikeComment>,
+    /// `SERVER` and `OPTIONS` of CREATE FOREIGN TABLE.
+    pub foreign: Option<ForeignTableSpec>,
+}
+
+/// The clauses only CREATE FOREIGN TABLE has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignTableSpec {
+    pub server: String,
+    pub options: Vec<crate::ddl::foreign::OptionChange>,
+    pub columns: Vec<(String, Vec<crate::ddl::foreign::OptionChange>)>,
 }
 
 /// A CHECK constraint or index copied by a LIKE clause (amendment pgarbor-catalog-10-like-and-typed-tables).

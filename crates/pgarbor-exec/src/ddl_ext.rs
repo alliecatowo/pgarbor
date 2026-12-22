@@ -2,7 +2,9 @@
 //! collations, extensions; amendment pgarbor-sql-05): one `run_ddl` with `CatalogTxn::run_ext`,
 //! then the outcome's follow-ups (CASCADE drops may remove relations), tag = `ExtDdl::tag`.
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
-use pgarbor_common::Result;
+use pgarbor_catalog::ddl::foreign::ForeignDdl;
+use pgarbor_catalog::snapshot::ClassRef;
+use pgarbor_common::{Oid, Result};
 use pgarbor_sql::rewrite::SqlExprRewriter;
 
 use crate::context::ExecContext;
@@ -26,5 +28,20 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         other => ddl.run_ext(other),
     })?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
+    if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, .. }) = stmt {
+        let env = &cx.se.env;
+        if let Some(ClassRef::Relation(oid)) = env.lookup_class(table.schema.as_deref(), &table.name)? {
+            validate_foreign_table(cx, oid)?;
+        }
+    }
     Ok(ExecResult::command(tag))
+}
+
+/// Call the user-defined option validator for the options of a foreign table and of its columns. A failure
+/// undoes the statement that has just stored them.
+pub(crate) fn validate_foreign_table(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    for check in pgarbor_catalog::ddl::foreign::foreign_table_checks(&cx.se.env, table)? {
+        crate::plfunc::validate_options(cx, &check)?;
+    }
+    Ok(())
 }

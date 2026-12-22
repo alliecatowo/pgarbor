@@ -1229,6 +1229,7 @@ impl BoundStatement {
             BoundStatement::CreateTableAs(_) => "SELECT".into(),
             BoundStatement::Truncate(_) => "TRUNCATE TABLE".into(),
             BoundStatement::CreateSchema { .. } => "CREATE SCHEMA".into(),
+            BoundStatement::CreateTable(t) if t.kind == RelKind::ForeignTable => "CREATE FOREIGN TABLE".into(),
             BoundStatement::CreateTable(_) => "CREATE TABLE".into(),
             BoundStatement::CreateIndex(_) => "CREATE INDEX".into(),
             BoundStatement::CreateView(v) => {

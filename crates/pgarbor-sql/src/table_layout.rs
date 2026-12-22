@@ -110,6 +110,8 @@ pub struct TableLayout {
     pub of_type: Option<(ObjectName, u32)>,
     pub strategy_pos: Option<u32>,
     pub partition_items: Vec<PartitionItem>,
+    /// The clauses of CREATE FOREIGN TABLE.
+    pub foreign: Option<crate::foreign_table::ForeignClause>,
 }
 
 impl TableLayout {

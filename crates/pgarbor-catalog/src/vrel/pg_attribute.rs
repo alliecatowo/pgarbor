@@ -30,7 +30,7 @@
 //! array type exists); `attidentity` = `IdentityKind::as_char` or 0; `attgenerated` =
 //! `GeneratedKind::as_char` or 0; `attisdropped`; `attislocal`; `attinhcount`; `attcollation`;
 //! `attstattarget` = `stat_target` as Int2 or NULL (PG 18 NULL = default); `attacl`; `attoptions`
-//! (text[] or NULL); `attfdwoptions` NULL.
+//! (text[] or NULL); `attfdwoptions` from `Relation::foreign`.
 //! Dropped columns: `attname` = `Column::dropped_name`, `atttypid` 0, `attlen` 0, `attbyval` false,
 //! `attalign` 'i', `attstorage` 'p', `attisdropped` true, `attnotnull` false (PG keeps the old
 //! `attlen`/`attalign`; PGArbor does not retain them: documented divergence).
@@ -140,6 +140,7 @@ struct AttrFields<'a> {
     stat_target: Option<i16>,
     acl: Datum,
     options: Datum,
+    fdw_options: Datum,
 }
 
 /// Build one `pg_attribute` row by column name (the schema order is PG's).
@@ -168,7 +169,7 @@ fn attr_row(schema: &'static SystemRel, a: AttrFields<'_>) -> Result<Row> {
         .set("attstattarget", a.stat_target.map(d::int2).unwrap_or(Datum::Null))
         .set("attacl", a.acl)
         .set("attoptions", a.options)
-        .set("attfdwoptions", Datum::Null)
+        .set("attfdwoptions", a.fdw_options)
         .set("attmissingval", a.missing);
     b.finish()
 }
@@ -282,6 +283,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
             stat_target: None,
             acl: Datum::Null,
             options: Datum::Null,
+            fdw_options: Datum::Null,
         });
     }
     let info = type_meta(ctx, col.type_id.oid)?;
@@ -292,6 +294,8 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
     };
     let acl = d::acl_array(col.acl.as_ref(), ctx.env.snapshot());
     let options = if col.options.is_empty() { Datum::Null } else { d::text_array(&col.options) };
+    let foreign = ctx.env.snapshot().relation(relid).and_then(|r| r.foreign.as_ref());
+    let fdw_options = foreign.and_then(|f| f.columns.get(&col.attnum)).map_or(Datum::Null, |o| super::foreign::options_datum(o));
     Ok(AttrFields {
         relid,
         name: col.name.as_str(),
@@ -317,6 +321,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
         stat_target: col.stat_target,
         acl,
         options,
+        fdw_options,
     })
 }
 
@@ -348,6 +353,7 @@ fn system_column_fields(relid: Oid, def: (i16, &'static str, Oid, i16, bool, u8)
         stat_target: None,
         acl: Datum::Null,
         options: Datum::Null,
+        fdw_options: Datum::Null,
     }
 }
 
@@ -383,6 +389,7 @@ fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid,
                 stat_target: None,
                 acl: Datum::Null,
                 options: Datum::Null,
+                fdw_options: Datum::Null,
             },
         )?);
     }
@@ -420,6 +427,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 stat_target: key.stat_target,
                 acl: Datum::Null,
                 options: Datum::Null,
+                fdw_options: Datum::Null,
             },
         )?);
     }
@@ -457,6 +465,7 @@ fn push_system_index_rows(ctx: &ScanContext, schema: &'static SystemRel, sr: &Sy
                 stat_target: None,
                 acl: Datum::Null,
                 options: Datum::Null,
+                fdw_options: Datum::Null,
             },
         )?);
     }

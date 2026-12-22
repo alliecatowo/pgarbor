@@ -112,7 +112,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::TypeId;
 
 /// Plural kind word used in `This operation is not supported for <plural>.`
-fn kind_plural(kind: RelKind) -> &'static str {
+pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
         RelKind::Index | RelKind::PartitionedIndex => "indexes",

@@ -1,4 +1,4 @@
-//! `pg_foreign_data_wrapper`, `pg_foreign_server`, `pg_user_mapping(s)` and the `information_schema` views
+//! `pg_foreign_data_wrapper`, `pg_foreign_server`, `pg_foreign_table`, `pg_user_mapping(s)` and the `information_schema` views
 //! over them.
 //!
 //! The views list an object when the current user has the privileges of its owner or USAGE on it.
@@ -21,6 +21,10 @@ pub(super) fn options_datum(options: &[(String, String)]) -> Datum {
         return Datum::Null;
     }
     d::text_array(&option_texts(options))
+}
+
+fn tables(snap: &CatalogSnapshot) -> impl Iterator<Item = (&Relation, &ForeignTable)> {
+    snap.data().relations.values().filter_map(|r| r.foreign.as_ref().map(|f| (r, f)))
 }
 
 struct Viewer<'a> {
@@ -62,6 +66,45 @@ impl<'a> Viewer<'a> {
             }
         }
         Ok(out)
+    }
+
+    fn any_privilege(&self, kind: AclObject, owner: Oid, stored: Option<&Acl>, modes: &[u32]) -> Result<bool> {
+        let acl = acl::effective_acl(kind, owner, stored)?;
+        for mode in modes {
+            if acl::has_privilege(&self.graph, self.user, owner, &acl, *mode)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The owner, any table privilege, or a privilege on any column.
+    fn sees_table(&self, r: &Relation) -> Result<bool> {
+        use acl_mode::*;
+        if self.graph.has_privs_of_role(self.user, r.owner)?
+            || self.any_privilege(
+                AclObject::Table,
+                r.owner,
+                r.acl.as_ref(),
+                &[SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER],
+            )?
+        {
+            return Ok(true);
+        }
+        for c in r.columns.iter().filter(|c| !c.dropped) {
+            if self.sees_column(r, c)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn sees_column(&self, r: &Relation, c: &Column) -> Result<bool> {
+        use acl_mode::*;
+        let modes = [SELECT, INSERT, UPDATE, REFERENCES];
+        Ok(self.graph.has_privs_of_role(self.user, r.owner)?
+            || self.any_privilege(AclObject::Table, r.owner, r.acl.as_ref(), &modes)?
+            || self.any_privilege(AclObject::Column, r.owner, c.acl.as_ref(), &modes)?)
     }
 
     /// Mappings on the servers this user sees.
@@ -113,6 +156,12 @@ enum View {
     HelperMappings,
     Mappings,
     MappingOptions,
+    PgForeignTable,
+    HelperTables,
+    Tables,
+    TableOptions,
+    HelperColumns,
+    ColumnOptions,
 }
 
 struct ForeignView(Oid, View);
@@ -178,6 +227,18 @@ impl VirtualRelation for ForeignView {
                             ("umuser", d::oid(m.user)),
                             ("umserver", d::oid(m.server)),
                             ("umoptions", options_datum(&m.options)),
+                        ])
+                    })
+                    .collect();
+            }
+            View::PgForeignTable => {
+                return tables(snap)
+                    .filter(|(r, _)| keep_oid(req, 0, r.oid))
+                    .map(|(r, f)| {
+                        row(vec![
+                            ("ftrelid", d::oid(r.oid)),
+                            ("ftserver", d::oid(f.server)),
+                            ("ftoptions", options_datum(&f.options)),
                         ])
                     })
                     .collect();
@@ -287,7 +348,58 @@ impl VirtualRelation for ForeignView {
                     ])?);
                 }
             }
-            View::PgForeignDataWrapper | View::PgForeignServer | View::PgUserMapping => {}
+            View::HelperTables | View::Tables | View::TableOptions => {
+                for (r, f) in tables(snap) {
+                    if !v.sees_table(r)? {
+                        continue;
+                    }
+                    let key = vec![
+                        ("foreign_table_catalog", catalog()),
+                        ("foreign_table_schema", d::opt_text(snap.namespace(r.namespace).map(|n| n.name.as_str()))),
+                        ("foreign_table_name", d::text(&r.name)),
+                    ];
+                    if matches!(self.1, View::TableOptions) {
+                        rows.extend(option_rows(key, &f.options, true)?);
+                        continue;
+                    }
+                    let mut cells = key;
+                    cells.push(("foreign_server_catalog", catalog()));
+                    cells.push(("foreign_server_name", d::opt_text(snap.foreign_server(f.server).map(|s| s.name.as_str()))));
+                    if matches!(self.1, View::HelperTables) {
+                        cells.push(("ftoptions", options_datum(&f.options)));
+                        cells.push(("authorization_identifier", v.role(r.owner)));
+                    }
+                    rows.push(row(cells)?);
+                }
+            }
+            View::HelperColumns | View::ColumnOptions => {
+                for (r, f) in tables(snap) {
+                    let schema_name = snap.namespace(r.namespace).map(|n| n.name.as_str());
+                    for c in r.columns.iter().filter(|c| !c.dropped) {
+                        if !v.sees_column(r, c)? {
+                            continue;
+                        }
+                        let options = f.columns.get(&c.attnum).map_or(&[][..], |o| o.as_slice());
+                        if matches!(self.1, View::HelperColumns) {
+                            rows.push(row(vec![
+                                ("nspname", schema_name.map_or(Datum::Null, d::name)),
+                                ("relname", d::name(&r.name)),
+                                ("attname", d::name(&c.name)),
+                                ("attfdwoptions", options_datum(options)),
+                            ])?);
+                            continue;
+                        }
+                        let key = vec![
+                            ("table_catalog", catalog()),
+                            ("table_schema", d::opt_text(schema_name)),
+                            ("table_name", d::text(&r.name)),
+                            ("column_name", d::text(&c.name)),
+                        ];
+                        rows.extend(option_rows(key, options, true)?);
+                    }
+                }
+            }
+            View::PgForeignDataWrapper | View::PgForeignServer | View::PgUserMapping | View::PgForeignTable => {}
         }
         Ok(rows)
     }
@@ -307,4 +419,10 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &ForeignView(relid::IS_PRIV_PG_USER_MAPPINGS, View::HelperMappings),
     &ForeignView(relid::IS_USER_MAPPINGS, View::Mappings),
     &ForeignView(relid::IS_USER_MAPPING_OPTIONS, View::MappingOptions),
+    &ForeignView(relid::PG_FOREIGN_TABLE, View::PgForeignTable),
+    &ForeignView(relid::IS_PRIV_PG_FOREIGN_TABLES, View::HelperTables),
+    &ForeignView(relid::IS_FOREIGN_TABLES, View::Tables),
+    &ForeignView(relid::IS_FOREIGN_TABLE_OPTIONS, View::TableOptions),
+    &ForeignView(relid::IS_PRIV_PG_FOREIGN_TABLE_COLUMNS, View::HelperColumns),
+    &ForeignView(relid::IS_COLUMN_OPTIONS, View::ColumnOptions),
 ];

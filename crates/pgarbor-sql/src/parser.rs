@@ -424,6 +424,10 @@ fn stage_tokens(
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
 
+    let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
+    let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
+    let toks = if is_foreign_table_alter(&toks) { crate::foreign_table::without_foreign(&toks, "ALTER").unwrap_or(toks) } else { toks };
+
     let mut identity_groups = Vec::new();
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
@@ -445,6 +449,9 @@ fn stage_tokens(
         }
         let (toks, layout) = table_layout::extract(toks, src)?;
         table_layout = layout;
+        if foreign.is_some() {
+            table_layout.get_or_insert_with(TableLayout::default).foreign = foreign;
+        }
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
         if is_query_statement(&toks) {
@@ -2396,6 +2403,19 @@ pub fn is_drop_routine_text(text: &str) -> bool {
 /// `DROP TYPE` AST (from [`drop_domain_list_as_type`]) as a domain drop.
 pub fn is_drop_domain_text(text: &str) -> bool {
     verb_object_text(text, "DROP", "DOMAIN")
+}
+
+/// Is `text` an `<verb> FOREIGN TABLE` statement? The parser takes the FOREIGN out.
+pub fn is_foreign_table_text(text: &str, verb: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    Tokenizer::new(&dialect, text)
+        .tokenize_with_location()
+        .is_ok_and(|toks| crate::foreign_table::without_foreign(&toks, verb).is_some())
+}
+
+/// ALTER FOREIGN TABLE without an OPTIONS action, which `parser_extra` reads itself.
+fn is_foreign_table_alter(toks: &[TokenWithSpan]) -> bool {
+    !parser_extra::alters_table_options(toks)
 }
 
 /// Do the first two unquoted words of `text` read `<verb> <object>`?

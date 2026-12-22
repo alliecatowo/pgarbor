@@ -80,7 +80,13 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
     if !follow_ups.is_empty() {
         run_followups(cx, &follow_ups, None, &[])?;
     }
-    Ok(ExecResult::command("CREATE TABLE"))
+    if spec.kind != pgarbor_catalog::model::RelKind::ForeignTable {
+        return Ok(ExecResult::command("CREATE TABLE"));
+    }
+    if let Some(created) = &created {
+        crate::ddl_ext::validate_foreign_table(cx, created.table)?;
+    }
+    Ok(ExecResult::command("CREATE FOREIGN TABLE"))
 }
 
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.

@@ -2,14 +2,8 @@
 
 /// Correctly-empty system relations.
 pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
-    EmptyRelation(relid::IS_COLUMN_OPTIONS),
-    EmptyRelation(relid::IS_FOREIGN_TABLES),
-    EmptyRelation(relid::IS_FOREIGN_TABLE_OPTIONS),
-    EmptyRelation(relid::IS_PRIV_PG_FOREIGN_TABLES),
-    EmptyRelation(relid::IS_PRIV_PG_FOREIGN_TABLE_COLUMNS),
     EmptyRelation(relid::IS_TRANSFORMS),
     EmptyRelation(relid::PG_FILE_SETTINGS),
-    EmptyRelation(relid::PG_FOREIGN_TABLE),
     EmptyRelation(relid::PG_HBA_FILE_RULES),
     EmptyRelation(relid::PG_IDENT_FILE_MAPPINGS),
     EmptyRelation(relid::PG_LARGEOBJECT),
@@ -46,14 +40,8 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
 
 /// (oid, qualified name, reason) for every entry of [`EMPTY_RELATIONS`].
 pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
-    (relid::IS_COLUMN_OPTIONS, "information_schema.column_options", "foreign tables are unsupported"),
-    (relid::IS_FOREIGN_TABLES, "information_schema.foreign_tables", "foreign tables are unsupported"),
-    (relid::IS_FOREIGN_TABLE_OPTIONS, "information_schema.foreign_table_options", "foreign tables are unsupported"),
-    (relid::IS_PRIV_PG_FOREIGN_TABLES, "information_schema._pg_foreign_tables", "foreign tables are unsupported"),
-    (relid::IS_PRIV_PG_FOREIGN_TABLE_COLUMNS, "information_schema._pg_foreign_table_columns", "foreign tables are unsupported"),
     (relid::IS_TRANSFORMS, "information_schema.transforms", "transforms are unsupported"),
     (relid::PG_FILE_SETTINGS, "pg_catalog.pg_file_settings", "there is no configuration file"),
-    (relid::PG_FOREIGN_TABLE, "pg_catalog.pg_foreign_table", "foreign tables are unsupported"),
     (relid::PG_HBA_FILE_RULES, "pg_catalog.pg_hba_file_rules", "there is no pg_hba.conf"),
     (relid::PG_IDENT_FILE_MAPPINGS, "pg_catalog.pg_ident_file_mappings", "there is no pg_ident.conf"),
     (relid::PG_LARGEOBJECT, "pg_catalog.pg_largeobject", "large objects are unsupported"),

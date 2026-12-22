@@ -76,6 +76,9 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
             warning(cx, SqlState::WARNING, format!("skipping \"{name}\" --- cannot {verb} non-tables or special system tables"));
             continue;
         };
+        if rel.kind == RelKind::ForeignTable && verb == "analyze" {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, rel.oid));
+        }
         if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
             warning(cx, SqlState::WARNING, format!("skipping \"{}\" --- cannot {verb} non-tables or special system tables", rel.name));
             continue;

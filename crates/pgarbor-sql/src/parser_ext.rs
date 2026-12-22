@@ -47,7 +47,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
-    if is_foreign_object(&h) {
+    if is_foreign_object(&h) || alters_table_options(tokens) {
         return true;
     }
     if is_depends_on_extension(tokens) {
@@ -208,7 +208,7 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.finish()?;
         return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
     }
-    if is_foreign_object(&h) {
+    if is_foreign_object(&h) || alters_table_options(&cx.tokens) {
         let stmt = parse_foreign_object(cx)?;
         cx.finish()?;
         return Ok(ExtStmt::Foreign(stmt));
@@ -910,9 +910,69 @@ fn alter_act(cx: &mut Cx<'_>, rename: bool, owner: bool, schema: bool) -> Result
 // ------------------------------------------------------------------------------------------------
 // foreign data objects
 
+/// ALTER [FOREIGN] TABLE with an `OPTIONS (...)` action, on the table or after a column name.
+pub(super) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
+    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let is = |k: usize, w: &str| sig.get(k).is_some_and(|t| is_word(t, w));
+    if !is(0, "ALTER") || !(is(1, "TABLE") || (is(1, "FOREIGN") && is(2, "TABLE"))) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for k in 3..sig.len() {
+        match &sig[k].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(_) if depth == 0 && is(k, "OPTIONS") => {
+                // `ADD COLUMN c type OPTIONS (...)` is a column definition.
+                let start = (3..k).rev().find(|&j| sig[j].token == Token::Comma).map_or(0, |j| j + 1);
+                let defines = (start..k).any(|j| is(j, "ADD") || is(j, "TYPE"));
+                if !defines && sig.get(k + 1).is_some_and(|t| t.token == Token::LParen) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn server_clause(cx: &mut Cx<'_>) -> Result<(Ident, Vec<OptionElem>)> {
+    cx.expect_word("SERVER")?;
+    let server = cx.ident()?;
+    let options = create_options(cx)?;
+    cx.finish()?;
+    Ok((server, options))
+}
+
+/// The actions of ALTER [FOREIGN] TABLE when one of them is OPTIONS.
+fn alter_table_options(cx: &mut Cx<'_>, foreign: bool) -> Result<ForeignStmt> {
+    let if_exists = parse_if_exists(cx)?;
+    cx.word("ONLY");
+    let table = cx.object_name()?;
+    cx.token(&Token::Mul);
+    let actions = cx.comma_list(|c| {
+        if at_word(c, "OPTIONS") {
+            return Ok((None, alter_options(c)?));
+        }
+        if !c.word("ALTER") {
+            return Err(PgError::unimplemented("SQL-14", "ALTER FOREIGN TABLE with OPTIONS and other actions"));
+        }
+        c.word("COLUMN");
+        let column = c.ident()?;
+        if !at_word(c, "OPTIONS") {
+            return Err(PgError::unimplemented("SQL-14", "ALTER FOREIGN TABLE with OPTIONS and other actions"));
+        }
+        Ok((Some(column), alter_options(c)?))
+    })?;
+    Ok(ForeignStmt::TableOptions { foreign, if_exists, table, actions })
+}
+
 fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
     let create = cx.word("CREATE");
     let alter = !create && cx.word("ALTER");
+    if alter && cx.word("TABLE") {
+        return alter_table_options(cx, false);
+    }
     if !create && !alter {
         cx.expect_word("DROP")?;
     }
@@ -935,6 +995,9 @@ fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
     let server = cx.word("SERVER");
     if !server {
         cx.expect_word("FOREIGN")?;
+        if alter && cx.word("TABLE") {
+            return alter_table_options(cx, true);
+        }
         cx.expect_word("DATA")?;
         cx.expect_word("WRAPPER")?;
     }
@@ -1013,7 +1076,7 @@ fn wrapper_functions(cx: &mut Cx<'_>) -> Result<Vec<WrapperFunction>> {
 }
 
 /// `[OPTIONS (name 'value', ...)]`.
-fn create_options(cx: &mut Cx<'_>) -> Result<Vec<OptionElem>> {
+pub(super) fn create_options(cx: &mut Cx<'_>) -> Result<Vec<OptionElem>> {
     if !cx.word("OPTIONS") {
         return Ok(Vec::new());
     }

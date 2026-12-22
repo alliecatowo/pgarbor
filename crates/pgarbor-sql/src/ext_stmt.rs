@@ -350,4 +350,6 @@ pub enum ForeignStmt {
     DropMapping { if_exists: bool, user: Ident, server: Ident },
     Alter { server: bool, name: Ident, action: AlterAct },
     Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
+    /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
+    TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
 }

@@ -14,7 +14,8 @@ use crate::ddl::schema::check_can_set_role;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
-use crate::snapshot::CatalogSnapshot;
+use crate::ddl::spec::ForeignTableSpec;
+use crate::snapshot::{CatalogSnapshot, ClassRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::oids;
@@ -72,6 +73,8 @@ pub enum ForeignDdl {
     DropMapping { if_exists: bool, user: MappingUser, server: String },
     Alter { kind: ForeignKind, name: String, action: AlterExt },
     Drop { kind: ForeignKind, if_exists: bool, names: Vec<String>, cascade: bool },
+    /// `ALTER [FOREIGN] TABLE` with OPTIONS actions: on the table (`None`) or on a column.
+    TableOptions { foreign: bool, if_exists: bool, table: QName, changes: Vec<(Option<String>, Vec<OptionChange>)> },
 }
 
 impl ForeignDdl {
@@ -89,6 +92,8 @@ impl ForeignDdl {
             ForeignDdl::DropMapping { .. } => "DROP USER MAPPING",
             ForeignDdl::Drop { kind: ForeignKind::Wrapper, .. } => "DROP FOREIGN DATA WRAPPER",
             ForeignDdl::Drop { kind: ForeignKind::Server, .. } => "DROP SERVER",
+            ForeignDdl::TableOptions { foreign: true, .. } => "ALTER FOREIGN TABLE",
+            ForeignDdl::TableOptions { foreign: false, .. } => "ALTER TABLE",
         }
     }
 }
@@ -332,6 +337,9 @@ impl<'a> CatalogTxn<'a> {
             ForeignDdl::Drop { kind, if_exists, names, cascade } => {
                 return self.drop_foreign(*kind, *if_exists, names, *cascade);
             }
+            ForeignDdl::TableOptions { foreign, if_exists, table, changes } => {
+                return self.alter_foreign_options(*foreign, *if_exists, table, changes);
+            }
             _ => {}
         }
         let prepared = match self.prepare_foreign(stmt)? {
@@ -449,7 +457,10 @@ impl<'a> CatalogTxn<'a> {
                 let check = self.server_check(&s, &m.options, class_oid::PG_USER_MAPPING)?;
                 stored(ExtObject::UserMapping(m), false, check)
             }
-            ForeignDdl::DropMapping { .. } | ForeignDdl::Alter { .. } | ForeignDdl::Drop { .. } => return Ok(None),
+            ForeignDdl::DropMapping { .. }
+            | ForeignDdl::Alter { .. }
+            | ForeignDdl::Drop { .. }
+            | ForeignDdl::TableOptions { .. } => return Ok(None),
         }))
     }
 
@@ -694,6 +705,120 @@ impl<'a> CatalogTxn<'a> {
         }
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
     }
+}
+
+/// Why the rows of foreign table `table` cannot be reached: its wrapper has no handler (55000).
+pub fn no_access(snap: &CatalogSnapshot, table: Oid) -> PgError {
+    let wrapper = snap
+        .relation(table)
+        .and_then(|r| r.foreign.as_ref())
+        .and_then(|f| snap.foreign_server(f.server))
+        .and_then(|s| snap.foreign_wrapper(s.wrapper));
+    match wrapper {
+        Some(w) if w.handler == 0 => PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("foreign-data wrapper \"{}\" has no handler", w.name),
+        ),
+        // A handler is a C function that returns callbacks.
+        Some(_) => PgError::unimplemented("CAT-13", "foreign-data wrapper handlers"),
+        None => errors::cache_lookup_failed("foreign table", table),
+    }
+}
+
+/// The user-defined validator calls for the options of a foreign table and of its columns.
+pub fn foreign_table_checks(env: &CatalogEnv, table: Oid) -> Result<Vec<OptionCheck>> {
+    let snap = env.snapshot();
+    let Some(f) = snap.relation(table).and_then(|r| r.foreign.as_ref()) else { return Ok(Vec::new()) };
+    let validator =
+        snap.foreign_server(f.server).and_then(|s| snap.foreign_wrapper(s.wrapper)).map_or(0, |w| w.validator);
+    let mut out = Vec::new();
+    out.extend(check_options(env, validator, &f.options, class_oid::PG_FOREIGN_TABLE)?);
+    for options in f.columns.values() {
+        out.extend(check_options(env, validator, options, class_oid::PG_ATTRIBUTE)?);
+    }
+    Ok(out)
+}
+
+impl<'a> CatalogTxn<'a> {
+    /// The end of CREATE FOREIGN TABLE (PG `CreateForeignTable`): the server and the options of `table`.
+    pub(crate) fn attach_foreign_table(&mut self, table: Oid, spec: &ForeignTableSpec) -> Result<()> {
+        let snap = self.snapshot()?;
+        let server = snap.foreign_server_by_name(&spec.server).ok_or_else(|| server_does_not_exist(&spec.server))?.clone();
+        self.require_server_usage(self.current_user(), &server)?;
+        let options = apply_option_changes(&[], &spec.options)?;
+        let mut columns = std::collections::BTreeMap::new();
+        for (name, changes) in &spec.columns {
+            let attnum = foreign_column(&snap, table, name)?;
+            columns.insert(attnum, apply_option_changes(&[], changes)?);
+        }
+        self.update_relation(table, |r| {
+            r.foreign = Some(ForeignTable { server: server.oid, options, columns });
+            Ok(())
+        })?;
+        foreign_table_checks(&self.env()?, table).map(|_| ())
+    }
+
+    fn alter_foreign_options(
+        &mut self,
+        foreign: bool,
+        if_exists: bool,
+        table: &QName,
+        changes: &[(Option<String>, Vec<OptionChange>)],
+    ) -> Result<()> {
+        let env = self.env()?;
+        let oid = match env.lookup_class(table.schema.as_deref(), &table.name)? {
+            Some(ClassRef::Relation(oid)) => oid,
+            Some(_) => return Err(errors::not_a(&table.name, if foreign { "foreign table" } else { "table" })),
+            None if if_exists => {
+                self.notice(PgError::notice(format!("relation \"{}\" does not exist, skipping", table.name)));
+                return Ok(());
+            }
+            None => return Err(env.missing_relation(table.schema.as_deref(), &table.name)),
+        };
+        self.require_owner(&ObjectAddress::relation(oid))?;
+        let snap = self.snapshot()?;
+        let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+        let Some(mut row) = rel.foreign.clone() else {
+            if foreign {
+                return Err(errors::not_a(&table.name, "foreign table"));
+            }
+            let on_column = changes.first().is_some_and(|(column, _)| column.is_some());
+            let action = if on_column { "ALTER COLUMN ... OPTIONS" } else { "OPTIONS" };
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action {action} cannot be performed on relation \"{}\"", rel.name),
+            )
+            .with_detail(format!("This operation is not supported for {}.", super::alter_table::kind_plural(rel.kind))));
+        };
+        for (column, changes) in changes {
+            match column {
+                None => row.options = apply_option_changes(&row.options, changes)?,
+                Some(name) => {
+                    let attnum = foreign_column(&snap, oid, name)?;
+                    let old = row.columns.remove(&attnum).unwrap_or_default();
+                    let new = apply_option_changes(&old, changes)?;
+                    if !new.is_empty() {
+                        row.columns.insert(attnum, new);
+                    }
+                }
+            }
+        }
+        self.update_relation(oid, |r| {
+            r.foreign = Some(row);
+            Ok(())
+        })?;
+        foreign_table_checks(&self.env()?, oid).map(|_| ())
+    }
+}
+
+fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16> {
+    let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+    rel.columns.iter().find(|c| !c.dropped && c.name == name).map(|c| c.attnum).ok_or_else(|| {
+        PgError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("column \"{name}\" of relation \"{}\" does not exist", rel.name),
+        )
+    })
 }
 
 fn stored(object: ExtObject, created: bool, check: Option<OptionCheck>) -> Outcome {

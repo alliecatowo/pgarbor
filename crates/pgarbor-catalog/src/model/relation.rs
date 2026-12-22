@@ -27,7 +27,7 @@ pub enum RelKind {
     MatView,
     /// 'c' composite type (`CREATE TYPE c AS (...)`).
     CompositeType,
-    /// 'f' foreign table (not supported; reserved).
+    /// 'f' foreign table.
     ForeignTable,
     /// 'p' partitioned table.
     PartitionedTable,
@@ -432,6 +432,18 @@ pub struct Relation {
     /// (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// `pg_foreign_table` row and column options of a foreign table (amendment pgarbor-catalog-foreign-data).
+    #[serde(default)]
+    pub foreign: Option<ForeignTable>,
+}
+
+/// What a foreign table has beyond a table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignTable {
+    pub server: Oid,
+    pub options: super::ext::GenericOptions,
+    /// `attfdwoptions` by column number; columns without options are left out.
+    pub columns: std::collections::BTreeMap<i16, super::ext::GenericOptions>,
 }
 
 /// A row-level security policy (`pg_policy`).

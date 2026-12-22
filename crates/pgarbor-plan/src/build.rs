@@ -321,7 +321,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .ok_or_else(|| internal(format!("could not open relation with OID {}", *oid)))?;
             let is_virtual = *oid < FIRST_NORMAL_OID;
             if !is_virtual {
-                st.note_relation(*oid);
+                st.note_relation(*oid)?;
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 if !only && !env.snapshot().inheritance_children(*oid).is_empty() {
                     let key = (st.current_level(), rt_index);

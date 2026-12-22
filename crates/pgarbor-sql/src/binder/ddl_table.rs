@@ -155,7 +155,15 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     }
     let pos = b.pos(&ct.name);
     reject_unsupported_table(ct, pos)?;
-    let layout = b.table_layout.take().unwrap_or_default();
+    let mut layout = b.table_layout.take().unwrap_or_default();
+    let foreign = layout.foreign.take();
+    if foreign.is_some() {
+        // PostgreSQL ignores what a foreign table cannot have.
+        for like in &mut layout.likes {
+            let o = &mut like.options;
+            (o.compression, o.identity, o.indexes, o.storage) = (false, false, false, false);
+        }
+    }
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
     let written = if ct.temporary {
@@ -183,10 +191,23 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         inherits: Vec::new(),
         extra: Default::default(),
     };
+    if let Some(f) = &foreign {
+        spec.kind = RelKind::ForeignTable;
+        spec.extra.foreign = Some(pgarbor_catalog::ddl::spec::ForeignTableSpec {
+            server: b.ident(&f.server),
+            options: super::ddl_ext::option_changes(b, &f.options),
+            columns: f.columns.iter().map(|(c, o)| (b.ident(c), super::ddl_ext::option_changes(b, o))).collect(),
+        });
+    }
     let exists = b.env.snapshot().class_in_namespace(namespace, &table).is_some();
     if exists && ct.if_not_exists {
         // transformCreateStmt stops here; the catalog reports the notice.
         return Ok(BoundStatement::CreateTable(Box::new(spec)));
+    }
+
+    if let Some((kind, pos)) = foreign.as_ref().and_then(|f| f.unsupported) {
+        let message = format!("{kind} constraints are not supported on foreign tables");
+        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message), pos));
     }
 
     // transformCreateStmt: columns, LIKE clauses, then PRIMARY KEY and UNIQUE.

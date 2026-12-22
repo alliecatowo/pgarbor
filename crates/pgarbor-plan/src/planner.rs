@@ -313,7 +313,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 return crate::inherit::plan_inherited_scan(st, lp, &inherited, table);
             }
             if !is_virtual {
-                st.note_relation(table.oid);
+                st.note_relation(table.oid)?;
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let scan_with_quals = LogicalScan {

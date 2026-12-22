@@ -232,7 +232,7 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
         }
     }
     for s in seqs {
-        st.note_relation(s);
+        st.note_dependency(s);
     }
 }
 
@@ -715,7 +715,7 @@ fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, 
 fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode> {
     let target = &ins.target;
     let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid);
+    st.note_relation(target.oid)?;
 
     // Supplied columns that OVERRIDING USER VALUE discards: their defaults are used instead.
     let mut kept: Vec<usize> = Vec::with_capacity(ins.columns.len());
@@ -925,7 +925,7 @@ fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &
 fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
     let target = &upd.target;
     let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid);
+    st.note_relation(target.oid)?;
     check_update_targets(target, &upd.assignments)?;
 
     let (input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, upd.where_.as_ref())?;
@@ -971,7 +971,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
 fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode> {
     let target = &del.target;
     let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid);
+    st.note_relation(target.oid)?;
 
     let (input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, del.where_.as_ref())?;
 

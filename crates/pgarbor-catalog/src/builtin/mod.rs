@@ -295,6 +295,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     force_row_security: false,
                     policies: Vec::new(),
                     rules: Vec::new(),
+                    foreign: None,
                     view: system_view_def(r.oid).map(|d| ViewDef {
                         query: StoredExpr::new(d),
                         check_option: None,

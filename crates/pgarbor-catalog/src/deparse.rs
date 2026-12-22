@@ -1422,6 +1422,7 @@ mod tests {
             force_row_security: false,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
