@@ -35,3 +35,11 @@ fn drop_schema_cascade_takes_policies_that_use_its_tables() {
     ));
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_policy"), json!([[0]]));
 }
+
+#[test]
+fn policy_reads_the_whole_row() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(a int); CREATE POLICY p ON t USING (t IS NOT NULL)"));
+    assert_eq!(c.rows("main", "SELECT qual FROM pg_policies"), json!([["(t.* IS NOT NULL)"]]));
+}

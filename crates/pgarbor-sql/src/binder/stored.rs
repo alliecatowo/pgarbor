@@ -246,7 +246,10 @@ pub fn row_type_of(b: &Binder, oid: Oid) -> Option<TypeId> {
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
     let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
-    let row = row.map(|entry| quote_identifier(&entry.alias)).transpose()?;
+    let env = b.env;
+    // A policy is bound over the relation itself, whose whole row is written with its name.
+    let name = row.map(|entry| entry.alias.as_str()).or_else(|| table.and_then(|oid| env.snapshot().relation(oid)).map(|r| r.name.as_str()));
+    let row = name.map(quote_identifier).transpose()?;
     store_expr_as(b, bound, table, &StoredColumnNamer { names: column_names, row })
 }
 
