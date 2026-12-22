@@ -222,7 +222,8 @@ fn is_operator(t: Option<&Token>) -> bool {
 fn definition_list(c: &Cur, open: usize) -> Result<Vec<String>> {
     let after = c.after_group(open);
     let close = after.saturating_sub(1);
-    if !matches!(c.tok(close), Some(Token::RParen)) {
+    // gram.y `definition` needs at least one element.
+    if !matches!(c.tok(close), Some(Token::RParen)) || close == open + 1 {
         return Err(c.syntax_error(close));
     }
     let mut out = Vec::new();

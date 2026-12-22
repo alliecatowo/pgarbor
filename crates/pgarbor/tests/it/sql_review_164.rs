@@ -251,3 +251,19 @@ fn sql_routines_reject_shell_types_without_body_checks() {
     }
     execute(&mut s, "CREATE FUNCTION f(sh) RETURNS sh LANGUAGE internal AS 'int4in'");
 }
+
+#[test]
+fn empty_storage_option_lists_are_syntax_errors() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int)");
+    for sql in [
+        "ALTER TABLE t ADD UNIQUE (id) WITH ()",
+        "ALTER TABLE t ADD PRIMARY KEY (id) WITH ()",
+        "CREATE TABLE u(id int UNIQUE WITH ())",
+        "CREATE INDEX ON t(id) WITH ()",
+    ] {
+        let error = s.simple_query(sql).expect_err("empty list");
+        assert_eq!(error.sqlstate.code(), "42601", "{sql}: {}", error.message);
+        assert_eq!(error.message, "syntax error at or near \")\"", "{sql}");
+    }
+}
