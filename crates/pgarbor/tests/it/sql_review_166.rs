@@ -491,3 +491,34 @@ fn exclusion_on_conflict_do_nothing_does_not_wait_for_a_locked_row() {
     }
     execute(&mut a, "COMMIT");
 }
+
+#[test]
+fn exclusion_check_stops_waiting_when_the_conflicting_version_is_rolled_back() {
+    let changed = "UPDATE t SET k = 2 WHERE k = 1";
+    for (begin, write, end) in [
+        ("SAVEPOINT s", changed, "ROLLBACK TO s"),
+        ("SAVEPOINT s; SAVEPOINT r", "UPDATE t SET k = 2 WHERE k = 1; RELEASE r", "ROLLBACK TO s"),
+        ("SAVEPOINT s", "INSERT INTO t VALUES (2)", "ROLLBACK TO s"),
+    ] {
+        let (db, mut a) = setup();
+        execute(&mut a, "CREATE TABLE t(k int, EXCLUDE USING btree (k WITH =))");
+        execute(&mut a, "BEGIN");
+        execute(&mut a, "INSERT INTO t VALUES (1)");
+        execute(&mut a, begin);
+        execute(&mut a, write);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let insert = scope.spawn(move || {
+                let mut b = session(db, "main");
+                execute(&mut b, "SET lock_timeout = '2s'");
+                execute(&mut b, "INSERT INTO t VALUES (2)");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!insert.is_finished(), "{write}: did not wait");
+            // `a` stays open: the insert must finish without it.
+            execute(&mut a, end);
+            insert.join().expect("insert thread");
+        });
+        execute(&mut a, "ROLLBACK");
+    }
+}

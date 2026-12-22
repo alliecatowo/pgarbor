@@ -3,7 +3,8 @@
 //! a row out of the constraint.
 //!
 //! A check looks at the latest committed rows, not the statement snapshot's, and at the rows other
-//! transactions have written but not committed, which each announces once its check has passed.
+//! transactions have written but not committed, which each announces once its check has passed,
+//! together with a lock that lasts as long as the announcing subtransaction ([`publisher_key`]).
 //! Checks of one constraint are serialized by a key lock on the index prefix, which is never held
 //! while waiting for a row: a writer marks the row it inserts, updates or deletes ([`mark_writer`]),
 //! and a conflict with a marked row waits for the writer to finish before it is judged again. An
@@ -61,8 +62,16 @@ fn writer_key(index: Oid, rowid: u64) -> Vec<u8> {
     key
 }
 
-/// Called before row `rowid` is deleted from, or updated in, the exclusion constraint of `idx`, and
-/// before a new row is announced.
+/// Held by the subtransaction that announces a row, until it is rolled back or the transaction ends.
+fn publisher_key(index: Oid, txn: u64, subxact: u32) -> Vec<u8> {
+    let mut key = index_key::index_prefix(index).to_vec();
+    key.push(0xfe);
+    key.extend_from_slice(&txn.to_be_bytes());
+    key.extend_from_slice(&subxact.to_be_bytes());
+    key
+}
+
+/// Called before row `rowid` is deleted from, or updated in, the exclusion constraint of `idx`.
 pub(crate) fn mark_writer(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
     ex.txn().lock_and_read_latest(&writer_key(idx.oid, rowid), LockMode::ForUpdate, WaitPolicy::Block)?;
     Ok(())
@@ -140,23 +149,30 @@ pub(crate) fn check_visible(ex: &mut Executor, td: &TableDesc, c: &Conflict) -> 
 /// Let other transactions' checks see row `rowid`, which has just passed this one's.
 fn publish(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<()> {
     let Some(image) = latest_image(ex, td, rowid)? else { return Ok(()) };
-    mark_writer(ex, idx, rowid)?;
-    ex.txn().announce(&index_key::index_prefix(idx.oid), rowid, image);
+    let (txn, subxact) = ex.txn().writer_id();
+    // The announced value is the lock to wait on, followed by the row.
+    let mut value = publisher_key(idx.oid, txn, subxact);
+    ex.txn().lock_and_read_latest(&value, LockMode::ForUpdate, WaitPolicy::Block)?;
+    value.extend_from_slice(&image);
+    ex.txn().announce(&index_key::index_prefix(idx.oid), rowid, value);
     Ok(())
 }
 
-/// The mark of an unfinished writer whose uncommitted row conflicts with `new_values`.
+/// The lock of an unfinished subtransaction whose uncommitted row conflicts with `new_values`.
 fn pending_writer(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, new_values: &[Datum]) -> Result<Option<Vec<u8>>> {
     let mut ticks = 0u32;
-    for (rowid, image) in ex.txn().announced_by_others(&index_key::index_prefix(idx.oid)) {
+    let key_len = publisher_key(idx.oid, 0, 0).len();
+    for (_, value) in ex.txn().announced_by_others(&index_key::index_prefix(idx.oid)) {
         ex.tick(&mut ticks)?;
-        let other = rowstore::decode_row(td, &image, None)?;
+        let Some((writer, image)) = value.split_at_checked(key_len) else {
+            return Err(PgError::internal(format!("short announcement for index \"{}\"", idx.name)));
+        };
+        let other = rowstore::decode_row(td, image, None)?;
         let Some(values) = values_of(ex, idx, &other)? else { continue };
         if conflicts(ex, idx, &values, new_values)? {
-            let writer = writer_key(idx.oid, rowid);
-            // A free mark means the write was rolled back to a savepoint.
-            if !ex.txn().wait_for_key(&writer, WaitPolicy::NoWait)? {
-                return Ok(Some(writer));
+            // A free lock means the write was rolled back to a savepoint.
+            if !ex.txn().wait_for_key(writer, WaitPolicy::NoWait)? {
+                return Ok(Some(writer.to_vec()));
             }
         }
     }
