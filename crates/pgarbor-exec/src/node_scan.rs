@@ -748,6 +748,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
         perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;
     }
+    perm::require_catalog_select(&b.cx.se, n.table.oid, &n.table.name, n.table.check_as)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         width: node.width(),
