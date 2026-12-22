@@ -2013,3 +2013,17 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod check_heap_option_tests {
+    use super::check_heap_option;
+
+    #[test]
+    fn create_table_storage_parameters_use_the_heap_reloptions() {
+        assert!(check_heap_option("autovacuum_enabled", "off").is_ok());
+        assert!(check_heap_option("autovacuum_enabled", "perhaps").is_err());
+        assert!(check_heap_option("fillfactor", "70").is_ok());
+        let e = check_heap_option("no_such_option", "1").unwrap_err();
+        assert_eq!(e.message, "unrecognized parameter \"no_such_option\"");
+    }
+}
