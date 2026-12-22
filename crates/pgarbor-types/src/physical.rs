@@ -199,6 +199,8 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
             let widest = attrs
                 .iter_mut()
                 .flatten()
+                // max_by_key keeps the last equal candidate; reverse to keep the first attribute.
+                .rev()
                 .filter(|(s, size)| {
                     s.len == -1 && (if main { s.storage == b'm' } else { matches!(s.storage, b'x' | b'e') })
                         && *size > max_align(TOAST_POINTER)
@@ -310,6 +312,14 @@ mod tests {
         assert_eq!(size(1562, "101010101010"), 7);
         assert_eq!(size(16, "t"), 1);
         assert_eq!(size(1186, "1 day"), 16);
+    }
+
+    #[test]
+    fn equal_toast_candidates_keep_attribute_order() {
+        let env = builtin_env();
+        let text = Datum::text("x".repeat(1097));
+        let types = [TypeId::TEXT, TypeId::BOOL, TypeId::TEXT];
+        assert_eq!(tuple_size(env, &types, &[text.clone(), Datum::Bool(true), text]).expect("tuple"), 1145);
     }
 
     #[test]

@@ -648,6 +648,20 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+        for statistic in self.data.statistics_objects() {
+            let mut updated = statistic.clone();
+            let mut changed = false;
+            for expr in &mut updated.exprs {
+                if let Some(new) = rewrite_if(expr, false, &addr, &change, rewriter, &env)? {
+                    *expr = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                puts.push(CatalogObject::Ext(ExtObject::Statistic(updated)));
+            }
+        }
+
         for o in puts {
             self.put(o)?;
         }

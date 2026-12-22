@@ -553,6 +553,20 @@ mod tests {
     }
 
     #[test]
+    fn exact_variadic_expansion_obeys_search_path() {
+        let env = registry::builtin_env();
+        let earlier = FuncCandidate {
+            oid: 16384, name: "f".into(), arg_types: vec![3905], arg_names: vec![String::new()],
+            variadic: 3904, ndefaults: 0, ret: oids::INT4, retset: false, kind: ProcKind::Function, path_pos: 1,
+        };
+        let later = FuncCandidate {
+            oid: 16385, arg_types: vec![3904], variadic: 0, path_pos: 2, ..earlier.clone()
+        };
+        let resolved = resolve_function(env, &call("f", &[3904]), &[earlier, later]).expect("resolve");
+        assert_eq!(resolved.oid, 16384);
+    }
+
+    #[test]
     fn abs_unknown_is_float8() {
         let r = resolve("abs", &[oids::UNKNOWN]).unwrap();
         assert_eq!(r.ret.oid, 701);

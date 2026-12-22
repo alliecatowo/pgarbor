@@ -139,9 +139,13 @@ fn owner_name(snap: &CatalogSnapshot, oid: Oid) -> String {
     snap.indexes().roles.get(&oid).map(|r| r.name.clone()).unwrap_or_else(|| format!("unknown (OID={oid})"))
 }
 
-/// Row-level security hides statistics from everyone but the owner's members.
+/// Match the effective row-security check of table reads, including FORCE and BYPASSRLS.
 fn hidden_by_row_security(ctx: &ScanContext, graph: &RoleGraph, table: &Relation) -> Result<bool> {
-    Ok(table.row_security && !graph.has_privs_of_role(ctx.env.current_user(), table.owner)?)
+    let user = ctx.env.current_user();
+    if !table.row_security || ctx.env.snapshot().role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    Ok(table.force_row_security || !graph.has_privs_of_role(user, table.owner)?)
 }
 
 fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
