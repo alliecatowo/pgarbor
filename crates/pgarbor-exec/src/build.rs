@@ -127,10 +127,13 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     };
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
     // A statement that writes reads the data as it was when it started. Plain DML without
-    // sub-queries reads its whole input before writing, so it needs no view.
+    // sub-queries reads its whole input before writing, so it needs no view, unless it may call a
+    // STABLE function, which runs its own queries with the statement's view between the writes.
+    let dml = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     let reads_after_writes = modify_ctes
-        || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
-            && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
+        || (dml
+            && (!(plan.subplans.is_empty() && plan.ctes.is_empty())
+                || cx.se.env.snapshot().has_non_volatile_functions()));
     let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
