@@ -1,0 +1,447 @@
+//! The `default` text search parser: splits text into typed tokens the way PostgreSQL's does.
+
+pub const ASCIIWORD: u8 = 1;
+pub const WORD: u8 = 2;
+pub const NUMWORD: u8 = 3;
+pub const EMAIL: u8 = 4;
+pub const URL: u8 = 5;
+pub const HOST: u8 = 6;
+pub const SFLOAT: u8 = 7;
+pub const VERSION: u8 = 8;
+pub const HWORD_NUMPART: u8 = 9;
+pub const HWORD_PART: u8 = 10;
+pub const HWORD_ASCIIPART: u8 = 11;
+pub const BLANK: u8 = 12;
+pub const TAG: u8 = 13;
+pub const PROTOCOL: u8 = 14;
+pub const NUMHWORD: u8 = 15;
+pub const ASCIIHWORD: u8 = 16;
+pub const HWORD: u8 = 17;
+pub const URL_PATH: u8 = 18;
+pub const FILE: u8 = 19;
+pub const FLOAT: u8 = 20;
+pub const INT: u8 = 21;
+pub const UINT: u8 = 22;
+pub const ENTITY: u8 = 23;
+
+/// `ts_token_type('default')`: alias and description of token ids 1..=23.
+pub const TOKEN_TYPES: [(&str, &str); 23] = [
+    ("asciiword", "Word, all ASCII"),
+    ("word", "Word, all letters"),
+    ("numword", "Word, letters and digits"),
+    ("email", "Email address"),
+    ("url", "URL"),
+    ("host", "Host"),
+    ("sfloat", "Scientific notation"),
+    ("version", "Version number"),
+    ("hword_numpart", "Hyphenated word part, letters and digits"),
+    ("hword_part", "Hyphenated word part, all letters"),
+    ("hword_asciipart", "Hyphenated word part, all ASCII"),
+    ("blank", "Space symbols"),
+    ("tag", "XML tag"),
+    ("protocol", "Protocol head"),
+    ("numhword", "Hyphenated word, letters and digits"),
+    ("asciihword", "Hyphenated word, all ASCII"),
+    ("hword", "Hyphenated word, all letters"),
+    ("url_path", "URL path"),
+    ("file", "File or path name"),
+    ("float", "Decimal notation"),
+    ("int", "Signed integer"),
+    ("uint", "Unsigned integer"),
+    ("entity", "XML entity"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token<'a> {
+    pub kind: u8,
+    pub text: &'a str,
+}
+
+/// PostgreSQL counts non-ASCII decimal digits as letters: they join words but do not make a
+/// word a `numword`. First code point of each run of ten (Unicode `Nd`).
+const DIGIT_BLOCKS: &[u32] = &[
+    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
+    0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90, 0x1B50, 0x1BB0,
+    0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+];
+
+/// Combining marks and zero-width characters, which stay inside a word.
+const ZERO_WIDTH: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    (0x0591, 0x05C7),
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x0900, 0x0903),
+    (0x093A, 0x094F),
+    (0x0951, 0x0957),
+    (0x200B, 0x200F),
+    (0x20D0, 0x20FF),
+    (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F),
+];
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit()
+}
+
+fn is_word_char(c: char) -> bool {
+    let u = u32::from(c);
+    c.is_alphanumeric() && (c.is_alphabetic() || is_digit(c))
+        || DIGIT_BLOCKS.iter().any(|b| (*b..*b + 10).contains(&u))
+        || ZERO_WIDTH.iter().any(|(a, b)| (*a..=*b).contains(&u))
+}
+
+/// Byte-level lookahead over the input. All multi-character token forms are ASCII.
+struct Text<'a>(&'a str);
+
+impl Text<'_> {
+    fn at(&self, i: usize) -> u8 {
+        self.0.as_bytes().get(i).copied().unwrap_or(0)
+    }
+    fn char_at(&self, i: usize) -> Option<char> {
+        self.0.get(i..).and_then(|s| s.chars().next())
+    }
+    fn run(&self, mut i: usize, f: impl Fn(u8) -> bool) -> usize {
+        while i < self.0.len() && f(self.at(i)) {
+            i += 1;
+        }
+        i
+    }
+    fn digits(&self, i: usize) -> usize {
+        self.run(i, |c| c.is_ascii_digit())
+    }
+    fn alnum(&self, i: usize) -> usize {
+        self.run(i, |c| c.is_ascii_alphanumeric())
+    }
+    fn word_end(&self, mut i: usize) -> usize {
+        while let Some(c) = self.char_at(i).filter(|c| is_word_char(*c)) {
+            i += c.len_utf8();
+        }
+        i
+    }
+
+    /// `[A-Za-z0-9]+([<sep>][A-Za-z0-9]+)*`, or `i` when there is none.
+    fn joined(&self, i: usize, sep: &[u8]) -> usize {
+        let mut end = self.alnum(i);
+        while end > i && sep.contains(&self.at(end)) && self.at(end + 1).is_ascii_alphanumeric() {
+            end = self.alnum(end + 1);
+        }
+        end
+    }
+
+    /// Dot-separated labels ending in a top-level domain of two or more letters.
+    fn domain(&self, i: usize) -> Option<usize> {
+        let mut end = self.joined(i, b"-_");
+        if end == i {
+            return None;
+        }
+        let mut best = None;
+        while self.at(end) == b'.' && self.at(end + 1).is_ascii_alphanumeric() {
+            let start = end + 1;
+            let letters = self.run(start, |c| c.is_ascii_alphabetic());
+            if letters - start >= 2 && !self.at(letters).is_ascii_digit() {
+                best = Some(letters);
+            }
+            end = self.joined(start, b"-_");
+        }
+        best
+    }
+
+    /// A domain with an optional port.
+    fn host(&self, i: usize) -> Option<usize> {
+        let end = self.domain(i)?;
+        if self.at(end) == b':' && self.at(end + 1).is_ascii_digit() {
+            return Some(self.digits(end + 1));
+        }
+        Some(end)
+    }
+
+    fn email(&self, i: usize) -> Option<usize> {
+        let at = self.joined(i, b"._-");
+        if at == i || self.at(at) != b'@' {
+            return None;
+        }
+        self.host(at + 1)
+    }
+
+    /// End of the URL path that starts at `i`, if there is one.
+    fn url_path(&self, i: usize) -> Option<usize> {
+        let part = |c: u8| c.is_ascii_graphic() && !b"<>|^`{}[]\\'\"".contains(&c);
+        (self.at(i) == b'/' && part(self.at(i + 1))).then(|| self.run(i + 1, part))
+    }
+
+    fn protocol(&self, i: usize) -> Option<usize> {
+        let end = self.run(i, |c| c.is_ascii_alphabetic());
+        (end > i && self.0.get(end..).is_some_and(|s| s.starts_with("://"))).then_some(end + 3)
+    }
+
+    /// The rest of a file or path name, from a position inside it.
+    fn path_tail(&self, mut i: usize) -> usize {
+        let segment = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        loop {
+            let (c, next) = (self.at(i), self.at(i + 1));
+            if segment(c) || c == b'-' {
+                i += 1;
+            } else if c == b'/' && (segment(next) || next == b'.' || next == b'~') {
+                i += 1;
+                if next == b'~' {
+                    i += 1;
+                } else if next == b'.' {
+                    i += if self.at(i + 1) == b'.' { 2 } else { 1 };
+                }
+            } else if c == b'.' && segment(next) {
+                i += 1;
+            } else {
+                return i;
+            }
+        }
+    }
+
+    /// A file or path name starting at `i`.
+    fn file(&self, i: usize) -> Option<usize> {
+        let segment = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let next = self.at(i + 1);
+        match self.at(i) {
+            b'/' => {
+                if segment(next) {
+                    Some(self.path_tail(i + 1))
+                } else if next == b'.' && self.at(i + 2) == b'.' {
+                    Some(self.path_tail(i + 3))
+                } else if next == b'.' && segment(self.at(i + 2)) {
+                    Some(self.path_tail(i + 2))
+                } else {
+                    None
+                }
+            }
+            b'~' if next == b'/' => self.file(i + 1),
+            b'~' => segment(next).then(|| self.path_tail(i + 1)),
+            b'.' if next == b'/' => self.file(i + 1),
+            // `..` is a path only when it stands alone or is followed by a slash.
+            b'.' if next == b'.' => {
+                let after = self.at(i + 2);
+                (after == 0 || after == b'/' || after.is_ascii_whitespace()).then(|| self.path_tail(i + 2))
+            }
+            c if c.is_ascii_alphanumeric() => {
+                let end = self.alnum(i);
+                let (c, next) = (self.at(end), self.at(end + 1));
+                let joins = (c == b'/' && (segment(next) || next == b'.' || next == b'~'))
+                    || (c == b'.' && segment(next));
+                joins.then(|| self.path_tail(end))
+            }
+            _ => None,
+        }
+    }
+
+    /// A number starting with a digit: version, scientific or decimal notation.
+    fn number(&self, i: usize) -> Option<(u8, usize)> {
+        let int_end = self.digits(i);
+        if int_end == i {
+            return None;
+        }
+        let mut end = int_end;
+        let mut groups = 1;
+        while self.at(end) == b'.' && self.at(end + 1).is_ascii_digit() {
+            end = self.digits(end + 1);
+            groups += 1;
+        }
+        if groups > 2 {
+            return Some((VERSION, end));
+        }
+        if matches!(self.at(end), b'e' | b'E') {
+            let sign = usize::from(matches!(self.at(end + 1), b'+' | b'-'));
+            if self.at(end + 1 + sign).is_ascii_digit() {
+                return Some((SFLOAT, self.digits(end + 1 + sign)));
+            }
+        }
+        Some((if groups == 2 { FLOAT } else { UINT }, end))
+    }
+
+    fn tag(&self, i: usize) -> Option<usize> {
+        let rest = self.0.get(i..)?;
+        if rest.starts_with("<!--") {
+            return rest[4..].find("-->").map(|n| i + 4 + n + 3);
+        }
+        let mut j = i + 1;
+        if matches!(self.at(j), b'/' | b'!' | b'?') {
+            j += 1;
+        }
+        if !self.at(j).is_ascii_alphabetic() {
+            return None;
+        }
+        j = self.run(j, |c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'_'));
+        match self.at(j) {
+            b'>' => return Some(j + 1),
+            b'/' if self.at(j + 1) == b'>' => return Some(j + 2),
+            c if !c.is_ascii_whitespace() => return None,
+            _ => {}
+        }
+        let mut quote = 0;
+        while j < self.0.len() {
+            let c = self.at(j);
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'>' {
+                return Some(j + 1);
+            } else if c == b'<' {
+                return None;
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn entity(&self, i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        let end = if self.at(j) == b'#' {
+            j += 1;
+            if matches!(self.at(j), b'x' | b'X') {
+                j += 1;
+                let end = self.run(j, |c| c.is_ascii_hexdigit());
+                (end > j).then_some(end)?
+            } else {
+                let end = self.digits(j);
+                (end > j).then_some(end)?
+            }
+        } else if self.at(j).is_ascii_alphabetic() {
+            self.alnum(j)
+        } else {
+            return None;
+        };
+        (self.at(end) == b';').then_some(end + 1)
+    }
+
+    fn word_kind(&self, start: usize, end: usize, ascii: u8, letters: u8, numeric: u8) -> u8 {
+        let word = &self.0[start..end];
+        if word.chars().any(is_digit) {
+            numeric
+        } else if word.is_ascii() {
+            ascii
+        } else {
+            letters
+        }
+    }
+}
+
+/// Split `input` into tokens. Hyphenated words and URLs yield the whole followed by their parts.
+pub fn parse(input: &str) -> Vec<Token<'_>> {
+    let t = Text(input);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        i = token(&t, input, i, &mut out);
+    }
+    out
+}
+
+/// Append the token (or compound of tokens) at `i` and return the position after it.
+fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -> usize {
+    let mut emit = |kind: u8, from: usize, to: usize| out.push(Token { kind, text: &input[from..to] });
+    let c = t.at(i);
+    if c.is_ascii_alphanumeric() {
+        if let Some(end) = t.email(i) {
+            emit(EMAIL, i, end);
+            return end;
+        }
+        if let Some(end) = t.host(i) {
+            if let Some(path) = t.url_path(end) {
+                emit(URL, i, path);
+                emit(HOST, i, end);
+                emit(URL_PATH, end, path);
+                return path;
+            }
+            emit(HOST, i, end);
+            return end;
+        }
+        if let Some(end) = t.protocol(i) {
+            emit(PROTOCOL, i, end);
+            return end;
+        }
+    }
+    if c.is_ascii_digit() {
+        let run = t.alnum(i);
+        if t.at(run) == b'/' {
+            if let Some(end) = t.file(i) {
+                emit(FILE, i, end);
+                return end;
+            }
+        }
+        if let Some((kind, end)) = t.number(i) {
+            // Digits running into letters form a word unless they already read as a number.
+            if kind != UINT || !t.char_at(end).is_some_and(is_word_char) {
+                emit(kind, i, end);
+                return end;
+            }
+        }
+    }
+    if let Some(end) = t.file(i) {
+        emit(FILE, i, end);
+        return end;
+    }
+    let Some(first) = t.char_at(i) else { return input.len() };
+    if is_word_char(first) {
+        let end = t.word_end(i);
+        let has_letter = |from: usize, to: usize| input[from..to].chars().any(|c| !is_digit(c));
+        let mut parts = vec![(i, end)];
+        let mut last = end;
+        while has_letter(i, end) && t.at(last) == b'-' {
+            let next = t.word_end(last + 1);
+            if next == last + 1 || !has_letter(last + 1, next) {
+                break;
+            }
+            parts.push((last + 1, next));
+            last = next;
+        }
+        if parts.len() == 1 {
+            emit(t.word_kind(i, end, ASCIIWORD, WORD, NUMWORD), i, end);
+            return end;
+        }
+        emit(t.word_kind(i, last, ASCIIHWORD, HWORD, NUMHWORD), i, last);
+        for (n, (from, to)) in parts.iter().copied().enumerate() {
+            if n > 0 {
+                emit(BLANK, from - 1, from);
+            }
+            emit(t.word_kind(from, to, HWORD_ASCIIPART, HWORD_PART, HWORD_NUMPART), from, to);
+        }
+        // A following "-123" is punctuation and a number, not a signed number.
+        if t.at(last) == b'-' && t.at(last + 1).is_ascii_digit() {
+            emit(BLANK, last, last + 1);
+            return last + 1;
+        }
+        return last;
+    }
+    if c == b'<' {
+        if let Some(end) = t.tag(i) {
+            emit(TAG, i, end);
+            return end;
+        }
+    }
+    if c == b'&' {
+        if let Some(end) = t.entity(i) {
+            emit(ENTITY, i, end);
+            return end;
+        }
+    }
+    if matches!(c, b'+' | b'-') {
+        if let Some((kind, end)) = t.number(i + 1) {
+            if kind != VERSION {
+                emit(if kind == UINT { INT } else { kind }, i, end);
+                return end;
+            }
+        }
+    }
+    // A run of everything that cannot start another token.
+    let mut end = i + first.len_utf8();
+    while let Some(c) = t.char_at(end) {
+        if is_word_char(c) || matches!(c, '<' | '-' | '+' | '&' | '/') {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    emit(BLANK, i, end);
+    end
+}

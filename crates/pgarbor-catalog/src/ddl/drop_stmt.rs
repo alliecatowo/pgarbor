@@ -29,7 +29,7 @@
 //!   `cannot drop type t because table t requires it` HINT `You can drop table t instead.`; on an
 //!   array type -> `cannot drop type t[] because type t requires it`. DROP TYPE on a composite type
 //!   (a `CompositeType` relation) drops the relation. DROP DOMAIN on a non-domain -> 42809
-//!   `e is not a domain` (`errors::not_a_domain`, unquoted).
+//!   `"e" is not a domain` (`errors::drop_not_a_domain`, quoted as written).
 //! - system objects: relations in pg_catalog/information_schema -> 42501 `permission denied: "pg_class"
 //!   is a system catalog`; schemas `pg_catalog`, `pg_toast`, `information_schema` -> 2BP01
 //!   `cannot drop schema pg_catalog because it is required by the database system`
@@ -355,7 +355,11 @@ impl<'a> CatalogTxn<'a> {
         if kind == DropKind::Domain {
             let is_domain = snap.type_obj(oid).is_some_and(|ty| ty.is_domain());
             if !is_domain {
-                return Err(errors::not_a_domain(&format_type(env, oid, -1)?));
+                let written = match schema {
+                    Some(s) => format!("{s}.{}", t.name),
+                    None => t.name.clone(),
+                };
+                return Err(errors::drop_not_a_domain(&written));
             }
         }
         // DROP TYPE on a composite type's rowtype drops the relation itself (PG RemoveTypeById).

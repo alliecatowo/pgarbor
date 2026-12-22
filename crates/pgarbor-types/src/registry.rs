@@ -170,6 +170,17 @@ pub fn array_type_of(env: &dyn TypeEnv, elem: Oid) -> Option<Oid> {
     env.type_info(elem).map(|t| t.array).filter(|a| *a != 0)
 }
 
+/// `provariadic` of a VARIADIC parameter whose declared type is the polymorphic array `t` (PG
+/// `ProcedureCreate`): `anyarray` expands to `anyelement`, `anycompatiblearray` to `anycompatible`.
+/// None for every other type, which goes through `element_type_of`.
+pub fn polymorphic_variadic_element(t: Oid) -> Option<Oid> {
+    match t {
+        oids::ANYARRAY => Some(oids::ANYELEMENT),
+        oids::ANYCOMPATIBLEARRAY => Some(oids::ANYCOMPATIBLE),
+        _ => None,
+    }
+}
+
 /// Element type of an array type (e.g. 1007 → 23), or None if `oid` is not an array type
 /// (PG `get_element_type`; `name` and `point` have typelem but are not arrays: returns None).
 pub fn element_type_of(env: &dyn TypeEnv, oid: Oid) -> Option<Oid> {

@@ -10,7 +10,7 @@ use sqlparser::tokenizer::{Location, Span};
 
 /// Line index of a query string.
 // CONTRACT
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceMap {
     text: String,
     /// For each line: (character index of its first char, byte index of its first char).

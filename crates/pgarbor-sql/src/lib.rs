@@ -37,12 +37,14 @@ pub mod parser_sqljson;
 pub mod plpgsql;
 pub mod rewrite;
 pub mod rule_syntax;
+pub mod schema_elements;
 pub mod source;
 pub mod strict_check;
 pub mod syntax_error;
+pub mod table_layout;
 pub mod view_trailer_opts;
 
 pub use binder::{bind, BindContext, BindOutput, BindSession};
 pub use ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind};
-pub use parser::{parse, parse_expr_text, parse_one, Parsed, RawStatement};
+pub use parser::{parse, parse_expr_text, parse_one, parse_routine_body, Parsed, RawStatement};
 pub use source::SourceMap;

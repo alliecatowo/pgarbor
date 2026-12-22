@@ -22,7 +22,7 @@
 //! 4. wait up to `shutdown_grace` for `registry` to become empty (poll 20 ms);
 //! 5. `registry.close_all_sockets()`, then wait up to 2 s more; connection threads still running after
 //!    that are detached (never block forever).
-//! Does NOT close the `Database` (the CLI owns that: `db.close()`, see `serve` in the CLI).
+//!    Does NOT close the `Database` (the CLI owns that: `db.close()`, see `serve` in the CLI).
 //!
 //! ## Addresses and URLs
 //! `url(user, database)`: first TCP listener: `postgres://{user}@{host}:{port}/{database}?sslmode=disable`

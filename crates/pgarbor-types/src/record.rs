@@ -204,6 +204,8 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
         Datum::Bits(_) => TypeId::of(crate::oids::BIT),
+        Datum::TsVector(_) => TypeId::of(crate::oids::TSVECTOR),
+        Datum::TsQuery(_) => TypeId::of(crate::oids::TSQUERY),
         Datum::Uuid(_) => TypeId::UUID,
         Datum::Date(_) => TypeId::DATE,
         Datum::Time(_) => TypeId::TIME,

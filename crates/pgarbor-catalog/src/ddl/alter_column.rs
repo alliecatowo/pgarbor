@@ -339,6 +339,12 @@ fn check_option_value(name: &str, value: &str, ty: &OptTy) -> Result<()> {
     Ok(())
 }
 
+/// Validate one heap storage parameter for `CREATE TABLE ... WITH (name = value)` (PG `heap_reloptions`):
+/// the names, types and ranges of `ALTER TABLE ... SET (..)` (`HEAP_OPTIONS`), with the same messages.
+pub fn check_heap_option(full_name: &str, value: &str) -> Result<()> {
+    validate_option(HEAP_OPTIONS, full_name, value)
+}
+
 /// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`.
 fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> {
     let (ns, base) = match full_name.split_once('.') {
@@ -911,21 +917,9 @@ impl<'a> CatalogTxn<'a> {
 
         match attr {
             ColumnAttribute::Statistics(n) => {
-                let mut target = *n;
-                if target != -1 {
-                    if target < 0 {
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("statistics target {target} is too low"),
-                        ));
-                    }
-                    if target > 10000 {
-                        target = 10000;
-                        self.notice(warning(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("lowering statistics target to {target}"),
-                        ));
-                    }
+                let (stored, clamped) = crate::ddl::statistics::check_statistics_target(*n)?;
+                if let Some(w) = clamped {
+                    self.notice(w);
                 }
                 let idx = find_column(&rel, column)?;
                 if rel.columns[idx].generated == Some(GeneratedKind::Virtual) {
@@ -934,7 +928,6 @@ impl<'a> CatalogTxn<'a> {
                         format!("cannot alter statistics on virtual generated column \"{column}\""),
                     ));
                 }
-                let stored = if *n == -1 { None } else { Some(target as i16) };
                 self.update_relation(table, |r| {
                     r.columns[idx].stat_target = stored;
                     Ok(())
@@ -2005,5 +1998,19 @@ mod tests {
         assert_eq!(err.message, "ALTER action ALTER COLUMN ... SET NOT NULL cannot be performed on relation \"v\"");
         assert_eq!(err.detail.as_deref(), Some("This operation is not supported for views."));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod check_heap_option_tests {
+    use super::check_heap_option;
+
+    #[test]
+    fn create_table_storage_parameters_use_the_heap_reloptions() {
+        assert!(check_heap_option("autovacuum_enabled", "off").is_ok());
+        assert!(check_heap_option("autovacuum_enabled", "perhaps").is_err());
+        assert!(check_heap_option("fillfactor", "70").is_ok());
+        let e = check_heap_option("no_such_option", "1").unwrap_err();
+        assert_eq!(e.message, "unrecognized parameter \"no_such_option\"");
     }
 }

@@ -740,7 +740,7 @@ pub fn bind_unary_op(
         UnaryOperator::BangNot | UnaryOperator::PGPostfixFactorial => {
             Err(diag::syntax_error_near("!", op_pos))
         }
-        UnaryOperator::PGPrefixFactorial => Err(diag::syntax_error_near("!!", op_pos)),
+        UnaryOperator::PGPrefixFactorial => prefix_op(b, "!!", operand, op_pos, ec),
         other => match unary_op_name(other) {
             Some(name) => prefix_op(b, name, operand, op_pos, ec),
             None => Err(diag::syntax_error_near(&other.to_string(), op_pos)),

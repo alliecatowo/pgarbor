@@ -13,7 +13,6 @@
 //! | Entry point | Statements |
 //! |---|---|
 //! | [`bind_alter_schema`] | `ALTER SCHEMA s RENAME TO t` -> `RenameSchema`; `OWNER TO r` -> `SchemaOwner` |
-//! | [`bind_alter_function`] | `ALTER FUNCTION f(args) RENAME TO / OWNER TO / SET SCHEMA / attribute changes (IMMUTABLE|STABLE|VOLATILE, [NOT] LEAKPROOF, STRICT|CALLED ON NULL INPUT, SECURITY DEFINER|INVOKER, PARALLEL .., COST n, ROWS n, SET/RESET config)` -> `RenameFunction`/`FunctionOwner`/`SetFunctionSchema`/`FunctionAttrs(FunctionChanges)`; the function is identified by name + argument TYPES (`pgarbor_catalog::ddl::function::format_signature` for messages; 42883 `function f(integer) does not exist`; 42725 `function name "f" is not unique` + HINT `Specify the argument list to select the function unambiguously.` when args omitted) |
 //! | [`bind_alter_type`] | `ALTER TYPE t RENAME TO`, `OWNER TO`, `SET SCHEMA`, `ADD VALUE [IF NOT EXISTS] 'v' [BEFORE|AFTER 'w']` -> `AddEnumValue { position: EnumPosition }`, `RENAME VALUE 'a' TO 'b'` -> `RenameEnumValue`; composite `ADD/DROP/ALTER ATTRIBUTE` -> `AlterTable` command list with `keyword = Type` (ddl_alter column machinery) |
 //! | [`bind_alter_role`] | `ALTER ROLE|USER r WITH options` -> `Role{changes: RoleChanges}` (SUPERUSER, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, BYPASSRLS, CONNECTION LIMIT n, [ENCRYPTED] PASSWORD 'x'|NULL, VALID UNTIL 'ts' parsed with `io::input` as timestamptz -> µs); `RENAME TO` -> `RenameRole`; `SET guc = v|TO DEFAULT|FROM CURRENT`, `RESET guc` -> `RoleConfig`; `IN DATABASE` 0A000 |
 //! | extras: [`bind_alter_sequence`] | `ALTER SEQUENCE [IF EXISTS] s <options>` -> `Sequence{options: SequenceOptions, owned_by}` (value range checks as `CREATE SEQUENCE`: 22023 `MINVALUE (5) must be less than MAXVALUE (3)`, `START value (0) cannot be less than MINVALUE (1)`, `RESTART value (0) cannot be less than MINVALUE (1)`, `INCREMENT must not be zero`; `AS type` changes bounds); `RENAME TO`/`OWNER TO`/`SET SCHEMA`/`SET LOGGED|UNLOGGED` -> relation actions with `keyword = Sequence`; `OWNED BY t.c|NONE` (42809 `sequence must be in same schema as table it is linked to`, 55000 `sequence must have same owner as table it is linked to`) |
@@ -47,7 +46,6 @@ use sqlparser::ast::{ArgMode as AstArgMode, SequenceOptions as AstSequenceOption
 use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
-use super::dispatch::{ALTER_ACTION_POS_KEY, ALTER_PROCEDURE_KEY, ALTER_ROUTINE_KEY};
 use super::ddl_objects::bind_sequence_options;
 use super::stored;
 use super::types::resolve_data_type;
@@ -100,141 +98,6 @@ pub fn bind_alter_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundStatem
         AlterSchemaOperation::AddReplica { .. } => Err(unsupported("ALTER SCHEMA ... ADD REPLICA")),
         AlterSchemaOperation::DropReplica { .. } => Err(unsupported("ALTER SCHEMA ... DROP REPLICA")),
         AlterSchemaOperation::SetOptionsParens { .. } => Err(unsupported("ALTER SCHEMA ... SET OPTIONS")),
-    }
-}
-
-/// `Statement::AlterFunction`.
-pub fn bind_alter_function(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let tag = if b.scratch.contains_key(ALTER_PROCEDURE_KEY) {
-        Some("ALTER PROCEDURE")
-    } else if b.scratch.contains_key(ALTER_ROUTINE_KEY) {
-        Some("ALTER ROUTINE")
-    } else {
-        None
-    };
-    let bound = bind_alter_function_inner(b, stmt)?;
-    Ok(match (tag, bound) {
-        (Some(tag), BoundStatement::Alter(inner)) => alter(AlterAction::Routine { tag, inner }),
-        (_, other) => other,
-    })
-}
-
-fn bind_alter_function_inner(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let env = b.env;
-    let af = match stmt {
-        Statement::AlterFunction(af) => af,
-        _ => return Err(internal_wrong_stmt("bind_alter_function")),
-    };
-    if matches!(af.kind, AlterFunctionKind::Aggregate) {
-        return Err(unsupported("ALTER AGGREGATE"));
-    }
-    let qn = bind_name(b, &af.function.name)?;
-    let schema = qn.schema_str();
-
-    // Identity: input argument types (OUT arguments are not part of the signature).
-    let mut given: Option<Vec<Oid>> = None;
-    if let Some(args) = &af.function.args {
-        let mut types = Vec::with_capacity(args.len());
-        for a in args {
-            if matches!(a.mode, Some(AstArgMode::Out)) {
-                continue;
-            }
-            types.push(resolve_data_type(b, &a.data_type, None)?.id.oid);
-        }
-        given = Some(types);
-    }
-
-    // ALTER PROCEDURE (`alter_procedure`) takes the same grammar; PG `LookupFuncWithArgs` with
-    // OBJECT_PROCEDURE: an argument list finds any routine and then rejects a non-procedure (42809),
-    // while a bare name only considers procedures.
-    let is_procedure = b.scratch.contains_key(ALTER_PROCEDURE_KEY);
-    // ALTER ROUTINE (`OBJECT_ROUTINE`): any kind; a bare name must still be unique across kinds.
-    let is_routine = b.scratch.contains_key(ALTER_ROUTINE_KEY);
-    let cands = env.function_candidates(schema, &qn.name)?;
-    let func_oid: Oid = match &given {
-        Some(types) => match cands.iter().find(|c| c.arg_types == *types) {
-            Some(c) => c.oid,
-            None => {
-                let shown: Vec<String> = types.iter().map(|t| b.type_name(TypeId::of(*t))).collect();
-                // PG `func_signature_string` separates argument types with ", ".
-                let sig = format!("{}({})", qn.display(), shown.join(", "));
-                return Err(if is_procedure {
-                    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("procedure {sig} does not exist"))
-                } else {
-                    errors::function_does_not_exist(&sig)
-                });
-            }
-        },
-        None => {
-            let named: Vec<_> = cands.iter().filter(|c| !is_procedure || matches!(c.kind, ProcKind::Procedure)).collect();
-            match named.len() {
-                0 if is_procedure => return Err(errors::no_function_named("procedure", &qn.display())),
-                0 => return Err(errors::function_does_not_exist(&qn.display())),
-                1 => named[0].oid,
-                _ if is_procedure => {
-                    return Err(PgError::new(
-                        SqlState::AMBIGUOUS_FUNCTION,
-                        format!("procedure name \"{}\" is not unique", qn.name),
-                    )
-                    .with_hint("Specify the argument list to select the procedure unambiguously."))
-                }
-                _ => return Err(errors::function_name_not_unique(&qn.name)),
-            }
-        }
-    };
-
-    let (kind, retset, in_types) = match env.snapshot().function(func_oid) {
-        Some(f) => (f.kind.clone(), f.retset, f.in_arg_types()),
-        None => return Err(unsupported("ALTER FUNCTION on a built-in function")),
-    };
-    let shown: Vec<String> = in_types.iter().map(|t| b.type_name(TypeId::of(*t))).collect();
-    let sig = format!("{}({})", qn.display(), shown.join(","));
-    let is_proc_kind = matches!(kind, FuncKind::Procedure);
-    match kind {
-        FuncKind::Procedure if !is_procedure && !is_routine => {
-            return Err(errors::wrong_routine_kind(&sig, "function"))
-        }
-        FuncKind::Procedure => {}
-        FuncKind::Function | FuncKind::Window if is_procedure => {
-            return Err(errors::wrong_routine_kind(&sig, "procedure"))
-        }
-        // ALTER ROUTINE may rename, reassign or move an aggregate; its actions are still rejected.
-        FuncKind::Aggregate if !is_routine || matches!(af.operation, AlterFunctionOperation::Actions { .. }) => {
-            return Err(PgError::new(
-                SqlState::WRONG_OBJECT_TYPE,
-                format!("\"{}\" is an aggregate function", qn.display()),
-            ))
-        }
-        FuncKind::Aggregate => {}
-        FuncKind::Function | FuncKind::Window => {}
-    }
-
-    match &af.operation {
-        AlterFunctionOperation::RenameTo { new_name } => {
-            let nn = b.ident(new_name);
-            Ok(alter(AlterAction::RenameFunction { func: func_oid, new_name: nn }))
-        }
-        AlterFunctionOperation::OwnerTo(owner) => {
-            let new_owner = owner_role(b, owner)?;
-            Ok(alter(AlterAction::FunctionOwner { func: func_oid, new_owner }))
-        }
-        AlterFunctionOperation::SetSchema { schema_name } => {
-            let s = object_name_text(b, schema_name)?;
-            let new_schema = env.namespace_oid(&s)?;
-            Ok(alter(AlterAction::SetFunctionSchema { func: func_oid, new_schema }))
-        }
-        AlterFunctionOperation::DependsOnExtension { .. } => Err(unsupported(if is_procedure {
-            "ALTER PROCEDURE ... DEPENDS ON EXTENSION"
-        } else if is_routine {
-            "ALTER ROUTINE ... DEPENDS ON EXTENSION"
-        } else {
-            "ALTER FUNCTION ... DEPENDS ON EXTENSION"
-        })),
-        AlterFunctionOperation::Actions { actions, restrict: _ } => {
-            // RESTRICT is accepted by PostgreSQL and has no effect on ALTER FUNCTION.
-            let changes = function_changes(b, is_proc_kind, retset, actions)?;
-            Ok(alter(AlterAction::FunctionAttrs { func: func_oid, changes }))
-        }
     }
 }
 
@@ -370,9 +233,9 @@ pub fn bind_alter_sequence(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "sequence")),
         None if if_exists => {
-            return Ok(noop("ALTER SEQUENCE", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER SEQUENCE", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
-        None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
+        None => return Err(env.missing_relation(schema, &qn.name)),
     };
     let cur = seq_cur(env, oid)?;
     match action {
@@ -423,8 +286,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         AlterDomainAction::DropNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: false })),
         AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let check_name = cname.as_ref().map(|id| b.ident(id));
-            let (bound, stored_check) =
-                bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)?;
+            // Like CREATE DOMAIN, ADD CHECK is cooked without source text: no error position.
+            let (bound, stored_check) = bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)
+                .map_err(|mut err| {
+                    err.position = None;
+                    err
+                })?;
             if bound.ty.oid != oids::BOOL {
                 let actual = b.type_name(bound.ty.clone());
                 return Err(diag::not_boolean("CHECK", &actual, None));
@@ -454,11 +321,11 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         }
         AlterDomainAction::RenameTo(id) => {
             let new_name = b.ident(id);
-            Ok(alter(AlterAction::RenameType { ty, new_name }))
+            Ok(domain_tagged(AlterAction::RenameType { ty, new_name }))
         }
         AlterDomainAction::OwnerTo(id) => {
             let new_owner = ident_role(b, id)?;
-            Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
+            Ok(domain_tagged(AlterAction::TypeOwner { ty, new_owner }))
         }
         AlterDomainAction::SetSchema(id) => {
             let s = b.ident(id);
@@ -466,6 +333,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
             Ok(alter(AlterAction::SetDomainSchema { ty, new_schema }))
         }
     }
+}
+
+/// Reports `ALTER DOMAIN` as the command tag for a rename or owner change on a domain (PG reports the
+/// object kind, not `ALTER TYPE`). The action itself is the shared type action.
+fn domain_tagged(inner: AlterAction) -> BoundStatement {
+    alter(AlterAction::Routine { tag: "ALTER DOMAIN", inner: Box::new(inner) })
 }
 
 /// `ExtraStatement::AlterTypeSetSchema`: `ALTER TYPE name SET SCHEMA new` for enums, domains and
@@ -544,9 +417,9 @@ pub fn bind_alter_table_set_schema(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "table")),
         None if if_exists => {
-            return Ok(noop("ALTER TABLE", errors::kind_does_not_exist_skipping("relation", rel_schema, &qn.name)))
+            return Ok(noop("ALTER TABLE", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
-        None => return Err(errors::relation_does_not_exist(rel_schema, &qn.name)),
+        None => return Err(env.missing_relation(rel_schema, &qn.name)),
     };
     let s = b.ident(schema);
     let new_schema = env.namespace_oid(&s)?;
@@ -569,9 +442,9 @@ pub fn bind_alter_view_owner(b: &mut Binder, if_exists: bool, name: &ObjectName,
         }
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {
-            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
-        None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
+        None => return Err(env.missing_relation(schema, &qn.name)),
     };
     let new_owner = ident_role(b, role)?;
     Ok(alter(AlterAction::RelationOwner { rel, new_owner, keyword: AlterRelKeyword::View }))
@@ -598,9 +471,9 @@ pub fn bind_alter_view_rename(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {
-            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
-        None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
+        None => return Err(env.missing_relation(schema, &qn.name)),
     };
     let keyword = AlterRelKeyword::View;
     match action {
@@ -650,7 +523,7 @@ pub fn bind_alter_type_rename_attribute(
             oid
         }
         Some(_) => return Err(errors::not_a(&qn.name, "composite type")),
-        None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
+        None => return Err(env.missing_relation(schema, &qn.name)),
     };
     let o = b.ident(old);
     let n = b.ident(new);
@@ -736,10 +609,10 @@ pub fn bind_alter_matview(
         None if if_exists => {
             return Ok(noop(
                 "ALTER MATERIALIZED VIEW",
-                errors::kind_does_not_exist_skipping("relation", schema, &qn.name),
+                errors::kind_does_not_exist_skipping("relation", None, &qn.name),
             ))
         }
-        None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
+        None => return Err(env.missing_relation(schema, &qn.name)),
     };
     let keyword = AlterRelKeyword::MaterializedView;
     match action {
@@ -837,7 +710,7 @@ fn owner_role(b: &mut Binder, owner: &Owner) -> Result<Oid> {
 
 /// `OWNER TO` role identifier: unquoted `CURRENT_USER` / `CURRENT_ROLE` / `SESSION_USER` are the
 /// session's roles (PG `RoleSpec`); anything else is a role name (42704 when it does not exist).
-fn ident_role(b: &mut Binder, id: &Ident) -> Result<Oid> {
+pub(super) fn ident_role(b: &mut Binder, id: &Ident) -> Result<Oid> {
     if id.quote_style.is_none() {
         match id.value.to_ascii_lowercase().as_str() {
             "current_user" | "current_role" => return Ok(b.env.current_user()),
@@ -1147,112 +1020,6 @@ fn rel_kind_plural(kind: &RelKind) -> &'static str {
         RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Toast => "TOAST tables",
     }
-}
-
-/// `function_changes` for `ALTER FUNCTION ... <actions>` (PG `compute_function_attributes` with
-/// `AlterFunction`). `retset` = the function returns a set (ROWS applies only then).
-fn function_changes(
-    b: &mut Binder,
-    is_procedure: bool,
-    retset: bool,
-    actions: &[AlterFunctionAction],
-) -> Result<FunctionChanges> {
-    let mut ch = FunctionChanges::default();
-    let mut seen: Vec<&'static str> = Vec::new();
-    let action_pos: Vec<u32> = b
-        .scratch
-        .get(ALTER_ACTION_POS_KEY)
-        .map(|t| t.split(',').filter_map(|p| p.parse().ok()).collect())
-        .unwrap_or_default();
-    for (idx, a) in actions.iter().enumerate() {
-        // PG `compute_common_attribute` for procedures: only SECURITY, SET and RESET are allowed.
-        if is_procedure
-            && !matches!(a, AlterFunctionAction::Security { .. } | AlterFunctionAction::Set(_) | AlterFunctionAction::Reset(_))
-        {
-            let mut e = PgError::new(SqlState(*b"42P13"), "invalid attribute in procedure definition");
-            if let Some(p) = action_pos.get(idx) {
-                e = e.with_position(*p);
-            }
-            return Err(e);
-        }
-        match a {
-            AlterFunctionAction::CalledOnNull(c) => {
-                note_option(&mut seen, "strict")?;
-                ch.strict = Some(matches!(
-                    c,
-                    FunctionCalledOnNull::Strict | FunctionCalledOnNull::ReturnsNullOnNullInput
-                ));
-            }
-            AlterFunctionAction::Behavior(v) => {
-                note_option(&mut seen, "volatility")?;
-                ch.volatility = Some(match v {
-                    FunctionBehavior::Immutable => FuncVolatility::Immutable,
-                    FunctionBehavior::Stable => FuncVolatility::Stable,
-                    FunctionBehavior::Volatile => FuncVolatility::Volatile,
-                });
-            }
-            AlterFunctionAction::Leakproof(v) => {
-                note_option(&mut seen, "leakproof")?;
-                ch.leakproof = Some(*v);
-            }
-            AlterFunctionAction::Security { security, .. } => {
-                note_option(&mut seen, "security")?;
-                ch.security_definer = Some(matches!(security, FunctionSecurity::Definer));
-            }
-            AlterFunctionAction::Parallel(p) => {
-                note_option(&mut seen, "parallel")?;
-                // pg_proc.proparallel: 'u' unsafe, 'r' restricted, 's' safe.
-                ch.parallel = Some(match p {
-                    FunctionParallel::Unsafe => b'u',
-                    FunctionParallel::Restricted => b'r',
-                    FunctionParallel::Safe => b's',
-                });
-            }
-            AlterFunctionAction::Cost(e) => {
-                note_option(&mut seen, "cost")?;
-                let v = positive_number(e, "COST must be positive")?;
-                ch.cost = Some(v as f32);
-            }
-            AlterFunctionAction::Rows(e) => {
-                note_option(&mut seen, "rows")?;
-                let v = positive_number(e, "ROWS must be positive")?;
-                if !retset {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        "ROWS is not applicable when function does not return a set",
-                    ));
-                }
-                ch.rows = Some(v as f32);
-            }
-            AlterFunctionAction::Support(_) => return Err(unsupported("ALTER FUNCTION ... SUPPORT")),
-            AlterFunctionAction::Set(p) => {
-                let guc = object_name_text(b, &p.name)?;
-                match &p.value {
-                    FunctionSetValue::Default => ch.reset_config.push(guc),
-                    FunctionSetValue::Values(vals) => {
-                        let mut texts: Vec<String> = Vec::with_capacity(vals.len());
-                        for v in vals {
-                            let t = value_text(b, v)
-                                .ok_or_else(|| unsupported("ALTER FUNCTION ... SET with this value expression"))?;
-                            texts.push(t);
-                        }
-                        ch.set_config.push(format!("{guc}={}", texts.join(", ")));
-                    }
-                    FunctionSetValue::FromCurrent => {
-                        return Err(unsupported("ALTER FUNCTION ... SET ... FROM CURRENT"))
-                    }
-                }
-            }
-            AlterFunctionAction::Reset(r) => match r {
-                ResetConfig::ALL => ch.reset_all = true,
-                ResetConfig::ConfigName(n) => {
-                    let guc = object_name_text(b, n)?;
-                    ch.reset_config.push(guc);
-                }
-            },
-        }
-    }
-    Ok(ch)
 }
 
 // ---- sequences -------------------------------------------------------------------------------

@@ -147,11 +147,10 @@ impl LeafNode {
         let mut prev: Option<&[u8]> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let key = e.key.as_slice();
-            if let Some(p) = prev {
-                if p >= key {
+            if let Some(p) = prev
+                && p >= key {
                     return Err(PgError::internal(format!("leaf keys out of order at entry {i}")));
                 }
-            }
             prev = Some(key);
             let cell_at = out.len();
             let off = u16::try_from(cell_at)
@@ -269,11 +268,10 @@ impl InternalNode {
         let mut prev: Option<&[u8]> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let key = e.key.as_slice();
-            if let Some(p) = prev {
-                if p >= key {
+            if let Some(p) = prev
+                && p >= key {
                     return Err(PgError::internal(format!("internal keys out of order at entry {i}")));
                 }
-            }
             prev = Some(key);
             if e.child.is_none() {
                 return Err(PgError::internal(format!("null child pointer at {}", i + 1)));
@@ -403,11 +401,10 @@ pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
                 return Err(error::invalid_page(id, format!("cell {i} has null overflow pointer")));
             }
         }
-        if let Some(p) = prev {
-            if key <= p {
+        if let Some(p) = prev
+            && key <= p {
                 return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
             }
-        }
         prev = Some(key);
         spans.push(LeafSpan {
             key_start: span_u32(key_start, id, i)?,
@@ -457,11 +454,10 @@ pub fn internal_spans(id: PageId, payload: &[u8]) -> Result<(u16, PageId, Vec<In
         let key_start = off + INTERNAL_CELL_OVERHEAD;
         let key_end = key_start + key_len;
         let key = payload.get(key_start..key_end).ok_or_else(|| cell_oob(id, i))?;
-        if let Some(p) = prev {
-            if key <= p {
+        if let Some(p) = prev
+            && key <= p {
                 return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
             }
-        }
         prev = Some(key);
         spans.push(InternalSpan {
             key_start: span_u32(key_start, id, i)?,

@@ -66,12 +66,11 @@ impl Interrupts {
             return Err(error::query_canceled());
         }
         let mut d = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = *d {
-            if Instant::now() >= t {
+        if let Some(t) = *d
+            && Instant::now() >= t {
                 *d = None;
                 return Err(error::statement_timeout());
             }
-        }
         Ok(())
     }
 }

@@ -1232,6 +1232,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
             None => None,
         },
+        ObjClass::Statistic => env.format_statistic(oid)?.map(|n| format!("statistics object {n}")),
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
@@ -1261,6 +1262,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
+        ObjClass::Statistic => env.snapshot().statistic_ext(oid).map(|_| "statistics object"),
         ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
@@ -1288,6 +1290,9 @@ impl CatalogEnv {
             ObjClass::Conversion => self.conversion_info(oid).map(|c| (c.owner, "conversion", c.name)),
             ObjClass::Collation => self.collation_info(oid).map(|c| (c.owner, "collation", c.name)),
             ObjClass::TsConfig => self.ts_config_by_oid(oid).map(|c| (c.owner, "text search configuration", c.name)),
+            ObjClass::Statistic => {
+                self.snapshot().statistic_ext(oid).map(|s| (s.owner, "statistics object", s.name.clone()))
+            }
             ObjClass::EventTrigger => {
                 self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
             }

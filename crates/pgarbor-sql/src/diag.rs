@@ -118,6 +118,7 @@ pub enum ExprClause {
     GeneratedColumn,
     IndexExpression,
     IndexPredicate,
+    StatisticsExpression,
     PolicyExpression,
     CallArgument,
     CopyWhere,
@@ -150,9 +151,10 @@ impl ExprClause {
             ExprClause::Values => "VALUES",
             ExprClause::CheckConstraint => "CHECK constraints",
             ExprClause::ColumnDefault => "DEFAULT expressions",
-            ExprClause::GeneratedColumn => "generated column expressions",
+            ExprClause::GeneratedColumn => "column generation expressions",
             ExprClause::IndexExpression => "index expressions",
             ExprClause::IndexPredicate => "index predicates",
+            ExprClause::StatisticsExpression => "statistics expressions",
             ExprClause::PolicyExpression => "policy expressions",
             ExprClause::CallArgument => "CALL arguments",
             ExprClause::CopyWhere => "COPY FROM WHERE conditions",
@@ -439,6 +441,11 @@ pub fn unsupported_construct(what: &str, pos: Option<u32>) -> PgError {
     let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{what} is not supported by PGArbor yet"))
         .with_detail("pgarbor-unimplemented: SQL-14");
     at(e, pos)
+}
+
+/// [`cross_database`] for a relation name, which PG quotes (name lists of other objects are bare).
+pub fn cross_database_relation(qualified: &str, pos: Option<u32>) -> PgError {
+    cross_database(&format!("\"{qualified}\""), pos)
 }
 
 /// 0A000 `cross-database references are not implemented: db.schema.t`.

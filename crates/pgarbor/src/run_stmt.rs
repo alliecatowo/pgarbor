@@ -47,9 +47,11 @@ use std::sync::Arc;
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::{BackendState, Txn};
+use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
@@ -57,7 +59,7 @@ use pgarbor_exec::{execute_with_channel, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -79,6 +81,29 @@ pub struct ParamValues {
 pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 8;
 
 impl Session {
+    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
+    fn reject_concurrent_partitioned_drop(&mut self, drop: &BoundDrop) -> Result<()> {
+        let env = self.refresh_env()?;
+        for target in &drop.targets {
+            let partitioned = match env.lookup_class(target.schema.as_deref(), &target.name)? {
+                Some(ClassRef::Index(oid)) => {
+                    let snap = env.snapshot();
+                    snap.index(oid)
+                        .and_then(|i| snap.relation(i.table))
+                        .is_some_and(|t| t.kind == RelKind::PartitionedTable)
+                }
+                _ => false,
+            };
+            if partitioned {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot drop partitioned index \"{}\" concurrently", target.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Run one parsed statement end to end (module docs). Returns the output with notices and
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
@@ -210,6 +235,12 @@ impl Session {
         let BindOutput { statement, param_types, notices: bind_notices } = bound;
         notices.extend(bind_notices);
 
+        if let BoundStatement::Drop(drop) = &statement {
+            if raw.drops_index_concurrently()? {
+                self.reject_concurrent_partitioned_drop(drop)?;
+            }
+        }
+
         // Step 5: session-level statements never reach the executor.
         if let Some(mut result) = self.exec_session_statement(&statement)? {
             if let (Some(tag), StatementResult::Command { tag: completion }) = (raw.session_completion_tag(), &mut result) {
@@ -224,11 +255,17 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, .. } => {
+            BoundStatement::Vacuum(v) if v.vacuum => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
+            }
+            BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets } => {
+                let env = self.refresh_env()?;
+                pgarbor_exec::utility::check_partitioned_reindex(env.snapshot(), targets, |command| {
+                    self.prevent_in_transaction_block(command)
+                })?;
             }
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
                 self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
@@ -296,7 +333,7 @@ impl Session {
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
     /// of `COPY (query) TO`. `None` for everything the executor runs without a plan.
-    fn plan_statement(&self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
+    fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
         let copy_query: Option<BoundStatement> = match statement {
             BoundStatement::Copy(copy) => match &copy.target {
                 CopyTarget::Query(q) => Some(BoundStatement::Query(q.clone())),
@@ -315,7 +352,10 @@ impl Session {
             .ok_or_else(|| PgError::internal("statement planned without a catalog environment"))?;
         let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
         let ctx = self.plan_context(env, types.to_vec(), param_values, false)?;
-        Ok(Some(pgarbor_plan::plan(to_plan, &ctx)?))
+        let plan = pgarbor_plan::plan(to_plan, &ctx)?;
+        let notices = ctx.notices.take();
+        self.pending_notices.extend(notices);
+        Ok(Some(plan))
     }
 
     /// For `EXPLAIN EXECUTE name (args)`: the prepared statement's bound inner statement, the evaluated
@@ -465,8 +505,6 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Vacuum => "VACUUM",
-        MaintenanceKind::Analyze => "ANALYZE",
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
@@ -553,10 +591,6 @@ mod tests {
     #[test]
     fn command_names_for_read_only_errors() {
         assert_eq!(command_name(&BoundStatement::Empty), "statement");
-        assert_eq!(
-            command_name(&BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets: Vec::new() }),
-            "VACUUM"
-        );
         assert_eq!(
             command_name(&BoundStatement::DropDatabase { name: "d".into(), if_exists: false, force: false }),
             "DROP DATABASE"

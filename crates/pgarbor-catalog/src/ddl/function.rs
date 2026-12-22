@@ -65,7 +65,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::names::format_type;
+use pgarbor_types::names::{display_name, format_type};
 use pgarbor_types::oids;
 use pgarbor_types::text::format::quote_identifier;
 
@@ -109,7 +109,7 @@ pub fn format_signature(env: &CatalogEnv, namespace: Oid, name: &str, arg_types:
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format_type(env, *t, -1)?);
+        s.push_str(&display_name(env, *t));
     }
     s.push(')');
     Ok(s)
@@ -550,6 +550,18 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Function(f))
     }
 
+    /// ALTER FUNCTION ... [NO] DEPENDS ON EXTENSION (PG `ExecAlterObjectDependsStmt`). Repeating either form
+    /// changes nothing.
+    pub fn function_depends_on_extension(&mut self, func: Oid, extension: Oid, remove: bool) -> Result<()> {
+        let mut f = self.function_or_err(func)?;
+        self.require_owner(&ObjectAddress::proc(func))?;
+        f.extensions.retain(|e| *e != extension);
+        if !remove {
+            f.extensions.push(extension);
+        }
+        self.put(CatalogObject::Function(f))
+    }
+
     /// ALTER FUNCTION ... RENAME TO.
     // CONTRACT
     pub fn rename_function(&mut self, func: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
@@ -782,6 +794,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
