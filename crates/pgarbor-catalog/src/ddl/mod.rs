@@ -60,7 +60,6 @@ pub mod ext_run;
 pub mod ext_spec;
 pub mod function;
 pub mod grant;
-mod icu_rules;
 pub mod index;
 mod partition_index;
 pub mod inherit;

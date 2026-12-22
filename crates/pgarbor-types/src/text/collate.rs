@@ -4,6 +4,8 @@
 //! Everything that compares, hashes or encodes text takes a [`TypeEnv`] and asks it for the
 //! [`TextOrder`]. [`with_collation`] hands out an environment that answers with a collation, so arrays
 //! and the functions that compare values by type follow it as well.
+use super::icu_rules::{self, RuleCheck};
+use super::tailoring::{PlainKeys, Tailoring};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -54,8 +56,8 @@ pub struct TextCollation {
     pub deterministic: bool,
 }
 
-/// `colllocale`, `collisdeterministic`.
-type CollationKey = (String, bool);
+/// `colllocale`, `collicurules`, `collisdeterministic`.
+type CollationKey = (String, Option<String>, bool);
 
 thread_local! {
     /// Opened collations. Their settings are the key, so a changed definition never finds an old entry.
@@ -67,14 +69,11 @@ const MAX_OPENED: usize = 64;
 
 impl TextCollation {
     pub fn open(locale: &str, rules: Option<&str>, deterministic: bool) -> Result<Arc<TextCollation>> {
-        if rules.is_some() {
-            return Err(PgError::unimplemented("CAT-EXT-04", "sorting by custom ICU collation rules"));
-        }
-        let key = (locale.to_string(), deterministic);
+        let key = (locale.to_string(), rules.map(str::to_string), deterministic);
         if let Some(c) = OPENED.with(|o| o.borrow().get(&key).cloned()) {
             return Ok(c);
         }
-        let opened = Arc::new(TextCollation { icu: IcuCollator::open(locale)?, deterministic });
+        let opened = Arc::new(TextCollation { icu: IcuCollator::with_rules(locale, rules)?, deterministic });
         OPENED.with(|o| {
             let mut o = o.borrow_mut();
             if o.len() >= MAX_OPENED {
@@ -90,7 +89,7 @@ impl TextCollation {
         if a == b {
             return Ordering::Equal;
         }
-        match self.icu.collator.compare(a, b) {
+        match self.icu.compare(a, b) {
             Ordering::Equal if self.deterministic => a.as_bytes().cmp(b.as_bytes()),
             order => order,
         }
@@ -172,12 +171,7 @@ impl TextCollation {
 
     /// Bytes without a zero byte that order like the strings do under the ICU collator alone.
     pub fn sort_key(&self, s: &str) -> Vec<u8> {
-        let mut key = Vec::with_capacity(s.len() * 2 + 4);
-        let written: std::result::Result<(), Infallible> = self.icu.collator.write_sort_key_to(s, &mut key);
-        match written {
-            Ok(()) => key,
-            Err(never) => match never {},
-        }
+        self.icu.sort_key(s)
     }
 }
 
@@ -285,7 +279,42 @@ impl TypeEnv for CollatedEnv<'_> {
 pub struct IcuCollator {
     collator: CollatorBorrowed<'static>,
     language: String,
+    custom: Option<Custom>,
 }
+
+/// Custom rules and what they are applied with.
+struct Custom {
+    tailoring: Tailoring,
+    keys: Keys,
+}
+
+/// The plain collator of a locale at two strengths.
+struct Keys {
+    secondary: CollatorBorrowed<'static>,
+    tertiary: CollatorBorrowed<'static>,
+}
+
+impl PlainKeys for Keys {
+    fn two_levels(&self, s: &str) -> Vec<u8> {
+        collator_key(&self.secondary, s)
+    }
+
+    fn three_levels(&self, s: &str) -> Vec<u8> {
+        collator_key(&self.tertiary, s)
+    }
+}
+
+fn collator_key(collator: &CollatorBorrowed<'static>, s: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(s.len() * 2 + 4);
+    let written: std::result::Result<(), Infallible> = collator.write_sort_key_to(s, &mut key);
+    match written {
+        Ok(()) => key,
+        Err(never) => match never {},
+    }
+}
+
+/// Languages whose standard order is the root one, so that nothing but the rules contracts or expands.
+const ROOT_ORDER: &[&str] = &["und", "en", "de", "fr", "it", "nl", "pt"];
 
 impl IcuCollator {
     /// Open the collation of a language tag, with the collation settings in its `-u-` extension.
@@ -318,11 +347,55 @@ impl IcuCollator {
             }
         }
         let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator, language: locale.id.language.to_string() })
+        Ok(IcuCollator { collator, language: locale.id.language.to_string(), custom: None })
+    }
+
+    /// [`IcuCollator::open`] with custom rules (`collicurules`).
+    fn with_rules(tag: &str, rules: Option<&str>) -> Result<IcuCollator> {
+        let mut icu = IcuCollator::open(tag)?;
+        let Some(rules) = rules else { return Ok(icu) };
+        let refuse = |what: &str| PgError::unimplemented("CAT-EXT-04", format!("custom ICU collation rules with {what}"));
+        let locale = Locale::try_from_str(tag).map_err(|_| unsupported(tag))?;
+        // PostgreSQL opens the collator from the rules of the locale and these, which leaves the settings of the
+        // locale behind. `co` selects other rules.
+        if locale.extensions.unicode.keywords.iter().any(|(key, _)| key.as_str() == "co") {
+            return Err(refuse(&format!("the ICU locale \"{tag}\"")));
+        }
+        let open = |strength| {
+            let mut options = CollatorOptions::default();
+            options.strength = Some(strength);
+            Collator::try_new((&Locale::from(locale.id.clone())).into(), options).map_err(|_| unsupported(tag))
+        };
+        if icu_rules::check(rules, false) == RuleCheck::NoTailoring {
+            icu.collator = open(Strength::Tertiary)?;
+            return Ok(icu);
+        }
+        let region = locale.id.region.map(|r| r.to_string());
+        if !ROOT_ORDER.contains(&icu.language.as_str()) || (icu.language == "fr" && region.as_deref() == Some("CA")) {
+            return Err(refuse(&format!("the ICU locale \"{tag}\"")));
+        }
+        let keys = Keys { secondary: open(Strength::Secondary)?, tertiary: open(Strength::Tertiary)? };
+        let tailoring = Tailoring::new(&icu_rules::chains(rules).map_err(refuse)?, &keys)?;
+        icu.custom = Some(Custom { tailoring, keys });
+        Ok(icu)
+    }
+
+    fn sort_key(&self, s: &str) -> Vec<u8> {
+        match &self.custom {
+            Some(c) => c.tailoring.sort_key(s, &c.keys),
+            None => collator_key(&self.collator, s),
+        }
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        match &self.custom {
+            Some(_) => self.sort_key(a).cmp(&self.sort_key(b)),
+            None => self.collator.compare(a, b),
+        }
     }
 
     pub fn equal(&self, a: &str, b: &str) -> bool {
-        self.collator.compare(a, b) == Ordering::Equal
+        self.compare(a, b) == Ordering::Equal
     }
 
     /// `text LIKE pattern` (PostgreSQL's rules for nondeterministic collations): `_` is one character and `%`

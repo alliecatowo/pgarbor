@@ -17,7 +17,8 @@ use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
-use super::icu_rules::{self, RuleCheck};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::icu_rules::{self, RuleCheck};
 use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
@@ -627,7 +628,8 @@ impl<'a> CatalogTxn<'a> {
                         format!("could not open collator for locale \"{locale}\" with rules \"{text}\": U_INVALID_FORMAT_ERROR"),
                     ));
                 }
-                RuleCheck::Tailoring => return Err(PgError::unimplemented("CAT-EXT-04", "sorting by custom ICU collation rules")),
+                // Refuses the rules that comparisons could not follow.
+                RuleCheck::Tailoring => drop(TextCollation::open(locale, Some(text), deterministic)?),
             }
         }
         let oid = self.new_oid()?;
