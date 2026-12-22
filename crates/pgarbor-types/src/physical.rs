@@ -255,26 +255,33 @@ fn pglz_size(data: &[u8]) -> Option<usize> {
     (output < max_output).then_some(output + 8)
 }
 
-/// Compress eligible raw byte payloads in widest-first attribute order while over the TOAST target.
-fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, storage: u8) {
+/// `toast_tuple_try_compression` over the widest attributes of one storage class while the tuple is
+/// over the TOAST target. The EXTENDED pass also visits EXTERNAL attributes, which cannot shrink, and
+/// moves a value that alone exceeds the data budget out of line before choosing another.
+fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, main: bool) {
     let mut attempted = vec![false; attrs.len()];
     while header + data_size(attrs) > TOAST_THRESHOLD {
         let widest = attrs.iter().enumerate().rev().filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
-            .filter(|(i, a)| !attempted[*i] && a.shape.len == -1 && a.shape.storage == storage
-                && a.size > max_align(TOAST_POINTER))
+            .filter(|(i, a)| !attempted[*i] && a.shape.len == -1 && a.size > max_align(TOAST_POINTER)
+                && if main { a.shape.storage == b'm' } else { matches!(a.shape.storage, b'x' | b'e') })
             .max_by_key(|(_, a)| a.size).map(|(i, _)| i);
         let Some(i) = widest else { break };
         attempted[i] = true;
+        let Some(attr) = attrs[i].as_mut() else { continue };
         let bytes = match row.get(i) {
-            Some(Datum::Text(s) | Datum::Json(s)) => s.as_bytes(),
-            Some(Datum::Bytea(b)) => b.as_slice(),
-            _ => continue,
+            Some(Datum::Text(s) | Datum::Json(s)) => Some(s.as_bytes()),
+            Some(Datum::Bytea(b)) => Some(b.as_slice()),
+            _ => None,
         };
-        if let (Some(compressed), Some(attr)) = (pglz_size(bytes), attrs[i].as_mut()) {
+        if let Some(compressed) = bytes.filter(|_| attr.shape.storage != b'e').and_then(pglz_size) {
             if compressed < attr.size {
                 attr.size = compressed;
                 attr.packed = false;
             }
+        }
+        if !main && attr.size > TOAST_THRESHOLD.saturating_sub(header) {
+            attr.size = TOAST_POINTER;
+            attr.packed = true;
         }
     }
 }
@@ -291,7 +298,7 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression
         // is tried only after EXTENDED/EXTERNAL storage has done what it can.
-        compress_attrs(&mut attrs, row, header, if main { b'm' } else { b'x' });
+        compress_attrs(&mut attrs, row, header, main);
         while header + data_size(&attrs) > target {
             let widest = attrs
                 .iter_mut()
@@ -444,6 +451,13 @@ mod tests {
         assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 24 + inline);
         let text = Datum::Text(incompressible_text(5000));
         assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 24 + inline + TOAST_POINTER);
+    }
+
+    /// PostgreSQL 18.6 `lp_len`: a value too wide on its own leaves the row before another is tried.
+    #[test]
+    fn a_value_moved_out_of_line_spares_narrower_ones_from_compression() {
+        let row = [Datum::Text(incompressible_text(5000)), Datum::Text("x".repeat(1000))];
+        assert_eq!(tuple_size(builtin_env(), &[TypeId::TEXT, TypeId::TEXT], &row).expect("size"), 1048);
     }
 
     #[test]
