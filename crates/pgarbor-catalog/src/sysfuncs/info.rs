@@ -605,12 +605,17 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
     };
     let mut exprs = pk.exprs.iter();
     let mut parts = Vec::with_capacity(pk.columns.len());
-    for &attnum in &pk.columns {
+    for (i, &attnum) in pk.columns.iter().enumerate() {
         if attnum != 0 {
             let col = r
                 .column(attnum)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {rel}")))?;
-            parts.push(qi(&col.name)?);
+            let mut part = qi(&col.name)?;
+            if let Some(&collation) = pk.collations.get(i).filter(|c| **c != 0 && **c != col.collation) {
+                let name = env.format_collation(collation).ok_or_else(|| crate::errors::cache_lookup_failed("collation", collation))?;
+                part = format!("{part} COLLATE {name}");
+            }
+            parts.push(part);
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("too few entries in partexprs list"))?;
             if looks_like_function(&e.sql) {

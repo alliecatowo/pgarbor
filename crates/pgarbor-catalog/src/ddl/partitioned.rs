@@ -118,7 +118,9 @@ impl<'a> CatalogTxn<'a> {
             let mut columns = Vec::with_capacity(key.items.len());
             let mut exprs = Vec::new();
             let mut expr_types = Vec::new();
+            let mut collations = Vec::with_capacity(key.items.len());
             for item in &key.items {
+                collations.push(item.collation.unwrap_or(0));
                 match (&item.column, &item.expr) {
                     (Some(name), _) => {
                         let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;
@@ -132,7 +134,7 @@ impl<'a> CatalogTxn<'a> {
                     (None, None) => return Err(PgError::internal("empty partition key item")),
                 }
             }
-            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types };
+            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types, collations };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);
                 Ok(())

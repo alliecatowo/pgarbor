@@ -4,6 +4,7 @@
 mod support;
 
 mod agg_distinct_order;
+mod partition_key_collation;
 mod agg_user_moving;
 mod atomic_body;
 mod branch_apply;
