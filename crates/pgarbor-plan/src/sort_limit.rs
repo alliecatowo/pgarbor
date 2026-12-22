@@ -165,11 +165,27 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
 
 /// Physical `Sort` (or the child itself when already ordered).
 pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, top_n: Option<u64>) -> Result<PlanNode> {
-    let child = plan_logical(st, &s.input)?;
+    let wanted = if st.ctx.options.fast_start && top_n.is_none() { scan_order(s) } else { None };
+    let outer = std::mem::replace(&mut st.wanted_order, wanted);
+    let child = plan_logical(st, &s.input);
+    st.wanted_order = outer;
+    let child = child?;
     if ordering_satisfies(&child.ordering, &s.keys)? {
         return Ok(child);
     }
     Ok(sort_node(st, child, s.keys.clone(), top_n, s.input.level))
+}
+
+/// The order to ask of the one table scan under `s`, when nothing but a projection is between.
+fn scan_order(s: &LogicalSort) -> Option<(u32, u32, Vec<SortKeySpec>)> {
+    let input = match &s.input.node {
+        LogicalNode::Project(p) => &p.input,
+        _ => &s.input,
+    };
+    match &input.node {
+        LogicalNode::Scan(scan) => Some((input.level, scan.rt_index, s.keys.clone())),
+        _ => None,
+    }
 }
 
 /// Physical `Limit`.

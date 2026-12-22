@@ -237,6 +237,7 @@ impl Session {
     ) -> Result<PlanContext<'a>> {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
+        options.fast_start = self.cursor_positions.is_some();
         Ok(PlanContext { env, param_types, param_values, options, table_rows: HashMap::new(), notices: Default::default() })
     }
 

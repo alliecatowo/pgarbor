@@ -182,6 +182,8 @@ enum Val {
     Bool(bool),
     Arr(Vec<Val>),
     Obj(Vec<(String, Val)>),
+    /// A group that was opened and got no member (PG `ExplainOpenGroup` / `ExplainCloseGroup`).
+    EmptyGroup,
 }
 
 fn vstr(s: &str) -> Val {
@@ -280,6 +282,11 @@ fn top_entries(
     if let Some(a) = actual {
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
+        }
+        // PG lists the triggers of the result relations here. A plain query has none; those of a
+        // data-modifying statement are not collected yet, so its group stays out.
+        if root.node_type != "ModifyTable" {
+            top.push(("Triggers".to_string(), Val::EmptyGroup));
         }
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
             let mut entries = Vec::new();
@@ -989,6 +996,11 @@ fn xml_element(name: &str, v: &Val, indent: usize, out: &mut Vec<String>) {
         Val::Str(s) => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;"),
         Val::Num(n) => n.clone(),
         Val::Bool(b) => b.to_string(),
+        Val::EmptyGroup => {
+            out.push(format!("{pad}<{tag}>"));
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
         Val::Obj(entries) => {
             out.push(format!("{pad}<{tag}>"));
             for (key, value) in entries {
@@ -1021,6 +1033,11 @@ fn json_write(v: &Val, indent: usize, out: &mut String) {
         Val::Str(s) => out.push_str(&json_quote(s)),
         Val::Num(n) => out.push_str(n),
         Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Val::EmptyGroup => {
+            out.push_str("[\n");
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
         Val::Arr(items) => {
             if items.is_empty() {
                 out.push_str("[]");
@@ -1089,6 +1106,7 @@ fn yaml_obj(entries: &[(String, Val)], indent: usize, first: Option<&str>, out: 
                 out.push(format!("{}{}: ", lead, k));
                 yaml_obj(o, indent + 2, None, out);
             }
+            Val::EmptyGroup => out.push(format!("{}{}: ", lead, k)),
             Val::Arr(items) if items.is_empty() => out.push(format!("{}{}: []", lead, k)),
             Val::Arr(items) => {
                 out.push(format!("{}{}: ", lead, k));
@@ -1116,7 +1134,7 @@ fn yaml_scalar(v: &Val) -> String {
         Val::Str(s) => json_quote(s),
         Val::Num(n) => n.clone(),
         Val::Bool(b) => b.to_string(),
-        Val::Arr(_) | Val::Obj(_) => String::new(),
+        Val::Arr(_) | Val::Obj(_) | Val::EmptyGroup => String::new(),
     }
 }
 

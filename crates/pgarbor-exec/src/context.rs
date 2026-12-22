@@ -377,6 +377,9 @@ pub struct StmtState {
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
+    /// still runs with.
+    pub generic_plan: bool,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,

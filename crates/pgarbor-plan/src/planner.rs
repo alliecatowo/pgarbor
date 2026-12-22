@@ -323,7 +323,12 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 with_rowid: scan.with_rowid,
             };
             let never = is_const_false(&scan_with_quals.quals);
-            let mut node = index::choose_scan(st, &scan_with_quals, None, false)?;
+            let wanted = st
+                .wanted_order
+                .as_ref()
+                .filter(|(level, rt, _)| (*level, *rt) == (lp.level, scan.rt_index))
+                .map(|(.., keys)| keys.clone());
+            let mut node = index::choose_scan(st, &scan_with_quals, wanted.as_deref(), wanted.is_some())?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
