@@ -609,3 +609,31 @@ fn a_recursive_seed_keeps_the_collation_of_pg_collation_for() {
                SELECT v FROM t";
     assert_eq!(lines(&mut s, sql), ["a"]);
 }
+
+#[test]
+fn an_undecided_expression_key_keeps_its_collate_clause() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    // The clause is written when the index is made over the conflict, and when a column is altered into it.
+    for sql in [
+        "CREATE TABLE d(a text COLLATE \"C\", b text COLLATE \"POSIX\", c text COLLATE \"C\")",
+        "CREATE INDEX d_made ON d(((a || b) COLLATE \"default\"))",
+        "CREATE INDEX d_altered ON d(((a || c) COLLATE \"default\"))",
+        "ALTER TABLE d ALTER c TYPE text COLLATE \"POSIX\"",
+    ] {
+        execute(&mut s, sql);
+    }
+    for (index, key) in [("d_made", "a || b"), ("d_altered", "a || c")] {
+        let definition = format!("CREATE INDEX {index} ON public.d USING btree ((({key})) COLLATE \"default\")");
+        assert_eq!(lines(&mut s, &format!("SELECT pg_get_indexdef('{index}'::regclass)")), [definition]);
+    }
+    // A key over "C" columns derives "C" rather than the collation of its type.
+    execute(&mut s, "CREATE INDEX d_c ON d((a || a))");
+    let collation = "SELECT c.collname::text FROM pg_index i JOIN pg_collation c ON c.oid = i.indcollation[0]
+                      WHERE i.indexrelid = 'd_c'::regclass";
+    assert_eq!(lines(&mut s, collation), ["C"]);
+    // Once the columns agree on the written collation again, the clause is redundant.
+    execute(&mut s, "ALTER TABLE d ALTER a TYPE text, ALTER c TYPE text");
+    let altered = "CREATE INDEX d_altered ON public.d USING btree (((a || c)))";
+    assert_eq!(lines(&mut s, "SELECT pg_get_indexdef('d_altered'::regclass)"), [altered]);
+}

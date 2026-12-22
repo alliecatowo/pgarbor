@@ -280,7 +280,6 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
     let (mut bound, mut stored_expr) =
         stored::bind_ddl_expr(b, base, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
     ensure_immutable(b, &bound, "index expression")?;
-    super::collation::assign_over_relation(b, rel.oid, &mut bound)?;
     let mut key_collation = match collation {
         Some(c) => Some(resolve_collation(b, c, method)?),
         None => None,
@@ -307,7 +306,8 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         }
     }
     // PG `ComputeIndexAttrs`: an expression key takes the collation its expression derives.
-    let derived = Some(bound.collation).filter(|c| *c != 0 && *c != oids::INDETERMINATE_COLLATION);
+    let expr_collation = super::collation::assign_over_relation(b, rel.oid, &mut bound)?;
+    let derived = Some(expr_collation).filter(|c| *c != 0 && *c != oids::INDETERMINATE_COLLATION);
     if let Some(c) = key_collation.or(derived) {
         check_key_collation(b, c, method, None)?;
     }
@@ -343,7 +343,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         None => None,
     };
     check_sort_options(&ic.column, method)?;
-    if key_collation.is_none() && bound.collation == oids::INDETERMINATE_COLLATION {
+    if key_collation.is_none() && expr_collation == oids::INDETERMINATE_COLLATION {
         let message = "could not determine which collation to use for index expression";
         return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
             .with_hint("Use the COLLATE clause to set the collation explicitly."));
@@ -356,7 +356,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         expr_type: Some(expr_type),
         opclass,
         collation: key_collation,
-        expr_collation: derived.unwrap_or(0),
+        expr_collation,
         descending,
         nulls_first,
     })

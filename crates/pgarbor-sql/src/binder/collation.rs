@@ -85,8 +85,9 @@ pub(super) fn assign_statement(b: &Binder, statement: &mut BoundStatement) -> Re
     Assign { b, levels: Vec::new(), withs: Vec::new(), case_operands: Vec::new() }.statement(statement).map(drop)
 }
 
-/// Assign the collations of an expression over the relation in the innermost scope.
-pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<()> {
+/// Assign the collations of an expression over the relation in the innermost scope, and return the one it
+/// derives (PG `exprCollation`, as for [`assign_over_relation`]).
+pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<Oid> {
     let mut assign = Assign { b, levels: Vec::new(), withs: Vec::new(), case_operands: Vec::new() };
     let entries = b.scopes.last().map_or(&[][..], |s| &s.range_table);
     let ranges = entries
@@ -97,17 +98,17 @@ pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<()> {
         })
         .collect();
     assign.levels.push(Level { ranges });
-    assign.expr(e)?;
-    Ok(())
+    Ok(assign.expr(e)?.collation())
 }
 
-/// Assign the collations of an expression whose only columns are those of `relation`.
-pub(super) fn assign_over_relation(b: &Binder, relation: Oid, e: &mut BoundExpr) -> Result<()> {
+/// Assign the collations of an expression whose only columns are those of `relation`, and return the one
+/// it derives (PG `exprCollation`): 0 when it is not collatable, `INDETERMINATE_COLLATION` when implicit
+/// collations conflict. The IR itself stores 0 for every collation in code point order.
+pub(super) fn assign_over_relation(b: &Binder, relation: Oid, e: &mut BoundExpr) -> Result<Oid> {
     let mut assign = Assign { b, levels: Vec::new(), withs: Vec::new(), case_operands: Vec::new() };
     let ranges = vec![assign.relation_columns(relation)];
     assign.levels.push(Level { ranges });
-    assign.expr(e)?;
-    Ok(())
+    Ok(assign.expr(e)?.collation())
 }
 
 impl Assign<'_, '_> {

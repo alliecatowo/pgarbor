@@ -79,8 +79,9 @@ pub struct IndexKey {
     pub type_id: TypeId,
     /// `indcollation` entry (0 for non-collatable).
     pub collation: Oid,
-    /// The collation the expression of an expression key derives (PG `exprCollation`), 0 for that of its
-    /// type and for column keys.
+    /// The collation the expression of an expression key derives (PG `exprCollation`),
+    /// `INDETERMINATE_COLLATION` when implicit collations conflict in it. 0 for column keys, for types that
+    /// are not collatable, and in catalogs that did not record it, where the type's collation stands for it.
     #[serde(default)]
     pub expr_collation: Oid,
     /// `indclass` entry: operator class OID (default btree opclass of the type, e.g. int4_ops 1978).

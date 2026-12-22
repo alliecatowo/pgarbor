@@ -46,7 +46,7 @@ use pgarbor_types::oids;
 use pgarbor_catalog::model::stats::StatisticExt;
 use pgarbor_plan::inherit::{attribute_map, map_columns};
 use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
-use pgarbor_sql::binder::stored::bind_stored_expr;
+use pgarbor_sql::binder::stored::bind_stored_expr_collation;
 use pgarbor_sql::binder::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
@@ -183,7 +183,7 @@ fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTab
             }
             for (pos, key) in index.keys.iter().enumerate() {
                 let Some(expr) = key.expr.as_ref().filter(|e| reads(e)) else { continue };
-                let derived = bind_altered(cx, table, expr)?.collation;
+                let derived = bind_altered(cx, table, expr)?.1;
                 let type_collation = cx.se.env.type_info(key.type_id.oid).map_or(0, |t| t.collation);
                 let old = if key.expr_collation == 0 { type_collation } else { key.expr_collation };
                 // A key written with its own COLLATE keeps it.
@@ -193,7 +193,6 @@ fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTab
                     return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
                         .with_hint("Use the COLLATE clause to set the collation explicitly."));
                 }
-                let derived = if derived == oids::INDETERMINATE_COLLATION { 0 } else { derived };
                 let collation = match derived {
                     _ if !follows => key.collation,
                     0 => type_collation,
@@ -217,8 +216,8 @@ fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTab
     Ok(())
 }
 
-/// `stored`, an expression over `table`, bound to the table as it is now.
-fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<BoundExpr> {
+/// `stored`, an expression over `table`, bound to the table as it is now, and the collation it derives.
+fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
     let env = cx.se.stored_text_env();
     let bctx = BindContext {
         env: &env,
@@ -229,7 +228,7 @@ fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<Bou
         transform_null_equals: false,
     };
     let src = SourceMap::new(&stored.sql);
-    bind_stored_expr(&mut Binder::new(&bctx, &src), stored, table, ExprCtx::check())
+    bind_stored_expr_collation(&mut Binder::new(&bctx, &src), stored, table, ExprCtx::check())
 }
 
 /// Rebind the extended statistics over the columns whose type `commands` changed. A definition that
