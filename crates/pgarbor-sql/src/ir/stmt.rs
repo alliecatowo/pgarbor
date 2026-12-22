@@ -976,9 +976,9 @@ pub enum LockMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundLock {
     pub tables: Vec<Oid>,
-    /// Inheritance descendants of the named tables not written `ONLY`: locked like their parent,
-    /// without a privilege check of their own.
-    pub descendants: Vec<Oid>,
+    /// The named tables not written `ONLY`, and the tables the named views read with their children:
+    /// their inheritance descendants are locked like them, without a privilege check of their own.
+    pub recursive: Vec<Oid>,
     pub mode: LockMode,
     pub nowait: bool,
 }
