@@ -158,7 +158,15 @@ pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -
 pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Result<ExecResult> {
     let mut function = f.function.clone();
     function.config = routine_config(cx, Vec::new(), &f.config)?;
-    ddl_command(cx, function_tag(&function.kind), |ddl| ddl.create_function(&function, f.or_replace))
+    let mut created = None;
+    let done = ddl_command(cx, function_tag(&function.kind), |ddl| {
+        created = Some(ddl.create_function(&function, f.or_replace)?);
+        Ok(())
+    })?;
+    if let Some(oid) = created {
+        crate::plpgsql::compiled::routine_created(cx, oid)?;
+    }
+    Ok(done)
 }
 
 /// The `proconfig` list after applying the `SET` / `RESET` clauses, in order, to `config` (PG

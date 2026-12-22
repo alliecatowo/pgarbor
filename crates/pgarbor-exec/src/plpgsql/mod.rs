@@ -12,6 +12,7 @@
 //! `PL/pgSQL expression "..."` for SPI-run text (replaced by `internal_query` / `internal_position`
 //! when the error has a position in that text). Notices raised while a statement runs get the same
 //! lines.
+pub mod compiled;
 pub mod cursor;
 pub mod hook;
 pub mod state;
@@ -32,6 +33,7 @@ use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
 use crate::tabledesc::TableDesc;
 
+use compiled::CallShape;
 pub use state::Interp;
 
 thread_local! {
@@ -160,7 +162,7 @@ pub fn call_function(
     let is_procedure = f.kind == FuncKind::Procedure;
     let rejection = return_value_rejection(f.retset, has_out, is_procedure, result_type.oid == oids::VOID);
     check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), rejection)?;
-    let sig = plfunc::signature(cx, f);
+    let sig = compiled::signature(cx, f, CallShape::of_call(f, arg_types.iter().copied()));
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.retset = f.retset;
@@ -303,7 +305,9 @@ pub fn call_procedure(
     let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), return_value_rejection(false, has_out, true, true))?;
-    let sig = plfunc::signature(cx, f);
+    // `arg_types` has a slot for every argument, OUT ones included.
+    let inputs = f.args.iter().zip(&arg_types).filter(|(a, _)| a.mode != ArgMode::Out).map(|(_, t)| *t);
+    let sig = compiled::signature(cx, f, CallShape::of_call(f, inputs));
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.is_procedure = true;
@@ -373,7 +377,7 @@ fn run_trigger_function(
     new: Option<&[Datum]>,
 ) -> Result<Option<Vec<Datum>>> {
     let ast = compile(&f.body, &f.name, None)?;
-    let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    let mut interp = Interp::new(compiled::signature(cx, f, CallShape::Trigger(trigger.oid)), f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::TRIGGER);
     interp.push_scope(Some(f.name.clone()));
@@ -499,7 +503,7 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
 
 fn run_event_trigger_function(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
     let ast = compile(&f.body, &f.name, None)?;
-    let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    let mut interp = Interp::new(compiled::signature(cx, f, CallShape::EventTrigger), f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);
     interp.push_scope(Some(f.name.clone()));

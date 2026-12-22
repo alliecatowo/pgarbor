@@ -424,10 +424,8 @@ pub fn type_name(cx: &ExecContext, ty: TypeId) -> String {
 }
 
 /// `name(argtypes)` as PG `format_procedure` prints it (schema-qualified when not visible).
-pub fn signature(cx: &ExecContext, f: &Function) -> String {
-    cx.se
-        .env
-        .reg_name(pgarbor_types::context::RegKind::Procedure, f.oid)
+pub fn signature(env: &pgarbor_catalog::CatalogEnv, f: &Function) -> String {
+    env.reg_name(pgarbor_types::context::RegKind::Procedure, f.oid)
         .unwrap_or_else(|| format!("{}()", f.name))
 }
 
