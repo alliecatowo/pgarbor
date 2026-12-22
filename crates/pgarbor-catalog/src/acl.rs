@@ -247,6 +247,9 @@ pub struct AclRequest<'a> {
     pub grantor: Oid,
     /// `acl_mode` bits (already expanded from ALL).
     pub privileges: u32,
+    /// The statement said ALL: privileges the grantor cannot pass on are left out without a WARNING. PG decides this
+    /// for a column by the bits alone.
+    pub all: bool,
     /// Grantees; `0` = PUBLIC.
     pub grantees: &'a [Oid],
     /// GRANT: `WITH GRANT OPTION`; REVOKE: `GRANT OPTION FOR`.
@@ -458,7 +461,10 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
     }
 
     let this_privileges = req.privileges & avail_goptions;
-    let all_privs = req.privileges == req.kind.all_privileges();
+    let all_privs = match column_of {
+        Some(_) => req.privileges == req.kind.all_privileges(),
+        None => req.all,
+    };
     let mut warnings = Vec::new();
     let name = match column_of {
         Some((relation, _)) => format!("column \"{}\" of relation \"{relation}\"", req.object_name),

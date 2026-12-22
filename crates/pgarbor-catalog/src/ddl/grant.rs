@@ -180,20 +180,12 @@ impl<'a> CatalogTxn<'a> {
                     let system = builtin::builtin_relations().iter().filter(|r| r.namespace == *ns);
                     return Ok(system.filter_map(|r| snap.relation(r.oid)).map(|r| Found::Relation(r.clone())).collect());
                 }
-                Ok(data
-                    .relations
-                    .values()
-                    .filter(|r| {
-                        r.namespace == *ns
-                            && matches!(
-                                r.kind,
-                                RelKind::Table
-                                    | RelKind::View
-                                    | RelKind::MatView
-                                    | RelKind::PartitionedTable
-                                    | RelKind::ForeignTable
-                            )
-                    })
+                // PG `objectsInSchemaToOids` lists one relation kind after the other.
+                let kinds =
+                    [RelKind::Table, RelKind::View, RelKind::MatView, RelKind::ForeignTable, RelKind::PartitionedTable];
+                Ok(kinds
+                    .into_iter()
+                    .flat_map(|kind| data.relations.values().filter(move |r| r.namespace == *ns && r.kind == kind))
                     .map(|r| Found::Relation(r.clone()))
                     .collect())
             }
@@ -686,6 +678,7 @@ impl<'a> CatalogTxn<'a> {
             caller: self.current_user(),
             grantor: spec.grantor,
             privileges,
+            all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
             cascade: spec.cascade,
@@ -719,6 +712,7 @@ impl<'a> CatalogTxn<'a> {
             caller: self.current_user(),
             grantor: spec.grantor,
             privileges,
+            all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
             cascade: spec.cascade,

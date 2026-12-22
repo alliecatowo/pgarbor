@@ -174,3 +174,48 @@ fn row_security_active_follows_the_role() {
     execute(&mut s, "ALTER TABLE t FORCE ROW LEVEL SECURITY");
     assert_eq!(one(&mut s, active), Datum::Bool(true));
 }
+
+#[test]
+fn grants_on_all_objects_of_a_schema_and_all_privileges_of_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(
+        &mut s,
+        "CREATE ROLE r; CREATE ROLE d; CREATE SCHEMA s; GRANT USAGE ON SCHEMA s TO r WITH GRANT OPTION; \
+         GRANT CREATE ON SCHEMA s TO r; CREATE VIEW s.v AS SELECT 1 x; CREATE TABLE s.t(a int, b int, c int); \
+         CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'select 1'; CREATE PROCEDURE s.p() LANGUAGE sql AS 'select 1'; \
+         GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA s TO d; \
+         GRANT ALL (a, b) ON s.t TO d; GRANT ALL PRIVILEGES (c) ON TABLE s.t TO d WITH GRANT OPTION; \
+         REVOKE ALL PRIVILEGES (b) ON s.t FROM d; REVOKE GRANT OPTION FOR ALL (c) ON s.t FROM d",
+    );
+    let procs = "SELECT string_agg(concat(proname, proacl::text), ' ' ORDER BY proname) FROM pg_proc \
+                 WHERE pronamespace = 's'::regnamespace";
+    assert_eq!(one(&mut s, procs), Datum::text("f p{=X/postgres,postgres=X/postgres,d=X/postgres}"));
+    let columns = "SELECT string_agg(concat(attname, attacl::text), ' ' ORDER BY attnum) FROM pg_attribute \
+                   WHERE attrelid = 's.t'::regclass AND attnum > 0";
+    assert_eq!(one(&mut s, columns), Datum::text("a{d=arwx/postgres} b c{d=arwx/postgres}"));
+    execute(&mut s, "SET ROLE r");
+    // The tables come before the older view.
+    let denied = ("42501".to_string(), "permission denied for table t".to_string());
+    assert_eq!(error(&mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA s TO d"), denied);
+}
+
+#[test]
+fn copy_and_lock_check_the_statement_before_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(&mut s, "CREATE ROLE r; CREATE TABLE t(a int); SET ROLE r");
+    let hint = "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+    for (sql, action, role) in [
+        ("COPY t TO '/tmp/x'", "COPY to a file", "pg_write_server_files"),
+        ("COPY t FROM '/tmp/x'", "COPY from a file", "pg_read_server_files"),
+        ("COPY t TO PROGRAM 'cat'", "COPY to or from an external program", "pg_execute_server_program"),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!((e.sqlstate.code(), e.message), ("42501", format!("permission denied to {action}")), "{sql}");
+        let detail = format!("Only roles with privileges of the \"{role}\" role may {action}.");
+        assert_eq!((e.detail, e.hint.as_deref()), (Some(detail), Some(hint)), "{sql}");
+    }
+    let lock = error(&mut s, "LOCK TABLE nope");
+    assert_eq!(lock, ("25P01".into(), "LOCK TABLE can only be used in transaction blocks".into()));
+}

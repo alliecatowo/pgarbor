@@ -70,7 +70,8 @@ const STMT_TEXT_KEY: &str = "statement text";
 pub(super) const EXPLAIN_BODY_POS_KEY: &str = "explain body pos";
 
 /// `Binder::scratch` key set for a GRANT/REVOKE whose object keyword is `ROUTINE` (`"routine"`) or
-/// `ALL ROUTINES IN SCHEMA` (`"all routines"`); the parser rewrites both to the sqlparser FUNCTION forms
+/// `ALL ROUTINES | PROCEDURES IN SCHEMA` (`"all routines"`, `"all procedures"`); the parser rewrites them to the
+/// sqlparser FUNCTION forms
 /// (`parser::routine_grant_as_function`). Read by `ddl_grant::resolve_objects`.
 /// Set for `DROP FOREIGN TABLE`, which arrives as DROP TABLE.
 pub(super) const DROP_FOREIGN_TABLE_KEY: &str = "drop foreign table";

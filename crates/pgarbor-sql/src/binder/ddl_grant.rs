@@ -31,10 +31,11 @@
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
+use std::collections::BTreeMap;
+
 use pgarbor_catalog::acl::AclObject;
 use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
-use pgarbor_catalog::model::acl_mode;
-use pgarbor_catalog::model::TypeDef;
+use pgarbor_catalog::model::{acl_mode, FuncKind, Function, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -573,12 +574,19 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
             // USAGE is the only sequence privilege that a table does not have.
             return Err(PgError::new(INVALID_GRANT_OPERATION, "invalid privilege type USAGE for table"));
         }
-        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::with_capacity(cols_here.len());
-        for (bits, names) in &cols_here {
-            if *bits == 0 {
-                continue;
+        // PG collects the privileges of each column, then changes the columns in the order of the table.
+        let mut by_column: BTreeMap<i16, u32> = BTreeMap::new();
+        for (bits, names) in cols_here.iter().filter(|(bits, _)| *bits != 0) {
+            for attnum in column_attnums(env, obj, names)? {
+                *by_column.entry(attnum).or_default() |= *bits;
             }
-            col_specs.push((*bits, column_attnums(env, obj, names)?));
+        }
+        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::new();
+        for (attnum, bits) in by_column {
+            match col_specs.last_mut() {
+                Some((last, attnums)) if *last == bits => attnums.push(attnum),
+                _ => col_specs.push((bits, vec![attnum])),
+            }
         }
         if whole != 0 {
             specs.push(base.spec(&obj.target, PrivilegeSet::Bits(whole), Vec::new()));
@@ -874,8 +882,8 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         }
         GrantObjects::AllFunctionsInSchema { schemas } => {
             for schema in schemas {
-                if routine_keyword.as_deref() == Some("all routines") {
-                    all_routines_in_schema(b, env, schema, &mut out)?;
+                if let Some(keyword @ ("all routines" | "all procedures")) = routine_keyword.as_deref() {
+                    all_routines_in_schema(b, env, schema, keyword == "all procedures", &mut out)?;
                     continue;
                 }
                 let (name, oid) = schema_target(b, env, schema)?;
@@ -886,7 +894,7 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                     relation: None,
                 });
             }
-            ObjType::Function
+            if routine_keyword.as_deref() == Some("all procedures") { ObjType::Procedure } else { ObjType::Function }
         }
         other => return Err(diag::syntax_error_near(&objects_token(other), None)),
     };
@@ -1029,12 +1037,19 @@ fn routine_signature(b: &Binder, qn: &QualName, arg_oids: &[Oid]) -> String {
     format!("{}({})", qn.display(), names.join(", "))
 }
 
-/// `ALL ROUTINES IN SCHEMA s` (PG `objectsInSchemaToOids`, OBJECT_ROUTINE): one object target per
-/// function, aggregate and procedure of the schema, in OID order. Listed here because the catalog's
-/// schema-wide targets exclude procedures.
-fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName, out: &mut Vec<Resolved>) -> Result<()> {
+/// `ALL ROUTINES | PROCEDURES IN SCHEMA s` (PG `objectsInSchemaToOids`): one object target per function,
+/// aggregate and procedure of the schema, or only per procedure, in OID order. Listed here because the
+/// catalog's schema-wide targets exclude procedures.
+fn all_routines_in_schema(
+    b: &mut Binder,
+    env: &CatalogEnv,
+    schema: &ObjectName,
+    procedures: bool,
+    out: &mut Vec<Resolved>,
+) -> Result<()> {
     let (_, oid) = schema_target(b, env, schema)?;
-    for p in env.snapshot().builtin_routines(oid) {
+    let builtin = env.snapshot().builtin_routines(oid).into_iter();
+    for p in builtin.filter(|p| !procedures || matches!(p.kind, ProcKind::Procedure)) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(p.oid)),
             name: p.name.to_string(),
@@ -1043,7 +1058,8 @@ fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName,
         });
     }
     let data = env.snapshot().data();
-    for f in data.functions.values().filter(|f| f.namespace == oid) {
+    let routine = |f: &&Function| f.namespace == oid && (!procedures || f.kind == FuncKind::Procedure);
+    for f in data.functions.values().filter(routine) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(f.oid)),
             name: f.name.clone(),

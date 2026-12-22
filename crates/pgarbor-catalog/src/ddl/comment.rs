@@ -420,6 +420,7 @@ impl<'a> CatalogTxn<'a> {
                     caller: item.grantor,
                     grantor: item.grantor,
                     privileges: item.privileges,
+                    all: true,
                     grantees: std::slice::from_ref(&item.grantee),
                     grant_option: false,
                     // Also under RESTRICT (PG `RemoveRoleFromObjectACL`).

@@ -274,6 +274,9 @@ impl Session {
             if raw.drops_index_concurrently()? {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
+            if raw.locks_tables() {
+                self.require_transaction_block("LOCK TABLE")?;
+            }
             let needs_snapshot = match raw.as_extra() {
                 // Changing constraint modes reads only the catalog, unless postponed checks are waiting.
                 Some(ExtraStatement::SetConstraints { .. }) => self.deferred.has_pending(),
@@ -322,7 +325,6 @@ impl Session {
         }
 
         match &statement {
-            BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
