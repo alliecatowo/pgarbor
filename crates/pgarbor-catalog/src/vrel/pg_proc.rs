@@ -331,7 +331,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
     let procost = if is_sql { SQL_PROC_COST } else { DEFAULT_PROC_COST };
     let prorows = if p.retset { SRF_PROC_ROWS } else { 0.0 };
     let prosrc = if p.prosrc.is_empty() && is_sql { p.name } else { p.prosrc };
-    let acl = builtin::proc_acl::builtin_proc_acl(snap, p.oid)?;
+    let acl = builtin::proc_acl::builtin_proc_acl(p.oid);
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(p.oid))
         .set("proname", d::name(p.name))

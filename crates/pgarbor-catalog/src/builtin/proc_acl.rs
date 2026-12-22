@@ -4,20 +4,20 @@
 //! `pg_read_all_stats` where PG grants it. Every other builtin routine has a NULL ACL.
 //! Oracle: `select oid, proacl from pg_proc where proacl is not null` (PostgreSQL 18.6).
 
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::Oid;
 
-use crate::model::Acl;
-use crate::snapshot::CatalogSnapshot;
+use super::BOOTSTRAP_SUPERUSER;
+use crate::model::{acl_mode, Acl, AclItem};
 
-/// `postgres=X/postgres`
-const SUPERUSER_ONLY: &str = "postgres=X/postgres";
-/// `postgres=X/postgres,pg_monitor=X/postgres`
-const WITH_MONITOR: &str = "postgres=X/postgres,pg_monitor=X/postgres";
-/// `postgres=X/postgres,pg_read_all_stats=X/postgres`
-const WITH_READ_ALL_STATS: &str = "postgres=X/postgres,pg_read_all_stats=X/postgres";
+const PG_MONITOR: Oid = 3373;
+const PG_READ_ALL_STATS: Oid = 3375;
 
-/// Builtin routine OID and its ACL text (`aclitem` text form, as PG prints it).
-const BUILTIN_PROC_ACL: &[(Oid, &str)] = &[
+const SUPERUSER_ONLY: &[Oid] = &[BOOTSTRAP_SUPERUSER];
+const WITH_MONITOR: &[Oid] = &[BOOTSTRAP_SUPERUSER, PG_MONITOR];
+const WITH_READ_ALL_STATS: &[Oid] = &[BOOTSTRAP_SUPERUSER, PG_READ_ALL_STATS];
+
+/// Builtin routine OID and the roles the bootstrap superuser granted EXECUTE to.
+const BUILTIN_PROC_ACL: &[(Oid, &[Oid])] = &[
     (764, SUPERUSER_ONLY),
     (765, SUPERUSER_ONLY),
     (767, SUPERUSER_ONLY),
@@ -86,10 +86,14 @@ const BUILTIN_PROC_ACL: &[(Oid, &str)] = &[
     (6400, WITH_MONITOR),
 ];
 
-/// The ACL of builtin routine `oid`: `None` when PG leaves it NULL (default privileges).
-pub fn builtin_proc_acl(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Acl>> {
-    let Some((_, text)) = BUILTIN_PROC_ACL.iter().find(|(o, _)| *o == oid) else {
-        return Ok(None);
+/// The non-default ACL of a builtin routine; `None` means NULL `proacl`.
+pub fn builtin_proc_acl(oid: Oid) -> Option<Acl> {
+    let (_, grantees) = BUILTIN_PROC_ACL.iter().find(|(o, _)| *o == oid)?;
+    let item = |grantee: &Oid| AclItem {
+        grantee: *grantee,
+        grantor: BOOTSTRAP_SUPERUSER,
+        privileges: acl_mode::EXECUTE,
+        grant_options: 0,
     };
-    crate::snapshot::build::parse_acl_text(Some(text), &|name: &str| snap.role_by_name(name).map(|r| r.oid))
+    Some(grantees.iter().map(item).collect())
 }

@@ -422,7 +422,7 @@ fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
     if builtin_proc(oid).is_none() {
         return Ok(None);
     }
-    let acl = builtin::proc_acl::builtin_proc_acl(snap, oid)?;
+    let acl = builtin::proc_acl::builtin_proc_acl(oid);
     Ok(Some(Owned { owner: builtin::BOOTSTRAP_SUPERUSER, acl, kind: AclObject::Function }))
 }
 
