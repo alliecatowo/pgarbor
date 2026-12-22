@@ -47,6 +47,7 @@
 //! `REINDEX ...`, `CLUSTER`, `CHECKPOINT` -> `Maintenance { kind, targets: Vec<Oid> }` (accepted, no
 //! physical effect; targets resolved so missing tables still error 42P01). `VACUUM` cannot run inside
 //! a transaction block (25001, session).
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{CatalogEnv, Relation, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -65,6 +66,9 @@ use crate::ir::{
     ExplainFormat, ExplainSerialize, ExplainOptions, ExprKind, LockMode, MaintenanceKind, VacuumTarget,
 };
 use crate::names::QualName;
+
+/// `pg_maintain` predefined role (builtin oid 6337).
+const PG_MAINTAIN: Oid = 6337;
 
 /// Longest NOTIFY payload in bytes. PG rejects `strlen(payload) >= NOTIFY_PAYLOAD_MAX_LENGTH` (8000).
 const NOTIFY_PAYLOAD_MAX_BYTES: usize = 7999;
@@ -1087,6 +1091,21 @@ fn bind_reindex(
             // schema here to its tables and materialized views, in OID order (indexcmds.c
             // `ReindexMultipleTables`). A schema without any such relation is a no-op.
             let ns = b.env.namespace_oid(&qn.name)?;
+            // indexcmds.c `ReindexMultipleTables`: the schema's owner or a member of pg_maintain.
+            let snap = b.env.snapshot();
+            let owner = snap.namespace(ns).map(|n| n.owner);
+            let user = b.env.current_user();
+            let roles = RoleGraph::build(snap, b.env.database())?;
+            let allowed = roles.is_superuser(user)
+                || roles.has_privs_of_role(user, PG_MAINTAIN)?
+                || match owner {
+                    Some(owner) => roles.has_privs_of_role(user, owner)?,
+                    None => false,
+                };
+            if !allowed {
+                let kind = MaintenanceKind::ReindexNotOwner { schema: ns, concurrently };
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new() });
+            }
             let mut tables: Vec<Oid> = b
                 .env
                 .snapshot()
