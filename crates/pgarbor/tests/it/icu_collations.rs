@@ -537,3 +537,26 @@ fn another_collation_evaluates_index_expressions_and_predicates_again() {
         execute(&mut s, "DROP TABLE r");
     }
 }
+
+#[test]
+fn an_expression_key_derives_its_collation_from_the_rebound_expression() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(
+        &mut s,
+        "CREATE TABLE e(a text COLLATE ui, b text COLLATE ui);
+         CREATE UNIQUE INDEX e_case ON e((CASE WHEN a IS NULL THEN b ELSE NULL END));
+         CREATE INDEX e_concat ON e((a || ''));
+         INSERT INTO e VALUES (NULL, 'x'), (NULL, 'X');
+         ALTER TABLE e ALTER a TYPE text COLLATE ci",
+    );
+    let collations = "SELECT string_agg(c.collname, ',' ORDER BY i.indexrelid::regclass::text)
+                        FROM pg_index i JOIN pg_collation c ON c.oid = i.indcollation[0]
+                       WHERE i.indrelid = 'e'::regclass";
+    assert_eq!(lines(&mut s, collations), ["ui,ci"]);
+    // Two implicit collations in one key leave none to order it by.
+    execute(&mut s, "ALTER TABLE e ALTER a TYPE text COLLATE ui; CREATE INDEX ON e((b || a))");
+    let undecided = s.simple_query("ALTER TABLE e ALTER a TYPE text COLLATE ci");
+    assert!(undecided.is_err_and(|e| e.sqlstate.code() == "42P22"));
+}

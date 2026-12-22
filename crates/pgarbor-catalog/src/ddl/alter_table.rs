@@ -82,7 +82,7 @@
 //!   0A000 `errors::cannot_alter_type_used_by_generated`, and by partition keys (later);
 //! - re-derives index keys that are plain references to the column (`IndexKey::type_id`, `collation`,
 //!   `opclass` = default btree opclass of the new type, 42704 `errors::no_default_opclass` if none);
-//!   indexes with expression/predicate on the column: left as is (the binder re-validates);
+//!   indexes with expression/predicate on the column: rebuilt when the collation of the column changes;
 //! - re-validates FKs on both sides (referencing column type changed, or referenced column type
 //!   changed): pair compatibility as in `add_constraint`, else 42804 `errors::fk_cannot_be_implemented`;
 //!   `ForeignKey::*_eq_ops` recomputed or cleared;
@@ -719,6 +719,27 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// Give expression key `pos` of `index` the collations its expression derives since a column it
+    /// reads was altered. The statement that altered the column rebuilds the index.
+    pub fn set_index_key_collation(&mut self, index: Oid, pos: usize, collation: Oid, expr_collation: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let env = self.env()?;
+        let ix = snap.index(index).ok_or_else(|| errors::cache_lookup_failed("index", index))?;
+        let key = ix.keys.get(pos).ok_or_else(|| errors::cache_lookup_failed("index key", index))?;
+        let entry = super::index::entry_collation(&env, collation, key.opclass);
+        if ix.method == IndexMethod::Btree && pos < ix.n_key_columns as usize {
+            index_am::require_key_order(&env, entry, key.type_id)?;
+        }
+        self.update_index(index, move |ix| {
+            if let Some(k) = ix.keys.get_mut(pos) {
+                k.collation = collation;
+                k.expr_collation = expr_collation;
+                k.entry_collation = entry;
+            }
+            Ok(())
+        })
+    }
+
     /// ALTER TABLE ALTER COLUMN TYPE (module docs).
     // CONTRACT
     #[allow(clippy::too_many_arguments)]
@@ -850,33 +871,20 @@ impl<'a> CatalogTxn<'a> {
             fk_updates.push((c.oid, pf, pp, ff));
         }
 
-        // Plain index keys on the column, and expression keys that derive their collation from it.
-        let mut index_updates: Vec<(Oid, Vec<usize>, Vec<usize>, bool)> = Vec::new();
+        // Plain index keys on the column. Expression keys take their collations from the expression as it
+        // binds to the altered table, which the caller does ([`Self::set_index_key_collation`]).
+        let mut index_updates: Vec<(Oid, Vec<usize>, bool)> = Vec::new();
         for ix in snap.indexes_of(table) {
             let positions: Vec<usize> =
                 ix.keys.iter().enumerate().filter(|(_, k)| k.column == Some(attnum)).map(|(i, _)| i).collect();
-            // An expression key with the column's collation takes the new one (PG builds the index again from
-            // `pg_get_indexdef`, which leaves that collation out), unless the text names one itself.
-            let follows = |k: &IndexKey| {
-                let type_collation = env.type_info(k.type_id.oid).map_or(0, |t| t.collation);
-                let derived = if k.expr_collation == 0 { type_collation } else { k.expr_collation };
-                let on_column = |e: &StoredExpr| e.depends_on.contains(&addr) && !e.sql.contains(" COLLATE ");
-                collation != 0
-                    && collation != old_col.collation
-                    && k.collation == old_col.collation
-                    && derived == old_col.collation
-                    && k.expr.as_ref().is_some_and(on_column)
-            };
-            let followers: Vec<usize> =
-                ix.keys.iter().enumerate().filter(|(_, k)| follows(k)).map(|(i, _)| i).collect();
             // Another collation can change what an expression or predicate over the column says of a row,
             // even where the entries stay in the same order (`a = 'x'`).
             let reads = |e: &StoredExpr| e.depends_on.contains(&addr);
             let reevaluate = collation != old_col.collation
                 && (ix.predicate.as_ref().is_some_and(reads)
                     || ix.keys.iter().any(|k| k.expr.as_ref().is_some_and(reads)));
-            if !positions.is_empty() || !followers.is_empty() || reevaluate {
-                index_updates.push((ix.oid, positions, followers, reevaluate));
+            if !positions.is_empty() || reevaluate {
+                index_updates.push((ix.oid, positions, reevaluate));
             }
         }
         // Each index is rebuilt for the new type, under its own access method (PG `ResolveOpClass`
@@ -935,7 +943,7 @@ impl<'a> CatalogTxn<'a> {
         };
 
         // ---- writes ----
-        for (ix_oid, positions, followers, reevaluate) in index_updates {
+        for (ix_oid, positions, reevaluate) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             let old_collation = old_col.collation;
@@ -949,7 +957,7 @@ impl<'a> CatalogTxn<'a> {
                 .enumerate()
                 .map(|(p, (own, opclass))| {
                     let follows = positions.contains(&p) && (*own == old_collation || collation == 0);
-                    let own = if follows || followers.contains(&p) { collation } else { *own };
+                    let own = if follows { collation } else { *own };
                     let opclass = classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o);
                     super::index::entry_collation(&env, own, opclass)
                 })
@@ -970,12 +978,6 @@ impl<'a> CatalogTxn<'a> {
             self.update_index(ix_oid, move |ix| {
                 for (k, c) in ix.keys.iter_mut().zip(&entry_collations) {
                     k.entry_collation = *c;
-                }
-                for p in followers {
-                    if let Some(k) = ix.keys.get_mut(p) {
-                        k.collation = collation;
-                        k.expr_collation = collation;
-                    }
                 }
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {
