@@ -61,6 +61,7 @@ pub mod inherit;
 pub mod partitioned;
 pub mod policy;
 pub mod range_type;
+mod recurse;
 pub mod role;
 pub mod rule;
 pub mod schema;
