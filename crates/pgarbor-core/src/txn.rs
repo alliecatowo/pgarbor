@@ -223,6 +223,7 @@ impl Txn {
             a.xact_start_ms = Some(now);
             a.txn = Some(id);
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         Ok(Txn {
@@ -402,10 +403,26 @@ impl Txn {
 
     /// PG `pg_current_snapshot`: the transaction ids in flight when the data snapshot was taken.
     pub fn xid_snapshot(&self) -> XidSnapshot {
-        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids())
+        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids(self.engine.container().snapshot().commit_seq()))
     }
 
-    fn current_xids(&self) -> XidSnapshot {
+    /// The head of the branch together with the ids in flight at it (PG `GetSnapshotData` takes both
+    /// under `ProcArrayLock`). A commit that lands in between may have cleared its id already, so
+    /// both are taken again. `between` is where the test commits.
+    fn paired_snapshot(&self, between: &mut dyn FnMut()) -> Result<(TxnSnapshot, XidSnapshot)> {
+        loop {
+            let head = fresh_head(self)?;
+            let commit_seq = head.snapshot.commit_seq();
+            between();
+            let xids = self.current_xids(commit_seq);
+            if self.engine.container().snapshot().commit_seq() == commit_seq {
+                return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq }, xids));
+            }
+        }
+    }
+
+    /// The ids in flight for a reader of the data as of `seen`.
+    fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
@@ -413,7 +430,12 @@ impl Txn {
             .all()
             .iter()
             .filter(|s| s.id != self.session.id)
-            .filter_map(|s| s.activity().backend_xid.map(|x| x.0))
+            .filter_map(|s| {
+                let activity = s.activity();
+                // A commit publishes its head before it clears the id.
+                let finished = activity.xid_commit_seq.is_some_and(|seq| seq <= seen);
+                activity.backend_xid.filter(|_| !finished).map(|x| x.0)
+            })
             .collect();
         XidSnapshot::new(self.xid.map(|x| x.0), others, next)
     }
@@ -425,17 +447,19 @@ impl Txn {
     pub fn begin_statement(&mut self) -> Result<()> {
         self.check_not_failed()?;
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
-            let take = || {
-                let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() })
+            let mut xids = None;
+            let mut take = || {
+                let (snapshot, in_flight) = self.paired_snapshot(&mut || {})?;
+                xids = Some(in_flight);
+                Ok(snapshot)
             };
             let snapshot = if self.isolation == IsolationLevel::Serializable {
-                self.engine.ssi().begin(self, take)?
+                self.engine.ssi().begin(self, &mut take)?
             } else {
                 take()?
             };
             self.snapshot = Some(snapshot);
-            self.xid_snapshot = Some(self.current_xids());
+            self.xid_snapshot = xids;
         }
         self.statements += 1;
         Ok(())
@@ -656,6 +680,7 @@ impl Txn {
             a.xact_start_ms = None;
             a.txn = None;
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         res
@@ -732,5 +757,38 @@ mod tests {
         for l in [IsolationLevel::ReadCommitted, IsolationLevel::RepeatableRead, IsolationLevel::Serializable] {
             assert_eq!(IsolationLevel::parse(l.as_pg_str()).unwrap(), l);
         }
+    }
+}
+
+#[cfg(test)]
+mod paired_snapshot_tests {
+    use super::*;
+    use crate::options::{EngineOptions, SessionRequest};
+    use pgarbor_storage::MemVfs;
+
+    #[test]
+    fn a_commit_while_the_snapshot_is_taken_is_in_the_data_and_not_in_flight() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("xid-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.request_xid();
+        let xid = writer.id.0;
+        let reader = engine.begin(&reader_session, &TxnOptions::default()).unwrap();
+
+        let mut writer = Some(writer);
+        let (data, xids) = reader
+            .paired_snapshot(&mut || {
+                if let Some(writer) = writer.take() {
+                    writer.commit().unwrap();
+                }
+            })
+            .unwrap();
+
+        assert!(writer.is_none());
+        assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
+        assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
     }
 }

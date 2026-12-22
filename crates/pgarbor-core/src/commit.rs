@@ -65,6 +65,7 @@ impl Txn {
             a.xact_start_ms = None;
             a.txn = None;
             a.backend_xid = None;
+            a.xid_commit_seq = None;
         });
     }
 
@@ -145,6 +146,9 @@ impl Txn {
             self.abandon_commit();
             return Err(e);
         }
+        // Lets a snapshot tell that this id is finished as soon as the head shows the commit.
+        let commit_seq = w.commit_seq();
+        self.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
         let seq = match w.commit() {
             Ok(s) => s,
             Err(e) => {

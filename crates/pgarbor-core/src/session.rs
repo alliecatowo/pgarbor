@@ -10,7 +10,7 @@ use crate::engine::Engine;
 use crate::error;
 use crate::sequence::SessionSequences;
 use crate::types::{SessionId, TxnState};
-use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState, TxnId};
+use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -150,6 +150,8 @@ pub struct Activity {
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
     pub backend_xid: Option<TxnId>,
+    /// Set while the transaction is committing: the sequence number its head is published under.
+    pub xid_commit_seq: Option<CommitSeq>,
     /// Current transaction (for virtualtransaction / pg_locks), if any.
     pub txn: Option<TxnId>,
     pub wait: Option<WaitEvent>,
@@ -269,6 +271,7 @@ impl SessionRegistry {
                 xact_start_ms: None,
                 state_change_ms: now_ms,
                 backend_xid: None,
+                xid_commit_seq: None,
                 txn: None,
                 wait: None,
             }),
