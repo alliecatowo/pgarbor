@@ -165,3 +165,17 @@ fn alter_table_locks_descendants_only_for_commands_that_recurse() {
     }
     execute(&mut other,"ROLLBACK");
 }
+
+#[test]
+fn select_into_analyzes_the_query_before_refusing_an_existing_target() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(a int)");
+    for (sql,code) in [
+        ("SELECT missing_column INTO t","42703"),
+        ("SELECT 'x'::int INTO t","22P02"),
+        ("SELECT 1/0 INTO t","42P07"),
+        ("SELECT 1 a, 2 a INTO t","42P07"),
+    ] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),code,"{sql}");
+    }
+}
