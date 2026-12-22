@@ -145,4 +145,5 @@ mod wal_positions;
 mod large_object_files;
 mod acl_storage;
 mod owner_rights;
+mod hash_join_side;
 mod builtin_schema_acl;
