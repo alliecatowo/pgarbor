@@ -342,3 +342,16 @@ fn parenthesized_column_references_name_xml_values() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
     }
 }
+
+#[test]
+fn xmlserialize_target_type_may_be_named_indent_or_no() {
+    let (_db,mut s)=setup();
+    s.simple_query("CREATE DOMAIN public.indent AS text; CREATE DOMAIN public.no AS text").expect("domains");
+    for target in [
+        "indent","public.indent","indent INDENT","public.indent NO INDENT","indent NO INDENT",
+        "no","no INDENT","public.no INDENT","public.no NO INDENT","text NO INDENT","character varying INDENT",
+    ] {
+        let got=rows(&mut s,&format!("SELECT XMLSERIALIZE(CONTENT '<a/>'::xml AS {target})::text"));
+        assert_eq!(got,vec![vec![Datum::Text("<a/>".into())]],"{target}");
+    }
+}
