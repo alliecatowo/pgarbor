@@ -23,7 +23,7 @@ use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::display_name;
 use pgarbor_types::oids;
@@ -690,6 +690,20 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+    }
+
+    /// A superuser's `UPDATE pg_collation SET collversion`. `false` when the collation is gone.
+    pub fn set_collation_version(&mut self, oid: Oid, version: Option<String>) -> Result<bool> {
+        let Some(ExtObject::Collation(mut c)) = self.ext_object(oid) else {
+            // Built-in collations are compiled in and have no stored row to change.
+            if oid < FIRST_NORMAL_OID {
+                return Err(PgError::unimplemented("CAT-35", "updating a built-in collation"));
+            }
+            return Ok(false);
+        };
+        c.version = version;
+        self.put_ext(ExtObject::Collation(c))?;
+        Ok(true)
     }
 
     // ---------------------------------------------------------------- extensions

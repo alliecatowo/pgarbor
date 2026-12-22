@@ -100,3 +100,4 @@ mod sql_review_164;
 mod sql_review_165;
 mod sql_review_166;
 mod bundled_extensions;
+mod collation_catalog_update;
