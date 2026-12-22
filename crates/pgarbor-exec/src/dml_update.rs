@@ -139,7 +139,10 @@ pub fn build_new_row(
         let value = assignment_value(ex, target, expr, input)?;
         row[idx] = value;
     }
-    recompute_generated(ex, &spec.generated, &mut row)?;
+    // With a BEFORE UPDATE trigger they are computed after it (`plpgsql::before_row`).
+    if !crate::plpgsql::has_before_trigger(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
+        recompute_generated(ex, &spec.generated, &mut row)?;
+    }
     Ok(row)
 }
 
@@ -153,8 +156,40 @@ pub fn recompute_generated(ex: &mut Executor, generated: &[(i16, BoundExpr)], ro
     Ok(())
 }
 
-/// Low-level in-place update used by UPDATE, ON CONFLICT DO UPDATE and foreign-key actions (module
-/// docs step 4). `modified_cols`: assigned attnums when known (index maintenance hint).
+/// Recompute the STORED generated columns of `row` from the table's own generation expressions.
+pub(crate) fn recompute_stored(ex: &mut Executor, td: &TableDesc, row: &mut Vec<Datum>) -> Result<()> {
+    for (attnum, expr) in &td.stored_generated {
+        let expr = crate::tabledesc::columns_to_input_refs(expr.clone())?;
+        recompute_generated(ex, &[(*attnum, expr)], row)?;
+    }
+    Ok(())
+}
+
+/// The row an indirect UPDATE (ON CONFLICT DO UPDATE, foreign-key action, inherited or partitioned
+/// member) is about to store: BEFORE ROW UPDATE triggers applied, then stored generated columns.
+/// `None` when a trigger skips the row. The second value is the index maintenance hint.
+pub(crate) fn before_update(
+    ex: &mut Executor,
+    td: &TableDesc,
+    old_row: &[Datum],
+    mut new_row: Vec<Datum>,
+    modified_cols: Option<&[i16]>,
+) -> Result<Option<(Vec<Datum>, Option<Vec<i16>>)>> {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    if !crate::plpgsql::has_before_trigger(ex.cx, td.oid, event) {
+        recompute_stored(ex, td, &mut new_row)?;
+        let modified = modified_cols.map(|cols| {
+            cols.iter().copied().chain(td.stored_generated.iter().map(|(attnum, _)| *attnum)).collect()
+        });
+        return Ok(Some((new_row, modified)));
+    }
+    // A trigger may change any column, so there is no hint.
+    Ok(crate::plpgsql::before_row(ex.cx, td, event, Some(old_row), new_row)?.map(|row| (row, None)))
+}
+
+/// Low-level in-place update used by ON CONFLICT DO UPDATE and foreign-key actions (module docs
+/// step 4). `modified_cols`: assigned attnums when known (index maintenance hint). Returns the stored
+/// image, or `None` when a BEFORE ROW trigger skipped the row.
 ///
 /// Row counting is NOT done here: the ModifyTable driver counts top-level rows only (PG does not count
 /// cascaded or conflict-action changes in the command's row count for FK actions).
@@ -165,14 +200,14 @@ pub fn apply_update(
     old_row: &[Datum],
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
-) -> Result<Vec<Datum>> {
-    if crate::plpgsql::has_before_trigger(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
-        return Err(crate::ddl_objects::unsupported_trigger("row trigger for indirect UPDATE"));
-    }
-    store_update(ex, td, rowid, old_row, new_row, modified_cols)
+) -> Result<Option<Vec<Datum>>> {
+    let Some((new_row, modified)) = before_update(ex, td, old_row, new_row, modified_cols)? else {
+        return Ok(None);
+    };
+    store_update(ex, td, rowid, old_row, new_row, modified.as_deref()).map(Some)
 }
 
-fn store_update(
+pub(crate) fn store_update(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,

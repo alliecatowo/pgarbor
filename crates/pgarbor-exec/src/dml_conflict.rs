@@ -22,7 +22,6 @@
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
-use pgarbor_catalog::model::GeneratedKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_types::Datum;
@@ -116,14 +115,6 @@ fn resolve_conflict(
         }
     }
     crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
-    // The conflict spec carries no generated-column expressions, so stored generated columns cannot
-    // be recomputed here. Fail explicitly rather than store stale generated values.
-    if has_stored_generated(td) {
-        return Err(PgError::unimplemented(
-            "EXE-30",
-            "ON CONFLICT DO UPDATE on a table with stored generated columns",
-        ));
-    }
     let mut new_row = existing.clone();
     let mut modified: Vec<i16> = Vec::with_capacity(assignments.len());
     for (attnum, expr) in assignments.iter() {
@@ -132,7 +123,9 @@ fn resolve_conflict(
         new_row[slot] = value;
         modified.push(*attnum);
     }
-    let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+        return Ok(ConflictOutcome::Skipped);
+    };
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
 }
@@ -152,10 +145,6 @@ fn slot_index(ncols: usize, attnum: i16) -> Result<usize> {
         .and_then(|a| a.checked_sub(1))
         .filter(|&i| i < ncols)
         .ok_or_else(|| PgError::internal(format!("ON CONFLICT assignment targets invalid attribute number {attnum}")))
-}
-
-fn has_stored_generated(td: &TableDesc) -> bool {
-    td.cols.iter().any(|c| !c.dropped && matches!(c.generated, Some(GeneratedKind::Stored)))
 }
 
 #[cfg(test)]

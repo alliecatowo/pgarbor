@@ -88,7 +88,9 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
         }
     }
     // Stored generated columns see the full row built so far (attnum order).
-    for (attnum, expr) in spec.generated.iter() {
+    // With a BEFORE INSERT trigger they are computed after it (`plpgsql::before_row`).
+    let after_trigger = crate::plpgsql::has_before_trigger(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Insert);
+    for (attnum, expr) in spec.generated.iter().filter(|_| !after_trigger) {
         let slot = slot_index(td, *attnum)?;
         let value = eval::eval(ex, expr, &row)?;
         row[slot] = value;
@@ -147,9 +149,9 @@ pub fn insert_input_row(
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
-        if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
-            return Err(crate::ddl_objects::unsupported_trigger("row triggers on partition-routed INSERT"));
-        }
+        let Some(leaf_row) = crate::plpgsql::before_row(
+            ex.cx, &leaf, pgarbor_catalog::model::object::TriggerEvent::Insert, None, leaf_row,
+        )? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(
@@ -231,6 +233,7 @@ mod tests {
             indexes: Vec::new(),
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
+            stored_generated: Vec::new(),
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

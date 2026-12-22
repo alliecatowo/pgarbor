@@ -29,6 +29,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
+use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
 
 pub use state::Interp;
@@ -284,24 +285,35 @@ pub(crate) fn before_row(
     old: Option<&[Datum]>,
     mut row: Vec<Datum>,
 ) -> Result<Option<Vec<Datum>>> {
-    if cx.se.guc.get("session_replication_role").as_deref() == Some("replica") {
-        return Ok(Some(row));
-    }
     let snapshot = cx.se.env.snapshot();
     let mut triggers: Vec<_> = snapshot.data().triggers.values()
         .filter(|t| t.relation == td.oid && t.events.contains(&event)).cloned().collect();
     if triggers.is_empty() {
         return Ok(Some(row));
     }
-    if td.cols.iter().any(|c| c.generated.is_some()) {
-        return Err(crate::ddl_objects::unsupported_trigger("row triggers with generated columns"));
+    // The caller leaves stored generated columns to be computed here, after the triggers.
+    if cx.se.guc.get("session_replication_role").as_deref() == Some("replica") {
+        recompute_stored(cx, td, event, &mut row)?;
+        return Ok(Some(row));
+    }
+    if td.cols.iter().any(|c| c.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual)) {
+        return Err(crate::ddl_objects::unsupported_trigger("row triggers with virtual generated columns"));
     }
     let rowtype = snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype;
     triggers.sort_by(|a, b| a.name.cmp(&b.name));
     for trigger in &triggers {
         let f = cx.se.env.snapshot().function(trigger.function).cloned()
             .ok_or_else(|| PgError::internal("stored trigger function not found"))?;
-        let new = (event != TriggerEvent::Delete).then_some(row.as_slice());
+        // NEW of a BEFORE trigger has no stored generated values yet (PG `plpgsql_exec_trigger`).
+        let mut visible = row.clone();
+        if event != TriggerEvent::Delete {
+            for (attnum, _) in &td.stored_generated {
+                if let Some(value) = usize::try_from(*attnum - 1).ok().and_then(|i| visible.get_mut(i)) {
+                    *value = Datum::Null;
+                }
+            }
+        }
+        let new = (event != TriggerEvent::Delete).then_some(visible.as_slice());
         match call_trigger(cx, &f, trigger, td, TypeId::of(rowtype), event, old, new)? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
@@ -314,7 +326,16 @@ pub(crate) fn before_row(
             Some(_) => {}
         }
     }
+    recompute_stored(cx, td, event, &mut row)?;
     Ok(Some(row))
+}
+
+fn recompute_stored(cx: &mut ExecContext, td: &TableDesc, event: TriggerEvent, row: &mut Vec<Datum>) -> Result<()> {
+    if event == TriggerEvent::Delete || td.stored_generated.is_empty() {
+        return Ok(());
+    }
+    let mut rt = Runtime::default();
+    crate::dml_update::recompute_stored(&mut Executor::new(&mut rt, cx), td, row)
 }
 
 fn call_trigger(
@@ -330,6 +351,20 @@ fn call_trigger(
     crate::ddl_objects::validate_trigger_function(f)?;
     let _depth = plfunc::DepthGuard::enter()?;
     cx.check_interrupts()?;
+    plfunc::with_function_context(cx, f, |cx| run_trigger(cx, f, trigger, td, rowtype, event, old, new))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_trigger(
+    cx: &mut ExecContext,
+    f: &Function,
+    trigger: &Trigger,
+    td: &TableDesc,
+    rowtype: TypeId,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Option<Vec<Datum>>> {
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.ret_type = TypeId::of(oids::TRIGGER);
