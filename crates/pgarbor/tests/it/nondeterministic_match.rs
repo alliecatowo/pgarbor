@@ -1,5 +1,5 @@
 //! LIKE, ILIKE, SIMILAR TO and regular expressions with a nondeterministic collation in a `COLLATE`
-//! clause. Expected values were taken from PostgreSQL 18, except the 0A000 of the last test.
+//! clause. Expected values were taken from PostgreSQL 18.
 
 use crate::support::{execute, rows, session};
 use pgarbor::Database;
@@ -48,15 +48,4 @@ fn other_matching_is_rejected() {
     assert_eq!(rows(&mut s, "SELECT NULL::text ~ 'a' COLLATE ci"), vec![vec![Datum::Null]]);
     let e = s.simple_query("SELECT 'a' COLLATE ci LIKE 'a' COLLATE ip").expect_err("two collations");
     assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P21", "collation mismatch between explicit collations \"ci\" and \"ip\""));
-}
-
-#[test]
-fn comparisons_do_not_pretend_to_use_the_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, COLLATIONS);
-    for sql in ["SELECT 'AbC' = 'abc' COLLATE ci", "SELECT 'x' LIKE lower('X' COLLATE ci)"] {
-        let e = s.simple_query(sql).expect_err(sql);
-        assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: SQL-14"), "{sql}");
-    }
 }

@@ -213,6 +213,8 @@ pub struct LogicalSetOp {
     pub kind: LogicalSetKind,
     pub left: LogicalPlan,
     pub right: LogicalPlan,
+    /// `BoundExpr::collation` of each column.
+    pub collations: Vec<pgarbor_common::Oid>,
 }
 
 /// Set operation kinds.

@@ -274,6 +274,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let settings = cx.se.guc;
             run_plain(cx, |d| d.reset_database_config_all(name, |setting| settings.check_reset(setting).is_ok()))?;
         }
+        AlterAction::DatabaseRefreshCollation { name } => {
+            run_plain(cx, |d| d.refresh_database_collation(name))?;
+        }
         AlterAction::DatabaseTablespace { name, tablespace } => {
             run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
         }

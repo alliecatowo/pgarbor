@@ -878,7 +878,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                 } else {
                     // A class that was named stays, if it takes the new type.
-                    if let Some(class) = index_am::builtin_opclass(key.opclass) {
+                    if let Some(class) = env.opclass_info(key.opclass) {
                         if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
                             let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
                             return Err(PgError::new(
@@ -919,7 +919,30 @@ impl<'a> CatalogTxn<'a> {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             let old_collation = old_col.collation;
+            let orders: Vec<(Oid, Oid)> = match self.data.indexes.get(&ix_oid) {
+                Some(ix) => ix.keys.iter().map(|k| (k.collation, k.opclass)).collect(),
+                None => return Err(errors::cache_lookup_failed("index", ix_oid)),
+            };
+            let env = self.env()?;
+            let entry_collations: Vec<Oid> = orders
+                .iter()
+                .enumerate()
+                .map(|(p, (own, opclass))| {
+                    let own = if positions.contains(&p) && (*own == old_collation || collation == 0) { collation } else { *own };
+                    let opclass = classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o);
+                    super::index::entry_collation(&env, own, opclass)
+                })
+                .collect();
+            // The entries are in another order than before: write them again (a rewrite does it anyway).
+            let stale = |ix: &Index| ix.keys.iter().zip(&entry_collations).any(|(k, c)| k.entry_collation != *c);
+            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(stale) {
+                self.follow_up(FollowUp::DropRelationData { relation: ix_oid });
+                self.follow_up(FollowUp::BuildIndex { index: ix_oid, table });
+            }
             self.update_index(ix_oid, move |ix| {
+                for (k, c) in ix.keys.iter_mut().zip(&entry_collations) {
+                    k.entry_collation = *c;
+                }
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {
                         k.type_id = tid;

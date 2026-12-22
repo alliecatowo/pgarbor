@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn opx(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
-        let op = OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true };
+        let op = OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
         BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), TypeId::BOOL)
     }
 
@@ -567,7 +567,7 @@ mod tests {
             ExprKind::Array(Box::new(ArrayExpr { elements: elems, elem_type: 23, multidims: false })),
             TypeId::INT4_ARRAY,
         );
-        let op = OpRef { op: 0, proc: 0, name: "=".to_string(), volatility: Volatility::Immutable, strict: true };
+        let op = OpRef { op: 0, proc: 0, name: "=".to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
         let any = BoundExpr::new(
             ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp { op, use_or: true, left: col(1), right: arr })),
             TypeId::BOOL,

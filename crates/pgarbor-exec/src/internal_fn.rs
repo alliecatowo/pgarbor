@@ -6,6 +6,8 @@
 //! signature fits a builtin that has it (the same types, `text`/`varchar` interchanged, a domain
 //! argument over the type, or a concrete type for a polymorphic one); anything else is 0A000.
 
+use std::cell::RefCell;
+
 use pgarbor_catalog::model::{ArgMode, Function};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{self, BuiltinProc, ProcKind};
@@ -19,6 +21,7 @@ use crate::context::ExecContext;
 use crate::eval_call::with_func_ctx;
 use crate::plfunc::CallOutput;
 use crate::session_fns;
+use crate::spi;
 
 const ANY: Oid = 2276;
 const ANYARRAY: Oid = 2277;
@@ -143,7 +146,22 @@ fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
 
 /// Run `f`, a `LANGUAGE c` function. Only extension installation creates these.
 pub(crate) fn call_extension(cx: &mut ExecContext, f: &Function, args: &[Datum], want_set: bool) -> Result<CallOutput> {
-    Ok(match contrib::call(&cx.se.env, &f.body, args)? {
+    let changes: RefCell<Vec<(String, String)>> = RefCell::default();
+    let session = contrib::Session {
+        env: &cx.se.env,
+        io: &cx.se.io,
+        setting: &|name| cx.se.guc.get(name),
+        set_setting: &|name, value| {
+            changes.borrow_mut().push((name.to_string(), value.to_string()));
+            Ok(())
+        },
+        notice: &|n| cx.se.notices.borrow_mut().push(n),
+    };
+    let output = contrib::call(&session, &f.body, args)?;
+    for (name, value) in changes.into_inner() {
+        spi::set_setting(cx, &name, &value, false)?;
+    }
+    Ok(match output {
         contrib::Output::Set(rows) => CallOutput::Set(rows),
         contrib::Output::Scalar(v) if want_set => CallOutput::Set(vec![v]),
         contrib::Output::Scalar(v) => CallOutput::Scalar(v),

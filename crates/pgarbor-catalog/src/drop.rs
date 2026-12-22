@@ -563,6 +563,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                     true
                 }
+                ObjClass::Proc if a.oid < pgarbor_common::FIRST_NORMAL_OID => self.drop_builtin_object(a)?,
                 ObjClass::Proc => {
                     self.remove(ObjKind::Function, a.oid)?;
                     // An aggregate's pg_aggregate row goes with its pg_proc row (amendment catalog-09).
@@ -845,6 +846,7 @@ mod tests {
                 descending: false,
                 nulls_first: false,
                 stat_target: None,
+                entry_collation: 0,
             }],
             n_key_columns: 1,
             unique: true,

@@ -1078,7 +1078,9 @@ fn cmd_alter_column_type(
                 b.scratch.insert(super::scope::INHERITED_USING, String::new());
             }
             let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
-                bind_expr(b, e, transform_ctx())
+                let mut bound = bind_expr(b, e, transform_ctx())?;
+                super::collation::assign_over_relation(b, ev.oid, &mut bound)?;
+                Ok(bound)
             });
             b.scratch.remove(super::scope::INHERITED_USING);
             let bound = bound?;

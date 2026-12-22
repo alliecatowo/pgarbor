@@ -308,6 +308,9 @@ impl CatalogEnv {
 
         let mut raw: Vec<FuncCandidate> = Vec::new();
         for p in catalog_data::procs_named(name) {
+            if self.snapshot().builtin_dropped(p.oid) {
+                continue;
+            }
             if let Some(path_pos) = pos_of(p.namespace) {
                 raw.push(FuncCandidate {
                     oid: p.oid,

@@ -113,7 +113,12 @@ pub(crate) fn run_followups_by_table(
             FollowUp::BuildIndex { index, table } => {
                 let built = with_executor(&mut *cx, |ex| build_one(ex, *table, *index))?;
                 // A rewrite gives the indexes this statement adds new storage as well.
-                let rewrite = |f: &FollowUp| matches!(f, FollowUp::RewriteTable { table: t } if t == table);
+                // So does ALTER COLUMN TYPE to an index whose order it changes.
+                let rewrite = |f: &FollowUp| match f {
+                    FollowUp::RewriteTable { table: t } => t == table,
+                    FollowUp::DropRelationData { relation } => relation == index,
+                    _ => false,
+                };
                 let origin = if follow_ups.iter().any(rewrite) { Origin::Rebuilt } else { Origin::Created };
                 sizes::record_builds(&mut *cx, *table, &[built], origin)?;
             }

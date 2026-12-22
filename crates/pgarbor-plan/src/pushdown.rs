@@ -126,7 +126,7 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
             ExprKind::Op(o) => o,
             _ => continue,
         };
-        if o.op.name != "=" || !o.op.strict || o.args.len() != 2 || is_volatile(q) {
+        if o.op.name != "=" || !o.op.strict || o.op.collation != 0 || o.args.len() != 2 || is_volatile(q) {
             continue;
         }
         let a = &o.args[0];
@@ -552,6 +552,7 @@ fn make_eq(op: OpRef, left: BoundExpr, right: BoundExpr) -> BoundExpr {
             args: vec![left, right],
         })),
         ty: TypeId::BOOL,
+        collation: 0,
     }
 }
 
@@ -617,6 +618,7 @@ mod tests {
             name: name.to_string(),
             volatility,
             strict,
+            collation: 0,
         }
     }
 
@@ -627,6 +629,7 @@ mod tests {
                 args: vec![l, r],
             })),
             ty: TypeId::BOOL,
+            collation: 0,
         }
     }
 
@@ -766,6 +769,7 @@ mod tests {
                 row_semantics: false,
             })),
             ty: TypeId::BOOL,
+            collation: 0,
         };
         let out = run_push(t_join_u(JoinType::Left), vec![q.clone()])?;
         let filter = match &out.node {
@@ -825,6 +829,7 @@ mod tests {
                 row_semantics: false,
             })),
             ty: TypeId::BOOL,
+            collation: 0,
         };
         let out = run_push(t_join_u(JoinType::Full), vec![q.clone()])?;
         let filter = match &out.node {
@@ -913,6 +918,7 @@ mod tests {
                 row_semantics: false,
             })),
             ty: TypeId::BOOL,
+            collation: 0,
         };
         assert!(!is_strict_for_rels(&is_null, &rels).unwrap_or(true));
         let is_not_null = BoundExpr {
@@ -922,12 +928,14 @@ mod tests {
                 row_semantics: false,
             })),
             ty: TypeId::BOOL,
+            collation: 0,
         };
         assert!(is_strict_for_rels(&is_not_null, &rels).unwrap_or(false));
 
         let coalesce = BoundExpr {
             kind: ExprKind::Coalesce(vec![col(2, 3), int(0)]),
             ty: TypeId::INT4,
+            collation: 0,
         };
         let coalesce_pred = bin("=", coalesce, int(0));
         assert!(!is_strict_for_rels(&coalesce_pred, &rels).unwrap_or(true));

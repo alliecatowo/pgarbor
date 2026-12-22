@@ -9,8 +9,13 @@ use crate::{oids, TypeId};
 use pgarbor_common::{PgError, Result};
 use std::cmp::Ordering;
 
+/// What decides equality and order.
+pub(super) fn fold(s: &str) -> String {
+    s.chars().map(simple_lower).collect()
+}
+
 fn folded(args: &[Datum], i: usize) -> Result<String> {
-    Ok(text(args, i)?.chars().map(simple_lower).collect())
+    Ok(fold(text(args, i)?))
 }
 
 /// `citext_cmp`: the folded strings under the default collation.

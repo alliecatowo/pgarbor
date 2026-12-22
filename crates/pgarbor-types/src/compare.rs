@@ -9,8 +9,8 @@
 //! - bool: false < true. ints: numeric. oid/reg*/xid/cid: UNSIGNED u32. "char": unsigned byte.
 //! - float4/float8: total order with `-0 = 0`, NaN = NaN, NaN greater than everything (PG `float8_cmp_internal`).
 //! - numeric: `Numeric::pg_cmp`.
-//! - text/varchar/name/unknown: codepoint (= UTF-8 byte) order for every collation in v1 (the pinned
-//!   oracle collation is C.UTF-8 / builtin). bpchar: compare with trailing spaces removed.
+//! - text/varchar/name/unknown: the text order of `env`, which is code point (= UTF-8 byte) order unless
+//!   `text::collate::with_collation` set another one. bpchar: compare with trailing spaces removed.
 //! - bytea: memcmp then length. uuid: memcmp of the 16 bytes.
 //! - date/time/timestamp(tz): integer order (infinities are MIN/MAX). timetz: by (time + zone*1e6) then
 //!   zone (PG `timetz_cmp_internal`). interval: `Interval::cmp_span` (`'1 mon' = '30 days'`).
@@ -43,6 +43,7 @@ use crate::numeric::Numeric;
 use crate::oids;
 use crate::range;
 use crate::registry;
+use crate::text::collate::{indeterminate, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
 use std::hash::Hasher;
@@ -92,6 +93,8 @@ enum Kind {
     Row(Vec<Kind>),
     /// An `unknown` field of an anonymous record: PG has no comparison or hash function for it.
     Unknown,
+    /// An extension's base type, compared by the extension.
+    Extension(crate::contrib::Order),
     Unsupported(String),
 }
 
@@ -126,6 +129,7 @@ impl Kind {
             Kind::Composite(_) | Kind::Record | Kind::Row(_) => "Record",
             Kind::Unknown => "unknown",
             Kind::Range => "Range",
+            Kind::Extension(_) => "Text",
             Kind::Unsupported(_) => "unsupported",
         }
     }
@@ -219,6 +223,8 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
                 Kind::Composite(oid)
             } else if info.is_range() || info.is_multirange() {
                 Kind::Range
+            } else if let Some(order) = env.type_order(oid) {
+                Kind::Extension(order)
             } else {
                 Kind::Unsupported(info.name.into_owned())
             }
@@ -316,6 +322,12 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Json => return Err(json_err(eq)),
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
         Kind::Unknown => return Err(unknown_err(eq)),
+        Kind::Extension(order) => {
+            return match (a, b) {
+                (Datum::Text(x), Datum::Text(y)) => order.compare(x, y),
+                _ => Err(PgError::internal("value of an extension type is not text")),
+            };
+        }
         _ => {}
     }
     match (a, b) {
@@ -334,8 +346,8 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         (Datum::Numeric(x), Datum::Numeric(y)) => Ok(x.pg_cmp(y)),
         (Datum::Text(x), Datum::Text(y)) => match kind {
             Kind::Enum(oid) => enum_type::cmp_labels(env, *oid, x, y),
-            Kind::Bpchar => Ok(trim_pad(x).as_bytes().cmp(trim_pad(y).as_bytes())),
-            _ => Ok(x.as_bytes().cmp(y.as_bytes())),
+            Kind::Bpchar => env.text_order().compare(trim_pad(x), trim_pad(y)),
+            _ => env.text_order().compare(x, y),
         },
         (Datum::Bytea(x), Datum::Bytea(y)) => Ok(x.as_slice().cmp(y.as_slice())),
         (Datum::Bits(x), Datum::Bits(y)) => Ok(x.compare(y)),
@@ -616,6 +628,16 @@ fn hash_str(s: &str, state: &mut dyn Hasher) {
     state.write_u8(0xff);
 }
 
+/// Strings that are equal in the text order of `env` hash the same.
+fn hash_collated(env: &dyn TypeEnv, s: &str, state: &mut dyn Hasher) -> Result<()> {
+    match env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => state.write(&c.sort_key(s)),
+        TextOrder::Icu(_) | TextOrder::CodePoint => hash_str(s, state),
+        TextOrder::Indeterminate => return Err(indeterminate("hashing")),
+    }
+    Ok(())
+}
+
 fn hash_jsonb(j: &Jsonb, state: &mut dyn Hasher) {
     match j {
         Jsonb::Null => state.write_u8(0),
@@ -661,6 +683,13 @@ fn hash_nullable(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hash
 fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) -> Result<()> {
     match kind {
         Kind::Json => return Err(json_err(true)),
+        Kind::Extension(order) => {
+            let Datum::Text(value) = d else {
+                return Err(PgError::internal("value of an extension type is not text"));
+            };
+            state.write(&order.key(value)?);
+            return Ok(());
+        }
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
         Kind::Unknown => return Err(unknown_hash_err()),
         _ => {}
@@ -675,8 +704,9 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
         Datum::Float8(v) => hash_f64(*v, state),
         Datum::Numeric(n) => hash_numeric(n, state),
         Datum::Text(s) => match kind {
-            Kind::Bpchar => hash_str(trim_pad(s), state),
-            _ => hash_str(s, state),
+            Kind::Bpchar => hash_collated(env, trim_pad(s), state)?,
+            Kind::Enum(_) => hash_str(s, state),
+            _ => hash_collated(env, s, state)?,
         },
         Datum::Bytea(b) => {
             state.write(b);
@@ -813,6 +843,66 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     let kind = kind_of(env, ty)?;
     kind_orderable(env, &kind)
+}
+
+/// Whether [`cmp_datums`] is a total order for `ty`. The comparison of an extension type need not be:
+/// cubes with different numbers of dimensions can form a cycle.
+pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    fn total(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
+        Ok(match kind {
+            Kind::Extension(order) => order.has_sort_key(),
+            Kind::Array(k) => total(env, k)?,
+            Kind::Composite(oid) => {
+                for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
+                    if !total(env, &classify(env, f.type_id.oid)?)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            // Their values name their own types.
+            Kind::Range | Kind::Record => false,
+            _ => true,
+        })
+    }
+    total(env, &kind_of(env, ty)?)
+}
+
+/// Stable sort that ends at the first comparison error and, unlike `sort_by`, never panics when `cmp`
+/// contradicts itself, as a user's comparison function may.
+pub fn try_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
+    let n = items.len();
+    // `order[i]` is where the item for position `i` is now.
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut merged = order.clone();
+    let mut width = 1;
+    while width < n {
+        for start in (0..n).step_by(2 * width) {
+            let middle = (start + width).min(n);
+            let end = (middle + width).min(n);
+            let (mut left, mut right) = (start, middle);
+            for slot in &mut merged[start..end] {
+                let from_left = right == end
+                    || (left < middle && cmp(&items[order[left]], &items[order[right]])? != Ordering::Greater);
+                let from = if from_left { &mut left } else { &mut right };
+                *slot = order[*from];
+                *from += 1;
+            }
+        }
+        std::mem::swap(&mut order, &mut merged);
+        width *= 2;
+    }
+    for first in 0..n {
+        let mut at = first;
+        while order[at] != first {
+            let from = order[at];
+            items.swap(at, from);
+            order[at] = at;
+            at = from;
+        }
+        order[at] = at;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -959,6 +1049,21 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn fallible_sort_is_stable_and_survives_contradictions() {
+        let mut items: Vec<(i32, usize)> = [5, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5].into_iter().zip(0..).collect();
+        let mut wanted = items.clone();
+        wanted.sort_by_key(|x| x.0);
+        try_sort_by(&mut items, |a, b| Ok(a.0.cmp(&b.0))).unwrap();
+        assert_eq!(items, wanted);
+        // Rock, paper, scissors.
+        let mut cyclic: Vec<i32> = (0..200).map(|i| i * 7 % 3).collect();
+        try_sort_by(&mut cyclic, |a, b| Ok([Ordering::Equal, Ordering::Less, Ordering::Greater][(b - a).rem_euclid(3) as usize]))
+            .unwrap();
+        assert_eq!(cyclic.iter().filter(|x| **x == 0).count(), 67);
+        assert!(try_sort_by(&mut [2, 1], |_, _| Err(PgError::internal("no order"))).is_err());
     }
 
     #[test]

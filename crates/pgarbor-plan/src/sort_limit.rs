@@ -159,7 +159,7 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
         return Ok(false);
     }
     Ok(want.iter().zip(have.iter()).all(|(w, h)| {
-        h.expr == w.expr && h.descending == w.descending && h.nulls_first == w.nulls_first && h.using_op == w.using_op
+        h.orders(&w.expr) && h.descending == w.descending && h.nulls_first == w.nulls_first && h.using_op == w.using_op
     }))
 }
 
@@ -217,10 +217,12 @@ pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
 /// Physical `Distinct`.
 pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanNode> {
     let child = plan_logical(st, &d.input)?;
+    // The columns of a set operation have collations of their own.
+    let collation = |slot: u32| d.input.vars.get(slot as usize).map_or(0, |v| v.collation);
     let mut key_exprs: Vec<BoundExpr> = Vec::with_capacity(d.key_slots.len());
     for &slot in &d.key_slots {
         match child.vars.get(slot as usize) {
-            Some(e) => key_exprs.push(e.clone()),
+            Some(e) => key_exprs.push(e.clone().collated(collation(slot))),
             None => return Err(PgError::internal(format!("DISTINCT key slot {slot} does not exist"))),
         }
     }
@@ -237,7 +239,12 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
     let out = input.out.clone();
     let vars = input.vars.clone();
     let est = input.est;
-    let kind = NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots: d.key_slots.clone() }));
+    let kind = NodeKind::Distinct(Box::new(DistinctNode {
+        strategy,
+        input,
+        key_slots: d.key_slots.clone(),
+        collations: d.key_slots.iter().map(|&slot| collation(slot)).collect(),
+    }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.est = est;
@@ -281,8 +288,8 @@ fn ordering_covers_set(have: &[SortKeySpec], keys: &[BoundExpr]) -> bool {
         return false;
     }
     let prefix = &have[..m];
-    prefix.iter().all(|h| distinct.iter().any(|d| **d == h.expr))
-        && distinct.iter().all(|d| prefix.iter().any(|h| h.expr == **d))
+    prefix.iter().all(|h| distinct.iter().any(|d| h.orders(d)))
+        && distinct.iter().all(|d| prefix.iter().any(|h| h.orders(d)))
 }
 
 /// Top-N bound for a `Sort` under a `Limit` (PG `count + offset`): only for constant non-negative counts
@@ -386,6 +393,7 @@ mod tests {
             name: "<".to_string(),
             volatility: Volatility::Immutable,
             strict: true,
+            collation: 0,
         };
         let have = vec![key(col(1), false)];
         let mut want = key(col(1), false);

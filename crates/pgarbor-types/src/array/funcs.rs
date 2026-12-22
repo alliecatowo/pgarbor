@@ -40,6 +40,7 @@ use crate::func::{FuncImpl, SetIter};
 use crate::io;
 use crate::names::display_name;
 use crate::numeric;
+use crate::text::collate::{nondeterministic, TextCollation};
 use crate::oids;
 use crate::range;
 use crate::registry;
@@ -1197,8 +1198,9 @@ fn array_to_text_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(array_to_text_internal(ctx, a, sep, null_str)?))
 }
 
-fn field_datum(s: &str, null_str: Option<&str>) -> Datum {
-    if Some(s) == null_str {
+fn field_datum(collation: Option<&TextCollation>, s: &str, null_str: Option<&str>) -> Datum {
+    let is_null = null_str.is_some_and(|n| n == s || collation.is_some_and(|c| c.compare(n, s).is_eq()));
+    if is_null {
         Datum::Null
     } else {
         Datum::Text(s.to_string())
@@ -1207,29 +1209,21 @@ fn field_datum(s: &str, null_str: Option<&str>) -> Datum {
 
 /// PG `split_text`: fields of `input` separated by `delim` (NULL = one field per character, empty =
 /// the whole input). Fields equal to `null_str` become NULL. Empty input gives no fields.
-fn split_fields(input: &str, delim: Option<&str>, null_str: Option<&str>) -> Vec<Datum> {
-    let mut out = Vec::new();
+fn split_fields(ctx: &FuncCtx, input: &str, delim: Option<&str>, null_str: Option<&str>) -> Result<Vec<Datum>> {
     if input.is_empty() {
-        return out;
+        return Ok(Vec::new());
     }
-    match delim {
-        Some(d) if !d.is_empty() => {
-            for part in input.split(d) {
-                out.push(field_datum(part, null_str));
-            }
-        }
-        Some(_) => out.push(field_datum(input, null_str)),
-        None => {
-            for c in input.chars() {
-                let s = c.to_string();
-                out.push(field_datum(&s, null_str));
-            }
-        }
-    }
-    out
+    let collation = nondeterministic(ctx.env)?;
+    let field = |s: &str| field_datum(collation, s, null_str);
+    Ok(match (delim, collation) {
+        (Some(""), _) => vec![field(input)],
+        (Some(d), Some(c)) => c.split(input, d).into_iter().map(field).collect(),
+        (Some(d), None) => input.split(d).map(field).collect(),
+        (None, _) => input.chars().map(|c| field(c.encode_utf8(&mut [0; 4]))).collect(),
+    })
 }
 
-fn text_to_array_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_to_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let input = match arg(args, 0)? {
         Datum::Null => return Ok(Datum::Null),
         d => text_of(d)?,
@@ -1242,11 +1236,11 @@ fn text_to_array_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         None | Some(Datum::Null) => None,
         Some(d) => Some(text_of(d)?),
     };
-    let fields = split_fields(input, delim, null_str);
+    let fields = split_fields(ctx, input, delim, null_str)?;
     Ok(Datum::array(Array::from_vec(oids::TEXT, fields)))
 }
 
-fn text_to_table_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
+fn text_to_table_fn(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     let input = match arg(args, 0)? {
         Datum::Null => return Ok(Box::new(std::iter::empty::<Result<Datum>>())),
         d => text_of(d)?,
@@ -1259,7 +1253,7 @@ fn text_to_table_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
         None | Some(Datum::Null) => None,
         Some(d) => Some(text_of(d)?),
     };
-    Ok(rows(split_fields(input, delim, null_str)))
+    Ok(rows(split_fields(ctx, input, delim, null_str)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1415,41 +1409,18 @@ fn sort_array(ctx: &FuncCtx, a: &Array, desc: bool, nulls_first: bool) -> Result
             format!("could not identify a comparison function for type {}", display_name(env, a.elem)),
         ));
     }
-    let mut err: Option<PgError> = None;
     let items: Vec<Datum> = if a.dims.len() == 1 {
         let mut v = a.items.clone();
-        v.sort_by(|x, y| match compare::cmp_sort(env, elem, x, y, desc, nulls_first) {
-            Ok(o) => o,
-            Err(e) => {
-                if err.is_none() {
-                    err = Some(e);
-                }
-                Ordering::Equal
-            }
-        });
+        compare::try_sort_by(&mut v, |x, y| compare::cmp_sort(env, elem, x, y, desc, nulls_first))?;
         v
     } else {
         let mut rows_v = rows_of(a);
-        rows_v.sort_by(|x, y| match cmp_rows(env, elem, x, y) {
-            Ok(o) => {
-                if desc {
-                    o.reverse()
-                } else {
-                    o
-                }
-            }
-            Err(e) => {
-                if err.is_none() {
-                    err = Some(e);
-                }
-                Ordering::Equal
-            }
-        });
+        compare::try_sort_by(&mut rows_v, |x, y| {
+            let order = cmp_rows(env, elem, x, y)?;
+            Ok(if desc { order.reverse() } else { order })
+        })?;
         rows_v.concat()
     };
-    if let Some(e) = err {
-        return Err(e);
-    }
     Ok(Datum::array(Array { elem: a.elem, dims: a.dims.clone(), items }))
 }
 

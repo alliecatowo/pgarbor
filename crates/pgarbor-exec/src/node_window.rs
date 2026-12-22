@@ -41,7 +41,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{FrameSpec, PlanNode, WindowAggNode, WindowCall};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpRef};
 use crate::node_agg::user_window_aggregate;
@@ -51,12 +51,13 @@ use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{cmp_sort, not_distinct};
 use pgarbor_types::context::{FuncCtx, TypeEnv};
 use pgarbor_types::numeric::arith;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
 use pgarbor_types::{Datum, Numeric, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
-use crate::eval_call::{call_operator, with_func_ctx};
+use crate::eval_call::{call_operator, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{eval_keys, SortKeyRt};
 use crate::window_funcs::{eval_window_func, is_pure_window_function, WinFrame, WinPartition};
@@ -92,7 +93,7 @@ impl Peers {
 /// The window definition copied out of the plan node (operators own their data).
 struct WinSpec {
     partition_by: Vec<BoundExpr>,
-    part_types: Vec<TypeId>,
+    part_types: Vec<(TypeId, Oid)>,
     order_keys: Vec<SortKeyRt>,
     frame: FrameSpec,
     funcs: Vec<WindowCall>,
@@ -120,7 +121,7 @@ impl RangeOps {
                 format!("RANGE frame offset arithmetic `{name}` on types {} and {} needs argument coercion", base.oid, off.oid),
             ));
         }
-        let op = OpRef { op: r.oid, proc: r.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true };
+        let op = OpRef { op: r.oid, proc: r.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
         self.cache.push((key, op, r.result));
         Ok(self.cache.len() - 1)
     }
@@ -385,9 +386,9 @@ fn compute_frame(
 }
 
 /// True when the two evaluated key vectors are equal under `IS NOT DISTINCT FROM`.
-fn same_keys(env: &dyn TypeEnv, types: &[TypeId], a: &[Datum], b: &[Datum]) -> Result<bool> {
-    for ((ty, x), y) in types.iter().zip(a.iter()).zip(b.iter()) {
-        if !not_distinct(env, *ty, x, y)? {
+fn same_keys(env: &dyn TypeEnv, types: &[(TypeId, Oid)], a: &[Datum], b: &[Datum]) -> Result<bool> {
+    for (((ty, collation), x), y) in types.iter().zip(a.iter()).zip(b.iter()) {
+        if !with_collation(env, *collation, |env| not_distinct(env, *ty, x, y))? {
             return Ok(false);
         }
     }
@@ -395,7 +396,7 @@ fn same_keys(env: &dyn TypeEnv, types: &[TypeId], a: &[Datum], b: &[Datum]) -> R
 }
 
 /// Peer groups from the ORDER BY key vectors (no ORDER BY: one group for the whole partition).
-fn compute_peers(env: &dyn TypeEnv, types: &[TypeId], vals: &[Vec<Datum>]) -> Result<Peers> {
+fn compute_peers(env: &dyn TypeEnv, types: &[(TypeId, Oid)], vals: &[Vec<Datum>]) -> Result<Peers> {
     let n = vals.len();
     let mut group_of = vec![0usize; n];
     let mut groups: Vec<(usize, usize)> = Vec::new();
@@ -492,6 +493,7 @@ fn volatile_agg_column(
 ) -> Result<Vec<Datum>> {
     let call = input.call;
     let spec = agg_spec(call);
+    let collation = call.args.first().map_or(0, |a| a.collation);
     let mut out = Vec::with_capacity(frames.len());
     let mut st: Option<Box<dyn AggState>> = None;
     // The state covers `[lo, hi)`.
@@ -502,7 +504,7 @@ fn volatile_agg_column(
             st = None;
         }
         if st.is_none() {
-            st = Some(with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| make_aggregate(&spec, ctx))?);
+            st = Some(with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| make_aggregate(&spec, ctx))?);
             (lo, hi) = (f.start, f.start);
         }
         let state = st.as_mut().ok_or_else(|| PgError::internal("window aggregate state missing"))?;
@@ -510,12 +512,12 @@ fn volatile_agg_column(
             ex.tick(&mut counter)?;
             if f.excluded.binary_search(&row).is_err() {
                 if let Some(a) = input.args(ex, row)? {
-                    with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| state.transition(&a, ctx))?;
+                    with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| state.transition(&a, ctx))?;
                 }
             }
         }
         hi = hi.max(f.end);
-        out.push(with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| state.finalize(ctx))?);
+        out.push(with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| state.finalize(ctx))?);
     }
     Ok(out)
 }
@@ -523,7 +525,8 @@ fn volatile_agg_column(
 /// Result of an aggregate window function for every row (inside the call's `FuncCtx`).
 fn agg_column(ex: &Executor, call: &WindowCall, vals: &[Option<Vec<Datum>>], frames: &[WinFrame]) -> Result<Vec<Datum>> {
     let spec = agg_spec(call);
-    with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| agg_inner(ctx, &spec, vals, frames))
+    let collation = call.args.first().map_or(0, |a| a.collation);
+    with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| agg_inner(ctx, &spec, vals, frames))
 }
 
 /// Aggregate over each frame. The state covers `[lo, hi)` of the partition; a frame that moves forward
@@ -617,7 +620,7 @@ fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Resul
     for row in &rows {
         key_vals.push(eval_keys(ex, &spec.order_keys, row)?);
     }
-    let order_types: Vec<TypeId> = spec.order_keys.iter().map(|k| k.ty).collect();
+    let order_types: Vec<(TypeId, Oid)> = spec.order_keys.iter().map(|k| (k.ty, k.collation)).collect();
     let peers = {
         let env: &dyn TypeEnv = &ex.se().env;
         compute_peers(env, &order_types, &key_vals)?
@@ -765,7 +768,7 @@ pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) ->
     let input = b.child(&n.input)?;
     let spec = WinSpec {
         partition_by: n.partition_by.clone(),
-        part_types: n.partition_by.iter().map(|e| e.ty).collect(),
+        part_types: n.partition_by.iter().map(|e| (e.ty, e.collation)).collect(),
         order_keys: n.order_by.iter().map(SortKeyRt::from_spec).collect(),
         frame: n.frame.clone(),
         funcs: n.funcs.clone(),
@@ -781,7 +784,7 @@ mod tests {
 
     fn peers_of(ints: &[i32]) -> Peers {
         let vals: Vec<Vec<Datum>> = ints.iter().map(|v| vec![Datum::Int4(*v)]).collect();
-        compute_peers(builtin_env(), &[TypeId::INT4], &vals).expect("peer groups")
+        compute_peers(builtin_env(), &[(TypeId::INT4, 0)], &vals).expect("peer groups")
     }
 
     fn rows_frame(i: usize, len: usize, s: Bd, e: Bd) -> (usize, usize) {

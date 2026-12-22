@@ -426,6 +426,7 @@ pub fn check_domain(cx: &mut ExecContext, value: Datum, to: TypeId) -> Result<Da
             pos: None,
         })),
         ty: to,
+        collation: 0,
     };
     crate::eval::eval_standalone(cx, &e, &[])
 }

@@ -487,23 +487,8 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
     Ok(out)
 }
 
-/// What the operand of a `COLLATE` clause is used for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CollateUse {
-    /// `LIKE` and `NOT LIKE`.
-    Like,
-    /// `ILIKE`, `SIMILAR TO` and the regular expression operators.
-    Match,
-    Other,
-}
-
 /// `Expr::Collate`.
 pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
-    bind_collate_for(b, e, ec, CollateUse::Other)
-}
-
-/// [`bind_collate`] for an operand of a known kind of operator.
-pub(super) fn bind_collate_for(b: &mut Binder, e: &Expr, ec: ExprCtx, usage: CollateUse) -> Result<BoundExpr> {
     let Expr::Collate { expr, collation } = e else {
         return Err(PgError::internal("bind_collate: not a COLLATE expression"));
     };
@@ -536,27 +521,34 @@ pub(super) fn bind_collate_for(b: &mut Binder, e: &Expr, ec: ExprCtx, usage: Col
         let msg = format!("collations are not supported by type {}", b.type_name(arg_ty));
         return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), clause_pos));
     }
-    // Comparison is code-point order only: ICU-provider user collations and nondeterministic ones
-    // would silently give wrong answers. The matching operators honor (or, as in PG, reject) nondeterministic
-    // ones, and LIKE under a deterministic collation compares characters.
-    if let Some(info) = b.env.collation_info(oid) {
-        let honored = match usage {
-            CollateUse::Like => true,
-            CollateUse::Match => !info.deterministic,
-            CollateUse::Other => false,
-        };
-        if !honored && !info.builtin && (!info.deterministic || info.provider == b'i') {
-            return Err(PgError::unimplemented("SQL-14", "ICU and nondeterministic collations in expressions"));
-        }
-    }
     Ok(BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: arg.expr, collation: oid })), arg_ty))
+}
+
+/// `pg_collation_for("any")`.
+pub(super) const PG_COLLATION_FOR: Oid = 3162;
+
+fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
+    crate::ir::FuncCallExpr {
+        func: PG_COLLATION_FOR,
+        name: "pg_collation_for".to_string(),
+        args: vec![arg],
+        variadic: false,
+        retset: false,
+        volatility: pgarbor_types::catalog_data::Volatility::Stable,
+        strict: false,
+        is_cast_call: false,
+        sql_extract: false,
+        sql_normalize: false,
+        input_collation: 0,
+        packed_arg: false,
+    }
 }
 
 /// `COLLATION FOR (expr)` and `pg_collation_for(expr)` (PG `transformCollationFor`): the name of the collation
 /// of `expr`, as text. The argument's type must be collatable (42804 otherwise). An argument written
 /// `x COLLATE c` gives `c`. An expression with no collation-bearing node has the default collation, named
-/// `default` for a text expression. An untyped literal has no collation. Column
-/// collations and collations inside larger expressions are not tracked here.
+/// `default` for a text expression. An untyped literal has no collation. For a
+/// column or an expression over one, the collation pass replaces the call this returns.
 pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
     let arg_ty = arg.ty();
@@ -571,7 +563,8 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
         _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_))) => {
-            return Err(PgError::unimplemented("SQL-14", "COLLATION FOR of a column or of an expression with a collation"));
+            // Known once the whole statement is bound (`collation.rs`).
+            return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(collation_for_call(arg.expr))), TypeId::TEXT));
         }
         _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };

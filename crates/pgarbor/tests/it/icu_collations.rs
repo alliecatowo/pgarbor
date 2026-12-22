@@ -1,0 +1,153 @@
+//! ICU collations outside pattern matching: comparisons, aggregates, windows, joins, set operations, indexes
+//! and custom rules. Expected values were taken from PostgreSQL 18.6, except where a test says otherwise.
+
+use crate::support::{execute, rows, session};
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+
+const SETUP: &str = "
+    CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+    CREATE COLLATION ui (provider = icu, locale = 'und');
+    CREATE TABLE q(id int, k text);
+    INSERT INTO q VALUES (1, 'b'), (2, 'B'), (3, 'a'), (4, 'A'), (5, 'c'), (6, NULL)";
+
+/// The rows of a query of one text column.
+fn lines(s: &mut Session, sql: &str) -> Vec<String> {
+    let text = |row: Vec<Datum>| match row.as_slice() {
+        [Datum::Text(t)] => t.clone(),
+        other => panic!("{sql}: {other:?}"),
+    };
+    rows(s, sql).into_iter().map(text).collect()
+}
+
+#[test]
+fn queries_compare_under_the_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT concat_ws('|', count(DISTINCT k COLLATE ci), count(DISTINCT k), min(k COLLATE ui), max(k COLLATE ui)) FROM q",
+            &["3|5|a|c"],
+        ),
+        ("SELECT string_agg(k, '' ORDER BY k COLLATE ui) || string_agg(k, '' ORDER BY k COLLATE ui DESC) FROM q", &["aAbBccBbAa"]),
+        (
+            "SELECT concat_ws('|', id, rank() OVER (ORDER BY k COLLATE ci), count(*) OVER (PARTITION BY k COLLATE ci))
+               FROM q WHERE k IS NOT NULL ORDER BY id",
+            &["1|3|2", "2|3|2", "3|1|2", "4|1|2", "5|5|1"],
+        ),
+        ("SELECT concat_ws('|', x.id, y.id) FROM q x JOIN q y ON x.k = y.k COLLATE ci WHERE x.id < y.id ORDER BY 1", &["1|2", "3|4"]),
+        ("SELECT id::text FROM q WHERE k COLLATE ci IN (SELECT 'A' UNION ALL SELECT 'C') ORDER BY id", &["3", "4", "5"]),
+        ("WITH RECURSIVE r(x) AS (SELECT 'a' COLLATE ci UNION SELECT upper(x) FROM r) SELECT count(*)::text FROM r", &["1"]),
+        (
+            "SELECT concat_ws('|', 'x' LIKE lower('X' COLLATE ci), 'AbC' = 'abc' COLLATE ci, NULLIF('a' COLLATE ci, 'A') IS NULL, GREATEST('a', 'B' COLLATE ui))",
+            &["t|t|t|B"],
+        ),
+        (
+            "SELECT concat_ws('|', 'a' = ANY (ARRAY['A'] COLLATE ci), ARRAY['a'] COLLATE ci = ARRAY['A'],
+                array_position(ARRAY['x', 'A'], 'a' COLLATE ci), ROW('a' COLLATE ci, 1) = ROW('A', 1))",
+            &["t|t|2|t"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(lines(&mut s, sql), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn indexes_serve_only_their_own_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    let queries: &[(&str, &[&str])] = &[
+        ("SELECT id::text FROM q WHERE k COLLATE ui > 'a' AND k COLLATE ui <= 'B' ORDER BY k COLLATE ui", &["4", "1", "2"]),
+        ("SELECT id::text FROM q WHERE k > 'a' ORDER BY k COLLATE ui", &["1", "5"]),
+        ("SELECT id::text FROM q WHERE k > 'A' AND k < 'b' ORDER BY k", &["2", "3"]),
+        ("SELECT id::text FROM q WHERE k = 'a'", &["3"]),
+        ("SELECT id::text FROM q WHERE k = 'a' COLLATE ci ORDER BY id", &["3", "4"]),
+    ];
+    let indexes = [
+        "",
+        "CREATE INDEX q_i ON q (k)",
+        "CREATE INDEX q_i ON q (k COLLATE ui)",
+        "CREATE INDEX q_i ON q ((k COLLATE ui) DESC)",
+        "CREATE INDEX q_i ON q (k COLLATE ci)",
+        "CREATE INDEX q_i ON q USING brin (k)",
+    ];
+    for index in indexes {
+        if !index.is_empty() {
+            execute(&mut s, &format!("DROP INDEX IF EXISTS q_i; {index}; SET enable_seqscan = off"));
+        }
+        for (sql, expected) in queries {
+            assert_eq!(lines(&mut s, sql), *expected, "{sql} with {index:?}");
+        }
+    }
+}
+
+#[test]
+fn a_new_column_collation_rebuilds_the_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE u(k text UNIQUE); INSERT INTO u VALUES ('a'), ('A')");
+    let e = s.simple_query("ALTER TABLE u ALTER k TYPE text COLLATE ci").expect_err("duplicate keys");
+    assert_eq!(e.sqlstate.code(), "23505");
+    assert_eq!(e.message, "could not create unique index \"u_k_key\"");
+    assert_eq!(e.detail.as_deref(), Some("Key (k)=(a) is duplicated."));
+    execute(&mut s, "ALTER TABLE u ALTER k TYPE text COLLATE ui; DELETE FROM u WHERE k = 'A'; ALTER TABLE u ALTER k TYPE text COLLATE ci");
+    execute(&mut s, "INSERT INTO u VALUES ('A') ON CONFLICT (k) DO NOTHING; SET enable_seqscan = off");
+    assert_eq!(lines(&mut s, "SELECT k FROM u WHERE k = 'A'"), ["a"]);
+}
+
+#[test]
+fn collations_of_columns_and_conflicts() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE f(a text COLLATE ci, b text COLLATE ui); INSERT INTO f VALUES ('a', 'a')");
+    assert_eq!(lines(&mut s, "SELECT concat_ws('|', COLLATION FOR (b), COLLATION FOR (b || 'x')) FROM f"), ["ui|ui"]);
+    let e = s.simple_query("SELECT a < b FROM f").expect_err("conflicting columns");
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P22", "could not determine which collation to use for string comparison"));
+    execute(&mut s, "ALTER TABLE f ALTER a TYPE bool USING a = 'A'");
+    assert_eq!(rows(&mut s, "SELECT a FROM f"), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn custom_rules_sort() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let cases = [
+        (
+            "&V << w <<< W",
+            "V,v,w,W,ẃ,vz,wz,Wa,wa,va,V́,v́,x,VV,wV,Vw,Vv́",
+            "v V v́ V́ w W ẃ va wa Wa VV Vv́ Vw wV vz wz x",
+        ),
+        (
+            "&a < x &b < x &a < y < z &y < q",
+            "a,á,A,x,y,z,q,b,B,c,ab,ax,ay,xa,ya,qa,za,bx,X,Y",
+            "a A á ay ab ax y ya q qa z za b B bx x xa c X Y",
+        ),
+    ];
+    for (i, (rules, words, expected)) in cases.into_iter().enumerate() {
+        execute(&mut s, &format!("CREATE COLLATION r{i} (provider = icu, locale = 'und', rules = '{rules}')"));
+        let sql = format!("SELECT string_agg(x, ' ' ORDER BY x COLLATE r{i}) FROM unnest('{{{words}}}'::text[]) x");
+        assert_eq!(lines(&mut s, &sql), [expected], "{rules}");
+    }
+    // PostgreSQL accepts these.
+    for rules in ["&[before 1]b < x", "&v < x &V < y", "[caseFirst upper]", "&a <<<< b"] {
+        let sql = format!("CREATE COLLATION r (provider = icu, locale = 'und', rules = '{rules}')");
+        let e = s.simple_query(&sql).expect_err(rules);
+        assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: CAT-EXT-04"), "{rules}");
+    }
+}
+
+#[test]
+fn refresh_version_takes_the_actual_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION old (provider = icu, locale = 'und', version = '1.2.3.4')");
+    let version = "SELECT concat_ws('|', collversion, collversion = pg_collation_actual_version(oid)) FROM pg_collation WHERE collname = 'old'";
+    assert_eq!(lines(&mut s, version), ["1.2.3.4|f"]);
+    execute(&mut s, "ALTER COLLATION old REFRESH VERSION");
+    assert_eq!(lines(&mut s, version), ["153.128|t"]);
+}

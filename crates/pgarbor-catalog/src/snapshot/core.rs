@@ -103,6 +103,8 @@ pub struct SnapshotInner {
     pub version: CatalogVersion,
     pub data: CatalogData,
     pub idx: SnapshotIndexes,
+    /// Built on first use by [`CatalogSnapshot::type_order`].
+    pub(crate) type_orders: std::sync::OnceLock<HashMap<Oid, pgarbor_types::contrib::Order>>,
 }
 
 /// Immutable catalog snapshot. `Clone` is an `Arc` clone.
@@ -122,7 +124,7 @@ impl CatalogSnapshot {
 
     /// Wrap already-built parts (used by `build`).
     pub fn from_parts(version: CatalogVersion, data: CatalogData, idx: SnapshotIndexes) -> CatalogSnapshot {
-        CatalogSnapshot { inner: Arc::new(SnapshotInner { version, data, idx }) }
+        CatalogSnapshot { inner: Arc::new(SnapshotInner { version, data, idx, type_orders: Default::default() }) }
     }
 
     pub fn version(&self) -> CatalogVersion {
