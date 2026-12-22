@@ -47,6 +47,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
+use crate::deparse::query::{reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
 use crate::parser::parse_expr_text;
@@ -56,6 +57,7 @@ use crate::parser::parse_expr_text;
 /// text with `ec`, pops the scope. The caller applies the final coercion to the column type
 /// (`coerce::coerce_assignment`).
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
+    let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
@@ -252,7 +254,7 @@ pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Re
     // Classification depends only on the bound tree and OIDs, not on the catalog snapshot.
     let _ = b;
     let mut out: Vec<ObjectAddress> = Vec::new();
-    visit_deps(e, table, &mut out);
+    visit_deps(e, table, &mut out)?;
     Ok(out)
 }
 
@@ -406,7 +408,7 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 
 /// Pre-order visit: the node's own dependencies first, then its children left to right, so the
 /// resulting order is first occurrence.
-fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
+fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
     match &e.kind {
         ExprKind::Column(c) => {
@@ -420,9 +422,10 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => {
-            if e.ty.oid == pgarbor_types::oids::REGCLASS && user(*o) {
-                push_dep(out, ObjectAddress::relation(*o));
+        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o)),
+        ExprKind::SubLink(sl) => {
+            for dep in sublink_dependencies(&sl.subquery, table)? {
+                push_dep(out, dep);
             }
         }
         ExprKind::FuncCall(f) => {
@@ -465,7 +468,13 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
     if !matches!(e.kind, ExprKind::Column(_)) && user(e.ty.oid) {
         push_dep(out, ObjectAddress::type_(e.ty.oid));
     }
-    e.for_each_child(&mut |c| visit_deps(c, table, out));
+    let mut failure = None;
+    e.for_each_child(&mut |c| {
+        if failure.is_none() {
+            failure = visit_deps(c, table, out).err();
+        }
+    });
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

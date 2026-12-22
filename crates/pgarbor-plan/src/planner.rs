@@ -44,7 +44,7 @@
 //! ## `output_columns(q)`
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 

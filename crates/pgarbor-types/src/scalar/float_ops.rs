@@ -56,8 +56,8 @@ const RADIANS_PER_DEGREE: f64 = 0.0174532925199432957692;
 /// PG `M_PI`.
 const M_PI: f64 = std::f64::consts::PI;
 
-/// Special functions that Rust's `std` does not provide. These resolve to the platform libm, the
-/// same library PostgreSQL calls.
+// Special functions that Rust's `std` does not provide. These resolve to the platform libm, the
+// same library PostgreSQL calls.
 #[cfg(not(target_arch = "wasm32"))]
 unsafe extern "C" {
     safe fn erf(x: f64) -> f64;

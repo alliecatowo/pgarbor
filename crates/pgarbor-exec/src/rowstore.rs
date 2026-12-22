@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::ops::Bound;
 
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::tuple;
@@ -373,6 +373,7 @@ impl HeapCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_common::{KvRead, KvWrite};
     use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
     use crate::memtxn::MemTxn;
     use crate::runtime::Runtime;

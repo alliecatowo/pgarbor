@@ -311,13 +311,12 @@ fn verify_and_publish_inner(
         let space = pgarbor_storage::doctor::space_report(&snap, &BranchRootResolver)?;
         let page_count = snap.page_count();
         // `c` and its lock remain alive through final publication.
-        let pf = PublishedFile {
+        PublishedFile {
             db_uuid: c.db_uuid(),
             page_count,
             file_len: file_len_for(snap.superblock().page_size, page_count),
             garbage_pages: space.garbage_pages,
-        };
-        pf
+        }
     };
     if !opts.overwrite && dest_exists(vfs, dest)? {
         return Err(error::destination_exists(dest));

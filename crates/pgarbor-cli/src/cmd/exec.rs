@@ -4,10 +4,9 @@
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
-use pgarbor::{Database, Session, SessionOptions};
-use pgarbor_common::PgError;
+use pgarbor::{Session, SessionOptions};
 
-use crate::cli::{ExecArgs, FormatArg};
+use crate::cli::{ExecArgs};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
@@ -134,6 +133,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::FormatArg;
     use crate::cli::TargetFlags;
     use std::io::Cursor;
 

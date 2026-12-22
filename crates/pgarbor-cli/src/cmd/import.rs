@@ -4,7 +4,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use pgarbor::{SessionOptions, StatementResult};
-use pgarbor_common::PgError;
 
 use crate::cli::ImportArgs;
 use crate::ctx::{CliError, CliResult, Ctx};

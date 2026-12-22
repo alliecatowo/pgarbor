@@ -3361,7 +3361,7 @@ fn int8_to_char(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
             let p = 10f64.powi(num.multi);
             let range_err =
                 || PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range");
-            if !(p < 9.223_372_036_854_775_807e18) {
+            if p >= 9.223_372_036_854_775_807e18 {
                 return Err(range_err());
             }
             v = v.checked_mul(p as i64).ok_or_else(range_err)?;

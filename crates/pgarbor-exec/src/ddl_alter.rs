@@ -39,7 +39,7 @@ use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
-use crate::context::{EngineServices, ExecContext};
+use crate::context::{ExecContext};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::eval;
@@ -314,6 +314,7 @@ fn is_null_at(row: &[Datum], slot: usize) -> bool {
 fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
     let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let bctx = BindContext {
         env: &env,

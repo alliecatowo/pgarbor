@@ -196,7 +196,7 @@ fn text_datum(bytes: Vec<u8>) -> Result<Datum> {
 fn convert(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let from = encoding_arg(args, 1, "source ")?;
     let to = encoding_arg(args, 2, "destination ")?;
-    Ok(Datum::Bytea(converted(bytes_arg(args, 0)?, from, to)?.into()))
+    Ok(Datum::Bytea(converted(bytes_arg(args, 0)?, from, to)?))
 }
 
 fn convert_from(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -206,7 +206,7 @@ fn convert_from(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 fn convert_to(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let to = encoding_arg(args, 1, "destination ")?;
-    Ok(Datum::Bytea(converted(text_arg(args, 0)?.as_bytes(), UTF8, to)?.into()))
+    Ok(Datum::Bytea(converted(text_arg(args, 0)?.as_bytes(), UTF8, to)?))
 }
 
 fn length_in_encoding(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

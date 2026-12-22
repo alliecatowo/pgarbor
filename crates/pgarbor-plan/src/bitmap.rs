@@ -26,6 +26,7 @@ use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
+use crate::predicate::implied_by;
 use crate::index::{coerce_value, index_ref, strip_relabel, value_ok};
 use crate::logical::LogicalScan;
 use crate::plan::{
@@ -168,7 +169,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
         }
         if let Some(pred) = &index.predicate {
             let Some(pred) = key_expr(st, pred, table.oid, rt)? else { continue };
-            if !split_conjuncts(pred).iter().all(|p| quals.contains(p)) {
+            if !split_conjuncts(pred).iter().all(|p| implied_by(quals, p)) {
                 continue;
             }
         }
@@ -194,7 +195,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
 /// Stored index expression as it looks in a qual of range-table entry `rt`: bound, then simplified like
 /// the quals. `None` when the text no longer binds to the objects it was stored with (the index is
 /// then not used by the scan; it is still maintained).
-fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, rt: u32) -> Result<Option<BoundExpr>> {
+pub(crate) fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, rt: u32) -> Result<Option<BoundExpr>> {
     let bound = {
         let ctx = BindContext {
             env: st.ctx.env,

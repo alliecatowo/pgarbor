@@ -30,6 +30,7 @@ mod sql_fault_recovery;
 mod sql_file_durability;
 mod sql_geometry_subscript_update;
 mod sql_matview_contract;
+mod sql_stored_names;
 mod sql_planner_targetlist;
 mod sql_returning_old_new;
 mod sql_role_revert;

@@ -1,0 +1,112 @@
+//! COPY over the wire (lease WIR-13). The COPY response announces the real overall format and column
+//! count, data moves in order, and COPY inside a multi-statement string is refused with 0A000 before
+//! anything runs. Raw frames are used so the tests see every backend message.
+use pgarbor::Database;
+use pgarbor_wire::client::WireClient;
+use pgarbor_wire::{Server, ServerConfig};
+
+fn server() -> (Server, std::net::SocketAddr) {
+    let db = Database::in_memory().expect("test database");
+    let server = Server::start(db, ServerConfig::loopback("main")).expect("test server");
+    let addr = server.tcp_addr().expect("TCP listener");
+    (server, addr)
+}
+
+fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend(((body.len() + 4) as u32).to_be_bytes());
+    out.extend(body);
+    out
+}
+
+fn query_frame(sql: &str) -> Vec<u8> {
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0);
+    frame(b'Q', &body)
+}
+
+/// Backend messages up to and including ReadyForQuery.
+fn read_cycle(client: &mut WireClient) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some((tag, body)) = client.read_message().expect("read") {
+        let done = tag == b'Z';
+        out.push((tag, body));
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+/// Overall format and the per-column format codes of a CopyInResponse / CopyOutResponse body.
+fn copy_response(body: &[u8]) -> (u8, Vec<i16>) {
+    let count = u16::from_be_bytes([body[1], body[2]]) as usize;
+    let formats = (0..count).map(|i| i16::from_be_bytes([body[3 + 2 * i], body[4 + 2 * i]])).collect();
+    (body[0], formats)
+}
+
+fn tags(messages: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    messages.iter().map(|(tag, _)| *tag).collect()
+}
+
+#[test]
+fn copy_to_stdout_announces_the_columns_and_streams_rows_in_order() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    client.send_raw(&query_frame("copy (select 1 as a, 'x' as b) to stdout")).expect("send");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"HdcCZ".to_vec());
+    assert_eq!(copy_response(&messages[0].1), (0, vec![0, 0]));
+    assert_eq!(messages[1].1, b"1\tx\n".to_vec());
+    assert_eq!(messages[3].1, b"COPY 1\0".to_vec());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn binary_copy_to_stdout_sends_binary_format_codes() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    client.send_raw(&query_frame("copy (select 7 as a, 8 as b) to stdout (format binary)")).expect("send");
+    let messages = read_cycle(&mut client);
+    assert_eq!(copy_response(&messages[0].1), (1, vec![1, 1]));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_from_stdin_reads_client_data_into_the_table() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table wire_copy_in (a int, b text)").expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error.as_ref().map(|e| e.get(b'M')));
+
+    client.send_raw(&query_frame("copy wire_copy_in from stdin")).expect("send");
+    let (tag, body) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    assert_eq!(copy_response(&body), (0, vec![0, 0]));
+    client.send_raw(&frame(b'd', b"1\tone\n2\ttwo\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    assert_eq!(messages[0].1, b"COPY 2\0".to_vec());
+
+    let read = client.simple_query("select a, b from wire_copy_in order by a").expect("select");
+    assert!(read.error.is_none());
+    let rows = &read.results[0].rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1][1].as_deref(), Some(&b"two"[..]));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_inside_a_multi_statement_string_is_refused_before_anything_runs() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let response = client.simple_query("select 1; copy (select 2) to stdout").expect("query");
+    let error = response.error.as_ref().expect("error");
+    assert_eq!(error.sqlstate(), "0A000");
+    assert!(response.results.is_empty());
+    let after = client.simple_query("select 3").expect("query");
+    assert!(after.error.is_none());
+    server.shutdown().expect("shutdown");
+}
