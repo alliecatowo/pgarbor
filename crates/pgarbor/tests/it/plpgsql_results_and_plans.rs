@@ -77,6 +77,28 @@ fn domain_fields_of_a_returned_record_keep_their_type() {
 }
 
 #[test]
+fn each_trigger_of_a_function_keeps_its_own_statements() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE TABLE log (op text, at timestamptz, started timestamptz)");
+    execute(&mut s, "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x timestamptz; BEGIN \
+        SELECT timestamptz 'now' INTO x; INSERT INTO log VALUES (TG_OP, x, now()); RETURN NEW; END $$");
+    execute(&mut s, "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp()");
+    execute(&mut s, "CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION stamp()");
+    for sql in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 2", "UPDATE t SET a = 3"] {
+        execute(&mut s, sql);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    // Each trigger's first call set its own constant; the second update keeps the first's.
+    assert_eq!(
+        rows(&mut s, "SELECT op, at = started FROM log ORDER BY started"),
+        [("INSERT", true), ("UPDATE", true), ("UPDATE", false)]
+            .map(|(op, same)| vec![Datum::Text(op.into()), Datum::Bool(same)])
+    );
+}
+
+#[test]
 fn a_kept_statement_keeps_its_constants_and_follows_catalog_and_variable_changes() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
