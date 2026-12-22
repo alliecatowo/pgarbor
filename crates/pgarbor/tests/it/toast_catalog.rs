@@ -166,3 +166,20 @@ fn vacuum_full_of_the_toast_table_alone_leaves_the_rows_where_they_are() {
         assert_eq!(text(&mut s, size), ["2"], "{vacuum}");
     }
 }
+
+#[test]
+fn only_storage_parameter_lists_read_toast_names() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION reset(int) RETURNS int LANGUAGE sql AS 'select $1 + 1'");
+    execute(&mut s, "CREATE TABLE src (x int); INSERT INTO src VALUES (1)");
+    execute(&mut s, "CREATE TABLE dst AS SELECT reset(toast.x) AS y FROM src AS toast");
+    assert_eq!(rows(&mut s, "SELECT y FROM dst"), [[Datum::Int4(2)]]);
+    execute(&mut s, "CREATE TABLE toast (x int)");
+    execute(
+        &mut s,
+        "ALTER TABLE toast ALTER x TYPE int USING reset(toast.x), SET (toast.autovacuum_enabled = false)",
+    );
+    execute(&mut s, "ALTER TABLE toast RESET (toast.autovacuum_enabled)");
+    execute(&mut s, "ALTER TABLE IF EXISTS ONLY public.toast SET (toast.vacuum_truncate = off)");
+}

@@ -581,7 +581,8 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
     }
 }
 
-/// The storage parameters `toast.name` of a table's `WITH (..)`, `SET (..)` and `RESET (..)` lists:
+/// The storage parameters `toast.name` of CREATE TABLE's `WITH (..)` and of ALTER TABLE's `SET (..)` and
+/// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression):
 /// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
 fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
@@ -590,17 +591,30 @@ fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     {
         return toks;
     }
+    let create = word(0).as_deref() == Some("CREATE");
+    let first_action = crate::foreign_table::first_alter_action(&toks, &sig);
     let mut merged = Vec::new();
     let mut list_depth = None;
     let mut depth = 0usize;
     for k in 0..sig.len() {
         match &toks[sig[k]].token {
             Token::LParen => {
+                let opens_list = depth == 0
+                    && k > 0
+                    && match word(k - 1).as_deref() {
+                        Some("WITH") => create,
+                        Some("SET" | "RESET") => {
+                            !create && (k - 1 == first_action || matches!(toks[sig[k - 2]].token, Token::Comma))
+                        }
+                        _ => false,
+                    };
                 depth += 1;
-                if k > 0 && matches!(word(k - 1).as_deref(), Some("WITH" | "SET" | "RESET")) {
+                if opens_list {
                     list_depth = Some(depth);
                 }
             }
+            // The query of CREATE TABLE AS has no storage parameters.
+            Token::Word(_) if create && depth == 0 && word(k).as_deref() == Some("AS") => break,
             Token::RParen => {
                 depth = depth.saturating_sub(1);
                 if list_depth.is_some_and(|d| depth < d) {
