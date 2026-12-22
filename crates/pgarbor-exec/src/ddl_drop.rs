@@ -122,7 +122,10 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let tag = drop_tag(d.kind);
     cx.txn.check_writable(&tag)?;
     let behavior = behavior_of(d.cascade);
+    crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
+    let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
+    crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
 }

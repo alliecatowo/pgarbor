@@ -303,6 +303,7 @@ impl<'a> CatalogTxn<'a> {
             rows: if spec.retset { 1000.0 } else { 0.0 },
             body: spec.symbol.to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

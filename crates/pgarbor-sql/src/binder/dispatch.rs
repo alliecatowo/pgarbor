@@ -121,7 +121,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     };
     let statement = super::rule_rewrite::rewrite(&mut b, statement)?;
     let param_types = params::finalize(&mut b)?;
-    Ok(BindOutput { statement, param_types, notices: b.notices })
+    Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views })
 }
 
 /// Route an AST statement to its binder (routing table). `top_level` = it is the statement the

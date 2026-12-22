@@ -115,7 +115,13 @@ impl<'t> TxnKv<'t> {
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
             return Ok(());
         }
-        let mode = if self.no_key_update { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
+        // A row the statement already locked FOR NO KEY UPDATE keeps that strength: the writer
+        // chose it, and upgrading here would block FOR KEY SHARE (foreign key) holders.
+        let mode = if self.no_key_update || self.txn.holds_key(key, LockMode::ForNoKeyUpdate) {
+            LockMode::ForNoKeyUpdate
+        } else {
+            LockMode::ForUpdate
+        };
         let outcome = self.txn.lock_key(key, mode, WaitPolicy::Block)?;
         if !self.txn.isolation.uses_statement_snapshot() {
             match outcome {

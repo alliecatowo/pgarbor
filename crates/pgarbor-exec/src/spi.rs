@@ -250,7 +250,7 @@ pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: b
 /// SET / RESET / SHOW run against the GUC table; other session statements are 0A000.
 fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Option<SpiResult>> {
     use BoundStatement as S;
-    if let BoundStatement::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Reindex, targets } = stmt {
+    if let BoundStatement::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Reindex, targets, .. } = stmt {
         crate::utility::check_partitioned_reindex(cx.se.env.snapshot(), targets, |command| {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, format!("{command} cannot be executed from a function")))
         })?;
