@@ -55,14 +55,14 @@ pub use history::ResetReport;
 pub use handle::{HandleFile, ResolvedHandle, HANDLE_FORMAT, HANDLE_EXTENSION};
 pub use manager::BranchManager;
 pub use meta::{ExportOrigin, DIRECTORY_FORMAT_VERSION};
-pub use ops::OpCtx;
+pub use ops::{ForkRelease, OpCtx};
 pub use options::{
     BranchRef, CompareOptions, CreateOptions, CreateSource, DeleteOptions, DetachOptions, DetachStrategy,
     HandleOptions, PurgeFilter, ResetOptions, ResetTarget,
 };
 pub use record::{
-    BranchRecord, BranchState, DatabaseRoot, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
-    POSTGRES_DATABASE_OID, RECORD_FORMAT_VERSION,
+    BranchRecord, BranchState, DatabaseRoot, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind,
+    MAX_SNAPSHOTS_PER_BRANCH, POSTGRES_DATABASE_OID, RECORD_FORMAT_VERSION,
 };
 pub use reflink::CloneOutcome;
 pub use resolver::BranchRootResolver;
