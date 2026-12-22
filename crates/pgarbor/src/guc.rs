@@ -596,7 +596,7 @@ impl pgarbor_exec::GucAccess for GucTable {
     }
     fn session_overrides(&self) -> Vec<(String, String)> {
         let inner = self.inner.borrow();
-        let own = |name: &str| name == "role" || name.starts_with("transaction_") || name.starts_with("default_transaction_");
+        let own = |name: &str| matches!(name, "role" | "session_authorization") || name.starts_with("transaction_") || name.starts_with("default_transaction_");
         let changed = inner.slots.iter().filter(|s| {
             !matches!(s.source, GucSource::Default) && matches!(s.def.context, GucContext::User) && !own(s.def.name)
         });

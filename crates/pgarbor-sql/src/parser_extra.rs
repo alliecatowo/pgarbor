@@ -3760,12 +3760,13 @@ mod tests {
         assert!(is_extra("alter role r login"));
         assert!(is_extra("alter user r with password 'x'"));
         assert!(is_extra("alter role r"));
+        // Stored settings are read here too, so every value form PostgreSQL has is accepted.
+        assert!(is_extra("alter role r set work_mem = '1MB'"));
+        assert!(is_extra("alter role r reset all"));
+        assert!(is_extra("alter role all in database d set a = 1"));
+        assert!(is_extra("alter role r in database d set a = 1"));
         // Forms sqlparser still owns.
         assert!(!is_extra("alter role r rename to s"));
-        assert!(!is_extra("alter role r set work_mem = '1MB'"));
-        assert!(!is_extra("alter role r reset all"));
-        assert!(!is_extra("alter role all in database d set a = 1"));
-        assert!(!is_extra("alter role r in database d set a = 1"));
         assert!(!is_extra("create table t (a int)"));
         assert!(!is_extra("create unlogged table t (a int)"));
         // Foreign-data commands keep their unsupported route.

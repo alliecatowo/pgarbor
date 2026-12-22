@@ -349,16 +349,6 @@ pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
     out.push('\'');
 }
 
-/// Quoted name of a collation OID (v1 knows `default` (100) and `C` (950)).
-fn collation_name(oid: Oid) -> Result<String> {
-    let name = match oid {
-        100 => "default",
-        950 => "C",
-        _ => return Err(PgError::unimplemented("SQL-43", "collation name display for this collation")),
-    };
-    quote_identifier(name)
-}
-
 /// `(expr)::type`, or `'const'::type` when the operand is a constant already of the target type
 /// (PG `get_coercion_expr`).
 fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, two_step: bool, out: &mut String) -> Result<()> {
@@ -588,7 +578,8 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             own_paren(ctx, '(', out);
             operand(ctx, &c.arg, Parent::Other, true, out)?;
             out.push_str(" COLLATE ");
-            out.push_str(&collation_name(c.collation)?);
+            let name = ctx.catalog.format_collation(c.collation);
+            out.push_str(&name.ok_or_else(|| PgError::internal("collation not found"))?);
             own_paren(ctx, ')', out);
             Ok(())
         }

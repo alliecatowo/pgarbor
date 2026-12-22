@@ -40,8 +40,8 @@ fn queries_compare_under_the_collation() {
         ("SELECT id::text FROM q WHERE k COLLATE ci IN (SELECT 'A' UNION ALL SELECT 'C') ORDER BY id", &["3", "4", "5"]),
         ("WITH RECURSIVE r(x) AS (SELECT 'a' COLLATE ci UNION SELECT upper(x) FROM r) SELECT count(*)::text FROM r", &["1"]),
         (
-            "SELECT concat_ws('|', 'x' LIKE lower('X' COLLATE ci), 'AbC' = 'abc' COLLATE ci, NULLIF('a' COLLATE ci, 'A'), GREATEST('a' COLLATE ui, 'B'))",
-            &["t|t|B"],
+            "SELECT concat_ws('|', 'x' LIKE lower('X' COLLATE ci), 'AbC' = 'abc' COLLATE ci, NULLIF('a' COLLATE ci, 'A') IS NULL, GREATEST('a', 'B' COLLATE ui))",
+            &["t|t|t|B"],
         ),
         (
             "SELECT concat_ws('|', 'a' = ANY (ARRAY['A'] COLLATE ci), ARRAY['a'] COLLATE ci = ARRAY['A'],

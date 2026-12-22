@@ -420,6 +420,7 @@ fn stage_tokens(
     let toks = prefix_qualified_operators(toks, src);
     let toks = mark_tablesample(toks, src)?;
     let toks = at_local(toks);
+    let toks = set_role_as_parameter(toks);
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
@@ -2011,6 +2012,31 @@ fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
+/// `SET [LOCAL | SESSION] ROLE { TO | = } value` assigns the `role` parameter like any other (PG
+/// `generic_set`), while sqlparser only reads `SET ROLE name | NONE`: the word is quoted so that it parses
+/// as a parameter name.
+fn set_role_as_parameter(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut found = Vec::new();
+    for k in 0..sig.len() {
+        let starts = k == 0 || toks[sig[k - 1]].token == Token::SemiColon;
+        if !starts || word(k).as_deref() != Some("SET") {
+            continue;
+        }
+        let role = k + if matches!(word(k + 1).as_deref(), Some("LOCAL" | "SESSION")) { 2 } else { 1 };
+        let assigns = sig.get(role + 1).is_some_and(|&i| toks[i].token == Token::Eq)
+            || word(role + 1).as_deref() == Some("TO");
+        if word(role).as_deref() == Some("ROLE") && assigns {
+            found.push(sig[role]);
+        }
+    }
+    for i in found {
+        toks[i].token = Token::make_word("role", Some('"'));
+    }
+    toks
+}
+
 /// Spells the operator runs that PostgreSQL's lexer reads as one operator (`===`, `!==`, `=!`).
 ///
 /// sqlparser's tokenizer special-cases `=` and `!`, so a run that starts with them splits into
@@ -2049,7 +2075,8 @@ fn spell_operator_runs(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<
                 && pieces.iter().zip(&toks[i..end]).all(|((a, b), t)| {
                     token_bytes(src, &t.span).map(|(s, e)| s - start_byte == *a && e - start_byte == *b).unwrap_or(false)
                 });
-            if aligned && !matches!(toks[i].token, Token::CustomBinaryOperator(_)) && end - i == 1 {
+            // sqlparser's own `<=>` is MySQL's operator; PostgreSQL has only an ordinary operator of that name.
+            if aligned && !matches!(toks[i].token, Token::CustomBinaryOperator(_) | Token::Spaceship) && end - i == 1 {
                 // A plain single token: nothing to re-spell.
             } else if run.is_empty() || run.contains("--") || run.contains("/*") {
                 // Comment starts are the tokenizer's business.
@@ -2117,7 +2144,7 @@ fn single_operator_token(piece: &str) -> Option<Token> {
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, piece).tokenize().ok()?;
     match toks.as_slice() {
-        [t] => Some(t.clone()),
+        [t] if *t != Token::Spaceship => Some(t.clone()),
         _ => None,
     }
 }
@@ -7370,13 +7397,11 @@ mod tests {
     }
 
     #[test]
-    fn parameter_grant_is_leased_0a000() {
+    fn parameter_grants_parse() {
         assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
-        let grant = parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").err();
-        assert!(grant.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
+        assert!(parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").is_ok());
         // A table named parameter is not a parameter privilege.
-        let table = parse_one("GRANT SELECT ON parameter TO dpd_g").err();
-        assert!(!table.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
+        assert!(parse_one("GRANT SELECT ON parameter TO dpd_g").is_ok());
     }
 
     #[test]
