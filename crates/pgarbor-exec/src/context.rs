@@ -309,35 +309,6 @@ impl<'a> SessionEnv<'a> {
             self.reseed(seed);
         }
         pgarbor_types::prng::next_f64(self.rng)
-    pub fn next_random(&self) -> f64 {
-<<<<<<< HEAD
-        if let Some(seed) = self.guc.take_seed() {
-            self.reseed(seed);
-        }
-        let mut x = self.rng.get();
-        if x == 0 {
-            x = 0x9E37_79B9_7F4A_7C15;
-        }
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng.set(x);
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (r >> 11) as f64 / (1u64 << 53) as f64
-||||||| faa3f183
-        let mut x = self.rng.get();
-        if x == 0 {
-            x = 0x9E37_79B9_7F4A_7C15;
-        }
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng.set(x);
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (r >> 11) as f64 / (1u64 << 53) as f64
-=======
-        pgarbor_types::prng::next_f64(self.rng)
->>>>>>> lane/w2b-005
     }
 
     /// Wall clock as timestamptz µs since 2000-01-01 UTC (`clock_timestamp()`).
