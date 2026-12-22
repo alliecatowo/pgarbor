@@ -17,6 +17,7 @@ use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
+use super::icu_rules::{self, RuleCheck};
 use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
@@ -558,9 +559,6 @@ impl<'a> CatalogTxn<'a> {
                     "ICU rules cannot be specified unless locale provider is ICU",
                 ));
             }
-            if r.is_some() {
-                return Err(PgError::unimplemented("CAT-EXT-04", "ICU collation rules (no ICU rule parser)"));
-            }
             encoding = match provider {
                 b'b' => {
                     if lc.as_deref() == Some("C") {
@@ -614,6 +612,21 @@ impl<'a> CatalogTxn<'a> {
                     return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("could not create locale \"{l}\": No such file or directory"))
                         .with_detail(format!("The operating system could not find any locale data for the locale name \"{l}\".")));
                 }
+            }
+        }
+        // pg_newlocale_from_collation: ICU must be able to parse the rules.
+        if let Some(text) = &rules {
+            let locale = locale.as_deref().unwrap_or_default();
+            let root = matches!(locale, "" | "und" | "root");
+            match icu_rules::check(text, root) {
+                RuleCheck::NoTailoring => {}
+                RuleCheck::Malformed => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("could not open collator for locale \"{locale}\" with rules \"{text}\": U_INVALID_FORMAT_ERROR"),
+                    ));
+                }
+                RuleCheck::Tailoring => return Err(PgError::unimplemented("CAT-EXT-04", "sorting by custom ICU collation rules")),
             }
         }
         let oid = self.new_oid()?;

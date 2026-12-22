@@ -552,8 +552,8 @@ fn check_operator_collations(b: &Binder, l: &BoundArg, r: &BoundArg, right: &Exp
     }
     let msg = format!(
         "collation mismatch between explicit collations \"{}\" and \"{}\"",
-        expr_func::builtin_collation_name(lc.collation)?,
-        expr_func::builtin_collation_name(rc.collation)?
+        expr_func::collation_name(b, lc.collation)?,
+        expr_func::collation_name(b, rc.collation)?
     );
     let pos = match strip_nested(right) {
         Expr::Collate { expr, .. } => collate_keyword_pos(b.src, expr),
