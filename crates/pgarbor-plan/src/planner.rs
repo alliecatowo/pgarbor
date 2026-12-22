@@ -774,6 +774,12 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             }
             find_rowid_slot(children[1], rt).map(|slot| slot + outer.width() as u32)
         }
+        // The `Project` that puts the sides of a swapped join back in order.
+        NodeKind::Project(_) => node
+            .vars
+            .iter()
+            .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == ROWID_ATTNUM))
+            .and_then(|slot| u32::try_from(slot).ok()),
         _ => None,
     }
 }

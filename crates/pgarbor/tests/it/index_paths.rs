@@ -410,3 +410,29 @@ fn for_update_under_row_security_locks_the_rows_it_returns() {
     assert_eq!(rows(&mut other, "SELECT a FROM held WHERE a > 1 ORDER BY a FOR UPDATE NOWAIT").len(), 2);
     execute(&mut s, "COMMIT");
 }
+
+#[test]
+fn for_update_of_a_table_on_the_swapped_side_of_a_hash_join() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE s (id int, b int)", "CREATE TABLE u (id int)", "INSERT INTO s VALUES (1, 1), (2, 2), (3, 3)", "INSERT INTO u VALUES (2)", "BEGIN"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT s.id FROM s JOIN u ON s.id = u.id FOR UPDATE OF s"), [[Datum::Int4(2)]]);
+    let mut other = session(&db, "main");
+    let taken = other.simple_query("SELECT id FROM s WHERE id = 2 FOR UPDATE NOWAIT").expect_err("the row is locked");
+    assert_eq!(taken.sqlstate.0, *b"55P03", "{taken:?}");
+    execute(&mut s, "COMMIT");
+}
+
+#[test]
+fn with_queries_read_from_lateral_and_correlated_sub_selects() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s (id int, a int)");
+    execute(&mut s, "INSERT INTO s VALUES (1, 1), (2, 1), (3, 2)");
+    let lateral = "WITH w AS (SELECT * FROM s) SELECT x.id, y.id FROM s x, LATERAL (SELECT w.id FROM w WHERE w.a = x.a) y ORDER BY 1, 2";
+    assert_eq!(rows(&mut s, lateral).len(), 5);
+    let twice = "SELECT (WITH w AS (SELECT * FROM s y WHERE y.a = x.a) SELECT count(*) FROM w p, w q) FROM s x ORDER BY x.id";
+    assert_eq!(rows(&mut s, twice), [4, 4, 1].map(|n| [Datum::Int8(n)]));
+}
