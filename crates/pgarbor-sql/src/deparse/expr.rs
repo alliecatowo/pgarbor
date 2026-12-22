@@ -527,6 +527,19 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, out);
     }
+    // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
+    if f.sql_extract && f.args.len() == 2 {
+        if let ExprKind::Const(field) = &f.args[0].kind {
+            if let Some(field) = field.as_str() {
+                out.push_str("EXTRACT(");
+                out.push_str(field);
+                out.push_str(" FROM ");
+                expr(ctx, &f.args[1], out)?;
+                out.push(')');
+                return Ok(());
+            }
+        }
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -869,6 +882,7 @@ mod tests {
                     volatility: Volatility::Immutable,
                     strict: true,
                     is_cast_call: false,
+                    sql_extract: false,
                 })),
                 TypeId::TEXT,
             );
@@ -883,6 +897,7 @@ mod tests {
                     volatility: Volatility::Stable,
                     strict: true,
                     is_cast_call: false,
+                    sql_extract: false,
                 })),
                 TypeId::new(1184, -1),
             );

@@ -2135,6 +2135,7 @@ mod tests {
                 volatility: Volatility::Immutable,
                 strict: false,
                 is_cast_call: false,
+                sql_extract: false,
             })),
             TypeId::TEXT,
         );

@@ -497,6 +497,7 @@ mod tests {
                 volatility: Volatility::Volatile,
                 strict: true,
                 is_cast_call: false,
+                sql_extract: false,
             })),
             TypeId::INT4,
         )
