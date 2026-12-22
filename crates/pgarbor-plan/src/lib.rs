@@ -42,6 +42,7 @@ mod narrow;
 pub mod plan;
 pub mod planner;
 mod join_cost;
+mod join_size;
 mod qual_order;
 mod relstats;
 mod scan_cost;

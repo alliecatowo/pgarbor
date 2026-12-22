@@ -769,6 +769,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::Limit(_)
         | NodeKind::Distinct(_)
         | NodeKind::LockRows(_)
+        | NodeKind::Memoize(_)
         | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {

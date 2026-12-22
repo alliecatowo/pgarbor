@@ -45,6 +45,7 @@ mod locking_cursor;
 mod conflict_concurrency;
 mod index_only_scan;
 mod index_paths;
+mod join_methods;
 mod pretty_viewdef;
 mod relation_size;
 mod toast_catalog;

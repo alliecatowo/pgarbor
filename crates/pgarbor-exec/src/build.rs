@@ -29,7 +29,7 @@ use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, Sub
 use crate::store_space::{NodeStores, SharedStore, StoreSpace};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::{
-    modify, node_agg, node_basic, node_bitmap, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
+    modify, node_agg, node_basic, node_bitmap, node_cte, node_func, node_hashjoin, node_join, node_lock, node_memoize, node_mergejoin, node_scan,
     node_setops, node_sort, node_window,
 };
 
@@ -165,6 +165,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::SetOp(n) => node_setops::build_setop(node, n, b),
         NodeKind::Append(n) => node_basic::build_append(node, n, b),
         NodeKind::Materialize(n) => node_basic::build_materialize(node, n, b),
+        NodeKind::Memoize(n) => node_memoize::build_memoize(node, n, b),
         NodeKind::LockRows(n) => {
             b.locks_rows = true;
             node_lock::build_lock_rows(node, n, b)

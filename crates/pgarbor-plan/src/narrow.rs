@@ -353,7 +353,7 @@ impl Cutter<'_, '_> {
                 relabel(node, &cut);
                 (cut, mode)
             }
-            NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => {
+            NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => {
                 let mut read = Slots::of(need);
                 read.add_all(marks.input.0);
                 let below = match &mut node.kind {
@@ -367,6 +367,7 @@ impl Cutter<'_, '_> {
                 let input = match &mut node.kind {
                     NodeKind::Sort(n) => &mut n.input,
                     NodeKind::Materialize(n) => &mut n.input,
+                    NodeKind::Memoize(n) => &mut n.input,
                     NodeKind::Limit(n) => &mut n.input,
                     NodeKind::Distinct(n) => &mut n.input,
                     _ => return Err(PgError::internal("not a node that passes rows on")),
@@ -467,7 +468,7 @@ impl Cutter<'_, '_> {
         let slots = need.iter().map(|&s| cut.slot(s)).collect::<Result<Vec<usize>>>()?;
         let bytes = |slots: &mut dyn Iterator<Item = f64>| whole(slots.sum());
         // A sort and its like return all they read.
-        let passes = matches!(node.kind, NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_));
+        let passes = matches!(node.kind, NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_));
         node.est.width = if passes { bytes(&mut cut.widths.iter().copied()) } else { bytes(&mut slots.iter().map(|&s| cut.widths[s])) };
         let project = match mode {
             Mode::Projects | Mode::Loose => false,

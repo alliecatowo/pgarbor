@@ -268,6 +268,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&n.left, &n.right],
             NodeKind::Append(n) => n.children.iter().collect(),
             NodeKind::Materialize(n) => vec![&n.input],
+            NodeKind::Memoize(n) => vec![&n.input],
             NodeKind::LockRows(n) => vec![&n.input],
             NodeKind::ModifyTable(n) => vec![&n.input],
         }
@@ -301,6 +302,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&mut n.left, &mut n.right],
             NodeKind::Append(n) => n.children.iter_mut().collect(),
             NodeKind::Materialize(n) => vec![&mut n.input],
+            NodeKind::Memoize(n) => vec![&mut n.input],
             NodeKind::LockRows(n) => vec![&mut n.input],
             NodeKind::ModifyTable(n) => vec![&mut n.input],
         }
@@ -359,6 +361,8 @@ pub enum NodeKind {
     Append(AppendNode),
     /// Buffers its input so it can be rescanned (inner side of a nested loop).
     Materialize(Box<MaterializeNode>),
+    /// The inner side of a nested loop with a cache in front of it.
+    Memoize(Box<MemoizeNode>),
     /// `SELECT ... FOR UPDATE/SHARE`.
     LockRows(Box<LockRowsNode>),
     ModifyTable(Box<ModifyTableNode>),
@@ -880,6 +884,8 @@ pub struct AggregateNode {
     pub group_keys: Vec<BoundExpr>,
     pub aggs: Vec<AggCall>,
     pub grouping_sets: Option<Vec<Vec<usize>>>,
+    /// Groups expected for each grouping set, or for the one there is without them. Hash tables are made for so many.
+    pub expected_groups: Vec<f64>,
     pub having: Option<BoundExpr>,
 }
 
@@ -1038,6 +1044,19 @@ pub struct AppendNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterializeNode {
     pub input: PlanNode,
+}
+
+/// `Memoize`: keeps the rows its input returned for the values of `keys`, and returns them again when the enclosing nested
+/// loop restarts it with the same ones. Output = input rows.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoizeNode {
+    pub input: PlanNode,
+    /// The parameters of the nested loop that the input reads (`OuterRef { levels_up: 0, .. }`).
+    pub keys: Vec<BoundExpr>,
+    /// `Cache Mode: binary`: values are the same only if their bytes are, since the input may tell them apart. Otherwise
+    /// the input only compares them with `=`.
+    pub binary: bool,
 }
 
 /// Row lock strengths (same as `pgarbor_sql::ir::LockStrength`).

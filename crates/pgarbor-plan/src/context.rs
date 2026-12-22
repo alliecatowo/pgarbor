@@ -26,6 +26,7 @@ pub struct PlanOptions {
     pub enable_hashagg: bool,
     pub enable_sort: bool,
     pub enable_material: bool,
+    pub enable_memoize: bool,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -38,6 +39,8 @@ pub struct PlanOptions {
     pub cursor_fraction: f64,
     /// `work_mem` in bytes.
     pub work_mem: f64,
+    /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
+    pub hash_mem: f64,
 }
 
 impl Default for PlanOptions {
@@ -54,11 +57,13 @@ impl Default for PlanOptions {
             enable_hashagg: true,
             enable_sort: true,
             enable_material: true,
+            enable_memoize: true,
             for_explain: false,
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
             work_mem: 4_194_304.0,
+            hash_mem: 8_388_608.0,
         }
     }
 }

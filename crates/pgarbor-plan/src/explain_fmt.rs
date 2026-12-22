@@ -192,6 +192,19 @@ pub struct ScanCounters {
     pub hash_table: Option<HashTableReport>,
     /// Rows a node keeps to return them again, or until they are needed (`Storage`).
     pub storage: Option<Space>,
+    /// The cache of a `Memoize` node.
+    pub cache: Option<CacheReport>,
+}
+
+/// What a `Memoize` node did.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheReport {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub overflows: u64,
+    pub kilobytes: u64,
 }
 
 /// Space PostgreSQL takes for the rows a node keeps.
@@ -302,6 +315,18 @@ fn space_props(scan: &ScanCounters, text: bool) -> Vec<Prop> {
             props.push(text_prop("Sort Method", method.name().to_string()));
             props.push(int_prop("Sort Space Used", space.kilobytes));
             props.push(text_prop("Sort Space Type", space.name().to_string()));
+        }
+    }
+    if let Some(CacheReport { hits, misses, evictions, overflows, kilobytes }) = scan.cache {
+        if text {
+            let rest = format!("Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kilobytes}kB");
+            props.push(text_prop("Hits", format!("{hits}  Misses: {misses}  {rest}")));
+        } else {
+            props.push(int_prop("Cache Hits", hits));
+            props.push(int_prop("Cache Misses", misses));
+            props.push(int_prop("Cache Evictions", evictions));
+            props.push(int_prop("Cache Overflows", overflows));
+            props.push(int_prop("Peak Memory Usage", kilobytes));
         }
     }
     if let Some(space) = scan.storage {
@@ -699,7 +724,8 @@ impl<'a> Builder<'a> {
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
                 let inner = self.build_node(kid, "Outer", None)?;
-                let cost = inner.cost;
+                // The hash table is complete when all rows are in it.
+                let cost = inner.cost.map(|c| Estimate { startup_cost: c.total_cost, ..c });
                 // The join knows the table; the node ran as long as its input, once for each build.
                 let table = actual.and_then(|a| a.scan.hash_table);
                 let filled = inner.actual.map(|input| match table {
@@ -875,6 +901,7 @@ impl<'a> Builder<'a> {
             }
             NodeKind::Append(_) => ("Append", Vec::new()),
             NodeKind::Materialize(_) => ("Materialize", Vec::new()),
+            NodeKind::Memoize(_) => ("Memoize", Vec::new()),
             NodeKind::LockRows(_) => ("LockRows", Vec::new()),
             NodeKind::ModifyTable(m) => {
                 let operation = match &m.op {
@@ -916,6 +943,7 @@ pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
         NodeKind::SetOp(_) => !on.enable_hashagg,
         NodeKind::Sort(_) => !on.enable_sort,
         NodeKind::Materialize(_) => !on.enable_material,
+        NodeKind::Memoize(_) => !on.enable_memoize,
         _ => false,
     }
 }
@@ -1081,6 +1109,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 v.push(e);
             }
         }
+        NodeKind::Memoize(n) => v.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)

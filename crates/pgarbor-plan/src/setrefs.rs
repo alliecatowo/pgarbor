@@ -550,6 +550,7 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 f(&mut k.expr, Scope::Input)?;
             }
         }
+        NodeKind::Memoize(n) => each_vec(&mut n.keys, Scope::NoRow, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -646,7 +647,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 }
 
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
-fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
+pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
@@ -761,6 +762,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
                 out.push(&k.expr);
             }
         }
+        NodeKind::Memoize(n) => out.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -1199,6 +1201,7 @@ mod tests {
                     arg_types: vec![TypeId::INT4],
                 }],
                 grouping_sets: Some(vec![vec![0]]),
+                expected_groups: vec![1.0],
                 having: Some(agg_expr.clone()),
             })),
             outs(3),

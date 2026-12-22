@@ -281,6 +281,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         },
         NodeKind::Append(_) => "Append".to_string(),
         NodeKind::Materialize(_) => "Materialize".to_string(),
+        NodeKind::Memoize(_) => "Memoize".to_string(),
         NodeKind::LockRows(_) => "LockRows".to_string(),
         NodeKind::ModifyTable(m) => {
             let head = match m.op {
@@ -740,7 +741,8 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             }
             exprs.extend(m.returning.iter());
         }
-        NodeKind::Distinct(_)
+        NodeKind::Memoize(_)
+        | NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
         | NodeKind::Materialize(_)
@@ -1082,6 +1084,13 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
             push_filter(st, &mut props, "Filter", None, &pend_all, sc_up)?;
         }
+        NodeKind::Memoize(m) => {
+            let keys = render_all(st, &m.keys, Scope { qualify: true, ..sc_up })?;
+            // PostgreSQL shows the keys as one text in every format.
+            props.push(Prop { key: "Cache Key".to_string(), value: PropValue::Text(keys.join(", ")) });
+            let mode = if m.binary { "binary" } else { "logical" };
+            props.push(Prop { key: "Cache Mode".to_string(), value: PropValue::Text(mode.to_string()) });
+        }
         NodeKind::Sort(s) => {
             if !s.keys.is_empty() {
                 let mut items: Vec<String> = Vec::with_capacity(s.keys.len());
@@ -1361,6 +1370,7 @@ mod tests {
             group_keys: Vec::new(),
             aggs: Vec::new(),
             grouping_sets: None,
+            expected_groups: vec![1.0],
             having: None,
         };
         PlanNode::new(NodeKind::Aggregate(Box::new(agg)), Vec::new())

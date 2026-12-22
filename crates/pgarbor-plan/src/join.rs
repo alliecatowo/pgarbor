@@ -23,25 +23,21 @@
 //!    is the residual `qual`.
 //! 3. Strategy by join type (RIGHT is rewritten to LEFT by swapping inputs - keep the output column
 //!    order via a final `Project` that restores `left ++ right` order):
-//!    * keys non-empty, `enable_hashjoin`: **HashJoin** with the SMALLER estimated input as the build
-//!      (inner) side when the join type allows (INNER/FULL/SEMI-with-swap rules; LEFT/SEMI/ANTI build on
-//!      the nullable/inner side only: for LEFT the right input builds; swap an INNER join if the left is
-//!      estimated smaller). FULL JOIN requires hashable or mergeable keys, else 0A000 `FULL JOIN is
-//!      only supported with merge-joinable or hash-joinable join conditions` (PG message, SQLSTATE
-//!      0A000).
-//!    * both inputs already ordered by the keys (`PlanNode::ordering`, e.g. index scans) or
-//!      `enable_hashjoin` off: **MergeJoin** (insert `Sort` below inputs that are not ordered).
-//!    * no equi keys: **NestedLoop** (INNER/LEFT/SEMI/ANTI; the right side wrapped in `Materialize` when
-//!      it is not a cheap rescannable scan and `enable_material`); FULL/RIGHT without keys: 0A000 as above.
-//!    * **Look-ups** (`look_up`): where one input is a table that an index or a ctid lets search by a join
-//!      condition, a NestedLoop with `inner_params` = the outer columns the conditions read. The scan checks all
-//!      conditions on the table; the others go to `qual`. It is taken if it costs less (`join_cost`) than the
-//!      join without it.
+//!    `join_ways` offers every way to join, with either input as the outer one, and the one that costs least is taken as
+//!    PG's `add_path` and `set_cheapest` do (`JoinWay::beats`, costs in `join_cost`, sizes in `join_size`):
+//!    * **HashJoin** with keys. The hash table is on the inner side. FULL JOIN without keys has one bucket; a FULL JOIN
+//!      with conditions but no keys is 0A000 `FULL JOIN is only supported with merge-joinable or hash-joinable join
+//!      conditions`.
+//!    * **MergeJoin** with keys, of inputs that come in their order (indexes) or with a `Sort`, and a `Materialize` over
+//!      the inner one if its rows are read again.
+//!    * **NestedLoop** but for RIGHT and FULL, with or without a `Materialize` over the inner side.
+//!    * **Look-ups** (`look_up`): where the inner side is a table that an index or a ctid lets search by a join
+//!      condition, a NestedLoop with `inner_params` = the outer columns the conditions read, with or without a `Memoize`
+//!      over the inner side. The scan checks all conditions on the table; the others go to `qual`.
 //!    * LATERAL right side: NestedLoop with `inner_params` = the outer columns the right side
 //!      references (rewritten to `OuterRef`).
 //! 4. Output `vars = left.vars ++ right.vars` (Semi/Anti: left only), `out` accordingly, `ordering`:
-//!    NestedLoop/HashJoin(probe order) keep the outer ordering; MergeJoin: its key order.
-//! 5. `Plan` estimates via `cost::join_rows` etc.
+//!    NestedLoop keeps the outer ordering; MergeJoin: its key order; HashJoin has none.
 use std::borrow::Cow;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -52,14 +48,16 @@ use pgarbor_types::{oids, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use crate::explain_fmt::is_disabled;
-use crate::join_cost::{hashed, looked_up, merged, nested, Input};
-use crate::scan_cost::{Cost, SortSize};
-use crate::wanted::{Share, Wanted};
+use crate::join_cost::{hash_table, hashed, keeps_rows, merged, nested, remembered, InnerRows, Input, Pairs, Remembered};
+use crate::join_size;
+use crate::relstats::clamp_rows;
+use crate::scan_cost::Cost;
+use crate::wanted::{Share, Then, Wanted};
 use crate::index;
 use crate::narrow;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, ScanSource};
 use crate::plan::{
-    Estimate, HashJoinNode, JoinType, KeyEq, MaterializeNode, MergeJoinNode, MergeKey, NestedLoopNode,
+    Estimate, HashJoinNode, JoinType, KeyEq, MaterializeNode, MemoizeNode, MergeJoinNode, MergeKey, NestedLoopNode,
     NodeKind, OutCol, PlanNode, ProjectNode, RangeEnd, SortKeySpec, SortNode,
 };
 use crate::planner;
@@ -194,6 +192,43 @@ fn settle<'a>(st: &mut PlannerState, side: &'a LogicalPlan) -> Result<Cow<'a, Lo
     Ok(Cow::Owned(side))
 }
 
+/// A way to join the inputs `a` and `b`, of which `swapped` makes `b` the outer one.
+struct JoinWay {
+    swapped: bool,
+    method: Method,
+    cost: Cost,
+    /// How many nodes an `enable_*` parameter switches off.
+    disabled: u32,
+}
+
+enum Method {
+    /// Every inner row for every outer row.
+    Nested { kept: bool },
+    /// The inner rows looked up for each outer row, remembered for this many values if there is a number.
+    Search { lookup: Lookup, remembered: Option<Remembered> },
+    /// The inputs may be planned another way, so that they come sorted.
+    Merge { sorted: [Option<PlanNode>; 2], kept: bool },
+    Hash,
+}
+
+impl JoinWay {
+    /// Whether this way replaces `old`, which was found before (PG `add_path`, `set_cheapest`).
+    fn beats(&self, old: &JoinWay, rows: f64, share: Share) -> bool {
+        const FUZZ: f64 = 1.01;
+        if self.disabled != old.disabled {
+            return self.disabled < old.disabled;
+        }
+        let (new, old) = (share.limited(self.cost, rows).0, share.limited(old.cost, rows).0);
+        if new.total > old.total * FUZZ || old.total > new.total * FUZZ {
+            return new.total < old.total;
+        }
+        if new.startup > old.startup * FUZZ || old.startup > new.startup * FUZZ {
+            return new.startup < old.startup;
+        }
+        new.total < old.total && old.total - new.total > old.total * 1e-10
+    }
+}
+
 /// Physical plan of a logical join (module docs step 1-5), of which `share` of the rows are read.
 pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result<PlanNode> {
     // Only the quals and the table scans are copied: `j` holds the whole join tree below, once per level.
@@ -213,138 +248,267 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     let left = planner::plan_logical(st, &left_side)?;
     let right = planner::plan_logical(st, &right_side)?;
 
-    let options = &st.ctx.options;
-    let (hash_on, merge_on) = (options.enable_hashjoin, options.enable_mergejoin);
-    let (nestloop_on, materialize) = (options.enable_nestloop, options.enable_material);
+    // A RIGHT join is a LEFT join of the inputs the other way round.
+    let mirrored = j.join_type == JoinType::Right;
+    let join_type = if mirrored { JoinType::Left } else { j.join_type };
     let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
-    let (left_sorted, right_sorted) = (ordering_matches(&left.ordering, &lkeys), ordering_matches(&right.ordering, &rkeys));
-    let method = if keys.is_empty() && !full {
-        Method::Nested
-    } else if !keys.is_empty() && merge_on && ((left_sorted && right_sorted) || !hash_on) {
-        Method::Merge
+    let (a, b) = if mirrored {
+        (JoinSide { plan: &right_side, node: &right, keys: &rkeys }, JoinSide { plan: &left_side, node: &left, keys: &lkeys })
     } else {
-        Method::Hash
+        (JoinSide { plan: &left_side, node: &left, keys: &lkeys }, JoinSide { plan: &right_side, node: &right, keys: &rkeys })
     };
-
-    // The rows of one side looked up for each row of the other.
-    let sides: &[bool] = match j.join_type {
-        JoinType::Inner => &[false, true],
-        JoinType::Left | JoinType::Semi | JoinType::Anti => &[false],
-        JoinType::Right => &[true],
-        JoinType::Full => &[],
-    };
-    let mut best: Option<(u32, Cost, bool, Lookup)> = None;
-    let sel = |quals: &[BoundExpr]| quals.iter().map(cost::selectivity).product::<Result<f64>>();
-    let cheaper = |a: (u32, f64), b: (u32, f64)| a.0 < b.0 || (a.0 == b.0 && a.1 < b.1);
-    let mut pairs = None;
-    for &swapped in sides {
-        let (outer, inner, inner_node) = if swapped { (&right, &*left_side, &left) } else { (&left, &*right_side, &right) };
-        let Some(lookup) = look_up(st, inner, inner_node, &quals, outer.est.rows)? else { continue };
-        let (outer_in, inner_in) = (Input::of(outer), Input::of(&lookup.inner));
-        let filter = operators(st, &lookup.rest);
-        let found = outer_in.rows * inner_in.rows * sel(&lookup.rest)?;
-        pairs = Some(pairs.map_or(found, |p: f64| p.min(found)));
-        let cost = looked_up(outer_in, inner_in, j.join_type, filter);
-        let off = disabled(st, outer) + disabled(st, &lookup.inner) + u32::from(!nestloop_on);
-        let limited = share.limited(cost, found).0.total;
-        if best.as_ref().is_none_or(|(o, c, ..)| cheaper((off, limited), (*o, share.limited(*c, found).0.total))) {
-            best = Some((off, cost, swapped, lookup));
+    let rows = join_size::join_rows(st, join_type, &quals, (a.plan, b.plan), (Input::of(a.node).rows, Input::of(b.node).rows))?;
+    let mut best: Option<JoinWay> = None;
+    let mut offer = |way: JoinWay| {
+        if best.as_ref().is_none_or(|old| way.beats(old, rows, share)) {
+            best = Some(way);
         }
+    };
+    for swapped in [false, true] {
+        let (outer, inner) = if swapped { (&b, &a) } else { (&a, &b) };
+        // Which join it is when seen from the outer side. Semijoins and antijoins return the rows of their outer side,
+        // and a nested loop cannot return inner rows without a partner.
+        let seen = match (join_type, swapped) {
+            (JoinType::Left, true) => JoinType::Right,
+            (JoinType::Semi | JoinType::Anti, true) => continue,
+            (jt, _) => jt,
+        };
+        join_ways(st, seen, outer, inner, &quals, &residual, swapped, &mut offer)?;
     }
+    let Some(way) = best else { return Err(PgError::internal("no way to join two inputs")) };
 
-    // The same join without a look-up.
-    let (l, r) = (Input::of(&left), Input::of(&right));
-    let pairs_found = match pairs {
-        Some(pairs) => pairs.max(1.0),
-        None => cost::join_rows(l.rows, r.rows, JoinType::Inner, keys.len(), residual.len())?,
-    };
-    let filter = operators(st, &residual);
-    let sides_off = disabled(st, &left) + disabled(st, &right);
-    let swapped = hash_swaps(j.join_type, &left, &right);
-    let (off, cost) = match method {
-        Method::Nested => {
-            let (outer, inner) = if j.join_type == JoinType::Right { (r, l) } else { (l, r) };
-            (!nestloop_on, nested(outer, inner, filter, materialize))
+    let swapped = way.swapped != mirrored;
+    let seen = if way.swapped && join_type == JoinType::Left { JoinType::Right } else { join_type };
+    let ((mut outer, okeys), (mut inner, ikeys)) = if swapped { ((right, rkeys), (left, lkeys)) } else { ((left, lkeys), (right, rkeys)) };
+    let mut node = match way.method {
+        Method::Nested { kept } => {
+            let nother = quals.len();
+            let qual = crate::qual_order::filter(st, quals);
+            if kept {
+                inner = materialized(st, inner)?;
+            }
+            build_nested_loop(st, seen, outer, inner, qual, Vec::new(), 0, nother)?
         }
-        Method::Merge => {
-            let sorted = |input: Input, ordered: bool| {
-                let size = SortSize { rows: input.rows, width: input.width, kept: None, memory: st.ctx.options.work_mem };
-                if ordered { input } else { Input { cost: input.cost.sorted(size), ..input } }
-            };
-            (!merge_on, merged(sorted(l, left_sorted), sorted(r, right_sorted), keys.len(), pairs_found, filter))
-        }
-        Method::Hash => {
-            let (outer, inner) = if swapped { (r, l) } else { (l, r) };
-            (!hash_on, hashed(outer, inner, keys.len(), pairs_found, filter, 2.0 * st.ctx.options.work_mem))
-        }
-    };
-    let off = sides_off + u32::from(off);
-    // How many rows the join has, if the statistics of a look-up told.
-    let known_rows = pairs.map(|pairs| match j.join_type {
-        JoinType::Inner | JoinType::Full => pairs.max(1.0),
-        JoinType::Left => pairs.max(l.rows),
-        JoinType::Right => pairs.max(r.rows),
-        JoinType::Semi => pairs.min(l.rows).max(1.0),
-        JoinType::Anti => (l.rows - pairs).max(1.0),
-    });
-    let mut node = match best {
-        Some((o, c, swapped, lookup)) if cheaper((o, share.limited(c, pairs_found).0.total), (off, share.limited(cost, pairs_found).0.total)) => {
-            let Lookup { inner, params, rest } = lookup;
-            let outer = if swapped { right } else { left };
-            let jt = if j.join_type == JoinType::Right { JoinType::Left } else { j.join_type };
+        Method::Search { lookup: Lookup { mut inner, params, rest }, remembered } => {
+            if let Some(found) = remembered {
+                inner = memoized(st, inner, &params, false, found);
+            }
             let nother = rest.len();
             let qual = crate::qual_order::filter(st, rest);
-            let mut node = build_nested_loop(st, jt, outer, inner, qual, params, 0, nother)?;
-            (node.est.startup_cost, node.est.total_cost) = (c.startup, c.total);
-            finish_join(st, j, node, swapped)?
+            build_nested_loop(st, seen, outer, inner, qual, params, 0, nother)?
         }
-        _ => {
-            let mut node = match method {
-                Method::Nested => plan_nested_loop_no_keys(st, j, left, right, residual)?,
-                Method::Merge => plan_merge_join(st, j, left, right, &keys, residual)?,
-                Method::Hash => plan_hash_join(st, j, left, right, &keys, residual)?,
-            };
-            set_cost(&mut node, cost);
-            node
+        Method::Merge { sorted: [first, second], kept } => {
+            outer = first.unwrap_or(outer);
+            inner = second.unwrap_or(inner);
+            plan_merge_join(st, seen, (outer, okeys), (inner, ikeys), kept, residual)?
         }
+        Method::Hash => plan_hash_join(st, seen, (outer, okeys), (inner, ikeys), &keys, residual)?,
     };
-    if let Some(rows) = known_rows {
-        set_rows(&mut node, rows);
-    }
-    if let Some(width) = narrow::join_width(st, j)? {
-        set_width(&mut node, width);
-    }
-    Ok(node)
-}
-
-/// How two inputs are joined without looking the rows of one of them up.
-enum Method {
-    Nested,
-    Merge,
-    Hash,
-}
-
-/// The join below the projection that [`finish_join`] may have put on it, and that projection.
-fn set_cost(node: &mut PlanNode, cost: Cost) {
-    (node.est.startup_cost, node.est.total_cost) = (cost.startup, cost.total);
-    if let NodeKind::Project(p) = &mut node.kind {
-        set_cost(&mut p.input, cost);
-    }
-}
-
-fn set_rows(node: &mut PlanNode, rows: f64) {
+    (node.est.startup_cost, node.est.total_cost) = (way.cost.startup, way.cost.total);
     node.est.rows = rows;
-    if let NodeKind::Project(p) = &mut node.kind {
-        set_rows(&mut p.input, rows);
+    if let Some(width) = narrow::join_width(st, j)? {
+        node.est.width = width;
+    }
+    finish_join(st, j, node, swapped)
+}
+
+/// An input of a join.
+struct JoinSide<'a> {
+    plan: &'a LogicalPlan,
+    /// The cheapest way to read it.
+    node: &'a PlanNode,
+    /// Its side of the equalities.
+    keys: &'a [BoundExpr],
+}
+
+/// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
+#[allow(clippy::too_many_arguments)]
+fn join_ways(
+    st: &mut PlannerState,
+    join: JoinType,
+    outer: &JoinSide<'_>,
+    inner: &JoinSide<'_>,
+    quals: &[BoundExpr],
+    residual: &[BoundExpr],
+    swapped: bool,
+    offer: &mut dyn FnMut(JoinWay),
+) -> Result<()> {
+    let options = &st.ctx.options;
+    let (work_mem, hash_mem) = (options.work_mem, options.hash_mem);
+    let (keep, remember) = (options.enable_material, options.enable_memoize);
+    let off = [options.enable_nestloop, options.enable_mergejoin, options.enable_hashjoin, options.enable_sort].map(|on| u32::from(!on));
+    let [nested_off, merge_off, hash_off, sort_off] = off;
+    let sides = (outer.plan, inner.plan);
+    let (o, i) = (Input::of(outer.node), Input::of(inner.node));
+    let rows = (o.rows, i.rows);
+    let equalities: Vec<BoundExpr> = quals.iter().filter(|q| !residual.contains(q)).cloned().collect();
+    let unique = !is_semi(join) && is_unique_by(st, inner.plan, inner.keys);
+    let first_only = if unique || is_semi(join) {
+        // PostgreSQL takes the share of all pairs for that of the outer rows when the inner rows are only unique
+        // (`compute_semi_anti_join_factors`).
+        let semi = join_size::selectivity(st, quals, sides, rows, is_semi(join))?;
+        let all = join_size::selectivity(st, quals, sides, rows, false)?;
+        Some((semi, if semi > 0.0 { (all * i.rows / semi).max(1.0) } else { 1.0 }))
+    } else {
+        None
+    };
+    let on_keys = clamp_rows(o.rows * i.rows * join_size::selectivity(st, &equalities, sides, rows, false)?);
+    let pairs = Pairs { join, on_keys, first_only };
+    let filter = operators(st, residual);
+    let sides_off = disabled(st, outer.node) + disabled(st, inner.node);
+    let nkeys = outer.keys.len();
+
+    // Merge joins. A side comes sorted by itself, or with a sort on top of its cheapest plan.
+    if nkeys > 0 {
+        let presorted = [sorted_input(st, outer)?, sorted_input(st, inner)?];
+        let spans = join_size::merge_spans(st, join, (&outer.keys[0], &inner.keys[0]), sides, rows)?;
+        let ways = |side: usize, cheapest: Input, node: &PlanNode| {
+            let mut ways = vec![(cheapest.sorted(work_mem), true, disabled(st, node) + sort_off)];
+            if let Some(node) = &presorted[side] {
+                ways.push((Input { rows: cheapest.rows, ..Input::of(node) }, false, disabled(st, node)));
+            }
+            ways
+        };
+        let (outers, inners) = (ways(0, o, outer.node), ways(1, i, inner.node));
+        // PostgreSQL sorts the outer rows only to go with the cheapest inner plan (`sort_inner_and_outer`).
+        let cheapest_sorted = ordering_matches(&inner.node.ordering, inner.keys);
+        for (left, sorts_left, left_off) in &outers {
+            for (right, sorts_right, right_off) in &inners {
+                if *sorts_left && !*sorts_right && !cheapest_sorted {
+                    continue;
+                }
+                let how = InnerRows {
+                    sorted: *sorts_right,
+                    goes_back: *sorts_right || presorted[1].as_ref().is_some_and(goes_back),
+                    once: first_only.is_some() && residual.is_empty(),
+                    may_keep: keep,
+                };
+                let merge = merged(*left, *right, spans, pairs, nkeys, filter, how, work_mem);
+                let sorted = [(sorts_left, 0), (sorts_right, 1)].map(|(sorts, side)| if *sorts { None } else { presorted[side].clone() });
+                let method = Method::Merge { sorted, kept: merge.kept };
+                offer(JoinWay { swapped, method, cost: merge.cost, disabled: left_off + right_off + merge_off });
+            }
+        }
+    }
+
+    // Nested loops.
+    if !matches!(join, JoinType::Right | JoinType::Full) {
+        let all = operators(st, quals);
+        let mut nest = |inner: Input, kept: bool| {
+            let cost = nested(o, inner, pairs, all, false);
+            offer(JoinWay { swapped, method: Method::Nested { kept }, cost, disabled: sides_off + nested_off });
+        };
+        nest(i, false);
+        if keep && !keeps_rows(inner.node) {
+            nest(i.kept(work_mem), true);
+        }
+        if let Some(lookup) = look_up(st, inner.plan, inner.node, quals, o.rows)? {
+            let found = Input::of(&lookup.inner);
+            let rest = operators(st, &lookup.rest);
+            let searched = lookup.rest.is_empty() && !has_filter(&lookup.inner);
+            let off = disabled(st, outer.node) + disabled(st, &lookup.inner) + nested_off;
+            let mut best = (nested(o, found, pairs, rest, searched), None);
+            // A search that ends with the first row leaves its entry incomplete.
+            if remember && o.rows >= 2.0 && (first_only.is_none() || unique) && !reads_volatile(&lookup.inner) {
+                let (distinct, guess) = join_size::groups(st, outer.plan, &lookup.params, o.rows)?;
+                let distinct = if guess { o.rows } else { distinct };
+                let cache = remembered(found, o.rows, distinct, hash_mem);
+                // A cache does not count as a search (`has_indexed_join_quals`).
+                let cost = nested(o, cache.input, pairs, rest, false);
+                if cost.total < best.0.total {
+                    best = (cost, Some(cache));
+                }
+            }
+            offer(JoinWay { swapped, method: Method::Search { lookup, remembered: best.1 }, cost: best.0, disabled: off });
+        }
+    }
+
+    // Hash joins.
+    if nkeys > 0 || join == JoinType::Full {
+        let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
+        let mut bucket = 1.0f64;
+        for key in inner.keys {
+            bucket = bucket.min(join_size::bucket_share(st, inner.plan, key, i.rows, buckets * batches)?);
+        }
+        let cost = hashed(o, i, pairs, nkeys, bucket, filter, hash_mem);
+        offer(JoinWay { swapped, method: Method::Hash, cost, disabled: sides_off + hash_off });
+    }
+    Ok(())
+}
+
+/// The plan of a table that returns its rows in the order of the join keys without a sort, if there is one. The cheapest
+/// plan of anything may do so, too.
+fn sorted_input(st: &mut PlannerState, side: &JoinSide<'_>) -> Result<Option<PlanNode>> {
+    if ordering_matches(&side.node.ordering, side.keys) {
+        return Ok(Some(side.node.clone()));
+    }
+    let LogicalNode::Scan(scan) = &side.plan.node else { return Ok(None) };
+    let ScanSource::Table { is_virtual: false, table } = &scan.source else { return Ok(None) };
+    if scan.with_rowid || st.ctx.env.snapshot().indexes_of(table.oid).is_empty() {
+        return Ok(None);
+    }
+    let saved = st.wanted.take();
+    let keys: Vec<SortKeySpec> = side.keys.iter().map(|k| sort_spec(k.clone())).collect();
+    // The first row comes soonest from an index in this order.
+    st.wanted = Some(Wanted { keys, then: Then::Read(Share { fraction: 1.0, ..Share::default() }), loops: None });
+    let node = planner::plan_logical(st, side.plan);
+    st.wanted = saved;
+    Ok(Some(node?).filter(|n| ordering_matches(&n.ordering, side.keys)))
+}
+
+/// Whether the node can go back to a row it returned before (`ExecSupportsMarkRestore`).
+fn goes_back(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Project(n) => goes_back(&n.input),
+        NodeKind::IndexScan(_) | NodeKind::Sort(_) | NodeKind::Materialize(_) => true,
+        _ => false,
     }
 }
 
-fn set_width(node: &mut PlanNode, width: u32) {
-    node.est.width = width;
-    if let NodeKind::Project(p) = &mut node.kind {
-        set_width(&mut p.input, width);
+/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`).
+fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+    let LogicalNode::Scan(scan) = &side.node else { return false };
+    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
+    if st.is_inherit_scan(side.level, scan.rt_index) {
+        return false;
     }
+    let equated = |attnum: i16| keys.iter().any(|k| matches!(&k.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum));
+    st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
+        i.unique && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(equated))
+    })
+}
+
+fn has_filter(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::SeqScan(n) => n.filter.is_some(),
+        NodeKind::IndexScan(n) => n.filter.is_some(),
+        NodeKind::BitmapHeapScan(n) => n.filter.is_some(),
+        _ => true,
+    }
+}
+
+/// Whether reading the node twice may give other rows.
+fn reads_volatile(node: &PlanNode) -> bool {
+    let mut exprs = Vec::new();
+    crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+    exprs.into_iter().any(is_volatile) || node.children().into_iter().any(reads_volatile)
+}
+
+/// `inner`, the inner side of a nested loop with the parameters `params`, with a cache in front of it.
+fn memoized(st: &PlannerState, inner: PlanNode, params: &[BoundExpr], binary: bool, found: Remembered) -> PlanNode {
+    let key = |(i, p): (usize, &BoundExpr)| {
+        BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: i as u32 }), p.ty).collated(p.collation)
+    };
+    let keys = params.iter().enumerate().map(key).collect();
+    let (out, vars, ordering, est, level) = (inner.out.clone(), inner.vars.clone(), inner.ordering.clone(), inner.est, inner.level);
+    let mut node = st.new_node(NodeKind::Memoize(Box::new(MemoizeNode { input: inner, keys, binary })), out);
+    node.vars = vars;
+    node.ordering = ordering;
+    let Cost { startup: startup_cost, total: total_cost } = found.input.cost;
+    node.est = Estimate { startup_cost, total_cost, ..est };
+    node.level = level;
+    node
 }
 
 /// Operators evaluated to test `quals`.
@@ -515,7 +679,8 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
         return Ok(child);
     }
     let specs: Vec<SortKeySpec> = keys.iter().map(|e| sort_spec(e.clone())).collect();
-    let est = cost::cost_node("sort", child.est.rows, child.est.width, &[child.est])?;
+    let cost = Input::of(&child).sorted(st.ctx.options.work_mem).cost;
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
     let out = child.out.clone();
     let vars = child.vars.clone();
     let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: specs.clone(), limit: None })), out);
@@ -526,11 +691,9 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
 }
 
 /// Wrap the inner side of a nested loop in `Materialize` (rescans read the buffer).
-fn maybe_materialize(st: &PlannerState, inner: PlanNode) -> Result<PlanNode> {
-    if !st.ctx.options.enable_material {
-        return Ok(inner);
-    }
-    let est = cost::cost_node("materialize", inner.est.rows, inner.est.width, &[inner.est])?;
+fn materialized(st: &PlannerState, inner: PlanNode) -> Result<PlanNode> {
+    let cost = Input::of(&inner).kept(st.ctx.options.work_mem).cost;
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..inner.est };
     let out = inner.out.clone();
     let vars = inner.vars.clone();
     let ordering = inner.ordering.clone();
@@ -584,20 +747,6 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
     Ok(p)
 }
 
-fn plan_nested_loop_no_keys(st: &mut PlannerState, j: &LogicalJoin, left: PlanNode, right: PlanNode, residual: Vec<BoundExpr>) -> Result<PlanNode> {
-    let nother = residual.len();
-    let qual = crate::qual_order::filter(st, residual);
-    let swapped = j.join_type == JoinType::Right;
-    let (outer, inner, jt) = if swapped {
-        (right, left, JoinType::Left)
-    } else {
-        (left, right, j.join_type)
-    };
-    let inner = maybe_materialize(st, inner)?;
-    let node = build_nested_loop(st, jt, outer, inner, qual, Vec::new(), 0, nother)?;
-    finish_join(st, j, node, swapped)
-}
-
 /// Build a NestedLoop node over physical inputs (layout and estimate filled in).
 #[allow(clippy::too_many_arguments)]
 fn build_nested_loop(
@@ -623,42 +772,30 @@ fn build_nested_loop(
 
 fn plan_merge_join(
     st: &mut PlannerState,
-    j: &LogicalJoin,
-    left: PlanNode,
-    right: PlanNode,
-    keys: &[EquiKey],
+    join_type: JoinType,
+    (left, lkeys): (PlanNode, Vec<BoundExpr>),
+    (right, rkeys): (PlanNode, Vec<BoundExpr>),
+    kept: bool,
     residual: Vec<BoundExpr>,
 ) -> Result<PlanNode> {
-    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
-    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
     let left = ensure_sorted(st, left, &lkeys)?;
-    let right = ensure_sorted(st, right, &rkeys)?;
+    let mut right = ensure_sorted(st, right, &rkeys)?;
+    if kept {
+        right = materialized(st, right)?;
+    }
     let nother = residual.len();
     let qual = crate::qual_order::filter(st, residual);
-    let left_keys: Vec<MergeKey> = lkeys
-        .iter()
-        .map(|e| MergeKey { expr: e.clone(), descending: false, nulls_first: false })
-        .collect();
-    let right_keys: Vec<MergeKey> = rkeys
-        .iter()
-        .map(|e| MergeKey { expr: e.clone(), descending: false, nulls_first: false })
-        .collect();
-    let est = join_estimate("mergejoin", &left, &right, j.join_type, keys.len(), nother)?;
-    let semi = is_semi(j.join_type);
-    let (vars, out) = join_layout(&left, &right, semi);
-    let ordering: Vec<SortKeySpec> = if matches!(j.join_type, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti) {
-        lkeys.iter().map(|e| sort_spec(e.clone())).collect()
-    } else {
+    let merge_key = |e: &BoundExpr| MergeKey { expr: e.clone(), descending: false, nulls_first: false };
+    let left_keys: Vec<MergeKey> = lkeys.iter().map(merge_key).collect();
+    let right_keys: Vec<MergeKey> = rkeys.iter().map(merge_key).collect();
+    let est = join_estimate("mergejoin", &left, &right, join_type, lkeys.len(), nother)?;
+    let (vars, out) = join_layout(&left, &right, is_semi(join_type));
+    let ordering: Vec<SortKeySpec> = if matches!(join_type, JoinType::Right | JoinType::Full) {
         Vec::new()
+    } else {
+        lkeys.iter().map(|e| sort_spec(e.clone())).collect()
     };
-    let kind = NodeKind::MergeJoin(Box::new(MergeJoinNode {
-        join_type: j.join_type,
-        left,
-        right,
-        left_keys,
-        right_keys,
-        qual,
-    }));
+    let kind = NodeKind::MergeJoin(Box::new(MergeJoinNode { join_type, left, right, left_keys, right_keys, qual }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.ordering = ordering;
@@ -666,54 +803,26 @@ fn plan_merge_join(
     Ok(node)
 }
 
-/// Whether a hash join builds on the left input. It builds on the right one, except: RIGHT is rewritten to LEFT with the
-/// inputs swapped (the preserved side probes), and INNER/FULL build on the smaller input.
-fn hash_swaps(jt: JoinType, left: &PlanNode, right: &PlanNode) -> bool {
-    match jt {
-        JoinType::Right => true,
-        JoinType::Inner | JoinType::Full => left.est.rows < right.est.rows,
-        _ => false,
-    }
-}
-
 fn plan_hash_join(
     st: &mut PlannerState,
-    j: &LogicalJoin,
-    left: PlanNode,
-    right: PlanNode,
+    join_type: JoinType,
+    (outer, outer_keys): (PlanNode, Vec<BoundExpr>),
+    (inner, inner_keys): (PlanNode, Vec<BoundExpr>),
     keys: &[EquiKey],
     residual: Vec<BoundExpr>,
 ) -> Result<PlanNode> {
-    let jt = j.join_type;
-    let swap = hash_swaps(jt, &left, &right);
-    let probe_jt = if jt == JoinType::Right { JoinType::Left } else { jt };
-    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
-    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
     let eq_ops: Vec<OpRef> = keys.iter().map(|k| k.op.clone()).collect();
     let nother = residual.len();
     let qual = crate::qual_order::filter(st, residual);
-    let (outer, inner, outer_keys, inner_keys) = if swap {
-        (right, left, rkeys, lkeys)
-    } else {
-        (left, right, lkeys, rkeys)
-    };
-    let est = join_estimate("hashjoin", &outer, &inner, probe_jt, keys.len(), nother)?;
-    let (vars, out) = join_layout(&outer, &inner, is_semi(probe_jt));
-    let ordering = outer.ordering.clone();
-    let kind = NodeKind::HashJoin(Box::new(HashJoinNode {
-        join_type: probe_jt,
-        outer,
-        inner,
-        outer_keys,
-        inner_keys,
-        eq_ops,
-        qual,
-    }));
+    let est = join_estimate("hashjoin", &outer, &inner, join_type, keys.len(), nother)?;
+    let (vars, out) = join_layout(&outer, &inner, is_semi(join_type));
+    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, outer, inner, outer_keys, inner_keys, eq_ops, qual }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
-    node.ordering = ordering;
+    // PostgreSQL gives the rows of a hash join no order: with several batches they have none.
+    node.ordering = Vec::new();
     node.est = est;
-    finish_join(st, j, node, swap)
+    Ok(node)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -806,6 +915,16 @@ fn mark_column(x: BoundExpr) -> BoundExpr {
     }
 }
 
+/// Whether PostgreSQL can hash the values of `exprs`, which a cache needs.
+fn hashable(st: &PlannerState, exprs: &[BoundExpr]) -> Result<bool> {
+    for e in exprs {
+        if e.ty.oid == oids::RECORD || !has_equality_key(st.ctx.env, e.ty)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// LATERAL join: nested loop whose inner side is parameterized by the outer columns it references.
 fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExpr>) -> Result<PlanNode> {
     if matches!(j.join_type, JoinType::Right | JoinType::Full) {
@@ -824,8 +943,37 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
         .collect();
     let nother = quals.len();
     let qual = crate::qual_order::filter(st, quals);
-    let inner = if param_exprs.is_empty() { maybe_materialize(st, right)? } else { right };
-    let node = build_nested_loop(st, j.join_type, left, inner, qual, param_exprs, 0, nother)?;
+    let (outer, inner) = (Input::of(&left), Input::of(&right));
+    let rows = join_size::join_rows(st, j.join_type, &j.quals, (&j.left, &j.right), (outer.rows, inner.rows))?;
+    let first_only = is_semi(j.join_type).then_some((1.0, 1.0));
+    let pairs = Pairs { join: j.join_type, on_keys: rows, first_only };
+    let filter = operators(st, &j.quals);
+    let cost_with = |inner: Input| nested(outer, inner, pairs, filter, false);
+    let mut cost = cost_with(inner);
+    let options = &st.ctx.options;
+    let mut right = right;
+    if param_exprs.is_empty() {
+        let kept = cost_with(inner.kept(options.work_mem));
+        if options.enable_material && !keeps_rows(&right) && kept.total < cost.total {
+            cost = kept;
+            right = materialized(st, right)?;
+        }
+    } else if options.enable_memoize && outer.rows >= 2.0 && first_only.is_none() && !reads_volatile(&right) && hashable(st, &param_exprs)? {
+        let (distinct, guess) = join_size::groups(st, &j.left, &param_exprs, outer.rows)?;
+        let distinct = if guess { outer.rows } else { distinct };
+        let cache = remembered(inner, outer.rows, distinct, options.hash_mem);
+        let with_cache = cost_with(cache.input);
+        if with_cache.total < cost.total {
+            cost = with_cache;
+            // What the sub-query does with the values is not known, so equal ones are not good enough.
+            right = memoized(st, right, &param_exprs, true, cache);
+        }
+    }
+    let mut node = build_nested_loop(st, j.join_type, left, right, qual, param_exprs, 0, nother)?;
+    (node.est.startup_cost, node.est.total_cost, node.est.rows) = (cost.startup, cost.total, rows);
+    if let Some(width) = narrow::join_width(st, j)? {
+        node.est.width = width;
+    }
     Ok(node)
 }
 
@@ -1046,6 +1194,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_opt(&mut n.offset, f)?;
             map_sort_keys(&mut n.ties_keys, f)?;
         }
+        NodeKind::Memoize(n) => map_list(&mut n.keys, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)

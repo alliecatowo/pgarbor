@@ -460,6 +460,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             }
             visit_vec(&mut n.returning, f)?;
         }
+        NodeKind::Memoize(n) => visit_vec(&mut n.keys, f)?,
         // Nodes whose only children are plan nodes (no expressions of their own).
         NodeKind::Distinct(_) | NodeKind::SetOp(_) | NodeKind::Append(_) | NodeKind::Materialize(_) | NodeKind::LockRows(_) => {}
     }
