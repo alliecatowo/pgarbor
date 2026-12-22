@@ -1089,7 +1089,19 @@ impl<'a> CatalogTxn<'a> {
         if kind.has_rowtype() {
             let rowtype = self.snapshot()?.relation(rel).map(|r| r.rowtype).unwrap_or(0);
             if rowtype != 0 {
-                let tchange = NameChange::Type { oid: rowtype, old: old_name, new: new_name.to_string() };
+                let snap = self.snapshot()?;
+                let schema = snap
+                    .relation(rel)
+                    .and_then(|r| snap.namespace(r.namespace))
+                    .map(|n| n.name.clone())
+                    .ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
+                let tchange = NameChange::Type {
+                    oid: rowtype,
+                    old_schema: schema.clone(),
+                    old: old_name,
+                    new_schema: schema,
+                    new: new_name.to_string(),
+                };
                 self.rewrite_dependents(&[ObjectAddress::type_(rowtype)], &tchange, rewriter)?;
             }
         }

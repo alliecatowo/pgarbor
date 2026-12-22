@@ -370,6 +370,14 @@ impl<'a> CatalogTxn<'a> {
 
     /// Re-deparse every stored expression that depends on `target` (module docs: `NameChange`).
     /// Call AFTER the rename/move was written so `env` shows the new names.
+    fn rowtype_schema_name(&mut self, rel: Oid) -> Result<String> {
+        let schema = match self.data.relations.get(&rel) {
+            Some(r) => r.namespace,
+            None => return Err(errors::cache_lookup_failed("relation", rel)),
+        };
+        self.schema_name(schema)
+    }
+
     fn rewrite_dependent_exprs(
         &mut self,
         target: ObjectAddress,
@@ -970,7 +978,14 @@ impl<'a> CatalogTxn<'a> {
                     None => return Err(errors::cache_lookup_failed("relation", rel)),
                 };
                 self.rename_relation(rel, new_name, rewriter)?;
-                let change = NameChange::Type { oid: rowtype, old: old_name, new: new_name.to_string() };
+                let schema = self.rowtype_schema_name(rel)?;
+                let change = NameChange::Type {
+                    oid: rowtype,
+                    old_schema: schema.clone(),
+                    old: old_name,
+                    new_schema: schema,
+                    new: new_name.to_string(),
+                };
                 self.rewrite_dependent_exprs(ObjectAddress::type_(rowtype), &change, rewriter)
             }
             Alterable::Obj(t) => {
@@ -1003,7 +1018,14 @@ impl<'a> CatalogTxn<'a> {
                         Ok(())
                     })?;
                 }
-                let change = NameChange::Type { oid: ty, old: t.name.clone(), new: new_name.to_string() };
+                let schema = self.schema_name(ns)?;
+                let change = NameChange::Type {
+                    oid: ty,
+                    old_schema: schema.clone(),
+                    old: t.name.clone(),
+                    new_schema: schema,
+                    new: new_name.to_string(),
+                };
                 self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)?;
                 self.rewrite_statement_texts(&before, &t.name, rewriter)
             }
@@ -1023,7 +1045,13 @@ impl<'a> CatalogTxn<'a> {
                 };
                 self.set_relation_schema(rel, new_schema, rewriter)?;
                 if old_ns != new_schema {
-                    let change = NameChange::Type { oid: rowtype, old: name.clone(), new: name };
+                    let change = NameChange::Type {
+                        oid: rowtype,
+                        old_schema: self.schema_name(old_ns)?,
+                        old: name.clone(),
+                        new_schema: self.schema_name(new_schema)?,
+                        new: name,
+                    };
                     self.rewrite_dependent_exprs(ObjectAddress::type_(rowtype), &change, rewriter)?;
                 }
                 Ok(())
@@ -1065,7 +1093,13 @@ impl<'a> CatalogTxn<'a> {
                         Ok(())
                     })?;
                 }
-                let change = NameChange::Type { oid: ty, old: t.name.clone(), new: t.name.clone() };
+                let change = NameChange::Type {
+                    oid: ty,
+                    old_schema: self.schema_name(t.namespace)?,
+                    old: t.name.clone(),
+                    new_schema: ns_name,
+                    new: t.name.clone(),
+                };
                 self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)?;
                 self.rewrite_statement_texts(&before, &t.name, rewriter)
             }

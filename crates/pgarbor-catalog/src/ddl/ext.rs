@@ -102,7 +102,7 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    fn schema_name(&mut self, ns: Oid) -> Result<String> {
+    pub(super) fn schema_name(&mut self, ns: Oid) -> Result<String> {
         let snap = self.snapshot()?;
         Ok(snap.namespace(ns).map(|n| n.name.clone()).unwrap_or_else(|| ns.to_string()))
     }
