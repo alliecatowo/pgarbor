@@ -13,7 +13,7 @@
 //!   the target's scope and compared with the stored key expressions. A COLLATE element is 0A000 SQL-27.
 //!   `WHERE index_predicate` (not representable in sqlparser 0.63's `ConflictTarget::Columns`) reaches
 //!   this module as a trailing [`CONFLICT_WHERE_MARKER`] identifier; a partial index qualifies only when
-//!   its bound predicate equals the written one (PG uses implication). `ConflictTarget::OnConstraint(name)` ->
+//!   the written predicate implies its predicate. `ConflictTarget::OnConstraint(name)` ->
 //!   the named unique/PK constraint's backing index (42704 `constraint "x" for table "t" does not
 //!   exist`, oracle; a CHECK constraint name: 42809 `constraint in ON CONFLICT clause has no associated
 //!   index`). No target: only legal with `DO NOTHING`

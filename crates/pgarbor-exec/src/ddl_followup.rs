@@ -42,6 +42,7 @@ use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
+use crate::analyze::sizes::{self, BuiltIndex, Origin};
 use crate::constraints;
 use crate::context::{ExecContext, SessionEnv};
 use crate::ctas;
@@ -106,7 +107,15 @@ pub(crate) fn run_followups_by_table(
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
                 crate::event_trigger::table_rewrite(&mut *cx)?;
-                rewrite_table(&mut *cx, *table, &rw)?;
+                let built = rewrite_table(&mut *cx, *table, &rw)?;
+                sizes::record_rewrite(&mut *cx, *table, &built)?;
+            }
+            FollowUp::BuildIndex { index, table } => {
+                let built = with_executor(&mut *cx, |ex| build_one(ex, *table, *index))?;
+                // A rewrite gives the indexes this statement adds new storage as well.
+                let rewrite = |f: &FollowUp| matches!(f, FollowUp::RewriteTable { table: t } if t == table);
+                let origin = if follow_ups.iter().any(rewrite) { Origin::Rebuilt } else { Origin::Created };
+                sizes::record_builds(&mut *cx, *table, &[built], origin)?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,
         }
@@ -115,7 +124,7 @@ pub(crate) fn run_followups_by_table(
 }
 
 /// Rewrite all rows of `table` (module docs, "rewrite_table") and rebuild its indexes.
-pub fn rewrite_table(cx: &mut ExecContext, table: Oid, rewrites: &[ColumnRewrite]) -> Result<()> {
+fn rewrite_table(cx: &mut ExecContext, table: Oid, rewrites: &[ColumnRewrite]) -> Result<Vec<BuiltIndex>> {
     with_executor(cx, |ex| rewrite_table_in(ex, table, rewrites))
 }
 
@@ -126,16 +135,17 @@ fn with_executor<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Executor) -> Resul
     f(&mut ex)
 }
 
-/// Execute one follow-up that needs only the executor (not `PopulateMatView` / `RewriteTable`).
+fn build_one(ex: &mut Executor, table: Oid, index: Oid) -> Result<BuiltIndex> {
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    let idx = td
+        .index(index)
+        .ok_or_else(|| PgError::internal(format!("index {index} of relation {table} is not a maintained index")))?;
+    index_maint::build_index(ex, &td, idx)
+}
+
+/// Execute one follow-up that needs only the executor and records nothing in the catalog.
 fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
     match fu {
-        FollowUp::BuildIndex { index, table } => {
-            let td = tabledesc::build_table_desc(ex.se(), *table)?;
-            let idx = td.index(*index).ok_or_else(|| {
-                PgError::internal(format!("index {index} of relation {table} is not a maintained index"))
-            })?;
-            index_maint::build_index(ex, &td, idx)?;
-        }
         FollowUp::ValidateNotNull { table, attnum } => {
             let td = tabledesc::build_table_desc(ex.se(), *table)?;
             let col = td.col(*attnum).ok_or_else(|| {
@@ -210,7 +220,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
         }
-        FollowUp::PopulateMatView { .. } | FollowUp::RewriteTable { .. } => {
+        FollowUp::PopulateMatView { .. } | FollowUp::RewriteTable { .. } | FollowUp::BuildIndex { .. } => {
             return Err(PgError::internal("follow-up must run outside an executor"));
         }
     }
@@ -225,7 +235,7 @@ enum RewriteStep {
     Generated { attnum: i16, expr: BoundExpr },
 }
 
-fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -> Result<()> {
+fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -> Result<Vec<BuiltIndex>> {
     // Bind every default / generation expression of the NEW catalog once.
     let mut steps: Vec<RewriteStep> = Vec::with_capacity(rewrites.len());
     let mut old_missings: Vec<(i16, Datum)> = Vec::new();
@@ -303,10 +313,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     for idx in &td.indexes {
         rowstore::delete_relation_data(ex, idx.oid)?;
     }
-    for idx in &td.indexes {
-        index_maint::build_index(ex, &td, idx)?;
-    }
-    Ok(())
+    td.indexes.iter().map(|idx| index_maint::build_index(ex, &td, idx)).collect()
 }
 
 /// The change of one composite type's attribute list.

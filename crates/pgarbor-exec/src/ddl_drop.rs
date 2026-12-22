@@ -200,6 +200,8 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         check_fk_restrict(snap, &rels)?;
     }
 
+    // Before anything is written: this may take the catalog lock.
+    crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {
         crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }

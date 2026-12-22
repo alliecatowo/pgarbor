@@ -66,6 +66,7 @@ use crate::model::constraint::ConstraintKind;
 use crate::model::index::{Index, IndexMethod};
 use crate::model::relation::{RelKind, Relation};
 use crate::model::sequence::Sequence;
+use crate::model::stats::index_pages;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::{Datum, TypeEnv};
@@ -516,8 +517,9 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relhassubclass = partitioned && !snap.inheritance_children(idx.table).is_empty();
     c.relam = idx.method.am_oid();
     c.relfilenode = idx.oid;
-    c.relpages = 1;
-    c.reltuples = 0.0;
+    // An index created on an empty table has its first pages; a partitioned index has no storage.
+    c.relpages = if partitioned { 0 } else { index_pages(idx.method, 0, 0) };
+    c.reltuples = if idx.method == IndexMethod::Brin && !partitioned { 1.0 } else { 0.0 };
     if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;

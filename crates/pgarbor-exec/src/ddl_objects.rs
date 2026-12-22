@@ -366,6 +366,10 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         }
     }
     cx.txn.unpin_snapshot();
+    // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
+    if !concurrently {
+        crate::analyze::sizes::record_refresh(cx, view)?;
+    }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }
 
