@@ -471,7 +471,8 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
         }
         S::Reset(Some(name)) if name == "role" => {
-            set_setting(cx, name, "none", false)?;
+            let role = cx.se.guc.reset_value(name).unwrap_or_else(|| "none".into());
+            set_setting(cx, name, &role, false)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
         S::Reset(_)
