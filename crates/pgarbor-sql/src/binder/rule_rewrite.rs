@@ -161,8 +161,8 @@ fn is_dml(stmt: &BoundStatement) -> bool {
     target_of(stmt).is_some()
 }
 
-/// Reject a data-modifying statement that rules would rewrite where rewriting is not available.
-pub fn check_nested(b: &mut Binder, stmt: &BoundStatement, in_with: bool) -> Result<()> {
+/// Reject a data-modifying statement in WITH that rules would rewrite.
+pub fn check_nested(b: &mut Binder, stmt: &BoundStatement) -> Result<()> {
     let views = std::mem::take(&mut b.ruled_views);
     if let BoundStatement::Merge(m) = stmt {
         return reject_merge(b, m.target.oid);
@@ -175,9 +175,6 @@ pub fn check_nested(b: &mut Binder, stmt: &BoundStatement, in_with: bool) -> Res
     rules.retain(|r| r.instead || !r.actions.is_empty());
     if rules.is_empty() {
         return Ok(());
-    }
-    if !in_with {
-        return Err(unsupported("EXPLAIN of a statement that rules rewrite"));
     }
     Err(feature(if rules.iter().any(|r| r.instead && r.actions.is_empty() && r.qual.is_none()) {
         "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH"

@@ -124,8 +124,8 @@ fn prepared_statements_are_rewritten_by_rules() {
     execute(&mut s, "CREATE RULE i AS ON INSERT TO v DO INSTEAD INSERT INTO log VALUES (new.a)");
     execute(&mut s, "PREPARE pv(int) AS INSERT INTO v VALUES ($1)");
     execute(&mut s, "EXECUTE pv(9)");
-    let error = s.simple_query("EXPLAIN EXECUTE pv(9)").expect_err("no plan for a rewritten statement");
-    assert_eq!(error.sqlstate.code(), "0A000", "{error:?}");
+    let plan = format!("{:?}", rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE pv(9)"));
+    assert!(plan.contains("Insert on log"), "{plan}");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), rows(&mut s, "SELECT 0::bigint"));
     assert_eq!(
         rows(&mut s, "SELECT a FROM log ORDER BY a"),
@@ -468,4 +468,27 @@ fn update_to_default_through_a_view_uses_the_default_of_the_view() {
     assert_eq!(rows(&mut s, "UPDATE g1 SET (b, a) = (DEFAULT, 5) RETURNING a, b"), vec![vec![int(5), int(11)]]);
     let error = s.simple_query("UPDATE g1 SET c = DEFAULT").expect_err("generated column");
     assert_eq!(error.message, "column \"c\" can only be updated to DEFAULT");
+}
+
+#[test]
+fn explain_shows_every_query_the_rules_produce() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b int)");
+    execute(&mut s, "CREATE TABLE l (x int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a, b FROM t");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO v DO ALSO INSERT INTO l VALUES (old.a)");
+    execute(&mut s, "INSERT INTO v VALUES (1, 1), (2, 2)");
+    let plan = rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE v SET b = 3 WHERE a = 1");
+    let line = |value: &str| vec![Datum::Text(value.into())];
+    let at = |value: &str| plan.iter().position(|row| *row == line(value));
+    assert_eq!(at("Insert on l"), Some(0), "{plan:?}");
+    // A blank line separates the plans; the update runs after the action.
+    assert!(at("").is_some() && at("").map(|i| i + 1) == at("Update on t"), "{plan:?}");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM l"), rows(&mut s, "SELECT 0::bigint"));
+    rows(&mut s, "EXPLAIN (ANALYZE, COSTS OFF) UPDATE v SET b = 3 WHERE a = 1");
+    assert_eq!(rows(&mut s, "SELECT x FROM l"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT b FROM t WHERE a = 1"), vec![vec![Datum::Int4(3)]]);
+    execute(&mut s, "CREATE RULE n AS ON INSERT TO l DO INSTEAD NOTHING");
+    assert_eq!(rows(&mut s, "EXPLAIN INSERT INTO l VALUES (1)"), vec![line("Query rewrites to nothing")]);
 }
