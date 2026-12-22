@@ -150,3 +150,4 @@ mod schema_create_rights;
 mod object_rights;
 mod system_column_rights;
 mod function_rights;
+mod secured_table_reads;

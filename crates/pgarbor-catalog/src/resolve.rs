@@ -279,6 +279,24 @@ impl CatalogEnv {
         }
     }
 
+    /// `rel` has row-level security, for the roles it applies to.
+    pub fn has_row_security(rel: &crate::model::Relation) -> bool {
+        use crate::model::RelKind;
+        rel.oid >= pgarbor_common::FIRST_NORMAL_OID
+            && rel.row_security
+            && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable)
+    }
+
+    /// Whether the policies of `rel` apply to role `user`, whatever `row_security` says (PG `check_enable_rls`).
+    pub fn row_security_applies(&self, rel: &crate::model::Relation, user: Oid) -> Result<bool> {
+        let snap = self.snapshot();
+        if !Self::has_row_security(rel) || snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+            return Ok(false);
+        }
+        let owner = crate::acl::RoleGraph::build(snap, self.database())?.has_privs_of_role(user, rel.owner)?;
+        Ok(!owner || rel.force_row_security)
+    }
+
     /// Whether the current user holds `mode` on `rel` (PG `pg_class_aclcheck`).
     pub fn has_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<bool> {
         let cur = self.current_user();

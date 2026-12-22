@@ -845,26 +845,21 @@ fn pg_has_role(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 // row_security_active
 // ------------------------------------------------------------------------------------------------
 
-/// row_security_active(table): false for an existing relation (no policies in v1), NULL for an
-/// unknown OID, 42P01 for an unknown name.
+/// row_security_active(table): whether policies apply to the current user; false for an unknown OID, 42P01 for
+/// an unknown name.
 fn row_security(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
     let first = args
         .first()
         .ok_or_else(|| PgError::internal("row_security_active requires one argument"))?;
-    match obj_ref(first)? {
-        Ref::Name(s) => {
-            class_by_text(env, s)?;
-            Ok(Datum::Bool(false))
-        }
-        Ref::Id(o) => {
-            if env.snapshot().class(o).is_some() {
-                Ok(Datum::Bool(false))
-            } else {
-                Ok(Datum::Null)
-            }
-        }
-    }
+    let oid = match obj_ref(first)? {
+        Ref::Name(s) => class_by_text(env, s)?,
+        Ref::Id(o) => o,
+    };
+    Ok(Datum::Bool(match env.snapshot().relation(oid) {
+        Some(rel) => env.row_security_applies(rel, env.current_user())?,
+        None => false,
+    }))
 }
 
 #[cfg(test)]

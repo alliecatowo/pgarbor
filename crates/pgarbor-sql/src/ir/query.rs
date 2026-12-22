@@ -196,6 +196,20 @@ pub struct RangeEntry {
     pub access: AccessNeeded,
 }
 
+impl RangeEntry {
+    /// The table that a sub-select put in its place for row-level security stands for, under the same attribute
+    /// numbers; the entry itself otherwise. References to its columns bind as references to the table.
+    pub fn table(&self) -> &RangeEntry {
+        match &self.kind {
+            RangeKind::Subquery { query } if self.access.rls_wrapper => match &query.body {
+                QueryBody::Select(sel) => sel.range_table.first().unwrap_or(self),
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+}
+
 /// Built-in tablesample methods.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -530,7 +530,7 @@ fn column_implicit_collation(b: &Binder, e: &BoundExpr) -> Option<Oid> {
     }
     let scope = b.scope().ok()?;
     let entry = scope.range_table.get((cr.rt_index as usize).checked_sub(1)?)?;
-    let crate::ir::RangeKind::Relation { oid, .. } = &entry.kind else {
+    let crate::ir::RangeKind::Relation { oid, .. } = &entry.table().kind else {
         return None;
     };
     let col = b.env.snapshot().relation(*oid)?.columns.get((cr.attnum as usize) - 1)?;

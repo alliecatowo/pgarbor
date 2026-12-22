@@ -566,7 +566,7 @@ impl<'a> Checker<'a> {
         if self.fd_proven.contains(&rt) {
             return true;
         }
-        let oid = match self.entry(rt) {
+        let oid = match self.entry(rt).map(RangeEntry::table) {
             Ok(RangeEntry { kind: RangeKind::Relation { oid, .. }, .. }) => *oid,
             _ => return false,
         };
