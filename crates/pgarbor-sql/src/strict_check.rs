@@ -312,9 +312,14 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     if !expr_statement {
         return Ok(());
     }
+    // For each open `(`, whether it follows a word other than the statement's leading keyword, so it
+    // may start a type modifier or a call's argument list. A stack keeps the whole check linear.
+    let mut named = Vec::new();
     for (i, pair) in sig.windows(2).enumerate() {
-        if pair[0].token == Token::RParen && closes_named_call(&sig[..=i]) {
-            continue;
+        match pair[0].token {
+            Token::LParen => named.push(i > 1 && matches!(sig[i - 1].token, Token::Word(_))),
+            Token::RParen if named.pop() == Some(true) => continue,
+            _ => {}
         }
         // Empty brackets (`int4[] 'x'`) already fail at the `]`, which the parser reports.
         if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
@@ -330,25 +335,6 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether the `)` ending `sig` closes a parenthesis opened right after a word other than the
-/// statement's leading keyword, so it may be a type modifier or a call's argument list.
-fn closes_named_call(sig: &[&TokenWithSpan]) -> bool {
-    let mut depth = 0usize;
-    for (i, t) in sig.iter().enumerate().rev() {
-        match t.token {
-            Token::RParen => depth += 1,
-            Token::LParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i > 1 && matches!(sig[i - 1].token, Token::Word(_));
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Identifier start characters of PostgreSQL's scanner (`ident_start`).
@@ -541,12 +527,27 @@ fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::Tokenizer;
 
     /// PG error text and position for input that must be rejected.
     fn reject(sql: &str) -> (String, Option<u32>) {
         let e = parse(sql).expect_err(sql);
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message.clone(), e.position)
+    }
+
+    #[test]
+    fn string_after_a_parenthesis_depends_on_what_opened_it() {
+        for sql in ["SELECT ((1)) 'a'", "SELECT f((1) 'a')", "SELECT (f(1)) 'a'"] {
+            assert_eq!(reject(sql).0, "syntax error at or near \"'a'\"", "{sql}");
+        }
+        assert!(parse("SELECT varchar((3)) 'a'").is_ok());
+        // Linear in the nesting depth: no rescan of the prefix at every `)`.
+        let deep = format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000));
+        let src = crate::source::SourceMap::new(&deep);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &deep).tokenize_with_location().expect("tokens");
+        assert!(super::string_after_operand(&tokens, &src).is_ok());
     }
 
     #[test]
