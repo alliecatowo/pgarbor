@@ -38,6 +38,11 @@ fn schema_name(snap: &CatalogSnapshot, oid: Oid) -> Result<String> {
         .ok_or_else(|| PgError::corruption(format!("namespace {oid} referenced by a catalog object does not exist")))
 }
 
+/// The `tablespace` column: NULL for the default tablespace of the database.
+fn tablespace_name(snap: &CatalogSnapshot, tablespace: Oid) -> pgarbor_types::Datum {
+    snap.tablespace(tablespace).map_or(pgarbor_types::Datum::Null, |t| d::name(&t.name))
+}
+
 /// Every relation: the builtin system tables and views first, then the user relations.
 fn all_relations(snap: &CatalogSnapshot) -> Vec<&Relation> {
     let mut out: Vec<&Relation> = Vec::new();
@@ -82,8 +87,8 @@ impl VirtualRelation for PgTables {
             let schemaname = schema_name(snap, rel.namespace)?;
             let has_indexes = !snap.indexes_of(rel.oid).is_empty();
             let mut b = RowBuilder::new(schema);
-            // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))
+                .set("tablespace", tablespace_name(snap, rel.tablespace))
                 .set("tablename", d::name(&rel.name))
                 .set("tableowner", d::name(&owner_name(snap, rel.owner)))
                 .set("hasindexes", d::bool_(has_indexes))
@@ -149,8 +154,8 @@ impl VirtualRelation for PgMatviews {
             let populated = rel.view.as_ref().map_or(true, |v| v.populated);
             let definition = required_definition(deparse::viewdef(ctx.env, rel.oid, false)?, rel.oid)?;
             let mut b = RowBuilder::new(schema);
-            // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))
+                .set("tablespace", tablespace_name(snap, rel.tablespace))
                 .set("matviewname", d::name(&rel.name))
                 .set("matviewowner", d::name(&owner_name(snap, rel.owner)))
                 .set("hasindexes", d::bool_(has_indexes))
@@ -183,8 +188,8 @@ impl VirtualRelation for PgIndexes {
             let schemaname = schema_name(snap, index.namespace)?;
             let indexdef = required_definition(deparse::indexdef(ctx.env, index.oid, None, false)?, index.oid)?;
             let mut b = RowBuilder::new(schema);
-            // tablespace stays NULL (no tablespaces).
             b.set("schemaname", d::name(&schemaname))
+                .set("tablespace", tablespace_name(snap, index.tablespace))
                 .set("tablename", d::name(&table.name))
                 .set("indexname", d::name(&index.name))
                 .set("indexdef", d::text(&indexdef));

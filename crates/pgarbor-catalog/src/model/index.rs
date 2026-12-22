@@ -161,6 +161,9 @@ pub struct Index {
     /// The index of the partitioned table this one is a partition of (`pg_inherits`); 0 none.
     #[serde(default)]
     pub parent: Oid,
+    /// `reltablespace`; 0 = the default tablespace of the database.
+    #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
+    pub tablespace: Oid,
 }
 
 fn default_true() -> bool {

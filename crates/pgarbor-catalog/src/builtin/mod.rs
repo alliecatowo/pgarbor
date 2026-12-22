@@ -48,6 +48,8 @@ pub const PG_DATABASE_OWNER: Oid = 6171;
 pub const POSTGRES_DATABASE: Oid = 5;
 /// `pg_default` tablespace.
 pub const DEFAULT_TABLESPACE: Oid = 1663;
+/// `pg_global` tablespace.
+pub const GLOBAL_TABLESPACE: Oid = 1664;
 /// Languages.
 pub const LANG_INTERNAL: Oid = 12;
 pub const LANG_C: Oid = 13;
@@ -273,6 +275,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                 let array_type = pgarbor_types::registry::lookup_type(r.rowtype).map(|t| t.array).unwrap_or(0);
                 let kind = if r.kind == b'v' { RelKind::View } else { RelKind::Table };
                 Relation {
+    tablespace: if crate::vrel::pg_class::SHARED_CATALOGS.contains(&r.oid) { GLOBAL_TABLESPACE } else { 0 },
     had_subclass: false, had_index: false,
                     oid: r.oid,
                     name: r.name.to_string(),

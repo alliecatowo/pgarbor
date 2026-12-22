@@ -210,8 +210,10 @@ pub struct ConstraintSpec {
     pub not_valid: bool,
     /// PG 18 `NOT ENFORCED` is `enforced = false`.
     pub enforced: bool,
-    /// `USING INDEX TABLESPACE` etc. are ignored; `WITH (fillfactor=..)` for the backing index.
+    /// `WITH (fillfactor=..)` for the backing index.
     pub index_options: Vec<String>,
+    /// `USING INDEX TABLESPACE name`.
+    pub index_tablespace: Option<String>,
     /// For a CHECK that reads the whole row: the expression as written, bound again in each descendant of the
     /// table (oid, stored expression and referenced columns, or why it does not bind there).
     pub child_checks: Vec<ChildCheck>,
@@ -231,6 +233,7 @@ impl ConstraintSpec {
             not_valid: false,
             enforced: true,
             index_options: Vec::new(),
+            index_tablespace: None,
             child_checks: Vec::new(),
         }
     }
@@ -332,6 +335,8 @@ pub struct CreateTableExtra {
     pub of_type: Option<Oid>,
     /// `USING name` (or `default_table_access_method`) naming a user-defined table access method.
     pub access_method: Option<String>,
+    /// `TABLESPACE name`.
+    pub tablespace: Option<String>,
     /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
     /// table's own indexes and before its foreign keys.
     pub like_objects: Vec<LikeObject>,
@@ -460,6 +465,8 @@ pub struct IndexSpec {
     pub concurrently: bool,
     /// `ON ONLY table`: do not create the index on the partitions of a partitioned table.
     pub only: bool,
+    /// `TABLESPACE name`.
+    pub tablespace: Option<String>,
 }
 
 /// CREATE [OR REPLACE] [MATERIALIZED] VIEW.
@@ -477,6 +484,8 @@ pub struct ViewSpec {
     pub materialized: bool,
     /// Materialized views: `USING name`, a table access method.
     pub access_method: Option<String>,
+    /// Materialized views: `TABLESPACE name`.
+    pub tablespace: Option<String>,
     /// Materialized views: false for `WITH NO DATA`.
     pub populated: bool,
     /// `WITH (security_barrier=true)` etc.

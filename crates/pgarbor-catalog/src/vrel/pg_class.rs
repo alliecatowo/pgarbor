@@ -22,7 +22,7 @@
 //! | reloftype | `of_type`, else 0 |
 //! | relam | tables/matviews 2 (heap); indexes `IndexMethod::am_oid` (system indexes 403); views, composite types, sequences 0 |
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
-//! | reltablespace | 0 |
+//! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
@@ -438,6 +438,9 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     c.relhasrules = r.kind == b'v';
     // Only the shared catalogs themselves are flagged; their indexes are not detectable (false).
     c.relisshared = r.kind == b'r' && SHARED_CATALOGS.contains(&r.oid);
+    if c.relisshared {
+        c.reltablespace = builtin::GLOBAL_TABLESPACE;
+    }
     c.relreplident = if r.kind == b'r' { b'd' } else { b'n' };
     if r.kind == b'r' {
         c.relfrozenxid = FIRST_NORMAL_XID;
@@ -466,6 +469,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     }
     c.relfilenode = if rel.kind.has_storage() { rel.oid } else { 0 };
     c.relpersistence = rel.persistence.as_char();
+    c.reltablespace = rel.tablespace;
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && (rel.had_index || !snap.indexes_of(rel.oid).is_empty());
@@ -523,6 +527,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
+    c.reltablespace = idx.tablespace;
     c
 }
 
@@ -724,6 +729,7 @@ mod tests {
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation {
+            tablespace: 0,
             had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
@@ -789,6 +795,7 @@ mod tests {
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
         let index = Index {
+            tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),
             namespace: 2200,

@@ -1436,6 +1436,7 @@ mod tests {
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
         Relation {
+            tablespace: 0,
             had_subclass: false, had_index: false,
             oid,
             name: name.into(),

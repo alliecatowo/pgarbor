@@ -126,6 +126,7 @@ impl<'a> CatalogTxn<'a> {
         if spec.keys.len() + spec.include.len() > INDEX_MAX_KEYS {
             return Err(errors::too_many_index_columns());
         }
+        let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         let snap = env.snapshot();
@@ -145,7 +146,7 @@ impl<'a> CatalogTxn<'a> {
                 naming::choose_index_name(snap, rel.namespace, &rel.name, &cols, false, false, &[])?
             }
         };
-        let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
+        let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options, tablespace)?;
         self.record_created(ObjectAddress::relation(oid));
         if rel.kind == RelKind::PartitionedTable && spec.only {
             self.leave_index_unpropagated(oid)?;
@@ -264,12 +265,13 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let rel = relation_of(&env, spec.table)?;
         let name = spec.name.clone().ok_or_else(|| PgError::internal("create_index_internal requires an index name"))?;
+        let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         if env.snapshot().class_in_namespace(rel.namespace, &name).is_some() {
             return Err(errors::relation_already_exists(&name));
         }
-        self.write_index(&rel, spec, name, keys, n_key, constraint, primary, immediate, options)
+        self.write_index(&rel, spec, name, keys, n_key, constraint, primary, immediate, options, tablespace)
     }
 
     /// ALTER INDEX `index` RENAME TO `new_name` (module docs).
@@ -379,6 +381,11 @@ impl<'a> CatalogTxn<'a> {
         Ok(index_am::default_opclass(&env, type_oid, IndexMethod::Btree))
     }
 
+    /// `reltablespace` of a new index on `rel` that names the tablespace `written`, if any.
+    pub(crate) fn place_index(&mut self, rel: &Relation, written: Option<&str>) -> Result<Oid> {
+        self.place_relation(written, 0, rel.persistence, rel.kind == RelKind::PartitionedTable)
+    }
+
     /// Writes the `Index` object (`pg_class` relkind 'i' + `pg_index`) and returns its OID.
     #[allow(clippy::too_many_arguments)]
     fn write_index(
@@ -392,6 +399,7 @@ impl<'a> CatalogTxn<'a> {
         primary: bool,
         immediate: bool,
         options: Vec<String>,
+        tablespace: Oid,
     ) -> Result<Oid> {
         let env = self.env()?;
         for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
@@ -421,6 +429,7 @@ impl<'a> CatalogTxn<'a> {
             options,
             persistence: rel.persistence,
             parent: 0,
+            tablespace,
         };
         self.put(CatalogObject::Index(index))?;
         Ok(oid)
@@ -680,6 +689,7 @@ mod tests {
 
     fn index_spec(table: Oid, keys: Vec<IndexKeySpec>) -> IndexSpec {
         IndexSpec {
+            tablespace: None,
             table,
             name: None,
             unique: false,

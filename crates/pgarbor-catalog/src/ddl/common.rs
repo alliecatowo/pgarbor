@@ -458,6 +458,10 @@ impl<'a> CatalogTxn<'a> {
                 Some(d) => Ok(d.owner),
                 None => builtin_or_missing_owner(oid, "database"),
             },
+            ObjClass::Tablespace => match snap.tablespace(oid) {
+                Some(t) => Ok(t.owner),
+                None => Err(errors::cache_lookup_failed("tablespace", oid)),
+            },
             ObjClass::Trigger => match snap.trigger(oid) {
                 Some(t) => relation_owner(&snap, t.relation),
                 None => Err(errors::cache_lookup_failed("trigger", oid)),
@@ -546,6 +550,7 @@ impl<'a> CatalogTxn<'a> {
             },
             ObjClass::Role => ("role", name_or_oid(snap.role(oid).map(|r| r.name.as_str()), oid)),
             ObjClass::Database => ("database", name_or_oid(snap.database(oid).map(|d| d.name.as_str()), oid)),
+            ObjClass::Tablespace => ("tablespace", name_or_oid(snap.tablespace(oid).map(|t| t.name.as_str()), oid)),
             ObjClass::Operator
             | ObjClass::OpClass
             | ObjClass::OpFamily

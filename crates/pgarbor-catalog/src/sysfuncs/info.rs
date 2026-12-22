@@ -1114,8 +1114,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             name.map(|name| simple_ident(None, &name)).transpose()
         }
         ObjClass::Tablespace => {
-            let space = crate::builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid);
-            space.map(|t| simple_ident(None, t.name)).transpose()
+            snap.tablespace(addr.oid).map(|t| simple_ident(None, &t.name)).transpose()
         }
         ObjClass::OpFamily => opfamily_ident(env, addr.oid),
         ObjClass::OpClass => {

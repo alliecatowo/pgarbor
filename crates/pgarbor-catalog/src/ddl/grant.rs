@@ -133,6 +133,7 @@ enum Found {
     Function(Function),
     BuiltinRoutine(&'static BuiltinProc),
     Database(Database),
+    Tablespace(Tablespace),
     Language(Language),
     ForeignDataWrapper(ForeignDataWrapper),
     ForeignServer(ForeignServer),
@@ -319,8 +320,10 @@ impl<'a> CatalogTxn<'a> {
                 Some(ExtObject::ForeignServer(s)) => Ok(Found::ForeignServer(s)),
                 _ => Err(errors::cache_lookup_failed("foreign server", oid)),
             },
-            // Tablespace ACLs need storage that the v1 catalog data does not have yet.
-            ObjClass::Tablespace => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on tablespace objects")),
+            ObjClass::Tablespace => match snap.tablespace(oid) {
+                Some(t) => Ok(Found::Tablespace(t.clone())),
+                None => Err(errors::cache_lookup_failed("tablespace", oid)),
+            },
             // Not GRANT targets (PG `ExecGrantStmt_oids` / `objectNamesToOids` reject them by grammar).
             other => Err(PgError::internal(format!("unrecognized GrantStmt.objtype for {other:?}"))),
         }
@@ -484,6 +487,15 @@ impl<'a> CatalogTxn<'a> {
                     revoke,
                 )?;
                 self.update_database(d.oid, |x| {
+                    x.acl = acl;
+                    Ok(())
+                })
+            }
+            Found::Tablespace(t) => {
+                let kind = AclObject::Tablespace;
+                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
+                let acl = self.grant_plain(snap, kind, &t.name, t.owner, t.acl.as_ref(), bits, spec, revoke)?;
+                self.update_tablespace(t.oid, |x| {
                     x.acl = acl;
                     Ok(())
                 })

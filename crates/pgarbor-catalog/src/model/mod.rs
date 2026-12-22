@@ -40,7 +40,7 @@ pub use ext::{
 pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
 pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 pub use index::{Index, IndexKey, IndexMethod};
-pub use namespace::{Database, Namespace, Role, RoleMembership};
+pub use namespace::{Database, Namespace, Role, RoleMembership, Tablespace};
 pub use object::{CatalogObject, ObjKind, ParameterAcl, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
 pub use relation::{ForeignTable,
     Column, ColumnDefault, GeneratedKind, Identity, IdentityKind, PartitionKey, Persistence, Policy, RelKind, Relation,
