@@ -122,7 +122,8 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
     let levels = super::rule_rewrite::bind_levels(&mut b, bind)?;
-    let statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    let mut statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    super::collation::assign_statement(&b, &mut statement)?;
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views })
 }

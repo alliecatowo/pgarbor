@@ -3,7 +3,7 @@
 //! PG18 reference: `utils/adt/varlena.c`, `varchar.c`, `name.c`, `char.c`, `oracle_compat.c`,
 //! `formatting.c` (lower/upper/initcap), `ascii.c`.
 //! Owned procs (ImplModule::Text; `grep 'module: ImplModule::Text' src/catalog_data/procs.rs`), by prosrc:
-//! - comparison (codepoint/bytewise order for every collation in v1): `texteq textne text_lt text_le
+//! - comparison (in the text order of `ctx.env`): `texteq textne text_lt text_le
 //!   text_gt text_ge bttextcmp text_larger text_smaller text_pattern_* bttext_pattern_cmp`,
 //!   name: `nameeq namene namelt namele namegt namege btnamecmp` and cross-type `nameeqtext namelttext ...
 //!   texteqname textltname ... btnametextcmp bttextnamecmp`; bpchar: `bpchareq bpcharne bpcharlt ...
@@ -52,6 +52,7 @@ use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
 use crate::oids;
+use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
 use crate::text::io::{bpchar_trimmed, truncate_name};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -300,21 +301,36 @@ fn str_cmp(x: &[u8], y: &[u8]) -> i32 {
     }
 }
 
-/// Compare the first two text arguments. `bpchar` drops trailing spaces first (`bcTruelen`).
-fn cmp_args(a: &[Datum], bpchar: bool) -> Result<i32> {
-    let x = text_arg(a, 0)?;
-    let y = text_arg(a, 1)?;
-    if bpchar {
-        Ok(str_cmp(bpchar_trimmed(x).as_bytes(), bpchar_trimmed(y).as_bytes()))
-    } else {
-        Ok(str_cmp(x.as_bytes(), y.as_bytes()))
+/// How a comparison function reads its arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// Under the input collation.
+    Text,
+    /// `Text` without trailing spaces (`bcTruelen`).
+    Bpchar,
+    /// By bytes whatever the collation: the `*_pattern_ops` functions.
+    Pattern,
+    BpcharPattern,
+}
+
+/// Compare the first two text arguments.
+fn cmp_args(a: &[Datum], ctx: &FuncCtx, how: Compare) -> Result<i32> {
+    let (mut x, mut y) = (text_arg(a, 0)?, text_arg(a, 1)?);
+    if matches!(how, Compare::Bpchar | Compare::BpcharPattern) {
+        (x, y) = (bpchar_trimmed(x), bpchar_trimmed(y));
+    }
+    match ctx.env.text_order() {
+        TextOrder::Icu(_) | TextOrder::Indeterminate if matches!(how, Compare::Text | Compare::Bpchar) => {
+            Ok(ctx.env.text_order().compare(x, y)? as i32)
+        }
+        _ => Ok(str_cmp(x.as_bytes(), y.as_bytes())),
     }
 }
 
 macro_rules! text_pred {
     ($name:ident, $bp:expr, $pred:expr) => {
-        fn $name(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-            let c = cmp_args(a, $bp)?;
+        fn $name(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+            let c = cmp_args(a, ctx, $bp)?;
             let p: fn(i32) -> bool = $pred;
             Ok(Datum::Bool(p(c)))
         }
@@ -323,16 +339,16 @@ macro_rules! text_pred {
 
 macro_rules! text_cmp_int {
     ($name:ident, $bp:expr) => {
-        fn $name(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-            Ok(Datum::Int4(cmp_args(a, $bp)?))
+        fn $name(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+            Ok(Datum::Int4(cmp_args(a, ctx, $bp)?))
         }
     };
 }
 
 macro_rules! text_minmax {
     ($name:ident, $bp:expr, $pick_first:expr) => {
-        fn $name(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-            let c = cmp_args(a, $bp)?;
+        fn $name(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+            let c = cmp_args(a, ctx, $bp)?;
             let pick: fn(i32) -> bool = $pick_first;
             Ok(if pick(c) { datum_arg(a, 0)?.clone() } else { datum_arg(a, 1)?.clone() })
         }
@@ -364,57 +380,57 @@ fn btcharcmp(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(char_arg(a, 0)? as i32 - char_arg(a, 1)? as i32))
 }
 
-text_pred!(texteq, false, |c| c == 0);
-text_pred!(textne, false, |c| c != 0);
-text_pred!(text_lt, false, |c| c < 0);
-text_pred!(text_le, false, |c| c <= 0);
-text_pred!(text_gt, false, |c| c > 0);
-text_pred!(text_ge, false, |c| c >= 0);
-text_cmp_int!(bttextcmp, false);
-text_minmax!(text_larger, false, |c| c > 0);
-text_minmax!(text_smaller, false, |c| c < 0);
-text_pred!(text_pattern_lt, false, |c| c < 0);
-text_pred!(text_pattern_le, false, |c| c <= 0);
-text_pred!(text_pattern_gt, false, |c| c > 0);
-text_pred!(text_pattern_ge, false, |c| c >= 0);
-text_cmp_int!(bttext_pattern_cmp, false);
+text_pred!(texteq, Compare::Text, |c| c == 0);
+text_pred!(textne, Compare::Text, |c| c != 0);
+text_pred!(text_lt, Compare::Text, |c| c < 0);
+text_pred!(text_le, Compare::Text, |c| c <= 0);
+text_pred!(text_gt, Compare::Text, |c| c > 0);
+text_pred!(text_ge, Compare::Text, |c| c >= 0);
+text_cmp_int!(bttextcmp, Compare::Text);
+text_minmax!(text_larger, Compare::Text, |c| c > 0);
+text_minmax!(text_smaller, Compare::Text, |c| c < 0);
+text_pred!(text_pattern_lt, Compare::Pattern, |c| c < 0);
+text_pred!(text_pattern_le, Compare::Pattern, |c| c <= 0);
+text_pred!(text_pattern_gt, Compare::Pattern, |c| c > 0);
+text_pred!(text_pattern_ge, Compare::Pattern, |c| c >= 0);
+text_cmp_int!(bttext_pattern_cmp, Compare::Pattern);
 
-text_pred!(nameeq, false, |c| c == 0);
-text_pred!(namene, false, |c| c != 0);
-text_pred!(namelt, false, |c| c < 0);
-text_pred!(namele, false, |c| c <= 0);
-text_pred!(namegt, false, |c| c > 0);
-text_pred!(namege, false, |c| c >= 0);
-text_cmp_int!(btnamecmp, false);
-text_pred!(nameeqtext, false, |c| c == 0);
-text_pred!(namelttext, false, |c| c < 0);
-text_pred!(nameletext, false, |c| c <= 0);
-text_pred!(namegetext, false, |c| c >= 0);
-text_pred!(namegttext, false, |c| c > 0);
-text_pred!(namenetext, false, |c| c != 0);
-text_cmp_int!(btnametextcmp, false);
-text_pred!(texteqname, false, |c| c == 0);
-text_pred!(textltname, false, |c| c < 0);
-text_pred!(textlename, false, |c| c <= 0);
-text_pred!(textgename, false, |c| c >= 0);
-text_pred!(textgtname, false, |c| c > 0);
-text_pred!(textnename, false, |c| c != 0);
-text_cmp_int!(bttextnamecmp, false);
+text_pred!(nameeq, Compare::Text, |c| c == 0);
+text_pred!(namene, Compare::Text, |c| c != 0);
+text_pred!(namelt, Compare::Text, |c| c < 0);
+text_pred!(namele, Compare::Text, |c| c <= 0);
+text_pred!(namegt, Compare::Text, |c| c > 0);
+text_pred!(namege, Compare::Text, |c| c >= 0);
+text_cmp_int!(btnamecmp, Compare::Text);
+text_pred!(nameeqtext, Compare::Text, |c| c == 0);
+text_pred!(namelttext, Compare::Text, |c| c < 0);
+text_pred!(nameletext, Compare::Text, |c| c <= 0);
+text_pred!(namegetext, Compare::Text, |c| c >= 0);
+text_pred!(namegttext, Compare::Text, |c| c > 0);
+text_pred!(namenetext, Compare::Text, |c| c != 0);
+text_cmp_int!(btnametextcmp, Compare::Text);
+text_pred!(texteqname, Compare::Text, |c| c == 0);
+text_pred!(textltname, Compare::Text, |c| c < 0);
+text_pred!(textlename, Compare::Text, |c| c <= 0);
+text_pred!(textgename, Compare::Text, |c| c >= 0);
+text_pred!(textgtname, Compare::Text, |c| c > 0);
+text_pred!(textnename, Compare::Text, |c| c != 0);
+text_cmp_int!(bttextnamecmp, Compare::Text);
 
-text_pred!(bpchareq, true, |c| c == 0);
-text_pred!(bpcharne, true, |c| c != 0);
-text_pred!(bpcharlt, true, |c| c < 0);
-text_pred!(bpcharle, true, |c| c <= 0);
-text_pred!(bpchargt, true, |c| c > 0);
-text_pred!(bpcharge, true, |c| c >= 0);
-text_cmp_int!(bpcharcmp, true);
-text_minmax!(bpchar_larger, true, |c| c > 0);
-text_minmax!(bpchar_smaller, true, |c| c < 0);
-text_pred!(bpchar_pattern_lt, true, |c| c < 0);
-text_pred!(bpchar_pattern_le, true, |c| c <= 0);
-text_pred!(bpchar_pattern_gt, true, |c| c > 0);
-text_pred!(bpchar_pattern_ge, true, |c| c >= 0);
-text_cmp_int!(btbpchar_pattern_cmp, true);
+text_pred!(bpchareq, Compare::Bpchar, |c| c == 0);
+text_pred!(bpcharne, Compare::Bpchar, |c| c != 0);
+text_pred!(bpcharlt, Compare::Bpchar, |c| c < 0);
+text_pred!(bpcharle, Compare::Bpchar, |c| c <= 0);
+text_pred!(bpchargt, Compare::Bpchar, |c| c > 0);
+text_pred!(bpcharge, Compare::Bpchar, |c| c >= 0);
+text_cmp_int!(bpcharcmp, Compare::Bpchar);
+text_minmax!(bpchar_larger, Compare::Bpchar, |c| c > 0);
+text_minmax!(bpchar_smaller, Compare::Bpchar, |c| c < 0);
+text_pred!(bpchar_pattern_lt, Compare::BpcharPattern, |c| c < 0);
+text_pred!(bpchar_pattern_le, Compare::BpcharPattern, |c| c <= 0);
+text_pred!(bpchar_pattern_gt, Compare::BpcharPattern, |c| c > 0);
+text_pred!(bpchar_pattern_ge, Compare::BpcharPattern, |c| c >= 0);
+text_cmp_int!(btbpchar_pattern_cmp, Compare::BpcharPattern);
 
 // ---------------------------------------------------------------------------------------------
 // Hashing (PG hash_bytes / hash_uint32 ports live in crate::compare)
@@ -627,11 +643,18 @@ fn text_position(s: &str, needle: &str) -> Result<i32> {
     }
 }
 
-fn textpos(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(text_position(text_arg(a, 0)?, text_arg(a, 1)?)?))
+fn textpos(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let (s, needle) = (text_arg(a, 0)?, text_arg(a, 1)?);
+    if let Some(c) = nondeterministic(ctx.env)?.filter(|_| !needle.is_empty()) {
+        let before = c.find(s, needle).map(|(start, _)| s[..start].chars().count());
+        let position = before.map_or(Ok(0), |n| i32::try_from(n + 1).map_err(|_| int4_overflow()))?;
+        return Ok(Datum::Int4(position));
+    }
+    Ok(Datum::Int4(text_position(s, needle)?))
 }
 
-fn text_starts_with(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_starts_with(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    refuse_nondeterministic(ctx.env, "substring searches")?;
     Ok(Datum::Bool(text_arg(a, 0)?.starts_with(text_arg(a, 1)?)))
 }
 
@@ -679,6 +702,9 @@ pub(super) fn check_case_collation(collation: u32, function: &str) -> Result<()>
 fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "lower")?;
     let s = text_arg(a, 0)?;
+    if let TextOrder::Icu(c) = ctx.env.text_order() {
+        return c.lower(s).map(Datum::Text);
+    }
     Ok(Datum::Text(if ascii_ctype(ctx.collation) {
         s.to_ascii_lowercase()
     } else {
@@ -689,6 +715,9 @@ fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "upper")?;
     let s = text_arg(a, 0)?;
+    if let TextOrder::Icu(c) = ctx.env.text_order() {
+        return c.upper(s).map(Datum::Text);
+    }
     Ok(Datum::Text(if ascii_ctype(ctx.collation) {
         s.to_ascii_uppercase()
     } else {
@@ -702,6 +731,11 @@ fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "initcap")?;
     let ascii = ascii_ctype(ctx.collation);
     let s = text_arg(a, 0)?;
+    // ICU titlecases at word boundaries, which are those below only in plain words.
+    let plain = |c: char| c.is_ascii_alphanumeric() || c.is_ascii_whitespace();
+    if matches!(ctx.env.text_order(), TextOrder::Icu(_)) && !s.chars().all(plain) {
+        return Err(PgError::unimplemented("SQL-14", "initcap() with an ICU collation"));
+    }
     let mut out = String::with_capacity(s.len());
     let mut prev_alnum = false;
     for c in s.chars() {
@@ -818,18 +852,21 @@ fn repeat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(s.repeat(count)))
 }
 
-fn replace_text(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn replace_text(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let from = text_arg(a, 1)?;
     let to = text_arg(a, 2)?;
     if from.is_empty() {
         return Ok(Datum::Text(s.to_string()));
     }
-    Ok(Datum::Text(s.replace(from, to)))
+    Ok(Datum::Text(match nondeterministic(ctx.env)? {
+        Some(c) => c.split(s, from).join(to),
+        None => s.replace(from, to),
+    }))
 }
 
 /// PG `split_part`: field numbers are 1-based, negative counts from the end.
-fn split_part(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn split_part(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let sep = text_arg(a, 1)?;
     let n = int4_arg(a, 2)?;
@@ -842,7 +879,10 @@ fn split_part(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     if sep.is_empty() {
         return Ok(Datum::Text(if n == 1 || n == -1 { s.to_string() } else { String::new() }));
     }
-    let fields: Vec<&str> = s.split(sep).collect();
+    let fields: Vec<&str> = match nondeterministic(ctx.env)? {
+        Some(c) => c.split(s, sep),
+        None => s.split(sep).collect(),
+    };
     let count = fields.len() as i64;
     let idx: i64 = if n > 0 { n as i64 - 1 } else { count + n as i64 };
     if idx < 0 || idx >= count {

@@ -1815,6 +1815,7 @@ mod tests {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            entry_collation: 0,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index {
             oid,

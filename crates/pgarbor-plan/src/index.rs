@@ -136,6 +136,8 @@ struct QualInfo {
     pattern_op: bool,
     /// An explicit `COLLATE` on the value side, which decides the comparison's collation.
     collation: Option<Oid>,
+    /// `OpRef::collation` of the operator, 0 where it compares bytes.
+    icu_collation: Oid,
 }
 
 /// `text_pattern_ops`, `varchar_pattern_ops`, `bpchar_pattern_ops` of btree.
@@ -145,13 +147,21 @@ const C_COLLATIONS: [Oid; 2] = [950, 951];
 
 /// Whether the operator of `q` belongs to the operator family of `key` and compares under its
 /// collation (PG `match_opclause_to_indexcol`, `IndexCollMatchesExprColl`).
-fn key_serves(q: &QualInfo, key: &IndexKey, column_collation: Option<Oid>) -> bool {
+fn key_serves(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Option<Oid>) -> bool {
     if q.cmp == Cmp::IsNull {
         return true;
     }
     let range = matches!(q.cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
     if range && q.pattern_op != PATTERN_OPCLASSES.contains(&key.opclass) {
         return false;
+    }
+    if q.icu_collation != key.entry_collation {
+        // Strings that are equal under a deterministic collation have the same bytes.
+        let by_bytes = key.entry_collation == 0 && matches!(q.cmp, Cmp::Eq | Cmp::AnyEq);
+        return by_bytes && env.collation_info(q.icu_collation).is_some_and(|c| c.deterministic);
+    }
+    if q.icu_collation != 0 {
+        return true;
     }
     key.collation == 0 || q.collation.or(column_collation).is_none_or(|c| c == key.collation)
 }
@@ -229,13 +239,17 @@ struct PrefixBounds {
 }
 
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
-fn prefix_bounds(quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Option<PrefixBounds> {
+fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Option<PrefixBounds> {
     if !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
         return None;
     }
     quals.iter().find_map(|q| {
         let ExprKind::Op(o) = &q.kind else { return None };
         let [l, r] = o.args.as_slice() else { return None };
+        // A nondeterministic collation may match strings with another prefix.
+        if o.op.collation != 0 && !env.collation_info(o.op.collation).is_some_and(|c| c.deterministic) {
+            return None;
+        }
         let (_, key_ty) = key_of(l)?;
         if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR) {
             return None;
@@ -250,8 +264,8 @@ fn prefix_bounds(quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Opt
 fn prefix_cond(key: &BoundExpr, name: &str, value: &str, bool_ty: TypeId) -> Option<BoundExpr> {
     let op = operators_named(name).find(|o| o.left == oids::TEXT && o.right == oids::TEXT)?;
     let value = BoundExpr::constant(Datum::Text(value.into()), TypeId::of(oids::TEXT));
-    let op = OpRef { op: op.oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true };
-    Some(BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![key.clone(), value] })), ty: bool_ty })
+    let op = OpRef { op: op.oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+    Some(BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![key.clone(), value] })), ty: bool_ty, collation: 0 })
 }
 
 /// Interesting type families for cross-type comparisons (same family, implicit cast of the value).
@@ -342,16 +356,18 @@ fn classify(
                     return None;
                 }
                 let pattern_op = o.op.name.starts_with('~');
+                let icu_collation = if pattern_op { 0 } else { o.op.collation };
                 let collation = explicit_collation(r);
-                return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone(), pattern_op, collation });
+                return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone(), pattern_op, collation, icu_collation });
             }
             if let Some((attnum, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
                 let pattern_op = o.op.name.starts_with('~');
+                let icu_collation = if pattern_op { 0 } else { o.op.collation };
                 let collation = explicit_collation(l);
-                return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone(), pattern_op, collation });
+                return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone(), pattern_op, collation, icu_collation });
             }
             None
         }
@@ -369,12 +385,12 @@ fn classify(
             }
             let collation = explicit_collation(&s.right);
             let value = s.right.clone();
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value, pattern_op: false, collation })
+            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value, pattern_op: false, collation, icu_collation: s.op.collation })
         }
         ExprKind::NullTest(t) if t.is_null && !t.row_semantics => {
             let (attnum, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::IsNull, value, pattern_op: false, collation: None })
+            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::IsNull, value, pattern_op: false, collation: None, icu_collation: 0 })
         }
         _ => None,
     }
@@ -533,16 +549,16 @@ fn build_match(
     infos.retain(|q| {
         ids.iter()
             .position(|id| *id == q.attnum)
-            .is_some_and(|k| key_serves(q, &keys[k], column_collation(q.attnum)))
+            .is_some_and(|k| key_serves(env, q, &keys[k], column_collation(q.attnum)))
     });
     let prefix_of = |k: usize| {
         let attnum = ids[k];
         match &usable.exprs[k] {
-            Some(expr) => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
+            Some(expr) => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
                 let inner = strip_relabel(e);
                 (inner == strip_relabel(expr)).then_some((attnum, inner.ty))
             }),
-            None => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
+            None => prefix_bounds(env, quals, &keys[k], &|e: &BoundExpr| {
                 scan_column(e, rt).filter(|(a, _)| *a == attnum)
             }),
         }
@@ -746,7 +762,7 @@ fn index_ordering(keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, t
         };
         let idx0 = usize::try_from(attnum - 1).unwrap_or(0);
         out.push(SortKeySpec {
-            expr: BoundExpr::column(0, rt, attnum, col_type(table, idx0)),
+            expr: BoundExpr::column(0, rt, attnum, col_type(table, idx0)).collated(k.entry_collation),
             descending,
             nulls_first,
             collation: k.collation,
@@ -860,7 +876,7 @@ pub(crate) fn index_ref(idx: &Index) -> IndexRef {
         keys: idx
             .key_columns()
             .iter()
-            .map(|k| IndexKeyRef { column: k.column, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first })
+            .map(|k| IndexKeyRef { column: k.column, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation })
             .collect(),
     }
 }
@@ -1310,6 +1326,7 @@ mod tests {
                     expr_type: None,
                     opclass: None,
                     collation: None,
+                    icu_collation: 0,
                     descending: false,
                     nulls_first: None,
                 })
@@ -1349,7 +1366,7 @@ mod tests {
     fn op(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
         BoundExpr::new(
             ExprKind::Op(Box::new(OpExpr {
-                op: OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true },
+                op: OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 },
                 args: vec![l, r],
             })),
             TypeId::BOOL,

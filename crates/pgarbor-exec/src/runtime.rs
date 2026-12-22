@@ -149,7 +149,7 @@ pub enum CteState {
 /// Operator trees of a CTE body.
 pub enum CteBodyRt {
     Query(Box<dyn RowSource>),
-    Recursive { non_recursive: Box<dyn RowSource>, recursive: Box<dyn RowSource>, union_all: bool },
+    Recursive { non_recursive: Box<dyn RowSource>, recursive: Box<dyn RowSource>, union_all: bool, collations: Vec<Oid> },
     Modify(Box<dyn RowSource>),
     /// Taken out while executing.
     Taken,

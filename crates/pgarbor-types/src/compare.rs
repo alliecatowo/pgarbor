@@ -9,8 +9,8 @@
 //! - bool: false < true. ints: numeric. oid/reg*/xid/cid: UNSIGNED u32. "char": unsigned byte.
 //! - float4/float8: total order with `-0 = 0`, NaN = NaN, NaN greater than everything (PG `float8_cmp_internal`).
 //! - numeric: `Numeric::pg_cmp`.
-//! - text/varchar/name/unknown: codepoint (= UTF-8 byte) order for every collation in v1 (the pinned
-//!   oracle collation is C.UTF-8 / builtin). bpchar: compare with trailing spaces removed.
+//! - text/varchar/name/unknown: the text order of `env`, which is code point (= UTF-8 byte) order unless
+//!   `text::collate::with_collation` set another one. bpchar: compare with trailing spaces removed.
 //! - bytea: memcmp then length. uuid: memcmp of the 16 bytes.
 //! - date/time/timestamp(tz): integer order (infinities are MIN/MAX). timetz: by (time + zone*1e6) then
 //!   zone (PG `timetz_cmp_internal`). interval: `Interval::cmp_span` (`'1 mon' = '30 days'`).
@@ -43,6 +43,7 @@ use crate::numeric::Numeric;
 use crate::oids;
 use crate::range;
 use crate::registry;
+use crate::text::collate::{indeterminate, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
 use std::hash::Hasher;
@@ -333,8 +334,8 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         (Datum::Numeric(x), Datum::Numeric(y)) => Ok(x.pg_cmp(y)),
         (Datum::Text(x), Datum::Text(y)) => match kind {
             Kind::Enum(oid) => enum_type::cmp_labels(env, *oid, x, y),
-            Kind::Bpchar => Ok(trim_pad(x).as_bytes().cmp(trim_pad(y).as_bytes())),
-            _ => Ok(x.as_bytes().cmp(y.as_bytes())),
+            Kind::Bpchar => env.text_order().compare(trim_pad(x), trim_pad(y)),
+            _ => env.text_order().compare(x, y),
         },
         (Datum::Bytea(x), Datum::Bytea(y)) => Ok(x.as_slice().cmp(y.as_slice())),
         (Datum::Bits(x), Datum::Bits(y)) => Ok(x.compare(y)),
@@ -615,6 +616,16 @@ fn hash_str(s: &str, state: &mut dyn Hasher) {
     state.write_u8(0xff);
 }
 
+/// Strings that are equal in the text order of `env` hash the same.
+fn hash_collated(env: &dyn TypeEnv, s: &str, state: &mut dyn Hasher) -> Result<()> {
+    match env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => state.write(&c.sort_key(s)),
+        TextOrder::Icu(_) | TextOrder::CodePoint => hash_str(s, state),
+        TextOrder::Indeterminate => return Err(indeterminate("hashing")),
+    }
+    Ok(())
+}
+
 fn hash_jsonb(j: &Jsonb, state: &mut dyn Hasher) {
     match j {
         Jsonb::Null => state.write_u8(0),
@@ -674,8 +685,9 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
         Datum::Float8(v) => hash_f64(*v, state),
         Datum::Numeric(n) => hash_numeric(n, state),
         Datum::Text(s) => match kind {
-            Kind::Bpchar => hash_str(trim_pad(s), state),
-            _ => hash_str(s, state),
+            Kind::Bpchar => hash_collated(env, trim_pad(s), state)?,
+            Kind::Enum(_) => hash_str(s, state),
+            _ => hash_collated(env, s, state)?,
         },
         Datum::Bytea(b) => {
             state.write(b);

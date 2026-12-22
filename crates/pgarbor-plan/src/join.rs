@@ -323,7 +323,10 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     } else {
         return Ok(None);
     };
-    Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
+    // Both sides are hashed or sorted under the collation of the operator.
+    let collation = op.op.collation;
+    let (left, right) = (left.clone().collated(collation), right.clone().collated(collation));
+    Ok(Some(EquiKey { left, right, op: op.op.clone() }))
 }
 
 fn full_join_error() -> PgError {
@@ -339,7 +342,7 @@ fn full_join_error() -> PgError {
 
 /// `op(left, right)` as a boolean expression.
 fn op_conjunct(op: OpRef, left: BoundExpr, right: BoundExpr) -> BoundExpr {
-    BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![left, right] })), ty: TypeId::BOOL }
+    BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![left, right] })), ty: TypeId::BOOL, collation: 0 }
 }
 
 /// The original form of an equi key conjunct.
@@ -353,7 +356,7 @@ fn ordering_matches(ordering: &[SortKeySpec], keys: &[BoundExpr]) -> bool {
         && keys
             .iter()
             .zip(ordering.iter())
-            .all(|(k, s)| s.expr == *k && !s.descending && !s.nulls_first)
+            .all(|(k, s)| s.orders(k) && !s.descending && !s.nulls_first)
 }
 
 fn sort_spec(expr: BoundExpr) -> SortKeySpec {
@@ -780,8 +783,9 @@ fn mark_column(x: BoundExpr) -> BoundExpr {
         ExprKind::Column(c) if c.levels_up == 0 => BoundExpr {
             kind: ExprKind::Column(ColumnRef { levels_up: MARK_LEVEL, ..c }),
             ty,
+            collation: x.collation,
         },
-        kind => BoundExpr { kind, ty },
+        kind => BoundExpr { kind, ty, collation: x.collation },
     }
 }
 
@@ -1045,8 +1049,8 @@ mod tests {
     }
 
     fn binop(name: &str, oid: Oid, l: BoundExpr, r: BoundExpr) -> BoundExpr {
-        let op = OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true };
-        BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), ty: TypeId::BOOL }
+        let op = OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), ty: TypeId::BOOL, collation: 0 }
     }
 
     fn one_row_plan(rt: u32) -> LogicalPlan {

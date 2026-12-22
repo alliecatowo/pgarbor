@@ -67,6 +67,7 @@ use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
 use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
+use pgarbor_types::text::collate::TextCollation;
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -819,7 +820,23 @@ impl CatalogEnv {
     }
 }
 
+impl CatalogEnv {
+    fn open_collation_uncached(&self, oid: Oid) -> Result<Option<Arc<TextCollation>>> {
+        let info = self
+            .collation_info(oid)
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {oid}")))?;
+        if info.provider != b'i' {
+            return Ok(None);
+        }
+        let locale = info.locale.as_deref().ok_or_else(|| PgError::internal("ICU collation without a locale"))?;
+        TextCollation::open(locale, info.icu_rules.as_deref(), info.deterministic).map(Some)
+    }
+}
+
 impl TypeEnv for CatalogEnv {
+    fn open_collation(&self, oid: Oid) -> Result<Option<Arc<TextCollation>>> {
+        self.collations.get(oid, || self.open_collation_uncached(oid))
+    }
     fn record_shapes(&self) -> &pgarbor_types::anon_record::RecordShapes {
         &self.record_shapes
     }

@@ -975,7 +975,7 @@ mod tests {
     use pgarbor_types::catalog_data::Volatility;
 
     fn op(oid: Oid, name: &str) -> OpRef {
-        OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true }
+        OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }
     }
 
     fn int(v: i32) -> BoundExpr {

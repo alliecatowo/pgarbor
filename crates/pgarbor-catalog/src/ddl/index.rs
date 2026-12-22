@@ -442,6 +442,14 @@ fn opclass_for(env: &CatalogEnv, ty: TypeId, method: IndexMethod) -> Result<Oid>
     }
 }
 
+/// The collation whose order the entries of a key column are in, 0 for code point order: that of the ICU
+/// collations, except under the `*_pattern_ops` classes, which compare bytes.
+pub(super) fn entry_collation(env: &CatalogEnv, collation: Oid, opclass: Oid) -> Oid {
+    const PATTERN_OPCLASSES: [Oid; 3] = [4217, 4218, 4219];
+    let icu = collation != 0 && env.collation_info(collation).is_some_and(|c| c.provider == b'i');
+    if icu && !PATTERN_OPCLASSES.contains(&opclass) { collation } else { 0 }
+}
+
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
 fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: IndexMethod) -> Result<PreKey> {
     let descending = ks.descending;
@@ -550,6 +558,7 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             descending: p.descending,
             nulls_first: p.nulls_first,
             stat_target: None,
+            entry_collation: entry_collation(env, p.collation, p.opclass),
         })
         .collect();
     Ok((keys, n_key))

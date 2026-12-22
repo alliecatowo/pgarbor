@@ -509,7 +509,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
             })?,
         });
         keys.push(index_key_desc(se, table, k)?);
-        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first });
+        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
     }
     let mut include = Vec::with_capacity(i.include_columns().len());
     for k in i.include_columns() {
@@ -526,6 +526,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
             name: op.name.to_string(),
             volatility: Volatility::Immutable,
             strict: true,
+            collation: 0,
         });
     }
     Ok(IndexDesc {
@@ -720,7 +721,7 @@ fn resolve_own_tableoid(expr: BoundExpr, oid: Oid) -> Result<BoundExpr> {
 /// stored table expressions). Sub-links are not allowed in stored expressions either.
 pub fn columns_to_input_refs(expr: BoundExpr) -> Result<BoundExpr> {
     expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        let BoundExpr { kind, ty } = node;
+        let BoundExpr { kind, ty, collation } = node;
         match kind {
             ExprKind::Column(c) => {
                 if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 {
@@ -732,7 +733,7 @@ pub fn columns_to_input_refs(expr: BoundExpr) -> Result<BoundExpr> {
             ExprKind::OuterRef(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => {
                 Err(PgError::internal("could not bind stored expression: unexpected sub-query or outer reference"))
             }
-            other => Ok(BoundExpr { kind: other, ty }),
+            other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })
 }

@@ -840,6 +840,7 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
         Some(w) => BoundExpr {
             ty: pgarbor_types::TypeId::BOOL,
             kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: vec![w, extra] })),
+            collation: 0,
         },
     }
 }
@@ -954,6 +955,7 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
     let not_true = |arg: BoundExpr| BoundExpr {
         ty: pgarbor_types::TypeId::BOOL,
         kind: ExprKind::BooleanTest(Box::new(BooleanTest { arg, test: BoolTestKind::IsNotTrue })),
+        collation: 0,
     };
     let width = source.width;
     match &mut stmt {

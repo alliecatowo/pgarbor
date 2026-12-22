@@ -1,17 +1,290 @@
-//! Pattern matching under a nondeterministic ICU collation. Strings are compared by ICU4X, whose root
-//! data and tailorings are those of CLDR, like the ICU library PostgreSQL uses.
+//! Comparison, sort keys and pattern matching under ICU collations. Strings are compared by ICU4X, whose
+//! root data and tailorings are those of CLDR, like the ICU library PostgreSQL uses.
+//!
+//! Everything that compares, hashes or encodes text takes a [`TypeEnv`] and asks it for the
+//! [`TextOrder`]. [`with_collation`] hands out an environment that answers with a collation, so arrays
+//! and the functions that compare values by type follow it as well.
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
 
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, MaxVariable, Strength};
 use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use super::like::escape_end_error;
+use crate::catalog_data::{BuiltinCast, Volatility};
+use crate::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
+use crate::oids;
+use crate::range::RangeInfo;
+use crate::registry::TypeInfo;
+
+/// How an environment orders text.
+#[derive(Clone, Copy)]
+pub enum TextOrder<'a> {
+    /// By code point: the `builtin` and `libc` collations, whose locale is `C` or `C.UTF-8`.
+    CodePoint,
+    Icu(&'a TextCollation),
+    /// The inputs' implicit collations conflict: comparing two strings is an error.
+    Indeterminate,
+}
+
+impl TextOrder<'_> {
+    pub fn compare(self, a: &str, b: &str) -> Result<Ordering> {
+        match self {
+            TextOrder::CodePoint => Ok(a.as_bytes().cmp(b.as_bytes())),
+            TextOrder::Icu(c) => Ok(c.compare(a, b)),
+            TextOrder::Indeterminate => Err(indeterminate("comparison")),
+        }
+    }
+}
+
+/// 42P22 for a string operation whose collation cannot be determined.
+pub(crate) fn indeterminate(operation: &str) -> PgError {
+    let msg = format!("could not determine which collation to use for string {operation}");
+    PgError::new(SqlState::INDETERMINATE_COLLATION, msg).with_hint("Use the COLLATE clause to set the collation explicitly.")
+}
+
+/// An ICU collation as `pg_collation` describes it.
+pub struct TextCollation {
+    icu: IcuCollator,
+    pub deterministic: bool,
+}
+
+/// `colllocale`, `collisdeterministic`.
+type CollationKey = (String, bool);
+
+thread_local! {
+    /// Opened collations. Their settings are the key, so a changed definition never finds an old entry.
+    static OPENED: RefCell<HashMap<CollationKey, Arc<TextCollation>>> = RefCell::new(HashMap::new());
+}
+
+/// Entries kept in [`OPENED`]: more only happens when collations are created in a loop.
+const MAX_OPENED: usize = 64;
+
+impl TextCollation {
+    pub fn open(locale: &str, rules: Option<&str>, deterministic: bool) -> Result<Arc<TextCollation>> {
+        if rules.is_some() {
+            return Err(PgError::unimplemented("CAT-EXT-04", "sorting by custom ICU collation rules"));
+        }
+        let key = (locale.to_string(), deterministic);
+        if let Some(c) = OPENED.with(|o| o.borrow().get(&key).cloned()) {
+            return Ok(c);
+        }
+        let opened = Arc::new(TextCollation { icu: IcuCollator::open(locale)?, deterministic });
+        OPENED.with(|o| {
+            let mut o = o.borrow_mut();
+            if o.len() >= MAX_OPENED {
+                o.clear();
+            }
+            o.insert(key, Arc::clone(&opened));
+        });
+        Ok(opened)
+    }
+
+    /// Strings a deterministic collation calls equal are ordered by their bytes.
+    pub fn compare(&self, a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        match self.icu.collator.compare(a, b) {
+            Ordering::Equal if self.deterministic => a.as_bytes().cmp(b.as_bytes()),
+            order => order,
+        }
+    }
+
+    /// `text LIKE pattern` for a nondeterministic collation.
+    pub fn like(&self, text: &str, pattern: &str) -> Result<bool> {
+        self.icu.like(text, pattern)
+    }
+
+    /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
+    /// starts there (PG `text_position_next` for a nondeterministic collation).
+    pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
+        text.char_indices().map(|(start, _)| start).find_map(|start| {
+            let rest = &text[start..];
+            let ends = std::iter::once(rest.len()).chain(rest.char_indices().rev().map(|(i, _)| i));
+            ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
+        })
+    }
+
+    /// `text` split at every match of the non-empty `separator`.
+    pub fn split<'t>(&self, mut text: &'t str, separator: &str) -> Vec<&'t str> {
+        let mut parts = Vec::new();
+        // An empty match (of a separator the collation ignores) would never advance.
+        while let Some((start, end)) = self.find(text, separator).filter(|(start, end)| end > start) {
+            parts.push(&text[..start]);
+            text = &text[end..];
+        }
+        parts.push(text);
+        parts
+    }
+
+    /// Whether `i` and `I` are different letters in the language of the collation.
+    fn dotless_i(&self) -> bool {
+        matches!(self.icu.language.as_str(), "tr" | "az")
+    }
+
+    /// Case mappings of these languages depend on neighboring characters in ways not implemented here.
+    fn check_case_rules(&self, s: &str) -> Result<()> {
+        if !s.is_ascii() && matches!(self.icu.language.as_str(), "el" | "hy" | "lt") {
+            let what = format!("case mapping of non-ASCII text in the ICU language \"{}\"", self.icu.language);
+            return Err(PgError::unimplemented("SQL-14", what));
+        }
+        Ok(())
+    }
+
+    /// `u_strToUpper`: the full mapping, which may give several characters for one.
+    pub fn upper(&self, s: &str) -> Result<String> {
+        self.check_case_rules(s)?;
+        Ok(if self.dotless_i() { s.replace('i', "\u{130}").to_uppercase() } else { s.to_uppercase() })
+    }
+
+    /// `u_strToLower`: the full mapping, with the final form of sigma.
+    pub fn lower(&self, s: &str) -> Result<String> {
+        self.check_case_rules(s)?;
+        Ok(if self.dotless_i() {
+            s.replace("I\u{307}", "i").replace('\u{130}', "i").replace('I', "\u{131}").to_lowercase()
+        } else {
+            s.to_lowercase()
+        })
+    }
+
+    /// `u_strFoldCase`: full case folding, given the simple one.
+    pub fn fold(&self, s: &str, simple: fn(char) -> char) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                'I' if self.dotless_i() => out.push('\u{131}'),
+                '\u{130}' if self.dotless_i() => out.push('i'),
+                '\u{130}' => out.push_str("i\u{307}"),
+                '\u{1e9e}' => out.push_str("ss"),
+                // A character that folds to several is one whose uppercase has several.
+                _ if c.to_uppercase().len() > 1 => out.extend(c.to_uppercase().flat_map(char::to_lowercase)),
+                _ => out.push(simple(c)),
+            }
+        }
+        out
+    }
+
+    /// Bytes without a zero byte that order like the strings do under the ICU collator alone.
+    pub fn sort_key(&self, s: &str) -> Vec<u8> {
+        let mut key = Vec::with_capacity(s.len() * 2 + 4);
+        let written: std::result::Result<(), Infallible> = self.icu.collator.write_sort_key_to(s, &mut key);
+        match written {
+            Ok(()) => key,
+            Err(never) => match never {},
+        }
+    }
+}
+
+/// The text order of `env` when it is a nondeterministic collation.
+pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollation>> {
+    match env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => Ok(Some(c)),
+        TextOrder::Icu(_) | TextOrder::CodePoint => Ok(None),
+        TextOrder::Indeterminate => Err(indeterminate("comparison")),
+    }
+}
+
+/// 0A000 for what PostgreSQL does not do under a nondeterministic collation either.
+pub(crate) fn refuse_nondeterministic(env: &dyn TypeEnv, operation: &str) -> Result<()> {
+    match env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("nondeterministic collations are not supported for {operation}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Run `f` in an environment that compares text under `collation`: `env` itself when that is code point
+/// order (0 = no collation or the database default).
+pub fn with_collation<R>(env: &dyn TypeEnv, collation: Oid, f: impl FnOnce(&dyn TypeEnv) -> Result<R>) -> Result<R> {
+    match collation {
+        0 | oids::DEFAULT_COLLATION => f(env),
+        oids::INDETERMINATE_COLLATION => f(&CollatedEnv { env, collation: None }),
+        _ => match env.open_collation(collation)? {
+            None => f(env),
+            Some(c) => f(&CollatedEnv { env, collation: Some(c) }),
+        },
+    }
+}
+
+/// `env` with another [`TypeEnv::text_order`]. Forwards every other method.
+struct CollatedEnv<'a> {
+    env: &'a dyn TypeEnv,
+    /// `None`: indeterminate.
+    collation: Option<Arc<TextCollation>>,
+}
+
+impl TypeEnv for CollatedEnv<'_> {
+    fn text_order(&self) -> TextOrder<'_> {
+        match &self.collation {
+            Some(c) => TextOrder::Icu(c),
+            None => TextOrder::Indeterminate,
+        }
+    }
+    fn open_collation(&self, oid: Oid) -> Result<Option<Arc<TextCollation>>> {
+        self.env.open_collation(oid)
+    }
+    fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
+        self.env.record_shapes()
+    }
+    fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
+        self.env.type_info(oid)
+    }
+    fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
+        self.env.type_by_name(schema, typname)
+    }
+    fn type_by_name_checked(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
+        self.env.type_by_name_checked(schema, typname)
+    }
+    fn enum_labels(&self, oid: Oid) -> Option<Arc<[EnumLabel]>> {
+        self.env.enum_labels(oid)
+    }
+    fn enum_label_is_uncommitted(&self, enum_oid: Oid, label_oid: Oid) -> bool {
+        self.env.enum_label_is_uncommitted(enum_oid, label_oid)
+    }
+    fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
+        self.env.composite_fields(type_oid)
+    }
+    fn rowtype_inherits(&self, child: Oid, parent: Oid) -> bool {
+        self.env.rowtype_inherits(child, parent)
+    }
+    fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
+        self.env.range_info(oid)
+    }
+    fn range_of_multirange(&self, oid: Oid) -> Option<Oid> {
+        self.env.range_of_multirange(oid)
+    }
+    fn user_cast(&self, source: Oid, target: Oid) -> Option<BuiltinCast> {
+        self.env.user_cast(source, target)
+    }
+    fn user_cast_function(&self, func: Oid) -> Option<(u8, Volatility)> {
+        self.env.user_cast_function(func)
+    }
+    fn reg_lookup(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
+        self.env.reg_lookup(kind, name)
+    }
+    fn reg_name(&self, kind: RegKind, oid: Oid) -> Option<String> {
+        self.env.reg_name(kind, oid)
+    }
+    fn ts_config(&self, oid: Oid) -> Option<crate::tsearch::ConfigDef> {
+        self.env.ts_config(oid)
+    }
+    fn ts_dictionary(&self, oid: Oid) -> Result<Option<Arc<crate::tslex::Dictionary>>> {
+        self.env.ts_dictionary(oid)
+    }
+}
 
 /// An open ICU collation.
 pub struct IcuCollator {
     collator: CollatorBorrowed<'static>,
+    language: String,
 }
 
 impl IcuCollator {
@@ -45,7 +318,7 @@ impl IcuCollator {
             }
         }
         let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator })
+        Ok(IcuCollator { collator, language: locale.id.language.to_string() })
     }
 
     pub fn equal(&self, a: &str, b: &str) -> bool {

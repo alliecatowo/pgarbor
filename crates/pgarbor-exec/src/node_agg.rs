@@ -54,6 +54,7 @@ use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind, AGGREGATES};
 use pgarbor_types::context::IoCtx;
@@ -66,7 +67,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
-use crate::eval_call::{call_function, resolve_support_handle, with_func_ctx};
+use crate::eval_call::{call_function, resolve_support_handle, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
 
@@ -106,6 +107,8 @@ struct AggCallRt {
     /// Comparison keys matching `order_exprs`, used to sort the buffer at finalization.
     sort_keys: Vec<SortKeyRt>,
     /// Encoding of the aggregated argument tuple used by DISTINCT.
+    /// Input collation.
+    collation: Oid,
     distinct_cols: Vec<KeyColumn>,
 }
 
@@ -254,7 +257,7 @@ impl AggInstance {
     fn transition(&mut self, ex: &mut Executor, c: &AggCallRt, args: &[Datum]) -> Result<()> {
         match &mut self.state {
             GroupState::Builtin(state) => {
-                with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| state.transition(args, fc))
+                with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.transition(args, fc))
             }
             GroupState::Catalog { value, no_transition_value, .. } => {
                 let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
@@ -420,7 +423,7 @@ struct AggregateOp {
     /// Streaming mode: `Sorted` strategy with keys and no grouping sets.
     sorted_mode: bool,
     keys: Vec<BoundExpr>,
-    key_types: Vec<TypeId>,
+    key_types: Vec<(TypeId, Oid)>,
     calls: Vec<AggCallRt>,
     sets: Vec<SetDef>,
     /// Output the grouping mask column (`grouping_sets` was given).
@@ -481,7 +484,7 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         input,
         sorted_mode,
         keys: n.group_keys.clone(),
-        key_types: n.group_keys.iter().map(|k| k.ty).collect(),
+        key_types: n.group_keys.iter().map(|k| (k.ty, k.collation)).collect(),
         calls,
         sets,
         grouping,
@@ -548,7 +551,9 @@ fn build_call(c: &AggCall) -> AggCallRt {
         catalog: None,
         order_exprs,
         sort_keys,
-        distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty)).collect(),
+        // An ordered-set aggregate takes its values from the sort.
+        collation: c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
+        distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
     }
 }
 
@@ -559,7 +564,7 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
         let key = keys.get(k).ok_or_else(|| {
             PgError::internal(format!("grouping set refers to group key {k} of {}", keys.len()))
         })?;
-        key_cols.push(KeyColumn::asc(key.ty));
+        key_cols.push(KeyColumn::asc(key.ty).collated(key.collation));
     }
     let mut mask: u64 = 0;
     for k in 0..keys.len().min(MAX_MASK_KEYS) {
@@ -594,7 +599,7 @@ fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Resul
                     .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first })
                     .collect(),
             };
-            GroupState::Builtin(with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| {
+            GroupState::Builtin(with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| {
                 make_aggregate(&spec, fc)
             })?)
         };
@@ -674,7 +679,7 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
     }
     match &inst.state {
         GroupState::Builtin(state) => {
-            with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
+            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
         }
         GroupState::Catalog { value, direct, .. } => {
             let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
@@ -734,9 +739,9 @@ fn find_or_create(
 }
 
 /// `IS NOT DISTINCT FROM` over all group keys (streaming mode group boundaries).
-fn keys_match(ex: &Executor, types: &[TypeId], a: &[Datum], b: &[Datum]) -> Result<bool> {
-    for ((ty, x), y) in types.iter().zip(a.iter()).zip(b.iter()) {
-        if !compare::not_distinct(&ex.se().env, *ty, x, y)? {
+fn keys_match(ex: &Executor, types: &[(TypeId, Oid)], a: &[Datum], b: &[Datum]) -> Result<bool> {
+    for (((ty, collation), x), y) in types.iter().zip(a.iter()).zip(b.iter()) {
+        if !with_collation(&ex.se().env, *collation, |env| compare::not_distinct(env, *ty, x, y))? {
             return Ok(false);
         }
     }
@@ -939,7 +944,7 @@ mod tests {
             sets.push(make_set(members, &keys)?);
         }
         let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
-        let key_types: Vec<TypeId> = keys.iter().map(|k| k.ty).collect();
+        let key_types = keys.iter().map(|k| (k.ty, k.collation)).collect();
         let calls: Vec<AggCallRt> = aggs.iter().map(build_call).collect();
         let source = VecSource { original: input.clone(), rows: input.into() };
         Ok(AggregateOp {

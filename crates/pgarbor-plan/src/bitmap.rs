@@ -427,5 +427,5 @@ fn same_encoding(env: &dyn TypeEnv, a: Oid, b: Oid) -> bool {
 /// The operator with its operands swapped, for operators that have one.
 fn commuted(op: &OpRef) -> Option<OpRef> {
     let c = builtin_operator(builtin_operator(op.op)?.commutator)?;
-    Some(OpRef { op: c.oid, proc: c.proc, name: c.name.to_string(), volatility: op.volatility, strict: op.strict })
+    Some(OpRef { op: c.oid, proc: c.proc, name: c.name.to_string(), volatility: op.volatility, strict: op.strict, collation: op.collation })
 }

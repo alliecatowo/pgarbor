@@ -117,7 +117,7 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
-            key_cols.push(KeyColumn::asc(o.ty));
+            key_cols.push(KeyColumn::asc(o.ty).collated(o.collation));
         }
         Ok(HashJoinOp {
             join_type,

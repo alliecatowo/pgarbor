@@ -252,7 +252,7 @@ fn relabel_to_itself(expr: BoundExpr) -> BoundExpr {
     let ty = expr.ty;
     let plan = CastPlan { from: ty, to: ty, context: CastContext::Implicit, steps: vec![CastStep::Relabel] };
     let cast = CastExpr { arg: expr, plan, form: CoercionForm::Implicit };
-    BoundExpr { kind: ExprKind::Cast(Box::new(cast)), ty }
+    BoundExpr { kind: ExprKind::Cast(Box::new(cast)), ty, collation: 0 }
 }
 
 /// Whether the bare `name` is a visible range entry at any query level.

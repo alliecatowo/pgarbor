@@ -379,7 +379,7 @@ mod tests {
     }
 
     fn int8_const(v: i64) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Int8(v)), ty: TypeId::INT8 }
+        BoundExpr { kind: ExprKind::Const(Datum::Int8(v)), ty: TypeId::INT8, collation: 0 }
     }
 
     fn with_executor<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {

@@ -597,7 +597,7 @@ fn fill_layout(node: &mut PlanNode, lp: &LogicalPlan) {
 fn map_ordering(keys: &[SortKeySpec], exprs: &[BoundExpr], outs: &[BoundExpr]) -> Vec<SortKeySpec> {
     let mut result = Vec::new();
     for key in keys {
-        let mapped = exprs.iter().position(|e| *e == key.expr).and_then(|i| outs.get(i));
+        let mapped = exprs.iter().position(|e| key.orders(e)).and_then(|i| outs.get(i));
         match mapped {
             Some(out) => {
                 let mut k = key.clone();

@@ -66,6 +66,15 @@ pub enum RegKind {
 /// pgarbor-catalog's snapshot (builtins + user types). All methods must be cheap and pure.
 // CONTRACT
 pub trait TypeEnv {
+    /// How text values compare. A new method of this trait must also be forwarded by
+    /// `text::collate::CollatedEnv`, the implementation that answers otherwise.
+    fn text_order(&self) -> crate::text::collate::TextOrder<'_> {
+        crate::text::collate::TextOrder::CodePoint
+    }
+    /// The collation `oid`, or None when it orders text by code point.
+    fn open_collation(&self, _oid: Oid) -> Result<Option<Arc<crate::text::collate::TextCollation>>> {
+        Ok(None)
+    }
     /// Registry that names the column types of anonymous records (`anon_record`). A session's
     /// environments share their own.
     fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
