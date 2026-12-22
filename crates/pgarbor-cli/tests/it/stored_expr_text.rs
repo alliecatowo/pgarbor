@@ -55,3 +55,16 @@ fn policy_sub_select_reaches_the_table_past_an_alias_of_its_name() {
     ));
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_policies"), json!([[1]]));
 }
+
+#[test]
+fn a_view_does_not_store_its_creators_policy() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE ROLE r; GRANT CREATE ON SCHEMA public TO r; CREATE TABLE t(a int); GRANT SELECT ON t TO r; \
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (a > 41); \
+         SET ROLE r; CREATE VIEW v AS SELECT a FROM t",
+    ));
+    assert_eq!(c.rows("main", "SELECT position('41' IN pg_get_viewdef('v'))"), json!([[0]]));
+}
