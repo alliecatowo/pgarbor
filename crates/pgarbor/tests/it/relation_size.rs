@@ -297,3 +297,17 @@ fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
     execute(&mut s, "VACUUM kept");
     assert_eq!(rows(&mut s, toast), [[Datum::Int8(0)]]);
 }
+
+#[test]
+fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s (id int PRIMARY KEY, v text)");
+    execute(&mut s, "INSERT INTO s SELECT g, repeat('x', 1900) FROM generate_series(1, 8) g");
+    execute(&mut s, "UPDATE s SET v = repeat('y', 1900) WHERE id = 1");
+    let pages = "SELECT relpages || ' ' || relallvisible FROM pg_class WHERE relname = 's'";
+    for (cleanup, want) in [("off", "3 2"), ("off", "3 2"), ("on", "3 3")] {
+        execute(&mut s, &format!("VACUUM (INDEX_CLEANUP {cleanup}) s"));
+        assert_eq!(text(&mut s, pages), [want], "INDEX_CLEANUP {cleanup}");
+    }
+}
