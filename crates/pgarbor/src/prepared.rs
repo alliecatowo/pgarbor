@@ -414,6 +414,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path: env.path().clone(),
+            bound_role: None,
             bound_snapshot: Some(env.snapshot().clone()),
         });
         Ok(())
