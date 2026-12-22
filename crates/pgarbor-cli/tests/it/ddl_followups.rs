@@ -105,3 +105,18 @@ fn add_column_if_not_exists_skips_the_constraints_of_an_existing_column() {
     ));
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass"), json!([[0]]));
 }
+
+#[test]
+fn an_expression_index_is_named_after_what_its_expression_would_be_called() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE t(f int); CREATE INDEX ON t((f::text)); CREATE INDEX ON t((coalesce(f, 0))); \
+         CREATE INDEX ON t((f + 1))",
+    ));
+    assert_eq!(
+        c.rows("main", "SELECT indexname FROM pg_indexes WHERE tablename = 't' ORDER BY 1"),
+        json!([["t_coalesce_idx"], ["t_expr_idx"], ["t_f_idx"]])
+    );
+}
