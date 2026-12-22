@@ -696,3 +696,16 @@ fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
         assert_eq!(rows(s, take), vec![vec![Datum::Int4(id)]]);
     }
 }
+
+#[test]
+fn prepare_keeps_the_lexing_of_its_query_string() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a text)");
+    execute(&mut s, r"SET standard_conforming_strings = off; PREPARE q AS SELECT 'x\' FROM t");
+    execute(&mut s, "INSERT INTO t VALUES ('row')");
+    assert_eq!(rows(&mut s, "EXECUTE q"), [[Datum::text(r"x\")]]);
+    // A rebind after DDL reads the same parse tree.
+    execute(&mut s, "ALTER TABLE t ADD b int");
+    assert_eq!(rows(&mut s, "EXECUTE q"), [[Datum::text(r"x\")]]);
+}
