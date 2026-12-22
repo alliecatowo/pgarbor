@@ -41,6 +41,24 @@ impl<'a> CatalogTxn<'a> {
         Ok(oid)
     }
 
+    /// The `relam` value for a table that names access method `name` (PG `get_table_am_oid`);
+    /// 0 stands for the built-in `heap`.
+    pub(crate) fn table_access_method(&mut self, name: &str) -> Result<Oid> {
+        if let Some(a) = self.snapshot()?.user_access_method_by_name(name) {
+            if !a.index {
+                return Ok(a.oid);
+            }
+        } else if name == "heap" {
+            return Ok(0);
+        } else if !builtin::ACCESS_METHODS.iter().any(|a| a.name == name) {
+            return Err(errors::access_method_does_not_exist(name));
+        }
+        Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("access method \"{name}\" is not of type TABLE"),
+        ))
+    }
+
     /// DROP ACCESS METHOD [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
     pub fn drop_access_methods(&mut self, if_exists: bool, names: &[String], cascade: bool) -> Result<()> {
         let snap = self.snapshot()?;

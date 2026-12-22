@@ -30,7 +30,7 @@
 //! 1. `startup_flow::negotiate`: SSLRequest/GSSENCRequest -> `N`; CancelRequest -> `cancel::handle` and
 //!    close; StartupMessage -> `StartupInfo` (user, database, protocol minor, startup GUCs).
 //! 2. connection-limit gate (`limits`), `auth::authenticate` (trust / cleartext / md5 / SCRAM-SHA-256).
-//! 3. `Database::connect(Some(branch), SessionOptions{..})` on THIS thread (`Session` is `!Send`).
+//! 3. `Database::session_on(&config.branch_ref(), SessionOptions{..})` on THIS thread (`Session` is `!Send`).
 //! 4. AuthenticationOk, ParameterStatus*, BackendKeyData, ReadyForQuery('I').
 //! 5. `session_loop::run`: Query / Parse / Bind / Describe / Execute / Close / Sync / Flush / Terminate,
 //!    idle polling for NOTIFY and shutdown, idle timeouts.

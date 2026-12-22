@@ -272,3 +272,80 @@ fn creating_without_usage_works_only_for_a_plain_table() {
     let again = "CREATE OPERATOR s.#### (FUNCTION = int4pl, LEFTARG = int, RIGHTARG = int)";
     assert_eq!(error(&mut s, again), ("42723".into(), "operator #### already exists".into()));
 }
+
+#[test]
+fn select_from_a_view_needs_select_on_the_view_itself() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE r",
+        "CREATE TABLE b(a int, b int)",
+        "INSERT INTO b VALUES (1, 2)",
+        "CREATE VIEW v AS SELECT a, b FROM b",
+        "CREATE VIEW o AS SELECT a, b FROM v",
+        "GRANT ALL ON v TO r",
+        "REVOKE ALL ON v FROM r",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    let denied_v = ("42501".to_string(), "permission denied for view v".to_string());
+    assert_eq!(error(&mut s, "SELECT a FROM v"), denied_v);
+    execute(&mut s, "RESET ROLE; GRANT SELECT (a) ON v TO r; SET ROLE r");
+    assert_eq!(rows(&mut s, "SELECT a FROM v"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM v"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(error(&mut s, "SELECT b FROM v"), denied_v);
+    // A view read through another one is checked as the outer view's owner.
+    execute(&mut s, "RESET ROLE; GRANT SELECT ON o TO r; SET ROLE r");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM o"), vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+// A scan the planner proves empty still needs its privileges.
+
+fn column_grant_setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE r",
+        "GRANT USAGE ON SCHEMA public TO r",
+        "CREATE TABLE t (secret int, pub int)",
+        "CREATE TABLE u (a int)",
+        "CREATE TABLE p (secret int) PARTITION BY RANGE (secret)",
+        "GRANT SELECT (pub) ON t TO r",
+        "GRANT SELECT ON u TO r",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    (db, s)
+}
+
+#[test]
+fn a_false_condition_keeps_the_privilege_checks() {
+    let (_db, mut s) = column_grant_setup();
+    for (sql, table) in [
+        ("SELECT secret FROM t WHERE false", "t"),
+        ("SELECT secret FROM t WHERE secret = 1 AND false", "t"),
+        ("SELECT pub FROM t WHERE false AND secret = 1", "t"),
+        ("SELECT * FROM u JOIN t ON true WHERE 1 = 0", "t"),
+        ("SELECT t FROM t WHERE false", "t"),
+        ("SELECT count(*) FROM (SELECT secret FROM t) s WHERE false", "t"),
+        ("SELECT (SELECT secret FROM t) FROM u WHERE false", "t"),
+        ("SELECT secret FROM p", "p"),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!((e.sqlstate.code(), e.message), ("42501", format!("permission denied for table {table}")), "{sql}");
+    }
+}
+
+#[test]
+fn a_false_condition_needs_no_more_than_the_scan() {
+    let (_db, mut s) = column_grant_setup();
+    for sql in [
+        "SELECT pub FROM t WHERE false",
+        "SELECT 1 FROM u, t WHERE false",
+        "SELECT 1 FROM u WHERE false AND EXISTS (SELECT secret FROM t)",
+    ] {
+        assert!(rows(&mut s, sql).is_empty(), "{sql}");
+    }
+}

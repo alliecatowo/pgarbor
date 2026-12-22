@@ -2,6 +2,7 @@
 //! `mod.rs` is a frozen index, not leased.
 pub mod branch;
 pub mod compact;
+pub mod completions;
 pub mod doctor;
 pub mod dump;
 pub mod dump_data;
@@ -9,6 +10,7 @@ pub mod exec;
 pub mod import;
 pub mod init;
 pub mod inspect;
+pub mod man;
 pub mod serve;
 pub mod shell;
 pub mod shell_meta;

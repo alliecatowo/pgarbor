@@ -132,6 +132,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
         options,
         if_not_exists: ci.if_not_exists,
         concurrently: ci.concurrently,
+        only: crate::names::is_only_marked(&ci.table_name),
     })
 }
 

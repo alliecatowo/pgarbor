@@ -20,7 +20,7 @@ use crate::context::PlannerState;
 use crate::cost;
 use crate::index;
 use crate::logical::{LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
+use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef, UnscannedRelation};
 use crate::planner::CTID_ATTNUM;
 use crate::subplan;
 
@@ -156,6 +156,11 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                 NodeKind::Result(ResultNode {
                     exprs,
                     one_time_filter: Some(BoundExpr::constant(Datum::Bool(false), TypeId::BOOL)),
+                    // A partitioned table without partitions has no scan, but is still read.
+                    unscanned: vec![UnscannedRelation {
+                        table: parent.clone(),
+                        is_virtual: false,
+                    }],
                 }),
                 out_cols,
             );

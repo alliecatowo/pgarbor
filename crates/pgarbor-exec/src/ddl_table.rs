@@ -58,6 +58,17 @@ use crate::result::ExecResult;
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
     crate::temp::check_temp_creation(cx, spec.persistence)?;
+    // A table that names no access method takes `default_table_access_method`.
+    let mut defaulted;
+    let mut spec = spec;
+    let uses_storage = spec.kind == pgarbor_catalog::model::RelKind::Table;
+    if uses_storage && spec.extra.access_method.is_none() {
+        if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
+            defaulted = spec.clone();
+            defaulted.extra.access_method = Some(name);
+            spec = &defaulted;
+        }
+    }
     crate::rel_locks::lock_create_table(cx, spec)?;
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
@@ -421,6 +432,8 @@ fn apply_command(
         AlterTableCmd::DropIdentity { column, missing_ok } => {
             ddl.alter_drop_identity(table, column, *missing_ok, only)?;
         }
+        AlterTableCmd::AttachPartition { child, of } => ddl.attach_partition(table, *child, of)?,
+        AlterTableCmd::AttachIndexPartition { index } => ddl.attach_index_partition(table, *index)?,
         AlterTableCmd::SetExpression { column, expr } => {
             for (relation, attnum) in ddl.alter_set_expression(table, column, expr.clone(), only)? {
                 if column_info(ddl, relation, column)?.1 {
@@ -463,6 +476,16 @@ fn apply_command(
         AlterTableCmd::RowSecurity { enable, force } => {
             // Policies are enforced by the binder (pgarbor_sql::binder::rls, amendment pgarbor-exec-merge-wco-rls).
             ddl.set_row_security(table, *enable, *force)?;
+        }
+        AlterTableCmd::Inherit { parent, inherit } => {
+            if *inherit {
+                ddl.add_inherit(table, *parent)?;
+            } else {
+                ddl.drop_inherit(table, *parent)?;
+            }
+        }
+        AlterTableCmd::DetachPartition { partition } => {
+            ddl.detach_partition(table, *partition)?;
         }
         AlterTableCmd::OnTypedTable { table, cmd } => apply_command(ddl, *table, cmd, only, rewrites)?,
         AlterTableCmd::ClusterOn { index } => {

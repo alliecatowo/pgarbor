@@ -17,6 +17,7 @@
 //!   `information_schema`: they are builtin (not in the persisted data): 42501
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
+use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -129,7 +130,7 @@ impl<'a> CatalogTxn<'a> {
     /// database, reserved prefix 42939). Objects in the schema keep their OIDs; `Constraint::namespace`
     /// etc. are OID-based so nothing else changes. Descriptions are unaffected.
     // CONTRACT
-    pub fn rename_schema(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+    pub fn rename_schema(&mut self, old_name: &str, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let database = self.session_database()?;
@@ -155,7 +156,32 @@ impl<'a> CatalogTxn<'a> {
         self.update_namespace(oid, |ns| {
             ns.name = new_name.to_string();
             Ok(())
-        })
+        })?;
+        // Stored expressions are text that may spell the schema name: re-deparse every one that
+        // depends on an object of the schema (PG stores OIDs and gets this for free).
+        let targets = self.schema_members(oid)?;
+        let change = NameChange::Schema { oid, old: old_name.to_string(), new: new_name.to_string() };
+        self.rewrite_dependents(&targets, &change, rewriter)
+    }
+
+    fn schema_members(&mut self, schema: Oid) -> Result<Vec<ObjectAddress>> {
+        let snap = self.snapshot()?;
+        let data = &self.data;
+        let relations = data.relations.values().filter(|r| r.namespace == schema).map(|r| ObjectAddress::relation(r.oid));
+        let sequences =
+            data.sequences.values().filter(|s| s.namespace == schema).map(|s| ObjectAddress::relation(s.oid));
+        let types = data.types.values().filter(|t| t.namespace == schema).map(|t| ObjectAddress::type_(t.oid));
+        let rowtypes = data
+            .relations
+            .values()
+            .filter(|r| r.namespace == schema && r.rowtype != 0 && snap.relation(r.oid).is_some())
+            .map(|r| ObjectAddress::type_(r.rowtype));
+        let functions = data
+            .functions
+            .values()
+            .filter(|f| f.namespace == schema)
+            .map(|f| ObjectAddress::new(ObjClass::Proc, f.oid));
+        Ok(relations.chain(sequences).chain(types).chain(rowtypes).chain(functions).collect())
     }
 
     /// ALTER SCHEMA `name` OWNER TO `new_owner`: must be owner (or superuser) AND member of
@@ -267,8 +293,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_database_config(&mut self, name: &str, guc: &str, value: Option<&str>) -> Result<()> {
         let oid = self.database_config_target(name, "ALTER DATABASE SET")?;
-        let current = self.current_user();
-        let trusted = self.snapshot()?.role(current).is_some_and(|r| r.superuser);
+        let trusted = self.may_set_parameter(guc)?;
         self.update_database(oid, |d| {
             apply_guc(&mut d.config, guc, value);
             apply_guc(&mut d.superuser_config, guc, if trusted { value } else { None });
@@ -390,6 +415,7 @@ impl<'a> CatalogTxn<'a> {
 mod tests {
     use super::*;
     use crate::testing;
+    use crate::ddl::spec::NoRewrite;
 
     #[test]
     fn guc_entries_are_replaced_appended_and_removed() {
@@ -455,7 +481,7 @@ mod tests {
     #[test]
     fn rename_schema_errors_and_success() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("nosuch", "x"))
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("nosuch", "x", &NoRewrite))
             .expect_err("unknown schema");
         assert_eq!(err.sqlstate.code(), "3F000");
         assert_eq!(err.message, "schema \"nosuch\" does not exist");
@@ -465,14 +491,14 @@ mod tests {
             t.create_schema("b", 10, false)?;
             Ok(())
         })?;
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "b")).expect_err("name taken");
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "b", &NoRewrite)).expect_err("name taken");
         assert_eq!(err.sqlstate.code(), "42P06");
         assert_eq!(err.message, "schema \"b\" already exists");
 
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "pg_a")).expect_err("reserved");
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "pg_a", &NoRewrite)).expect_err("reserved");
         assert_eq!(err.sqlstate.code(), "42939");
 
-        let (res, _env) = testing::run(&mut kv, &env, |t| t.rename_schema("a", "c"))?;
+        let (res, _env) = testing::run(&mut kv, &env, |t| t.rename_schema("a", "c", &NoRewrite))?;
         assert!(res.snapshot.namespace_by_name("a").is_none());
         assert!(res.snapshot.namespace_by_name("c").is_some());
         Ok(())

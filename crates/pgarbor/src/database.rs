@@ -25,7 +25,7 @@
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::persist::is_bootstrapped;
@@ -48,7 +48,12 @@ pub(crate) struct DbInner {
     pub(crate) path: PathBuf,
     /// Open time as timestamptz us since 2000-01-01 (`pg_postmaster_start_time()`).
     pub(crate) start_time_us: i64,
+    /// See [`Database::on_branch_renamed`].
+    pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
 }
+
+/// Called after a branch was renamed; returns whether to stay registered.
+pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// An open database (module docs).
 #[derive(Clone)]
@@ -78,6 +83,7 @@ impl Database {
                 opts,
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
+                rename_hooks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -97,6 +103,17 @@ impl Database {
         &self.inner.opts
     }
 
+    /// Run `hook` after every branch rename through this database (SQL or API), before the rename
+    /// call returns, until it returns `false`. It must not rename branches, and as the database
+    /// keeps it, it must not hold a `Database` itself (hold a `Weak` to its owner).
+    pub fn on_branch_renamed(&self, hook: impl Fn() -> bool + Send + Sync + 'static) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
+    }
+
+    pub(crate) fn branch_renamed(&self) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).retain(|hook| hook());
+    }
+
     /// The notification hub (the wire layer registers wake-up callbacks per session pid).
     pub fn notify_hub(&self) -> &NotifyHub {
         &self.inner.notify
@@ -110,7 +127,7 @@ impl Database {
             let engine = Engine::create(&path, &opts.to_engine_options())?;
             let db = Database::from_engine(engine, opts, path);
             let initial = db.inner.opts.initial_branch.clone();
-            bootstrap::bootstrap_branch(&db, &initial)?;
+            bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
             Ok(db)
         })
     }
@@ -160,9 +177,13 @@ impl Database {
 
     /// New session bound to `branch` (module docs).
     pub fn session(&self, branch: &str, opts: SessionOptions) -> Result<Session> {
-        stack::deep(|| {
-            bootstrap::connect_session(self, branch, opts)
-        })
+        self.session_on(&BranchRef::name(branch), opts)
+    }
+
+    /// [`Database::session`] on a branch given by name or identity. An identity still means the
+    /// same branch after a rename, even when another branch has taken over its old name.
+    pub fn session_on(&self, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
+        stack::deep(|| bootstrap::connect_session(self, branch, opts))
     }
 
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default
@@ -187,9 +208,12 @@ impl Database {
 
     /// Credentials of `user` as stored in the catalog of `branch` (module docs).
     pub fn role_auth(&self, branch: &str, user: &str) -> Result<Option<RoleAuth>> {
-        stack::deep(|| {
-            bootstrap::lookup_role_auth(self, branch, user)
-        })
+        self.role_auth_on(&BranchRef::name(branch), user)
+    }
+
+    /// [`Database::role_auth`] on a branch given by name or identity.
+    pub fn role_auth_on(&self, branch: &BranchRef, user: &str) -> Result<Option<RoleAuth>> {
+        stack::deep(|| bootstrap::lookup_role_auth(self, branch, user))
     }
 
     /// Wire CancelRequest: `Engine::cancel_request(pid, secret)`; false for an unknown pid or a
@@ -224,7 +248,7 @@ fn bootstrap_initial_branch_if_needed(db: &Database) -> Result<()> {
     if is_bootstrapped(&head.tree)? {
         return Ok(());
     }
-    bootstrap::bootstrap_branch(db, &name)?;
+    bootstrap::bootstrap_branch(db, &BranchRef::id(rec.id))?;
     Ok(())
 }
 

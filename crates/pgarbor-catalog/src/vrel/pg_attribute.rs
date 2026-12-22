@@ -417,7 +417,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 is_local: true,
                 inh_count: 0,
                 collation: key.collation,
-                stat_target: None,
+                stat_target: key.stat_target,
                 acl: Datum::Null,
                 options: Datum::Null,
             },

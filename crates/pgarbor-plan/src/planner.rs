@@ -59,7 +59,7 @@ use crate::join;
 use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
-    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, ValuesScan, WorkTableScan,
+    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TableRef, UnscannedRelation, ValuesScan, WorkTableScan,
 };
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
@@ -105,6 +105,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         view_access: std::mem::take(&mut st.view_access),
         lock_access: std::mem::take(&mut st.lock_access),
         deps,
+        unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
@@ -163,7 +164,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     };
     let mut node = if let Some(one_time_filter) = fold {
         let est = cost::cost_node("result", 1.0, width, &[])?;
-        let mut n = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter }), outs);
+        let mut n = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter, unscanned: Vec::new() }), outs);
         n.est = est;
         n
     } else if p.has_srf {
@@ -391,7 +392,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
         }
         ScanSource::OneRow => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
-            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: simplify::make_and(quals) });
+            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: simplify::make_and(quals), unscanned: Vec::new() });
             scan_node(st, lp, kind, "result", 1.0)
         }
     }
@@ -479,12 +480,28 @@ fn has_row_identity(node: &PlanNode) -> bool {
 /// node's output layout, so the nodes above resolve their columns as before.
 fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
     let exprs: Vec<BoundExpr> = node.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
-    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
+    let mut unscanned = Vec::new();
+    unscanned_relations(&node, &mut unscanned);
+    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)), unscanned });
     let mut dummy = st.new_node(kind, node.out);
     dummy.level = node.level;
     dummy.vars = node.vars;
     dummy.est.width = node.est.width;
     dummy
+}
+
+/// The relations the scans under `node` would have opened.
+fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelation>) {
+    let scan = |table: &TableRef, is_virtual| UnscannedRelation { table: table.clone(), is_virtual };
+    match &node.kind {
+        NodeKind::SeqScan(n) => out.push(scan(&n.table, false)),
+        NodeKind::IndexScan(n) => out.push(scan(&n.table, false)),
+        NodeKind::BitmapHeapScan(n) => out.push(scan(&n.table, false)),
+        NodeKind::VirtualScan(n) => out.push(scan(&n.table, true)),
+        NodeKind::Result(n) => out.extend(n.unscanned.iter().cloned()),
+        _ => {}
+    }
+    node.children().into_iter().for_each(|child| unscanned_relations(child, out));
 }
 
 /// `FOR UPDATE` / `FOR SHARE`: the input is passed through; each locked table's rowid slot is located

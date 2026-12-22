@@ -85,7 +85,7 @@ fn branch_commands_run_inside_the_serving_process() {
     // Confirmation is still required by the caller.
     assert_eq!(branch(&["delete", "two"]).status.code(), Some(7));
 
-    // The served branch keeps its name: its listener addresses it by name.
+    // A branch in use by a listener keeps the name its clients were given.
     for args in [&["rename", "main", "old"][..], &["delete", "main", "--force", "--yes"][..]] {
         let refused = branch(args);
         assert_eq!(refused.status.code(), Some(7), "{refused:?}");

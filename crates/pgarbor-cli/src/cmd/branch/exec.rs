@@ -13,16 +13,15 @@
 //!    hint `pass --force-env to replace it`. Checked BEFORE opening or starting anything.
 //! 3. **Get a listener** for the branch (`GotListener { host, port, owned_server: Option<Server>,
 //!    lease: Option<ListenLease>, db: Option<Database> }`):
-//!    a. `open::open_database(path, writable)`. On success: `branch = paths::bind_branch(&db, &target)`,
-//!       start an OWNED `pgarbor_wire::Server::start(db.clone(), ServerConfig::loopback(&branch))`
+//!    a. `open::open_database(path, writable)`. On success: `paths::bind_listener_branch(&db, &target)`
+//!       (exit 5 when the branch does not exist), start an OWNED `pgarbor_wire::Server` bound to that branch id
 //!       (loopback, port 0 = the OS picks a free port atomically; no reserve-then-rebind race),
 //!       auth `Auto`, `unix_socket` none.
 //!    b. If the open fails with exit 4 (locked) and `!args.no_reuse`: `serve_registry::read_info(path)`;
-//!       `Some(info)` -> `control_client::request_listener(&info, &branch)` (branch name given
-//!       explicitly or resolved from the handle by reading the branch list read-only is NOT possible while
-//!       locked: with a handle and a locked database use the handle's `branch_name_hint`). The returned
-//!       lease keeps the on-demand listener alive. A pre-existing listener is NEVER stopped by this
-//!       command.
+//!       `Some(info)` -> `control_client::request_listener(&info, name, handle)`. The serving process
+//!       resolves the branch exactly as (a) would: explicit name, handle identity (its database UUID must
+//!       match), `$PGARBOR_BRANCH`, default branch; and answers with the current name. The returned
+//!       lease keeps the on-demand listener alive. A pre-existing listener is NEVER stopped by this command.
 //!    c. Locked and no usable serve info (or `--no-reuse`): exit 4 with the open error's hint.
 //! 4. URL: `postgres://{user}@{host}:{port}/{database}?sslmode=disable` (`Server::url` for owned
 //!    listeners; the same format built by hand for leases; `--user`/`--database` percent-encoded). All
@@ -83,8 +82,10 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
     match open::open_database(&target.db_path, &open::OpenSpec::existing()) {
         Ok(db) => {
             cleanup.db = Some(db.clone());
-            branch = paths::bind_branch(&db, &target)?;
-            let server = Server::start(db.clone(), ServerConfig::loopback(&branch)).map_err(CliError::from)?;
+            let bound = paths::bind_listener_branch(&db, &target)?;
+            let config = ServerConfig::loopback(&bound.name).with_branch_id(bound.id);
+            branch = bound.name;
+            let server = Server::start(db.clone(), config).map_err(CliError::from)?;
             let addr = server.tcp_addr().ok_or_else(|| CliError::internal("wire server started without a TCP listener"))?;
             host = addr.ip().to_string();
             port = addr.port();
@@ -95,10 +96,9 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
                 Ok(Some(info)) => info,
                 Ok(None) | Err(_) => return Err(open_err),
             };
-            if let Some(origin) = &target.from_handle { paths::check_handle_database(origin, &info.db_uuid)?; }
+            if let Some(origin) = &target.from_handle { paths::check_handle_database(&origin.db_uuid, &info.db_uuid)?; }
             // The serving process resolves the branch: a handle goes by id, never by its name hint.
-            let id = target.from_handle.as_ref().map(|h| h.branch_id);
-            let lease = crate::control_client::request_listener(&info, target.requested_name(), id)?;
+            let lease = crate::control_client::request_listener(&info, target.requested_name(), target.from_handle.as_ref())?;
             branch = lease.branch.clone();
             host = lease.host.clone();
             port = lease.port;

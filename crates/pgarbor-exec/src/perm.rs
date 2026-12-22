@@ -7,9 +7,9 @@
 //! a sequence's `Sequence::acl` (`AclObject::Sequence`), column ACLs `Column::acl`.
 //!
 //! ## Where it is called (the callers' docs state it too)
-//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = attnums whose
-//!   `needed` flag is set; if the table-level privilege is missing PG falls back to requiring `SELECT` on
-//!   EVERY referenced column);
+//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = the attnums the
+//!   query references; if the table-level privilege is missing PG falls back to requiring `SELECT` on
+//!   EVERY referenced column, or on ANY column when it references none);
 //! * `modify::build_modify_table`: `INSERT` (columns = supplied attnums), `UPDATE` (columns = assigned
 //!   attnums), `DELETE`; before them `modify::require_target` checks what the statement needs besides: `SELECT`
 //!   on the target columns it reads and the privileges on views it writes through (`TargetTable::requires`);
@@ -96,11 +96,10 @@ pub(crate) fn require_relation_privilege_as(
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
-
-    // pg_read_all_data grants SELECT on every relation independently of its ACL.
-    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
+    if graph.predefined_data_privileges(user) & mode != 0 {
         return Ok(());
     }
+
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
     if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
         return Ok(());
@@ -132,8 +131,7 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
-/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+/// not the columns the scan decodes.
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)
@@ -180,10 +178,7 @@ pub(crate) fn require_catalog_select(
     let Some(r) = snap.relation(rel) else { return Ok(()) };
     let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
-    if graph.is_superuser(user)
-        || graph.has_privs_of_role(user, PG_READ_ALL_DATA)?
-        || catalog_initial_select(&graph, user, name, None)?
-    {
+    if graph.is_superuser(user) || catalog_initial_select(&graph, user, name, None)? {
         return Ok(());
     }
     // An explicit GRANT on the catalog is stored in its ACL.
@@ -241,7 +236,7 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
         return Ok(());
     }
     let s = snap.sequence(seq).ok_or_else(|| missing_relation(seq))?;
-    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
+    if graph.predefined_data_privileges(user) & mode != 0 {
         return Ok(());
     }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;

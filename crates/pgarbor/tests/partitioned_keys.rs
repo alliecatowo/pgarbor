@@ -273,3 +273,96 @@ fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
     );
     assert_eq!(rows(&mut s, "SELECT id, a, b FROM l"), row("A", "AB2"));
 }
+
+#[test]
+fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE a (i int NOT NULL)");
+    execute(s, "CREATE UNIQUE INDEX a_i ON a (i) NULLS NOT DISTINCT");
+    fails(s, "ALTER TABLE a ADD PRIMARY KEY USING INDEX a_i", "42P16", "primary keys cannot use NULLS NOT DISTINCT indexes");
+    execute(s, "ALTER TABLE a ADD UNIQUE USING INDEX a_i");
+}
+
+#[test]
+fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TEMP TABLE tp (i int)");
+    execute(s, "CREATE TEMP TABLE tc (i int)");
+    execute(s, "CREATE TABLE permanent (i int)");
+    execute(s, "CREATE UNLOGGED TABLE unlogged (i int)");
+    for child in ["permanent", "unlogged"] {
+        let sql = format!("ALTER TABLE {child} INHERIT tp");
+        fails(s, &sql, "42809", "cannot inherit from temporary relation \"tp\"");
+    }
+    execute(s, "ALTER TABLE tc INHERIT tp");
+    execute(s, "ALTER TABLE tc NO INHERIT tp");
+    execute(s, "ALTER TABLE tc INHERIT permanent");
+}
+
+#[test]
+fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int CHECK (i > 0)) PARTITION BY LIST (i)");
+    for (child, constraint, what) in [
+        ("c1", "", "NOT VALID"),
+        ("c2", "CHECK (i > 0) NO INHERIT", "non-inherited"),
+        ("c3", "CHECK (i > 0) NOT ENFORCED", "NOT ENFORCED"),
+    ] {
+        execute(s, &format!("CREATE TABLE {child} (i int)"));
+        execute(s, &format!("INSERT INTO {child} VALUES (-1)"));
+        let constraint = if constraint.is_empty() { "CHECK (i > 0) NOT VALID" } else { constraint };
+        if what == "non-inherited" {
+            execute(s, &format!("DELETE FROM {child}"));
+        }
+        execute(s, &format!("ALTER TABLE {child} ADD CONSTRAINT p_i_check {constraint}"));
+        let message = format!("constraint \"p_i_check\" conflicts with {what} constraint on child table \"{child}\"");
+        fails(s, &format!("ALTER TABLE p ATTACH PARTITION {child} FOR VALUES IN (-1)"), "42P17", &message);
+    }
+    assert!(rows(s, "SELECT i FROM p").is_empty());
+    execute(s, "CREATE TABLE c4 (i int CONSTRAINT p_i_check CHECK (i > 0))");
+    execute(s, "ALTER TABLE p ATTACH PARTITION c4 FOR VALUES IN (1)");
+    let inherited = "SELECT conislocal::text || ' ' || coninhcount::text FROM pg_constraint WHERE conrelid = 'c4'::regclass";
+    assert_eq!(texts(s, inherited), [["false 1"]]);
+}
+
+#[test]
+fn detach_partition_unlinks_constraints_from_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int PRIMARY KEY) PARTITION BY LIST (i)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)");
+    let links = "SELECT conname::text, (conparentid <> 0)::text, conislocal::text, coninhcount::text \
+                 FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'p'";
+    assert_eq!(texts(s, links), [["c_pkey", "true", "false", "1"]]);
+    execute(s, "ALTER TABLE p DETACH PARTITION c");
+    assert_eq!(texts(s, links), [["c_pkey", "false", "true", "0"]]);
+}
+
+#[test]
+fn detach_drops_inherited_identity_from_the_whole_subtree() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE parent(id int GENERATED ALWAYS AS IDENTITY, k int) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE mid(id int NOT NULL, k int) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE early PARTITION OF mid FOR VALUES FROM (0) TO (10)");
+    execute(s, "ALTER TABLE parent ATTACH PARTITION mid FOR VALUES FROM (0) TO (100)");
+    // ATTACH marks only the attached table, so DETACH finds `early` without the identity.
+    fails(s, "ALTER TABLE parent DETACH PARTITION mid", "55000", "column \"id\" of relation \"early\" is not an identity column");
+    execute(s, "DROP TABLE early");
+    execute(s, "CREATE TABLE sub PARTITION OF mid FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE leaf PARTITION OF sub FOR VALUES FROM (0) TO (10)");
+    let identities = "SELECT count(*) FROM pg_attribute WHERE attname = 'id' AND attidentity <> '' \
+        AND attrelid IN ('mid'::regclass, 'sub'::regclass, 'leaf'::regclass)";
+    assert_eq!(rows(s, identities), vec![vec![Datum::Int8(3)]]);
+    execute(s, "ALTER TABLE parent DETACH PARTITION mid");
+    assert_eq!(rows(s, identities), vec![vec![Datum::Int8(0)]]);
+    fails(s, "INSERT INTO leaf(k) VALUES (1)", "23502", "null value in column \"id\" of relation \"leaf\" violates not-null constraint");
+}

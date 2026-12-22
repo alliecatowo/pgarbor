@@ -405,3 +405,19 @@ fn ordinary_put_escalates_an_earlier_no_key_update_lock() {
     b.rollback().unwrap();
     a.rollback().unwrap();
 }
+
+#[test]
+fn an_xid_assigned_after_a_snapshot_is_outside_it() {
+    let (_v, e) = new_engine();
+    let (sa, sb) = (session(&e, "main"), session(&e, "main"));
+    let mut writer = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    let mut asker = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    let mut reader = begin(&e, &sb, IsolationLevel::RepeatableRead);
+    let snapshot = reader.xid_snapshot();
+    assert_eq!(asker.xid(), None);
+    let asked = asker.request_xid();
+    put(&mut writer, b"k", b"v");
+    let written = writer.xid().expect("a write assigns the id");
+    assert!(asked.0 >= snapshot.xmax && written.0 > asked.0, "{asked:?} {written:?} {snapshot:?}");
+    assert_eq!(asker.request_xid(), asked);
+}

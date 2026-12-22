@@ -120,17 +120,17 @@ pub struct XidSnapshot {
 }
 
 impl XidSnapshot {
-    /// `own` is this transaction's id (in flight even before it is assigned), `others` the ids
-    /// assigned to other sessions, `next` the first id nobody has.
-    fn new(own: u64, mut others: Vec<u64>, next: u64) -> XidSnapshot {
+    /// `own` is this transaction's id if it has one, `others` the ids assigned to other sessions,
+    /// `next` the first id nobody has.
+    fn new(own: Option<u64>, mut others: Vec<u64>, next: u64) -> XidSnapshot {
         others.retain(|&x| x < next);
         others.sort_unstable();
         // `xmax` is one past the newest finished id, so in-flight ids at the top fall outside.
         let mut xmax = next;
-        while xmax > 0 && (xmax - 1 == own || others.binary_search(&(xmax - 1)).is_ok()) {
+        while xmax > 0 && (own == Some(xmax - 1) || others.binary_search(&(xmax - 1)).is_ok()) {
             xmax -= 1;
         }
-        let xmin = others.first().map_or(own, |&x| x.min(own)).min(xmax);
+        let xmin = others.first().copied().into_iter().chain(own).fold(xmax, u64::min);
         others.retain(|&x| x < xmax);
         XidSnapshot { xmin, xmax, running: others }
     }
@@ -142,8 +142,14 @@ mod xid_snapshot_tests {
 
     #[test]
     fn own_and_running_ids_bound_the_snapshot() {
-        assert_eq!(XidSnapshot::new(9, vec![], 10), XidSnapshot { xmin: 9, xmax: 9, running: vec![] });
-        assert_eq!(XidSnapshot::new(9, vec![5], 12), XidSnapshot { xmin: 5, xmax: 12, running: vec![5] });
+        assert_eq!(XidSnapshot::new(Some(9), vec![], 10), XidSnapshot { xmin: 9, xmax: 9, running: vec![] });
+        assert_eq!(XidSnapshot::new(Some(9), vec![5], 12), XidSnapshot { xmin: 5, xmax: 12, running: vec![5] });
+    }
+
+    #[test]
+    fn an_unassigned_transaction_bounds_nothing() {
+        assert_eq!(XidSnapshot::new(None, vec![], 10), XidSnapshot { xmin: 10, xmax: 10, running: vec![] });
+        assert_eq!(XidSnapshot::new(None, vec![5], 12), XidSnapshot { xmin: 5, xmax: 12, running: vec![5] });
     }
 }
 
@@ -161,6 +167,8 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// Set while a statement writes a temporary relation, which a read-only transaction allows.
+    pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -179,7 +187,9 @@ pub struct Txn {
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
-    pub(crate) xid_requested: bool,
+    /// The SQL-visible transaction id. Unlike `id`, reserved at begin, it is allocated when first
+    /// needed (PG `GetTopTransactionId`), so a snapshot taken before then sees it as not started.
+    pub(crate) xid: Option<TxnId>,
     /// Running-transaction view taken with the current data snapshot.
     pub(crate) xid_snapshot: Option<XidSnapshot>,
     pub(crate) started_unix_ms: u64,
@@ -213,6 +223,7 @@ impl Txn {
             a.xact_start_ms = Some(now);
             a.txn = Some(id);
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         Ok(Txn {
@@ -226,6 +237,7 @@ impl Txn {
             kind: opts.kind,
             isolation: opts.isolation,
             read_only,
+            temp_writes: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -238,7 +250,7 @@ impl Txn {
             announced_keys: Default::default(),
             limits: WaitLimits::default(),
             wrote: false,
-            xid_requested: false,
+            xid: None,
             xid_snapshot: None,
             started_unix_ms: now,
             finished: false,
@@ -310,15 +322,25 @@ impl Txn {
     pub fn has_written(&self) -> bool {
         self.wrote
     }
-    /// PG `TransactionIdIsValid(GetTopTransactionIdIfAny())`: true once a write or an explicit xid request assigned one.
-    pub fn xid_assigned(&self) -> bool {
-        self.wrote || self.xid_requested
+    /// PG `GetTopTransactionIdIfAny()`: set once a write or an explicit xid request assigned one.
+    pub fn xid(&self) -> Option<TxnId> {
+        self.xid
     }
     /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
-    pub fn request_xid(&mut self) {
-        self.xid_requested = true;
-        let id = self.id;
-        self.session.update_activity(|a| a.backend_xid = Some(id));
+    pub fn request_xid(&mut self) -> TxnId {
+        if let Some(xid) = self.xid {
+            return xid;
+        }
+        let engine = &self.engine;
+        let mut xid = TxnId(0);
+        // Allocate under the activity lock: a snapshot that reads a `next` past this id then
+        // waits for the lock and finds the id running.
+        self.session.update_activity(|a| {
+            xid = engine.next_txn_id();
+            a.backend_xid = Some(xid);
+        });
+        self.xid = Some(xid);
+        xid
     }
     /// Whether a snapshot has been taken (PG FirstSnapshotSet).
     pub fn has_snapshot(&self) -> bool {
@@ -366,6 +388,11 @@ impl Txn {
             _ => Ok(()),
         }
     }
+    /// Allow (or stop allowing) key-value writes in a read-only transaction, for writes to a
+    /// temporary relation. Returns the previous setting.
+    pub fn set_temp_writes(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.temp_writes, on)
+    }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {
         if self.read_only {
@@ -376,10 +403,26 @@ impl Txn {
 
     /// PG `pg_current_snapshot`: the transaction ids in flight when the data snapshot was taken.
     pub fn xid_snapshot(&self) -> XidSnapshot {
-        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids())
+        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids(self.engine.container().snapshot().commit_seq()))
     }
 
-    fn current_xids(&self) -> XidSnapshot {
+    /// The head of the branch together with the ids in flight at it (PG `GetSnapshotData` takes both
+    /// under `ProcArrayLock`). A commit that lands in between may have cleared its id already, so
+    /// both are taken again. `between` is where the test commits.
+    fn paired_snapshot(&self, between: &mut dyn FnMut()) -> Result<(TxnSnapshot, XidSnapshot)> {
+        loop {
+            let head = fresh_head(self)?;
+            let commit_seq = head.snapshot.commit_seq();
+            between();
+            let xids = self.current_xids(commit_seq);
+            if self.engine.container().snapshot().commit_seq() == commit_seq {
+                return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq }, xids));
+            }
+        }
+    }
+
+    /// The ids in flight for a reader of the data as of `seen`.
+    fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
@@ -387,9 +430,14 @@ impl Txn {
             .all()
             .iter()
             .filter(|s| s.id != self.session.id)
-            .filter_map(|s| s.activity().backend_xid.map(|x| x.0))
+            .filter_map(|s| {
+                let activity = s.activity();
+                // A commit publishes its head before it clears the id.
+                let finished = activity.xid_commit_seq.is_some_and(|seq| seq <= seen);
+                activity.backend_xid.filter(|_| !finished).map(|x| x.0)
+            })
             .collect();
-        XidSnapshot::new(self.id.0, others, next)
+        XidSnapshot::new(self.xid.map(|x| x.0), others, next)
     }
 
     /// Start of a statement that needs a snapshot: `check_not_failed`; RC/RU or no snapshot yet →
@@ -399,17 +447,19 @@ impl Txn {
     pub fn begin_statement(&mut self) -> Result<()> {
         self.check_not_failed()?;
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
-            let take = || {
-                let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() })
+            let mut xids = None;
+            let mut take = || {
+                let (snapshot, in_flight) = self.paired_snapshot(&mut || {})?;
+                xids = Some(in_flight);
+                Ok(snapshot)
             };
             let snapshot = if self.isolation == IsolationLevel::Serializable {
-                self.engine.ssi().begin(self, take)?
+                self.engine.ssi().begin(self, &mut take)?
             } else {
                 take()?
             };
             self.snapshot = Some(snapshot);
-            self.xid_snapshot = Some(self.current_xids());
+            self.xid_snapshot = xids;
         }
         self.statements += 1;
         Ok(())
@@ -630,6 +680,7 @@ impl Txn {
             a.xact_start_ms = None;
             a.txn = None;
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         res
@@ -706,5 +757,38 @@ mod tests {
         for l in [IsolationLevel::ReadCommitted, IsolationLevel::RepeatableRead, IsolationLevel::Serializable] {
             assert_eq!(IsolationLevel::parse(l.as_pg_str()).unwrap(), l);
         }
+    }
+}
+
+#[cfg(test)]
+mod paired_snapshot_tests {
+    use super::*;
+    use crate::options::{EngineOptions, SessionRequest};
+    use pgarbor_storage::MemVfs;
+
+    #[test]
+    fn a_commit_while_the_snapshot_is_taken_is_in_the_data_and_not_in_flight() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("xid-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.request_xid();
+        let xid = writer.id.0;
+        let reader = engine.begin(&reader_session, &TxnOptions::default()).unwrap();
+
+        let mut writer = Some(writer);
+        let (data, xids) = reader
+            .paired_snapshot(&mut || {
+                if let Some(writer) = writer.take() {
+                    writer.commit().unwrap();
+                }
+            })
+            .unwrap();
+
+        assert!(writer.is_none());
+        assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
+        assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
     }
 }

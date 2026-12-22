@@ -26,7 +26,7 @@
 //! * Removing a range summary is always safe.
 use std::ops::Bound;
 
-use pgarbor_catalog::index_am::int_option;
+use pgarbor_catalog::index_am::{int_option, KeyRule};
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{KvRead, PgError, Result};
 use pgarbor_core::locks::LockMode;
@@ -35,7 +35,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
 
-use super::{keys_of, query_get, query_scan, Bitmap, Search, SearchTest, Span};
+use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Span};
 use crate::ddl_driver::run_ddl;
 use crate::error;
 use crate::index_key::{self, index_prefix};
@@ -90,9 +90,11 @@ impl Summary {
 
     fn of_row(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum]) -> Result<Summary> {
         let mut out = Summary::empty(keys.len());
-        for ((c, k), v) in out.0.iter_mut().zip(&idx.key_cols).zip(keys) {
+        for (column, ((c, k), v)) in out.0.iter_mut().zip(&idx.key_cols).zip(keys).enumerate() {
             if v.is_null() {
                 c.nulls = true;
+            } else if rule(idx, column)? == KeyRule::Scan {
+                c.bounds = Some((Vec::new(), Vec::new()));
             } else {
                 let e = encoded(env, k.ty, v)?;
                 c.bounds = Some((round_down(&e), round_up(&e)));
@@ -186,11 +188,14 @@ enum Test {
     /// Strategy (1 `<`, 2 `<=`, 3 `=`, 4 `>=`, 5 `>`) and the values, any of which may match.
     Compare(i16, Vec<Vec<u8>>),
     Null(bool),
+    /// Any range holding a value may match.
+    Present,
 }
 
 impl Test {
-    fn new(env: &dyn TypeEnv, ty: TypeId, test: &SearchTest) -> Result<Test> {
+    fn new(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> Result<Test> {
         Ok(match test {
+            SearchTest::Op(..) | SearchTest::AnyOf(..) if rule == KeyRule::Scan => Test::Present,
             SearchTest::Null(is_null) => Test::Null(*is_null),
             SearchTest::Op(s @ 1..=5, v) => Test::Compare(*s, vec![encoded(env, ty, v)?]),
             SearchTest::AnyOf(s @ 1..=5, vs) => {
@@ -205,7 +210,7 @@ impl Test {
     fn may_match(&self, c: &ColumnSummary) -> bool {
         match (self, &c.bounds) {
             (Test::Null(true), _) => c.nulls,
-            (Test::Null(false), b) => b.is_some(),
+            (Test::Null(false) | Test::Present, b) => b.is_some(),
             (Test::Compare(..), None) => false,
             (Test::Compare(s, vs), Some((lo, hi))) => vs.iter().any(|v| match s {
                 1 => lo < v,
@@ -530,7 +535,10 @@ pub fn desummarize(ex: &mut Executor, idx: &IndexDesc, block: u32) -> Result<()>
 pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
     let tests = conds
         .iter()
-        .map(|c| Ok((c.column, Test::new(&ex.cx.se.env, idx.key_cols[c.column].ty, &c.test)?)))
+        .map(|c| {
+            let ty = idx.key_cols[c.column].ty;
+            Ok((c.column, Test::new(&ex.cx.se.env, rule(idx, c.column)?, ty, &c.test)?))
+        })
         .collect::<Result<Vec<_>>>()?;
     let may_match = |s: &Summary| tests.iter().all(|(c, t)| s.0.get(*c).is_some_and(|c| t.may_match(c)));
 

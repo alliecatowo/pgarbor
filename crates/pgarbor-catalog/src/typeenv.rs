@@ -834,6 +834,19 @@ impl TypeEnv for CatalogEnv {
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.composite_fields_of(type_oid).ok().flatten()
     }
+    fn rowtype_inherits(&self, child: Oid, parent: Oid) -> bool {
+        let snap = self.snapshot();
+        let mut relations = snap.user_relations().into_iter();
+        let Some(top) = relations.find(|r| r.rowtype == parent) else { return false };
+        let mut pending = snap.inheritance_children(top.oid);
+        while let Some(rel) = pending.pop() {
+            if snap.relation(rel).is_some_and(|r| r.rowtype == child) {
+                return true;
+            }
+            pending.extend(snap.inheritance_children(rel));
+        }
+        false
+    }
     fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
         if let Some(r) = pgarbor_types::range::builtin_range_info(oid) {
             return Some(r);

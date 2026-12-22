@@ -12,8 +12,9 @@ use super::spec::*;
 use crate::errors;
 use crate::model::*;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::names::format_type;
+use super::alter_column::kind_plural;
 
 /// An inherited CHECK constraint (expression already mapped to the child's attnums, `SELF_REL`).
 #[derive(Clone, Debug)]
@@ -663,6 +664,275 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Front matter shared by INHERIT and NO INHERIT: the relation is an owned table.
+    fn inherit_target(&mut self, oid: Oid, action: &str) -> Result<Relation> {
+        let snap = self.snapshot()?;
+        let (name, kind) = match snap.class_identity(oid) {
+            Some((_, n, k)) => (n.to_string(), k),
+            None => return Err(errors::cache_lookup_failed("relation", oid)),
+        };
+        self.require_owner(&ObjectAddress::relation(oid))?;
+        if oid < FIRST_NORMAL_OID {
+            return Err(errors::system_catalog_permission(&name));
+        }
+        match snap.relation(oid) {
+            Some(r) if matches!(kind, RelKind::Table | RelKind::PartitionedTable) => Ok(r.clone()),
+            _ => Err(errors::alter_action_not_supported(action, &name, kind_plural(kind))),
+        }
+    }
+
+    /// `ALTER TABLE child INHERIT parent` (PG `ATExecAddInherit`, `MergeAttributesIntoExisting`,
+    /// `MergeConstraintsIntoExisting`). The child must already have every column and inheritable
+    /// constraint of the parent.
+    pub fn add_inherit(&mut self, table: Oid, parent: Oid) -> Result<()> {
+        let child = self.inherit_target(table, "INHERIT")?;
+        let wrong = |m: &str| PgError::new(SqlState::WRONG_OBJECT_TYPE, m.to_string());
+        if child.of_type.is_some() {
+            return Err(wrong("cannot change inheritance of typed table"));
+        }
+        if child.partition_of.is_some() {
+            return Err(wrong("cannot change inheritance of a partition"));
+        }
+        if child.kind == RelKind::PartitionedTable {
+            return Err(wrong("cannot change inheritance of partitioned table"));
+        }
+        let par = self.inherit_target(parent, "INHERIT")?;
+        if par.kind == RelKind::PartitionedTable {
+            return Err(wrong(&format!("cannot inherit from partitioned table \"{}\"", par.name)));
+        }
+        if par.partition_of.is_some() {
+            return Err(wrong("cannot inherit from a partition"));
+        }
+        if par.persistence == Persistence::Temp && child.persistence != Persistence::Temp {
+            return Err(wrong(&format!("cannot inherit from temporary relation \"{}\"", par.name)));
+        }
+        if child.inherits.contains(&parent) {
+            return Err(PgError::new(
+                SqlState::DUPLICATE_TABLE,
+                format!("relation \"{}\" would be inherited from more than once", par.name),
+            ));
+        }
+        // The parent must be neither the child nor one of its descendants.
+        let mut todo = vec![table];
+        let mut seen: Vec<Oid> = Vec::new();
+        while let Some(t) = todo.pop() {
+            if t == parent {
+                return Err(PgError::new(SqlState::DUPLICATE_TABLE, "circular inheritance not allowed")
+                    .with_detail(format!("\"{}\" is already a child of \"{}\".", par.name, child.name)));
+            }
+            if !seen.contains(&t) {
+                seen.push(t);
+                todo.extend(self.snapshot()?.inheritance_children(t));
+            }
+        }
+
+        self.merge_into_existing(&child, &par, false)
+    }
+
+    /// PG `MergeAttributesIntoExisting` + `MergeConstraintsIntoExisting`, then record `parent`.
+    /// A partition's merged columns and constraints stop being local.
+    pub(crate) fn merge_into_existing(&mut self, child: &Relation, par: &Relation, partition: bool) -> Result<()> {
+        let (table, parent) = (child.oid, par.oid);
+        let constraints: Vec<Constraint> = self.snapshot()?.constraints_of(table).into_iter().cloned().collect();
+        let mut parent_constraints: Vec<Constraint> =
+            self.snapshot()?.constraints_of(parent).into_iter().cloned().collect();
+        // PG reads them in name order, which decides the mismatch reported first.
+        parent_constraints.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut columns: Vec<i16> = Vec::new();
+        for (pi, pc) in par.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+            let Some((ci, cc)) = child.columns.iter().enumerate().find(|(_, c)| !c.dropped && c.name == pc.name) else {
+                return Err(PgError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    format!("child table is missing column \"{}\"", pc.name),
+                ));
+            };
+            let mismatch = |what: &str| {
+                format!("child table \"{}\" has different {what} for column \"{}\"", child.name, pc.name)
+            };
+            if cc.type_id != pc.type_id {
+                return Err(PgError::new(SqlState::DATATYPE_MISMATCH, mismatch("type")));
+            }
+            if cc.collation != pc.collation {
+                return Err(PgError::new(SqlState::COLLATION_MISMATCH, mismatch("collation")));
+            }
+            let attnum = (ci + 1) as i16;
+            let parent_attnum = (pi + 1) as i16;
+            let parent_nn = parent_constraints
+                .iter()
+                .find(|k| k.kind == ConstraintKind::NotNull && k.columns.contains(&parent_attnum));
+            if parent_nn.is_some_and(|k| !k.no_inherit) && !cc.not_null {
+                return Err(PgError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    format!("column \"{}\" in child table \"{}\" must be marked NOT NULL", pc.name, child.name),
+                ));
+            }
+            match (pc.generated, cc.generated) {
+                (Some(_), None) => {
+                    return Err(PgError::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!("column \"{}\" in child table must be a generated column", pc.name),
+                    ))
+                }
+                (None, Some(_)) => {
+                    return Err(PgError::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!("column \"{}\" in child table must not be a generated column", pc.name),
+                    ))
+                }
+                (Some(a), Some(b)) if a != b => {
+                    return Err(PgError::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!("column \"{}\" inherits from generated column of different kind", pc.name),
+                    ))
+                }
+                _ => {}
+            }
+            columns.push(attnum);
+        }
+
+        let mut merged: Vec<Oid> = Vec::new();
+        for pk in parent_constraints.iter().filter(|k| !k.no_inherit) {
+            let found = match pk.kind {
+                ConstraintKind::Check => constraints
+                    .iter()
+                    .find(|k| k.kind == ConstraintKind::Check && k.name == pk.name),
+                ConstraintKind::NotNull => {
+                    let name = pk
+                        .columns
+                        .first()
+                        .and_then(|a| par.columns.get((*a as usize).wrapping_sub(1)))
+                        .map(|c| c.name.clone());
+                    constraints.iter().find(|k| {
+                        k.kind == ConstraintKind::NotNull
+                            && k.columns
+                                .first()
+                                .and_then(|a| child.columns.get((*a as usize).wrapping_sub(1)))
+                                .map(|c| c.name.clone())
+                                == name
+                    })
+                }
+                _ => continue,
+            };
+            let Some(ck) = found else {
+                return Err(PgError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    format!("child table is missing constraint \"{}\"", pk.name),
+                ));
+            };
+            if pk.kind == ConstraintKind::Check
+                && ck.check.as_ref().map(|e| e.sql.as_str()) != pk.check.as_ref().map(|e| e.sql.as_str())
+            {
+                return Err(PgError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    format!("child table \"{}\" has different definition for check constraint \"{}\"", child.name, ck.name),
+                ));
+            }
+            let conflict = if ck.no_inherit {
+                Some("non-inherited")
+            } else if pk.validated && !ck.validated && ck.enforced {
+                Some("NOT VALID")
+            } else if pk.enforced && !ck.enforced {
+                Some("NOT ENFORCED")
+            } else {
+                None
+            };
+            if let Some(what) = conflict {
+                return Err(PgError::new(
+                    SqlState::INVALID_OBJECT_DEFINITION,
+                    format!("constraint \"{}\" conflicts with {what} constraint on child table \"{}\"", ck.name, child.name),
+                ));
+            }
+            merged.push(ck.oid);
+        }
+
+        for oid in merged {
+            self.update_constraint(oid, |k| {
+                k.inh_count += 1;
+                if partition {
+                    k.is_local = false;
+                }
+                Ok(())
+            })?;
+        }
+        self.update_relation(table, |r| {
+            for (i, c) in r.columns.iter_mut().enumerate() {
+                if columns.contains(&((i + 1) as i16)) {
+                    c.inh_count += 1;
+                    if partition {
+                        c.is_local = false;
+                    }
+                }
+            }
+            r.inherits.push(parent);
+            Ok(())
+        })
+    }
+
+    /// `ALTER TABLE child NO INHERIT parent` (PG `ATExecDropInherit`, `RemoveInheritance`): columns and
+    /// constraints stay, and become local once no other parent supplies them.
+    pub fn drop_inherit(&mut self, table: Oid, parent: Oid) -> Result<()> {
+        let child = self.inherit_target(table, "NO INHERIT")?;
+        if child.partition_of.is_some() {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));
+        }
+        let par = self
+            .snapshot()?
+            .relation(parent)
+            .cloned()
+            .ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
+        if !child.inherits.contains(&parent) {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_TABLE,
+                format!("relation \"{}\" is not a parent of relation \"{}\"", par.name, child.name),
+            ));
+        }
+        let parent_constraints: Vec<Constraint> =
+            self.snapshot()?.constraints_of(parent).into_iter().cloned().collect();
+        let column_name = |r: &Relation, k: &Constraint| {
+            k.columns.first().and_then(|a| r.columns.get((*a as usize).wrapping_sub(1))).map(|c| c.name.clone())
+        };
+        let inherited: Vec<Oid> = self
+            .snapshot()?
+            .constraints_of(table)
+            .into_iter()
+            .filter(|k| {
+                k.inh_count > 0
+                    && parent_constraints.iter().any(|pk| {
+                        !pk.no_inherit
+                            && pk.kind == k.kind
+                            && match k.kind {
+                                ConstraintKind::Check => pk.name == k.name,
+                                ConstraintKind::NotNull => column_name(&par, pk) == column_name(&child, k),
+                                _ => false,
+                            }
+                    })
+            })
+            .map(|k| k.oid)
+            .collect();
+        for oid in inherited {
+            self.update_constraint(oid, |k| {
+                k.inh_count -= 1;
+                if k.inh_count == 0 {
+                    k.is_local = true;
+                }
+                Ok(())
+            })?;
+        }
+        self.update_relation(table, |r| {
+            for c in r.columns.iter_mut() {
+                if !c.dropped && c.inh_count > 0 && par.columns.iter().any(|p| !p.dropped && p.name == c.name) {
+                    c.inh_count -= 1;
+                    if c.inh_count == 0 {
+                        c.is_local = true;
+                    }
+                }
+            }
+            r.inherits.retain(|p| *p != parent);
+            Ok(())
+        })
     }
 
     /// Direct inheritance children of `parent` (`pg_inherits.inhrelid`), ordered by OID.

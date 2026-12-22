@@ -751,7 +751,7 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER DOMAIN ... SET NOT NULL / DROP NOT NULL. Returns, for SET NOT NULL, the (table, attnum)
     /// columns of this domain type that the executor must validate (module docs); empty otherwise.
     // CONTRACT
-    pub fn alter_domain_not_null(&mut self, domain: Oid, set: bool) -> Result<Vec<(Oid, i16)>> {
+    pub fn alter_domain_not_null(&mut self, domain: Oid, set: bool, name: Option<&str>) -> Result<Vec<(Oid, i16)>> {
         let t = self.domain_for_alter(domain)?;
         let currently = matches!(t.def, TypeDef::Domain { not_null: true, .. });
         if currently == set {
@@ -759,7 +759,10 @@ impl<'a> CatalogTxn<'a> {
         }
         if set {
             let snap = self.snapshot()?;
-            let name = naming::choose_constraint_name(&snap, t.namespace, &t.name, None, "not_null", &[])?;
+            let name = match name {
+                Some(name) => name.to_string(),
+                None => naming::choose_constraint_name(&snap, t.namespace, &t.name, None, "not_null", &[])?,
+            };
             self.put_domain_constraint(domain, t.namespace, name, ConstraintKind::NotNull, None, true)?;
             self.update_type(domain, |t| {
                 if let TypeDef::Domain { not_null, .. } = &mut t.def {
@@ -951,6 +954,7 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(rel))?;
@@ -1415,9 +1419,9 @@ mod tests {
         assert_eq!(err.message, "e is not a domain");
 
         // DROP NOT NULL / SET NOT NULL round trip.
-        let (_r, env) = testing::run(&mut kv, &env, |t| t.alter_domain_not_null(d, false).map(|_| ()))?;
+        let (_r, env) = testing::run(&mut kv, &env, |t| t.alter_domain_not_null(d, false, None).map(|_| ()))?;
         assert!(env.snapshot().domain_constraints(d).iter().all(|c| c.kind != ConstraintKind::NotNull));
-        let (_r, env) = testing::run(&mut kv, &env, |t| t.alter_domain_not_null(d, true).map(|_| ()))?;
+        let (_r, env) = testing::run(&mut kv, &env, |t| t.alter_domain_not_null(d, true, None).map(|_| ()))?;
         assert!(env.snapshot().domain_constraints(d).iter().any(|c| c.name == "d_not_null"));
         Ok(())
     }

@@ -30,6 +30,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
             xact_start_ms: None,
             state_change_ms: 0,
             backend_xid: None,
+            xid_commit_seq: None,
             txn: None,
             wait: None,
         }),

@@ -2,7 +2,8 @@
 //! locked by a running `pgarbor serve`.
 //!
 //! [`request_listener`] connects to `info.control.unix_path`, sends
-//! `{"op":"listen","branch":"<branch>"}\n`, reads one response line (timeout 10 s) and returns a
+//! `{"op":"listen","branch":name|null,"branch_id":id|null,"branch_hint":name|null,"db_uuid":uuid|null}\n`
+//! (the last three from a handle; all null means the default branch), reads one response line (timeout 10 s) and returns a
 //! [`ListenLease`] that owns the open connection. Dropping the lease closes the connection, which
 //! releases the on-demand listener on the server side (protocol in `control.rs`).
 //!
@@ -11,11 +12,11 @@
 //! failure: exit 4 with the OS error; `{"ok":false,...}` response: `CliError::new(Exit(exit), error)`
 //! (unknown branch -> exit 5); malformed response: exit 1 `invalid response from serve control socket`.
 //! Non-unix targets: exit 8 unsupported.
-use pgarbor_common::BranchId;
-
 use crate::ctx::CliError;
 use crate::exit::Exit;
+use crate::paths::HandleOrigin;
 use crate::reports::ServeInfo;
+use pgarbor_common::BranchId;
 
 /// A granted listener; the TCP endpoint to put into the URL.
 pub struct ListenLease {
@@ -28,8 +29,9 @@ pub struct ListenLease {
     pub(crate) _conn: Box<dyn std::any::Any>,
 }
 
-/// Ask the serving process for a listener on `branch` (module docs).
-pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Option<BranchId>) -> Result<ListenLease, CliError> {
+/// Ask the serving process for a listener on the branch called `branch`, else the one `handle`
+/// identifies, else the default branch (module docs).
+pub fn request_listener(info: &ServeInfo, branch: Option<&str>, handle: Option<&HandleOrigin>) -> Result<ListenLease, CliError> {
     #[cfg(unix)]
     {
         use std::io::{BufRead, BufReader, Write};
@@ -55,7 +57,7 @@ pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Optio
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not set control socket timeout: {error}")))?;
 
-        let request = listener_request(branch, branch_id);
+        let request = listener_request(branch, handle);
         writeln!(stream, "{request}")
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
 
@@ -65,21 +67,23 @@ pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Optio
             reader.read_line(&mut response_line)
         };
         read_result.map_err(|_| invalid_response())?;
-        let (host, port, on_demand, branch) = parse_listener_response(&response_line, branch, branch_id)?;
+        let (host, port, on_demand, branch) = parse_listener_response(&response_line, branch, handle.map(|h| h.branch_id))?;
         Ok(ListenLease { host, port, branch, on_demand, _conn: Box::new(stream) })
     }
     #[cfg(not(unix))]
     {
-        let _ = (info, branch, branch_id);
+        let _ = (info, branch, handle);
         Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
     }
 }
 
 #[cfg(unix)]
-fn listener_request(branch: Option<&str>, branch_id: Option<BranchId>) -> serde_json::Value {
+fn listener_request(branch: Option<&str>, handle: Option<&HandleOrigin>) -> serde_json::Value {
     let mut request = serde_json::json!({"op": "listen", "branch": branch});
-    if let Some(id) = branch_id {
-        request["branch_id"] = serde_json::json!(id.to_hyphenated());
+    if let Some(h) = handle {
+        request["branch_id"] = serde_json::json!(h.branch_id.to_hyphenated());
+        request["branch_hint"] = serde_json::json!(h.branch_name_hint);
+        request["db_uuid"] = serde_json::json!(h.db_uuid);
     }
     request
 }
@@ -177,7 +181,11 @@ mod tests {
         let request = listener_request(Some("feature"), None);
         assert_eq!(request, serde_json::json!({"op":"listen", "branch":"feature"}));
         let id = BranchId::parse("00000000-0000-0000-0000-000000000001").expect("id");
-        assert_eq!(listener_request(None, Some(id))["branch_id"], id.to_hyphenated());
+        let handle = HandleOrigin { handle_path: "h".into(), db_uuid: "u".into(), branch_id: id, branch_name_hint: "feature".into() };
+        let request = listener_request(None, Some(&handle));
+        assert_eq!(request["branch_id"], id.to_hyphenated());
+        assert_eq!(request["branch_hint"], "feature");
+        assert_eq!(request["db_uuid"], "u");
     }
 
     #[test]

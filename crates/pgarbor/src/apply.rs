@@ -12,8 +12,12 @@ use pgarbor_branches::{
     BranchRecord, BranchRef, CompareOptions, CreateOptions, CreateSource, DeleteOptions, ForkStatus,
     SpaceKind, POSTGRES_DATABASE_OID,
 };
+use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
+use pgarbor_catalog::describe::describe;
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
-use pgarbor_catalog::{CatalogSnapshot, snapshot::UserTypeRef, model::{ObjClass, RelKind, Persistence, TypeDef}};
+use pgarbor_catalog::model::{ExtObject, ObjClass, Persistence, RelKind, TypeDef};
+use pgarbor_catalog::snapshot::UserTypeRef;
+use pgarbor_catalog::{CatalogData, CatalogEnv, CatalogSnapshot, ObjectAddress, SearchPath};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
 use pgarbor_common::{stack, BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_types::{Datum, IoCtx, TypeId};
@@ -172,6 +176,10 @@ impl Database {
         let base_catalog = crate::bootstrap::read_catalog_of(self, &base, POSTGRES_DATABASE_OID)?.1;
         let head_catalog = crate::bootstrap::read_catalog_of(self, &head, POSTGRES_DATABASE_OID)?.1;
         let ours = diff_schemas(&base_catalog, &head_catalog)?;
+        let ours_other = other_changes(&base_catalog, &head_catalog)?;
+        if ours.is_empty() && ours_other.is_empty() && !same_schema(base_catalog.data(), head_catalog.data()) {
+            report.conflicts.push("the branch changed catalog entries that cannot be compared by name".to_string());
+        }
         let mut base_session = open(self, &base)?;
         let mut head_session = open(self, &head)?;
         let tables = tables(&mut head_session, "'r'")?;
@@ -179,22 +187,21 @@ impl Database {
 
         let mut changed = Vec::new();
         let mut sequences = Vec::new();
-        let mut sequence_count = 0u64;
-        if ours.is_empty() && report.conflicts.is_empty() {
-            for table in &tables {
-                if !stored.contains(&table.oid) {
-                    continue;
+        let mut sequence_changes = Vec::new();
+        for table in &tables {
+            // A table the branch redefined is a conflict already, and its rows may not be comparable.
+            if !stored.contains(&table.oid) || ours.iter().any(|c| on_table(c, table.oid, &base_catalog, &head_catalog)) {
+                continue;
+            }
+            let shape = shape(&mut head_session, table)?;
+            let before = read(&mut base_session, table, &shape)?;
+            let after = read(&mut head_session, table, &shape)?;
+            let changes = changes(&before, &after, &shape);
+            if !changes.is_empty() {
+                if shape.key.is_empty() {
+                    report.conflicts.push(format!("table {} has no primary key to identify its rows", table.name));
                 }
-                let shape = shape(&mut head_session, table)?;
-                let before = read(&mut base_session, table, &shape)?;
-                let after = read(&mut head_session, table, &shape)?;
-                let changes = changes(&before, &after, &shape);
-                if !changes.is_empty() {
-                    if shape.key.is_empty() {
-                        report.conflicts.push(format!("table {} has no primary key to identify its rows", table.name));
-                    }
-                    changed.push(TableChanges { table: table.clone(), shape, changes });
-                }
+                changed.push(TableChanges { table: table.clone(), shape, changes });
             }
         }
 
@@ -227,39 +234,49 @@ impl Database {
         }
         let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
         schema_conflicts(&ours, &theirs, &changed, &base_catalog, &parent_catalog, &mut report.conflicts);
+        let theirs_other = other_changes(&base_catalog, &parent_catalog)?;
+        for name in &ours_other {
+            report.conflicts.push(format!("{name} {}", branch_change(theirs_other.contains(name))));
+        }
 
         // Sequences have no transactional history: compare their three states.
-        if ours.is_empty() {
-            for seq in self::tables(&mut head_session, "'S'")? {
-                let after = sequence(&mut head_session, &seq)?;
-                let before = sequence(&mut base_session, &seq)?;
-                if before == after {
-                    continue;
+        for seq in self::tables(&mut head_session, "'S'")? {
+            let altered = |c: &SchemaChange| c.address.class == ObjClass::Relation && c.address.oid == seq.oid;
+            // A sequence the branch created or altered is a conflict already.
+            if ours.iter().any(altered) {
+                continue;
+            }
+            let after = sequence(&mut head_session, &seq)?;
+            let before = sequence(&mut base_session, &seq)?;
+            if before == after {
+                continue;
+            }
+            if theirs.iter().any(altered) {
+                report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
+                continue;
+            }
+            let current = sequence(&mut target, &seq)?;
+            let params = parent_catalog.sequence(seq.oid).ok_or_else(|| PgError::internal("sequence not listed"))?;
+            let merge = SequenceMerge {
+                relid: seq.oid,
+                params: SequenceParams {
+                    name: seq.name.clone(), increment: params.increment, min_value: params.min,
+                    max_value: params.max, start: params.start, cache: params.cache, cycle: params.cycle,
+                },
+                before,
+                after,
+            };
+            match merge.resolve(current) {
+                Ok(next) => {
+                    sequence_changes.extend(next.map(|state| {
+                        let name = literal(&Some(seq.sql.clone()));
+                        format!("SELECT pg_catalog.setval({name}, {}, {})", state.last_value, state.is_called)
+                    }));
+                    // Recompute even when the parent's state currently needs no change.
+                    sequences.push(merge);
                 }
-                if theirs.iter().any(|c| c.address.class == ObjClass::Relation && c.address.oid == seq.oid) {
-                    report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
-                    continue;
-                }
-                let current = sequence(&mut target, &seq)?;
-                let params = parent_catalog.sequence(seq.oid).ok_or_else(|| PgError::internal("sequence not listed"))?;
-                let merge = SequenceMerge {
-                    relid: seq.oid,
-                    params: SequenceParams {
-                        name: seq.name.clone(), increment: params.increment, min_value: params.min,
-                        max_value: params.max, start: params.start, cache: params.cache, cycle: params.cycle,
-                    },
-                    before,
-                    after,
-                };
-                match merge.resolve(current) {
-                    Ok(next) => {
-                        sequence_count += u64::from(next.is_some());
-                        // Recompute even when the parent's state currently needs no change.
-                        sequences.push(merge);
-                    }
-                    Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.message),
-                    Err(e) => return Err(e),
-                }
+                Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.message),
+                Err(e) => return Err(e),
             }
         }
 
@@ -324,7 +341,7 @@ impl Database {
         // evaluate defaults again (ON DELETE SET DEFAULT, for one), which must not move the parent's.
         target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?.detach_sequences();
         replay(&mut target, &changed, &expected, &mut report)?;
-        report.sequences = sequence_count;
+        report.sequences = sequence_changes.len() as u64;
         if dry_run || !report.conflicts.is_empty() {
             target.simple_query("ROLLBACK")?;
             return Ok(report);
@@ -351,8 +368,8 @@ impl Database {
         let mut changed = BTreeSet::new();
         for space in report.spaces {
             match space.space {
-                SpaceKind::Sequences | SpaceKind::BranchMeta => {}
-                SpaceKind::Catalog => conflicts.push("the branch changed schema objects".to_string()),
+                // The catalogs are compared object by object.
+                SpaceKind::Catalog | SpaceKind::Sequences | SpaceKind::BranchMeta => {}
                 SpaceKind::Relation(oid) if tables.iter().any(|t| t.oid == oid) => {
                     changed.insert(oid);
                 }
@@ -626,12 +643,12 @@ fn describe_key(shape: &Shape, key: &Row) -> String {
     format!("{}) = ({}", names.join(", "), values.join(", "))
 }
 
-/// Whether a schema change concerns the table `name` or something that belongs to it.
+/// Whether a schema change concerns the table `oid`, one of its columns or one of its constraints.
 fn on_table(change: &SchemaChange, oid: u32, base: &CatalogSnapshot, parent: &CatalogSnapshot) -> bool {
     let snap = if change.kind == ChangeKind::Removed { base } else { parent };
     let addr = change.address;
     match addr.class {
-        ObjClass::Relation => addr.oid == oid || snap.index(addr.oid).is_some_and(|i| i.table == oid),
+        ObjClass::Relation => addr.oid == oid,
         ObjClass::Constraint => snap.constraint(addr.oid).is_some_and(|c| c.table == oid),
         _ => false,
     }
@@ -679,6 +696,96 @@ fn keeps_meaning(base: &CatalogSnapshot, parent: &CatalogSnapshot, type_oid: Oid
     }
 }
 
+fn branch_change(both_sides: bool) -> &'static str {
+    match both_sides {
+        true => "changed on both sides",
+        false => "changed on the branch (schema changes are not applied)",
+    }
+}
+
+/// Keys whose values differ, or that only one of the maps has.
+fn differing<V: PartialEq>(a: &BTreeMap<Oid, V>, b: &BTreeMap<Oid, V>) -> BTreeSet<Oid> {
+    a.keys().chain(b.keys()).copied().filter(|oid| a.get(oid) != b.get(oid)).collect()
+}
+
+/// Names of the objects that differ between `base` and `side` and that the schema diff does not
+/// describe: triggers, policies, rules, role memberships, and operators, extensions and the like.
+fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTreeSet<String>> {
+    let (a, b) = (base.data(), side.data());
+    let mut changed: Vec<ObjectAddress> =
+        differing(&a.triggers, &b.triggers).into_iter().map(|oid| ObjectAddress::new(ObjClass::Trigger, oid)).collect();
+    let mut unaddressed = BTreeSet::new();
+    for oid in differing(&a.ext, &b.ext) {
+        let Some(object) = b.ext.get(&oid).or_else(|| a.ext.get(&oid)) else { continue };
+        // These two have no object address of their own, so they are named here.
+        match object {
+            ExtObject::DefaultAcl(_) => unaddressed.insert(format!("default privileges with OID {oid}")),
+            ExtObject::RoleSetting(_) => unaddressed.insert(format!("role setting with OID {oid}")),
+            _ => {
+                changed.extend(ext_address(object));
+                false
+            }
+        };
+    }
+    for (oid, old) in &a.relations {
+        let Some(new) = b.relations.get(oid).filter(|new| *new != old) else { continue };
+        let policies = |list: &[pgarbor_catalog::model::Policy]| list.iter().map(|p| (p.oid, p.clone())).collect();
+        let rules = |list: &[pgarbor_catalog::model::Rule]| list.iter().map(|r| (r.oid, r.clone())).collect();
+        let policies = differing(&policies(&old.policies), &policies(&new.policies));
+        let rules = differing(&rules(&old.rules), &rules(&new.rules));
+        changed.extend(policies.into_iter().map(|oid| ObjectAddress::new(ObjClass::Policy, oid)));
+        changed.extend(rules.into_iter().map(|oid| ObjectAddress::new(ObjClass::Rewrite, oid)));
+    }
+
+    let path = SearchPath::parse("\"\"")?;
+    let old_env = CatalogEnv::new(base.clone(), &path, BOOTSTRAP_SUPERUSER)?;
+    let new_env = CatalogEnv::new(side.clone(), &path, BOOTSTRAP_SUPERUSER)?;
+    let mut names = unaddressed;
+    for address in changed {
+        let name = match describe(&new_env, &address)? {
+            Some(name) => Some(name),
+            None => describe(&old_env, &address)?,
+        };
+        names.insert(name.unwrap_or_else(|| format!("{:?} with OID {}", address.class, address.oid)));
+    }
+    let role = |oid: Oid| side.role(oid).or_else(|| base.role(oid)).map_or_else(|| oid.to_string(), |r| r.name.clone());
+    for oid in differing(&a.memberships, &b.memberships) {
+        if let Some(m) = b.memberships.get(&oid).or_else(|| a.memberships.get(&oid)) {
+            names.insert(format!("membership of role {} in role {}", role(m.member), role(m.role)));
+        }
+    }
+    Ok(names)
+}
+
+fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
+    let class = match object {
+        ExtObject::Operator(_) => ObjClass::Operator,
+        // Keyed by the OID of its function.
+        ExtObject::Aggregate(_) => ObjClass::Proc,
+        ExtObject::OpFamily(_) => ObjClass::OpFamily,
+        ExtObject::OpClass(_) => ObjClass::OpClass,
+        ExtObject::Cast(_) => ObjClass::Cast,
+        ExtObject::Conversion(_) => ObjClass::Conversion,
+        ExtObject::Collation(_) => ObjClass::Collation,
+        ExtObject::Extension(_) => ObjClass::Extension,
+        ExtObject::TsConfig(_) => ObjClass::TsConfig,
+        ExtObject::Statistic(_) => ObjClass::Statistic,
+        ExtObject::TsDict(_) => ObjClass::TsDictionary,
+        ExtObject::Language(_) => ObjClass::Language,
+        ExtObject::Transform(_) => ObjClass::Transform,
+        ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
+        ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) => return None,
+    };
+    Some(ObjectAddress::new(class, object.oid()))
+}
+
+/// Whether two catalogs define the same objects. What ANALYZE collected is not part of a definition.
+fn same_schema(a: &CatalogData, b: &CatalogData) -> bool {
+    let definitions = |data: &CatalogData| CatalogData { stats: BTreeMap::new(), ..data.clone() };
+    definitions(a) == definitions(b)
+}
+
 fn schema_conflicts(
     ours: &[SchemaChange],
     theirs: &[SchemaChange],
@@ -689,8 +796,7 @@ fn schema_conflicts(
 ) {
     for change in ours {
         let both = theirs.iter().any(|c| c.object_type == change.object_type && c.name == change.name);
-        let what = if both { "changed on both sides" } else { "changed on the branch (schema changes are not applied)" };
-        conflicts.push(format!("{} {} {what}", change.object_type, change.name));
+        conflicts.push(format!("{} {} {}", change.object_type, change.name, branch_change(both)));
     }
     for t in changed {
         for column in base.relation(t.table.oid).into_iter().flat_map(|r| &r.columns).filter(|c| !c.dropped) {

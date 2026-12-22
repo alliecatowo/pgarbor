@@ -233,7 +233,7 @@ impl Session {
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
         let param_status = self.guc.take_reported_changes();
-        Ok(StatementOutput { result, notices, param_status })
+        Ok(StatementOutput { result, notices, param_status, result_formats: Vec::new() })
     }
 
     /// One bind/plan/execute attempt (steps 2-6). Notices are appended to `notices` as they arise.
@@ -296,11 +296,22 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
+            // A partitioned table is clustered one partition per transaction.
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } => {
+                let env = self.refresh_env()?;
+                let kind = targets.first().and_then(|t| env.snapshot().relation(*t)).map(|r| r.kind);
+                if kind == Some(pgarbor_catalog::model::RelKind::PartitionedTable) {
+                    self.prevent_in_transaction_block("CLUSTER")?
+                }
+            }
             BoundStatement::Vacuum(v) if v.vacuum => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
+            }
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
+                self.prevent_in_transaction_block(command)?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets, .. } => {
                 let env = self.refresh_env()?;
@@ -589,6 +600,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Ext(e) => e.tag(),
         S::Grant { revoke: true, .. } | S::RevokeRole { .. } => "REVOKE",
         S::Grant { .. } | S::GrantRole(_) => "GRANT",
+        S::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
         S::ReassignOwned { .. } => "REASSIGN OWNED",
         S::DropOwned { .. } => "DROP OWNED",
         S::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW",
@@ -624,7 +636,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }

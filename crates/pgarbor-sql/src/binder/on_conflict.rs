@@ -33,7 +33,7 @@
 //!   UPDATE command cannot affect row a second time` HINT `Ensure that no rows proposed for insertion
 //!   within the same command have duplicate constrained values.`
 use pgarbor_catalog::Index;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
 
 use super::coerce::coerce_to_boolean;
@@ -44,7 +44,7 @@ use super::scope::{add_namespace_for_range, add_range_entry, mark_access, Access
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
+use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
@@ -98,7 +98,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
 }
 
 /// PG 42P10 raised by `infer_arbiter_indexes` (plancat.c) when no index matches.
-fn no_arbiter_error() -> PgError {
+pub(super) fn no_arbiter_error() -> PgError {
     PgError::new(
         SqlState::INVALID_COLUMN_REFERENCE,
         "there is no unique or exclusion constraint matching the ON CONFLICT specification",
@@ -168,11 +168,28 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     }
     attnums.sort_unstable();
     let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
-    if planned_later(b) {
-        // PG picks the arbiter indexes when the statement is planned.
+    // PG picks the arbiter indexes when the statement is planned. Over a view they are those of its base
+    // table, which `view_dml::rewrite_insert` matches once the view is expanded.
+    if planned_later(b) || target.kind == pgarbor_catalog::model::RelKind::View {
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }
+    let indexes = match_arbiters(b, target, &attnums, &exprs, predicate.as_ref())?;
+    Ok(Arbiter { indexes, any_unique: false, index_predicate: None, spec })
+}
 
+/// Whether the statement is only analyzed here: a definition to be stored, or a routine body to validate.
+fn planned_later(b: &Binder) -> bool {
+    b.storing_definition || super::plhook::defer_arbiter_inference(b.src)
+}
+
+/// The unique indexes of `target` over exactly the columns `attnums` (sorted) and expressions `exprs`.
+pub(super) fn match_arbiters(
+    b: &mut Binder,
+    target: &TargetTable,
+    attnums: &[i16],
+    exprs: &[BoundExpr],
+    predicate: Option<&BoundExpr>,
+) -> Result<Vec<Oid>> {
     let env = b.env;
     let mut matched: Vec<&Index> = Vec::new();
     for idx in env.snapshot().indexes_of(target.oid) {
@@ -180,14 +197,14 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             Some(cols) if cols == attnums => {}
             _ => continue,
         }
-        if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
+        if let (Some(stored), Some(want)) = (&idx.predicate, predicate) {
             // A partial index arbitrates only when the written predicate is the index predicate.
             let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
             if &have != want {
                 continue;
             }
         }
-        if index_expressions_match(b, idx, target, &exprs)? {
+        if index_expressions_match(b, idx, target, exprs)? {
             matched.push(idx);
         }
     }
@@ -195,7 +212,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
-    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None, spec })
+    Ok(matched.iter().map(|i| i.oid).collect())
 }
 
 /// `ON CONSTRAINT name`: the index backing the named constraint of the target (PG
@@ -243,11 +260,6 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
     }
     check_arbiters_immediate(&[idx], target)?;
     Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
-}
-
-/// Whether the statement is only analyzed here: a definition to be stored, or a routine body to validate.
-fn planned_later(b: &Binder) -> bool {
-    b.storing_definition || super::plhook::defer_arbiter_inference(b.src)
 }
 
 /// Deferrable unique/exclusion indexes cannot arbitrate: PG raises this from the executor
@@ -404,11 +416,19 @@ pub(super) fn mark_reads(b: &mut Binder, on_conflict: &BoundOnConflict, target_r
         read.extend(std::mem::take(&mut excluded.access.select_cols));
     }
     if let Some(target) = scope.range_table.get_mut(index(target_rt)) {
-        for attnum in read {
-            mark_access(&mut target.access, AccessKind::Select, attnum);
-        }
+        let live = (1i16..).zip(&target.columns).filter(|(_, c)| !c.dropped).map(|(attnum, _)| attnum);
+        mark_target_reads(&mut target.access, &read, live);
     }
     Ok(())
+}
+
+/// Record `SELECT` on `read`. Attribute 0, an expression key of a named constraint, is the whole row, so
+/// it reads each of the `live` columns.
+fn mark_target_reads(access: &mut AccessNeeded, read: &[i16], live: impl Iterator<Item = i16>) {
+    let whole_row = if read.contains(&0) { live.collect() } else { Vec::new() };
+    for &attnum in read.iter().chain(&whole_row) {
+        mark_access(access, AccessKind::Select, attnum);
+    }
 }
 
 /// Make sure the target (rt 1) is visible in the namespace for the SET and WHERE expressions.
@@ -431,6 +451,15 @@ mod tests {
         assert_eq!(candidate_key_set(true, false, false, false, &[Some(1)]), None);
         assert_eq!(candidate_key_set(true, false, true, true, &[Some(1)]), None);
         assert_eq!(candidate_key_set(true, false, true, false, &[]), None);
+    }
+
+    #[test]
+    fn an_expression_key_of_a_constraint_reads_the_whole_row() {
+        let mut access = AccessNeeded::default();
+        mark_target_reads(&mut access, &[2], [1, 2, 4].into_iter());
+        assert_eq!(access.select_cols, vec![2]);
+        mark_target_reads(&mut access, &[2, 0], [1, 2, 4].into_iter());
+        assert_eq!(access.select_cols, vec![1, 2, 4]);
     }
 
     #[test]

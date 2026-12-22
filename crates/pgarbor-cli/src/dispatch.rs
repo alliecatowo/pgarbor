@@ -21,6 +21,8 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Dump(a) => cmd::dump::run(ctx, a),
         Command::Import(a) => cmd::import::run(ctx, a),
         Command::Branch(b) => cmd::branch::run(ctx, b),
+        Command::Completions(a) => cmd::completions::run(ctx, a),
+        Command::Man(a) => cmd::man::run(ctx, a),
     }
 }
 

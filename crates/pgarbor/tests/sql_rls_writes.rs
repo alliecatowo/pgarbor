@@ -93,6 +93,33 @@ fn copy_respects_policies() {
 }
 
 #[test]
+fn merge_checks_an_inheritance_childs_old_row_before_its_triggers() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE p(id int, v int)",
+        "CREATE TABLE c() INHERITS (p)",
+        "INSERT INTO c VALUES (1, 10)",
+        "CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER skip BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION skip()",
+        "GRANT SELECT, UPDATE, DELETE ON p TO u",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON p FOR SELECT USING (true)",
+        "CREATE POLICY w ON p FOR UPDATE USING (false)",
+        "CREATE POLICY d ON p FOR DELETE USING (false)",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    let denied = "target row violates row-level security policy (USING expression) for table \"p\"";
+    for action in ["UPDATE SET v = 1", "DELETE"] {
+        let sql = format!("MERGE INTO p USING (VALUES (1)) x(id) ON p.id = x.id WHEN MATCHED THEN {action}");
+        assert_eq!(error(&mut s, &sql), ("42501".into(), denied.into()), "{sql}");
+    }
+}
+
+#[test]
 fn a_column_grant_reads_through_policies() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
@@ -111,5 +138,54 @@ fn a_column_grant_reads_through_policies() {
     assert_eq!(count(&mut s, "SELECT count(*) FROM c"), Datum::Int8(1));
     for sql in ["SELECT b FROM c", "SELECT * FROM c", "SELECT a FROM c WHERE b = 1"] {
         assert_eq!(error(&mut s, sql), ("42501".into(), "permission denied for table c".into()), "{sql}");
+    }
+}
+
+#[test]
+fn a_locking_read_through_a_view_applies_the_view_owners_update_policies() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE ROLE own; CREATE ROLE cal; GRANT CREATE ON SCHEMA public TO own;
+        CREATE TABLE t(id int); INSERT INTO t VALUES (1), (2), (3); ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+        GRANT SELECT, UPDATE ON t TO own, cal;
+        CREATE POLICY s ON t FOR SELECT USING (true);
+        CREATE POLICY uo ON t FOR UPDATE TO own USING (id <= 2);
+        CREATE POLICY uc ON t FOR UPDATE TO cal USING (id >= 2);
+        SET ROLE own; CREATE VIEW v AS SELECT id FROM t; CREATE VIEW vv AS SELECT id FROM (SELECT id FROM v) q; RESET ROLE;
+        CREATE VIEW vi WITH (security_invoker) AS SELECT id FROM t;
+        GRANT SELECT, UPDATE ON v, vv, vi TO cal; SET ROLE cal");
+    let locked = |s: &mut Session, from: &str| count(s, &format!("SELECT string_agg(id::text, ',') FROM (SELECT id FROM {from} FOR UPDATE) x"));
+    for (from, ids) in [("v", "1,2"), ("vv", "1,2"), ("vi", "2,3"), ("t", "2,3")] {
+        assert_eq!(locked(s, from), Datum::text(ids), "{from}");
+    }
+}
+
+/// A row locked at two query levels has each UPDATE policy condition once (PG `list_append_unique`).
+#[test]
+fn nested_row_locks_apply_the_update_policy_once() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(a int)",
+        "INSERT INTO t VALUES (1), (2)",
+        "CREATE FUNCTION f(int) RETURNS bool LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE NOTICE 'f %', $1; RETURN true; END$$",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON t FOR SELECT USING (true)",
+        "CREATE POLICY w ON t FOR UPDATE USING (f(a))",
+        "GRANT SELECT, UPDATE ON t TO u",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    for sql in [
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM (SELECT * FROM t FOR UPDATE) x FOR UPDATE",
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM t FOR SHARE) y FOR UPDATE) x FOR UPDATE",
+    ] {
+        let output = s.simple_query(sql).expect(sql);
+        let notices: Vec<_> = output.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect();
+        assert_eq!(notices, ["f 1", "f 2"], "{sql}");
     }
 }

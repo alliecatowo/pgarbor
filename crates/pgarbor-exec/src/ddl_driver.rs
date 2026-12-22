@@ -17,11 +17,32 @@
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::{CatalogTxn, DdlOutcome, FollowUp};
-use pgarbor_common::Result;
+use std::ops::Bound;
+
+use pgarbor_common::{KvIter, KvRead, Result};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
-use crate::txn::ExecCatalogStore;
+use crate::txn::{ExecCatalogStore, ExecTxn};
+
+/// The latest committed catalog merged with this transaction's own writes, not the statement's
+/// snapshot. Used after a [`crate::error::catalog_retry`] to see what the lock holder committed.
+pub(crate) struct LatestCatalog<'a> {
+    pub(crate) txn: &'a dyn ExecTxn,
+}
+
+impl KvRead for LatestCatalog<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let rows = self.txn.latest_scan_vec(Bound::Included(key), Bound::Included(key), 1)?;
+        Ok(rows.into_iter().next().map(|(_, value)| value))
+    }
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let rows = self.txn.latest_scan_vec(lower, upper, usize::MAX)?;
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+}
+
+use pgarbor_catalog::ddl::role::MD5_PASSWORD_WARNING;
 
 /// Unique-per-call stamp for `finish_statement` (module docs, step 4).
 pub fn next_stamp(txn_id: u64) -> u64 {
@@ -74,7 +95,12 @@ pub fn run_ddl<T>(
         crate::event_trigger::note_drop();
     }
     crate::event_trigger::record_ddl(&env, &cx.se.env, &res.outcome)?;
+    // The catalog raises the MD5 deprecation warning without seeing settings.
+    let md5_warnings = cx.se.guc.get("md5_password_warnings").as_deref() != Some("off");
     for n in &res.outcome.notices {
+        if !md5_warnings && n.message == MD5_PASSWORD_WARNING {
+            continue;
+        }
         cx.notice(n.clone());
     }
     for f in &res.outcome.follow_ups {

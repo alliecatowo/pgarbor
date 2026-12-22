@@ -13,7 +13,7 @@
 //! | `current_setting(name)` / `(name, missing_ok)` | `guc.get`; unknown -> 42704 `unrecognized configuration parameter "x"` unless `missing_ok` (then NULL). |
 //! | `pg_advisory_lock[_shared]`, `pg_advisory_xact_lock[_shared]`, `pg_try_advisory_*`, `pg_advisory_unlock[_shared]`, `pg_advisory_unlock_all` | `ExecTxn::advisory_*`: `(bigint)` -> `AdvisoryKey::Single`, `(int4, int4)` -> `AdvisoryKey::Pair`; `lock` forms and `unlock_all` return void (`void_result()`, a non-NULL empty text, rendered as `""`), `try` forms boolean, unlock forms boolean plus the WARNING from `UnlockResult::warning` pushed to `cx.se.notice`. Scope: session for `pg_advisory_lock*`/`pg_try_advisory_lock*`, transaction for `*_xact_*`. |
 //! | `pg_sleep(float8)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)` | sleep in slices of <= 10 ms calling `ex.check_interrupts()` between slices (cancel/statement_timeout must interrupt); returns void (`Null`). |
-//! | `txid_current()`, `pg_current_xact_id()` | `Int8(txn_id)`, assigning the id (`ExecTxn::request_xid`); the `_if_assigned` forms return NULL until a write or an earlier `txid_current()` assigned one (`ExecTxn::xid_assigned`). |
+//! | `txid_current()`, `pg_current_xact_id()` | `Int8(xid)`, assigning the id (`ExecTxn::request_xid`); the `_if_assigned` forms return NULL until a write or an earlier `txid_current()` assigned one (`ExecTxn::xid`). |
 //! | `txid_status(bigint)`, `pg_xact_status(xid8)` | 0 -> NULL; ids >= `ExecTxn::next_txn_id` -> 22023 `transaction ID N is in the future` (N unsigned); `committed` below the current id, `in progress` for it, NULL otherwise (v1 approximation). |
 //! | `pg_last_committed_xact()` | 0A000 (`track_commit_timestamp` is off in PG by default: `could not get commit timestamp data`, 55000, HINT `Make sure the configuration parameter "track_commit_timestamp" is set.`). |
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
@@ -28,6 +28,7 @@ use std::time::{Duration};
 use pgarbor_common::time::{Instant};
 
 use pgarbor_catalog::model::common::acl_mode;
+use pgarbor_catalog::model::relation::Persistence;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope};
@@ -271,6 +272,16 @@ fn sleep_for(ex: &Executor, total: Duration) -> Result<()> {
     }
 }
 
+/// Run a sequence write. PostgreSQL lets a read-only transaction advance a temporary sequence, and only
+/// that one, even from a statement that is writing a temporary table.
+fn with_sequence_writes<T>(ex: &mut Executor, relid: Oid, write: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+    let temp = ex.se().env.snapshot().sequence(relid).is_some_and(|s| s.persistence == Persistence::Temp);
+    let previous = ex.txn().set_temp_writes(temp);
+    let written = write(ex);
+    ex.txn().set_temp_writes(previous);
+    written
+}
+
 /// Scalar dispatch by `pg_proc.proname` (module docs).
 fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     if index_method::functions::NAMES.contains(&name) {
@@ -282,7 +293,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             let relid = oid_arg(args, 0)?;
             let params = sequence_params(ex, relid)?;
             perm::require_sequence_privilege(ex.se(), relid, acl_mode::USAGE | acl_mode::UPDATE)?;
-            let v = ex.txn().seq_nextval(relid, &params)?;
+            let v = with_sequence_writes(ex, relid, |ex| ex.txn().seq_nextval(relid, &params))?;
             Ok(Datum::Int8(v))
         }
         "currval" => {
@@ -302,7 +313,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             let is_called = bool_or(args, 2, true);
             let params = sequence_params(ex, relid)?;
             perm::require_sequence_privilege(ex.se(), relid, acl_mode::UPDATE)?;
-            let v = ex.txn().seq_setval(relid, &params, value, is_called)?;
+            let v = with_sequence_writes(ex, relid, |ex| ex.txn().seq_setval(relid, &params, value, is_called))?;
             Ok(Datum::Int8(v))
         }
         "set_config" => {
@@ -410,15 +421,10 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         }
         // `txid_current()` assigns the id (PG GetTopTransactionId); the `_if_assigned` forms never assign one.
         "txid_current" | "pg_current_xact_id" => {
-            ex.txn().request_xid();
-            Ok(Datum::Int8(ex.txn().txn_id() as i64))
+            Ok(Datum::Int8(ex.txn().request_xid() as i64))
         }
         "txid_current_if_assigned" | "pg_current_xact_id_if_assigned" => {
-            if ex.txn().xid_assigned() {
-                Ok(Datum::Int8(ex.txn().txn_id() as i64))
-            } else {
-                Ok(Datum::Null)
-            }
+            Ok(ex.txn().xid().map_or(Datum::Null, |xid| Datum::Int8(xid as i64)))
         }
         "txid_current_snapshot" | "pg_current_snapshot" => {
             let (xmin, xmax, running) = ex.txn().xid_snapshot();
@@ -437,7 +443,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                     format!("transaction ID {id} is in the future"),
                 ));
             }
-            let current = ex.txn().txn_id();
+            let current = ex.txn().xid().unwrap_or_else(|| ex.txn().txn_id());
             let status = if id < current {
                 "committed"
             } else if id == current {

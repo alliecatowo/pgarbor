@@ -132,6 +132,13 @@ impl Session {
         })
     }
 
+    /// [`Session::simple_query_streaming_checked`] for a consumer that encodes rows before commit and
+    /// so also needs their result formats (a BINARY cursor's FETCH).
+    pub fn simple_query_streaming_checked_output<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
+    where C: FnMut(&Session, &StatementOutput) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        stack::deep(|| self.run_simple_string(sql, &mut check, &mut emit))
+    }
+
     /// Check each result before commit and emit the completed statement only afterwards. The emit
     /// callback is for delivery (transport failure can stop the query string after a commit).
     pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
@@ -165,6 +172,7 @@ impl Session {
                     result: StatementResult::Empty,
                     notices: self.take_notices(),
                     param_status: self.guc.take_reported_changes(),
+                    result_formats: Vec::new(),
                 };
                 if let Err(error) = check_output(self, &output) {
                     self.fail_query(&mut out, StepFailure { error, notices: output.notices });

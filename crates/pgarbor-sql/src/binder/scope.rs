@@ -44,12 +44,13 @@
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
+use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
 use super::context::Binder;
 use super::stored::virtual_generation_exprs;
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
+use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
 use crate::names::QualName;
 
 /// What kind of statement owns the scope (affects which pseudo columns/hidden rules apply).
@@ -107,6 +108,9 @@ pub struct NsItem {
     /// The item is the view a DML statement modifies: `columns` are the view's, while the range entry is the
     /// view's base table.
     pub view: Option<ViewRow>,
+    /// The item is a `USING .. AS x` alias. No range entry goes by that name, so where it cannot be
+    /// referenced it does not exist.
+    pub using_alias: bool,
 }
 
 /// The view behind a DML target item.
@@ -148,6 +152,9 @@ pub struct QueryScope {
     pub aggs_allowed_here: bool,
     /// Lateral-visibility generation counter used by `from`/`join` while processing a FROM list.
     pub from_depth: u32,
+    /// A sub-select in this level's FROM clause is being bound: an aggregate of this level met there
+    /// is misplaced.
+    pub in_from_subquery: bool,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -172,6 +179,7 @@ impl QueryScope {
             has_sublinks: false,
             aggs_allowed_here: false,
             from_depth: 0,
+            in_from_subquery: false,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }
@@ -207,7 +215,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     // generation expression (table expression scopes keep the stored slots: that is where the
     // expressions themselves are bound).
     if let Some(rel_oid) = expandable_relation(b, rt_index)? {
-        for (slot, expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+        for (slot, mut expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+            // A generation expression that is just another column would be indistinguishable from
+            // that column, which reports its own attribute number to the client.
+            if matches!(expr.kind, ExprKind::Column(_)) {
+                expr = relabel_to_itself(expr);
+            }
             if let Some(col) = item.columns.get_mut(slot) {
                 if let Ok(attnum) = attnum_of(slot) {
                     b.scope_mut()?.virtual_origins.push((expr.clone(), crate::ir::ColumnOrigin { table: rel_oid, attnum }));
@@ -223,7 +236,7 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
                 .scope()?
                 .namespace
                 .iter()
-                .any(|ns| ns.rel_visible && ns.cols_visible && ns.alias.as_deref() == Some(alias));
+                .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }
@@ -233,9 +246,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     Ok(())
 }
 
-/// Whether the bare `name` is a visible range entry at any query level.
-pub(super) fn names_relation(b: &Binder, name: &str, pos: Option<u32>) -> Result<bool> {
-    Ok(find_rel_item(b, None, name, pos)?.is_some())
+/// `expr` under a relabel to its own type (no runtime effect).
+fn relabel_to_itself(expr: BoundExpr) -> BoundExpr {
+    let ty = expr.ty;
+    let plan = CastPlan { from: ty, to: ty, context: CastContext::Implicit, steps: vec![CastStep::Relabel] };
+    let cast = CastExpr { arg: expr, plan, form: CoercionForm::Implicit };
+    BoundExpr { kind: ExprKind::Cast(Box::new(cast)), ty }
 }
 
 /// Whether the bare `name` is a column of some visible range entry (at any query level), as opposed to
@@ -494,6 +510,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         lateral_only: false,
         lateral_ok: false,
         view: None,
+        using_alias: false,
     })
 }
 
@@ -551,6 +568,14 @@ fn mark_refs(scope: &mut QueryScope, refs: &[ColumnRef]) {
     for c in refs {
         if let Some(entry) = (c.rt_index as usize).checked_sub(1).and_then(|i| scope.range_table.get_mut(i)) {
             mark_access(&mut entry.access, AccessKind::Select, c.attnum);
+            // A whole-row reference reads every column.
+            if c.attnum == 0 {
+                for (i, column) in entry.columns.iter().enumerate() {
+                    if !column.dropped {
+                        mark_access(&mut entry.access, AccessKind::Select, (i + 1) as i16);
+                    }
+                }
+            }
         }
     }
 }

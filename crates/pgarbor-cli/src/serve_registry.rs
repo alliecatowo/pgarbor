@@ -5,7 +5,7 @@
 //! ## Files (next to the database)
 //! * `<db>.serve.json` - [`crate::reports::ServeInfo`] as pretty JSON, `format = "pgarbor-serve/1"`.
 //!   Written atomically (write `<db>.serve.json.tmp`, `fsync`, `rename`) by `serve` after the listener
-//!   is up; rewritten whenever listeners change (on-demand listeners); removed on clean shutdown.
+//!   is up; rewritten whenever listeners change (on-demand listeners) or a branch is renamed; removed on clean shutdown.
 //! * `<db>.serve.sock` - control socket (unix only, see `control.rs`). If the path would exceed
 //!   100 bytes use `<temp_dir>/pgarbor-<16 hex of DefaultHasher(db absolute path)>.sock`.
 //!
@@ -124,7 +124,7 @@ mod tests {
             db_path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned(),
             db_uuid: "test-db".to_owned(),
             started_unix_ms: 1,
-            listeners: vec![ListenerInfo { branch: "main".into(), host: "127.0.0.1".into(), port: 5432, socket_dir: None, on_demand: false }],
+            listeners: vec![ListenerInfo { branch: "main".into(), branch_id: None, host: "127.0.0.1".into(), port: 5432, socket_dir: None, on_demand: false }],
             control: Some(ControlEndpoint { unix_path: "/tmp/test.sock".into() }),
         }
     }

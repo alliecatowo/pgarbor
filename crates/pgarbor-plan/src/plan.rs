@@ -167,6 +167,9 @@ pub struct Plan {
     pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
+    /// Privileges on relations the query names in a part the plan dropped, so that no scan checks
+    /// them.
+    pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Catalog snapshot version the plan was made against.
     pub catalog_version: CatalogVersion,
 }
@@ -353,6 +356,17 @@ pub struct TableRef {
 pub struct ResultNode {
     pub exprs: Vec<BoundExpr>,
     pub one_time_filter: Option<BoundExpr>,
+    /// Relations whose scans this node replaces: never opened, but their `SELECT` privileges are
+    /// still checked (PG `ExecCheckPermissions` covers the whole range table).
+    pub unscanned: Vec<UnscannedRelation>,
+}
+
+/// What the privilege check of a removed scan needs.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnscannedRelation {
+    pub table: TableRef,
+    pub is_virtual: bool,
 }
 
 /// Sequential scan. Output row: table row (`ncols` slots) [+ rowid]. `filter` is evaluated over the
@@ -1016,6 +1030,9 @@ pub struct MergeSpec {
     pub source_marker_slot: u32,
     /// Input slot of each target attnum (index = attnum - 1; `None` for dropped columns): the old row.
     pub target_slots: Vec<Option<u32>>,
+    /// The join condition over the INPUT row. READ COMMITTED EvalPlanQual re-checks it against the
+    /// latest target version (a concurrently updated row may no longer join its source row).
+    pub on_condition: Option<BoundExpr>,
     pub actions: Vec<MergePlanAction>,
 }
 

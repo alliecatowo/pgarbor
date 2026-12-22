@@ -86,10 +86,13 @@ pub struct PlannerState<'a> {
     /// sub-selects are converted to physical plans after `build_query` has left their WITH scopes, so
     /// `planner::plan_logical` re-installs this snapshot while converting a level.
     pub level_cte_scopes: Vec<Vec<std::sync::Arc<CteScope>>>,
-    /// Relations the plan reads (for `PlanDeps`).
+    /// What relations the plan names but does not scan require (`Plan::unscanned`).
+    pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
     /// See `Plan::lock_access`.
     pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Relations the plan reads (for `PlanDeps`).
     pub dep_relations: Vec<Oid>,
     pub dep_types: Vec<Oid>,
     pub dep_functions: Vec<Oid>,
@@ -120,6 +123,7 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             view_access: Vec::new(),
             lock_access: Vec::new(),
+            unscanned: Vec::new(),
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
             dep_functions: Vec::new(),

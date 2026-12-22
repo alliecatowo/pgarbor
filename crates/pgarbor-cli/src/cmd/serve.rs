@@ -4,7 +4,8 @@
 //! 1. Resolve target (`paths::resolve_target`), `signals::install()`.
 //! 2. `open::open_database(path, OpenSpec{read_only: opts.read_only, ..existing()})`; errors map to
 //!    exit 5 (missing), 3 (corrupt; stderr must contain `corrupt`), 4 (locked).
-//! 3. `branch = paths::bind_branch(&db, &target)`.
+//! 3. `bound = paths::bind_listener_branch(&db, &target)`: exit 5 when the branch does not exist. The
+//!    listener is bound to the branch id, so it stays on its branch when SQL renames it.
 //! 4. Build `pgarbor_wire::ServerConfig`: `ServerConfig::loopback(&branch)` then
 //!    `listen = [Tcp{host, port}]` (+ `Unix{socket_dir, port}` when `--socket-dir`; with `--port 0` the
 //!    Unix port label is the real TCP port, bind TCP first then compute), `auth` from `--auth`
@@ -57,8 +58,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         &params.target.db_path,
         &crate::open::OpenSpec { read_only: opts.read_only, ..crate::open::OpenSpec::existing() },
     )?;
-    let branch = crate::paths::bind_branch(&db, &params.target)?;
-    let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch);
+    let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
+    let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: opts.host.clone(), port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
         cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port: opts.port });
@@ -101,6 +102,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 .unwrap_or(0),
             listeners: vec![crate::reports::ListenerInfo {
                 branch: branch.clone(),
+                branch_id: Some(branch_id.to_hyphenated()),
                 host: opts.host.clone(),
                 port: addr.port(),
                 socket_dir: socket_dir.clone(),
@@ -116,6 +118,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 crate::control::ControlConfig {
                     db_path: params.target.db_path.clone(),
                     primary_branch: branch.clone(),
+                    primary_branch_id: branch_id,
                     primary_host: opts.host.clone(),
                     primary_port: addr.port(),
                     template: cfg,

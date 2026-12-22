@@ -209,3 +209,69 @@ fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
         execute(s, "DELETE FROM log; DROP TABLE p, r");
     }
 }
+
+#[test]
+fn detaching_a_referenced_partition_checks_references() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    execute(s, "CREATE TABLE f(a int REFERENCES p)");
+    execute(s, "INSERT INTO p VALUES (1), (11)");
+    execute(s, "INSERT INTO f VALUES (1)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"f_a_fkey_1\"");
+    execute(s, "ALTER TABLE p DETACH PARTITION c2");
+}
+
+#[test]
+fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    execute(s, "CREATE TABLE f(a int) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE f1 PARTITION OF f DEFAULT");
+    execute(s, "INSERT INTO p VALUES (1), (11)");
+    execute(s, "INSERT INTO f VALUES (1), (50), (NULL)");
+    execute(s, "CREATE TABLE g(a int)");
+    execute(s, "INSERT INTO g VALUES (1), (50)");
+    execute(s, "ALTER TABLE g ADD CONSTRAINT g_fk FOREIGN KEY (a) REFERENCES p NOT VALID");
+    // 50 has no referenced row in any partition, so only the reference to 1 blocks a detach.
+    execute(s, "ALTER TABLE p DETACH PARTITION c2");
+    fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"g_fk_1\"");
+}
+
+#[test]
+fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    let refused = |name: &str| format!("removing partition \"c1\" violates foreign key constraint \"{name}\"");
+    // The partition's own key to its parent.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        ALTER TABLE c1 ADD CONSTRAINT c1_fk FOREIGN KEY (ref) REFERENCES p;
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
+}
+
+#[test]
+fn detach_looks_for_departed_keys_in_a_complete_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    // The partial index matches the key columns and is older than the index of the constraint.
+    execute(s, "CREATE TABLE p(id int UNIQUE) PARTITION BY LIST (id);
+        CREATE TABLE c1(id int);
+        CREATE UNIQUE INDEX aaa ON c1 (id) WHERE id > 1;
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1, 2);
+        CREATE TABLE r(id int REFERENCES p (id));
+        INSERT INTO p VALUES (1); INSERT INTO r VALUES (1)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", "removing partition \"c1\" violates foreign key constraint \"r_id_fkey_1\"");
+}

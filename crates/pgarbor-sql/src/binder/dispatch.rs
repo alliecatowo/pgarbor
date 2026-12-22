@@ -98,6 +98,8 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     if let Parsed::Ast(ast) = &stmt.parsed {
         if matches!(&**ast, Statement::Prepare { .. }) {
             b.scratch.insert(STMT_TEXT_KEY, stmt.text.clone());
+            b.scratch.insert(utility::PREPARE_POS_KEY, stmt.pos.to_string());
+            b.scratch.insert(utility::PREPARE_SOURCE_KEY, stmt.source.text().to_string());
         }
         if matches!(&**ast, Statement::Explain { .. }) {
             if let Some(pos) = utility::explain_body_pos(&stmt.text, stmt.pos) {
@@ -257,9 +259,18 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterIndexColumnOptions { if_exists, name, set } => {
             ddl_alter::bind_alter_index_column_options(b, *if_exists, name, *set)
         }
+        ExtraStatement::AlterIndexColumnStatistics { if_exists, name, column, target } => {
+            ddl_alter::bind_alter_index_column_statistics(b, *if_exists, name, column, *target)
+        }
         ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
+        }
+        ExtraStatement::AttachPartition { if_exists, name, partition, for_values } => {
+            ddl_alter::bind_attach_partition(b, *if_exists, name, partition, for_values)
+        }
+        ExtraStatement::AttachIndexPartition { name, partition } => {
+            ddl_alter::bind_attach_index_partition(b, name, partition)
         }
         ExtraStatement::AlterView { if_exists, name, actions } => {
             ddl_alter::bind_alter_view_options(b, *if_exists, name, actions)
@@ -285,6 +296,12 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::AlterTableCluster { if_exists, name, index } => {
             ddl_alter::bind_alter_table_cluster(b, *if_exists, name, index.as_ref())
+        }
+        ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit } => {
+            ddl_alter::bind_alter_table_inherit(b, *if_exists, name, parent, *inherit)
+        }
+        ExtraStatement::DetachPartition { if_exists, name, partition } => {
+            ddl_alter::bind_detach_partition(b, *if_exists, name, partition)
         }
         ExtraStatement::AlterTypeOwner { name, role } => ddl_alter_other::bind_alter_type_owner(b, name, role),
         ExtraStatement::AlterViewOwner { if_exists, name, role } => {

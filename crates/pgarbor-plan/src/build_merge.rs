@@ -133,6 +133,11 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             if c.dropped { None } else { in_vars.iter().position(|v| same_col(v, &probe)).map(|p| p as u32) }
         })
         .collect();
+    let on_condition = {
+        let c = simplify::simplify_expr(st, m.join_condition.clone())?;
+        let c = subplan::process_sublinks(st, c)?;
+        Some(remap_columns(c, &input_map)?)
+    };
     let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
     for w in &m.whens {
         let condition = match &w.condition {
@@ -235,7 +240,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         returning,
         returning_extra_from: None,
         returning_versions: false,
-        merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, actions }),
+        merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, on_condition, actions }),
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
 }

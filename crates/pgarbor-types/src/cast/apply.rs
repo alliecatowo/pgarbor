@@ -208,6 +208,25 @@ pub fn record_field_casts(
         )));
     }
 
+    // An inheriting table's row converts by column name (PG `ConvertRowtypeExpr`): the child may
+    // have more columns than the parent, in another order.
+    if ctx.env.rowtype_inherits(plan.from.oid, to.oid) {
+        let mut out = Vec::with_capacity(to_fields.len());
+        for tf in to_fields.iter() {
+            if tf.dropped {
+                out.push(None);
+                continue;
+            }
+            let (sf, sv) = from_fields
+                .iter()
+                .zip(&values)
+                .find(|(f, _)| !f.dropped && f.name == tf.name)
+                .ok_or_else(|| PgError::internal(format!("inherited column \"{}\" is missing", tf.name)))?;
+            out.push(Some((plan_cast(ctx.env, sf.type_id, tf.type_id, plan.context)?, sv.clone())));
+        }
+        return Ok(out);
+    }
+
     // Column-count check first (PG ExecEvalConvertRowtype), so no field is coerced for a bad row.
     let target_live = to_fields.iter().filter(|f| !f.dropped).count();
     let source_live = from_fields.iter().filter(|f| !f.dropped).count();

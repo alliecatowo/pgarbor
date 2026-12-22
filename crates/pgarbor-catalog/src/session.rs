@@ -217,6 +217,12 @@ pub trait SessionInfo {
         let _ = (oid, kind);
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "relation sizes are not available in this session"))
     }
+    /// The events view `view` supports (PG `relation_is_updatable`, `1 << CmdType` bits), optionally
+    /// for one column. The default is none: only a session with a binder can analyze a view.
+    fn view_updatable_events(&self, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
+        let _ = (view, include_triggers, column);
+        Ok(0)
+    }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())
