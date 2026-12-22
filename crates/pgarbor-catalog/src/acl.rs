@@ -520,7 +520,14 @@ pub fn merge_default_acl(
         };
         acl = aclupdate(graph, &acl, &m, chg, role, cascade)?;
     }
+    sort_items(&mut acl);
     Ok(acl)
+}
+
+/// PG `aclitemsort`: by grantee (PUBLIC first), then grantor, then privileges. PostgreSQL sorts the ACLs it
+/// makes from default privileges, and leaves them in that order.
+fn sort_items(acl: &mut Acl) {
+    acl.sort_by_key(|i| (i.grantee, i.grantor, u64::from(i.privileges) | (u64::from(i.grant_options) << 32)));
 }
 
 /// The explicit ACL a new object starts with (PG `get_user_default_acl`): the global entry (or the
@@ -540,6 +547,7 @@ pub fn user_default_acl(
     for item in schema.into_iter().flatten() {
         acl = aclupdate(graph, &acl, item, ModeChg::Add, owner, false)?;
     }
+    sort_items(&mut acl);
     Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
 }
 

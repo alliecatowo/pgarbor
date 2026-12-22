@@ -661,11 +661,12 @@ fn simple_privilege(
 }
 
 /// `has_largeobject_privilege`: NULL for a missing object. The executor supplies `find` (owner and
-/// ACL), because large objects live outside the catalog snapshot.
+/// ACL), because large objects live outside the catalog snapshot. Its second argument is true for the reading
+/// privilege, which PostgreSQL checks on the object as the running statement sees it.
 pub fn has_large_object_privilege(
     env: &CatalogEnv,
     args: &[Datum],
-    find: impl FnOnce(Oid) -> Result<Option<(Oid, Option<Acl>)>>,
+    find: impl FnOnce(Oid, bool) -> Result<Option<(Oid, Option<Acl>)>>,
 ) -> Result<Datum> {
     let p = split_args(args, 1)?;
     let user = user_of(env, p.user, true)?;
@@ -673,7 +674,7 @@ pub fn has_large_object_privilege(
         return Err(PgError::internal("large object argument must be an oid"));
     };
     let mask = parse_privs(text_arg(p.priv_arg)?, LARGEOBJECT_WORDS, false)?;
-    let Some((owner, acl)) = find(oid)? else {
+    let Some((owner, acl)) = find(oid, mask.plain & acl_mode::SELECT != 0)? else {
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
