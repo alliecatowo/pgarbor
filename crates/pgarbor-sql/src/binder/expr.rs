@@ -622,11 +622,54 @@ fn in_keyword_pos(src: &SourceMap, left: &Expr, negated: bool) -> Option<u32> {
     None
 }
 
+/// Byte offset where `operand` starts in the source, including its own prefix operators and opening
+/// parentheses: sqlparser's spans of `UnaryOp` and `Nested` cover only the expression inside.
+fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
+    use sqlparser::ast::UnaryOperator as U;
+    let bytes = src.text().as_bytes();
+    let (inner, parens) = match operand {
+        Expr::Nested(inner) => (inner, true),
+        Expr::UnaryOp { op, expr } if !matches!(op, U::Not) => (expr, false),
+        _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),
+    };
+    let mut i = operand_start(src, inner)?;
+    while i > 0 && is_blank(bytes[i - 1]) {
+        i -= 1;
+    }
+    if parens {
+        return Some(if i > 0 && bytes[i - 1] == b'(' { i - 1 } else { i });
+    }
+    let end = i;
+    while i > 0 && "+-*/<>=~!@#%^&|`?".contains(bytes[i - 1] as char) {
+        i -= 1;
+    }
+    Some(i + last_operator_piece(src.text().get(i..end)?))
+}
+
+/// Byte offset, within a run of operator characters, of the last operator PG's scan.l lexes from it
+/// (trailing `+`/`-` are trimmed from multi-character operators without any of `~!@#^&|`?%`).
+fn last_operator_piece(run: &str) -> usize {
+    let mut start = 0usize;
+    let mut last = 0usize;
+    while start < run.len() {
+        let rest = &run[start..];
+        let mut len = rest.len();
+        if len > 1 && !rest.chars().any(|c| "~!@#^&|`?%".contains(c)) {
+            while len > 1 && (rest.as_bytes()[len - 1] == b'+' || rest.as_bytes()[len - 1] == b'-') {
+                len -= 1;
+            }
+        }
+        last = start;
+        start += len;
+    }
+    last
+}
+
 /// Position of a prefix operator token: the run of non-blank text that ends just before the
 /// operand (skipping blanks and opening parentheses).
 fn unary_op_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
     let bytes = src.text().as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
         i -= 1;
     }
@@ -648,7 +691,7 @@ fn unary_op_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
 fn qualified_prefix_operator(src: &SourceMap, operand: &Expr) -> Option<(String, Option<u32>)> {
     let text = src.text();
     let bytes = text.as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && is_blank(bytes[i - 1]) {
         i -= 1;
     }
@@ -694,7 +737,7 @@ fn custom_prefix_operator(src: &SourceMap, op: &sqlparser::ast::UnaryOperator, o
     }
     let text = src.text();
     let bytes = text.as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && is_blank(bytes[i - 1]) {
         i -= 1;
     }
@@ -706,29 +749,16 @@ fn custom_prefix_operator(src: &SourceMap, op: &sqlparser::ast::UnaryOperator, o
     if run.is_empty() || run.contains("*/") || run.contains("--") {
         return None;
     }
-    // PG scan.l splits the run into operators (trailing `+`/`-` trimmed from multi-character
-    // operators without any of `~!@#^&|`?%`); the last one applies to the operand.
-    let mut start = 0usize;
-    let mut last = (0usize, run.len());
-    while start < run.len() {
-        let rest = &run[start..];
-        let mut len = rest.len();
-        if len > 1 && !rest.chars().any(|c| "~!@#^&|`?%".contains(c)) {
-            while len > 1 && (rest.as_bytes()[len - 1] == b'+' || rest.as_bytes()[len - 1] == b'-') {
-                len -= 1;
-            }
-        }
-        last = (start, start + len);
-        start += len;
-    }
-    let name = &run[last.0..last.1];
+    // The last operator lexed from the run applies to the operand.
+    let last = last_operator_piece(run);
+    let name = &run[last..];
     if name.len() < 2 && matches!(name, "-" | "+" | "~" | "@" | "#" | "!") {
         return None;
     }
     if matches!(name, "|/" | "||/" | "!!" | "@-@" | "?-" | "?|") {
         return None;
     }
-    Some((name.to_string(), Some(src.pos_of_byte(i + last.0))))
+    Some((name.to_string(), Some(src.pos_of_byte(i + last))))
 }
 
 /// Position of the `COLLATE` keyword of `operand COLLATE name`: the first token after the operand's
