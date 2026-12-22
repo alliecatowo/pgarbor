@@ -126,3 +126,24 @@ fn unreadable_text_search_values_are_refused_before_storage() {
     let stored = query("a".into(), 15);
     assert_eq!(tuple::decode_row(&tuple::encode_row(std::slice::from_ref(&stored)).unwrap()).unwrap(), [stored]);
 }
+
+#[test]
+fn phrase_distance_limit_is_enforced_before_storage() {
+    use pgarbor_common::SqlState;
+    use pgarbor_types::tsearch::query::{Node, Operand};
+    use pgarbor_types::tsearch::TsQuery;
+    use pgarbor_types::{tuple, Datum};
+
+    let word = |w: &str| Node::Val(Operand { word: w.into(), weight: 0, prefix: false });
+    // Nested so that the check must walk the whole tree.
+    let query = |distance| {
+        let root = Some(Node::negate(Node::and(word("x"), Node::phrase(word("a"), word("b"), distance))));
+        Datum::TsQuery(Box::new(TsQuery { root }))
+    };
+    let row = tuple::encode_row(&[query(16384)]).unwrap();
+    assert_eq!(tuple::decode_row(&row).unwrap(), [query(16384)]);
+    let mut out = Vec::new();
+    let error = tuple::encode_value(&query(16385), &mut out).unwrap_err();
+    assert_eq!(error.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    assert!(out.is_empty());
+}

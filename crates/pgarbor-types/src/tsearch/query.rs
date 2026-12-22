@@ -72,6 +72,17 @@ impl Node {
         Node::Not(Box::new(a))
     }
 
+    fn distances_in_range(&self) -> bool {
+        match self {
+            Node::Val(_) => true,
+            Node::Not(a) => a.distances_in_range(),
+            Node::And(a, b) | Node::Or(a, b) => a.distances_in_range() && b.distances_in_range(),
+            Node::Phrase(a, b, d) => {
+                i32::from(*d) <= MAX_DISTANCE && a.distances_in_range() && b.distances_in_range()
+            }
+        }
+    }
+
     pub fn count(&self) -> usize {
         match self {
             Node::Val(_) => 1,
@@ -313,6 +324,9 @@ impl TsQuery {
     pub(crate) fn check_storable(&self) -> Result<()> {
         if self.numnode() > MAX_NODES {
             return Err(too_long("tsquery is too large".into()));
+        }
+        if self.root.as_ref().is_some_and(|n| !n.distances_in_range()) {
+            return Err(distance_error());
         }
         for operand in self.operands() {
             super::check_no_nul(&operand.word)?;
