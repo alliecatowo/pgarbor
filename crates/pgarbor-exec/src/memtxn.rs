@@ -153,6 +153,14 @@ impl ExecTxn for MemTxn {
         Ok(())
     }
 
+    fn lock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+
+    fn unlock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+
     fn lock_relation(&mut self, _relid: RelId, _mode: LockMode, _policy: WaitPolicy) -> Result<bool> {
         self.relation_locks += 1;
         Ok(true)
