@@ -29,12 +29,12 @@
 //!   table_name, table_type` (`BASE TABLE` for r/p, `VIEW` for v, `FOREIGN` for f, `LOCAL TEMPORARY` for
 //!   temp), `self_referencing_column_name` NULL, `reference_generation` NULL, `user_defined_type_*`
 //!   NULL, `is_insertable_into` (`YES` for tables; views: `YES` when auto-updatable per
-//!   `pg_relation_is_updatable(oid, false) & 8`: PGArbor supports no auto-updatable views in v1 -> `NO`),
+//!   `pg_relation_is_updatable(oid, false) & 8`),
 //!   `is_typed` `NO`, `commit_action` NULL. Includes system tables/views of pg_catalog and
 //!   information_schema (they are in `builtin::SYSTEM_RELS` and `snapshot.relation()`).
 //! - **views**: relkind v: `table_catalog, table_schema, table_name, view_definition` (=
 //!   `deparse::viewdef` text, NULL if the user lacks privilege like PG: only owner/`pg_has_role`),
-//!   `check_option` (`NONE`, `LOCAL`, `CASCADED`), `is_updatable` / `is_insertable_into` (`NO`, v1),
+//!   `check_option` (`NONE`, `LOCAL`, `CASCADED`), `is_updatable` / `is_insertable_into` (from `view_updatable_events`),
 //!   `is_trigger_updatable` / `is_trigger_deletable` / `is_trigger_insertable_into` (`NO`).
 //! - **sequences**: `sequence_catalog, sequence_schema, sequence_name, data_type` (`smallint|integer|bigint`),
 //!   `numeric_precision` (16/32/64), `numeric_precision_radix` 2, `numeric_scale` 0, `start_value,
@@ -74,6 +74,7 @@
 //!   filtered by `pg_has_role(member, 'USAGE')`). PG does not recurse; this filter already covers inherited roles.
 //!   Builtin predefined-role memberships from `builtin::AUTH_MEMBERS` are included.
 //! - `views.view_definition` is `deparse::viewdef`, shown only when `pg_has_role(relowner, 'USAGE')` holds, as in PG.
+use crate::session::SessionInfo;
 use super::is_columns::describe_type_for_info_schema;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
@@ -124,6 +125,10 @@ struct Session<'a> {
     db_collate: String,
     db_ctype: String,
 }
+
+/// `pg_relation_is_updatable` bits.
+const INSERT_BIT: i32 = 1 << 3;
+const UPDATE_DELETE_BITS: i32 = (1 << 2) | (1 << 4);
 
 /// `YES` / `NO` as the information_schema `yes_or_no` domain.
 fn yes_no(b: bool) -> Datum {
@@ -341,12 +346,12 @@ impl<'a> Session<'a> {
     }
 
     /// `tables`: relkinds r, p (BASE TABLE), v (VIEW), f (FOREIGN); never matviews or sequences.
-    fn tables(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+    fn tables(&self, s: &'static SystemRel, info: &dyn SessionInfo) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
         for rel in self.all_relations() {
             let (table_type, insertable) = match rel.kind {
                 RelKind::Table | RelKind::PartitionedTable => ("BASE TABLE", true),
-                RelKind::View => ("VIEW", false),
+                RelKind::View => ("VIEW", info.view_updatable_events(rel.oid, false, None)? & INSERT_BIT != 0),
                 RelKind::ForeignTable => ("FOREIGN", false),
                 _ => continue,
             };
@@ -373,7 +378,7 @@ impl<'a> Session<'a> {
 
     /// `views`: relkind v. `view_definition` is shown only to the owner's members (PG
     /// `pg_has_role(relowner, 'USAGE')`).
-    fn views(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+    fn views(&self, s: &'static SystemRel, info: &dyn SessionInfo) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
         for rel in self.all_relations() {
             if rel.kind != RelKind::View || !self.relation_visible(rel)? {
@@ -392,14 +397,15 @@ impl<'a> Session<'a> {
             let instead_of = |event| {
                 self.snap.triggers_of(rel.oid).any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
             };
+            let events = info.view_updatable_events(rel.oid, false, None)?;
             let mut b = RowBuilder::new(s);
             b.set("table_catalog", d::text(&self.db_name))
                 .set("table_schema", d::text(self.ns_name(rel.namespace)?))
                 .set("table_name", d::text(&rel.name))
                 .set("view_definition", d::opt_text(definition.as_deref()))
                 .set("check_option", d::text(check_option))
-                .set("is_updatable", yes_no(false))
-                .set("is_insertable_into", yes_no(false))
+                .set("is_updatable", yes_no(events & UPDATE_DELETE_BITS == UPDATE_DELETE_BITS))
+                .set("is_insertable_into", yes_no(events & INSERT_BIT != 0))
                 .set("is_trigger_updatable", yes_no(instead_of(TriggerEvent::Update)))
                 .set("is_trigger_deletable", yes_no(instead_of(TriggerEvent::Delete)))
                 .set("is_trigger_insertable_into", yes_no(instead_of(TriggerEvent::Insert)));
@@ -756,7 +762,7 @@ impl VirtualRelation for IsTables {
     }
     fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
-        Session::new(ctx.env)?.tables(schema)
+        Session::new(ctx.env)?.tables(schema, ctx.session)
     }
 }
 
@@ -770,7 +776,7 @@ impl VirtualRelation for IsViews {
     }
     fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
-        Session::new(ctx.env)?.views(schema)
+        Session::new(ctx.env)?.views(schema, ctx.session)
     }
 }
 

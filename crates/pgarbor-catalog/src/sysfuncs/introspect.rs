@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `pg_sequence_parameters(oid)` | record `(start_value, minimum_value, maximum_value, increment, cycle_option, cache_size, data_type)` (`Int8`..., `Bool`, `Int8`, `Oid`) from `Sequence` |
 //! | `pg_sequence_last_value(oid)`, `pg_get_sequence_data(oid)` | from `session.sequence_state` (NULL when never called) |
-//! | `pg_relation_is_updatable(oid, bool)` / `pg_column_is_updatable(oid, int2, bool)` | bitmask 28 (INSERT 4 + UPDATE 8 + DELETE 16) for ordinary tables, 0 for views/matviews/others; column variant `true` for table columns |
+//! | `pg_relation_is_updatable(oid, bool)` / `pg_column_is_updatable(oid, int2, bool)` | bitmask of UPDATE 4 + INSERT 8 + DELETE 16: all for tables, the auto-updatability analysis for views, 0 otherwise; column variant needs UPDATE and DELETE |
 //! | `pg_relation_filenode(oid)` | the relation's OID for relkinds with storage, NULL otherwise |
 //! | `pg_relation_size(oid [, text])`, `pg_table_size`, `pg_indexes_size`, `pg_total_relation_size` | `session.relation_size(oid, SizeKind)`; unknown OID -> NULL |
 //! | `pg_database_size(name\|oid)` | sum over relations via the session (or `session.relation_size` of the database); 42704-style `database "x" does not exist` for unknown name |
@@ -168,7 +168,7 @@ const DEFAULT_TABLESPACE_OID: Oid = 1663;
 const GLOBAL_TABLESPACE_OID: Oid = 1664;
 /// `name` type OID: selects the `pg_database_size(name)` overload.
 const NAME_TYPE_OID: Oid = 19;
-/// `pg_relation_is_updatable` bits: INSERT (4) | UPDATE (8) | DELETE (16).
+/// `pg_relation_is_updatable` bits: UPDATE (4) | INSERT (8) | DELETE (16).
 const UPDATABLE_BITS: i32 = 4 | 8 | 16;
 /// Keyword table compiled in from the PG 18 reference.
 const KEYWORDS_CSV: &str = include_str!("../../../../contracts/reference/pg18/pg_keywords.csv");
@@ -253,12 +253,14 @@ fn relation_is_updatable(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> 
     let Some(oid) = oid_arg(args, 0) else {
         return Ok(Datum::Null);
     };
+    let include_triggers = args.get(1).and_then(Datum::as_bool).unwrap_or(false);
     let Some((_, _, kind)) = ctx.env.snapshot().class_identity(oid) else {
-        return Ok(Datum::Null);
+        return Ok(Datum::Int4(0));
     };
-    // Ordinary and partitioned tables accept every DML; views, matviews, indexes, sequences do not.
+    // Tables accept every DML; views are analyzed; matviews, indexes, sequences accept none.
     let bits = match kind.as_char() {
         b'r' | b'p' => UPDATABLE_BITS,
+        b'v' => ctx.session.view_updatable_events(oid, include_triggers, None)?,
         _ => 0,
     };
     Ok(Datum::Int4(bits))
@@ -268,13 +270,20 @@ fn column_is_updatable(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(oid), Some(attnum)) = (oid_arg(args, 0), args.get(1).and_then(Datum::as_i16)) else {
         return Ok(Datum::Null);
     };
+    let include_triggers = args.get(2).and_then(Datum::as_bool).unwrap_or(false);
     let snap = ctx.env.snapshot();
     let Some((_, _, kind)) = snap.class_identity(oid) else {
-        return Ok(Datum::Null);
+        return Ok(Datum::Bool(false));
     };
-    let is_table = matches!(kind.as_char(), b'r' | b'p');
     let visible = snap.relation(oid).and_then(|rel| rel.column(attnum)).is_some_and(|col| col.is_visible());
-    Ok(Datum::Bool(is_table && visible))
+    // A column is updatable when rows can be both updated and deleted through it.
+    const REQUIRED: i32 = (1 << 2) | (1 << 4);
+    let events = match kind.as_char() {
+        b'r' | b'p' => UPDATABLE_BITS,
+        b'v' if visible => ctx.session.view_updatable_events(oid, include_triggers, Some(attnum))?,
+        _ => 0,
+    };
+    Ok(Datum::Bool(visible && events & REQUIRED == REQUIRED))
 }
 
 // ---------------------------------------------------------------- filenodes and sizes
