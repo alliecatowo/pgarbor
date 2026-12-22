@@ -118,6 +118,7 @@ pub fn open_target_table(
 
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::View if b.storing_definition => {}
         RelKind::View => {
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
