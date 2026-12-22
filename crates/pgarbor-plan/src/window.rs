@@ -28,7 +28,6 @@ use crate::subplan;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
-use crate::subplan::{process_sublinks_mut, process_sublinks_over};
 use crate::{planner, sort_limit};
 
 /// Sort key of a PARTITION BY expression: ascending, NULLS LAST (PG's partition clause defaults).
