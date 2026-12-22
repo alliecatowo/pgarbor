@@ -202,6 +202,9 @@ impl<'a> CatalogTxn<'a> {
         for constraint in users {
             self.update_constraint(constraint, |c| {
                 c.index = copy;
+                if let Some(fk) = c.fk.as_mut().filter(|fk| fk.ref_index == index) {
+                    fk.ref_index = copy;
+                }
                 Ok(())
             })?;
         }
@@ -412,6 +415,10 @@ fn relation_of(env: &CatalogEnv, oid: Oid) -> Result<Relation> {
 
 /// The index for ALTER INDEX: a user index, or 42501 for a compiled-in system index.
 fn index_of(env: &CatalogEnv, index: Oid) -> Result<Index> {
+    // The index of a TOAST table is derived from its owner and stored nowhere, like a system index.
+    if let Some(i) = env.snapshot().toast_indexes().find(|i| i.oid == index) {
+        return Err(errors::system_catalog_permission(&i.name));
+    }
     if let Some(i) = env.snapshot().index(index) {
         return Ok(i.clone());
     }

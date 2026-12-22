@@ -173,10 +173,16 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
     } else {
         match &v {
             Datum::Record(fields) => {
+                // A table's whole row keeps a NULL slot for each dropped column, which the test skips.
+                let dropped = |i: usize| match &n.arg.kind {
+                    ExprKind::Row(r) => r.names.get(i).is_some_and(|name| name.starts_with("........pg.dropped.")),
+                    _ => false,
+                };
+                let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
                 if n.is_null {
-                    fields.iter().all(|f| f.is_null())
+                    live.all(|f| f.is_null())
                 } else {
-                    fields.iter().all(|f| !f.is_null())
+                    live.all(|f| !f.is_null())
                 }
             }
             Datum::Null => n.is_null,

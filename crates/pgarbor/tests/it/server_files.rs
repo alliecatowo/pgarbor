@@ -115,7 +115,9 @@ fn only_granted_roles_may_call_them() {
     }
     for sql in [
         "RESET ROLE",
-        "GRANT EXECUTE ON FUNCTION pg_read_file(text), pg_read_file(text, bigint, bigint), pg_ls_dir(text) TO plain",
+        "GRANT EXECUTE ON FUNCTION pg_read_file(text) TO plain",
+        "GRANT EXECUTE ON FUNCTION pg_read_file(text, bigint, bigint) TO plain",
+        "GRANT EXECUTE ON FUNCTION pg_ls_dir(text) TO plain",
         "SET ROLE plain",
     ] {
         execute(&mut s, sql);

@@ -34,7 +34,7 @@ fn a_toast_table_is_catalogued_with_its_owner() {
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE big (id int4 PRIMARY KEY, body text) WITH (toast.vacuum_truncate = off, fillfactor = 90)");
     let names = format!(
-        "SELECT replace(c.relname, 'big'::regclass::oid::text, 'N') || ' ' || c.relkind || ' ' || c.relnamespace::regnamespace \
+        "SELECT replace(c.relname, 'big'::regclass::oid::text, 'N') || ' ' || c.relkind::text || ' ' || c.relnamespace::regnamespace \
          || ' ' || c.relnatts || ' ' || coalesce(c.reloptions::text, '') FROM pg_class c \
          WHERE c.oid = {TOAST} OR c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = {TOAST}) ORDER BY c.relkind DESC"
     );

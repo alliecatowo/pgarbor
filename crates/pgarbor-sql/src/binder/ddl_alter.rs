@@ -451,6 +451,22 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
 fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
     match kind {
         RelKind::Table | RelKind::PartitionedTable | RelKind::Toast => None,
+        // The catalog decides which forms of ALTER COLUMN a foreign table takes.
+        RelKind::ForeignTable if matches!(
+            op,
+            AlterTableOperation::AddColumn { .. }
+                | AlterTableOperation::DropColumn { .. }
+                | AlterTableOperation::AlterColumn { .. }
+                | AlterTableOperation::RenameColumn { .. }
+                | AlterTableOperation::AddConstraint { .. }
+                | AlterTableOperation::DropConstraint { .. }
+                | AlterTableOperation::ValidateConstraint { .. }
+                | AlterTableOperation::RenameConstraint { .. }
+                | AlterTableOperation::EnableTrigger { .. }
+                | AlterTableOperation::DisableTrigger { .. }
+                | AlterTableOperation::EnableAlwaysTrigger { .. }
+                | AlterTableOperation::EnableReplicaTrigger { .. }
+        ) => None,
         RelKind::View if matches!(
             op,
             AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDefault { .. } | AlterColumnOperation::DropDefault, .. }

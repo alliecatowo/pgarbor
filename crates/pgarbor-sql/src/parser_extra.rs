@@ -3730,11 +3730,8 @@ mod tests {
         assert!(!is_extra("alter role r in database d set a = 1"));
         assert!(!is_extra("create table t (a int)"));
         assert!(!is_extra("create unlogged table t (a int)"));
-        // Foreign-data commands keep their unsupported route.
-        assert_eq!(
-            ok("create user mapping for u server s"),
-            ExtraStatement::Unsupported { feature: "CREATE USER MAPPING".into() }
-        );
+        // USER MAPPING is a foreign-data command, not a role.
+        assert!(matches!(ok("create user mapping for u server s"), ExtraStatement::Ext(crate::ext_stmt::ExtStmt::Foreign(_))));
     }
 
     #[test]

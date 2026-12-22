@@ -93,7 +93,12 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             size - 4
         }
         Datum::Record(fields) => {
-            let types: Vec<TypeId> = match env.composite_fields(ty) {
+            // A domain over a composite type has the fields of that type.
+            let mut base = ty;
+            while let Some(info) = env.type_info(base).filter(|i| i.basetype != 0) {
+                base = info.basetype;
+            }
+            let types: Vec<TypeId> = match env.composite_fields(base) {
                 Some(f) => f.iter().map(|c| c.type_id).collect(),
                 None => Vec::new(),
             };

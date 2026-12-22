@@ -472,6 +472,7 @@ fn stage_tokens(
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
+        let toks = toast_storage_parameters(toks);
         reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
         recursive_view_needs_columns(&toks, src)?;
@@ -607,6 +608,52 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
         (Some(s), Some(e)) => Ok((s, e)),
         _ => Err(PgError::internal("token location outside the query text")),
     }
+}
+
+/// The storage parameters `toast.name` of a table's `WITH (..)`, `SET (..)` and `RESET (..)` lists:
+/// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
+fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("CREATE" | "ALTER")) || !(1..sig.len().min(5)).any(|k| word(k).as_deref() == Some("TABLE"))
+    {
+        return toks;
+    }
+    let mut merged = Vec::new();
+    let mut list_depth = None;
+    let mut depth = 0usize;
+    for k in 0..sig.len() {
+        match &toks[sig[k]].token {
+            Token::LParen => {
+                depth += 1;
+                if k > 0 && matches!(word(k - 1).as_deref(), Some("WITH" | "SET" | "RESET")) {
+                    list_depth = Some(depth);
+                }
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if list_depth.is_some_and(|d| depth < d) {
+                    list_depth = None;
+                }
+            }
+            Token::Period if list_depth == Some(depth) && k > 1 && word(k - 1).as_deref() == Some("TOAST") => {
+                let starts_item = matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma);
+                if let (true, Some(&next)) = (starts_item, sig.get(k + 1)) {
+                    if let Token::Word(name) = &toks[next].token {
+                        merged.push((sig[k - 1], next, format!("toast.{}", name.value.to_ascii_lowercase())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = toks;
+    for (first, last, name) in merged.into_iter().rev() {
+        let span = Span::new(out[first].span.start, out[last].span.end);
+        let token = Token::make_word(&name, Some('"'));
+        out.splice(first..=last, [TokenWithSpan::new(token, span)]);
+    }
+    out
 }
 
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class

@@ -57,8 +57,8 @@ fn a_btree_searches_and_orders_with_the_comparison_function() {
     run(&mut s, "UPDATE t SET v = -9 WHERE id = 3; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (7, 4)");
     assert_eq!(column(&mut s, "SELECT id::text FROM t WHERE v |>| 2"), "6 7 4 3");
     // Sorting by the operator can take the order from the index.
-    assert_eq!(column(&mut s, "SELECT v::text FROM t ORDER BY v USING |<|"), "-1 -3 4 -5 -9 NULL");
-    assert_eq!(column(&mut s, "SELECT v::text FROM t WHERE v IS NOT NULL ORDER BY v USING |>| LIMIT 2"), "-9 -5");
+    assert_eq!(column(&mut s, "SELECT v::text AS s FROM t ORDER BY v USING |<|"), "-1 -3 4 -5 -9 NULL");
+    assert_eq!(column(&mut s, "SELECT v::text AS s FROM t WHERE v IS NOT NULL ORDER BY v USING |>| LIMIT 2"), "-9 -5");
 }
 
 #[test]
@@ -113,9 +113,9 @@ fn a_user_access_method_works_as_its_handler() {
     run(
         &mut s,
         "CREATE OPERATOR CLASS int4_tree2 DEFAULT FOR TYPE int4 USING tree2 AS
-             OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4);
-         CREATE UNIQUE INDEX t_id ON t USING tree2 (id); SET enable_seqscan = off",
+             OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4)",
     );
+    run(&mut s, "CREATE UNIQUE INDEX t_id ON t USING tree2 (id); SET enable_seqscan = off");
     assert_eq!(
         column(&mut s, "SELECT pg_get_indexdef('t_id'::regclass)"),
         "CREATE UNIQUE INDEX t_id ON public.t USING tree2 (id)"

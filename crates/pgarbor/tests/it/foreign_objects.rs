@@ -1,6 +1,7 @@
 //! FOREIGN DATA WRAPPER, SERVER and USER MAPPING as catalog objects. Expected values were read from
 //! PostgreSQL 18.6.
 use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor_types::Datum;
 
 fn session(db: &Database) -> Session {
     db.session("main", SessionOptions::default()).expect("session")
@@ -15,12 +16,27 @@ fn failure(s: &mut Session, sql: &str) -> (String, String) {
     (e.sqlstate.code().to_string(), e.message)
 }
 
+fn cell(value: &Datum) -> String {
+    match value {
+        Datum::Null => "NULL".to_string(),
+        Datum::Bool(b) => if *b { "t" } else { "f" }.to_string(),
+        Datum::Int2(n) => n.to_string(),
+        Datum::Int4(n) => n.to_string(),
+        Datum::Int8(n) => n.to_string(),
+        Datum::Oid(n) => n.to_string(),
+        Datum::Float4(n) => n.to_string(),
+        Datum::Char(0) => String::new(),
+        Datum::Char(c) => char::from(*c).to_string(),
+        other => other.as_str().unwrap_or_else(|| panic!("cast to text in the query: {other:?}")).to_string(),
+    }
+}
+
 fn rows(s: &mut Session, sql: &str) -> Vec<String> {
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
     match &out.last().expect("a statement").result {
         StatementResult::Rows { rows, .. } => rows
             .iter()
-            .map(|r| r.iter().map(|v| v.as_str().unwrap_or("NULL").to_string()).collect::<Vec<_>>().join("|"))
+            .map(|r| r.iter().map(cell).collect::<Vec<_>>().join("|"))
             .collect(),
         other => panic!("expected rows: {other:?}"),
     }
@@ -36,7 +52,7 @@ fn options_are_added_set_and_dropped() {
     let mut s = session(&db);
     run(&mut s, "CREATE FOREIGN DATA WRAPPER w1 OPTIONS (a '1', user 'u')");
     run(&mut s, "ALTER FOREIGN DATA WRAPPER w1 OPTIONS (SET a '9', DROP user, ADD b '2', set 'x', \"sel ect\" '')");
-    assert_eq!(rows(&mut s, "SELECT fdwoptions FROM pg_foreign_data_wrapper"), [r#"{a=9,b=2,set=x,"sel ect="}"#]);
+    assert_eq!(rows(&mut s, "SELECT fdwoptions::text FROM pg_foreign_data_wrapper"), [r#"{a=9,b=2,set=x,"sel ect="}"#]);
     expect(&mut s, "ALTER FOREIGN DATA WRAPPER w1 OPTIONS (SET zz '1')", "42704", "option \"zz\" not found");
     expect(&mut s, "ALTER FOREIGN DATA WRAPPER w1 OPTIONS (a '1')", "42710", "option \"a\" provided more than once");
     expect(&mut s, "ALTER FOREIGN DATA WRAPPER w1", "42601", "syntax error at end of input");
@@ -73,8 +89,8 @@ fn servers_and_mappings_hang_off_their_wrapper() {
         "42710",
         "user mapping for \"public\" already exists for server \"s1\"",
     );
-    assert_eq!(rows(&mut s, "SELECT srvname, srvtype, srvversion, srvoptions FROM pg_foreign_server"), ["s1|t|NULL|{host=h}"]);
-    assert_eq!(rows(&mut s, "SELECT srvname, usename, umoptions FROM pg_user_mappings"), ["s1|public|{user=u}"]);
+    assert_eq!(rows(&mut s, "SELECT srvname, srvtype, srvversion, srvoptions::text FROM pg_foreign_server"), ["s1|t|NULL|{host=h}"]);
+    assert_eq!(rows(&mut s, "SELECT srvname, usename, umoptions::text FROM pg_user_mappings"), ["s1|public|{user=u}"]);
     assert_eq!(
         rows(&mut s, "SELECT authorization_identifier, option_name, option_value FROM information_schema.user_mapping_options"),
         ["PUBLIC|user|u"]
@@ -112,7 +128,7 @@ fn a_user_validator_runs_before_the_row_is_stored() {
         ["{} pg_foreign_data_wrapper 0", "{good=1} pg_foreign_server 0", "{} pg_user_mapping 1"]
     );
     expect(&mut s, "ALTER SERVER us OPTIONS (bad '1')", "P0001", "bad opt");
-    assert_eq!(rows(&mut s, "SELECT srvoptions FROM pg_foreign_server"), ["{good=1}"]);
+    assert_eq!(rows(&mut s, "SELECT srvoptions::text FROM pg_foreign_server"), ["{good=1}"]);
     assert_eq!(failure(&mut s, "DROP FUNCTION uval(text[], oid)").0, "2BP01");
 }
 
@@ -133,7 +149,7 @@ fn owners_and_usage_decide_who_may_change_what() {
     expect(&mut s, "CREATE SERVER sx FOREIGN DATA WRAPPER w1", "42501", "permission denied for foreign-data wrapper w1");
     expect(&mut s, "ALTER SERVER s1 VERSION '1'", "42501", "must be owner of foreign server s1");
     expect(&mut s, "CREATE USER MAPPING FOR a SERVER s1", "42501", "permission denied for foreign server s1");
-    assert_eq!(rows(&mut s, "SELECT usename, umoptions FROM pg_user_mappings"), ["postgres|NULL"]);
+    assert_eq!(rows(&mut s, "SELECT usename, umoptions::text FROM pg_user_mappings"), ["postgres|NULL"]);
     assert!(rows(&mut s, "SELECT * FROM information_schema.foreign_servers").is_empty());
     run(&mut s, "RESET ROLE");
     expect(&mut s, "GRANT SELECT ON FOREIGN SERVER s1 TO a", "0LP01", "invalid privilege type SELECT for foreign server");
@@ -153,7 +169,7 @@ fn owners_and_usage_decide_who_may_change_what() {
     );
     expect(&mut s, "DROP USER MAPPING FOR postgres SERVER s1", "42501", "must be owner of foreign server s1");
     run(&mut s, "RESET ROLE; ALTER SERVER s1 OWNER TO a");
-    assert_eq!(rows(&mut s, "SELECT srvacl FROM pg_foreign_server WHERE srvname = 's1'"), ["{a=U*/a}"]);
+    assert_eq!(rows(&mut s, "SELECT srvacl::text FROM pg_foreign_server WHERE srvname = 's1'"), ["{a=U*/a}"]);
     assert_eq!(
         rows(&mut s, "SELECT has_server_privilege('a', 's1', 'USAGE'), has_foreign_data_wrapper_privilege('a', 'w1', 'USAGE')"),
         ["t|t"]
@@ -198,7 +214,7 @@ fn a_foreign_table_without_a_handler_exists_but_cannot_be_read() {
         ["f|0|0|-1|n"]
     );
     assert_eq!(
-        rows(&mut s, "SELECT attname, attnotnull, attfdwoptions FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0"),
+        rows(&mut s, "SELECT attname, attnotnull, attfdwoptions::text FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0"),
         ["a|t|{c=x,user=y}", "b|f|NULL"]
     );
     run(
@@ -208,7 +224,7 @@ fn a_foreign_table_without_a_handler_exists_but_cannot_be_read() {
          ALTER FOREIGN TABLE ft ADD COLUMN c int;
          ALTER FOREIGN TABLE ft RENAME TO ft9",
     );
-    assert_eq!(rows(&mut s, "SELECT ftoptions FROM pg_foreign_table"), ["{t=q,u=v}"]);
+    assert_eq!(rows(&mut s, "SELECT ftoptions::text FROM pg_foreign_table"), ["{t=q,u=v}"]);
     assert_eq!(
         rows(&mut s, "SELECT table_name, column_name, option_name, option_value FROM information_schema.column_options"),
         ["ft9|a|d|w"]
