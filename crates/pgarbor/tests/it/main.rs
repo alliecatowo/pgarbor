@@ -149,3 +149,4 @@ mod barrier_view_writes;
 mod schema_create_rights;
 mod object_rights;
 mod system_column_rights;
+mod function_rights;

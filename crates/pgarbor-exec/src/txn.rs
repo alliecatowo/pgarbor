@@ -332,7 +332,7 @@ pub trait ExecTxn: KvWrite {
     /// `currval`: 55000 `currval of sequence "s" is not yet defined in this session`.
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64>;
     /// `lastval`: 55000 `lastval is not yet defined in this session`.
-    fn seq_lastval(&self) -> Result<i64>;
+    fn seq_lastval(&self) -> Result<(RelId, i64)>;
     /// Visible state for `SELECT * FROM seq` / `pg_sequences`.
     fn seq_state(&self, relid: RelId) -> Result<SequenceState>;
     /// CREATE SEQUENCE: transactional initial state `(start, 0, false)`.
@@ -747,7 +747,7 @@ impl ExecTxn for TxnKv<'_> {
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
         seqstore::currval(self.txn(), relid, name)
     }
-    fn seq_lastval(&self) -> Result<i64> {
+    fn seq_lastval(&self) -> Result<(RelId, i64)> {
         seqstore::lastval(self.txn())
     }
     fn seq_state(&self, relid: RelId) -> Result<SequenceState> {

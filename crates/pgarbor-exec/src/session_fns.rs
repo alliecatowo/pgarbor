@@ -346,7 +346,12 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             Ok(Datum::Int8(v))
         }
         "lastval" => {
-            let v = ex.txn().seq_lastval()?;
+            let (relid, v) = ex.txn().seq_lastval()?;
+            // PG: the sequence may be gone since.
+            if ex.se().env.snapshot().sequence(relid).is_none() {
+                return Err(pgarbor_core::sequence::state::lastval_undefined());
+            }
+            perm::require_sequence_privilege(ex.se(), relid, acl_mode::SELECT | acl_mode::USAGE)?;
             Ok(Datum::Int8(v))
         }
         "setval" => {

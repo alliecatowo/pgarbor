@@ -262,6 +262,23 @@ pub(crate) fn require_function_privilege_as(
 
 /// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
 /// default ACL, which lets everyone call it.
+/// `EXECUTE` on every function `plan` calls, which PG checks when it starts the plan (`ExecInitFunc`),
+/// whether a row reaches the call or not.
+pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan::Plan) -> Result<()> {
+    let snap = se.env.snapshot();
+    let user = se.env.current_user();
+    if plan.deps.functions.is_empty() || snap.role(user).is_some_and(|r| r.superuser) {
+        return Ok(());
+    }
+    for &oid in &plan.deps.functions {
+        match snap.function(oid) {
+            Some(f) => require_function_privilege(se, f)?,
+            None => require_builtin_privilege(se, oid)?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn require_builtin_privilege(se: &SessionEnv, oid: Oid) -> Result<()> {
     require_builtin_privilege_as(se, oid, se.env.current_user())
 }

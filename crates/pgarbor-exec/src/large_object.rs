@@ -706,7 +706,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let offset = int(args, 1)?;
             let data = bytea(args, 2)?;
             ex.txn().check_writable("lo_put()")?;
-            require_access(ex, oid, acl_mode::UPDATE)?;
+            require_access(ex, oid, acl_mode::SELECT | acl_mode::UPDATE)?;
             let offset = u64::try_from(offset)
                 .ok()
                 .filter(|o| *o <= MAX_SIZE)

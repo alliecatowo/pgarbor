@@ -32,6 +32,7 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
     let for_loop = std::mem::take(&mut cx.stmt.for_loop);
     let mut stream = open_plan(plan, cx)?;
+    crate::perm::require_plan_functions(&cx.se, plan)?;
     let writes = stream.writes;
     if for_cursor && !writes {
         // PG runs a cursor's query as its rows are fetched: under the role and the settings of the FETCH.

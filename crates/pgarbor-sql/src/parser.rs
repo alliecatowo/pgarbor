@@ -2663,6 +2663,46 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
+/// `GRANT|REVOKE .. ON FUNCTION|PROCEDURE|ROUTINE f(..), g(..) ..`: the token ranges of the routines after the
+/// first, each with the comma before it. sqlparser knows only one.
+fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut found = Vec::new();
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return found;
+    }
+    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return found };
+    if !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
+        return found;
+    }
+    let mut depth = 0usize;
+    let mut comma = None;
+    for &i in sig.iter().skip(on + 2) {
+        match &toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                found.extend(comma.replace(i).map(|from| from..i));
+            }
+            t if depth == 0 && matches!(bare_word(t).as_deref(), Some("TO" | "FROM")) => {
+                found.extend(comma.map(|from| from..i));
+                return found;
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// The routines after the first that a GRANT/REVOKE statement names, each as a GRANT of its own for the
+/// binder to look up.
+pub fn grant_further_routines(text: &str) -> Vec<String> {
+    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
+    let entry = |range: std::ops::Range<usize>| toks[range].iter().skip(1).map(|t| t.token.to_string()).collect::<String>();
+    further_routines(&toks).into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
+}
+
 /// `SET LOCAL|SESSION SESSION AUTHORIZATION ..` (gram.y `SET set_scope SESSION AUTHORIZATION`): sqlparser
 /// reads `AUTHORIZATION` right after the scope keyword, so the second `SESSION` is dropped.
 fn set_scoped_session_authorization(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
@@ -7535,6 +7575,10 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some(Ok(())) => language_grant_as_schema(toks),
         None => toks,
     };
+    let mut toks = toks;
+    for range in further_routines(&toks).into_iter().rev() {
+        toks.drain(range);
+    }
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
     let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the

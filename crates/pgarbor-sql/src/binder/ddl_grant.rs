@@ -43,12 +43,14 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
-    Action, CascadeOption, DataType, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
+    Action, CascadeOption, DataType, Grant, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
     ObjectNamePart, Privileges, Statement,
 };
 
+use crate::parser::Parsed;
+
 use super::context::Binder;
-use super::dispatch::GRANT_ROUTINE_KEY;
+use super::dispatch::{GRANT_FURTHER_ROUTINES_KEY, GRANT_ROUTINE_KEY};
 use super::types;
 use crate::diag;
 use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, ParameterGrant};
@@ -840,10 +842,12 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         GrantObjects::Function { name, arg_types } => {
             let want = if routine_keyword.as_deref() == Some("routine") { RoutineWant::Any } else { RoutineWant::Function };
             out.push(resolve_routine(b, name, arg_types, want)?);
+            resolve_further_routines(b, want, &mut out)?;
             ObjType::Function
         }
         GrantObjects::Procedure { name, arg_types } => {
             out.push(resolve_routine(b, name, arg_types, RoutineWant::Procedure)?);
+            resolve_further_routines(b, RoutineWant::Procedure, &mut out)?;
             ObjType::Procedure
         }
         GrantObjects::AllTablesInSchema { schemas } => {
@@ -969,6 +973,18 @@ fn resolve_relation_target(b: &mut Binder, name: &ObjectName, want_sequence: boo
         }
     };
     Ok(resolved)
+}
+
+/// The routines after the first (dispatch::GRANT_FURTHER_ROUTINES_KEY).
+fn resolve_further_routines(b: &mut Binder, want: RoutineWant, out: &mut Vec<Resolved>) -> Result<()> {
+    let Some(further) = b.scratch.get(GRANT_FURTHER_ROUTINES_KEY).cloned() else { return Ok(()) };
+    for statement in crate::parser::parse(&further)? {
+        let Parsed::Ast(ast) = &statement.parsed else { continue };
+        if let Statement::Grant(Grant { objects: Some(GrantObjects::Function { name, arg_types }), .. }) = &**ast {
+            out.push(resolve_routine(b, name, arg_types, want)?);
+        }
+    }
+    Ok(())
 }
 
 /// A function or procedure with optional argument types (PG `LookupFuncWithArgs`).
