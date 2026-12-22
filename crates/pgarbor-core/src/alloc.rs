@@ -132,7 +132,7 @@ pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Res
                 None => 1,
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
-            let saved = head.tree.get(&slot_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+            let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
             e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, storage: 0 })
         }
     };
@@ -140,14 +140,6 @@ pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Res
     let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
     (c.rowid, c.slot) = (rowids.end, slots.end);
     Ok((rowids, slots, c.saved.is_some()))
-}
-
-/// Key of a table's slot counter: branch-local metadata (space 3), `"slots:"`, relation OID.
-pub(crate) fn slot_key(relid: RelId) -> Vec<u8> {
-    let mut key = SpaceId::BRANCH_META.prefix().to_vec();
-    key.extend_from_slice(b"slots:");
-    key.extend_from_slice(&relid.to_be_bytes());
-    key
 }
 
 fn decode_slots(value: &[u8]) -> Result<u64> {

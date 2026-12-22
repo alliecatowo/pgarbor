@@ -85,6 +85,24 @@ impl RowHeader {
     }
 }
 
+/// Longest header [`RowHeader::encode`] writes.
+pub const MAX_HEADER: u64 = 1 + 10 + 5 + 10 + 10;
+
+/// Start of the keys of the tables' slot counters: branch metadata (key space 3), `"slots:"`.
+const SLOT_COUNTER: &[u8] = b"\0\0\0\x03slots:";
+
+/// Key of the counter that numbers the row versions (`RowHeader::slot`) of table `relid`.
+pub fn slot_counter_key(relid: u32) -> Vec<u8> {
+    let mut key = SLOT_COUNTER.to_vec();
+    key.extend_from_slice(&relid.to_be_bytes());
+    key
+}
+
+/// True for a key of [`slot_counter_key`].
+pub fn is_slot_counter_key(key: &[u8]) -> bool {
+    key.starts_with(SLOT_COUNTER)
+}
+
 fn marker(value: &[u8]) -> Option<(u8, &[u8])> {
     let (first, rest) = value.split_first()?;
     (first & !FLAGS == MARKER).then_some((first & FLAGS, rest))

@@ -202,7 +202,7 @@ impl Txn {
         let mut saved = Vec::new();
         for (relid, new) in self.versions.storages() {
             if new.next == 1 {
-                self.overlay.delete(&alloc::slot_key(relid))?;
+                self.overlay.delete(&pgarbor_common::rowver::slot_counter_key(relid))?;
             } else {
                 saved.push((relid, reserve(new.next)));
             }
@@ -215,7 +215,7 @@ impl Txn {
             }
         }
         for (relid, next) in &saved {
-            self.overlay.put(&alloc::slot_key(*relid), &next.to_be_bytes())?;
+            self.overlay.put(&pgarbor_common::rowver::slot_counter_key(*relid), &next.to_be_bytes())?;
         }
         Ok(saved)
     }
