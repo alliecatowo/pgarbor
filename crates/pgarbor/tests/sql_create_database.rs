@@ -60,3 +60,21 @@ fn create_copy_branch_and_drop() {
     let mut parent = connect(&db, "main", "appdb");
     assert_eq!(rows(&mut parent, "SELECT id FROM t").len(), 1);
 }
+
+#[test]
+fn forced_drop_needs_the_right_to_terminate_every_session() {
+    let db = Database::in_memory().expect("database");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE ROLE owner_role CREATEDB");
+    execute(&mut main, "SET ROLE owner_role");
+    execute(&mut main, "CREATE DATABASE owned");
+    // The connected session belongs to a superuser.
+    let mut other = connect(&db, "main", "owned");
+    assert_eq!(state(&mut main, "DROP DATABASE owned WITH (FORCE)"), "42501");
+    // Nothing was signalled or dropped.
+    assert_eq!(rows(&mut other, "SELECT 1").len(), 1);
+    assert_eq!(count(&mut main, "owned"), vec![vec![Datum::Int8(1)]]);
+    execute(&mut main, "RESET ROLE");
+    execute(&mut main, "DROP DATABASE owned WITH (FORCE)");
+    assert_eq!(count(&mut main, "owned"), vec![vec![Datum::Int8(0)]]);
+}

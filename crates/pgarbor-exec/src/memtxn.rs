@@ -147,6 +147,10 @@ impl ExecTxn for MemTxn {
         Err(PgError::unimplemented("BS-6", "CREATE DATABASE on an in-memory transaction"))
     }
 
+    fn other_database_session_users(&self, _oid: Oid) -> Vec<String> {
+        Vec::new()
+    }
+
     fn drop_database(&mut self, _oid: Oid, _name: &str, _force: bool) -> Result<()> {
         Err(PgError::unimplemented("BS-6", "DROP DATABASE on an in-memory transaction"))
     }
