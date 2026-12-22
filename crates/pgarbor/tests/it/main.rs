@@ -12,6 +12,7 @@ mod object_identity;
 mod routine_hooks;
 mod routine_utility_scope;
 mod plpgsql_compile;
+mod empty_select_list;
 mod plpgsql_dynamic_call;
 mod user_opclass_index;
 mod view_virtual_columns;

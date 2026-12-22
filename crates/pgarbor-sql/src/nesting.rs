@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 
 use pgarbor_common::stack::{depth_error, heavy_use, scaled};
 use pgarbor_common::{Result, SqlState};
-use sqlparser::ast::{BinaryOperator, Expr, Query, SetExpr, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{BinaryOperator, Expr, ObjectNamePart, Query, Select, SetExpr, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -230,6 +230,18 @@ impl VisitorMut for Limiter {
             return ControlFlow::Break(TooDeep);
         }
         self.enter()
+    }
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<TooDeep> {
+        let placeholder = |t: &TableWithJoins| match &t.relation {
+            TableFactor::Table { name, .. } => matches!(name.0.as_slice(),
+                [ObjectNamePart::Identifier(id)] if id.value == crate::parser::NO_FROM_MARKER),
+            _ => false,
+        };
+        if s.from.first().is_some_and(placeholder) {
+            s.from.clear();
+        }
+        ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<TooDeep> {

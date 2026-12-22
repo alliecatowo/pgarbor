@@ -5256,6 +5256,78 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
+pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
+
+/// `SELECT` may have no target list (gram.y `opt_target_list`), but sqlparser 0.63 accepts that only
+/// before FROM. Give the other ones a placeholder FROM.
+fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
+    let mut out = Vec::with_capacity(toks.len());
+    // Whether a SELECT was seen at each level of parentheses: `AS SELECT` after one is a column label.
+    let mut selects = vec![false];
+    let mut first = None;
+    let (mut previous, mut marked) = (None, None);
+    for (i, t) in toks.iter().enumerate() {
+        out.push(t.clone());
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if first.is_none() {
+            first = word(Some(i));
+        }
+        match t.token {
+            Token::LParen => selects.push(false),
+            Token::RParen if selects.len() > 1 => {
+                selects.pop();
+            }
+            Token::SemiColon => {
+                selects = vec![false];
+                first = None;
+            }
+            _ => {}
+        }
+        let starts = word(Some(i)).as_deref() == Some("SELECT")
+            && !previous.is_some_and(|p: usize| matches!(toks[p].token, Token::Period | Token::Comma))
+            && match word(previous).as_deref() {
+                Some("AS") => selects.last() == Some(&false),
+                // `CREATE POLICY ... FOR SELECT`, `CREATE RULE ... AS ON SELECT`.
+                Some("FOR" | "ON") => first.as_deref() != Some("CREATE"),
+                Some("GRANT" | "REVOKE") => false,
+                _ => true,
+            };
+        if starts {
+            if let Some(top) = selects.last_mut() {
+                *top = true;
+            }
+            marked = Some(i);
+        } else if word(Some(i)).as_deref() == Some("ALL") && previous.is_some() && previous == marked {
+            marked = Some(i);
+        }
+        previous = Some(i);
+        if marked == Some(i) && ends_select_list(&toks, i + 1) {
+            out.push(TokenWithSpan::new(Token::make_keyword("FROM"), t.span));
+            out.push(marker_word(NO_FROM_MARKER, t.span));
+        }
+    }
+    out
+}
+
+/// Whether the target list of a SELECT ends at token `at`, for a reason other than FROM.
+fn ends_select_list(toks: &[TokenWithSpan], at: usize) -> bool {
+    let Some(next) = next_significant(toks, at) else { return true };
+    match &toks[next].token {
+        Token::EOF | Token::SemiColon | Token::RParen => true,
+        token => matches!(
+            bare_word(token).as_deref(),
+            Some(
+                "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET"
+                    | "FETCH" | "FOR"
+            )
+        ),
+    }
+}
+
 /// Name of the placeholder CTE that [`mark_parenthesized_set_operand`] adds; the binder ignores it.
 pub(crate) const PARENTHESIZED_QUERY_MARKER: &str = "\0pgarbor parenthesized query";
 
@@ -7534,6 +7606,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_parenthesized_set_operand(&toks);
+    let toks = mark_empty_select_list(toks);
     let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
