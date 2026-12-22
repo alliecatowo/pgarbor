@@ -21,7 +21,7 @@
 //! | TypeObj (enum/domain) | its namespace | Normal |
 //! | domain | base type (if not pinned) | Normal; default expr `depends_on` Normal |
 //! | domain Constraint | the domain Type | Auto; its check expr `depends_on` Normal |
-//! | column `col(R,n)` | its declared type (non-pinned, incl. via arrays: element type) | Normal |
+//! | column `col(R,n)` | its declared type OID, array types included (PG `atttypid`) | Normal |
 //! | AttrDefault `{AttrDefault, default.oid}` | `col(R,n)` | Auto (plain default); Internal (generated column) |
 //! | AttrDefault | every `expr.depends_on` entry | Normal |
 //! | Sequence S with `owned_by = (R,n)`, `identity = false` (serial) | `col(R,n)` | Auto |
@@ -260,18 +260,6 @@ fn push(out: &mut Vec<DepEntry>, dependent: ObjectAddress, referenced: ObjectAdd
     out.push(DepEntry { dependent, referenced, deptype });
 }
 
-/// The pg_type row a declared type OID depends on: array types of user types and of rowtypes
-/// resolve to their element type; everything else is the type itself.
-fn type_addr(snapshot: &CatalogSnapshot, oid: Oid) -> ObjectAddress {
-    match snapshot.user_type(oid) {
-        Some(UserTypeRef::TypeArray(elem)) => ObjectAddress::type_(elem),
-        Some(UserTypeRef::RowTypeArray(rel)) => match snapshot.relation(rel) {
-            Some(r) if r.rowtype != 0 => ObjectAddress::type_(r.rowtype),
-            _ => ObjectAddress::type_(oid),
-        },
-        _ => ObjectAddress::type_(oid),
-    }
-}
 
 /// Every `depends_on` entry of `expr` as a Normal edge from `dependent`.
 fn push_expr_normal(out: &mut Vec<DepEntry>, dependent: ObjectAddress, expr: &StoredExpr) {
@@ -298,7 +286,7 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         }
         let col = ObjectAddress::column(r.oid, c.attnum);
         if c.type_id.oid != 0 {
-            push(out, col, type_addr(snapshot, c.type_id.oid), DepType::Normal);
+            push(out, col, ObjectAddress::type_(c.type_id.oid), DepType::Normal);
         }
         if c.collation != 0 && snapshot.user_collation(c.collation).is_some() {
             push(out, col, ObjectAddress::new(ObjClass::Collation, c.collation), DepType::Normal);
@@ -453,7 +441,7 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
         push(out, ObjectAddress::type_(t.array_type), me, DepType::Internal);
     }
     if let TypeDef::Domain { base, default, collation, .. } = &t.def {
-        push(out, me, type_addr(snapshot, base.oid), DepType::Normal);
+        push(out, me, ObjectAddress::type_(base.oid), DepType::Normal);
         if *collation != 0 && snapshot.user_collation(*collation).is_some() {
             push(out, me, ObjectAddress::new(ObjClass::Collation, *collation), DepType::Normal);
         }
@@ -463,7 +451,7 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
     }
     match &t.def {
         TypeDef::Range(r) => {
-            push(out, me, type_addr(snapshot, r.subtype), DepType::Normal);
+            push(out, me, ObjectAddress::type_(r.subtype), DepType::Normal);
             push(out, me, ObjectAddress::new(ObjClass::OpClass, r.opclass), DepType::Normal);
             if r.collation != 0 {
                 push(out, me, ObjectAddress::new(ObjClass::Collation, r.collation), DepType::Normal);
@@ -501,13 +489,13 @@ fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEn
     let me = ObjectAddress::proc(f.oid);
     push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
     for a in &f.args {
-        push(out, me, type_addr(snapshot, a.type_oid), DepType::Normal);
+        push(out, me, ObjectAddress::type_(a.type_oid), DepType::Normal);
         if let Some(d) = &a.default {
             push_expr_normal(out, me, d);
         }
     }
     if f.ret != 0 {
-        push(out, me, type_addr(snapshot, f.ret), DepType::Normal);
+        push(out, me, ObjectAddress::type_(f.ret), DepType::Normal);
     }
     push(out, me, ObjectAddress::new(ObjClass::Language, f.language), DepType::Normal);
     for d in &f.depends_on {
@@ -547,7 +535,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, ObjectAddress::namespace(o.namespace), DepType::Normal);
             for t in [o.left, o.right, o.result] {
                 if t != 0 {
-                    push(out, me, type_addr(snapshot, t), DepType::Normal);
+                    push(out, me, ObjectAddress::type_(t), DepType::Normal);
                 }
             }
             for f in [o.proc, o.restrict, o.join] {
@@ -568,7 +556,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             }
             for t in [a.transtype, a.mtranstype] {
                 if t != 0 {
-                    push(out, me, type_addr(snapshot, t), DepType::Normal);
+                    push(out, me, ObjectAddress::type_(t), DepType::Normal);
                 }
             }
         }
@@ -603,15 +591,15 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             let me = ObjectAddress::new(ObjClass::OpClass, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
             push(out, me, ObjectAddress::new(ObjClass::OpFamily, c.family), DepType::Auto);
-            push(out, me, type_addr(snapshot, c.input_type), DepType::Normal);
+            push(out, me, ObjectAddress::type_(c.input_type), DepType::Normal);
             if c.key_type != 0 {
-                push(out, me, type_addr(snapshot, c.key_type), DepType::Normal);
+                push(out, me, ObjectAddress::type_(c.key_type), DepType::Normal);
             }
         }
         ExtObject::Cast(c) => {
             let me = ObjectAddress::new(ObjClass::Cast, c.oid);
-            push(out, me, type_addr(snapshot, c.source), DepType::Normal);
-            push(out, me, type_addr(snapshot, c.target), DepType::Normal);
+            push(out, me, ObjectAddress::type_(c.source), DepType::Normal);
+            push(out, me, ObjectAddress::type_(c.target), DepType::Normal);
             if c.func != 0 {
                 push(out, me, proc(c.func), DepType::Normal);
             }
@@ -646,7 +634,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::Transform(t) => {
             let me = ObjectAddress::new(ObjClass::Transform, t.oid);
             push(out, me, ObjectAddress::new(ObjClass::Language, t.language), DepType::Normal);
-            push(out, me, type_addr(snapshot, t.type_oid), DepType::Normal);
+            push(out, me, ObjectAddress::type_(t.type_oid), DepType::Normal);
             for f in [t.from_sql, t.to_sql] {
                 if f != 0 {
                     push(out, me, proc(f), DepType::Normal);

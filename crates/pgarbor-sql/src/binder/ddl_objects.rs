@@ -726,12 +726,17 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
     stored::table_expr_scope(b, domain_name, &columns)?;
     let mut refs: Vec<i16> = Vec::new();
     let names = |_: i16| -> Option<String> { Some("value".to_string()) };
+    // PG cooks domain CHECKs with a parse state that has no source text, so their errors carry no
+    // position (DEFAULT, by contrast, keeps one).
     let result = stored::bind_ddl_expr(b, e, ExprCtx::check(), None, None, &mut refs, &names);
     b.scopes.pop();
-    let (bound, stored_expr) = result?;
+    let (bound, stored_expr) = result.map_err(|mut err| {
+        err.position = None;
+        err
+    })?;
     if bound.ty.oid != oids::BOOL {
         let shown = b.type_name(bound.ty);
-        return Err(diag::not_boolean("CHECK", &shown, expr_pos(b, e, None)));
+        return Err(diag::not_boolean("CHECK", &shown, None));
     }
     Ok(stored_expr)
 }
@@ -741,7 +746,7 @@ fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<StoredE
     let mut refs: Vec<i16> = Vec::new();
     let no_names = |_: i16| -> Option<String> { None };
     let (_bound, stored_expr) =
-        stored::bind_ddl_expr(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
+        stored::bind_ddl_expr_with_source(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
     Ok(stored_expr)
 }
 
