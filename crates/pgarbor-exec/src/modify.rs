@@ -538,8 +538,9 @@ fn run_merge(
         ex.tick(ticks)?;
         // Set when EvalPlanQual restarts this input row with the latest target image.
         let mut restarted: Option<Row> = None;
-        // The latest target image once this input row's target row has been locked by a restart path.
-        let mut pinned: Option<Vec<Datum>> = None;
+        // The latest target image once this input row's target row has been locked by a restart path,
+        // with the strongest mode it was locked in.
+        let mut pinned: Option<(LockMode, Vec<Datum>)> = None;
         'row: loop {
             let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
             // A row of an inheritance child is identified by its relation as well as its rowid.
@@ -667,7 +668,8 @@ enum TargetLock {
 }
 
 /// Lock the target row `rowid` for a WHEN action and classify the outcome under READ COMMITTED.
-/// `pinned` holds the latest image once a restart has locked the row, so the lock is not taken again.
+/// `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
+/// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
 /// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
 #[allow(clippy::too_many_arguments)]
 fn lock_merge_target(
@@ -679,9 +681,9 @@ fn lock_merge_target(
     rowid: u64,
     has_source: bool,
     mode: LockMode,
-    pinned: &mut Option<Vec<Datum>>,
+    pinned: &mut Option<(LockMode, Vec<Datum>)>,
 ) -> Result<TargetLock> {
-    if let Some(img) = pinned {
+    if let Some((_, img)) = pinned.as_ref().filter(|(held, _)| *held >= mode) {
         return Ok(TargetLock::Current(img.clone()));
     }
     match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)? {
@@ -721,7 +723,7 @@ fn lock_merge_target(
                     }
                 }
             }
-            *pinned = Some(latest);
+            *pinned = Some((mode, latest));
             Ok(TargetLock::Restart(row))
         }
     }
