@@ -68,7 +68,7 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
-use crate::ir::{
+use crate::ir::{WindowFunc, 
     Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
@@ -495,9 +495,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::SubLink(s) => sublink_expr(ctx, s, out),
         ExprKind::SubPlan(p) => subplan_expr(ctx, p, out),
         ExprKind::Aggref(a) => agg_expr(ctx, a, out),
-        ExprKind::WindowFunc(_) => {
-            Err(PgError::unimplemented("SQL-43", "window function deparse (needs the window clause table)"))
-        }
+        ExprKind::WindowFunc(w) => window_expr(ctx, w, out),
         ExprKind::Grouping(_) => {
             Err(PgError::unimplemented("SQL-43", "GROUPING() deparse (needs the grouping key list)"))
         }
@@ -688,6 +686,30 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
         }
         _ => out.push_str(&text),
     }
+    Ok(())
+}
+
+fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()> {
+    let over = super::query::window_over(w.window)
+        .ok_or_else(|| PgError::unimplemented("SQL-43", "window function deparse outside its query"))?;
+    out.push_str(&function_display_name(ctx, w.func, &w.name)?);
+    out.push('(');
+    if w.star {
+        out.push('*');
+    } else {
+        if w.distinct {
+            out.push_str("DISTINCT ");
+        }
+        push_args(ctx, &w.args, false, out)?;
+    }
+    out.push(')');
+    if let Some(f) = &w.filter {
+        out.push_str(" FILTER (WHERE ");
+        expr(ctx, f, out)?;
+        out.push(')');
+    }
+    out.push_str(" OVER ");
+    out.push_str(&over);
     Ok(())
 }
 

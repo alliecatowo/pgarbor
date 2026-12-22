@@ -664,6 +664,23 @@ impl RoleGraph {
     pub fn is_superuser(&self, role: Oid) -> bool {
         self.superusers.contains(&role)
     }
+
+    /// Table and sequence privileges `role` holds through the predefined roles `pg_read_all_data`
+    /// (SELECT) and `pg_write_all_data` (INSERT, UPDATE, DELETE). Holding either also gives USAGE
+    /// on every schema.
+    pub fn predefined_data_privileges(&self, role: Oid) -> u32 {
+        const PG_READ_ALL_DATA: Oid = 6181;
+        const PG_WRITE_ALL_DATA: Oid = 6182;
+        let roles = self.closure(role, Recurse::Privs);
+        let mut privs = 0;
+        if roles.contains(&PG_READ_ALL_DATA) {
+            privs |= crate::model::acl_mode::SELECT;
+        }
+        if roles.contains(&PG_WRITE_ALL_DATA) {
+            privs |= crate::model::acl_mode::INSERT | crate::model::acl_mode::UPDATE | crate::model::acl_mode::DELETE;
+        }
+        privs
+    }
 }
 
 /// PG `aclmask`: privileges (subset of `mask`) `role` holds on an object with the given effective

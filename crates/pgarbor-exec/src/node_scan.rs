@@ -7,7 +7,7 @@
 //! it yield again (re-evaluating, parameters may differ).
 //!
 //! ## SeqScan
-//! * Open: `perm::require_scan_privilege(&b.cx.se, oid, <select_cols>, check_as)` (also for
+//! * Open: `perm::require_scan_select(&b.cx.se, &table)` (also for
 //!   IndexScan), then `b.table_desc(table.oid)`. On the first `next` of each scan take `lock_relation(table.oid,
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
@@ -350,7 +350,7 @@ impl RowSource for SeqScanSource {
 }
 
 pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_scan_privilege(&b.cx.se, n.table.oid, &n.table.select_cols, n.table.check_as)?;
+    perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
@@ -617,7 +617,7 @@ impl RowSource for IndexScanSource {
 }
 
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_scan_privilege(&b.cx.se, n.table.oid, &n.table.select_cols, n.table.check_as)?;
+    perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();

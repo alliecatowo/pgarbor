@@ -96,6 +96,15 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
 /// Build the part of a SELECT block below ORDER BY/LIMIT (steps 1-6). Runs inside the query level
 /// opened by [`build_query`] (it does not enter a level itself).
 pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    // PG `is_degenerate_grouping`: HAVING with neither aggregates nor GROUP BY yields one row or none
+    // whatever the input holds, so FROM and WHERE are never evaluated.
+    let one_group;
+    let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
+        one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
+        &one_group
+    } else {
+        sel
+    };
     let with_rowid = rowid_range_indexes(sel, q);
     let mut plan = build_from_clause(st, sel, &with_rowid)?;
     add_table_identity(&mut plan, sel, false)?;
@@ -236,6 +245,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         table: TableRef {
                             check_as: entry.access.check_as,
                             select_cols: entry.access.select_cols.clone(),
+                            reads: entry.access.select || !entry.access.select_cols.is_empty(),
                             oid: *oid,
                             schema: schema.clone(),
                             name: name.clone(),
@@ -273,6 +283,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 table: TableRef {
                     check_as: entry.access.check_as,
                             select_cols: entry.access.select_cols.clone(),
+                            reads: entry.access.select || !entry.access.select_cols.is_empty(),
                     oid: *oid,
                     schema: schema.clone(),
                     name: name.clone(),

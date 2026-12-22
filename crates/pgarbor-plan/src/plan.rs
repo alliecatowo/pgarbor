@@ -326,6 +326,9 @@ pub struct TableRef {
     pub check_as: Option<Oid>,
     /// Attnums the statement reads, for the column privileges of built-in catalogs.
     pub select_cols: Vec<i16>,
+    /// The statement reads the relation, so the scan needs SELECT (false for a DML target whose
+    /// columns are never referenced).
+    pub reads: bool,
 }
 
 /// `Result`: evaluates `exprs` once (over no input row; `OuterRef`/`Param` allowed). If

@@ -92,6 +92,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                     mrel.columns.iter().find(|c| !c.dropped && &c.name == name).map(|c| c.attnum)
                 })
                 .collect(),
+            reads: parent.reads,
             oid: member,
             schema,
             name: mrel.name.clone(),
