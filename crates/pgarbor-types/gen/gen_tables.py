@@ -223,6 +223,9 @@ EXTERNAL = [
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
 ]
+# Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
+TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
+
 EXTERNAL_SQL_NAMES = {'obj_description', 'col_description', 'shobj_description', 'pg_relation_size',
                       '_pg_index_position', '_pg_truetypid', '_pg_truetypmod', 'pg_sleep_for', 'pg_sleep_until'}
 
@@ -275,6 +278,8 @@ def classify(p):
     src = p['prosrc']
     name = p['proname']
     arg_t = [tname.get(a, a) for a in p['proargtypes'].split()]
+    if name in TEXT_SEARCH_NAMES:
+        return 'External'
     if any(a in GEO for a in arg_t) or tname.get(p['prorettype']) in GEO:
         return 'Unsupported'
     if p['prolang'] == '14':

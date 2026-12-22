@@ -13,7 +13,7 @@ use crate::directory::{self, DirectoryStatus};
 use crate::export;
 use crate::handle::{self, HandleFile};
 use crate::history::{self, ResetReport};
-use crate::ops::{self, OpCtx};
+use crate::ops::{self, ForkRelease, OpCtx};
 use crate::options::*;
 use crate::record::{BranchRecord, NamedSnapshot};
 use crate::resolver::BranchRootResolver;
@@ -139,6 +139,11 @@ impl BranchManager {
 
     pub fn reset(&self, branch: &BranchRef, target: &ResetTarget, opts: &ResetOptions) -> Result<ResetReport> {
         self.write(|dir, ctx| history::reset(dir, ctx, branch, target, opts)).map(|(r, _)| r)
+    }
+
+    /// Give up the retained fork point of a branch (`ops::release_fork`).
+    pub fn release_fork(&self, branch: &BranchRef) -> Result<ForkRelease> {
+        self.write(|dir, ctx| ops::release_fork(dir, ctx, branch)).map(|(r, _)| r)
     }
 
     pub fn compare(&self, a: &BranchRef, b: &BranchRef, opts: &CompareOptions) -> Result<CompareReport> {

@@ -1,7 +1,6 @@
 """Frozen harness configuration: pinned oracle identity, GUC profiles, repository paths.
 
-CONTRACT (harness v1). Everything in this module is implemented and frozen; workers import it,
-never edit it. Changing a value here (e.g. the PG image digest) is an ORACLE migration that goes
+CONTRACT (harness v1). Changing the image digest or a GUC profile is an oracle migration: it goes
 through ``contracts/amendments/`` and re-records ``tests/expected/**``.
 
 Source of truth: ``contracts/ARCHITECTURE.md`` section 0 rule 6.
@@ -164,11 +163,7 @@ def _find_repo_root() -> Path:
 
 @dataclass(frozen=True)
 class Paths:
-    """All repository-relative locations the harness and factory read or write.
-
-    Protected (never writable by feature leases; see pgarbor_factory.guard):
-    ``contracts/**``, ``harness/oracle/**``, ``tests/expected/**``.
-    """
+    """All repository-relative locations the harness reads or writes."""
 
     root: Path = field(default_factory=_find_repo_root)
 
@@ -181,41 +176,12 @@ class Paths:
         return self.root / "contracts" / "oracle" / "case.schema.json"
 
     @property
-    def evidence_schema(self) -> Path:
-        return self.root / "contracts" / "oracle" / "evidence.schema.json"
-
-    @property
-    def dag(self) -> Path:
-        return self.root / "contracts" / "dag" / "task_graph.v1.json"
-
-    @property
-    def leases_dir(self) -> Path:
-        return self.root / "contracts" / "leases"
-
-    @property
-    def amendments_dir(self) -> Path:
-        return self.root / "contracts" / "amendments"
-
-    @property
     def cases(self) -> Path:
         return self.root / "tests" / "cases"
 
     @property
     def expected(self) -> Path:
         return self.root / "tests" / "expected"
-
-    @property
-    def runs(self) -> Path:
-        return self.root / "runs"
-
-    @property
-    def state(self) -> Path:
-        return self.root / "runs" / "state"
-
-    @property
-    def worktrees(self) -> Path:
-        # Per the user's global rules: worktrees live under <repo>/.claude/worktrees/ only.
-        return self.root / ".claude" / "worktrees"
 
     @property
     def pg_source(self) -> Path:
@@ -231,29 +197,20 @@ class Paths:
         return self.pg_source / "src" / "test" / "isolation"
 
 
-#: Paths no feature (Rust) lease may ever modify, and no harness lease either, except through
-#: the oracle review path (pgarbor_factory.guard). Glob syntax: fnmatch over repo-relative POSIX
-#: paths where ``**`` matches any depth.
+#: Reference data, hashed into the oracle manifest. It changes only through a reviewed oracle
+#: recording. Glob syntax: fnmatch over repo-relative POSIX paths where ``**`` matches any depth.
 PROTECTED_GLOBS: tuple[str, ...] = (
     "contracts/**",
     "harness/oracle/**",
     "tests/expected/**",
 )
 
-#: The verifier itself: hashed into the trusted oracle manifest (ORACLE-11) and protected from
-#: non-harness leases (SWARM-14). Harness leases may only touch their own leased files here.
+#: The verifier itself, also hashed into the oracle manifest.
 VERIFIER_GLOBS: tuple[str, ...] = (
     "harness/pyproject.toml",
     "harness/pgarbor_harness/**",
-    "harness/pgarbor_factory/**",
-    "harness/factory/dag.py",
-    "harness/factory/test_dag.py",
     "tests/cases/**",
 )
-
-#: Lease id prefixes owned by the harness (Python) side.
-HARNESS_LEASE_PREFIXES: tuple[str, ...] = ("HAR-", "FAC-")
-
 
 def paths() -> Paths:
     """Return the Paths for the current repository (env ``PGARBOR_REPO`` overrides discovery)."""

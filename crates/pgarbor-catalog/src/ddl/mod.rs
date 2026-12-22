@@ -39,12 +39,14 @@
 //! - Created objects are recorded with `CatalogTxn::record_created`.
 pub mod alter_column;
 pub mod alter_table;
+pub mod base_type;
 pub mod comment;
 pub mod common;
 pub mod constraint;
 pub mod drop_stmt;
 pub mod ext;
 pub mod ext_aggregate;
+pub mod ext_language;
 pub mod ext_misc;
 pub mod ext_opclass;
 pub mod ext_operator;
@@ -56,7 +58,9 @@ pub mod index;
 pub mod inherit;
 pub mod partitioned;
 pub mod policy;
+pub mod range_type;
 pub mod role;
+pub mod rule;
 pub mod schema;
 pub mod sequence;
 pub mod spec;

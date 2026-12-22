@@ -13,6 +13,7 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
+use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -58,7 +59,6 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
         || maintenance_kind(tokens).is_some()
-        || merge_returning_with(tokens)
         || ctas_execute(tokens))
 }
 
@@ -83,9 +83,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             src,
         };
         return ext::parse(&mut cx).map(ExtraStatement::Ext);
-    }
-    if merge_returning_with(&tokens) {
-        return Ok(unsupported("MERGE ... RETURNING WITH (OLD/NEW aliases)"));
     }
     if ctas_execute(&tokens) {
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
@@ -140,12 +137,13 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
-            Known::AlterTypeAttributes => parse_alter_type_attributes(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
+            Known::LargeObject => parse_large_object(&mut cx),
         },
     }
 }
@@ -192,8 +190,6 @@ enum Known {
     AlterTableCluster,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
-    /// `ALTER TYPE name {ADD|DROP|ALTER} ATTRIBUTE ..., ...` (composite types; always 0A000 after parsing).
-    AlterTypeAttributes,
     /// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (always 0A000 after parsing).
     AlterDependsOnExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -213,6 +209,9 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    Rule,
+    /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
+    LargeObject,
 }
 
 /// Where a chunk goes: a fully parsed statement, or a recognized-but-unsupported feature name.
@@ -239,11 +238,16 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["CREATE", "RULE"], Known::Rule),
+    (&["ALTER", "RULE"], Known::Rule),
+    (&["DROP", "RULE"], Known::Rule),
+    (&["COMMENT", "ON", "RULE"], Known::Rule),
+    (&["COMMENT", "ON", "LARGE"], Known::LargeObject),
+    (&["ALTER", "LARGE"], Known::LargeObject),
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "RULE"], "CREATE RULE"),
     (&["CREATE", "CONSTRAINT", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
@@ -254,7 +258,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
-    (&["CREATE", "LANGUAGE"], "CREATE LANGUAGE"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "TRANSFORM"], "CREATE TRANSFORM"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -264,7 +267,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
     (&["ALTER", "DEFAULT", "PRIVILEGES"], "ALTER DEFAULT PRIVILEGES"),
-    (&["ALTER", "RULE"], "ALTER RULE"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -274,11 +276,9 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "STATISTICS"], "ALTER STATISTICS"),
-    (&["ALTER", "LANGUAGE"], "ALTER LANGUAGE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
-    (&["DROP", "RULE"], "DROP RULE"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
     (&["DROP", "EVENT", "TRIGGER"], "DROP EVENT TRIGGER"),
@@ -288,15 +288,12 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "STATISTICS"], "DROP STATISTICS"),
-    (&["DROP", "LANGUAGE"], "DROP LANGUAGE"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "TRANSFORM"], "DROP TRANSFORM"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["SECURITY", "LABEL"], "SECURITY LABEL"),
     (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
-    (&["COMMENT", "ON", "RULE"], "COMMENT ON RULE"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
@@ -475,7 +472,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("VIEW", Some("RENAME")) => Some(Known::AlterViewRename),
         ("VIEW", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterViewRename),
         ("TYPE", Some("RENAME")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeRenameAttribute),
-        ("TYPE", Some("ADD" | "ALTER" | "DROP")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeAttributes),
         _ => None,
     }
 }
@@ -980,6 +976,37 @@ fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::CommentRoutine { kind, name, args, comment })
 }
 
+/// PG `ALTER LARGE OBJECT NumericOnly OWNER TO RoleSpec` and `COMMENT ON LARGE OBJECT NumericOnly IS
+/// {Sconst|NULL}`.
+fn parse_large_object(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let comment = cx.word("COMMENT");
+    if comment {
+        cx.expect_word("ON")?;
+    } else {
+        cx.expect_word("ALTER")?;
+    }
+    cx.expect_word("LARGE")?;
+    cx.expect_word("OBJECT")?;
+    let oid = cx.numeric()?;
+    let action = if comment {
+        cx.expect_word("IS")?;
+        if cx.word("NULL") {
+            LargeObjectAction::Comment(None)
+        } else {
+            match cx.string_const() {
+                Some(s) => LargeObjectAction::Comment(Some(s)),
+                None => return Err(cx.fail_here()),
+            }
+        }
+    } else {
+        cx.expect_word("OWNER")?;
+        cx.expect_word("TO")?;
+        LargeObjectAction::OwnerTo(role_spec(cx)?)
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::LargeObject { oid, action })
+}
+
 /// One argument of a routine named by COMMENT (PG `func_arg` without a default): `[mode] [name] type`.
 /// `name type` is told apart from a bare type by what follows the first parsed type.
 fn comment_routine_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
@@ -1009,17 +1036,6 @@ fn comment_routine_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
         (Some(id), cx.data_type()?)
     };
     Ok(OperateFunctionArg { mode, name, data_type, default_expr: None })
-}
-
-/// `MERGE ... RETURNING WITH (OLD AS o, NEW AS n)` (PG 18 old and new row images). sqlparser's RETURNING
-/// has no alias list and PGArbor does not execute MERGE, so such a chunk is reported as unsupported rather
-/// than as a syntax error at the `(`.
-fn merge_returning_with(tokens: &[TokenWithSpan]) -> bool {
-    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    if !sig.first().is_some_and(|t| is_word(t, "MERGE")) {
-        return false;
-    }
-    sig.windows(3).any(|w| is_word(w[0], "RETURNING") && is_word(w[1], "WITH") && matches!(w[2].token, Token::LParen))
 }
 
 /// PG `CheckPointStmt`: `CHECKPOINT` with no arguments.
@@ -2273,48 +2289,6 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER TYPE name ADD|DROP|ALTER ATTRIBUTE action, ...` (PG `AlterCompositeTypeStmt`). Parsed for
-/// its syntax; composite attribute changes are not executed yet, so the statement is 0A000.
-fn parse_alter_type_attributes(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("TYPE")?;
-    cx.object_name()?;
-    cx.comma_list(|c| composite_attribute_action(c))?;
-    cx.finish()?;
-    Ok(unsupported("ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE"))
-}
-
-/// One ALTER TYPE attribute action: `ADD ATTRIBUTE name type [COLLATE c]`, `DROP ATTRIBUTE [IF EXISTS]
-/// name`, or `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE c]`; each may end with CASCADE/RESTRICT.
-fn composite_attribute_action(cx: &mut Cx<'_>) -> Result<()> {
-    if cx.word("ADD") {
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    } else if cx.word("DROP") {
-        cx.expect_word("ATTRIBUTE")?;
-        parse_if_exists(cx)?;
-        cx.ident()?;
-    } else {
-        cx.expect_word("ALTER")?;
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        if cx.word("SET") {
-            cx.expect_word("DATA")?;
-        }
-        cx.expect_word("TYPE")?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    }
-    parse_drop_behavior(cx);
-    Ok(())
-}
-
 /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
 /// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
@@ -2446,6 +2420,24 @@ mod tests {
             ok("ALTER TABLE t SET WITHOUT CLUSTER"),
             ExtraStatement::AlterTableCluster { if_exists: false, name: name(&["t"]), index: None }
         );
+    }
+
+    #[test]
+    fn create_language_clauses_follow_gram_order() {
+        let stmt = ok("CREATE OR REPLACE TRUSTED PROCEDURAL LANGUAGE 'mylang' HANDLER h.f INLINE i NO VALIDATOR");
+        assert!(matches!(
+            stmt,
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::CreateLanguage {
+                or_replace: true,
+                trusted: true,
+                handler: Some(_),
+                inline: Some(_),
+                validator: None,
+                ..
+            })
+        ));
+        let e = err("CREATE LANGUAGE x HANDLER h VALIDATOR v INLINE i");
+        assert_eq!(e.sqlstate.code(), "42601");
     }
 
     #[test]
@@ -2667,10 +2659,13 @@ mod tests {
             })
         );
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword").sqlstate, SqlState::SYNTAX_ERROR);
-        assert_eq!(
-            ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH".into() }
-        );
+        let parsed = ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)");
+        let ExtraStatement::Ext(ExtStmt::AlterTsDictionaryOptions { name: n, defs }) = parsed else {
+            return assert!(false, "expected AlterTsDictionaryOptions");
+        };
+        assert_eq!(n, name(&["d"]));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "stopwords");
     }
 
     #[test]
@@ -2694,10 +2689,10 @@ mod tests {
             ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
             ExtraStatement::Unsupported { feature: "ALTER INDEX ... ALTER COLUMN SET STATISTICS".into() }
         );
-        assert_eq!(
+        assert!(matches!(
             ok("ALTER TYPE compfoo ALTER ATTRIBUTE f4 SET DATA TYPE bigint"),
-            ExtraStatement::Unsupported { feature: "ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE".into() }
-        );
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::AlterTypeAttributes { .. })
+        ));
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ALTER MAPPING FOR asciiword, word REPLACE swedish WITH english"),
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })
@@ -2847,10 +2842,6 @@ mod tests {
         assert!(matches!(
             ok("COMMENT ON FUNCTION f() IS 'x'"),
             ExtraStatement::CommentRoutine { args: Some(ref a), .. } if a.is_empty()
-        ));
-        assert!(matches!(
-            ok("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING WITH (OLD AS o, NEW AS n) o.id"),
-            ExtraStatement::Unsupported { .. }
         ));
     }
 
@@ -3089,21 +3080,34 @@ mod tests {
     #[test]
     fn unsupported_commands_keep_feature_text() {
         assert_eq!(
-            ok("CREATE RULE r AS ON INSERT TO t DO INSTEAD NOTHING"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
-        assert_eq!(
-            ok("create or replace rule r as on insert to t do instead nothing"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
-        assert_eq!(
             ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
             ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
         );
-        assert_eq!(
-            ok("SECURITY LABEL ON TABLE t IS 'x'"),
-            ExtraStatement::Unsupported { feature: "SECURITY LABEL".into() }
-        );
+    }
+
+    #[test]
+    fn security_label_grammar() {
+        let provider = |sql: &str| match ok(sql) {
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);
+        assert_eq!(provider("security label for 'p' on column s.t.c is null").as_deref(), Some("p"));
+        for object in [
+            "MATERIALIZED VIEW v", "FOREIGN DATA WRAPPER w", "EVENT TRIGGER e", "ACCESS METHOD m", "PROCEDURAL LANGUAGE l",
+            "TEXT SEARCH PARSER p", "STATISTICS s", "LARGE OBJECT 12", "AGGREGATE a(*)", "FUNCTION f(int, text)",
+            "ROLE r", "DATABASE d", "DOMAIN d", "TYPE t", "SCHEMA s", "COLLATION c", "CONVERSION c",
+        ] {
+            assert_eq!(provider(&format!("SECURITY LABEL ON {object} IS 'x'")), None);
+        }
+        for (sql, token) in [
+            ("SECURITY LABEL ON OPERATOR +(int, int) IS 'x'", "OPERATOR"),
+            ("SECURITY LABEL ON CAST (int AS text) IS 'x'", "CAST"),
+            ("SECURITY LABEL ON TEXT SEARCH t IS 'x'", "t"),
+            ("SECURITY LABEL ON TABLE t IS 5", "5"),
+        ] {
+            assert_eq!(err(sql).message, format!("syntax error at or near \"{token}\""), "{sql}");
+        }
     }
 
     #[test]

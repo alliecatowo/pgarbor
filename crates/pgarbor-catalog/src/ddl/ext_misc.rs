@@ -11,7 +11,7 @@
 //! built in the reference container (glibc 2.41 with the C, POSIX, C.UTF-8 and en_US.UTF-8
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
-use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, resolve_tn};
+use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -25,18 +25,6 @@ use pgarbor_types::oids;
 
 fn typtype(env: &CatalogEnv, t: Oid) -> u8 {
     env.type_info(t).map(|i| i.typtype).unwrap_or(0)
-}
-
-/// `TypeNameToString`.
-fn tn_string(t: &pgarbor_types::names::TypeName) -> String {
-    let mut s = match &t.schema {
-        Some(sc) => format!("{sc}.{}", t.name),
-        None => t.name.clone(),
-    };
-    for _ in 0..t.array_dims {
-        s.push_str("[]");
-    }
-    s
 }
 
 /// Contrib extensions shipped in the reference container that PGArbor cannot provide.
@@ -124,10 +112,10 @@ impl<'a> CatalogTxn<'a> {
         let t = resolve_tn(&env, target)?;
         let (st, tt) = (typtype(&env, s), typtype(&env, t));
         if st == b'p' {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("source data type {} is a pseudo-type", tn_string(source))));
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("source data type {} is a pseudo-type", source.grammar_text())));
         }
         if tt == b'p' {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", tn_string(target))));
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", target.grammar_text())));
         }
         self.require_cast_owner(s, t)?;
         if st == b'd' {
@@ -143,23 +131,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let invalid = |m: &str| Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, m.to_string()));
         let (method, funcid, nargs) = if let Some(f) = func {
-            let fid = match &f.args {
-                Some(args) => {
-                    let mut types = Vec::new();
-                    for a in args {
-                        types.push(resolve_tn(&env, a)?);
-                    }
-                    lookup_func_exact(&env, &f.name, &types, false)?.unwrap_or(0)
-                }
-                None => {
-                    let cands = env.function_candidates(f.name.schema.as_deref(), &f.name.name)?;
-                    match cands.as_slice() {
-                        [] => return Err(errors::no_function_named("function", &f.name.display())),
-                        [one] => one.oid,
-                        _ => return Err(errors::function_name_not_unique(&f.name.display())),
-                    }
-                }
-            };
+            let fid = lookup_func_ref(&env, f)?;
             let (args, ret, kind, retset) = match pgarbor_types::catalog_data::builtin_proc(fid) {
                 Some(p) => (p.arg_types.to_vec(), p.ret, p.kind, p.retset),
                 None => match env.snapshot().function(fid) {
@@ -254,19 +226,20 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let Some(s) = resolve(source)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", tn_string(source))));
+            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", source.grammar_text())));
             return Ok(());
         };
         let Some(t) = resolve(target)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", tn_string(target))));
+            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", target.grammar_text())));
             return Ok(());
         };
         let Some(cast) = env.find_cast(s, t) else {
-            let (sn, tn) = (display_name(&env, s), display_name(&env, t));
             if if_exists {
+                let (sn, tn) = (source.grammar_text(), target.grammar_text());
                 self.notice(PgError::notice(format!("cast from type {sn} to type {tn} does not exist, skipping")));
                 return Ok(());
             }
+            let (sn, tn) = (display_name(&env, s), display_name(&env, t));
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("cast from type {sn} to type {tn} does not exist")));
         };
         let addr = ObjectAddress::new(ObjClass::Cast, cast.oid);

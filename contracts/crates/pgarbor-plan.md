@@ -1,6 +1,6 @@
 # pgarbor-plan — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-plan.json` (PLN-01..PLN-17, seed
+Status: RATIFIED skeleton (contract freeze). Feature ids: (PLN-01..PLN-17, seed
 tasks PLAN-01..PLAN-09). Amendments: `pgarbor-plan-01-row-count-hints`, `pgarbor-plan-02-btree-strategy-and-hash-support`.
 Depends on: pgarbor-common, pgarbor-types, pgarbor-catalog, pgarbor-sql.
 

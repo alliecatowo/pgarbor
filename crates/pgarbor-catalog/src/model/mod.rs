@@ -26,12 +26,12 @@ pub mod sequence;
 pub mod types;
 
 pub use common::{
-    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, ObjClass, ObjectAddress, StoredExpr,
+    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, ObjClass, ObjectAddress, StoredCast, StoredExpr,
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{
-    AggregateDef, AmOpEntry, AmProcEntry, CastDef, Collation, Conversion, ExtObject, Extension, OpClass, OpFamily,
-    Operator,
+    AggregateDef, AmOpEntry, AmProcEntry, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass, OpFamily,
+    Operator, Transform,
 };
 pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
 pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
@@ -43,4 +43,4 @@ pub use relation::{
     ReplicaIdentity, Rule, ViewDef,
 };
 pub use sequence::Sequence;
-pub use types::{EnumLabelDef, TypeDef, TypeObj};
+pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};
