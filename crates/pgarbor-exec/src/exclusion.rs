@@ -354,6 +354,7 @@ mod tests {
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
+            renamed_labels: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         };

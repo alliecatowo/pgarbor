@@ -226,8 +226,11 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             i = start + 3;
         }
         if i == start {
-            // `FOR` is no alias without `AS`.
-            if words[start] == "FOR" && start > 0 && words[start - 1] != "AS" && follows_select_list(&sig, &words, start) {
+            // `FOR` is no alias without `AS`. `COLLATION FOR (...)` is an expression.
+            let before = start.checked_sub(1).map_or("", |b| words[b].as_str());
+            let expression = before == "COLLATION" && sig.get(start + 1).is_some_and(|t| t.token == Token::LParen);
+            let alias = words[start] == "FOR" && start > 0 && before != "AS" && !expression;
+            if alias && follows_select_list(&sig, &words, start) {
                 if let Some(next) = sig.get(start + 1) {
                     return Err(token_problem(next, src));
                 }

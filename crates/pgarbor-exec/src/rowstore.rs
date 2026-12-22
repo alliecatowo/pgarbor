@@ -91,6 +91,14 @@ pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Resu
 
 /// [`decode_row`] of the bytes after the version header.
 fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+    let mut row = stored_values(td, bytes, needed)?;
+    if let Some(renamed) = &td.renamed_labels {
+        renamed.apply(td, &mut row)?;
+    }
+    Ok(row)
+}
+
+fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;
@@ -885,6 +893,7 @@ mod tests {
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
+            renamed_labels: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

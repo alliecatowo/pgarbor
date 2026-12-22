@@ -302,6 +302,12 @@ impl CatalogEnv {
         }
     }
 
+    /// The enum labels renamed since the transaction's snapshot, whose rows still store the old names
+    /// ([`CatalogSnapshot::labels_renamed_since`]).
+    pub fn renamed_labels(&self) -> Vec<(Oid, String, String)> {
+        self.transaction_catalog.as_ref().map_or_else(Vec::new, |then| self.snapshot.labels_renamed_since(then))
+    }
+
     /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
     /// that snapshot does not, unless its table is as new or this transaction made it.
     pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
