@@ -726,6 +726,12 @@ pub fn format_type(env: &dyn TypeEnv, oid: Oid, typmod: i32) -> Result<String> {
     format_type_impl(env, oid, typmod, true)
 }
 
+/// `format_type(oid, NULL)`: PG leaves FORMAT_TYPE_TYPEMOD_GIVEN unset, so `bpchar` prints as
+/// `character` (the typmod-given form with -1 prints `bpchar`, see [`format_type`]).
+pub fn format_type_no_typmod(env: &dyn TypeEnv, oid: Oid) -> Result<String> {
+    format_type_impl(env, oid, -1, false)
+}
+
 /// Short display name used inside error messages for builtin types (PG uses `format_type_be`, i.e.
 /// `format_type` without typmod): `integer`, `text`, `double precision`, `timestamp with time zone`.
 pub fn display_name(env: &dyn TypeEnv, oid: Oid) -> String {

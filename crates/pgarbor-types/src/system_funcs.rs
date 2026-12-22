@@ -315,7 +315,7 @@ fn format_type_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         other => return Err(type_mismatch("oid", other)),
     };
     let typmod = match args.get(1) {
-        None | Some(Datum::Null) => -1,
+        None | Some(Datum::Null) => return Ok(Datum::Text(names::format_type_no_typmod(ctx.env, oid)?)),
         Some(Datum::Int4(t)) => *t,
         Some(other) => return Err(type_mismatch("int4", other)),
     };
