@@ -52,6 +52,9 @@ use pgarbor_types::context::{FuncCtx, TypeEnv};
 use pgarbor_types::numeric::arith;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
+use pgarbor_types::datetime::date::date_to_timestamp;
+use pgarbor_types::datetime::timestamp::timestamp_add_interval;
+use pgarbor_types::datum::{Interval, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
 use pgarbor_types::{Datum, Numeric, TypeId};
 
 use crate::build::BuildCtx;
@@ -290,6 +293,9 @@ fn range_pos(
     }
     // In value terms: ASC preceding = key - N, ASC following = key + N; DESC flips both.
     let minus = preceding != key.descending;
+    if let Some(pos) = in_range_pos(ex, key, key_vals, kv, off, minus, is_start)? {
+        return Ok(pos);
+    }
     let pos = {
         let env: &dyn TypeEnv = &ex.se().env;
         ops.lookup(env, minus, key.ty, off_ty)?
@@ -312,6 +318,115 @@ fn range_pos(
         // One past the last row at or before the target.
         partition_point(len, |j| Ok(cmp_at(j)? != Ordering::Greater))
     }
+}
+
+/// The key types whose PG `in_range` function is not `key -/+ offset` in the key's own type: the sum
+/// of integers cannot overflow, a date is compared as a timestamp, a time of day does not wrap, and
+/// floats are summed as float8 with `inf - inf` taking in every row. `None` for the other types.
+fn in_range_pos(
+    ex: &mut Executor,
+    key: &SortKeyRt,
+    key_vals: &[Vec<Datum>],
+    base: &Datum,
+    off: &Datum,
+    minus: bool,
+    is_start: bool,
+) -> Result<Option<usize>> {
+    let (desc, nulls_first) = (key.descending, key.nulls_first);
+    let len = key_vals.len();
+    // The first row at or after the target in sort order, or one past the last at or before it.
+    let search = |cmp: &dyn Fn(&Datum) -> Result<Ordering>| -> Result<usize> {
+        partition_point(len, |j| {
+            let v = key_vals[j].first().ok_or_else(|| PgError::internal("window ORDER BY key missing"))?;
+            let o = match v {
+                Datum::Null if nulls_first => Ordering::Less,
+                Datum::Null => Ordering::Greater,
+                v if desc => cmp(v)?.reverse(),
+                v => cmp(v)?,
+            };
+            Ok(if is_start { o == Ordering::Less } else { o != Ordering::Greater })
+        })
+    };
+    let mismatch = || PgError::internal("RANGE frame key or offset has an unexpected type");
+    let pos = match (base, off) {
+        (Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_), _) => {
+            let int = |d: &Datum| match d {
+                Datum::Int2(x) => Ok(i128::from(*x)),
+                Datum::Int4(x) => Ok(i128::from(*x)),
+                Datum::Int8(x) => Ok(i128::from(*x)),
+                _ => Err(mismatch()),
+            };
+            let (base, off) = (int(base)?, int(off)?);
+            let target = if minus { base - off } else { base + off };
+            search(&|v| Ok(int(v)?.cmp(&target)))?
+        }
+        (Datum::Float4(_) | Datum::Float8(_), Datum::Float8(off)) => {
+            let float = |d: &Datum| match d {
+                Datum::Float4(x) => Ok(f64::from(*x)),
+                Datum::Float8(x) => Ok(*x),
+                _ => Err(mismatch()),
+            };
+            let base = float(base)?;
+            let mut target = if minus { base - off } else { base + off };
+            if off.is_infinite() && base.is_infinite() && (base > 0.0) == minus {
+                target = if is_start != desc { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            // NaN sorts after every number and equals itself.
+            search(&|v| {
+                let v = float(v)?;
+                Ok(v.partial_cmp(&target).unwrap_or_else(|| v.is_nan().cmp(&target.is_nan())))
+            })?
+        }
+        (Datum::Date(d), Datum::Interval(iv)) => {
+            let base = date_to_timestamp(*d)?;
+            let all_rows = *iv == Interval::INFINITY
+                && base == if minus { TIMESTAMP_INFINITY } else { TIMESTAMP_NEG_INFINITY };
+            let target = if all_rows {
+                if is_start != desc { TIMESTAMP_NEG_INFINITY } else { TIMESTAMP_INFINITY }
+            } else if !minus {
+                timestamp_add_interval(base, iv)?
+            } else if *iv == Interval::INFINITY {
+                TIMESTAMP_NEG_INFINITY
+            } else {
+                let negated = |a: Option<i32>| a.ok_or_else(mismatch);
+                let iv = Interval {
+                    months: negated(iv.months.checked_neg())?,
+                    days: negated(iv.days.checked_neg())?,
+                    micros: iv.micros.checked_neg().ok_or_else(mismatch)?,
+                };
+                timestamp_add_interval(base, &iv)?
+            };
+            search(&|v| match v {
+                Datum::Date(d) => Ok(date_to_timestamp(*d)?.cmp(&target)),
+                _ => Err(mismatch()),
+            })?
+        }
+        // Only the time field of the offset counts (PG `in_range_time_interval`).
+        (Datum::Time(_) | Datum::TimeTz(..), Datum::Interval(iv)) => {
+            if iv.micros < 0 {
+                return Err(offset_error(is_start, "must not be negative"));
+            }
+            let delta = if minus { -iv.micros } else { iv.micros };
+            let target = match base {
+                Datum::Time(t) => Datum::Time(t.saturating_add(delta)),
+                Datum::TimeTz(t, zone) => Datum::TimeTz(t.saturating_add(delta), *zone),
+                _ => return Err(mismatch()),
+            };
+            let env: &dyn TypeEnv = &ex.se().env;
+            search(&|v| cmp_sort(env, key.ty, v, &target, false, false))?
+        }
+        // An infinite offset from the opposite infinity takes in every row but NaN; NaN is last.
+        (Datum::Numeric(base), Datum::Numeric(off))
+            if off.is_infinite()
+                && *base == if minus { Numeric::PosInf } else { Numeric::NegInf } =>
+        {
+            let target = Datum::Numeric(if is_start != desc { Numeric::NegInf } else { Numeric::PosInf });
+            let env: &dyn TypeEnv = &ex.se().env;
+            search(&|v| cmp_sort(env, key.ty, v, &target, false, false))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(pos))
 }
 
 /// Evaluate one frame bound for the current row (offset checks in PG order: start, then end).

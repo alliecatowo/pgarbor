@@ -477,7 +477,7 @@ fn stage_tokens(
         let toks = strip_legacy_operator_options(toks);
         let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
-        let toks = strip_frame_exclusion(toks);
+        let toks = strip_frame_exclusion(parenthesize_frame_strings(toks));
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
@@ -1095,6 +1095,55 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         out.push(toks[i].clone());
         i += 1;
+    }
+    out
+}
+
+/// sqlparser reads a string literal that begins a frame bound as an INTERVAL; gram.y reads any
+/// `a_expr` there. The literal is put in parentheses.
+fn parenthesize_frame_strings(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut wrap: Vec<usize> = Vec::new();
+    for k in 0..sig.len() {
+        if !matches!(word(k).as_deref(), Some("ROWS" | "RANGE" | "GROUPS")) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut found = Vec::new();
+        let mut frame = false;
+        for j in k + 1..sig.len() {
+            match &toks[sig[j]].token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => break,
+                Token::RParen => depth -= 1,
+                Token::SemiColon => break,
+                Token::SingleQuotedString(_)
+                    if depth == 0 && matches!(word(j - 1).as_deref(), Some("ROWS" | "RANGE" | "GROUPS" | "BETWEEN" | "AND")) =>
+                {
+                    found.push(sig[j]);
+                }
+                _ => frame |= depth == 0 && matches!(word(j).as_deref(), Some("PRECEDING" | "FOLLOWING")),
+            }
+        }
+        if frame {
+            wrap.extend(found);
+        }
+    }
+    if wrap.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * wrap.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        let span = t.span;
+        let wrapped = wrap.contains(&i);
+        if wrapped {
+            out.push(TokenWithSpan::new(Token::LParen, span));
+        }
+        out.push(t);
+        if wrapped {
+            out.push(TokenWithSpan::new(Token::RParen, span));
+        }
     }
     out
 }
