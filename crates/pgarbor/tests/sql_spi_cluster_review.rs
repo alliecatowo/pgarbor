@@ -42,3 +42,17 @@ fn cluster_on_a_point_gist_index_follows_the_z_order() {
     // Negative coordinates have the sign bit flipped, so they come first.
     assert_eq!(rows(&mut s, "SELECT i FROM t"), want);
 }
+
+#[test]
+fn functions_reach_the_prepared_statements_of_the_session() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "PREPARE p(int) AS SELECT $1 AS a");
+    execute(&mut s, "DO $$ BEGIN CREATE TABLE z AS EXECUTE p(7); END $$");
+    assert_eq!(rows(&mut s, "SELECT a FROM z"), vec![vec![Datum::Int4(7)]]);
+    execute(&mut s, "DO $$ BEGIN EXECUTE 'PREPARE q AS SELECT 2 AS b'; CREATE TABLE y AS EXECUTE q; END $$");
+    execute(&mut s, "EXECUTE q");
+    assert_eq!(rows(&mut s, "SELECT b FROM y"), vec![vec![Datum::Int4(2)]]);
+    let e = s.simple_query("DO $$ BEGIN EXECUTE 'PREPARE q AS SELECT 3'; END $$").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42P05");
+}
