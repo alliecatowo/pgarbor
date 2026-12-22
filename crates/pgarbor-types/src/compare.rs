@@ -131,6 +131,10 @@ impl Kind {
 /// The kind of a value of type `ty`. A text datum does not say whether it is an enum label or a
 /// blank-padded string, so an anonymous record takes its field kinds from its registered shape.
 fn kind_of(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
+    // An array of anonymous records carries the shape of its elements in its typmod.
+    if ty.oid == oids::RECORD_ARRAY && ty.typmod >= 0 {
+        return Ok(Kind::Array(Box::new(kind_of(env, TypeId::new(oids::RECORD, ty.typmod))?)));
+    }
     Ok(match anon_record::comparable_field_types(env, ty) {
         Some(fields) => Kind::Row(fields.iter().map(|f| kind_of(env, *f)).collect::<Result<_>>()?),
         None => classify(env, ty.oid)?,
