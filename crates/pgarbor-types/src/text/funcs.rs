@@ -289,11 +289,11 @@ fn take_chars(s: &str, skip: usize, take: Option<usize>) -> &str {
     }
 }
 
-/// `varstr_cmp` under the C collation: `memcmp` on the common prefix (glibc-style byte difference),
-/// then the shorter string first.
+/// `varstr_cmp` under the C collation: `memcmp` on the common prefix, then the shorter string first.
 fn str_cmp(x: &[u8], y: &[u8]) -> i32 {
-    if let Some(i) = x.iter().zip(y.iter()).position(|(p, q)| p != q) {
-        return x[i] as i32 - y[i] as i32;
+    let common = crate::compare::pg_memcmp(x, y);
+    if common != 0 {
+        return common;
     }
     match x.len().cmp(&y.len()) {
         std::cmp::Ordering::Less => -1,

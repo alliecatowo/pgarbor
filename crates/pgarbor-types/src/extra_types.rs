@@ -270,7 +270,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitle" => |args, _| bit_compare(args, |o| o.is_le()),
         "bitgt" => |args, _| bit_compare(args, |o| o.is_gt()),
         "bitge" => |args, _| bit_compare(args, |o| o.is_ge()),
-        "bitcmp" => |args, _| Ok(Datum::Int4(bits(&args[0])?.compare(bits(&args[1])?) as i32)),
+        "bitcmp" => |args, _| Ok(Datum::Int4(bits(&args[0])?.compare_int(bits(&args[1])?))),
         "bit_and" => |args, _| bit_combine(args, "AND", |a, b| a & b),
         "bit_or" => |args, _| bit_combine(args, "OR", |a, b| a | b),
         "bitxor" => |args, _| bit_combine(args, "XOR", |a, b| a ^ b),

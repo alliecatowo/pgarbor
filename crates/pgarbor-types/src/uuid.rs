@@ -208,15 +208,6 @@ fn interval_arg(args: &[Datum], i: usize) -> Result<Interval> {
 
 /// `memcmp` result of two 16-byte values: the difference of the first differing bytes, else 0
 /// (glibc's `memcmp` returns the byte difference).
-fn memcmp_result(a: &[u8; 16], b: &[u8; 16]) -> i32 {
-    for (x, y) in a.iter().zip(b.iter()) {
-        if x != y {
-            return i32::from(*x) - i32::from(*y);
-        }
-    }
-    0
-}
-
 fn uuid_order(args: &[Datum]) -> Result<Ordering> {
     let a = uuid_arg(args, 0)?;
     let b = uuid_arg(args, 1)?;
@@ -254,7 +245,7 @@ fn uuid_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn uuid_cmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = uuid_arg(args, 0)?;
     let b = uuid_arg(args, 1)?;
-    Ok(Datum::Int4(memcmp_result(a, b)))
+    Ok(Datum::Int4(crate::compare::pg_memcmp(a, b)))
 }
 
 fn uuid_hash(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

@@ -552,6 +552,21 @@ fn check_comparison_function(d: &Datum) -> Result<()> {
     Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify a comparison function for type {name}")))
 }
 
+/// The value `memcmp` returns for the first difference over the common length, which SQL comparison
+/// functions expose; 0 when one input is a prefix of the other. The pinned server's libc (glibc on
+/// aarch64) compares pairs of bytes and more as big-endian words, giving -1 or 1; only a byte left over
+/// at the end of a comparison shorter than four bytes gives the difference of the two bytes.
+pub(crate) fn pg_memcmp(a: &[u8], b: &[u8]) -> i32 {
+    let n = a.len().min(b.len());
+    let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else { return 0 };
+    let difference = i32::from(a[i]) - i32::from(b[i]);
+    if n < 4 && n % 2 == 1 && i == n - 1 {
+        difference
+    } else {
+        difference.signum()
+    }
+}
+
 /// Total order of two values of type `ty` (NULLS LAST, NULL = NULL).
 // CONTRACT
 pub fn cmp_datums(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result<Ordering> {
