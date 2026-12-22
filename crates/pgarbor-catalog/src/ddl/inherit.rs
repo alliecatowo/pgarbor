@@ -705,6 +705,9 @@ impl<'a> CatalogTxn<'a> {
         if par.partition_of.is_some() {
             return Err(wrong("cannot inherit from a partition"));
         }
+        if par.persistence == Persistence::Temp && child.persistence != Persistence::Temp {
+            return Err(wrong(&format!("cannot inherit from temporary relation \"{}\"", par.name)));
+        }
         if child.inherits.contains(&parent) {
             return Err(PgError::new(
                 SqlState::DUPLICATE_TABLE,
