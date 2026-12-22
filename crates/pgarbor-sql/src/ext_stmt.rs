@@ -165,6 +165,17 @@ pub enum ExtStmt {
     CreateCast { source: DataType, target: DataType, method: CastMethodAst, context: u8 },
     DropCast { if_exists: bool, source: DataType, target: DataType, cascade: bool },
 
+    /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
+    CreateLanguage {
+        or_replace: bool,
+        trusted: bool,
+        name: Ident,
+        handler: Option<ObjectName>,
+        inline: Option<ObjectName>,
+        validator: Option<ObjectName>,
+    },
+    AlterLanguage { name: Ident, action: AlterAct },
+    DropLanguages { if_exists: bool, names: Vec<Ident>, cascade: bool },
     CreateConversion { is_default: bool, name: ObjectName, for_encoding: String, to_encoding: String, func: ObjectName },
     AlterConversion { name: ObjectName, action: AlterAct },
     DropConversion { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
