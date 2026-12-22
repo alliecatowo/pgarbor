@@ -86,7 +86,7 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
     };
     let to_plan: &BoundStatement = match copy_query {
         Some(q) => q,
-        None if stmt.is_plannable() => stmt,
+        None if stmt.starts_query() => stmt,
         None => return Ok(None),
     };
     let env = cx.se.env.clone();

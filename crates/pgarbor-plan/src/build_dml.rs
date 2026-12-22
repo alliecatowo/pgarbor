@@ -119,14 +119,8 @@ pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) ->
     for (out, col) in root.out.iter_mut().zip(ctas.table.columns.iter()) {
         out.name = col.name.clone();
     }
-    if ctas.with_data {
-        return Ok(root);
-    }
-    // WITH NO DATA: the query is planned (for its output shape) but never runs; the root yields no rows.
-    let exprs: Vec<BoundExpr> = root.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
-    let out = root.out.clone();
-    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
-    Ok(st.new_node(kind, out))
+    // WITH NO DATA has the same plan (EXPLAIN shows it); the executor fetches no rows from it.
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------------------------

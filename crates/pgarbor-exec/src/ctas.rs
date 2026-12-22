@@ -11,7 +11,8 @@
 //!    NOT NULL implied by nothing), counting rows. Plan output columns map 1:1 to the table's columns
 //!    (attnum order).
 //! 3. Tag `SELECT n` when the query ran (PG tags CTAS as `SELECT n`); `WITH NO DATA` keeps the
-//!    `CREATE TABLE AS` tag because the query never runs.
+//!    `CREATE TABLE AS` tag because the query never starts. `AS EXECUTE ... WITH NO DATA` does start
+//!    the prepared query (privileges are checked) and fetches nothing from it: tag `SELECT 0`.
 //! `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
@@ -56,13 +57,17 @@ const FETCH_BATCH: usize = 1000;
 const INTERRUPT_EVERY: u64 = 1024;
 
 /// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n` when the query ran, or
-/// `CREATE TABLE AS` for `WITH NO DATA` (the query never runs; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
+/// `CREATE TABLE AS` for a plain query `WITH NO DATA` (it never starts; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
+    // The session swaps in the prepared statement's query; routines have no prepared statements yet.
+    if bound.execute.is_some() {
+        return Err(PgError::unimplemented("EXE-06", "CREATE TABLE AS EXECUTE inside a function"));
+    }
     crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
-    if bound.with_data && plan.is_none() {
+    if (bound.with_data || bound.from_execute) && plan.is_none() {
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
@@ -72,9 +77,13 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
-    // PG 18 tags `WITH NO DATA` as the utility itself (no rows are produced), `SELECT n` otherwise.
+    // PG 18 tags `WITH NO DATA` as the utility itself, unless the query is a prepared statement's.
     let plan = match plan {
         Some(p) if bound.with_data => p,
+        Some(p) if bound.from_execute => {
+            open_plan(p, cx)?;
+            return Ok(ExecResult::command("SELECT 0"));
+        }
         _ => return Ok(ExecResult::command("CREATE TABLE AS")),
     };
     let oid = match cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
@@ -86,8 +95,9 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
-/// `EXPLAIN ANALYZE` of `CREATE TABLE AS ... WITH DATA` (PG: `ExplainOneUtility` hands the query to
-/// `ExplainOnePlan` with the INTO clause, so the table is created and filled while the plan runs). The
+/// `EXPLAIN ANALYZE` of `CREATE TABLE AS` (PG: `ExplainOneUtility` hands the query to `ExplainOnePlan`
+/// with the INTO clause, so the table is created and filled while the plan runs; `WITH NO DATA` creates
+/// it and starts the plan without fetching, so every node reads `(never executed)`). The
 /// caller has set `collect_stats`. Returns `None` when `IF NOT EXISTS` skipped the table (PG prints no
 /// plan for it), else the actuals of the query plan.
 pub fn analyze_create_table_as(
@@ -105,11 +115,15 @@ pub fn analyze_create_table_as(
         Some(ClassRef::Relation(oid)) => oid,
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
-    let td = tabledesc::table_desc(&*cx, oid)?;
-    match insert_query_rows(&mut *cx, plan, &td, None)? {
-        (_, Some(actuals)) => Ok(Some(actuals)),
-        (_, None) => Err(PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")),
-    }
+    let actuals = if bound.with_data {
+        let td = tabledesc::table_desc(&*cx, oid)?;
+        insert_query_rows(&mut *cx, plan, &td, None)?.1
+    } else {
+        open_plan(plan, cx)?.actuals()
+    };
+    actuals
+        .map(Some)
+        .ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
