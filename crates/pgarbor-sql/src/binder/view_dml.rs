@@ -98,6 +98,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
         _ => return Err(PgError::internal(format!("stored definition of view \"{}\" is not a query", rel.name))),
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+    let _names = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
     let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, &query, &names);

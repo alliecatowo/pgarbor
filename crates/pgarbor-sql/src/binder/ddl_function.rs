@@ -284,6 +284,7 @@ fn bind_create_default(b: &mut Binder<'_>, e: &Expr, ty: Oid, pos: Option<u32>) 
 
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
 fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<BoundExpr> {
+    let _names = b.env.enter_stored(&sd.sql, &sd.depends_on);
     with_empty_scope(b, |b| {
         let e = parse_expr_text(&sd.sql)?;
         let bound = bind_expr(b, &e, ExprCtx::column_default())?;

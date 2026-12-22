@@ -83,6 +83,7 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
         Some(Statement::Query(q)) => &**q,
         _ => return Err(PgError::internal("stored definition of a view is not a query")),
     };
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let mark = b.deps.len();
     let bound = bind_subselect(b, query, &[]);

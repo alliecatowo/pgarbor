@@ -1,4 +1,4 @@
-//! Name resolution for re-binding STORED query text (materialized view refresh).
+//! Name resolution for re-binding STORED query and expression text.
 //!
 //! PostgreSQL stores parsed trees, so a stored query keeps the identity of every object it names.
 //! PGArbor stores canonical text: names that were visible when it was written are unqualified. In a
@@ -12,7 +12,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use crate::env::CatalogEnv;
 use crate::model::{ObjClass, ObjectAddress, StoredCast};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Frame {
     sql: String,
     deps: Vec<ObjectAddress>,
@@ -27,14 +27,28 @@ pub(crate) fn ambiguous(name: &str) -> PgError {
     .with_hint("Drop and re-create the object that holds this definition.")
 }
 
-pub(crate) type Frames = Arc<Mutex<Vec<Frame>>>;
+/// The stored expressions being re-bound, innermost last. A clone starts from a copy, so an env never
+/// sees the frames entered on another one.
+#[derive(Debug, Default)]
+pub(crate) struct NameFrames(Frames);
+
+impl NameFrames {
+    pub(crate) fn active(&self) -> bool {
+        !lock(&self.0).is_empty()
+    }
+}
+
+impl Clone for NameFrames {
+    fn clone(&self) -> NameFrames {
+        let frames = lock(&self.0).clone();
+        NameFrames(Arc::new(Mutex::new(frames)))
+    }
+}
+
+type Frames = Arc<Mutex<Vec<Frame>>>;
 
 fn lock(frames: &Frames) -> MutexGuard<'_, Vec<Frame>> {
     frames.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-pub(crate) fn frames(sql: &str, deps: &[ObjectAddress]) -> Frames {
-    Arc::new(Mutex::new(vec![Frame { sql: sql.to_string(), deps: deps.to_vec() }]))
 }
 
 /// Restores the enclosing stored expression's names when dropped.
@@ -266,12 +280,19 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
 }
 
 impl CatalogEnv {
-    /// Enter a nested stored expression (a view or policy inside a stored query). No effect unless
-    /// this env already resolves stored names.
-    pub fn enter_stored(&self, sql: &str, deps: &[ObjectAddress]) -> Option<StoredScope> {
-        let frames = self.stored.as_ref()?;
-        lock(frames).push(Frame { sql: sql.to_string(), deps: deps.to_vec() });
-        Some(StoredScope(frames.clone()))
+    /// The same env resolving names as the stored text `sql` wrote them ([`CatalogEnv::enter_stored`]),
+    /// for as long as it lives.
+    pub fn for_stored_text(&self, sql: &str, deps: &[ObjectAddress]) -> CatalogEnv {
+        let env = self.clone();
+        lock(&env.stored.0).push(Frame { sql: sql.to_string(), deps: deps.to_vec() });
+        env
+    }
+
+    /// Until the result is dropped, names resolve as the stored text `sql` with recorded dependencies
+    /// `deps` wrote them, not through the search_path. Only stored text may be bound meanwhile.
+    pub fn enter_stored(&self, sql: &str, deps: &[ObjectAddress]) -> StoredScope {
+        lock(&self.stored.0).push(Frame { sql: sql.to_string(), deps: deps.to_vec() });
+        StoredScope(self.stored.0.clone())
     }
 
     /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
@@ -283,7 +304,7 @@ impl CatalogEnv {
 
     /// Recorded dependencies of `class` in the innermost stored expression.
     pub(crate) fn stored_deps(&self, class: ObjClass) -> Option<Vec<Oid>> {
-        let frames = lock(self.stored.as_ref()?);
+        let frames = lock(&self.stored.0);
         let frame = frames.last()?;
         let mut out: Vec<Oid> = Vec::new();
         for dep in frame.deps.iter().filter(|d| d.class == class) {
@@ -297,7 +318,7 @@ impl CatalogEnv {
     /// The candidates an unqualified `name` can mean: stored text is canonical, so an object it
     /// writes schema-qualified anywhere was not visible and the unqualified name is not it.
     pub(crate) fn unqualified_candidates(&self, name: &str, mut found: Vec<(Oid, Oid)>, kind: NameUse) -> Vec<Oid> {
-        let sql = self.stored.as_ref().and_then(|f| lock(f).last().map(|f| f.sql.clone())).unwrap_or_default();
+        let sql = lock(&self.stored.0).last().map(|f| f.sql.clone()).unwrap_or_default();
         found.retain(|(_, ns)| {
             let schema = self.snapshot().namespace(*ns).map(|n| n.name.as_str()).unwrap_or("");
             !written_qualified(&sql, schema, name, kind)

@@ -13,13 +13,15 @@ use std::sync::Arc;
 pub struct CatalogEnv {
     snapshot: CatalogSnapshot,
     path: Arc<ResolvedSearchPath>,
+    /// What stored text sees instead of `path`: `pg_catalog` alone.
+    stored_path: Arc<ResolvedSearchPath>,
     current_user: Oid,
     session_user: Oid,
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
-    /// Set while re-binding stored query text (`stored_names`).
-    pub(crate) stored: Option<crate::stored_names::Frames>,
+    /// Non-empty while re-binding stored text (`stored_names`).
+    pub(crate) stored: crate::stored_names::NameFrames,
     /// Conversions recorded by the stored expressions being re-bound, innermost last.
     pub(crate) stored_casts: crate::stored_names::CastFrames,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
@@ -37,14 +39,22 @@ impl CatalogEnv {
 
     /// Build from an already resolved path (session_user = current_user, database = 5).
     pub fn with_resolved(snapshot: CatalogSnapshot, path: ResolvedSearchPath, current_user: Oid) -> CatalogEnv {
+        let stored_path = ResolvedSearchPath {
+            explicit: Vec::new(),
+            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            creation_namespace: None,
+            temp_namespace: path.temp_namespace,
+        };
         CatalogEnv {
             snapshot,
+            stored_path: Arc::new(stored_path),
             path: Arc::new(path),
             current_user,
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
-            stored: None,
+            stored: Default::default(),
             stored_casts: Default::default(),
             committed: None,
         }
@@ -60,23 +70,6 @@ impl CatalogEnv {
     /// on every namespace invalidation; pgarbor does it per statement in the session layer).
     pub fn with_snapshot(&self, snapshot: CatalogSnapshot) -> CatalogEnv {
         CatalogEnv { snapshot, ..self.clone() }
-    }
-
-    /// Same env resolving the names of the stored text `sql` by its recorded dependencies `deps`
-    /// instead of the search_path (`stored_names`).
-    pub fn for_stored_text(&self, sql: &str, deps: &[crate::model::ObjectAddress]) -> CatalogEnv {
-        let catalog_only = ResolvedSearchPath {
-            explicit: Vec::new(),
-            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            creation_namespace: None,
-            temp_namespace: self.path.temp_namespace,
-        };
-        CatalogEnv {
-            path: Arc::new(catalog_only),
-            stored: Some(crate::stored_names::frames(sql, deps)),
-            ..self.clone()
-        }
     }
 
     /// Same env acting as `user`: everything else is kept, and `path` is resolved again because
@@ -121,11 +114,21 @@ impl CatalogEnv {
         &self.snapshot
     }
     pub fn path(&self) -> &ResolvedSearchPath {
+        if self.stored.active() {
+            &self.stored_path
+        } else {
+            &self.path
+        }
+    }
+
+    /// The session's path even inside stored text, for objects whose dependencies are not recorded
+    /// (text search configurations and dictionaries).
+    pub(crate) fn session_path(&self) -> &ResolvedSearchPath {
         &self.path
     }
     /// Effective search order for types/functions/operators.
     pub fn search_path(&self) -> &[Oid] {
-        &self.path.effective
+        &self.path().effective
     }
     pub fn current_user(&self) -> Oid {
         self.current_user
@@ -138,6 +141,6 @@ impl CatalogEnv {
     }
     /// Unqualified-CREATE target, or 3F000 `no schema has been selected to create in`.
     pub fn creation_namespace(&self) -> Result<Oid> {
-        self.path.creation_namespace.ok_or_else(crate::errors::no_schema_selected)
+        self.path().creation_namespace.ok_or_else(crate::errors::no_schema_selected)
     }
 }

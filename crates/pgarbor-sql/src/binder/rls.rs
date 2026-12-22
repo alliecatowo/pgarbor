@@ -111,7 +111,6 @@ fn policy_ctx() -> ExprCtx {
 
 /// Bind a stored policy expression over the table (`Column{0, 1, attnum}`).
 fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Result<BoundExpr> {
-    let _stored = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let e = bind_stored_expr(b, stored, rel.oid, policy_ctx())?;
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)
