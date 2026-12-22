@@ -49,6 +49,7 @@ use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
 use pgarbor_sql::parse;
 use pgarbor_types::io;
+use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
@@ -345,6 +346,28 @@ impl Session {
         let cfg = guc_derive::io_config(&self.guc)?;
         let ctx = self.io_ctx(&cfg);
         encode_datum(&ctx, ty, value, format)
+    }
+
+    /// Text output of a non-NULL `value`, with the OIDs of the relations and of the types that
+    /// its `reg*` output names, at any depth: `(text, relations, types)`.
+    pub fn encode_text_naming(&self, ty: TypeId, value: &Datum) -> Result<(Option<Vec<u8>>, Vec<u32>, Vec<u32>)> {
+        let seen = pgarbor_catalog::env::RegSeen::default();
+        let env = self.env.clone().map(|env| env.with_reg_seen(seen.clone()));
+        let cfg = guc_derive::io_config(&self.guc)?;
+        let mut ctx = self.io_ctx(&cfg);
+        if let Some(env) = env.as_ref() {
+            ctx.env = env;
+        }
+        let text = if value.is_null() { None } else { encode_datum(&ctx, ty, value, FormatCode::Text)? };
+        let (mut relations, mut types) = (Vec::new(), Vec::new());
+        for &(kind, oid) in seen.lock().map_err(|_| PgError::internal("reg* recorder poisoned"))?.iter() {
+            match kind {
+                RegKind::Class => relations.push(oid),
+                RegKind::Type => types.push(oid),
+                _ => {}
+            }
+        }
+        Ok((text, relations, types))
     }
 
     /// Encode a whole row (module docs).

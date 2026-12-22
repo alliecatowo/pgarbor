@@ -914,6 +914,9 @@ impl TypeEnv for CatalogEnv {
         self.reg_as_oid
     }
     fn reg_name(&self, kind: RegKind, oid: Oid) -> Option<String> {
+        if let Some(mut seen) = self.reg_seen.as_ref().and_then(|seen| seen.lock().ok()) {
+            seen.push((kind, oid));
+        }
         self.reg_name_impl(kind, oid).ok().flatten()
     }
 }

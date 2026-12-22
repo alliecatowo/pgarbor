@@ -46,11 +46,23 @@ pub struct TableRef {
     pub identity_always: Vec<String>,
 }
 
-/// Write the data of `table` (module docs). `copy` selects COPY mode.
+/// A user relation that the dump does not create, so no stored value may name it.
+pub struct Omitted {
+    pub oid: u32,
+    /// Its row type and the array of that type.
+    pub types: [u32; 2],
+    /// `kind schema.name`, for the refusal.
+    pub what: String,
+}
+
+/// Write the data of `table` (module docs). `copy` selects COPY mode. Each column that stores a
+/// name of an `omitted` relation adds a blocker.
 pub fn dump_table_data(
     session: &mut Session,
     table: &TableRef,
     copy: bool,
+    omitted: &[Omitted],
+    blockers: &mut Vec<String>,
     out: &mut dyn Write,
 ) -> Result<u64, CliError> {
     if copy {
@@ -77,8 +89,20 @@ pub fn dump_table_data(
             return Err(CliError::internal("dump query returned a row with an unexpected number of columns"));
         }
         let mut values = Vec::with_capacity(row.len());
-        for (col, value) in column_info.iter().zip(row) {
-            values.push(literal_for(session, col, value)?);
+        for ((col, value), name) in column_info.iter().zip(row).zip(&table.columns) {
+            if omitted.is_empty() || matches!(value, Datum::Null) {
+                values.push(literal_for(session, col, value)?);
+                continue;
+            }
+            let ty = TypeId { oid: col.type_oid, typmod: col.type_mod };
+            let (encoded, relations, types) = session.encode_text_naming(ty, value).map_err(CliError::from)?;
+            for o in omitted {
+                if relations.contains(&o.oid) || types.iter().any(|t| o.types.contains(t)) {
+                    blockers.push(format!("{}.{} (table): column {} stores a reference to {}, which the dump excludes",
+                        crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?, crate::cmd::dump::quote_ident(name)?, o.what));
+                }
+            }
+            values.push(literal_from_bytes(col.type_oid, encoded)?);
         }
         let overriding = if table.identity_always.is_empty() { "" } else { " OVERRIDING SYSTEM VALUE" };
         let statement = format!("INSERT INTO {}.{} ({columns}){overriding} VALUES ({});\n",
@@ -95,10 +119,14 @@ pub fn literal_for(session: &Session, col: &ColumnInfo, value: &Datum) -> Result
         return Ok("NULL".to_owned());
     }
     let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text)
-        .map_err(CliError::from)?
-        .ok_or_else(|| CliError::internal("non-NULL value encoded as SQL NULL"))?;
+        .map_err(CliError::from)?;
+    literal_from_bytes(col.type_oid, encoded)
+}
+
+fn literal_from_bytes(oid: u32, encoded: Option<Vec<u8>>) -> Result<String, CliError> {
+    let encoded = encoded.ok_or_else(|| CliError::internal("non-NULL value encoded as SQL NULL"))?;
     let text = std::str::from_utf8(&encoded).map_err(|_| CliError::internal("text value encoding was not UTF-8"))?;
-    Ok(literal_from_text(col.type_oid, Some(text)))
+    Ok(literal_from_text(oid, Some(text)))
 }
 
 fn literal_from_text(oid: u32, text: Option<&str>) -> String {

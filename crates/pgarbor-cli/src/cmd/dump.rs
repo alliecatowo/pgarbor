@@ -202,6 +202,22 @@ fn read_sequences(s: &mut pgarbor::Session, relations: &[Vec<Option<String>>]) -
     Ok(sequences)
 }
 
+/// The user relations that are not among `relations`, the dump's relation inventory.
+fn omitted_relations(s: &mut pgarbor::Session, relations: &[Vec<Option<String>>]) -> CliResult<Vec<super::dump_data::Omitted>> {
+    let mut omitted=Vec::new();
+    for r in text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltype, t.typarray FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_type t ON t.oid=c.reltype WHERE c.oid>=16384")? {
+        let oid=required(&r,0)?;
+        if relations.iter().any(|listed|listed.first().and_then(|v|v.as_deref())==Some(oid)) {continue;}
+        let number=|slot:usize|->CliResult<u32> {r.get(slot).and_then(|v|v.as_deref()).map_or(Ok(0),|v|v.parse().map_err(|_|CliError::internal("invalid catalog oid")))};
+        omitted.push(super::dump_data::Omitted {
+            oid:number(0)?,
+            types:[number(4)?,number(5)?],
+            what:format!("{} {}",relkind_name(required(&r,3)?),qualified_name(required(&r,1)?,required(&r,2)?)?),
+        });
+    }
+    Ok(omitted)
+}
+
 /// `setval` call restoring the position of `sequence`, including `is_called = false` states.
 fn sequence_position(s: &mut pgarbor::Session, sequence: &SequenceDef) -> CliResult<String> {
     let oid=sequence.oid.parse::<u32>().map_err(|_|CliError::internal("invalid sequence oid"))?;
@@ -592,7 +608,16 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     for (builds_index,ddl) in constraints.into_iter().chain(indexes.into_iter().map(|ddl|(true,ddl))) {
         if indexes_first && builds_index {text.push_str(&ddl);} else {after_rows.push(ddl);}
     }
-    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
+    // Rows may name, in a reg* value, a relation that no schema dependency mentions.
+    let omitted=if args.data_only || args.schema_only {Vec::new()} else {omitted_relations(s,&relations)?};
+    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&omitted,&mut blockers,&mut data)?;}
+        if !blockers.is_empty() {
+            let mut seen=std::collections::HashSet::new();
+            blockers.retain(|b|seen.insert(b.clone()));
+            return Err(refuse(&blockers));
+        }
+        text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
+    }
     // Foreign keys go last so forward, self and mutual references find their target unique index.
     if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
     // Positions are restored after everything else, so that nothing moves a restored sequence.

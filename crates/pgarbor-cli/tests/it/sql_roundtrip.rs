@@ -418,3 +418,37 @@ fn dump_omits_sequences_outside_its_inventory_and_refuses_uses_of_them() {
         json_ok(c.sql("main",cleanup));
     }
 }
+
+#[test]
+fn dump_refuses_stored_references_to_relations_outside_its_inventory() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main", concat!(
+        "CREATE TABLE information_schema.hidden(id int);",
+        "CREATE SEQUENCE information_schema.hidden_seq;",
+        "CREATE TABLE kept(id serial, plain regclass, listed regclass[], kind regtype);",
+        "INSERT INTO kept(plain, listed, kind) VALUES ('kept_id_seq', ARRAY['kept'::regclass], 'kept');",
+        "CREATE TABLE words(t text);",
+        "INSERT INTO words VALUES ('information_schema.hidden_seq');"
+    )));
+    let dump=c.dir.path().join("listed.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    ok(c.run(&["import",path(&dump),"--db",path(&c.dir.path().join("listed.pga")),"--create","--single-transaction"]));
+
+    let row_type="SELECT reltype FROM pg_class WHERE oid='information_schema.hidden'::regclass";
+    for (name,sql,named) in [
+        ("plain","INSERT INTO kept(plain) VALUES ('information_schema.hidden_seq')".to_owned(),"information_schema.hidden_seq"),
+        ("array","INSERT INTO kept(listed) VALUES (ARRAY['kept'::regclass, 'information_schema.hidden_seq'])".to_owned(),"information_schema.hidden_seq"),
+        ("row_type",format!("INSERT INTO kept(kind) SELECT reltype::regtype FROM pg_class WHERE reltype=({row_type})"),"information_schema.hidden"),
+        ("row_type_array",format!("INSERT INTO kept(kind) SELECT typarray::regtype FROM pg_type WHERE oid=({row_type})"),"information_schema.hidden"),
+    ] {
+        json_ok(c.sql("main",&sql));
+        let refused=c.dir.path().join(format!("{name}.sql"));
+        let out=c.run(&["dump",path(&c.db),"--output",path(&refused)]);
+        assert!(!out.status.success(),"{name}");
+        let stderr=String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(named),"{name}: {stderr}");
+        assert!(!refused.exists(),"{name}");
+        ok(c.run(&["dump",path(&c.db),"--schema-only","--output",path(&c.dir.path().join(format!("{name}.schema.sql")))]));
+        json_ok(c.sql("main","DELETE FROM kept"));
+    }
+}

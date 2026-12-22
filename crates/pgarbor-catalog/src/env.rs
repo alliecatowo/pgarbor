@@ -35,7 +35,12 @@ pub struct CatalogEnv {
     pub(crate) record_shapes: Arc<RecordShapes>,
     /// `TypeEnv::reg_as_oid`.
     pub(crate) reg_as_oid: bool,
+    /// The `reg*` values whose names have been looked up for output, when a caller asks.
+    pub(crate) reg_seen: Option<RegSeen>,
 }
+
+/// The kind and OID of each `reg*` value named while writing values.
+pub type RegSeen = Arc<std::sync::Mutex<Vec<(pgarbor_types::context::RegKind, pgarbor_common::Oid)>>>;
 
 impl CatalogEnv {
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown
@@ -79,6 +84,7 @@ impl CatalogEnv {
             branch_catalogs: None,
             record_shapes: Arc::default(),
             reg_as_oid: false,
+            reg_seen: None,
         }
     }
 
@@ -129,6 +135,12 @@ impl CatalogEnv {
     /// Same env writing `reg*` values as OIDs (`TypeEnv::reg_as_oid`).
     pub fn with_reg_as_oid(mut self) -> CatalogEnv {
         self.reg_as_oid = true;
+        self
+    }
+
+    /// Same env noting in `seen` every `reg*` value it is asked to name.
+    pub fn with_reg_seen(mut self, seen: RegSeen) -> CatalogEnv {
+        self.reg_seen = Some(seen);
         self
     }
 
