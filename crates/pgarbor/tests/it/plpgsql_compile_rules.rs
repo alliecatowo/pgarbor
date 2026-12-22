@@ -1,7 +1,8 @@
 //! PL/pgSQL rules on RAISE, EXECUTE parameters and RETURN. Expected errors were taken from PostgreSQL 18.6.
 
 use pgarbor::Database;
-use crate::support::{execute, session};
+use pgarbor_types::Datum;
+use crate::support::{execute, rows, session};
 
 #[test]
 fn raise_of_sqlstate_zero_is_raise_exception() {
@@ -69,4 +70,13 @@ fn only_a_cloned_trigger_is_refused_for_moving_a_row_between_partitions() {
     let err = s.simple_query("INSERT INTO pt VALUES (1, 1)").expect_err("cloned trigger");
     assert_eq!(err.sqlstate.code(), "0A000");
     assert_eq!(err.detail.as_deref(), Some("Before executing trigger \"y\", the row was to be in partition \"public.pt1\"."));
+}
+
+#[test]
+fn routine_settings_and_trigger_arguments_print_as_written() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION g() RETURNS int LANGUAGE sql SET datestyle = 'iso, mdy' RETURN 1");
+    let sql = "SELECT strpos(pg_get_functiondef('g'::regproc), $q$SET \"DateStyle\" TO 'iso, mdy'$q$) > 0";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
 }

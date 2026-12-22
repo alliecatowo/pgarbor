@@ -86,11 +86,11 @@ use pgarbor_types::text::format::quote_identifier;
 
 // ---------------------------------------------------------------- small text helpers
 
-/// PG `simple_quote_literal`: single quotes, doubling `'` and `\`.
+/// PG `simple_quote_literal` with `standard_conforming_strings` on: only `'` is doubled.
 fn simple_quote_literal(out: &mut String, s: &str) {
     out.push('\'');
     for ch in s.chars() {
-        if ch == '\'' || ch == '\\' {
+        if ch == '\'' {
             out.push(ch);
         }
         out.push(ch);
@@ -721,7 +721,8 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
     }
     buf.push_str(if t.row { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
     if let Some(w) = &t.when {
-        buf.push_str(&format!("WHEN ({}) ", w.sql));
+        let sql = if pretty { pretty_top_level(&w.sql) } else { &w.sql };
+        buf.push_str(&format!("WHEN ({sql}) "));
     }
     buf.push_str(&trigger_action_statement(env, t)?);
     Ok(Some(buf))
@@ -956,16 +957,11 @@ pub fn function_result(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
 fn guc_is_list_quote(name: &str) -> bool {
     const NAMES: &[&str] = &[
         "search_path",
-        "datestyle",
         "temp_tablespaces",
         "local_preload_libraries",
         "session_preload_libraries",
         "shared_preload_libraries",
-        "synchronous_standby_names",
-        "debug_io_direct",
         "unix_socket_directories",
-        "listen_addresses",
-        "oauth_validator_libraries",
     ];
     NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -1286,7 +1282,7 @@ mod tests {
         assert!(flatten_reloptions(&[]).unwrap().is_none());
         let mut s = String::new();
         simple_quote_literal(&mut s, "a'b\\c");
-        assert_eq!(s, "'a''b\\\\c'");
+        assert_eq!(s, "'a''b\\c'");
     }
 
     #[test]
