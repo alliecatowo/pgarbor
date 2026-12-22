@@ -25,6 +25,7 @@
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
@@ -50,6 +51,8 @@ pub(crate) struct DbInner {
     pub(crate) start_time_us: i64,
     /// See [`Database::on_branch_renamed`].
     pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
+    /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
+    pub(crate) conf_load_time_us: AtomicI64,
 }
 
 /// Called after a branch was renamed; returns whether to stay registered.
@@ -84,6 +87,7 @@ impl Database {
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
                 rename_hooks: Mutex::new(Vec::new()),
+                conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
             }),
         }
     }

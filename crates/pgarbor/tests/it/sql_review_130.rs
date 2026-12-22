@@ -266,7 +266,8 @@ fn aclexplode_requires_one_dimensional_acl_array() {
     let mut s = session(&db, "main");
     fails(&mut s, "SELECT aclexplode(ARRAY[ARRAY['postgres=r/postgres'::aclitem]])", "22023",
         "ACL arrays must be one-dimensional");
-    assert!(rows(&mut s, "SELECT aclexplode(ARRAY[]::aclitem[])").is_empty());
+    // PostgreSQL's `check_acl` wants exactly one dimension, which an empty array does not have.
+    fails(&mut s, "SELECT aclexplode(ARRAY[]::aclitem[])", "22023", "ACL arrays must be one-dimensional");
 }
 
 #[test]
@@ -450,6 +451,45 @@ fn input_collation_passes_through_ctes_and_computed_columns() {
 }
 
 #[test]
+fn copy_evaluates_defaults_of_rows_it_skips() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE c (id serial, a int, b int)");
+    for input in ["x\t1\n", "1\t1\n2\tx\n3\t3\n"] {
+        s.set_copy_channel(Some(Box::new(pgarbor::MemChannel { input: Some(input.into()), output: Vec::new() })));
+        execute(&mut s, "COPY c (a, b) FROM STDIN (ON_ERROR ignore)");
+    }
+    assert_eq!(rows(&mut s, "SELECT id FROM c ORDER BY id"), [[Datum::Int4(2)], [Datum::Int4(4)]]);
+}
+
+#[test]
+fn legacy_strings_decode_backslashes_in_plain_literals() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    execute(&mut s, "SET escape_string_warning = off");
+    let got = rows(&mut s, r"SELECT 'a\nb' = E'a\nb', 'it\'s', $$a\n$$, '\\'");
+    assert_eq!(got, [[Datum::Bool(true), Datum::text("it's"), Datum::text(r"a\n"), Datum::text(r"\")]]);
+}
+
+#[test]
+fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE stamps (x timestamptz, y timestamptz)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO stamps VALUES ('now'::timestamptz, 'now'::text::timestamptz); END $$",
+    );
+    execute(&mut s, "SELECT f()");
+    execute(&mut s, "SELECT pg_sleep(0.05)");
+    execute(&mut s, "SELECT f()");
+    let got = rows(&mut s, "SELECT count(DISTINCT x), count(DISTINCT y) FROM stamps");
+    assert_eq!(got, [[Datum::Int8(1), Datum::Int8(2)]]);
+}
+
+#[test]
 fn a_rule_keeps_its_returning_row_alias() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
@@ -596,5 +636,50 @@ fn role_reset_validates_the_name_only_when_the_targeted_settings_row_exists() {
         execute(&mut s, &format!("ALTER ROLE {stored} SET work_mem = '1MB'"));
         let error = s.simple_query(&resets(target)).expect_err(target);
         assert_eq!(error.sqlstate.code(), "42704", "{target}");
+    }
+}
+
+#[test]
+fn a_failed_concurrent_build_leaves_an_invalid_index() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (1)");
+    s.simple_query("CREATE UNIQUE INDEX CONCURRENTLY i ON t(a)").expect_err("duplicates");
+    let valid = "SELECT indisvalid FROM pg_index WHERE indrelid = 't'::regclass";
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(false)]]);
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    execute(&mut s, "DELETE FROM t");
+    execute(&mut s, "REINDEX INDEX i");
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn a_record_function_must_return_its_column_definition_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS record LANGUAGE plpgsql AS 'begin return row(1,2); end'");
+    for (columns, ty) in [("a int, b bigint", "bigint"), ("a int, b text", "text")] {
+        let sql = format!("SELECT * FROM f() AS x({columns})");
+        let error = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!(error.message, "returned record type does not match expected record type");
+        let detail = format!("Returned type integer does not match expected type {ty} in column \"b\" (position 2).");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()));
+    }
+    let got = rows(&mut s, "SELECT * FROM f() AS x(a int, b int)");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+#[test]
+fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE q(id int)");
+    execute(&mut a, "INSERT INTO q VALUES (3), (1), (2)");
+    let take = "SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    for (s, id) in [(&mut a, 1), (&mut b, 2)] {
+        execute(s, "BEGIN");
+        assert_eq!(rows(s, take), vec![vec![Datum::Int4(id)]]);
     }
 }

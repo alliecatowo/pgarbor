@@ -15,6 +15,8 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;
 
+use crate::env::CatalogEnv;
+
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -167,20 +169,6 @@ pub struct SequenceStateRow {
     pub stored_value: i64,
 }
 
-/// Which relation fork a size is requested for.
-// CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SizeKind {
-    /// `pg_relation_size(rel)` main fork.
-    Relation,
-    /// `pg_table_size`: relation + toast (here: relation data only).
-    Table,
-    /// `pg_indexes_size`: all indexes of a table.
-    Indexes,
-    /// `pg_total_relation_size`: table + indexes.
-    Total,
-}
-
 /// One `pgarbor_table_at` read.
 // CONTRACT
 pub struct BranchTable<'a> {
@@ -211,17 +199,18 @@ pub trait SessionInfo {
     }
     /// State of sequence `oid`; `None` if the sequence state does not exist.
     fn sequence_state(&self, oid: Oid) -> Result<Option<SequenceStateRow>>;
-    /// Size in bytes of relation `oid` (see [`SizeKind`]). The default raises 0A000 `relation sizes are
-    /// not available in this session` (the engine owns storage statistics).
-    fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        let _ = (oid, kind);
-        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "relation sizes are not available in this session"))
-    }
     /// The events view `view` supports (PG `relation_is_updatable`, `1 << CmdType` bits), optionally
     /// for one column. The default is none: only a session with a binder can analyze a view.
     fn view_updatable_events(&self, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
         let _ = (view, include_triggers, column);
         Ok(0)
+    }
+    /// `pg_get_viewdef(rel, true)` / `pg_get_viewdef(rel, wrap_column)` of a stored view. The catalog
+    /// keeps the fully parenthesized text only; printing it pretty takes the binder, which the engine
+    /// supplies.
+    fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+        let _ = (env, rel, wrap_column);
+        Err(PgError::unimplemented("SQL-43", "pretty-printed view definitions in this session"))
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {

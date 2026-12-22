@@ -33,7 +33,7 @@
 //! statement) and returns its `StatementResult`.
 use pgarbor_common::{stack, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
-use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
+use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_types::{oids, Datum};
 
 use crate::txn_block::BlockState;
@@ -163,7 +163,15 @@ impl Session {
             status: TxnStatus::Idle,
         };
 
-        match parse_simple(sql) {
+        // The whole string is lexed under the settings in force when it arrives.
+        let mut lexed = Vec::new();
+        let parsed = parse_simple_client(sql, self.lexing(), &mut lexed);
+        self.filter_client_notices(&mut lexed);
+        if parsed.as_ref().map_or(true, Vec::is_empty) {
+            // Lexer warnings precede a syntax error, or the empty query's response.
+            self.pending_notices.append(&mut lexed);
+        }
+        match parsed {
             // Step 2: a syntax error fails the whole string before any statement runs.
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.
@@ -187,6 +195,14 @@ impl Session {
                 for (index, raw) in statements.iter().enumerate() {
                     let step = self
                         .run_query_statement(raw, started, implicit, index + 1 == count, check_output)
+                        .map(|mut output| {
+                            output.notices.splice(0..0, lexed.drain(..));
+                            output
+                        })
+                        .map_err(|mut failure| {
+                            failure.notices.splice(0..0, lexed.drain(..));
+                            failure
+                        })
                         .and_then(|output| {
                             emit(self, output).map_err(|error| StepFailure { error, notices: Vec::new() })
                         });

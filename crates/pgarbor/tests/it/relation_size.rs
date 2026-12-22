@@ -1,0 +1,55 @@
+//! Relation sizes follow PostgreSQL's page layout. Expected numbers are PostgreSQL 18.6's.
+
+use crate::support;
+
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+/// `(pg_relation_size, pg_table_size, pg_indexes_size, pg_total_relation_size)`.
+fn sizes(s: &mut Session, rel: &str) -> Vec<i64> {
+    let out = rows(
+        s,
+        &format!(
+            "SELECT pg_relation_size('{rel}'), pg_table_size('{rel}'), pg_indexes_size('{rel}'), \
+             pg_total_relation_size('{rel}')"
+        ),
+    );
+    let row = out.first().expect("one row");
+    row.iter().map(|d| if let Datum::Int8(n) = d { *n } else { panic!("not a size: {d:?}") }).collect()
+}
+
+#[test]
+fn empty_relations() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (columns, want) in [
+        ("id int4, body text", [0, 8192, 0, 8192]),
+        ("id int4", [0, 0, 0, 0]),
+        ("a varchar(10)", [0, 0, 0, 0]),
+        ("a varchar(3000)", [0, 8192, 0, 8192]),
+        ("j jsonb, a int4[]", [0, 8192, 0, 8192]),
+        ("b bit(5), c char(5), n name", [0, 0, 0, 0]),
+        ("id int4 PRIMARY KEY, t text", [0, 8192, 8192, 16384]),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE sized ({columns})"));
+        assert_eq!(sizes(&mut s, "sized"), want, "{columns}");
+        execute(&mut s, "DROP TABLE sized");
+    }
+    execute(&mut s, "CREATE SEQUENCE sq");
+    assert_eq!(sizes(&mut s, "sq"), [8192, 8192, 0, 8192]);
+    execute(&mut s, "CREATE VIEW v AS SELECT 1");
+    assert_eq!(sizes(&mut s, "v"), [0, 0, 0, 0]);
+}
+
+#[test]
+fn rows_fill_pages() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    execute(&mut s, "INSERT INTO sized SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g");
+    let got = sizes(&mut s, "sized");
+    assert_eq!(got[0], 147456);
+    assert_eq!(got[2], 40960);
+    assert_eq!(got[3], got[1] + got[2]);
+}

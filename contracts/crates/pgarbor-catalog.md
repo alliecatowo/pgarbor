@@ -169,7 +169,7 @@ oracle (SQLSTATE always; message text deterministic). Catalog corruption is `XX0
   policies, event triggers, FDWs, publications, extended statistics, text search objects, ALTER DEFAULT
   PRIVILEGES, GRANT ON PARAMETER, CREATE DATABASE, EXCLUDE constraints and non-btree index methods are
   unsupported (0A000 at DDL or absent catalog rows);
-- CAT-39 statistics views are unsupported (0A000); `relation_size` needs `SessionInfo`;
+- CAT-39 statistics views are unsupported (0A000); relation sizes are computed by the executor (amendment `exec-relation-size`);
 - a comment removal on a builtin object re-exposes the compiled-in description.
 
 ## Non-goals

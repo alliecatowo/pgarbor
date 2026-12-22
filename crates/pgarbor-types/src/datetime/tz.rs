@@ -224,6 +224,64 @@ pub fn offset_at_local(setting: &TimeZoneSetting, local_ts: i64) -> Result<i32> 
     }
 }
 
+/// A row of `pg_timezone_names`, or without `name` of the two halves of `pg_timezone_abbrevs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneListing {
+    pub name: &'static str,
+    pub abbrev: String,
+    pub secs_east: i32,
+    pub is_dst: bool,
+}
+
+impl ZoneListing {
+    fn new(name: &'static str, abbrev: &str, meaning: &zone::LocalType) -> ZoneListing {
+        ZoneListing { name, abbrev: abbrev.to_string(), secs_east: meaning.east, is_dst: meaning.dst }
+    }
+}
+
+/// Every zone with its local time type at `utc_ts`.
+pub fn zones_at(utc_ts: i64) -> Result<Vec<ZoneListing>> {
+    let t = unix_seconds(utc_ts);
+    zone::names()
+        .map(|name| {
+            let now = session_zone(name)?.at(t);
+            Ok(ZoneListing::new(name, &now.abbrev, now))
+        })
+        .collect()
+}
+
+/// The alphabetic abbreviations the session zone defines, with their meaning at `utc_ts`.
+pub fn session_abbrevs_at(setting: &TimeZoneSetting, utc_ts: i64) -> Result<Vec<ZoneListing>> {
+    let rules = match setting {
+        TimeZoneSetting::Utc => session_zone("UTC")?,
+        // The abbreviation of a bare offset is the offset itself (`+05`).
+        TimeZoneSetting::Fixed { .. } => return Ok(Vec::new()),
+        TimeZoneSetting::Named(name) => session_zone(name)?,
+    };
+    let t = unix_seconds(utc_ts);
+    Ok(rules
+        .abbrevs()
+        .into_iter()
+        .filter(|a| a.bytes().all(|c| c.is_ascii_uppercase()))
+        .filter_map(|a| rules.abbrev_at(a, t).map(|meaning| ZoneListing::new("", a, meaning)))
+        .collect())
+}
+
+/// The `timezone_abbreviations` set, with the meaning at `utc_ts` of those that follow a zone.
+pub fn default_abbrevs_at(utc_ts: i64) -> Result<Vec<ZoneListing>> {
+    let t = unix_seconds(utc_ts);
+    DEFAULT_ABBREVS
+        .iter()
+        .map(|&(abbrev, secs_east, is_dst, reference)| {
+            if reference.is_empty() {
+                return Ok(ZoneListing { name: "", abbrev: abbrev.to_string(), secs_east, is_dst });
+            }
+            let rules = session_zone(reference)?;
+            Ok(ZoneListing::new("", abbrev, rules.abbrev_at(abbrev, t).unwrap_or_else(|| rules.at(t))))
+        })
+        .collect()
+}
+
 /// Zone abbreviation printed by non-ISO DateStyles.
 // CONTRACT
 pub fn abbrev_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<String> {

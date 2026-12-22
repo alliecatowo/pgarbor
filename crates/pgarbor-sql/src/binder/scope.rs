@@ -475,7 +475,7 @@ fn lateral_hidden(item: &NsItem) -> bool {
 /// generation expansion (`add_namespace_for_range`). `None` inside a table expression scope.
 fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_common::Oid>> {
     let scope = b.scope()?;
-    if scope.kind == ScopeKind::TableExpr {
+    if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
     Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use pgarbor_branches::{DetachOptions, DetachStrategy};
 
+use crate::cmd::branch::hints::explain;
 use crate::cli::{BranchDetachArgs, BranchExportArgs, StrategyArg};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -105,7 +106,7 @@ pub fn detach(ctx: &mut Ctx, args: &BranchDetachArgs) -> CliResult<Exit> {
     }
     let result = db.detach_branch(&args.name, &out, &options);
     let close_result = db.close();
-    let report = result.map_err(CliError::from)?;
+    let report = result.map_err(explain(&db))?;
     close_result.map_err(CliError::from)?;
     emit_report(ctx, &report, "detached", &args.name)
 }
@@ -125,7 +126,7 @@ pub fn export(ctx: &mut Ctx, args: &BranchExportArgs) -> CliResult<Exit> {
     ctx.info(&format!("exporting branch \"{}\" ...", args.name));
     let result = db.export_branch(&args.name, &out, &options);
     let close_result = db.close();
-    let report = result.map_err(CliError::from)?;
+    let report = result.map_err(explain(&db))?;
     close_result.map_err(CliError::from)?;
     emit_report(ctx, &report, "detached", &args.name)
 }

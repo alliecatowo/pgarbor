@@ -38,6 +38,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::catalog_data::{builtin_operator, Volatility};
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
+use pgarbor_types::physical::StoredColumn;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, SessionEnv};
@@ -56,6 +57,14 @@ pub struct ColDesc {
     pub identity: Option<IdentityKind>,
     /// Value to use when a stored row has no slot for this column (module docs); `None` = NULL.
     pub missing: Option<Datum>,
+    /// `attstorage`, `None` for that of the type.
+    pub storage: Option<u8>,
+}
+
+impl From<&ColDesc> for StoredColumn {
+    fn from(c: &ColDesc) -> StoredColumn {
+        StoredColumn { ty: c.ty, storage: c.storage }
+    }
 }
 
 /// One key column of an index.
@@ -322,7 +331,8 @@ fn outgoing_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     tables.extend(snap.partition_ancestors(oid));
     for table in tables {
         for c in snap.constraints_of(table) {
-            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+            // A derived key is enforced through the constraint it comes from.
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced || c.parent != 0 {
                 continue;
             }
             let mut fk = fk_desc(snap, c)?;
@@ -346,7 +356,7 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     tables.extend(snap.partition_ancestors(oid));
     for table in tables {
         for c in snap.foreign_keys_referencing(table) {
-            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced || c.parent != 0 {
                 continue;
             }
             let mut fk = fk_desc(snap, c)?;
@@ -480,6 +490,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         generated: c.generated,
         identity: c.identity.map(|i| i.kind),
         missing,
+        storage: c.storage,
     })
 }
 

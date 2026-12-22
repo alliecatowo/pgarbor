@@ -1058,6 +1058,9 @@ impl<'a> CatalogTxn<'a> {
         if !creating && validated {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: oid });
         }
+        if rel.kind == RelKind::PartitionedTable {
+            self.clone_foreign_key_to_partitions(oid)?;
+        }
         Ok(vec![oid])
     }
 
@@ -1267,6 +1270,12 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+        if con.kind == ConstraintKind::ForeignKey && con.parent != 0 {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("cannot drop inherited constraint \"{name}\" of relation \"{}\"", rel.name),
+            ));
+        }
         self.drop_objects(&[ObjectAddress::constraint(con.oid)], behavior)?;
         Ok(true)
     }
@@ -1339,6 +1348,12 @@ impl<'a> CatalogTxn<'a> {
             Ok(())
         })?;
         if con.kind == ConstraintKind::ForeignKey {
+            for below in self.derived_foreign_keys(con.oid) {
+                self.update_constraint(below, |c| {
+                    c.validated = true;
+                    Ok(())
+                })?;
+            }
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });
         } else {
             self.follow_up(FollowUp::ValidateCheck { table, constraint: con.oid });
@@ -1358,6 +1373,23 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Every foreign key row derived, at any depth, from constraint `top`.
+    fn derived_foreign_keys(&self, top: Oid) -> Vec<Oid> {
+        let mut found = vec![top];
+        let mut next = 0;
+        while let Some(&parent) = found.get(next) {
+            next += 1;
+            found.extend(
+                self.data
+                    .constraints
+                    .values()
+                    .filter(|c| c.kind == ConstraintKind::ForeignKey && c.parent == parent)
+                    .map(|c| c.oid),
+            );
+        }
+        found.split_off(1)
     }
 
     /// `Constraint "c" is derived from constraint "p" of relation "t".`, naming the topmost ancestor.
@@ -1442,6 +1474,15 @@ impl<'a> CatalogTxn<'a> {
             c.validated = new_validated;
             Ok(())
         })?;
+        for below in self.derived_foreign_keys(con.oid) {
+            self.update_constraint(below, |c| {
+                c.deferrable = new_deferrable;
+                c.initially_deferred = new_deferred;
+                c.enforced = new_enforced;
+                c.validated = new_validated;
+                Ok(())
+            })?;
+        }
         if queue_validation {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });
         }

@@ -49,7 +49,7 @@ pub fn open_srf_desc(
     call: &FuncCallExpr,
     result_type: TypeId,
     row: &[Datum],
-    record_desc: Option<&[TypeId]>,
+    record_desc: Option<&[(String, TypeId)]>,
 ) -> Result<SrfIter> {
     let mut args: Vec<Datum> = Vec::with_capacity(call.args.len());
     let mut arg_types: Vec<TypeId> = Vec::with_capacity(call.args.len());
@@ -77,7 +77,7 @@ pub fn open_srf_desc(
                 iter
             });
         }
-        ex.cx.stmt.record_desc = record_desc.map(<[TypeId]>::to_vec);
+        ex.cx.stmt.record_desc = record_desc.map(<[(String, TypeId)]>::to_vec);
         let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false);
         // Not every language reads it, and it must not reach a later call.
         ex.cx.stmt.record_desc = None;

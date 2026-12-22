@@ -435,6 +435,7 @@ mod tests {
             generated: None,
             identity: None,
             missing,
+            storage: None,
         }
     }
 

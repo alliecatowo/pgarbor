@@ -47,5 +47,9 @@ and nothing is written:
   changed on both sides.
 - Table contents are read whole and held in memory.
 - Deferred constraints are checked before the sequences are set, in a dry run too.
+- `ApplyReport::changes` holds the statements in the order they are first tried (row changes, then
+  `setval` for the sequences to set). `--dry-run` prints them;
+  `--json` reports them in `changes`.
+- While `pgarbor serve` holds the file, the command runs inside the serving process.
 - A dry run does everything except setting the sequences and COMMIT. A dry run still creates the temporary
   branches, so it needs a writable file.

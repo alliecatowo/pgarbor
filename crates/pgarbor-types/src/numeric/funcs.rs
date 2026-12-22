@@ -804,17 +804,61 @@ fn f_random(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let lo_i = l.with_scale(s).into_bigint_and_exponent().0;
     let hi_i = h.with_scale(s).into_bigint_and_exponent().0;
     let span = &hi_i - &lo_i;
-    let value = if span.sign() == Sign::NoSign {
-        lo_i
-    } else {
-        // Draw 8 spare bytes beyond the span's width so the modulo bias is negligible.
-        let nbytes = (span.bits() as usize).div_ceil(8) + 8;
-        let mut buf = vec![0u8; nbytes];
-        ctx.session.fill_random(&mut buf);
-        let r = BigInt::from_bytes_le(Sign::Plus, &buf) % (&span + BigInt::from(1));
-        lo_i + r
-    };
+    let value = if span.sign() == Sign::NoSign { lo_i } else { lo_i + random_offset(&span, s, ctx) };
     Ok(Datum::Numeric(Numeric::Finite(BigDecimal::new(value, s))))
+}
+
+/// A uniform integer in [0, span] (`span` > 0, in units of 10^-`scale`), consuming the session
+/// generator as PostgreSQL's `random_var` does so that a seed gives the same values: the digits are
+/// drawn in base 10000, aligned at the decimal point, and draws above the span are rejected.
+fn random_offset(span: &BigInt, scale: i64, ctx: &FuncCtx) -> BigInt {
+    const NBASE: u64 = 10_000;
+    // Decimal places that pad the last base-10000 digit.
+    let pad = (4 - scale.rem_euclid(4)) % 4;
+    let step = 10u64.pow(pad as u32);
+    let target = span * BigInt::from(step);
+    let nbase = BigInt::from(NBASE);
+    let mut ndigits = 0usize;
+    let mut rest = target.clone();
+    while rest.sign() != Sign::NoSign {
+        rest /= &nbase;
+        ndigits += 1;
+    }
+    // The leading digits (at most four) are drawn together, bounded by those of the span.
+    let lead = ndigits.min(4);
+    let mut head = target.clone();
+    for _ in lead..ndigits {
+        head /= &nbase;
+    }
+    let head = head.iter_u64_digits().next().unwrap_or(0);
+    let whole = if step == 1 { ndigits } else { ndigits - 1 };
+    loop {
+        let first = if lead == ndigits && step != 1 {
+            ctx.session.random_through(head / step) * step
+        } else {
+            ctx.session.random_through(head)
+        };
+        let mut value = BigInt::from(first);
+        let mut i = lead;
+        while i + 3 < whole {
+            let mut four = ctx.session.random_through(NBASE.pow(4) - 1);
+            for _ in 0..4 {
+                value = value * &nbase + four % NBASE;
+                four /= NBASE;
+            }
+            i += 4;
+        }
+        while i < whole {
+            value = value * &nbase + ctx.session.random_through(NBASE - 1);
+            i += 1;
+        }
+        if i < ndigits {
+            value = value * &nbase + ctx.session.random_through(NBASE / step - 1) * step;
+        }
+        if value <= target {
+            return value / step;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1066,6 +1110,15 @@ mod tests {
             }
             let r = f_random(&[Datum::Numeric(num("3")), Datum::Numeric(num("1"))], ctx);
             assert_eq!(sqlstate_of(r), "22023");
+        });
+    }
+
+    #[test]
+    fn seeded_random_matches_postgresql() {
+        with_ctx(|ctx| {
+            ctx.session.set_seed(0.5);
+            let v = f_random(&[Datum::Numeric(num("1.0")), Datum::Numeric(num("2.0"))], ctx).expect("ok");
+            assert_eq!(v, Datum::Numeric(num("1.2")));
         });
     }
 

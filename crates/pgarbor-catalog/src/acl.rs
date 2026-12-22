@@ -140,7 +140,6 @@ pub fn catalog_object_word(name: &str) -> &'static str {
 /// relation (`column` is `None`) or one column of it. `pg_read_all_data` covers all of them.
 pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: Option<&str>) -> Result<bool> {
     const PG_READ_ALL_STATS: Oid = 3375;
-    const PG_READ_ALL_DATA: Oid = 6181;
     if name == "pg_subscription" {
         return Ok(column.is_some_and(|c| c != "subconninfo") || graph.has_privs_of_role(role, PG_READ_ALL_DATA)?);
     }
@@ -228,8 +227,6 @@ pub struct AclRequest<'a> {
 const DEFAULT_DATABASE_OID: Oid = 5;
 /// OID of the `pg_database_owner` pseudo-role.
 const PG_DATABASE_OWNER_OID: Oid = 6171;
-const PG_READ_ALL_DATA_OID: Oid = 6181;
-const PG_WRITE_ALL_DATA_OID: Oid = 6182;
 
 /// SQLSTATE 0LP01 `invalid_grant_operation`.
 const INVALID_GRANT_OPERATION: SqlState = SqlState(*b"0LP01");
@@ -679,7 +676,7 @@ impl RoleGraph {
     /// `pg_read_all_data` and `pg_write_all_data` have USAGE on every schema (PG `pg_namespace_aclmask_ext`).
     pub fn uses_every_schema(&self, role: Oid) -> bool {
         let roles = self.closure(role, Recurse::Privs);
-        roles.contains(&PG_READ_ALL_DATA_OID) || roles.contains(&PG_WRITE_ALL_DATA_OID)
+        roles.contains(&PG_READ_ALL_DATA) || roles.contains(&PG_WRITE_ALL_DATA)
     }
     /// True if `role` is a superuser.
     pub fn is_superuser(&self, role: Oid) -> bool {
@@ -703,6 +700,10 @@ impl RoleGraph {
         privs
     }
 }
+
+const PG_READ_ALL_DATA: Oid = 6181;
+const PG_WRITE_ALL_DATA: Oid = 6182;
+const PG_MAINTAIN: Oid = 6337;
 
 /// PG `aclmask`: privileges (subset of `mask`) `role` holds on an object with the given effective
 /// ACL and owner (module docs: PUBLIC + role + inherited roles + ownership + superuser). With
@@ -742,7 +743,20 @@ fn held_privileges(
         return mask;
     }
     let bits = |it: &AclItem| if with_grant_option { it.grant_options } else { it.privileges };
+    // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
+    // object is asked about these bits.
     let mut result = 0u32;
+    if !with_grant_option {
+        for (data_role, held) in [
+            (PG_READ_ALL_DATA, acl_mode::SELECT),
+            (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
+            (PG_MAINTAIN, acl_mode::MAINTAIN),
+        ] {
+            if mask & held != 0 && roles.contains(&data_role) {
+                result |= mask & held;
+            }
+        }
+    }
     for it in acl {
         if it.grantee == 0 || it.grantee == role {
             result |= bits(it) & mask;

@@ -692,6 +692,28 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
+    bind_view_with(sql, old_names, env, deps, DeparseOptions::default())
+}
+
+/// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored
+/// query of view `rel` printed without redundant parentheses. `None` when `rel` is not a stored view.
+pub fn pretty_viewdef(env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+    let snap = env.snapshot();
+    let Some(relation) = snap.relation(rel) else { return Ok(None) };
+    let Some(view) = &relation.view else { return Ok(None) };
+    let names: Vec<Option<String>> =
+        relation.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
+    let opts = DeparseOptions { pretty_paren: true, wrap_column, ..DeparseOptions::default() };
+    bind_view_with(&view.query.sql, &names, env, &view.query.depends_on, opts).map(Some)
+}
+
+fn bind_view_with(
+    sql: &str,
+    old_names: &[Option<String>],
+    env: &CatalogEnv,
+    deps: &[ObjectAddress],
+    opts: DeparseOptions,
+) -> Result<String> {
     let names = stored_names(env, sql, deps);
     let query = stored_query(sql)?;
     let ctx = BindContext {
@@ -717,7 +739,7 @@ fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[
             .map(|(old, col)| old.clone().unwrap_or_else(|| col.name.clone()))
             .collect()
     };
-    deparse_viewdef(env, &bq, &names, DeparseOptions::default())
+    deparse_viewdef(env, &bq, &names, opts)
 }
 
 // ---------------------------------------------------------------------------------------------

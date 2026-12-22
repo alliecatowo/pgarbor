@@ -90,7 +90,6 @@ pub struct PlannerState<'a> {
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
-    /// Relations the plan reads (for `PlanDeps`).
     pub dep_relations: Vec<Oid>,
     pub dep_types: Vec<Oid>,
     pub dep_functions: Vec<Oid>,
