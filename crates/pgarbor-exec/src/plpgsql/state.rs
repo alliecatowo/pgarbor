@@ -1,6 +1,6 @@
 //! Interpreter state: variables, scopes, name resolution and assignment (PG `pl_comp.c` namespaces,
 //! `exec_assign_value`, `exec_move_row`).
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -73,6 +73,8 @@ pub enum Flow {
 
 /// The state of one PL/pgSQL call frame.
 pub struct Interp {
+    /// Identifies this frame in the thread's active-frame stack.
+    pub frame_id: u64,
     /// `f(integer)` / `inline_code_block` for CONTEXT lines.
     pub sig: String,
     pub fname: String,
@@ -105,9 +107,29 @@ pub struct Interp {
     pub portal_seq: u32,
 }
 
+thread_local! {
+    /// CONTEXT line of every active PL/pgSQL frame on this thread, outermost first, keyed by frame id.
+    /// A frame is active from `Interp::new` until it is dropped (PG's error context callback chain).
+    static ACTIVE_FRAMES: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_FRAME_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+impl Drop for Interp {
+    fn drop(&mut self) {
+        let id = self.frame_id;
+        ACTIVE_FRAMES.with(|frames| frames.borrow_mut().retain(|(fid, _)| *fid != id));
+    }
+}
+
 impl Interp {
     pub fn new(sig: String, fname: String, fn_oid: Oid, options: PlOptions) -> Interp {
-        Interp {
+        let frame_id = NEXT_FRAME_ID.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        });
+        let mut interp = Interp {
+            frame_id,
             sig,
             fname,
             fn_oid,
@@ -131,7 +153,30 @@ impl Interp {
             handling: Vec::new(),
             local_portals: Vec::new(),
             portal_seq: 0,
-        }
+        };
+        let line = interp.site_line();
+        ACTIVE_FRAMES.with(|frames| frames.borrow_mut().push((frame_id, line)));
+        interp
+    }
+
+    /// Set the current error site and publish its CONTEXT line for `context_stack`.
+    pub fn set_site(&mut self, site: ErrSite) {
+        self.err_site = site;
+        let id = self.frame_id;
+        let line = self.site_line();
+        ACTIVE_FRAMES.with(|frames| {
+            if let Some(entry) = frames.borrow_mut().iter_mut().find(|(fid, _)| *fid == id) {
+                entry.1 = line;
+            }
+        });
+    }
+
+    /// CONTEXT lines of all active PL/pgSQL frames, innermost first, joined by `\n` (PG_CONTEXT).
+    pub fn context_stack(&self) -> String {
+        ACTIVE_FRAMES.with(|frames| {
+            let frames = frames.borrow();
+            frames.iter().rev().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n")
+        })
     }
 
     pub fn conflict(&self) -> VarConflict {
