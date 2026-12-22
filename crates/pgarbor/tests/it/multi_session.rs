@@ -189,3 +189,82 @@ fn a_share_lock_does_not_wait_for_a_waiting_writer() {
         (2, "SELECT v FROM t WHERE id = 1", "2"),
     ]);
 }
+
+#[test]
+fn a_transaction_snapshot_holds_for_rows_and_not_for_the_catalog() {
+    let setup = "CREATE TABLE t(id int primary key, v int); INSERT INTO t VALUES (1,1),(2,2); \
+                 CREATE TABLE w(id int, v int); INSERT INTO w SELECT g, g FROM generate_series(1, 500) g; \
+                 CREATE TABLE changed(id int primary key, v int); INSERT INTO changed VALUES (1,1); \
+                 CREATE TABLE dropped(id int); \
+                 CREATE MATERIALIZED VIEW m AS SELECT id FROM t";
+    run(setup, &[
+        (1, RR, "1"),
+        (2, "CREATE TABLE made(id int primary key); INSERT INTO made VALUES (1)", ""),
+        (2, "ALTER TABLE t ADD COLUMN b int DEFAULT 7; INSERT INTO t VALUES (3,3,3)", ""),
+        (2, "CREATE INDEX w_id ON w(id); ANALYZE w; INSERT INTO w VALUES (1000,1)", ""),
+        (2, "ALTER TABLE changed ALTER COLUMN v TYPE text", ""),
+        (2, "REFRESH MATERIALIZED VIEW m; DROP TABLE dropped", ""),
+        (1, "SELECT * FROM made", ""),
+        (1, "SELECT * FROM t ORDER BY id", "1|1|7; 2|2|7"),
+        // The new index does not lead to all rows of the snapshot, but it has to be kept up.
+        (1, "SELECT * FROM w WHERE id IN (77, 1000)", "77|77"),
+        (1, "UPDATE w SET id = 2000 WHERE id = 78", ""),
+        (1, "SELECT * FROM w WHERE id IN (78, 2000)", "2000|78"),
+        (1, "SELECT * FROM changed", ""),
+        (1, "SELECT * FROM m ORDER BY id", "1; 2; 3"),
+        // Read as a table, the catalog is as old as the rows.
+        (1, "SELECT relname FROM pg_class WHERE relname IN ('made', 'dropped', 'w_id')", "dropped"),
+        (1, "UPDATE t SET b = b + 1 WHERE id = 1", ""),
+        (1, "INSERT INTO made VALUES (5)", ""),
+        (1, "SELECT * FROM made", "5"),
+        (1, "SAVEPOINT s", ""),
+        (1, "SELECT * FROM dropped", "42P01 relation \"dropped\" does not exist"),
+        (1, "ROLLBACK TO s; COMMIT", ""),
+        (1, "SET enable_seqscan = off", ""),
+        (1, "SELECT * FROM w WHERE id IN (78, 1000, 2000) ORDER BY id", "1000|1; 2000|78"),
+        (1, "SELECT * FROM t ORDER BY id", "1|1|8; 2|2|7; 3|3|3"),
+        (1, "SELECT * FROM made ORDER BY id", "1; 5"),
+    ]);
+}
+
+#[test]
+fn truncate_empties_a_table_for_older_snapshots() {
+    run(T, &[
+        (1, RR, "1"),
+        (2, "BEGIN; SAVEPOINT s; TRUNCATE t; ROLLBACK TO s; COMMIT", ""),
+        (1, "SELECT count(*) FROM t", "2"),
+        (1, "COMMIT", ""),
+        (1, RR, "1"),
+        (2, "BEGIN; TRUNCATE t", ""),
+        (1, T_ROWS, WAITS),
+        (2, "INSERT INTO t VALUES (1,9); COMMIT", ""),
+        (1, "", ""),
+        (1, "SELECT * FROM t WHERE id = 1", ""),
+        (1, "INSERT INTO t VALUES (7,7)", ""),
+        (1, T_ROWS, "7|7"),
+        (1, "COMMIT", ""),
+        (1, T_ROWS, "1|9; 7|7"),
+        // And the one that truncates removes the rows it cannot see.
+        (1, RR, "1"),
+        (2, "INSERT INTO t VALUES (8,8); UPDATE t SET v = 0 WHERE id = 1", ""),
+        (1, "TRUNCATE t; COMMIT", ""),
+        (1, T_ROWS, ""),
+    ]);
+}
+
+#[test]
+fn a_statement_starts_again_after_waiting_for_a_catalog_change() {
+    run(T, &[
+        (1, RR, "1"),
+        (2, "BEGIN; ALTER TABLE t ADD COLUMN b int DEFAULT 7", ""),
+        (1, T_ROWS, WAITS),
+        (2, "COMMIT", ""),
+        (1, "", "1|1|7; 4|4|7"),
+        (1, "COMMIT", ""),
+        (1, RR, "1"),
+        (2, "BEGIN; ALTER TABLE t ADD CHECK (v < 10)", ""),
+        (1, "INSERT INTO t VALUES (5, 50)", WAITS),
+        (2, "COMMIT", ""),
+        (1, "", "23514 new row for relation \"t\" violates check constraint \"t_v_check\""),
+    ]);
+}

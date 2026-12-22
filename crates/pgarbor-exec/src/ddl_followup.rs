@@ -10,7 +10,7 @@
 //! | `ValidateCheck{table, constraint}` | scan; evaluate the CHECK; FALSE -> `error::check_violated_by_existing` (23514); the catalog marks the constraint validated already |
 //! | `ValidateForeignKey{table, constraint}` | `fk::validate_foreign_key` |
 //! | `RewriteTable{table}` | [`rewrite_table`] with the `ColumnRewrite`s collected by the handler |
-//! | `DropRelationData{relation}` | `rowstore::delete_relation_data(relation)` |
+//! | `DropRelationData{relation}` | `rowstore::delete_relation_data_latest(relation)` |
 //! | `CreateSequenceState{sequence}` | `ExecTxn::seq_create(oid, params)` with `SequenceParams` from the new catalog row (`snapshot.sequence(oid)`; `start` value is the initial `last_value`, `is_called = false`) |
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
@@ -202,7 +202,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                 .map_err(|e| fk::partition_removal_error(e, partition, name))?;
         }
         FollowUp::DropRelationData { relation } => {
-            rowstore::delete_relation_data(ex, *relation)?;
+            rowstore::delete_relation_data_latest(ex, *relation)?;
         }
         FollowUp::CreateSequenceState { sequence } => {
             let params = sequence_params(ex.se(), *sequence)?;

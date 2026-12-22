@@ -186,3 +186,59 @@ fn a_new_storage_numbers_slots_from_one_unless_rolled_back() {
     let mut t = begin(&e, &s);
     assert_eq!(insert(&mut t).1.slot, 2);
 }
+
+/// A transaction that keeps its snapshot reads the catalog and sequence spaces, the catalog version and a
+/// changed relation elsewhere (amendment `pgarbor-core-later-catalog`), by key and in scans over all of them.
+#[test]
+fn a_kept_snapshot_reads_the_catalog_as_of_the_statement() {
+    use pgarbor_common::KvRead;
+    use pgarbor_core::later::StorageChange;
+    use pgarbor_core::IsolationLevel;
+    use std::ops::Bound;
+
+    let (_vfs, e) = new_engine();
+    let (one, two) = (session(&e), session(&e));
+    let catalog = |name: &[u8]| [b"\0\0\0\x01", name].concat();
+    let version = b"\0\0\0\x03cat:version".to_vec();
+    let other = b"\0\0\0\x03other".to_vec();
+    let rows = |n: u32| row_key(T + n, 1).to_vec();
+    let keys = [catalog(b"a"), catalog(b"b"), version, other, rows(0), rows(1), rows(2), rows(3)];
+    let write = |value: &[u8], keys: &[Vec<u8>], changes: &[(u32, StorageChange)]| {
+        let mut t = begin(&e, &two);
+        for key in keys {
+            t.kv("INSERT").put(key, value).unwrap();
+        }
+        for (relation, change) in changes {
+            t.note_storage_change(*relation, *change);
+        }
+        t.commit().unwrap();
+    };
+    write(b"old", &[&keys[..1], &keys[2..]].concat(), &[]);
+    let options = TxnOptions { kind: TxnKind::Explicit, isolation: IsolationLevel::RepeatableRead, ..TxnOptions::default() };
+    let mut reader = e.begin(&one, &options).unwrap();
+    reader.begin_statement().unwrap();
+    write(b"new", &keys, &[(T + 1, StorageChange::Emptied), (T + 2, StorageChange::Frozen)]);
+
+    let seen = |reader: &mut Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        reader.kv("SELECT").scan(lower, upper).unwrap().map(|r| r.unwrap()).filter(|(k, _)| keys.contains(k)).collect()
+    };
+    let all = |reader: &mut Txn| seen(reader, Bound::Unbounded, Bound::Unbounded);
+    let expect = |values: [Option<&str>; 8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        keys.iter().zip(values).filter_map(|(k, v)| Some((k.clone(), v?.as_bytes().to_vec()))).collect()
+    };
+    let (old, new) = (Some("old"), Some("new"));
+    // The running statement keeps what it began with.
+    assert_eq!(all(&mut reader), expect([old, None, old, old, old, old, old, old]));
+    reader.begin_statement().unwrap();
+    let later = expect([new, new, new, old, old, None, new, old]);
+    assert_eq!(all(&mut reader), later);
+    for key in &keys {
+        let value = later.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(reader.kv("SELECT").get(key).unwrap(), value, "{key:?}");
+    }
+    let from = seen(&mut reader, Bound::Excluded(&keys[1]), Bound::Included(&keys[6]));
+    assert_eq!(from, later[2..6]);
+    let before = reader.snapshot_with_catalog().expect("a later catalog");
+    assert_eq!(before.get(&keys[0]).unwrap(), Some(b"old".to_vec()));
+    assert_eq!(before.get(&keys[5]).unwrap(), Some(b"old".to_vec()));
+}
