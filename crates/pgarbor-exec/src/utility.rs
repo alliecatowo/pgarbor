@@ -34,6 +34,7 @@ use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
 use crate::toast;
+use crate::gist_order;
 use crate::index_method::compared;
 use crate::index_key;
 use crate::txn::kv_scan_vec;
@@ -517,6 +518,7 @@ fn point_gist_order(
         return Ok(None);
     }
     let mut keyed = Vec::with_capacity(rows.len());
+    let mut points: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
     for (&rowid, ClusteredRow { row, .. }) in rows {
         ex.check_interrupts()?;
         let mut key = Vec::with_capacity(idx.keys.len());
@@ -533,7 +535,10 @@ fn point_gist_order(
             // (is NULL, z-order): NULL sorts after every point.
             key.push(match &value {
                 Datum::Geo(g) => match g.as_ref() {
-                    Geo::Point(p) => (false, z_order(p.x, p.y)),
+                    Geo::Point(p) => {
+                        points.insert(rowid, (p.x, p.y));
+                        (false, gist_order::z_order(p.x, p.y))
+                    }
                     _ => return Err(PgError::internal("point index key of another geometric type")),
                 },
                 _ => (true, 0),
@@ -542,36 +547,15 @@ fn point_gist_order(
         keyed.push((key, rowid));
     }
     keyed.sort();
-    Ok(Some(keyed.into_iter().map(|(_, rowid)| rowid).collect()))
-}
-
-/// Interleave the bits of the two coordinates, each cut to `float4` and mapped to an integer that orders
-/// as the number does (NaN above everything).
-fn z_order(x: f64, y: f64) -> u64 {
-    fn ordered(v: f64) -> u64 {
-        let f = v as f32;
-        let bits = f.to_bits();
-        u64::from(if f.is_nan() {
-            u32::MAX
-        } else if bits & 0x8000_0000 != 0 {
-            !bits
-        } else {
-            bits | 0x8000_0000
-        })
+    let sorted: Vec<u64> = keyed.into_iter().map(|(_, rowid)| rowid).collect();
+    // How PostgreSQL cuts pages is known for an index of the point alone that it builds by sorting.
+    let buffered = ex.se().env.snapshot().index(index).is_some_and(|i| i.options.iter().any(|o| o.eq_ignore_ascii_case("buffering=on")));
+    if idx.keys.len() > 1 || !idx.include.is_empty() || buffered {
+        return Ok(Some(sorted));
     }
-    let spread = |mut v: u64| {
-        for (shift, mask) in [
-            (16, 0x0000_FFFF_0000_FFFF),
-            (8, 0x00FF_00FF_00FF_00FF),
-            (4, 0x0F0F_0F0F_0F0F_0F0F),
-            (2, 0x3333_3333_3333_3333),
-            (1, 0x5555_5555_5555_5555),
-        ] {
-            v = (v | (v << shift)) & mask;
-        }
-        v
-    };
-    spread(ordered(x)) | (spread(ordered(y)) << 1)
+    let keys: Vec<Option<(f64, f64)>> = sorted.iter().map(|rowid| points.get(rowid).copied()).collect();
+    let order = gist_order::scan_order(&keys, &mut || ex.check_interrupts())?;
+    Ok(Some(order.into_iter().filter_map(|i| sorted.get(i).copied()).collect()))
 }
 
 /// The relations `CLUSTER table` rewrites: the table, or the partitions of a partitioned table.

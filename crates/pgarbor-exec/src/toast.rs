@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState, FIRST_NORMAL_OID};
-use pgarbor_plan::plan::{PlanNode, VirtualScan};
+use pgarbor_plan::plan::VirtualScan;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::physical::{chunk_tuples, movable_columns, stored_values, HeapLayout, StoredColumn, StoredValue, TOAST_CHUNK};
 use pgarbor_types::varlena::{self, Compression};
@@ -159,9 +159,8 @@ struct ToastScan {
     counter: u32,
 }
 
-/// `Some` when `n` scans a TOAST table.
-pub(crate) fn build_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Option<Box<dyn RowSource>>> {
-    let _ = node;
+/// The scan of `n` if it reads a TOAST table.
+pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn RowSource>>> {
     let Some(owner) = b.cx.se.env.snapshot().toast_owner(n.table.oid).map(|r| r.oid) else { return Ok(None) };
     crate::perm::require_relation_privilege_as(
         &b.cx.se,

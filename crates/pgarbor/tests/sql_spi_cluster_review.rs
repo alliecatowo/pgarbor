@@ -43,6 +43,23 @@ fn cluster_on_a_point_gist_index_follows_the_z_order() {
     assert_eq!(rows(&mut s, "SELECT i FROM t"), want);
 }
 
+/// The points take several index pages, a ninth of them is NULL. Order from PostgreSQL 18.6.
+#[test]
+fn cluster_on_a_point_gist_index_of_several_pages() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(id int, p point)");
+    execute(
+        &mut s,
+        "INSERT INTO t SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE point((g * 7919) % 1000 - 500, (g * 104729) % 997) END \
+         FROM generate_series(1, 3000) g",
+    );
+    execute(&mut s, "CREATE INDEX g ON t USING gist (p)");
+    execute(&mut s, "CLUSTER t USING g");
+    let order = "SELECT md5(string_agg(id::text, ',' ORDER BY ctid)) = '557d6dac6e9ea37fdf41213a56a6ff72' FROM t";
+    assert_eq!(rows(&mut s, order), vec![vec![Datum::Bool(true)]]);
+}
+
 #[test]
 fn functions_reach_the_prepared_statements_of_the_session() {
     let db = Database::in_memory().unwrap();

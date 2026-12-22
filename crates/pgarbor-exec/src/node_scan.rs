@@ -970,7 +970,7 @@ impl RowSource for VirtualScanSource {
 }
 
 pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    if let Some(scan) = crate::toast::build_scan(node, n, b)? {
+    if let Some(scan) = crate::toast::build_scan(n, b)? {
         return Ok(scan);
     }
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).

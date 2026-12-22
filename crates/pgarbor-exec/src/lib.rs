@@ -33,6 +33,7 @@ pub mod after;
 mod triggers;
 mod tsvector_trigger;
 pub mod build;
+mod gist_order;
 mod heap_space;
 mod catalog_update;
 pub mod constraints;
