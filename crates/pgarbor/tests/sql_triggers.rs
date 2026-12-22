@@ -88,6 +88,32 @@ fn truncate_fires_statement_triggers() {
 }
 
 #[test]
+fn update_through_a_view_with_instead_of_trigger_does_not_touch_the_base_table() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE base(id int); INSERT INTO base VALUES (1);
+         CREATE VIEW v AS SELECT id FROM base;
+         CREATE TRIGGER vu INSTEAD OF UPDATE ON v FOR EACH ROW EXECUTE FUNCTION note()",
+    );
+    assert!(s.simple_query("UPDATE v SET id = 2").is_err());
+    assert_eq!(rows(&mut s, "SELECT id FROM base"), vec![vec![Datum::Int4(1)]]);
+}
+
+#[test]
+fn suppress_redundant_updates_keeps_columns_after_a_dropped_one_in_place() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE d(gone int, a int, b int); ALTER TABLE d DROP COLUMN gone;
+         CREATE TRIGGER s BEFORE UPDATE ON d FOR EACH ROW
+           EXECUTE FUNCTION suppress_redundant_updates_trigger();
+         INSERT INTO d VALUES (1, 2); UPDATE d SET a = 3",
+    );
+    assert_eq!(rows(&mut s, "SELECT a, b FROM d"), vec![vec![Datum::Int4(3), Datum::Int4(2)]]);
+}
+
+#[test]
 fn suppress_redundant_updates_keeps_columns_aligned_after_a_drop() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");

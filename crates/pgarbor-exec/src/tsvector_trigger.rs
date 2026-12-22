@@ -89,6 +89,7 @@ pub(crate) fn run(
     td: &TableDesc,
     event: TriggerEvent,
     new: Option<&[Datum]>,
+    updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
     if !trigger.row {
         return Err(protocol("must be fired for row"));
@@ -106,6 +107,8 @@ pub(crate) fn run(
     if columns.is_empty() {
         return Err(too_few_arguments());
     }
+    // An UPDATE that assigns none of the source columns leaves the vector as it is.
+    let mut update_needed = event == TriggerEvent::Insert;
     let value = |slot: usize| new.get(slot).unwrap_or(&Datum::Null);
     let result_type = TypeId::of(oids::TSVECTOR);
     let (target, vector) = crate::eval_call::with_func_ctx(cx, &[], result_type, |ctx| {
@@ -129,6 +132,7 @@ pub(crate) fn run(
         let mut documents = Vec::with_capacity(columns.len());
         for name in columns {
             let slot = column(ctx.env, td, name, oids::TEXT, "column", "not of a character type")?;
+            update_needed |= td.cols.get(slot).is_some_and(|c| updated.contains(&c.attnum));
             let datum = value(slot);
             if !datum.is_null() {
                 documents.push(datum.as_str().ok_or_else(|| PgError::internal("text column without text"))?);
@@ -137,7 +141,7 @@ pub(crate) fn run(
         Ok((target, columns_to_tsvector(ctx, &config, documents)?))
     })?;
     let mut row = new.to_vec();
-    if let Some(slot) = row.get_mut(target) {
+    if let Some(slot) = row.get_mut(target).filter(|_| update_needed) {
         *slot = Datum::TsVector(Box::new(vector));
     }
     Ok(Some(td.cols.iter().zip(row).filter(|(col, _)| !col.dropped).map(|(_, v)| v).collect()))

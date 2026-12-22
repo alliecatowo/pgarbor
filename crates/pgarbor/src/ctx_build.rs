@@ -273,9 +273,10 @@ impl Session {
         let txn_ts = self.txn_timestamp();
         let database_name = self.database_name().to_string();
         let in_block = self.prevent_in_transaction_block(command).is_err();
+        let top_level = self.block == crate::txn_block::BlockState::Started;
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, portals, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -310,6 +311,8 @@ impl Session {
             se.param_types = param_types;
 
             let mut cx = ExecContext::new(&mut kv, se);
+            // A top-level CALL / DO outside any transaction block may commit and roll back.
+            cx.stmt.nonatomic = top_level && matches!(command, "CALL" | "DO");
             // The transaction's postponed events. What a failed attempt did to them is undone, because
             // the statement may be retried.
             std::mem::swap(&mut cx.stmt.deferred, deferred);
@@ -320,6 +323,7 @@ impl Session {
                 Err(_) => cx.stmt.deferred.rollback_level(level),
             }
             std::mem::swap(&mut cx.stmt.deferred, deferred);
+            *mid_statement_commit |= cx.stmt.ended_transaction;
             let result = match outcome {
                 Ok(r) => r,
                 Err(e) => {

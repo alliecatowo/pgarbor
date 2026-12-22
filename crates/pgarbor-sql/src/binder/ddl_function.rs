@@ -21,7 +21,7 @@ use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
-use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
+use pgarbor_types::resolve::polymorphic::{enforce_generic_type_consistency, undetermined_result_detail};
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
     ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
@@ -41,7 +41,7 @@ use super::types::resolve_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
 use super::expr_func::{is_variadic_marker, variadic_call};
 use crate::diag;
-use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind};
+use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind, OutputColumn};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -1291,23 +1291,26 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
 
     // The supplied argument of each OUT / INOUT parameter, in declared order: the argument named
     // after it, else the one at its position (positional arguments come first).
-    let outputs: Vec<BoundExpr> = target
+    let supplied: Vec<(Option<usize>, &FuncArg)> = target
         .args
         .iter()
         .enumerate()
         .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
         .map(|(d, decl)| {
             let by_name = names.iter().position(|n| n.as_deref() == Some(decl.name.as_str()));
-            let at = by_name.or_else(|| (d < names.len() && names[d].is_none()).then_some(d));
-            match at.and_then(|j| args.get(j)) {
-                Some(a) => a.expr.clone(),
-                None => BoundExpr::null(TypeId::of(decl.type_oid)),
-            }
+            (by_name.or_else(|| (d < names.len() && names[d].is_none()).then_some(d)), decl)
+        })
+        .collect();
+    let outputs: Vec<BoundExpr> = supplied
+        .iter()
+        .map(|(at, decl)| match at.and_then(|j| args.get(j)) {
+            Some(a) => a.expr.clone(),
+            None => BoundExpr::null(TypeId::of(decl.type_oid)),
         })
         .collect();
 
     let kept: Vec<BoundArg> =
-        args.into_iter().zip(drop.iter()).filter(|(_, d)| !**d).map(|(a, _)| a).collect();
+        args.iter().zip(drop.iter()).filter(|(_, d)| !**d).map(|(a, _)| a.clone()).collect();
 
     // Input-side arguments: supplied (coerced) or filled from the stored default.
     let in_decl: Vec<&FuncArg> = target
@@ -1351,19 +1354,59 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         }
     }
 
+    // PG transformCallStmt: each OUT argument is coerced to its declared type, a polymorphic one
+    // resolved from the input arguments. That coercion is what types an unknown parameter or literal
+    // supplied for it; the supplied value itself is never evaluated (it stays in `outputs`).
+    let in_actual: Vec<Oid> = in_exprs.iter().map(|e| e.ty.oid).collect();
+    let in_declared: Vec<Oid> = in_decl.iter().map(|d| d.type_oid).collect();
+    let mut out_types: Vec<TypeId> = Vec::new();
+    for (at, decl) in &supplied {
+        if decl.mode != ArgMode::Out {
+            continue;
+        }
+        let ty = if is_polymorphic(decl.type_oid) {
+            TypeId::of(enforce_generic_type_consistency(env, &in_actual, &in_declared, decl.type_oid)?.1)
+        } else {
+            TypeId::of(decl.type_oid)
+        };
+        if let Some(a) = at.and_then(|j| args.get(j)) {
+            coerce_strict(b, a, ty, CastContext::Implicit, CoercionForm::Implicit)?;
+        }
+        out_types.push(ty);
+    }
+
     // Full declared list: OUT positions become typed NULL placeholders.
     let mut ins = in_exprs.into_iter();
+    let mut out_types = out_types.into_iter();
     let mut all_args: Vec<BoundExpr> = Vec::with_capacity(target.args.len());
     for a in target.args.iter() {
         match a.mode {
-            ArgMode::Out | ArgMode::Table => all_args.push(BoundExpr::null(TypeId::of(a.type_oid))),
+            ArgMode::Out => match out_types.next() {
+                Some(ty) => all_args.push(BoundExpr::null(ty)),
+                None => return Err(PgError::internal("CALL: OUT argument type missing")),
+            },
+            ArgMode::Table => all_args.push(BoundExpr::null(TypeId::of(a.type_oid))),
             _ => match ins.next() {
                 Some(e) => all_args.push(e),
                 None => return Err(PgError::internal("CALL: argument count mismatch")),
             },
         }
     }
-    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args, outputs })))
+    let columns = target
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
+        .map(|(i, a)| {
+            let resolved_type = all_args.get(i).filter(|_| is_polymorphic(a.type_oid)).map(|e| e.ty);
+            OutputColumn {
+                name: if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() },
+                ty: resolved_type.unwrap_or(TypeId::of(a.type_oid)),
+                origin: None,
+            }
+        })
+        .collect();
+    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args, outputs, columns })))
 }
 
 #[cfg(test)]

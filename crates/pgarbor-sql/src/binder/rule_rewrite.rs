@@ -4,7 +4,7 @@
 //! PG merges the statement's range table into every action. Here the statement becomes a derived table
 //! with one row per affected row, holding the OLD columns followed by the NEW columns; each action
 //! joins it and reads OLD and NEW from it.
-use pgarbor_catalog::model::{acl_mode, RelKind, Relation, Rule};
+use pgarbor_catalog::model::{acl_mode, RelKind, Relation, Rule, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -63,7 +63,27 @@ pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
 
 /// Whether a `kind` statement on view `rel` is bound against the view itself.
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
-    b.plain_view == Some(rel.oid) || has_instead_rule(rel, kind)
+    b.plain_view == Some(rel.oid)
+        || has_instead_rule(rel, kind)
+        || (kind == DmlKind::Insert && has_instead_of_trigger(b, rel.oid, kind))
+}
+
+/// Whether `view` has a row-level INSTEAD OF trigger for this kind of change.
+pub(super) fn has_instead_of_trigger(b: &Binder, view: Oid, kind: DmlKind) -> bool {
+    let event = match kind {
+        DmlKind::Insert | DmlKind::Copy => TriggerEvent::Insert,
+        DmlKind::Update => TriggerEvent::Update,
+        DmlKind::Delete => TriggerEvent::Delete,
+    };
+    b.env
+        .snapshot()
+        .triggers_of(view)
+        .any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
+}
+
+/// The executor fires INSTEAD OF triggers only for an INSERT that names their view.
+pub(super) fn unsupported_instead_of() -> PgError {
+    PgError::unimplemented("SQL-04", "INSTEAD OF triggers for UPDATE, DELETE, MERGE or through an outer view")
 }
 
 /// Called before a `kind` statement on `view` is retargeted at its base table. A conditional
@@ -74,6 +94,9 @@ pub(super) fn check_auto_update(b: &mut Binder, view: &Relation, info: &ViewInfo
     let ruled = |oid: Oid| env.snapshot().relation(oid).is_some_and(|r| !firing(r, kind).is_empty());
     if info.levels.iter().skip(1).any(|l| ruled(l.view_oid)) {
         return Err(unsupported("rules on a view underneath an automatically updatable view"));
+    }
+    if info.levels.iter().any(|l| has_instead_of_trigger(b, l.view_oid, kind)) {
+        return Err(unsupported_instead_of());
     }
     let rules = firing(view, kind);
     if rules.iter().any(|r| r.instead) {

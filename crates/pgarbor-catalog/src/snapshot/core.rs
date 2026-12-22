@@ -293,6 +293,9 @@ impl CatalogSnapshot {
     pub fn trigger(&self, oid: Oid) -> Option<&Trigger> {
         self.inner.data.triggers.get(&oid)
     }
+    pub fn all_triggers(&self) -> impl Iterator<Item = &Trigger> {
+        self.inner.data.triggers.values()
+    }
     /// Triggers of a relation in name order (the order PostgreSQL fires them in).
     pub fn triggers_of(&self, relation: Oid) -> impl Iterator<Item = &Trigger> {
         self.inner.idx.triggers_by_table.get(&relation).into_iter().flatten().filter_map(|o| self.trigger(*o))
