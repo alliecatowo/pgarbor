@@ -209,8 +209,9 @@ pub enum ExtraStatement {
     Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
-    /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`.
-    Reindex { kind: ReindexKind, name: Option<ObjectName>, concurrently: bool },
+    /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`. `options` is the
+    /// parenthesized list as written (names upper-cased); the binder checks and interprets it.
+    Reindex { kind: ReindexKind, options: Vec<MaintenanceOption>, name: Option<ObjectName>, concurrently: bool },
     /// `CLUSTER [VERBOSE] [table [USING index]]`.
     Cluster { table: Option<ObjectName>, index: Option<Ident> },
     /// `CHECKPOINT`.

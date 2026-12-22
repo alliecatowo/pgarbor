@@ -795,13 +795,14 @@ fn parse_refresh(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::RefreshMaterializedView { name, concurrently, with_data })
 }
 
-/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`.
-/// Option lists (`(VERBOSE, ...)`) are not representable in the AST, so they are reported as
-/// unsupported rather than silently ignored.
+/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`. The option list
+/// is parsed like the VACUUM / ANALYZE one (`utility_option_elem`); its meaning is checked by the binder.
 fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("REINDEX")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("REINDEX with options"));
+    let mut options = Vec::new();
+    if cx.token(&Token::LParen) {
+        options = cx.comma_list(maintenance_option)?;
+        cx.expect_token(&Token::RParen)?;
     }
     let kind = if cx.word("INDEX") {
         ReindexKind::Index
@@ -834,7 +835,7 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     };
     cx.finish()?;
-    Ok(ExtraStatement::Reindex { kind, name, concurrently })
+    Ok(ExtraStatement::Reindex { kind, options, name, concurrently })
 }
 
 /// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
@@ -2777,22 +2778,37 @@ mod tests {
     }
 
     #[test]
+    fn reindex_option_list() {
+        let ExtraStatement::Reindex { kind, options, name: target, concurrently } =
+            ok("REINDEX (VERBOSE, tablespace pg_default) TABLE t")
+        else {
+            panic!("expected REINDEX");
+        };
+        assert_eq!(kind, ReindexKind::Table);
+        assert_eq!(target, Some(name(&["t"])));
+        assert!(!concurrently);
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["VERBOSE", "TABLESPACE"]);
+        assert_eq!(options[1].value.as_deref(), Some("pg_default"));
+    }
+
+    #[test]
     fn reindex_forms() {
         assert_eq!(
             ok("REINDEX DATABASE CONCURRENTLY"),
-            ExtraStatement::Reindex { kind: ReindexKind::Database, name: None, concurrently: true }
+            ExtraStatement::Reindex { kind: ReindexKind::Database, options: Vec::new(), name: None, concurrently: true }
         );
         assert_eq!(
             ok("REINDEX TABLE s.t"),
-            ExtraStatement::Reindex { kind: ReindexKind::Table, name: Some(name(&["s", "t"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Table, options: Vec::new(), name: Some(name(&["s", "t"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SCHEMA x"),
-            ExtraStatement::Reindex { kind: ReindexKind::Schema, name: Some(name(&["x"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Schema, options: Vec::new(), name: Some(name(&["x"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SYSTEM"),
-            ExtraStatement::Reindex { kind: ReindexKind::System, name: None, concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::System, options: Vec::new(), name: None, concurrently: false }
         );
         let e = err("REINDEX SCHEMA");
         assert_eq!(e.message, "syntax error at end of input");
