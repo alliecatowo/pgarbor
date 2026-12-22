@@ -1,21 +1,59 @@
-# CLUSTER requires MAINTAIN on the table; the check needs a second role, which is cluster-global state.
+# CLUSTER needs MAINTAIN on the table: without it the command is refused and the table is not rewritten; with it, it runs.
 id: cmd-cluster.privilege-maintain
 title: CLUSTER by a role without MAINTAIN on the table is refused
 family: cmd-cluster
 tier: extended
 feature_ids: [cluster, privileges, maintain]
-required_capabilities: [create-table, create-index, create-role, privileges]
+required_capabilities: [create-table, create-index, cluster, create-role, set-role, grant, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "ref/cluster.sgml#sql-cluster (Notes: To cluster a table, one must have the MAINTAIN privilege on the table)"
-quarantine:
-  reason: "needs CREATE ROLE and SET ROLE; roles are cluster-global, so this cannot be isolated to one scratch database"
-  since: "2026-10-15"
 sessions: [a]
 setup: |
-  CREATE TABLE t (id int4 PRIMARY KEY, v int4);
-  CREATE INDEX t_v ON t (v);
+  CREATE ROLE clus_role;
+  CREATE TABLE clus_t (id int4 PRIMARY KEY, v int4);
+  INSERT INTO clus_t VALUES (1, 30), (2, 10), (3, 20);
+  CREATE INDEX clus_t_v ON clus_t (v);
+  GRANT SELECT, UPDATE ON clus_t TO clus_role;
 steps:
   - sql: |
-      CLUSTER t USING t_v
+      SET ROLE clus_role
+    expect: ok
+  - sql: |
+      CLUSTER clus_t USING clus_t_v
+    expect: error
+    sqlstate: "42501"
+    comment: "SELECT and UPDATE are not MAINTAIN"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT i.indisclustered, (SELECT array_agg(v ORDER BY ctid) FROM clus_t) AS physical_order
+        FROM pg_index i WHERE i.indexrelid = 'clus_t_v'::regclass
+    expect: rows
+    order: ordered
+    comment: "not marked, rows not reordered"
+  - sql: |
+      GRANT MAINTAIN ON clus_t TO clus_role
+    expect: ok
+  - sql: |
+      SET ROLE clus_role
+    expect: ok
+  - sql: |
+      CLUSTER clus_t USING clus_t_v
+    expect: ok
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT i.indisclustered, (SELECT array_agg(v ORDER BY ctid) FROM clus_t) AS physical_order
+        FROM pg_index i WHERE i.indexrelid = 'clus_t_v'::regclass
+    expect: rows
+    order: ordered
+    comment: "marked and rewritten in index order"
+  - sql: |
+      DROP OWNED BY clus_role
+    expect: ok
+  - sql: |
+      DROP ROLE clus_role
     expect: ok

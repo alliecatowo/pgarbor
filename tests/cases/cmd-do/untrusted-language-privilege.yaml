@@ -1,19 +1,55 @@
-# Untrusted languages (for example plpython3u) require superuser to create the function or run DO; the check needs a non-superuser role.
+# DO in an untrusted language is for superusers only: another role gets 42501, nothing runs, and USAGE cannot be granted.
 id: cmd-do.untrusted-language-privilege
 title: DO in an untrusted language requires superuser privilege for a non-superuser role
 family: cmd-do
 tier: extended
 feature_ids: [do, language-privileges, roles, untrusted-language]
-required_capabilities: [roles, errors]
+required_capabilities: [do-block, create-language, create-role, set-role, grant, errors]
 provenance:
   source: pg-docs
   ref: "ref/do.sgml#sql-do (Notes: the user must have USAGE privilege, or be a superuser if the language is untrusted)"
 sessions: [a]
+setup: |
+  CREATE ROLE qdo_role;
+  CREATE LANGUAGE qdo_untrusted HANDLER plpgsql_call_handler INLINE plpgsql_inline_handler;
+  CREATE TABLE qdo_log (by_role bool);
+  GRANT INSERT ON qdo_log TO qdo_role;
 steps:
   - sql: |
-      DO LANGUAGE plpython3u $$ pass $$
+      SET ROLE qdo_role
+    expect: ok
+  - sql: |
+      DO LANGUAGE qdo_untrusted $$ BEGIN INSERT INTO qdo_log VALUES (current_user = 'qdo_role'); END $$
     expect: error
-    sqlstate: "42704"
-quarantine:
-  reason: "needs CREATE ROLE (cluster-global, collides between concurrent cases) and an installed untrusted language; not runnable in an isolated single database"
-  since: "2026-10-15"
+    sqlstate: "42501"
+    comment: "the block does not run"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      GRANT USAGE ON LANGUAGE qdo_untrusted TO qdo_role
+    expect: error
+    sqlstate: "42809"
+    comment: "an untrusted language cannot be granted"
+  - sql: |
+      SELECT count(*), bool_or(by_role) AS by_role FROM qdo_log
+    expect: rows
+    order: ordered
+    comment: "nothing was inserted"
+  - sql: |
+      DO LANGUAGE qdo_untrusted $$ BEGIN INSERT INTO qdo_log VALUES (current_user = 'qdo_role'); END $$
+    expect: ok
+    comment: "a superuser may"
+  - sql: |
+      SELECT count(*), bool_or(by_role) AS by_role FROM qdo_log
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP LANGUAGE qdo_untrusted
+    expect: ok
+  - sql: |
+      DROP OWNED BY qdo_role
+    expect: ok
+  - sql: |
+      DROP ROLE qdo_role
+    expect: ok
