@@ -57,15 +57,15 @@ fn copy_import_stream_preserves_rows() {
 #[test]
 fn unsupported_dump_inventory_never_publishes_partial_file() {
     let c=Cli::new();c.init();
-    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE VIEW unsupported AS SELECT 1 AS a; CREATE VIEW also_unsupported AS SELECT 2 AS a"));
+    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int) PARTITION BY LIST (a); CREATE TABLE also_unsupported(a int) PARTITION BY LIST (a)"));
     let dump=c.dir.path().join("must-not-exist.sql");
     let output=c.run(&["dump",path(&c.db),"--output",path(&dump)]);
     code(&output,8);
     assert!(!dump.exists(),"partial dump was published");
     let stderr=String::from_utf8_lossy(&output.stderr);
 
-    assert!(stderr.contains("public.unsupported (view)"),"{stderr}");
-    assert!(stderr.contains("public.also_unsupported (view)"),"{stderr}");
+    assert!(stderr.contains("public.unsupported (partitioned table)"),"{stderr}");
+    assert!(stderr.contains("public.also_unsupported (partitioned table)"),"{stderr}");
     assert!(!stderr.contains("public.supported"),"{stderr}");
     assert!(stderr.contains("hint:"),"{stderr}");
 }
@@ -523,4 +523,16 @@ fn dump_copy_blocks_import_the_same_rows() {
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
     let report=json_ok(c.run(&["--json","exec",path(&dest),"-c","SELECT id, value, f::text FROM copied ORDER BY id"]));
     assert_eq!(report["statements"][0]["rows"],json!([[1,"a\nb\t\\.","-0"],[2,null,null]]));
+}
+
+#[test]
+fn dump_import_recreates_types_and_views_in_dependency_order() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('a','b'); CREATE DOMAIN small AS int CHECK (VALUE < 10); CREATE TYPE pair AS (x s.mood, y small); CREATE TYPE span AS RANGE (subtype = float8); CREATE TABLE t(id int PRIMARY KEY, p pair, r span); INSERT INTO t VALUES (1, '(b,3)', '[1,2)'); CREATE VIEW late AS SELECT 1 AS n; CREATE VIEW early AS SELECT id, p FROM t GROUP BY id; CREATE OR REPLACE VIEW late AS SELECT id AS n FROM early; CREATE MATERIALIZED VIEW kept AS SELECT n FROM late"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
+    let report=json_ok(c.run(&["--json","exec",path(&dest),"-c","SELECT n, p::text, r::text FROM kept, t, late AS l(m)"]));
+    assert_eq!(report["statements"][0]["rows"],json!([[1,"(b,3)","[1,2)"]]));
 }
