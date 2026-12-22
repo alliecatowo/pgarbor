@@ -38,6 +38,9 @@ pub struct IdAllocator {
     pub(crate) oids: Mutex<HashMap<(BranchId, Oid), Oid>>,
     /// Last storage id handed out ([`crate::rowmarks::StorageKey`]).
     storages: AtomicU64,
+    /// (branch, database, relid) → storage that holds the table's rows, if not the first. Apart from
+    /// `rows`: a table gets new storage whether or not its counters were read from the tree.
+    installed: Mutex<HashMap<TableKey, u64>>,
 }
 
 pub(crate) type TableKey = (BranchId, Oid, RelId);
@@ -51,7 +54,6 @@ pub(crate) struct RowCounters {
     /// Counter stored in the branch's tree ([`slot_key`]): every slot below it may be taken. Without
     /// one, no row has a slot above the largest row id.
     saved: Option<u64>,
-    storage: u64,
 }
 
 impl IdAllocator {
@@ -62,6 +64,7 @@ impl IdAllocator {
     /// Forget every counter of `branch` (after reset/delete/restore).
     pub fn forget_branch(&self, branch: &BranchId) {
         self.tables().retain(|k, _| k.0 != *branch);
+        self.installed().retain(|k, _| k.0 != *branch);
         self.oids.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
     }
 
@@ -69,8 +72,12 @@ impl IdAllocator {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn installed(&self) -> MutexGuard<'_, HashMap<TableKey, u64>> {
+        self.installed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn storage_of(&self, table: &TableKey) -> u64 {
-        self.tables().get(table).map_or(0, |c| c.storage)
+        self.installed().get(table).copied().unwrap_or(0)
     }
 
     pub(crate) fn new_storage_id(&self) -> u64 {
@@ -91,15 +98,12 @@ impl IdAllocator {
     /// The table's rows are in storage `id` now, with `slot` the next one free. Returns the id of the
     /// storage it replaces.
     pub(crate) fn install_storage(&self, table: &TableKey, id: u64, slot: u64) -> u64 {
-        match self.tables().get_mut(table) {
-            Some(c) => {
-                c.slot = slot;
-                c.saved = None;
-                std::mem::replace(&mut c.storage, id)
-            }
-            // Read from the tree on first use.
-            None => 0,
+        // Counters not read yet are read from the tree on first use.
+        if let Some(c) = self.tables().get_mut(table) {
+            c.slot = slot;
+            c.saved = None;
         }
+        self.installed().insert(*table, id).unwrap_or(0)
     }
 }
 
@@ -133,7 +137,7 @@ pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Res
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, storage: 0 })
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved })
         }
     };
     let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
@@ -286,7 +290,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, storage: 0 };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);
