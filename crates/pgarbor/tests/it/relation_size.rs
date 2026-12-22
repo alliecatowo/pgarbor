@@ -346,3 +346,24 @@ fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
         assert_eq!(text(&mut s, pages), [want], "INDEX_CLEANUP {cleanup}");
     }
 }
+
+#[test]
+fn rows_dead_before_an_index_was_built_do_not_hide_later_ones() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // Numbers from PostgreSQL 18.6: VACUUM leaves a btree the pages its build allocated.
+    for (table, ty, value, rows, bytes) in [("short", "int4", "g", 5000, 131072), ("long", "text", "repeat('x', 200) || g", 2000, 540672)] {
+        let filled = format!("INSERT INTO {table} SELECT {value} FROM generate_series(1, {rows}) g");
+        execute(&mut s, &format!("CREATE TABLE {table} (a {ty})"));
+        execute(&mut s, &filled);
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        execute(&mut s, &filled);
+        execute(&mut s, &format!("CREATE INDEX ON {table} (a)"));
+        assert_eq!(sizes(&mut s, table)[2], bytes, "{table} built");
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        execute(&mut s, &format!("VACUUM (INDEX_CLEANUP on) {table}"));
+        assert_eq!(sizes(&mut s, table)[2], bytes, "{table} vacuumed");
+        execute(&mut s, &format!("TRUNCATE {table}"));
+        assert_eq!(sizes(&mut s, table)[2], 8192, "{table} truncated");
+    }
+}
