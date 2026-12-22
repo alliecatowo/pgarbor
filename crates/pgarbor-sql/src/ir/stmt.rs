@@ -1069,6 +1069,15 @@ pub enum MaintenanceKind {
     Checkpoint,
 }
 
+/// Whether VACUUM removes the index entries of dead rows (PG `VacOptValue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexCleanup {
+    /// Unless there are few of them.
+    Auto,
+    On,
+    Off,
+}
+
 /// `VACUUM` or `ANALYZE` with its options checked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundVacuum {
@@ -1080,6 +1089,13 @@ pub struct BoundVacuum {
     pub skip_locked: bool,
     /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
     pub only_database_stats: bool,
+    /// `PROCESS_MAIN` and `PROCESS_TOAST`: clean the table itself, its TOAST table.
+    pub process_main: bool,
+    pub process_toast: bool,
+    /// `TRUNCATE`; `None` = as the table's `vacuum_truncate`, else the setting of that name, says.
+    pub truncate: Option<bool>,
+    /// `INDEX_CLEANUP`; `None` = as the table's `vacuum_index_cleanup` says, else automatic.
+    pub index_cleanup: Option<IndexCleanup>,
     /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
     pub verbose: Option<String>,
     /// Empty = every table the role may maintain.

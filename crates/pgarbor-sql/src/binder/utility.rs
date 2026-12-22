@@ -61,7 +61,7 @@ use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
 use crate::ir::{
-    BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, BoundVacuum, CoercionForm,
+    BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, BoundVacuum, CoercionForm, IndexCleanup,
     ExplainFormat, ExplainSerialize, ExplainOptions, ExprKind, LockMode, MaintenanceKind, VacuumTarget,
 };
 use crate::names::QualName;
@@ -827,7 +827,10 @@ pub fn bind_vacuum(
     let mut buffer_set = false;
     let mut freeze = false;
     let mut disable_page_skipping = false;
+    let mut process_main = true;
     let mut process_toast = true;
+    let mut truncate = None;
+    let mut index_cleanup = None;
     let mut only_database_stats = false;
     let mut skip_database_stats = false;
     let mut nworkers: i64 = 0;
@@ -851,15 +854,17 @@ pub fn bind_vacuum(
             "PROCESS_TOAST" => process_toast = def_get_boolean(opt)?,
             "SKIP_DATABASE_STATS" => skip_database_stats = def_get_boolean(opt)?,
             "ONLY_DATABASE_STATS" => only_database_stats = def_get_boolean(opt)?,
-            "PROCESS_MAIN" | "TRUNCATE" => {
-                def_get_boolean(opt)?;
-            }
+            "PROCESS_MAIN" => process_main = def_get_boolean(opt)?,
+            "TRUNCATE" => truncate = Some(def_get_boolean(opt)?),
             // INDEX_CLEANUP: no value, or AUTO in any case, is auto; any other value is a boolean (vacuum.c
             // ExecVacuum, `get_vacoptval_from_boolean`).
             "INDEX_CLEANUP" => {
-                if opt.value.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case("auto")) {
-                    def_get_boolean(opt)?;
-                }
+                let auto = opt.value.as_deref().is_none_or(|v| v.eq_ignore_ascii_case("auto"));
+                index_cleanup = Some(match auto || def_get_boolean(opt)? {
+                    _ if auto => IndexCleanup::Auto,
+                    true => IndexCleanup::On,
+                    false => IndexCleanup::Off,
+                });
             }
             // PARALLEL changes no observable result here; the worker count is still validated and kept for the
             // FULL check below.
@@ -926,6 +931,10 @@ pub fn bind_vacuum(
         full,
         skip_locked,
         only_database_stats,
+        process_main,
+        process_toast,
+        truncate,
+        index_cleanup,
         verbose: verbose.then(|| b.ctx.session.database.clone()),
         targets: bound,
     })))

@@ -1,0 +1,823 @@
+//! Space of a table that holds no visible row: dead row versions, and pages VACUUM emptied.
+//!
+//! PostgreSQL never moves a row version once it is on a page. A DELETE leaves the row where it is, an
+//! UPDATE writes a new version next to it or at the end, and the file only shrinks when VACUUM finds the
+//! last pages empty. PGArbor's rows live in a tree without such space, so what PostgreSQL's pages would
+//! still hold is recorded beside the rows, in the same transaction and the same branch.
+//!
+//! ## Keys (space 3, amendment `exec-heap-space`)
+//! `[0,0,0,3] "spc:" [relation u32 BE]` followed by
+//! * nothing: for a table its [`SpaceMap`], written by VACUUM; for an index its [`IndexSpace`];
+//! * `[row id u64 BE]`: the [`DeadRow`] of a row that was deleted or updated since the last VACUUM.
+//!
+//! Neither exists for a table that was only inserted into. New storage (TRUNCATE, VACUUM FULL, a rewriting
+//! ALTER TABLE) removes them all.
+//!
+//! ## From records to pages
+//! [`Survey`] replays the table in row id order, which is insertion order. Rows VACUUM has seen are on the
+//! page the map gives them; later ones fill the space it freed and then extend the table; the current
+//! version of an updated row stays on its page if there is room, else it is stored like a new row.
+//!
+//! Limits: a transaction that rolls back leaves no dead rows here; an UPDATE or DELETE that runs at the same
+//! time as a VACUUM of the table may be forgotten by it or counted once more; and page pruning is taken to
+//! make room for the next update of the same row, where PostgreSQL needs the page to be nearly full first.
+use std::collections::VecDeque;
+use std::ops::Bound;
+
+use pgarbor_catalog::model::stats::index_pages;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
+use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
+use pgarbor_types::physical::{
+    btree_pages, max_align, stored_row, typical_width, HeapLayout, LINE_POINTER, PAGE_HEADER, PAGE_SIZE,
+};
+use pgarbor_types::{Datum, TypeId};
+
+use crate::context::ExecContext;
+use crate::runtime::Executor;
+use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::txn::kv_scan_vec;
+
+const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
+/// Bytes of a page for tuples and their line pointers.
+const CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
+/// Records read at a time.
+const BATCH: usize = 256;
+/// `REL_TRUNCATE_MINIMUM` and `REL_TRUNCATE_FRACTION`: the empty pages worth returning.
+const TRUNCATE_MINIMUM: u32 = 1000;
+const TRUNCATE_FRACTION: u32 = 16;
+
+fn relation_key(relation: Oid) -> Vec<u8> {
+    let mut key = PREFIX.to_vec();
+    key.extend_from_slice(&relation.to_be_bytes());
+    key
+}
+
+fn dead_key(table: Oid, rowid: u64) -> Vec<u8> {
+    let mut key = relation_key(table);
+    key.extend_from_slice(&rowid.to_be_bytes());
+    key
+}
+
+/// Every record of `relation`: the bounds of a scan.
+pub(crate) fn record_range(relation: Oid) -> (Vec<u8>, Bound<Vec<u8>>) {
+    let next = relation.checked_add(1).map_or_else(|| Bound::Excluded(b"\0\0\0\x03spc;".to_vec()), |r| Bound::Excluded(relation_key(r)));
+    (relation_key(relation), next)
+}
+
+// ---- records ---------------------------------------------------------------------------------------
+
+fn put_number(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v & 0x7f) as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn encode(numbers: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut out = Vec::new();
+    numbers.into_iter().for_each(|n| put_number(&mut out, n));
+    out
+}
+
+struct Numbers<'a>(&'a [u8]);
+
+impl Numbers<'_> {
+    fn next(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = self.0.split_first().ok_or_else(invalid_record)?;
+            self.0 = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(invalid_record())
+    }
+
+    fn next_u32(&mut self) -> Result<u32> {
+        u32::try_from(self.next()?).map_err(|_| invalid_record())
+    }
+
+    fn end(self) -> Result<()> {
+        if self.0.is_empty() { Ok(()) } else { Err(invalid_record()) }
+    }
+}
+
+fn invalid_record() -> PgError {
+    PgError::corruption("invalid heap space record")
+}
+
+/// What one row id leaves behind on the pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DeadRow {
+    /// The transaction that made the latest dead version.
+    xid: u64,
+    /// Dead versions that still have their storage, and its bytes with alignment.
+    versions: u64,
+    bytes: u64,
+    /// Bytes of older versions that page pruning gave back to the page.
+    hole: u64,
+    /// Line pointers whose tuple is gone but which an index may still reference (`LP_DEAD`).
+    stubs: u64,
+    /// Index entries of dead versions, in each index of the table.
+    entries: u64,
+    /// TOAST chunks of dead versions.
+    chunks: u64,
+}
+
+impl DeadRow {
+    fn encode(&self) -> Vec<u8> {
+        encode([self.xid, self.versions, self.bytes, self.hole, self.stubs, self.entries, self.chunks])
+    }
+
+    fn decode(value: &[u8]) -> Result<DeadRow> {
+        let mut n = Numbers(value);
+        let row = DeadRow {
+            xid: n.next()?,
+            versions: n.next()?,
+            bytes: n.next()?,
+            hole: n.next()?,
+            stubs: n.next()?,
+            entries: n.next()?,
+            chunks: n.next()?,
+        };
+        n.end()?;
+        Ok(row)
+    }
+
+    fn is_empty(&self) -> bool {
+        DeadRow { xid: 0, ..*self } == DeadRow::default()
+    }
+}
+
+/// The TOAST table of a heap, in pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ToastSpace {
+    heap: u32,
+    /// Pages up to the last one with a live chunk.
+    used: u32,
+    index: u32,
+}
+
+/// Where VACUUM left the rows of a table.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SpaceMap {
+    pages: u32,
+    /// Rows with a lower id are on those pages.
+    horizon: u64,
+    /// `(row id, page)`: a row is on the page of the last pair that is not after it.
+    runs: Vec<(u64, u32)>,
+    toast: ToastSpace,
+}
+
+impl SpaceMap {
+    fn encode(&self) -> Vec<u8> {
+        let t = &self.toast;
+        let head = [u64::from(self.pages), self.horizon, t.heap.into(), t.used.into(), t.index.into(), self.runs.len() as u64];
+        let mut before = 0;
+        let runs = self.runs.iter().flat_map(|&(rowid, page)| {
+            let step = rowid.wrapping_sub(before);
+            before = rowid;
+            [step, u64::from(page)]
+        });
+        encode(head.into_iter().chain(runs))
+    }
+
+    fn decode(value: &[u8]) -> Result<SpaceMap> {
+        let mut n = Numbers(value);
+        let (pages, horizon) = (n.next_u32()?, n.next()?);
+        let toast = ToastSpace { heap: n.next_u32()?, used: n.next_u32()?, index: n.next_u32()? };
+        let count = n.next()?;
+        let mut runs = Vec::new();
+        let mut rowid = 0u64;
+        for _ in 0..count {
+            rowid = rowid.checked_add(n.next()?).ok_or_else(invalid_record)?;
+            let page = n.next_u32()?;
+            if page >= pages {
+                return Err(invalid_record());
+            }
+            runs.push((rowid, page));
+        }
+        n.end()?;
+        Ok(SpaceMap { pages, horizon, runs, toast })
+    }
+}
+
+/// An index that has more pages than its entries need.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct IndexSpace {
+    pages: u32,
+    /// Dead entries of the table when the index was built, which it never had.
+    missing: u64,
+}
+
+impl IndexSpace {
+    fn read(cx: &ExecContext, index: Oid) -> Result<IndexSpace> {
+        let Some(value) = cx.txn.get(&relation_key(index))? else { return Ok(IndexSpace::default()) };
+        let mut n = Numbers(&value);
+        let space = IndexSpace { pages: n.next_u32()?, missing: n.next()? };
+        n.end()?;
+        Ok(space)
+    }
+
+    fn write(self, cx: &mut ExecContext, index: Oid) -> Result<()> {
+        put_or_delete(cx, &relation_key(index), (self != IndexSpace::default()).then(|| encode([self.pages.into(), self.missing])))
+    }
+}
+
+/// Store a record that only VACUUM and DDL write; `None` removes it.
+fn put_or_delete(cx: &mut ExecContext, key: &[u8], value: Option<Vec<u8>>) -> Result<()> {
+    match value {
+        Some(v) => cx.txn.put(key, &v),
+        None if cx.txn.get(key)?.is_some() => cx.txn.delete(key).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+// ---- changes ---------------------------------------------------------------------------------------
+
+/// The row was deleted; `old` is its last stored image.
+pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
+    add_version(ex, td, rowid, old, has_entries(td), 0, true)
+}
+
+/// Whether an index of the table has an entry for each row version.
+fn has_entries(td: &TableDesc) -> bool {
+    td.indexes.iter().any(|i| i.method != IndexMethod::Brin)
+}
+
+/// The row was updated in place of `old`, whose version stays on its page.
+pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum], new: &[Datum]) -> Result<()> {
+    // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
+    let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
+    let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
+    let types = column_types(td);
+    let (size, _) = stored_row(&ex.se().env, &types, new)?;
+    add_version(ex, td, rowid, old, entry, size, changed.contains(&true))
+}
+
+/// Whether the index uses one of these columns: as key, in INCLUDE, in an expression or its predicate.
+fn index_changed(idx: &IndexDesc, changed: &[bool]) -> bool {
+    let column = |i: i64| usize::try_from(i).ok().and_then(|i| changed.get(i)).copied().unwrap_or(false);
+    let expression = |e: &BoundExpr| e.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::InputRef(i) if column(i64::from(*i))));
+    idx.predicate.as_ref().is_some_and(expression)
+        || idx.keys.iter().chain(&idx.include).any(|k| match (&k.expr, k.column) {
+            (Some(e), _) => expression(e),
+            (None, Some(attnum)) => column(i64::from(attnum) - 1),
+            (None, None) => false,
+        })
+}
+
+fn column_types(td: &TableDesc) -> Vec<TypeId> {
+    td.cols.iter().map(|c| c.ty).collect()
+}
+
+/// `new_size`: bytes of the version that replaces `old` (0 = none). `new_values`: its TOAST values differ.
+fn add_version(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    old: &[Datum],
+    entry: bool,
+    new_size: usize,
+    new_values: bool,
+) -> Result<()> {
+    let (size, chunks) = stored_row(&ex.se().env, &column_types(td), old)?;
+    let key = dead_key(td.oid, rowid);
+    let xid = ex.txn().txn_id();
+    let mut dead = match ex.txn().get(&key)? {
+        Some(value) => DeadRow::decode(&value)?,
+        None => DeadRow::default(),
+    };
+    if dead.xid != xid {
+        // Page pruning takes back the storage of versions an earlier transaction left, where the new
+        // version may fit, and keeps a line pointer for each one an index references.
+        dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(new_size) as u64);
+        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+    }
+    dead.xid = xid;
+    dead.versions += 1;
+    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
+    dead.entries += u64::from(entry);
+    if new_values {
+        dead.chunks = dead.chunks.saturating_add(chunks);
+    }
+    // The row is locked, so nobody else writes this key but a VACUUM, which must not wait for us.
+    ex.txn().put_fresh(&key, &dead.encode())
+}
+
+// ---- reading ---------------------------------------------------------------------------------------
+
+/// The dead rows of a table in row id order.
+struct DeadRows {
+    last: Vec<u8>,
+    end: Bound<Vec<u8>>,
+    buf: VecDeque<(u64, DeadRow)>,
+    exhausted: bool,
+}
+
+impl DeadRows {
+    fn new(table: Oid) -> DeadRows {
+        let (start, end) = record_range(table);
+        // The key of the map, which comes first, is not a row's.
+        DeadRows { last: start, end, buf: VecDeque::new(), exhausted: false }
+    }
+
+    fn peek(&mut self, cx: &ExecContext) -> Result<Option<(u64, DeadRow)>> {
+        if self.buf.is_empty() && !self.exhausted {
+            let batch = kv_scan_vec(&*cx.txn, Bound::Excluded(&self.last), self.end.as_ref().map(Vec::as_slice), BATCH)?;
+            self.exhausted = batch.len() < BATCH;
+            for (key, value) in batch {
+                let rowid = key.get(PREFIX.len() + 4..).and_then(|k| <[u8; 8]>::try_from(k).ok()).ok_or_else(invalid_record)?;
+                self.buf.push_back((u64::from_be_bytes(rowid), DeadRow::decode(&value)?));
+                self.last = key;
+            }
+        }
+        Ok(self.buf.front().copied())
+    }
+
+    fn next(&mut self, cx: &ExecContext) -> Result<Option<(u64, DeadRow)>> {
+        self.peek(cx)?;
+        Ok(self.buf.pop_front())
+    }
+}
+
+/// Assigns pages to tuples.
+struct Pages {
+    /// Free space an INSERT leaves on each page (`fillfactor`).
+    reserve: usize,
+    used: Vec<usize>,
+    /// First page that may have room for a new tuple.
+    cursor: usize,
+}
+
+impl Pages {
+    fn page(index: usize) -> u32 {
+        u32::try_from(index).unwrap_or(u32::MAX)
+    }
+
+    /// Store on `page` if it has room for it (an UPDATE may use the reserve).
+    fn try_on(&mut self, page: u32, need: usize) -> bool {
+        match self.used.get_mut(page as usize) {
+            Some(used) if *used + need <= CAPACITY => {
+                *used += need;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Store on the first page with room, else on a new one, which takes any tuple.
+    fn insert(&mut self, need: usize) -> u32 {
+        while let Some(used) = self.used.get_mut(self.cursor) {
+            if *used == 0 || *used + need + self.reserve <= CAPACITY {
+                *used += need;
+                return Pages::page(self.cursor);
+            }
+            self.cursor += 1;
+        }
+        self.used.push(need);
+        Pages::page(self.used.len() - 1)
+    }
+}
+
+/// A tuple version written by an UPDATE: it is placed when the pages of the older rows are known.
+struct Later {
+    rowid: u64,
+    home: u32,
+    need: usize,
+    /// The page it would have in new storage, if it is the current version.
+    live: Option<u32>,
+    /// No index entry was made for it yet: a heap-only update, if it stays on the page.
+    heap_only: bool,
+}
+
+/// `(row id, page)` pairs without those that repeat the page before them.
+fn push_run(runs: &mut Vec<(u64, u32)>, rowid: u64, page: u32) {
+    if runs.last().is_none_or(|r| r.1 != page) {
+        runs.push((rowid, page));
+    }
+}
+
+/// Replays the rows and dead rows of one table (module docs). Give it every row in row id order.
+pub(crate) struct Survey {
+    /// The table has indexes with an entry for each row.
+    indexed: bool,
+    map: Option<SpaceMap>,
+    run: usize,
+    dead: DeadRows,
+    pages: Pages,
+    later: Vec<Later>,
+    /// Pages with a dead tuple or line pointer an index references.
+    referenced: Vec<bool>,
+    /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
+    runs: Vec<(u64, u32)>,
+    after_gap: bool,
+    last_live: Option<u32>,
+    /// The live rows alone, one after the other, and whether each is on the same page there.
+    compact: HeapLayout,
+    is_compact: bool,
+    last_rowid: u64,
+    found: Found,
+}
+
+/// Counts of a [`Survey`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Found {
+    records: u64,
+    dead_rows: u64,
+    dead_entries: u64,
+    live_chunks: u64,
+    chunks: u64,
+    /// Chunks up to and including the last live one.
+    live_chunks_end: u64,
+}
+
+impl Survey {
+    pub(crate) fn open(cx: &ExecContext, td: &TableDesc) -> Result<Survey> {
+        let table = td.oid;
+        let map = match cx.txn.get(&relation_key(table))? {
+            Some(value) => Some(SpaceMap::decode(&value)?),
+            None => None,
+        };
+        let fillfactor = cx.se.env.snapshot().relation(table).map_or(100, |r| fillfactor(&r.options));
+        let pages = map.as_ref().map_or(0, |m| m.pages as usize);
+        Ok(Survey {
+            indexed: has_entries(td),
+            map,
+            run: 0,
+            dead: DeadRows::new(table),
+            pages: Pages {
+                reserve: PAGE_SIZE * (100 - fillfactor.min(100) as usize) / 100,
+                used: vec![0; pages],
+                cursor: 0,
+            },
+            later: Vec::new(),
+            referenced: Vec::new(),
+            runs: Vec::new(),
+            after_gap: false,
+            last_live: None,
+            compact: HeapLayout::new(fillfactor),
+            is_compact: true,
+            last_rowid: 0,
+            found: Found::default(),
+        })
+    }
+
+    /// The next row, with its tuple size and TOAST chunks.
+    pub(crate) fn row(&mut self, cx: &ExecContext, rowid: u64, size: usize, chunks: u64) -> Result<()> {
+        while self.dead.peek(cx)?.is_some_and(|(id, _)| id < rowid) {
+            if let Some((id, dead)) = self.dead.next(cx)? {
+                self.place_dead(id, &dead);
+            }
+        }
+        let dead = match self.dead.peek(cx)? {
+            Some((id, dead)) if id == rowid => {
+                self.dead.next(cx)?;
+                Some(dead)
+            }
+            _ => None,
+        };
+        let need = max_align(size) + LINE_POINTER;
+        let block = self.compact.place(size).0;
+        let heap_only = self.indexed && dead.is_some_and(|d| d.entries == 0);
+        match dead.map(|d| self.place_dead(rowid, &d)) {
+            Some(Some(home)) => {
+                self.later.push(Later { rowid, home, need, live: Some(block), heap_only });
+                self.after_gap = true;
+            }
+            _ => {
+                let page = self.place_home(rowid, need);
+                self.is_compact &= page == block;
+                self.last_live = self.last_live.max(Some(page));
+                if std::mem::take(&mut self.after_gap) {
+                    self.runs.push((rowid, page));
+                } else {
+                    push_run(&mut self.runs, rowid, page);
+                }
+            }
+        }
+        self.last_rowid = self.last_rowid.max(rowid);
+        if chunks > 0 {
+            self.found.live_chunks += chunks;
+            self.found.chunks += chunks;
+            self.found.live_chunks_end = self.found.chunks;
+        }
+        Ok(())
+    }
+
+    /// The page the first version of `rowid` was stored on.
+    fn place_home(&mut self, rowid: u64, need: usize) -> u32 {
+        if let Some(map) = self.map.as_ref().filter(|m| rowid < m.horizon) {
+            while map.runs.get(self.run + 1).is_some_and(|r| r.0 <= rowid) {
+                self.run += 1;
+            }
+            if let Some(&(_, page)) = map.runs.get(self.run).filter(|r| r.0 <= rowid) {
+                if self.pages.try_on(page, need) {
+                    return page;
+                }
+            }
+        }
+        self.pages.insert(need)
+    }
+
+    /// Place what a row left behind. Returns its page, or `None` when it left nothing on a page.
+    fn place_dead(&mut self, rowid: u64, dead: &DeadRow) -> Option<u32> {
+        self.found.records += 1;
+        self.found.dead_rows += dead.versions + dead.stubs;
+        self.found.dead_entries += dead.entries;
+        self.found.chunks += dead.chunks;
+        self.last_rowid = self.last_rowid.max(rowid);
+        if dead.versions + dead.stubs + dead.hole == 0 {
+            return None;
+        }
+        let bytes = if dead.versions > 0 { dead.bytes / dead.versions } else { dead.hole };
+        let version = usize::try_from(bytes).unwrap_or(CAPACITY).clamp(1, CAPACITY - LINE_POINTER);
+        let stubs = usize::try_from(dead.stubs).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER).min(CAPACITY);
+        let first = if dead.versions > 0 { version + LINE_POINTER } else { 0 };
+        let home = self.place_home(rowid, (stubs + first).min(CAPACITY));
+        let older = dead.versions.saturating_sub(1).saturating_add(dead.hole.div_ceil(version as u64));
+        for _ in 0..older {
+            self.later.push(Later { rowid, home, need: version + LINE_POINTER, live: None, heap_only: false });
+        }
+        if dead.entries > 0 {
+            self.reference(home);
+        }
+        Some(home)
+    }
+
+    fn reference(&mut self, page: u32) {
+        let page = page as usize;
+        if self.referenced.len() <= page {
+            self.referenced.resize(page + 1, false);
+        }
+        self.referenced[page] = true;
+    }
+
+    pub(crate) fn finish(mut self, cx: &ExecContext) -> Result<HeapSpace> {
+        while let Some((rowid, dead)) = self.dead.next(cx)? {
+            self.place_dead(rowid, &dead);
+        }
+        for l in std::mem::take(&mut self.later) {
+            let page = if self.pages.try_on(l.home, l.need) { l.home } else { self.pages.insert(l.need) };
+            if let Some(block) = l.live {
+                self.is_compact &= page == block;
+                self.last_live = self.last_live.max(Some(page));
+                self.runs.push((l.rowid, page));
+                if l.heap_only && page != l.home {
+                    // On another page the version needs index entries of its own.
+                    self.found.dead_entries += 1;
+                    self.reference(l.home);
+                }
+            }
+        }
+        self.runs.sort_unstable();
+        let mut runs = Vec::new();
+        self.runs.iter().for_each(|&(rowid, page)| push_run(&mut runs, rowid, page));
+        let found = self.found;
+        let old = self.map.as_ref().map(|m| m.toast).unwrap_or_default();
+        let toast_heap = |chunks: u64| u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
+        let live_end = toast_heap(found.live_chunks_end);
+        Ok(HeapSpace {
+            pages: Pages::page(self.pages.used.len()),
+            last_live: self.last_live,
+            runs,
+            referenced: self.referenced,
+            compact: self.is_compact.then(|| self.compact.pages()),
+            compact_pages: self.compact.pages(),
+            horizon: self.last_rowid.saturating_add(1),
+            toast: ToastSpace {
+                heap: old.heap.max(toast_heap(found.chunks)),
+                used: if found.live_chunks == 0 { 0 } else { old.used.max(live_end) },
+                index: old.index.max(btree_pages(found.chunks, 8)),
+            },
+            compact_toast: ToastSpace {
+                heap: toast_heap(found.live_chunks),
+                used: toast_heap(found.live_chunks),
+                index: btree_pages(found.live_chunks, 8),
+            },
+            found,
+            map: self.map,
+        })
+    }
+}
+
+/// The pages of a table.
+pub(crate) struct HeapSpace {
+    /// Pages of the main fork.
+    pub pages: u32,
+    /// Pages the rows would need in new storage.
+    pub compact_pages: u32,
+    /// `Some` when every row is where new storage would have it.
+    compact: Option<u32>,
+    last_live: Option<u32>,
+    runs: Vec<(u64, u32)>,
+    referenced: Vec<bool>,
+    horizon: u64,
+    toast: ToastSpace,
+    compact_toast: ToastSpace,
+    found: Found,
+    map: Option<SpaceMap>,
+}
+
+impl HeapSpace {
+    /// Pages of the TOAST table and its index.
+    pub(crate) fn toast_pages(&self) -> u32 {
+        self.toast.heap.saturating_add(self.toast.index)
+    }
+
+    /// Dead row versions still on the pages.
+    pub(crate) fn dead_rows(&self) -> u64 {
+        self.found.dead_rows
+    }
+
+    /// Pages of index `idx`, which has `entries` entries of `key_size` bytes for the live rows.
+    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize) -> Result<u32> {
+        let space = IndexSpace::read(cx, idx.oid)?;
+        // Whether a dead row was in a partial index is not recorded.
+        let dead = match (&idx.predicate, idx.method) {
+            (Some(_), _) | (_, IndexMethod::Brin) => 0,
+            _ => self.found.dead_entries.saturating_sub(space.missing),
+        };
+        let key_size = if entries == 0 && dead > 0 {
+            idx.keys.iter().chain(&idx.include).map(|k| typical_width(&cx.se.env, k.ty)).sum()
+        } else {
+            key_size
+        };
+        let pages = index_pages(idx.method, entries.saturating_add(dead), key_size);
+        Ok(space.pages.max(u32::try_from(pages).unwrap_or(0)))
+    }
+}
+
+/// What a VACUUM is to do with one table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cleanup {
+    /// Clean the table itself, its TOAST table.
+    pub main: bool,
+    pub toast: bool,
+    /// Return empty pages at the end of either.
+    pub truncate: bool,
+    pub truncate_toast: bool,
+    pub indexes: IndexCleanup,
+}
+
+/// `BYPASS_THRESHOLD_PAGES`: with dead line pointers on fewer pages than this share, their removal waits.
+const BYPASS_FRACTION: f64 = 0.02;
+
+/// `should_attempt_truncation`.
+fn worth_truncating(pages: u32, used: u32) -> bool {
+    let free = pages.saturating_sub(used);
+    free > 0 && (free >= TRUNCATE_MINIMUM || free >= pages / TRUNCATE_FRACTION)
+}
+
+/// The outcome of a VACUUM, not yet written.
+pub(crate) struct Vacuumed {
+    table: Oid,
+    /// Pages of the main fork afterwards, and those without anything dead.
+    pub pages: u32,
+    pub all_visible: u32,
+    /// Dead line pointers left.
+    pub dead_rows: u64,
+    main: bool,
+    toast: bool,
+    /// Dead line pointers and index entries stay.
+    keep_entries: bool,
+    records: bool,
+    map: Option<SpaceMap>,
+}
+
+impl HeapSpace {
+    /// Decide what VACUUM removes. Truncation needs an exclusive lock and is left out when another session
+    /// uses the table.
+    pub(crate) fn vacuum(&self, cx: &mut ExecContext, table: Oid, what: &Cleanup) -> Result<Vacuumed> {
+        let referenced = self.referenced.iter().filter(|r| **r).count();
+        let keep_entries = referenced > 0
+            && match what.indexes {
+                IndexCleanup::On => false,
+                IndexCleanup::Off => true,
+                IndexCleanup::Auto => (referenced as f64) < f64::from(self.pages) * BYPASS_FRACTION,
+            };
+        let mut pages = self.pages;
+        if what.main && what.truncate {
+            let kept = if keep_entries { self.referenced.iter().rposition(|r| *r).map(Pages::page) } else { None };
+            let used = self.last_live.max(kept).map_or(0, |p| p.saturating_add(1));
+            if worth_truncating(pages, used) && cx.txn.lock_relation(table, LockMode::AccessExclusive, WaitPolicy::SkipLocked)? {
+                pages = used;
+            }
+        }
+        let old = self.map.clone().unwrap_or_default();
+        let toast = if what.toast {
+            let heap = if what.truncate_toast && worth_truncating(self.toast.heap, self.toast.used) {
+                self.toast.used
+            } else {
+                self.toast.heap
+            };
+            let after = ToastSpace { heap, ..self.toast };
+            // The default stands for what the live chunks need.
+            if after == self.compact_toast { ToastSpace::default() } else { after }
+        } else {
+            old.toast
+        };
+        let map = if !what.main {
+            SpaceMap { toast, ..old }
+        } else if self.compact == Some(pages) && !keep_entries {
+            SpaceMap { toast, ..SpaceMap::default() }
+        } else {
+            SpaceMap { pages, horizon: self.horizon, runs: self.runs.clone(), toast }
+        };
+        let dead_pages = if keep_entries { referenced } else { 0 };
+        Ok(Vacuumed {
+            table,
+            pages,
+            all_visible: pages.saturating_sub(Pages::page(dead_pages)),
+            dead_rows: if keep_entries { self.found.dead_entries } else { 0 },
+            main: what.main,
+            toast: what.toast,
+            keep_entries,
+            records: self.found.records > 0,
+            map: (map != SpaceMap::default()).then_some(map),
+        })
+    }
+}
+
+impl Vacuumed {
+    /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.
+    pub(crate) fn apply(self, cx: &mut ExecContext, indexes: &[(Oid, u32, u32)]) -> Result<()> {
+        if self.records {
+            self.remove_dead(cx)?;
+        }
+        put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
+        if self.main {
+            for &(index, pages, needed) in indexes {
+                let missing = if self.keep_entries { IndexSpace::read(cx, index)?.missing } else { 0 };
+                IndexSpace { pages: if pages > needed { pages } else { 0 }, missing }.write(cx, index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_dead(&self, cx: &mut ExecContext) -> Result<()> {
+        let mut dead = DeadRows::new(self.table);
+        let mut ticks = 0u32;
+        while let Some((rowid, row)) = dead.next(cx)? {
+            ticks = ticks.wrapping_add(1);
+            if ticks % 1024 == 0 {
+                cx.txn.check_interrupts()?;
+            }
+            let chunks = if self.toast { 0 } else { row.chunks };
+            let left = match (self.main, self.keep_entries) {
+                (false, _) => DeadRow { chunks, ..row },
+                (true, true) => {
+                    DeadRow { xid: row.xid, stubs: row.entries, entries: row.entries, chunks, ..DeadRow::default() }
+                }
+                (true, false) => DeadRow { xid: row.xid, chunks, ..DeadRow::default() },
+            };
+            let key = dead_key(self.table, rowid);
+            if left.is_empty() {
+                cx.txn.delete(&key)?;
+            } else if left != row {
+                cx.txn.put(&key, &left.encode())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `relation` (a table or an index) is getting new storage. `latest`: also forget what other transactions
+/// committed since the statement's snapshot.
+pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Result<()> {
+    let (start, end) = record_range(relation);
+    let mut lower = Bound::Included(start);
+    loop {
+        cx.txn.check_interrupts()?;
+        let (from, to) = (lower.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+        let batch = if latest { cx.txn.latest_scan_vec(from, to, BATCH)? } else { kv_scan_vec(&*cx.txn, from, to, BATCH)? };
+        for (key, _) in &batch {
+            cx.txn.delete(key)?;
+        }
+        match batch.into_iter().last() {
+            Some((key, _)) => lower = Bound::Excluded(key),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// `index` was just built from the live rows of `table`: it has no entries of rows that are dead now.
+pub(crate) fn index_built(cx: &mut ExecContext, table: Oid, index: Oid) -> Result<()> {
+    let mut dead = DeadRows::new(table);
+    let mut missing = 0u64;
+    while let Some((_, row)) = dead.next(cx)? {
+        // An update that needed no entry when it ran counts too: `Survey` may place it on another page.
+        missing = missing.saturating_add(row.entries.max(u64::from(row.versions > 0)));
+    }
+    IndexSpace { pages: 0, missing }.write(cx, index)
+}
+
+fn fillfactor(options: &[String]) -> u32 {
+    options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
+}

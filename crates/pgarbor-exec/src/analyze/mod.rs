@@ -12,13 +12,14 @@ use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_sql::ir::{BoundExpr, BoundVacuum, VacuumTarget};
-use pgarbor_types::physical::{tuple_size, value_size, HeapLayout};
+use pgarbor_sql::ir::{BoundExpr, BoundVacuum, IndexCleanup, VacuumTarget};
+use pgarbor_types::physical::{stored_row, value_size};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
+use crate::heap_space::{Cleanup, HeapSpace, Survey, Vacuumed};
 use crate::index_method::brin;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
@@ -130,6 +131,9 @@ struct Rows {
     rows: Vec<Vec<Datum>>,
     total: usize,
     pages: u32,
+    dead_rows: u64,
+    /// Where they are, for one heap.
+    space: Option<HeapSpace>,
 }
 
 /// Every `total / want`-th row, in physical order.
@@ -149,31 +153,32 @@ fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn read_rows(ex: &mut Executor, td: &TableDesc, rows: &mut Vec<Vec<Datum>>) -> Result<u32> {
+fn read_rows(ex: &mut Executor, td: &TableDesc, rows: &mut Vec<Vec<Datum>>) -> Result<HeapSpace> {
     let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let mut layout = HeapLayout::new(100);
+    let mut survey = Survey::open(ex.cx, td)?;
     let mut cursor = HeapCursor::new(td.oid);
     let mut ticks = 0u32;
-    while let Some((_, row)) = cursor.next(ex, td, None)? {
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        let size = tuple_size(&ex.se().env, &types, &row)?;
-        layout.place(size);
+        let (size, chunks) = stored_row(&ex.se().env, &types, &row)?;
+        survey.row(ex.cx, rowid, size, chunks)?;
         rows.push(row);
     }
-    Ok(layout.pages())
+    survey.finish(ex.cx)
 }
 
 /// The rows of `td` alone.
 fn own_rows(ex: &mut Executor, td: &TableDesc) -> Result<Rows> {
     let mut rows = Vec::new();
-    let pages = read_rows(ex, td, &mut rows)?;
-    Ok(Rows { total: rows.len(), rows, pages })
+    let space = read_rows(ex, td, &mut rows)?;
+    Ok(Rows { total: rows.len(), rows, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
 }
 
 /// The rows of `td` and all its descendants, columns matched by name.
 fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc) -> Result<Rows> {
     let mut rows = Vec::new();
     let mut pages = 0;
+    let mut dead_rows = 0;
     for oid in snap.inheritance_tree(td.oid) {
         if snap.relation(oid).is_none_or(|r| !matches!(r.kind, RelKind::Table)) {
             continue;
@@ -185,12 +190,14 @@ fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc) -> Resul
             .map(|c| child.cols.iter().position(|k| !c.dropped && !k.dropped && k.name == c.name))
             .collect();
         let mut own = Vec::new();
-        pages += read_rows(ex, &child, &mut own)?;
+        let space = read_rows(ex, &child, &mut own)?;
+        pages += space.pages;
+        dead_rows += space.dead_rows();
         rows.extend(own.into_iter().map(|row| -> Vec<Datum> {
             map.iter().map(|i| i.and_then(|i| row.get(i).cloned()).unwrap_or(Datum::Null)).collect()
         }));
     }
-    Ok(Rows { total: rows.len(), rows, pages })
+    Ok(Rows { total: rows.len(), rows, pages, dead_rows, space: None })
 }
 
 /// Which columns are analyzed, with their specifications.
@@ -325,9 +332,19 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
         .collect()
 }
 
-/// `pg_class` estimates and expression statistics of every index of `td`.
-fn index_stats(cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target: Option<usize>) -> Result<Vec<IndexStats>> {
+/// An index, its pages, and those the entries of the live rows need.
+type IndexSize = (Oid, u32, u32);
+
+/// `pg_class` estimates and expression statistics of every index of `td`, and its size.
+fn index_stats(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    own: &Rows,
+    target: Option<usize>,
+) -> Result<(Vec<IndexStats>, Vec<IndexSize>)> {
+    let rows = own.rows.as_slice();
     let mut out = Vec::new();
+    let mut sizes = Vec::new();
     for idx in &td.indexes {
         let mut kept = Vec::new();
         match &idx.predicate {
@@ -365,14 +382,20 @@ fn index_stats(cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target
             key_size += widths / kept.len().max(1);
         }
         let entries = kept.len();
+        let needed = index_pages(idx.method, entries as u64, key_size);
+        let pages = match &own.space {
+            Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
+            None => u32::try_from(needed).unwrap_or(0),
+        };
+        sizes.push((idx.oid, pages, u32::try_from(needed).unwrap_or(0)));
         out.push(IndexStats {
             index: idx.oid,
-            pages: index_pages(idx.method, entries as u64, key_size),
+            pages: i32::try_from(pages).unwrap_or(i32::MAX),
             tuples: entries as f32,
             columns,
         });
     }
-    Ok(out)
+    Ok((out, sizes))
 }
 
 fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
@@ -411,31 +434,45 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
     // PG `do_analyze_rel` / `vacuum_rel`: index expressions, predicates and statistics expressions run as
     // the table's owner in a security-restricted operation, never with the rights of the caller.
     let stats = crate::ctas::with_restricted_search_path(cx, rel.owner, true, |cx| {
-        if v.vacuum && !partitioned {
+        if v.vacuum && v.process_main && !partitioned {
             summarize_brin(cx, oid)?;
         }
         collect(cx, v, work, &snap, partitioned)
     })?;
+    let Collected { stats, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
-    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats))?;
+    if v.analyze || v.process_main {
+        crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats))?;
+    }
+    // After the catalog: taking its lock may restart the statement, which must not have written yet.
+    match space {
+        SpaceChange::None => {}
+        SpaceChange::Vacuumed(outcome, indexes) => outcome.apply(cx, &indexes)?,
+        SpaceChange::Rewritten(indexes) => {
+            for relation in std::iter::once(oid).chain(indexes) {
+                crate::heap_space::forget(cx, relation, false)?;
+            }
+        }
+    }
     if let Some(database) = &v.verbose {
         if v.analyze && !partitioned {
             let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or_default();
-            analyze_report(cx, database, schema, &rel.name, f64::from(rows), pages, started);
+            analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
         }
     }
     Ok(())
 }
 
 /// The INFO lines that end PG `ANALYZE VERBOSE` of one table (analyze.c `acquire_sample_rows` and
-/// `do_analyze_rel`). Every page is read, core keeps no dead rows, and there are no shared buffers or
-/// WAL records to count.
+/// `do_analyze_rel`). Every page is read, and there are no shared buffers or WAL records to count.
+#[allow(clippy::too_many_arguments)]
 fn analyze_report(
     cx: &mut ExecContext,
     database: &str,
     schema: &str,
     name: &str,
     rows: f64,
+    dead_rows: u64,
     pages: i32,
     started: std::time::Instant,
 ) {
@@ -444,7 +481,7 @@ fn analyze_report(
     info(
         cx,
         format!(
-            "\"{name}\": scanned {pages} of {pages} pages, containing {rows:.0} live rows and 0 dead rows; \
+            "\"{name}\": scanned {pages} of {pages} pages, containing {rows:.0} live rows and {dead_rows} dead rows; \
              {sampled:.0} rows in sample, {rows:.0} estimated total rows"
         ),
     );
@@ -461,6 +498,41 @@ fn analyze_report(
     );
 }
 
+/// What VACUUM changes in the space of a table, to be written after the statistics.
+enum SpaceChange {
+    None,
+    Vacuumed(Vacuumed, Vec<IndexSize>),
+    /// New storage for the table and these indexes.
+    Rewritten(Vec<Oid>),
+}
+
+struct Collected {
+    stats: RelationStats,
+    dead_rows: u64,
+    space: SpaceChange,
+}
+
+/// What the options of the command, those of the table and the settings make VACUUM do (PG `vacuum_rel`).
+fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
+    let options = cx.se.env.snapshot().relation(table).map(|r| r.options.clone()).unwrap_or_default();
+    let option = |name: &str| options.iter().find_map(|o| o.strip_prefix(name)?.strip_prefix('='));
+    let flag = pgarbor_catalog::index_am::parse_bool_option;
+    let setting = cx.se.guc.get("vacuum_truncate").and_then(|t| flag(&t)).unwrap_or(true);
+    let truncate = |name: &str| v.truncate.or_else(|| option(name).and_then(flag)).unwrap_or(setting);
+    Cleanup {
+        main: v.process_main,
+        toast: v.process_toast,
+        truncate: truncate("vacuum_truncate"),
+        // VACUUM FULL without PROCESS_MAIN rewrites the TOAST table alone.
+        truncate_toast: v.full || truncate("toast.vacuum_truncate"),
+        indexes: v.index_cleanup.unwrap_or_else(|| match option("vacuum_index_cleanup").and_then(flag) {
+            Some(true) => IndexCleanup::On,
+            Some(false) => IndexCleanup::Off,
+            None => IndexCleanup::Auto,
+        }),
+    }
+}
+
 /// Read the rows of one relation and compute what is recorded for it.
 fn collect(
     cx: &mut ExecContext,
@@ -468,7 +540,7 @@ fn collect(
     work: &Work,
     snap: &CatalogSnapshot,
     partitioned: bool,
-) -> Result<RelationStats> {
+) -> Result<Collected> {
     let oid = work.relation;
     let td = tabledesc::build_table_desc(&cx.se, oid)?;
     let (own, tree) = {
@@ -481,16 +553,35 @@ fn collect(
 
     let mut stats = snap.relation_stats(oid).map_or_else(|| RelationStats::new(oid), |s| (**s).clone());
     let specs = if v.analyze { column_specs(cx, &td, &work.columns, false)? } else { Vec::new() };
-    if let Some(own) = own {
-        stats.tuples = own.total as f32;
-        stats.pages = i32::try_from(own.pages).unwrap_or(i32::MAX);
-        if v.vacuum {
-            // The new heap of VACUUM FULL has no visibility map yet.
-            stats.all_visible = if v.full { 0 } else { stats.pages };
-        }
+    let mut dead_rows = 0;
+    let mut change = SpaceChange::None;
+    if let Some(mut own) = own {
         // Expression statistics are collected only when the whole table is analyzed.
         let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
-        let mut indexes = index_stats(cx, &td, &own.rows, expression_target)?;
+        let (mut indexes, index_sizes) = index_stats(cx, &td, &own, expression_target)?;
+        dead_rows = own.dead_rows;
+        if let Some(space) = own.space.take().filter(|_| v.vacuum) {
+            if v.full && v.process_main {
+                own.pages = space.compact_pages;
+                dead_rows = 0;
+                // The new heap has no visibility map yet.
+                stats.all_visible = 0;
+                for (index, size) in indexes.iter_mut().zip(&index_sizes) {
+                    index.pages = i32::try_from(size.2).unwrap_or(i32::MAX);
+                }
+                change = SpaceChange::Rewritten(index_sizes.iter().map(|s| s.0).collect());
+            } else {
+                let outcome = space.vacuum(cx, oid, &cleanup(cx, v, oid))?;
+                if v.process_main {
+                    own.pages = outcome.pages;
+                    dead_rows = outcome.dead_rows;
+                    stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
+                }
+                change = SpaceChange::Vacuumed(outcome, index_sizes);
+            }
+        }
+        stats.tuples = own.total as f32;
+        stats.pages = i32::try_from(own.pages).unwrap_or(i32::MAX);
         if v.vacuum && v.full && !v.analyze {
             sizes::as_rebuilt(&td, own.pages, &mut indexes);
         }
@@ -519,11 +610,10 @@ fn collect(
         columns.into_iter().for_each(|c| stats.put_column(c));
         built.into_iter().for_each(|e| stats.put_extended(e));
     }
-    Ok(stats)
+    Ok(Collected { stats, dead_rows, space: change })
 }
 
-/// VACUUM has no dead rows to remove (core reclaims old versions); what is left is
-/// `brinvacuumcleanup`, summarizing the ranges of BRIN indexes that need it.
+/// `brinvacuumcleanup`: summarizing the ranges of BRIN indexes that need it.
 fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
     let brin_index = |i: &&pgarbor_catalog::model::Index| i.method == IndexMethod::Brin && i.valid;
     if !cx.se.env.snapshot().indexes_of(table).iter().any(|i| brin_index(&i)) {

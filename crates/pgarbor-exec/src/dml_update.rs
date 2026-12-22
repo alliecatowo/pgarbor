@@ -247,6 +247,7 @@ pub(crate) fn store_update(
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     rowstore::write_row(ex, td, rowid, &new_row)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
+    crate::heap_space::updated(ex, td, rowid, old_row, &new_row)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     Ok(new_row)
 }
