@@ -702,7 +702,7 @@ fn bind_comment_constraint_inner(
 
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
-fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
+pub(super) fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
     if id.quote_style.is_none() {
         match id.value.to_ascii_lowercase().as_str() {
             "current_user" | "current_role" => return Ok(b.env.current_user()),
