@@ -597,6 +597,9 @@ impl Rewriter<'_> {
         if list.is_empty() {
             return Err(self.near(c, name));
         }
+        if matches!(body.last().map(|t| &t.token), Some(Token::Comma)) {
+            return Err(self.near(&Cursor { toks: c.toks, at: end }, name));
+        }
         Ok(Jsonb::Array(list))
     }
 
