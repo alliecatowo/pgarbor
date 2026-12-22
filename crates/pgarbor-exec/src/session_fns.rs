@@ -94,6 +94,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
     EXEC_OWNED.contains(&proc.name)
         || pgarbor_types::func::TRIGGER_PROCS.contains(&proc.name)
         || crate::large_object::handles(proc.name)
+        || crate::xml_map::handles(proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
 }
@@ -101,6 +102,9 @@ pub fn handles(proc: &BuiltinProc) -> bool {
 /// Evaluate an exec-owned scalar function (module docs).
 pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[TypeId]) -> Result<Datum> {
     let _ = arg_types;
+    if crate::xml_map::handles(proc.name) {
+        return crate::xml_map::call(ex, proc, args);
+    }
     if pgarbor_types::func::TRIGGER_PROCS.contains(&proc.name) {
         // Reached only outside a trigger: the trigger manager runs these (exec::triggers). PG's
         // tsvector triggers report through elog, so both variants name `tsvector_update_trigger`.
