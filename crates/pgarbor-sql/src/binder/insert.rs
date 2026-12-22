@@ -331,7 +331,10 @@ fn bind_values_source(
     explicit: bool,
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>)> {
-    let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(cols.len());
+    let row_len = match vals.rows.first() {
+        Some(row) => values::row_width(b, &row.content)?,
+        None => cols.len(),
+    };
     let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
     let attnums = insert_target::distinct_attnums(used);
     let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(used.len());

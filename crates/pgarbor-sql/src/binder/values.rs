@@ -17,12 +17,13 @@
 //!   `insert_targets`.
 use pgarbor_common::Result;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{Expr, Values};
+use sqlparser::ast::{Expr, SelectItemQualifiedWildcardKind, Values};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr;
 use super::expr_misc;
+use super::target;
 use crate::diag;
 use crate::ir::{BoundExpr, BoundValues, ExprKind, OutputColumn};
 
@@ -93,6 +94,25 @@ fn is_default_keyword(e: &Expr) -> bool {
     matches!(e, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
 }
 
+/// The columns `t.*` stands for in a VALUES row (PG `transformExpressionList` expands it in place);
+/// `None` for any other cell.
+fn star_cells(b: &mut Binder, e: &Expr) -> Result<Option<Vec<BoundArg>>> {
+    let Expr::QualifiedWildcard(name, _) = e else { return Ok(None) };
+    let pos = b.qual(name)?.pos;
+    let kind = SelectItemQualifiedWildcardKind::ObjectName(name.clone());
+    let columns = target::bind_qualified_star(b, &kind, ExprCtx::values(), pos)?;
+    Ok(Some(columns.into_iter().map(|(_, expr)| BoundArg::new(expr, pos)).collect()))
+}
+
+/// How many values a VALUES row has once its `t.*` cells are expanded.
+pub(super) fn row_width(b: &mut Binder, cells: &[Expr]) -> Result<usize> {
+    let mut width = 0;
+    for e in cells {
+        width += star_cells(b, e)?.map_or(1, |columns| columns.len());
+    }
+    Ok(width)
+}
+
 /// Bind one cell where `DEFAULT` is not allowed (standalone VALUES): PG `transformExpressionList`
 /// with `allow_default = false` raises 42601 at the keyword (`parse_expr.c`, `T_SetToDefault`).
 fn bind_plain_cell(b: &mut Binder, e: &Expr) -> Result<BoundArg> {
@@ -110,7 +130,10 @@ fn bind_standalone(b: &mut Binder, values: &Values) -> Result<BoundValues> {
     for row in &values.rows {
         let mut cells: Vec<BoundArg> = Vec::with_capacity(row.content.len());
         for e in &row.content {
-            cells.push(bind_plain_cell(b, e)?);
+            match star_cells(b, e)? {
+                Some(columns) => cells.extend(columns),
+                None => cells.push(bind_plain_cell(b, e)?),
+            }
         }
         // PG `exprLocation(sublist)`: the location of the first member of the offending row
         // (`nodeFuncs.c`, `T_List`).
@@ -168,10 +191,12 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
-        for (i, e) in row.content.iter().enumerate() {
-            if is_default_keyword(e) {
+        for e in &row.content {
+            if let Some(columns) = star_cells(b, e)? {
+                cells.extend(columns.into_iter().map(Cell::Value));
+            } else if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
-            } else if let (Expr::Tuple(elems), Some(target)) = (e, targets.get(i)) {
+            } else if let (Expr::Tuple(elems), Some(target)) = (e, targets.get(cells.len())) {
                 // A ROW literal for a composite column keeps its unknown fields unknown so each one
                 // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
                 if is_composite_type(b, target.ty) {

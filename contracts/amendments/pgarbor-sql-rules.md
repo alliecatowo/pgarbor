@@ -25,4 +25,4 @@ UPDATE and DELETE of a view with a matching INSTEAD OF trigger, named directly o
 auto-updatable views, keep the view as `target`; the target's range-table entry becomes the view's query
 (`RangeKind::Subquery`). The planner projects a NULL rowid for it and records the columns read in
 `ModifyTarget::table.select_cols`. MERGE into such a view, and a view that also has rules for the
-statement, are still 0A000 (`SQL-04`, `SQL-25`).
+statement, are still 0A000 (`SQL-04`, `SQL-28`).
