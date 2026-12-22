@@ -329,8 +329,18 @@ fn registry_is_jsonb_array(env: &dyn TypeEnv, oid: u32) -> bool {
 pub(super) fn finish_ctor(b: &mut Binder, ctor: JsonCtorExpr, returning: TypeId) -> Result<BoundExpr> {
     let natural = TypeId::of(if returning.oid == oids::JSONB { oids::JSONB } else { oids::JSON });
     let node = BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), natural);
-    if returning == natural {
+    cast_ctor_result(b, node, returning)
+}
+
+/// Convert a constructor's `json` (or `jsonb`) result to its `RETURNING` type.
+fn cast_ctor_result(b: &mut Binder, node: BoundExpr, returning: TypeId) -> Result<BoundExpr> {
+    if returning == node.ty {
         return Ok(node);
+    }
+    if returning.oid == oids::BYTEA {
+        // `absent_on_null` tells deparse that the encoding is the constructor's own `RETURNING`.
+        let ctor = JsonCtorExpr { kind: JsonCtorKind::Encode, args: vec![node], absent_on_null: true, unique_keys: false };
+        return Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), returning));
     }
     let arg = BoundArg::new(node, None);
     coerce::coerce_strict(b, &arg, returning, CastContext::Explicit, CoercionForm::Explicit)

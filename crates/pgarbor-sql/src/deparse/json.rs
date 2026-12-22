@@ -126,6 +126,11 @@ pub(super) fn is_json(ctx: &DeparseCtx, e: &IsJsonExpr, out: &mut String) -> Res
 }
 
 pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &mut String) -> Result<()> {
+    if e.kind == JsonCtorKind::Encode && e.absent_on_null {
+        if let Some(ExprKind::JsonCtor(inner)) = e.args.first().map(|a| &a.kind) {
+            return constructor(ctx, inner, ty, out);
+        }
+    }
     let (head, tail) = match e.kind {
         JsonCtorKind::Object => ("JSON_OBJECT(", ""),
         JsonCtorKind::Array | JsonCtorKind::ArrayQuery => ("JSON_ARRAY(", ""),
