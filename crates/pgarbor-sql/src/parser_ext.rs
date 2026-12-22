@@ -1088,7 +1088,8 @@ fn parse_alter_opfamily(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             };
             let number = iconst(cx)?;
             cx.expect_token(&Token::LParen)?;
-            let types = cx.comma_list(|c| c.data_type().map(Some))?;
+            // `type_list`: `NONE` is a column-name keyword, never a type name.
+            let types = cx.comma_list(|c| if at_word(c, "NONE") { Err(c.fail_here()) } else { c.data_type().map(Some) })?;
             cx.expect_token(&Token::RParen)?;
             Ok(OpFamilyDropItem { is_operator, number, types, pos })
         })?;
