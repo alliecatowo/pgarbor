@@ -376,7 +376,7 @@ fn bind_predicate(b: &mut Binder, rel: &Relation, e: &Expr) -> Result<StoredExpr
     Ok(stored_expr)
 }
 
-/// for the btree options `fillfactor` (10..=100) and `deduplicate_items` (boolean).
+/// `WITH (name = value, ...)` -> `name=value` strings. The access method (`index_am`) checks names and values.
 fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(with.len());
     for e in with {
@@ -390,35 +390,7 @@ fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
             Expr::Identifier(id) => (id, "true".to_string()),
             _ => return Err(diag::syntax("syntax error", pos)),
         };
-        let name = b.ident(id);
-        match name.as_str() {
-            "fillfactor" => {
-                let v = match value.trim().parse::<i64>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let msg = format!("invalid value for integer option \"fillfactor\": {value}");
-                        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-                    }
-                };
-                if !(10..=100).contains(&v) {
-                    let msg = format!("value {value} out of bounds for option \"fillfactor\"");
-                    let err = PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
-                        .with_detail("Valid values are between \"10\" and \"100\".");
-                    return Err(err);
-                }
-            }
-            "deduplicate_items" => {
-                if parse_bool_option(&value).is_none() {
-                    let msg = format!("invalid value for boolean option \"deduplicate_items\": {value}");
-                    return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-                }
-            }
-            _ => {
-                let msg = format!("unrecognized parameter \"{name}\"");
-                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-            }
-        }
-        out.push(format!("{name}={value}"));
+        out.push(format!("{}={value}", b.ident(id)));
     }
     Ok(out)
 }
@@ -435,30 +407,6 @@ fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
         Expr::Identifier(id) => Ok(b.ident(id)),
         _ => Err(diag::syntax("syntax error", pos)),
     }
-}
-
-/// PG `parse_bool`: `true false yes no on off 1 0` and unique prefixes thereof, case-insensitive.
-fn parse_bool_option(v: &str) -> Option<bool> {
-    let lower = v.to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    const WORDS: [(&str, bool); 8] = [
-        ("true", true),
-        ("false", false),
-        ("yes", true),
-        ("no", false),
-        ("on", true),
-        ("off", false),
-        ("1", true),
-        ("0", false),
-    ];
-    for (word, val) in WORDS.iter() {
-        if word.starts_with(lower.as_str()) {
-            return Some(*val);
-        }
-    }
-    None
 }
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
