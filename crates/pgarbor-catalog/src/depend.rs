@@ -362,6 +362,18 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         }
     }
 
+    // PG `CreatePolicy`: a policy goes with its table; what its expressions name (the table's own
+    // columns included) blocks DROP, or takes the policy along under CASCADE.
+    for policy in &r.policies {
+        let addr = ObjectAddress::new(ObjClass::Policy, policy.oid);
+        push(out, addr, me, DepType::Auto);
+        for e in [&policy.using, &policy.with_check].into_iter().flatten() {
+            for d in e.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid && d.sub_id == 0)) {
+                push(out, addr, *d, DepType::Normal);
+            }
+        }
+    }
+
     // Inheritance (amendment pgarbor-catalog-09): a child depends on each parent, AUTO for a
     // partition (dropped silently with its parent), NORMAL for regular inheritance.
     let partition_parent = r.partition_of.as_ref().map(|(p, _)| *p);

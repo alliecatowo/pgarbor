@@ -23,3 +23,15 @@ fn function_body_is_checked_under_its_own_search_path() {
     json_ok(c.sql("main", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = s AS 'SELECT a FROM t'"));
     assert_eq!(c.rows("main", "SELECT f()"), json!([[7]]));
 }
+
+#[test]
+fn drop_schema_cascade_takes_policies_that_use_its_tables() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE SCHEMA s; CREATE TABLE s.allowed(a int); CREATE TABLE t(a int); \
+         CREATE POLICY p ON t USING (a IN (SELECT a FROM s.allowed)); DROP SCHEMA s CASCADE",
+    ));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_policy"), json!([[0]]));
+}
