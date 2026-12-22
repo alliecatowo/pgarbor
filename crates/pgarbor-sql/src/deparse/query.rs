@@ -1678,6 +1678,12 @@ impl DepCollector<'_> {
             self.out.push(addr);
         }
     }
+
+    fn add_type(&mut self, oid: Oid) {
+        if oid >= FIRST_NORMAL_OBJECT_ID {
+            self.add(ObjAddr::new(ObjClass::Type, oid));
+        }
+    }
 }
 
 /// Names of the relations / columns / functions / types a query depends on, as catalog dependency
@@ -1969,8 +1975,12 @@ fn collect_expr<'q>(
         if failure.is_some() {
             return false;
         }
-        if node.ty.oid >= FIRST_NORMAL_OBJECT_ID {
-            d.add(ObjAddr::new(ObjClass::Type, node.ty.oid));
+        d.add_type(node.ty.oid);
+        // XMLTABLE's columns are not expressions of their own.
+        if let ExprKind::Xml(x) = &node.kind {
+            if let XmlOp::Table { columns, .. } = &x.op {
+                columns.iter().for_each(|c| d.add_type(c.ty.oid));
+            }
         }
         match &node.kind {
             ExprKind::Column(c) => {

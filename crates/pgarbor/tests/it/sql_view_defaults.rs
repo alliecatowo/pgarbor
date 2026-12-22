@@ -41,3 +41,13 @@ fn view_default_applies_to_insert_and_update() {
     execute(&mut s, "INSERT INTO v VALUES (3, NULL)");
     assert_eq!(values(&mut s), [Datum::Int4(30), Datum::Int4(30), Datum::Null]);
 }
+
+#[test]
+fn a_view_depends_on_the_types_of_its_xmltable_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN name_text AS text");
+    execute(&mut s, "CREATE VIEW x AS SELECT 1 AS one FROM XMLTABLE('/a' PASSING '<a/>' COLUMNS x name_text) r");
+    let error = s.simple_query("DROP DOMAIN name_text").expect_err("the view uses it");
+    assert_eq!(error.sqlstate.code(), "2BP01");
+}
