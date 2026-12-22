@@ -98,12 +98,12 @@ fn explain_scan_uses_filter_selectivity_and_fixed_type_widths() {
     let (_db, mut s) = session();
     s.simple_query("CREATE TABLE pair(a int, b int)").expect("setup");
     for (query, expected) in [
-        ("SELECT * FROM pair", "rows=1000 width=8"),
-        ("SELECT * FROM pair WHERE a = 7", "rows=5 width=8"),
-        ("SELECT * FROM pair WHERE a = 1 AND b = 0", "rows=1 width=8"),
-        ("SELECT a FROM pair WHERE b = 2", "rows=5 width=4"),
-        ("SELECT a::bigint, b::smallint FROM pair", "rows=1000 width=10"),
-        ("SELECT a::text FROM pair", "rows=1000 width=8"),
+        ("SELECT * FROM pair", "cost=0.00..32.60 rows=2260 width=8"),
+        ("SELECT * FROM pair WHERE a = 7", "cost=0.00..38.25 rows=11 width=8"),
+        ("SELECT * FROM pair WHERE a = 1 AND b = 0", "cost=0.00..43.90 rows=1 width=8"),
+        ("SELECT a FROM pair WHERE b = 2", "rows=11 width=4"),
+        ("SELECT a::bigint, b::smallint FROM pair", "rows=2260 width=10"),
+        ("SELECT a::text FROM pair", "rows=2260 width=32"),
     ] {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS ON) {query}"));
         let Datum::Text(line) = &plan[0][0] else { panic!("expected text plan") };

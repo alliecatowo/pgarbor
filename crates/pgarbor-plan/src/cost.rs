@@ -383,6 +383,11 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
     }
 }
 
+/// Cost of evaluating a target list over `rows` input rows (`cost_qual_eval` of the targets).
+pub(crate) fn projection_cost(exprs: &[BoundExpr], rows: f64) -> f64 {
+    rows * exprs.iter().map(crate::scan_cost::operators).sum::<f64>() * CPU_OPERATOR_COST
+}
+
 /// Cost estimate of common node shapes: returns `Estimate` with startup/total cost filled from the
 /// child estimates. `shape` names the node: "seqscan", "indexscan", "filter", "project", "sort",
 /// "hashagg", "groupagg", "hashjoin", "mergejoin", "nestloop", "limit", "append", "unique", "setop",
@@ -406,7 +411,8 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
             (s, s + rows * (CPU_INDEX_TUPLE_COST + CPU_TUPLE_COST + RANDOM_PAGE_COST))
         }
         "filter" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
-        "project" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
+        // Passing columns through is free; [`projection_cost`] adds what the target list evaluates.
+        "project" => (c0.startup_cost, c0.total_cost),
         "sort" => {
             // Blocking: all input is consumed before the first row; cost 2 * cpu_operator * n * log2(n).
             let n = rows.max(1.0);

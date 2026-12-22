@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn int8_constant_on_int4_key_is_cast_to_key_type() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
+        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let int8 = BoundExpr::constant(Datum::Int8(5), TypeId::INT8);
         let scan = table_scan(tbl, vec![op("=", col(2, TypeId::INT4), int8)]);

@@ -53,7 +53,7 @@ pub(crate) struct IndexSearch {
 }
 
 /// Operator evaluations per row (`cost_qual_eval`).
-fn operators(e: &BoundExpr) -> f64 {
+pub(crate) fn operators(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Op(o) => 1.0 + o.args.iter().map(operators).sum::<f64>(),
         ExprKind::FuncCall(f) => 1.0 + f.args.iter().map(operators).sum::<f64>(),

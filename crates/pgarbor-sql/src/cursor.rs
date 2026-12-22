@@ -189,10 +189,12 @@ impl Header<'_> {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
             Some(PgError::syntax("SELECT ... INTO is not allowed here", self.into_target_position(start)))
         } else {
-            lock.map(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
+            lock.and_then(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
         };
         self.indices.clear();
-        Ok(StagedSimple::Declare { name, query, hold, scroll: scroll.unwrap_or(true), unsupported })
+        // A cursor that locks its rows can only move forward.
+        let scroll = scroll.unwrap_or(lock.is_none());
+        Ok(StagedSimple::Declare { name, query, hold, scroll, unsupported })
     }
 
     /// Position of the first `INTO` target name at or after `start` (skipping `TEMP`, `UNLOGGED` and
@@ -301,22 +303,23 @@ fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
     }
 }
 
-fn lock_error(lock: &str, hold: bool, scroll: bool, insensitive: bool) -> PgError {
+/// Why `DECLARE ... FOR UPDATE/SHARE` is refused; `None` for a forward-only, transaction-bound cursor.
+fn lock_error(lock: &str, hold: bool, scroll: bool, insensitive: bool) -> Option<PgError> {
     use pgarbor_common::SqlState;
     if insensitive {
-        return PgError::new(SqlState(*b"42P11"),
+        return Some(PgError::new(SqlState(*b"42P11"),
             format!("DECLARE INSENSITIVE CURSOR ... FOR {lock} is not valid"))
-            .with_detail("Insensitive cursors must be READ ONLY.");
+            .with_detail("Insensitive cursors must be READ ONLY."));
     }
     let (clause, kind) = if hold {
         ("CURSOR WITH HOLD", "Holdable")
     } else if scroll {
         ("SCROLL CURSOR", "Scrollable")
     } else {
-        return PgError::unimplemented("SQL-01", "locking cursor query");
+        return None;
     };
-    PgError::new(SqlState(*b"0A000"), format!("DECLARE {clause} ... FOR {lock} is not supported"))
-        .with_detail(format!("{kind} cursors must be READ ONLY."))
+    Some(PgError::new(SqlState(*b"0A000"), format!("DECLARE {clause} ... FOR {lock} is not supported"))
+        .with_detail(format!("{kind} cursors must be READ ONLY.")))
 }
 
 #[cfg(test)]
