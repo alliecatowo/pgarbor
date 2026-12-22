@@ -83,3 +83,28 @@ fn operators_bind_tighter_than_the_not_before_exists() {
         assert_eq!(texts(&mut s, query), expected, "{query}");
     }
 }
+
+#[test]
+fn a_parenthesized_list_in_group_by_is_several_keys() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    for (query, expected) in [
+        ("SELECT a, count(*) FROM t GROUP BY (a, id) ORDER BY 1, 2", "(1,1) (2,1) (2,1) (,1)"),
+        ("SELECT a, b, count(*) FROM t GROUP BY ((1), (2, v)) ORDER BY 1, 2", "(1,x,1) (2,y,1) (2,z,1) (,x,1)"),
+        (
+            "SELECT a, id, grouping(a, id, b), count(*) FROM t WHERE id < 3 GROUP BY (a, id), ROLLUP (b) ORDER BY 1, 3",
+            "(1,1,0,1) (1,1,1,1) (2,2,0,1) (2,2,1,1)",
+        ),
+        (
+            "SELECT a, b, grouping(a, id, b), count(*) FROM t WHERE id < 3 GROUP BY GROUPING SETS ((a, (id, b)), ((a, b)), ()) \
+             ORDER BY 3, 1",
+            "(1,x,0,1) (2,y,0,1) (1,x,2,1) (2,y,2,1) (,,7,2)",
+        ),
+        ("SELECT a + 1, count(*) FROM t GROUP BY ROLLUP ((a) + 1) ORDER BY 1, 2", "(2,1) (3,2) (,1) (,4)"),
+    ] {
+        assert_eq!(texts(&mut s, query), expected, "{query}");
+    }
+    let error = s.simple_query("SELECT a, count(*) FROM t GROUP BY ROW(a, id)").expect_err("one key");
+    assert_eq!(error.sqlstate.code(), "42803");
+}

@@ -13,6 +13,7 @@
 //! * a bare identifier that matches an OUTPUT column name AND is not an input column name -> that
 //!   target entry (PG SQL92 rule: input column wins over output alias in GROUP BY, the opposite of
 //!   ORDER BY); ambiguous output names -> 42702 `GROUP BY "x" is ambiguous` (`output_name_ambiguous`);
+//! * a parenthesized list `(a, b)` -> its elements, each one of these forms;
 //! * any expression: bound with `ExprCtx::group_by()` (no aggs/windows/SRFs), matched by structural
 //!   equality against existing target entries (reuse index) else appended as a junk target entry.
 //! `GroupBy::exprs` are target-list indexes in first-appearance order, de-duplicated. A volatile
@@ -228,9 +229,31 @@ fn grouping_item(
             let units = unit_members(b, tl, exprs, units)?;
             cube_alternatives(&units)
         }
-        Expr::Tuple(members) if members.is_empty() => Ok(vec![Vec::new()]),
-        other => Ok(vec![vec![group_member(b, tl, exprs, other)?]]),
+        // `()` is the empty set, a parenthesized list several expressions.
+        other => Ok(vec![group_members(b, tl, exprs, std::slice::from_ref(other))?]),
     }
+}
+
+/// The grouping expressions of `list`, each once. A parenthesized list stands for its elements, to any
+/// depth (PG `flatten_grouping_sets` on an implicit `RowExpr`); only `ROW(a, b)` is one row value.
+fn group_members(b: &mut Binder, tl: &mut Vec<TargetEntry>, exprs: &mut Vec<usize>, list: &[Expr]) -> Result<Vec<usize>> {
+    let mut members: Vec<usize> = Vec::new();
+    for e in list {
+        let mut inner = e;
+        while let Expr::Nested(e) = inner {
+            inner = e;
+        }
+        let found = match inner {
+            Expr::Tuple(elements) => group_members(b, tl, exprs, elements)?,
+            _ => vec![group_member(b, tl, exprs, inner)?],
+        };
+        for k in found {
+            if !members.contains(&k) {
+                members.push(k);
+            }
+        }
+    }
+    Ok(members)
 }
 
 /// One element of a GROUPING SETS list: a nested construct contributes its own alternatives, anything
@@ -246,30 +269,12 @@ fn grouping_set_alternatives(
             return grouping_item(b, tl, exprs, single);
         }
     }
-    let mut members: Vec<usize> = Vec::new();
-    for e in set {
-        let k = group_member(b, tl, exprs, e)?;
-        if !members.contains(&k) {
-            members.push(k);
-        }
-    }
-    Ok(vec![members])
+    Ok(vec![group_members(b, tl, exprs, set)?])
 }
 
 /// The units of a ROLLUP / CUBE: each unit is one expression or a parenthesized list, as positions.
 fn unit_members(b: &mut Binder, tl: &mut Vec<TargetEntry>, exprs: &mut Vec<usize>, units: &[Vec<Expr>]) -> Result<Vec<Vec<usize>>> {
-    let mut out: Vec<Vec<usize>> = Vec::with_capacity(units.len());
-    for unit in units {
-        let mut members: Vec<usize> = Vec::new();
-        for e in unit {
-            let k = group_member(b, tl, exprs, e)?;
-            if !members.contains(&k) {
-                members.push(k);
-            }
-        }
-        out.push(members);
-    }
-    Ok(out)
+    units.iter().map(|unit| group_members(b, tl, exprs, unit)).collect()
 }
 
 /// Resolve one grouping expression to its position in `GroupBy::exprs` (module docs: ordinal, output

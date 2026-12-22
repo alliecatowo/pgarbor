@@ -480,7 +480,7 @@ fn stage_tokens(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
-        let toks = flatten_nested_grouping_sets(toks);
+        let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
         let toks = public_before_grantees(toks);
@@ -2095,8 +2095,7 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
 fn not_before_exists(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: usize| bare_word(&toks[i].token);
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let mut opens = Vec::new();
-    let mut closes = Vec::new();
+    let mut groups = Vec::new();
     for (at, w) in significant.windows(3).enumerate() {
         let exists = word(w[1]).as_deref() == Some("EXISTS") && matches!(toks[w[2]].token, Token::LParen);
         if !exists || word(w[0]).as_deref() != Some("NOT") {
@@ -2118,25 +2117,48 @@ fn not_before_exists(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             Some(_) => true,
         };
         if operator {
-            opens.push(w[1]);
-            closes.push(close);
+            groups.push((w[1], close));
         }
     }
-    if opens.is_empty() {
+    in_parens(toks, &groups)
+}
+
+/// `toks` with a pair of parentheses around the tokens from the first to the second index of each group.
+fn in_parens(toks: Vec<TokenWithSpan>, groups: &[(usize, usize)]) -> Vec<TokenWithSpan> {
+    if groups.is_empty() {
         return toks;
     }
-    let mut out = Vec::with_capacity(toks.len() + 2 * opens.len());
+    let mut out = Vec::with_capacity(toks.len() + 2 * groups.len());
     for (i, t) in toks.into_iter().enumerate() {
         let span = t.span;
-        if opens.contains(&i) {
-            out.push(TokenWithSpan::new(Token::LParen, span));
-        }
+        out.extend(groups.iter().filter(|g| g.0 == i).map(|_| synth(Token::LParen, span)));
         out.push(t);
-        if closes.contains(&i) {
-            out.push(TokenWithSpan::new(Token::RParen, span));
-        }
+        out.extend(groups.iter().filter(|g| g.1 == i).map(|_| synth(Token::RParen, span)));
     }
     out
+}
+
+/// An element of `CUBE`, `ROLLUP` or `GROUPING SETS` that begins with a parenthesis but goes on after it,
+/// `ROLLUP ((a) + 1)`, goes in parentheses: sqlparser reads the first ones as the whole element.
+fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut groups = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("CUBE" | "ROLLUP" | "SETS")) {
+            continue;
+        }
+        let Some(open) = next_significant(&toks, i + 1).filter(|&k| matches!(toks[k].token, Token::LParen)) else { continue };
+        let Some(close) = closing_paren(&toks, open) else { continue };
+        for (from, to) in gs_split_commas(&toks, open + 1, close) {
+            let Some(first) = next_significant(&toks, from).filter(|&k| k < to) else { continue };
+            let last = (first..to).rfind(|&k| !matches!(toks[k].token, Token::Whitespace(_)));
+            if let (Token::LParen, Some(last)) = (&toks[first].token, last) {
+                if closing_paren(&toks, first).is_some_and(|end| end != last) {
+                    groups.push((first, last));
+                }
+            }
+        }
+    }
+    in_parens(toks, &groups)
 }
 
 /// `(VALUES ...)` written where an expression is expected is a subquery (gram.y `select_with_parens`),
