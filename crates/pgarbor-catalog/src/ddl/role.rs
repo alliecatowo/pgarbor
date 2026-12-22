@@ -848,7 +848,7 @@ impl<'a> CatalogTxn<'a> {
         database: Option<&str>,
         guc: Option<&str>,
         value: Option<&str>,
-        may_reset: impl Fn(&str) -> bool,
+        check_reset: impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
         let cur = self.current_user();
         if role != 0 {
@@ -886,11 +886,24 @@ impl<'a> CatalogTxn<'a> {
                 0
             }
         };
+        // PG validates the name in a RESET only when the targeted pg_db_role_setting row exists
+        // (`AlterSetting`).
+        if let (Some(guc), None) = (guc, value) {
+            let stored = match (role, db) {
+                (0, 0) => self.role_setting(role, db).is_some(),
+                (0, db) => self.snapshot()?.database(db).is_some_and(|d| !d.config.is_empty()),
+                (role, 0) => self.data.roles.get(&role).is_some_and(|r| !r.config.is_empty()),
+                (role, db) => self.role_setting(role, db).is_some(),
+            };
+            if stored {
+                check_reset(guc)?;
+            }
+        }
         let superuser = is_super(&self.data, self.current_user());
         // `value` as a parameter: `superuser_config` records only what the setter had the right to set.
         let apply = |config: &mut Vec<String>, value: Option<&str>| {
             let Some(guc) = guc else {
-                return config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc)));
+                return config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| check_reset(guc).is_ok()));
             };
             let matches = |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
             match value {
@@ -924,11 +937,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             });
         }
-        let existing = self.data.ext.values().find_map(|o| match o {
-            ExtObject::RoleSetting(s) if s.role == role && s.database == db => Some(s.clone()),
-            _ => None,
-        });
-        let mut setting = match existing {
+        let mut setting = match self.role_setting(role, db) {
             Some(s) => s,
             None if value.is_none() => return Ok(()),
             None => RoleSetting { oid: self.new_oid()?, role, database: db, config: Vec::new(), superuser_config: Vec::new() },
@@ -940,6 +949,14 @@ impl<'a> CatalogTxn<'a> {
         } else {
             self.put_ext(ExtObject::RoleSetting(setting))
         }
+    }
+
+    /// The stored settings of a (`role`, `database`) pair that neither object holds itself.
+    fn role_setting(&self, role: Oid, database: Oid) -> Option<RoleSetting> {
+        self.data.ext.values().find_map(|o| match o {
+            ExtObject::RoleSetting(s) if s.role == role && s.database == database => Some(s.clone()),
+            _ => None,
+        })
     }
 
     /// Check statement-level DROP ROLE authorization before any name lookup.
