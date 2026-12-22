@@ -172,6 +172,8 @@ impl RawStatement {
 
 #[path = "cursor.rs"]
 pub mod cursor;
+#[path = "parser_copy.rs"]
+mod copy_stmt;
 
 /// Parse a query string into statements (module docs). Zero statements = empty query.
 ///
@@ -222,7 +224,18 @@ fn parse_ranges(
         .collect()
 }
 
-pub(crate) fn stage_statement(
+/// Stage the statement in `tokens[start..end]`. PostgreSQL's parser sees the `;` that ends a statement, so
+/// a statement that stops too early is a syntax error at that `;`.
+pub(crate) fn stage_statement(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Result<Staged> {
+    stage_tokens(src, tokens, start, end).map_err(|e| match next_significant(tokens, end) {
+        Some(i) if matches!(tokens[i].token, Token::SemiColon) && diag::is_syntax_error_eof(&e) => {
+            syntax_error::token_problem(&tokens[i], src)
+        }
+        _ => e,
+    })
+}
+
+fn stage_tokens(
     src: &SourceMap,
     tokens: &[TokenWithSpan],
     start: usize,
@@ -237,6 +250,22 @@ pub(crate) fn stage_statement(
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
+    if let Some(copy) = copy_stmt::parse(src, tokens, start, end)? {
+        return Ok(Staged {
+            parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
+            identity_groups: Vec::new(),
+            fk_set_groups: Vec::new(),
+            view_trailer: None,
+            overriding: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
+            text: src.slice(byte_start, byte_end).to_string(),
+            byte_start,
+            byte_end,
+            pos,
+            first_text: src.slice(byte_start, first_end).to_string(),
+        });
+    }
 
     // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
     // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
@@ -249,7 +278,9 @@ pub(crate) fn stage_statement(
     };
     toks.push(TokenWithSpan::new(Token::EOF, eof_span));
     let toks = pg_lexical_tokens(toks);
-    let toks = unicode_escaped_identifiers(toks, src)?;
+    let toks = unicode_escapes(toks, src)?;
+    lexical_problem(&toks, src)?;
+    let toks = deallocate_prepare_name(toks);
     let toks = merge_operator_names(toks, src)?;
     let toks = spell_operator_runs(toks, src)?;
     let toks = prefix_qualified_operators(toks, src);
@@ -281,17 +312,21 @@ pub(crate) fn stage_statement(
         table_layout = layout;
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
+        let toks = if is_query_statement(&toks) {
+            crate::expr_syntax::check(&toks, src)?;
+            crate::locking::rewrite(toks, src)?
+        } else {
+            toks
+        };
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
-        let toks = deallocate_prepare_name(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
-        let toks = copy_on_option_values(toks);
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
@@ -333,6 +368,17 @@ pub(crate) fn stage_statement(
         pos,
         first_text: src.slice(byte_start, first_end).to_string(),
     })
+}
+
+/// Is this a query or DML statement (possibly under `EXPLAIN` or `PREPARE`), where `=` between operands
+/// always is an operator or a `SET` assignment?
+fn is_query_statement(toks: &[TokenWithSpan]) -> bool {
+    let first = toks.iter().find(|t| !matches!(t.token, Token::Whitespace(_) | Token::LParen));
+    let head = first.and_then(|t| bare_word(&t.token));
+    matches!(
+        head.as_deref(),
+        Some("SELECT" | "VALUES" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "EXPLAIN" | "PREPARE")
+    )
 }
 
 /// `CREATE SCHEMA ... schema_element ...`: the header (up to token `at`) and every element are staged
@@ -796,30 +842,6 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         i += 1;
     }
     out
-}
-
-fn copy_on_option_values(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COPY") {
-        return toks;
-    }
-    let mut depth = 0usize;
-    for k in 0..sig.len() {
-        match toks[sig[k]].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 || k == 0 || bare_word(&toks[sig[k]].token).as_deref() != Some("ON") {
-            continue;
-        }
-        let prev_is_name = matches!(toks[sig[k - 1]].token, Token::Word(_));
-        let next_ends = sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma | Token::RParen));
-        if prev_is_name && next_ends {
-            toks[sig[k]].token = Token::make_word("true", None);
-        }
-    }
-    toks
 }
 
 fn strip_frame_exclusion(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -1306,20 +1328,6 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
 /// plain string token with the same value: the text of `COMMENT ON .. IS`, every constant of
 /// `CREATE TYPE` / `ALTER TYPE` (enum labels, as node-pg-migrate writes them) and of `SET`.
 /// Statements with function bodies are left alone.
-/// gram.y `DEALLOCATE PREPARE` with no name after it: bison takes the word PREPARE as the `ColId`, so the
-/// statement deallocates a statement named "prepare". sqlparser needs a name after PREPARE, so that one
-/// token gets its quoted spelling (same name, same lookup).
-fn deallocate_prepare_name(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
-    if sig.len() == 2 && word(0) == "DEALLOCATE" && word(1) == "PREPARE" {
-        let mut toks = toks;
-        toks[sig[1]].token = Token::Word(Word { value: "prepare".to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword });
-        return toks;
-    }
-    toks
-}
-
 fn utility_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
@@ -1710,119 +1718,167 @@ fn single_operator_token(piece: &str) -> Option<Token> {
     }
 }
 
-/// `U&"..."` (scan.l `xui`): a delimited identifier with Unicode escapes (`\XXXX`, `\+XXXXXX`, the escape
-/// character doubled for itself), optionally followed by `UESCAPE 'c'` to change the escape character. sqlparser
-/// tokenizes only the `U&'..'` string form, so the identifier arrives as `U`, `&`, and a quoted word; the run
-/// becomes one quoted word holding the decoded name.
-fn unicode_escaped_identifiers(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// Tokens PostgreSQL's scanner rejects or splits differently wherever they stand: a zero-length delimited
+/// identifier, and `$` that starts neither a parameter (`$1`) nor a dollar quote.
+fn lexical_problem(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    for t in toks {
+        match &t.token {
+            Token::Word(w) if w.quote_style == Some('"') && w.value.is_empty() => {
+                return Err(syntax_error::token_problem(t, src));
+            }
+            Token::Placeholder(p) if p.strip_prefix('$').is_some_and(|n| !n.starts_with(|c: char| c.is_ascii_digit())) => {
+                return Err(diag::syntax_error_near("$", src.char_pos(t.span.start)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `DEALLOCATE PREPARE` alone names the prepared statement "prepare" (gram.y `DEALLOCATE name`); sqlparser
+/// always reads the word as the optional keyword.
+fn deallocate_prepare_name(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).take(3).collect();
+    if let [first, name, end] = sig[..] {
+        let word = |i: usize| bare_word(&toks[i].token);
+        if word(first).as_deref() == Some("DEALLOCATE")
+            && word(name).as_deref() == Some("PREPARE")
+            && matches!(toks[end].token, Token::EOF)
+        {
+            let word = Word { value: "prepare".into(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+            toks[name].token = Token::Word(word);
+        }
+    }
+    toks
+}
+
+/// `U&"..."` and `U&'...'` (scan.l `xui`, `xus`): a delimited identifier or string with Unicode escapes
+/// (`\XXXX`, `\+XXXXXX`, the escape character doubled for itself), optionally followed by `UESCAPE 'c'` to
+/// change the escape character. sqlparser tokenizes only the string form, so the identifier arrives as `U`,
+/// `&`, and a quoted word. The run becomes one quoted word, or one plain string, holding the decoded text.
+fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
-    while i + 2 < toks.len() {
+    while i < toks.len() {
         let is_u = matches!(&toks[i].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("u"));
-        let quoted = match &toks[i + 2].token {
-            Token::Word(w) if w.quote_style == Some('"') => Some(w.value.clone()),
-            _ => None,
-        };
-        if !(is_u
+        let adjacent = |a: usize, b: usize| toks[a].span.end == toks[b].span.start;
+        let is_string = matches!(toks[i].token, Token::UnicodeStringLiteral(_));
+        let is_identifier = is_u
+            && i + 2 < toks.len()
             && matches!(toks[i + 1].token, Token::Ampersand)
-            && toks[i + 1].span.start == toks[i].span.end
-            && toks[i + 2].span.start == toks[i + 1].span.end)
-        {
+            && matches!(&toks[i + 2].token, Token::Word(w) if w.quote_style == Some('"'))
+            && adjacent(i, i + 1)
+            && adjacent(i + 1, i + 2);
+        if !is_string && !is_identifier {
             out.push(toks[i].clone());
             i += 1;
             continue;
         }
-        let Some(body) = quoted else {
-            out.push(toks[i].clone());
-            i += 1;
-            continue;
-        };
-        let pos = src.char_pos(toks[i].span.start);
-        let mut last = i + 2;
+        let body_at = if is_string { i } else { i + 2 };
+        let mut last = body_at;
         let mut escape = '\\';
-        if let Some(k) = next_significant(&toks, i + 3) {
-            if bare_word(&toks[k].token).as_deref() == Some("UESCAPE") {
-                if let Some(q) = next_significant(&toks, k + 1) {
-                    if let Token::SingleQuotedString(e) = &toks[q].token {
-                        let mut chars = e.chars();
-                        match (chars.next(), chars.next()) {
-                            (Some(c), None) if !c.is_ascii_hexdigit() && !c.is_whitespace() && !matches!(c, '+' | '\'' | '"') => {
-                                escape = c;
-                                last = q;
-                            }
-                            _ => {
-                                let at = src.char_pos(toks[q].span.start);
-                                return Err(diag::syntax("invalid Unicode escape character", at));
-                            }
-                        }
-                    }
+        let uescape = next_significant(&toks, last + 1)
+            .filter(|&k| bare_word(&toks[k].token).as_deref() == Some("UESCAPE"))
+            .and_then(|k| next_significant(&toks, k + 1));
+        if let Some(q) = uescape {
+            let Token::SingleQuotedString(text) = &toks[q].token else {
+                let (from, to) = token_bytes(src, &toks[q].span)?;
+                let msg = "UESCAPE must be followed by a simple string literal";
+                return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
+            };
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_ascii_hexdigit() && !c.is_whitespace() && !matches!(c, '+' | '\'' | '"') => {
+                    escape = c;
+                    last = q;
+                }
+                _ => {
+                    let (from, to) = token_bytes(src, &toks[q].span)?;
+                    let msg = "invalid Unicode escape character";
+                    return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
                 }
             }
+        } else if is_string {
+            // The default escape character: the binder decodes the literal.
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
         }
-        let name = decode_unicode_identifier(&body, escape).map_err(|msg| {
-            let err = diag::syntax(msg, pos);
-            err.with_hint("Unicode escapes must be \\XXXX or \\+XXXXXX.")
+        let (start, end) = token_bytes(src, &toks[body_at].span)?;
+        let raw = src.slice(start, end);
+        let quote = if is_string { '\'' } else { '"' };
+        let open = raw.find(quote).map_or(0, |at| at + 1);
+        // PostgreSQL decodes the token text, in which a doubled quote is already one character, and
+        // reports offsets in that text.
+        let body = raw.get(open..raw.len().saturating_sub(1)).unwrap_or_default().replace([quote, quote].iter().collect::<String>().as_str(), &quote.to_string());
+        let text = decode_unicode_escapes(&body, escape).map_err(|(problem, at)| {
+            let pos = Some(src.pos_of_byte(start + open + at));
+            let err = diag::syntax(problem, pos);
+            if problem == INVALID_UNICODE_ESCAPE {
+                err.with_hint("Unicode escapes must be \\XXXX or \\+XXXXXX.")
+            } else {
+                err
+            }
         })?;
-        let word = Word { value: name, quote_style: Some('"'), keyword: Keyword::NoKeyword };
-        out.push(TokenWithSpan::new(Token::Word(word), Span::new(toks[i].span.start, toks[last].span.end)));
+        let token = if is_string {
+            Token::SingleQuotedString(text)
+        } else {
+            Token::Word(Word { value: text, quote_style: Some('"'), keyword: Keyword::NoKeyword })
+        };
+        out.push(TokenWithSpan::new(token, Span::new(toks[i].span.start, toks[last].span.end)));
         i = last + 1;
     }
-    out.extend(toks[i..].iter().cloned());
     Ok(out)
 }
 
-/// Decode the escapes of a `U&"..."` identifier body (`pg_wchar` surrogate pairs combine into one character).
-fn decode_unicode_identifier(body: &str, escape: char) -> std::result::Result<String, &'static str> {
-    let chars: Vec<char> = body.chars().collect();
-    let mut out = String::with_capacity(body.len());
-    let mut pending: Option<u32> = None;
+const INVALID_UNICODE_ESCAPE: &str = "invalid Unicode escape";
+
+/// Decode the escapes of the text of a `U&` literal (surrogate pairs combine into one character). An error
+/// carries the byte offset PostgreSQL reports: the escape itself, or the place where the second half of a
+/// surrogate pair is missing.
+fn decode_unicode_escapes(body: &str, escape: char) -> std::result::Result<String, (&'static str, usize)> {
+    const PAIR: &str = "invalid Unicode surrogate pair";
+    const VALUE: &str = "invalid Unicode escape value";
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
     let hex = |from: usize, n: usize| -> Option<u32> {
-        let mut v = 0u32;
-        for k in 0..n {
-            v = v * 16 + chars.get(from + k)?.to_digit(16)?;
-        }
-        Some(v)
+        chars.get(from..from + n)?.iter().try_fold(0u32, |v, (_, c)| Some(v * 16 + c.to_digit(16)?))
     };
+    let mut out = String::with_capacity(body.len());
+    let mut high: Option<u32> = None;
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        if c != escape {
-            if pending.is_some() {
-                return Err("invalid Unicode surrogate pair");
+        let (at, c) = chars[i];
+        let doubled = c == escape && chars.get(i + 1).is_some_and(|&(_, next)| next == c);
+        if c != escape || doubled {
+            if high.is_some() {
+                return Err((PAIR, at));
             }
             out.push(c);
-            i += 1;
+            i += if doubled { 2 } else { 1 };
             continue;
         }
-        if chars.get(i + 1) == Some(&escape) {
-            if pending.is_some() {
-                return Err("invalid Unicode surrogate pair");
-            }
-            out.push(escape);
-            i += 2;
-            continue;
+        let long = chars.get(i + 1).is_some_and(|&(_, next)| next == '+');
+        let (from, n) = if long { (i + 2, 6) } else { (i + 1, 4) };
+        let code = hex(from, n).ok_or((INVALID_UNICODE_ESCAPE, at))?;
+        if code == 0 || code > 0x10FFFF {
+            return Err((VALUE, at));
         }
-        let (from, n) = if chars.get(i + 1) == Some(&'+') { (i + 2, 6) } else { (i + 1, 4) };
-        let cp = hex(from, n).ok_or("invalid Unicode escape")?;
         i = from + n;
-        if cp == 0 || cp > 0x10FFFF {
-            return Err("invalid Unicode escape value");
-        }
-        match (pending.take(), cp) {
-            (Some(high), 0xDC00..=0xDFFF) => {
-                let joined = 0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00);
-                out.push(char::from_u32(joined).ok_or("invalid Unicode escape value")?);
+        let code = match (high.take(), code) {
+            (Some(h), 0xDC00..=0xDFFF) => 0x10000 + ((h - 0xD800) << 10) + (code - 0xDC00),
+            (Some(_), _) | (None, 0xDC00..=0xDFFF) => return Err((PAIR, at)),
+            (None, 0xD800..=0xDBFF) => {
+                high = Some(code);
+                continue;
             }
-            (Some(_), _) => return Err("invalid Unicode surrogate pair"),
-            (None, 0xD800..=0xDBFF) => pending = Some(cp),
-            (None, 0xDC00..=0xDFFF) => return Err("invalid Unicode surrogate pair"),
-            (None, _) => out.push(char::from_u32(cp).ok_or("invalid Unicode escape value")?),
-        }
+            (None, _) => code,
+        };
+        out.push(char::from_u32(code).ok_or((VALUE, at))?);
     }
-    if pending.is_some() {
-        return Err("invalid Unicode surrogate pair");
+    match high {
+        Some(_) => Err((PAIR, body.len())),
+        None => Ok(out),
     }
-    Ok(out)
 }
 
 /// `name := value` (gram.y `param_name COLON_EQUALS a_expr`, the pre-9.5 named-argument notation) means
@@ -3015,27 +3071,6 @@ fn drop_external_security(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         out.push(t.clone());
-    }
-    out
-}
-
-/// Rewrite `FORCE_QUOTE *` (COPY option, PG 12+) into `FORCE_QUOTE ("<FORCE_QUOTE_ALL_MARKER>")`.
-fn mark_force_quote_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(toks.len() + 2);
-    let mut i = 0;
-    while i < toks.len() {
-        out.push(toks[i].clone());
-        if bare_word(&toks[i].token).as_deref() == Some("FORCE_QUOTE") {
-            if let Some(m) = next_significant(toks, i + 1).filter(|&m| matches!(toks[m].token, Token::Mul)) {
-                out.extend(toks[i + 1..m].iter().cloned());
-                out.push(TokenWithSpan::new(Token::LParen, toks[m].span));
-                out.push(marker_word(FORCE_QUOTE_ALL_MARKER, toks[m].span));
-                out.push(TokenWithSpan::new(Token::RParen, toks[m].span));
-                i = m + 1;
-                continue;
-            }
-        }
-        i += 1;
     }
     out
 }
@@ -5775,7 +5810,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
     let toks = mark_paren_star(&toks);
-    let toks = mark_force_quote_star(&toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
@@ -6436,7 +6470,7 @@ mod tests {
         let f = parse("CREATE FUNCTION sdf(int) RETURNS int LANGUAGE sql EXTERNAL SECURITY DEFINER AS 'select 1'").expect("parse");
         assert!(is_create(&f[0]));
         let c = parse("COPY (SELECT 1) TO STDOUT (FORMAT csv, FORCE_QUOTE *)").expect("parse");
-        assert!(matches!(c[0].as_ast(), Some(Statement::Copy { .. })));
+        assert!(matches!(&c[0].parsed, Parsed::Extra(ExtraStatement::Copy(c)) if c.options[1].arg == Some(crate::extra_stmt::CopyArg::Star)));
         let o = parse("SELECT * FROM t c ORDER BY c.*, c.a").expect("parse");
         assert!(matches!(o[0].as_ast(), Some(Statement::Query(_))));
     }

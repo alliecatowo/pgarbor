@@ -195,6 +195,12 @@ pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type:
     Ok(value)
 }
 
+/// The domain constraints an input function applies to its result (PG `domain_in`): `value` was read as
+/// type `ty`, which may be a domain or hold domains in array elements or composite fields.
+pub fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> Result<()> {
+    check_value_domains(ex, ty.oid, value)
+}
+
 /// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
 /// constraints, then the base type's parts), and the elements and fields of arrays and composites at
 /// any depth. PG checks these while building the value, so NULL elements and fields are checked too.

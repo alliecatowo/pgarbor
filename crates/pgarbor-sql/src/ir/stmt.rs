@@ -816,6 +816,8 @@ pub struct CopyOptions {
     pub delimiter: char,
     pub null_string: String,
     pub header: bool,
+    /// `HEADER MATCH`: COPY FROM checks the header line against the column names (`header` is set too).
+    pub header_match: bool,
     pub quote: char,
     pub escape: char,
     pub force_quote_all: bool,
@@ -825,14 +827,31 @@ pub struct CopyOptions {
     pub encoding: Option<String>,
     pub freeze: bool,
     pub default_string: Option<String>,
+    /// `ON_ERROR ignore`: COPY FROM skips rows whose input conversion fails.
+    pub on_error_ignore: bool,
+    pub log_verbosity: CopyLogVerbosity,
+    /// `REJECT_LIMIT n`: fail once more than `n` rows were skipped.
+    pub reject_limit: Option<i64>,
 }
 
-/// COPY target: a table (with column list) or a query.
+/// COPY `LOG_VERBOSITY`: which NOTICEs `ON_ERROR ignore` raises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyLogVerbosity {
+    /// None.
+    Silent,
+    /// A summary at the end.
+    Default,
+    /// One per skipped row, and the summary.
+    Verbose,
+}
+
+/// COPY target: a table (with column list) or a plannable statement that returns rows (a query, or DML with
+/// RETURNING).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum CopyTarget {
     Table { table: Box<TargetTable>, columns: Vec<i16> },
-    Query(Box<BoundQuery>),
+    Query(Box<BoundStatement>),
 }
 
 /// Bound COPY.
@@ -976,6 +995,9 @@ pub struct BoundCall {
     pub procedure: Oid,
     pub name: String,
     pub args: Vec<BoundExpr>,
+    /// The argument supplied for each OUT / INOUT parameter, in declared order, before coercion.
+    /// PL/pgSQL assigns the results only to variables, so these are what it checks and targets.
+    pub outputs: Vec<BoundExpr>,
 }
 
 /// Maintenance commands PGArbor accepts without doing physical work.

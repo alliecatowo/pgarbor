@@ -115,11 +115,25 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
             }
         }
     }
-    let statement = match &stmt.parsed {
-        Parsed::Ast(ast) => bind_inner_statement(&mut b, &**ast, true)?,
-        Parsed::Extra(extra) => bind_extra_statement(&mut b, extra)?,
+    let bind = |b: &mut Binder| match &stmt.parsed {
+        Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
+        Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
-    let statement = super::rule_rewrite::rewrite(&mut b, statement)?;
+    let statement = bind(&mut b)?;
+    let statement = match b.also_view.take() {
+        None => super::rule_rewrite::rewrite(&mut b, statement)?,
+        // A statement that only contains the DML (PREPARE) is rewritten when that is bound to run.
+        Some(view) if super::rule_rewrite::is_dml(&statement) => {
+            // Bind again with the view as written: the rules see its rows, not the base table's.
+            let notices = b.notices.len();
+            b.plain_view = Some(view);
+            let viewed = bind(&mut b)?;
+            b.plain_view = None;
+            b.notices.truncate(notices);
+            super::rule_rewrite::rewrite_also(&mut b, viewed, statement)?
+        }
+        Some(_) => statement,
+    };
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices })
 }
@@ -141,7 +155,6 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreatePolicy(p) => super::ddl_policy::bind_create_policy(b, p),
         Statement::AlterPolicy(p) => super::ddl_policy::bind_alter_policy(b, p),
         Statement::DropPolicy(p) => super::ddl_policy::bind_drop_policy(b, p),
-        Statement::Copy { .. } => copy::bind_copy(b, stmt),
         Statement::Truncate(_) => ddl_drop::bind_truncate(b, stmt),
 
         // --- CREATE ---
@@ -212,6 +225,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
 /// Route an `ExtraStatement` (the PostgreSQL statements `sqlparser` cannot parse).
 pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
+        ExtraStatement::Copy(c) => copy::bind_copy(b, c),
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),

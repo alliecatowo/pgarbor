@@ -6,7 +6,6 @@
 //!
 //! Productions (PostgreSQL 18 `src/backend/parser/gram.y`):
 //! * `LISTEN ColId`, `UNLISTEN {ColId | '*'}`, `NOTIFY ColId notify_payload`;
-//! * `DEALLOCATE [PREPARE] {ColId | ALL}`, `DROP POLICY ColId`;
 //! * `EXECUTE name execute_param_clause` with `name: ColId` and `'(' expr_list ')'` (non-empty);
 //! * `RESET var_name` with `var_name: ColId | var_name '.' ColId`;
 //! * `ALTER SCHEMA name {RENAME TO | OWNER TO}`.
@@ -35,6 +34,18 @@ pub(crate) const NON_COLID_KEYWORDS: &[&str] = &[
     "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "verbose", "when",
     "where", "window", "with",
 ];
+
+/// The members of [`NON_COLID_KEYWORDS`] that are `type_func_name_keyword`s (usable as a `NonReservedWord`).
+const TYPE_FUNC_NAME_KEYWORDS: &[&str] = &[
+    "authorization", "binary", "collation", "concurrently", "cross", "current_schema", "freeze", "full", "ilike",
+    "inner", "is", "isnull", "join", "left", "like", "natural", "notnull", "outer", "overlaps", "right", "similar",
+    "tablesample", "verbose",
+];
+
+/// Is this lower-case word a `reserved_keyword` of PostgreSQL 18?
+pub(crate) fn is_reserved(lower: &str) -> bool {
+    NON_COLID_KEYWORDS.contains(&lower) && !TYPE_FUNC_NAME_KEYWORDS.contains(&lower)
+}
 
 /// Run the checks for one statement chunk (`toks` ends with `Token::EOF`).
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
@@ -65,27 +76,6 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                     return Err(at_token(sig[i + 1], src));
                 }
                 break;
-            }
-        }
-    }
-    // copy.c `defGetCopyHeaderChoice`: HEADER takes a Boolean (parse_bool spellings) or `match`.
-    if word(0) == "COPY" {
-        for i in 1..sig.len().saturating_sub(1) {
-            if word(i) != "HEADER" || !matches!(sig[i - 1].token, Token::LParen | Token::Comma) {
-                continue;
-            }
-            let value = match &sig[i + 1].token {
-                Token::Word(w) => w.value.to_ascii_lowercase(),
-                Token::SingleQuotedString(v) => v.to_ascii_lowercase(),
-                Token::Number(n, _) => n.clone(),
-                _ => continue,
-            };
-            let is_bool = !value.is_empty()
-                && ["true", "false", "yes", "no", "on", "off"].iter().any(|w| w.starts_with(value.as_str()) && value != "o")
-                || value == "1"
-                || value == "0";
-            if !is_bool && value != "match" {
-                return Err(pgarbor_common::PgError::syntax("header requires a Boolean value or \"match\"", None));
             }
         }
     }
@@ -151,17 +141,6 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         "LISTEN" | "NOTIFY" => {
             colid(&sig, 1, src)?;
         }
-        // gram.y `DROP POLICY IF EXISTS name ON any_name`: the policy name is a ColId (`IF` is one).
-        "DROP" if word(1) == "POLICY" => {
-            colid(&sig, 2, src)?;
-        }
-        "DEALLOCATE" => {
-            // gram.y `DEALLOCATE [PREPARE] {ColId | ALL}`: the optional PREPARE is skipped only when a name follows.
-            let start = if word(1) == "PREPARE" && sig.len() > 2 { 2 } else { 1 };
-            if word(start) != "ALL" {
-                colid(&sig, start, src)?;
-            }
-        }
         "UNLISTEN" => {
             if !matches!(sig.get(1).map(|t| &t.token), Some(Token::Mul)) {
                 colid(&sig, 1, src)?;
@@ -216,7 +195,39 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 colid(&sig, start, src)?;
             }
         }
-        "COPY" => copy_clauses(&sig, src)?,
+        "CREATE" | "ALTER" | "DROP" if word(1) == "POLICY" => {
+            let start = if word(2) == "IF" && word(3) == "EXISTS" { 4 } else { 2 };
+            colid(&sig, start, src)?;
+        }
+        "DEALLOCATE" => {
+            let start = if word(1) == "PREPARE" && !matches!(sig.get(2).map(|t| &t.token), Some(Token::EOF)) { 2 } else { 1 };
+            if word(start) != "ALL" {
+                colid(&sig, start, src)?;
+            }
+        }
+        "SET" => {
+            // `SET [SESSION | LOCAL] {SESSION AUTHORIZATION {name | DEFAULT} | ROLE name}` with
+            // `name: NonReservedWord_or_Sconst`. `SET role = ..` and `SET role TO ..` are `var_name` forms.
+            let scope = usize::from(word(1) == "LOCAL" || (word(1) == "SESSION" && word(2) != "AUTHORIZATION"));
+            let (value, default_ok) = match (word(scope + 1).as_str(), word(scope + 2).as_str()) {
+                ("SESSION", "AUTHORIZATION") => (scope + 3, true),
+                ("ROLE", next) if next != "TO" => (scope + 2, false),
+                _ => return Ok(()),
+            };
+            let ok = match sig.get(value).map(|t| &t.token) {
+                Some(Token::Eq) => !default_ok,
+                Some(Token::Word(_)) => {
+                    let name = word(value).to_ascii_lowercase();
+                    (default_ok && name == "default") || !is_reserved(&name)
+                }
+                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)) => true,
+                Some(_) => false,
+                None => true,
+            };
+            if !ok {
+                return Err(at_token(sig[value], src));
+            }
+        }
         "ALTER" if word(1) == "SCHEMA" => {
             let end = colid(&sig, 2, src)?;
             let next = word(end);
@@ -430,223 +441,6 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
     Ok(i + 1)
 }
 
-/// Option names `ProcessCopyOptions` (copy.c) accepts in PostgreSQL 18.
-const COPY_OPTION_NAMES: &[&str] = &[
-    "format", "freeze", "delimiter", "null", "default", "header", "quote", "escape", "force_quote",
-    "force_not_null", "force_null", "on_error", "reject_limit", "encoding", "log_verbosity",
-];
-
-/// `COPY` grammar checks that `sqlparser` cannot make: `COPY (query)` only has a TO form (gram.y
-/// `COPY '(' PreparableStmt ')' TO ...`), `WHERE` is rejected by the grammar action for COPY TO, and
-/// `ProcessCopyOptions` rejects an unknown `WITH (...)` option name at that name's position.
-fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let kw = |i: usize, s: &str| {
-        matches!(sig.get(i).map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s))
-    };
-    let is = |i: usize, f: fn(&Token) -> bool| sig.get(i).is_some_and(|t| f(&t.token));
-    let close_of = |open: usize| -> Option<usize> {
-        let mut depth = 0usize;
-        for (j, t) in sig.iter().enumerate().skip(open) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-    let i: usize;
-    if is(1, |t| matches!(t, Token::LParen)) {
-        let Some(close) = close_of(1) else { return Ok(()) };
-        if !kw(close + 1, "TO") {
-            return match sig.get(close + 1) {
-                Some(t) => Err(at_token(t, src)),
-                None => Ok(()),
-            };
-        }
-        i = close + 1;
-    } else {
-        // Table form: skip the optional column list, then find the direction keyword.
-        let mut depth = 0usize;
-        let mut found = None;
-        for (j, t) in sig.iter().enumerate().skip(1) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth = depth.saturating_sub(1),
-                _ if depth == 0 && (kw(j, "FROM") || kw(j, "TO")) => {
-                    found = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        match found {
-            Some(j) => i = j,
-            None => return Ok(()),
-        }
-    }
-    let is_to = kw(i, "TO");
-    let mut k = i + 1;
-    k += if kw(k, "PROGRAM") { 2 } else { 1 };
-    if kw(k, "WITH") {
-        k += 1;
-    }
-    if is_to {
-        let mut depth = 0usize;
-        for (j, t) in sig.iter().enumerate().skip(k) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth = depth.saturating_sub(1),
-                _ if depth == 0 && kw(j, "WHERE") => {
-                    return Err(diag::syntax("WHERE clause not allowed with COPY TO", src.char_pos(t.span.start)));
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut after = k;
-    let mut opts = CopyOptSeen::default();
-    let mut seen: Vec<String> = Vec::new();
-    if is(k, |t| matches!(t, Token::LParen)) {
-        let Some(close) = close_of(k) else { return Ok(()) };
-        after = close + 1;
-        let mut p = k + 1;
-        while p < close {
-            if let Token::Word(w) = &sig[p].token {
-                let known = if w.quote_style.is_some() {
-                    COPY_OPTION_NAMES.contains(&w.value.as_str())
-                } else {
-                    COPY_OPTION_NAMES.contains(&w.value.to_ascii_lowercase().as_str())
-                };
-                if !known {
-                    return Err(diag::syntax(
-                        format!("option \"{}\" not recognized", w.value),
-                        src.char_pos(sig[p].span.start),
-                    ));
-                }
-                // copy.c `errorConflictingDefElem`: every COPY option may be given once, at the second's position.
-                let key = w.value.to_ascii_lowercase();
-                if seen.contains(&key) {
-                    return Err(diag::syntax("conflicting or redundant options", src.char_pos(sig[p].span.start)));
-                }
-                seen.push(key);
-                let value = if p + 1 < close { Some(&sig[p + 1].token) } else { None };
-                copy_option_value(&mut opts, &w.value, value, src.char_pos(sig[p].span.start))?;
-            }
-            // Skip the value up to the next top-level comma.
-            let mut depth = 0usize;
-            while p < close {
-                match sig[p].token {
-                    Token::LParen => depth += 1,
-                    Token::RParen => depth = depth.saturating_sub(1),
-                    Token::Comma if depth == 0 => break,
-                    _ => {}
-                }
-                p += 1;
-            }
-            p += 1;
-        }
-    }
-    if opts.reject_limit && !opts.on_error_ignore {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"));
-    }
-    if opts.on_error_ignore && opts.format_binary {
-        return Err(PgError::new(SqlState::SYNTAX_ERROR, "only ON_ERROR STOP is allowed in BINARY mode"));
-    }
-    // copy.gram: `where_clause` follows the option list. COPY FROM may filter rows, but a subquery
-    // is rejected at the sublink's position (`IN` / `EXISTS` keyword, else the opening parenthesis).
-    if !is_to && kw(after, "WHERE") {
-        for j in after + 1..sig.len() {
-            let opens_subquery = is(j, |t| matches!(t, Token::LParen))
-                && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|&s| kw(j + 1, s));
-            if opens_subquery {
-                let at = if kw(j - 1, "IN") || kw(j - 1, "EXISTS") { j - 1 } else { j };
-                let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use subquery in COPY FROM WHERE condition");
-                e.position = src.char_pos(sig[at].span.start);
-                return Err(e);
-            }
-        }
-        opts.unsupported.get_or_insert("COPY FROM WHERE");
-    }
-    if let Some(what) = opts.unsupported {
-        return Err(PgError::unimplemented("SQL-42", what));
-    }
-    Ok(())
-}
-
-/// Option facts gathered while scanning `COPY ... (options)` before the statement reaches sqlparser,
-/// which models none of ON_ERROR, REJECT_LIMIT, LOG_VERBOSITY or a row filter.
-#[derive(Default)]
-struct CopyOptSeen {
-    format_binary: bool,
-    on_error_ignore: bool,
-    reject_limit: bool,
-    /// Accepted syntax whose behavior PGArbor does not implement; reported as 0A000 after the
-    /// PostgreSQL validation errors have had their chance.
-    unsupported: Option<&'static str>,
-}
-
-/// copy.c `ProcessCopyOptions` value checks for one option, at the option's position where PG
-/// reports one. Options PGArbor does not model are only recorded in `opts`.
-fn copy_option_value(opts: &mut CopyOptSeen, name: &str, value: Option<&Token>, at: Option<u32>) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let text = match value {
-        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
-        Some(Token::Word(w)) => w.value.clone(),
-        Some(Token::SingleQuotedString(s)) => s.clone(),
-        _ => String::new(),
-    };
-    match name.as_str() {
-        "quote" | "escape" | "delimiter" => {
-            if let Some(Token::SingleQuotedString(s)) = value {
-                if s.len() != 1 {
-                    return Err(PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("COPY {name} must be a single one-byte character"),
-                    ));
-                }
-            }
-        }
-        "format" => opts.format_binary = text == "binary",
-        "on_error" => {
-            if text.is_empty() {
-                return Ok(());
-            }
-            if text != "stop" && text != "ignore" {
-                let mut e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("COPY ON_ERROR \"{text}\" not recognized"));
-                e.position = at;
-                return Err(e);
-            }
-            opts.on_error_ignore |= text == "ignore";
-            opts.unsupported.get_or_insert("COPY ON_ERROR");
-        }
-        "reject_limit" => {
-            opts.unsupported.get_or_insert("COPY REJECT_LIMIT");
-            if let Some(Token::Number(n, _)) = value {
-                if let Ok(limit) = n.parse::<i64>() {
-                    if limit <= 0 {
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("REJECT_LIMIT ({limit}) must be greater than zero"),
-                        ));
-                    }
-                    opts.reject_limit = true;
-                }
-            }
-        }
-        "log_verbosity" => {
-            opts.unsupported.get_or_insert("COPY LOG_VERBOSITY");
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
     token_problem(t, src)
 }
@@ -656,24 +450,6 @@ mod tests {
     use crate::parser::parse;
 
     /// PG 18 `ProcessCopyOptions` and `transformCopyStmt` errors that sqlparser cannot report itself.
-    #[test]
-    fn copy_option_checks_report_postgres_sqlstates() {
-        let e = parse("COPY t TO STDOUT (FORMAT csv, QUOTE 'ab')").expect_err("quote");
-        assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("0A000", "COPY quote must be a single one-byte character", None));
-        let e = parse("COPY t FROM STDIN (ON_ERROR nope)").expect_err("on_error");
-        assert_eq!((e.sqlstate.code(), e.position), ("22023", Some(20)));
-        let e = parse("COPY t FROM STDIN (REJECT_LIMIT 5)").expect_err("reject_limit");
-        assert_eq!(e.sqlstate.code(), "22023");
-        let e = parse("COPY t FROM STDIN (FORMAT binary, ON_ERROR ignore)").expect_err("binary");
-        assert_eq!(e.sqlstate.code(), "42601");
-        let e = parse("COPY t FROM STDIN WHERE id IN (SELECT 1)").expect_err("subquery");
-        assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(28)));
-        let e = parse("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE *, FORCE_QUOTE *)").expect_err("dup");
-        assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("42601", "conflicting or redundant options", Some(46)));
-        let e = parse("COPY t FROM STDIN (ON_ERROR ignore)").expect_err("supported-later");
-        assert_eq!(e.sqlstate.code(), "0A000");
-    }
-
     /// PG error text and position for input that must be rejected.
     fn reject(sql: &str) -> (String, Option<u32>) {
         let e = parse(sql).expect_err(sql);
@@ -688,23 +464,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_header_requires_boolean_or_match() {
-        let (msg, pos) = reject("COPY t FROM STDIN WITH (header wrong_choice)");
-        assert_eq!((msg.as_str(), pos), ("header requires a Boolean value or \"match\"", None));
-        assert!(parse("COPY t FROM STDIN WITH (format csv, header on)").is_ok());
-    }
-
-    #[test]
     fn copy_grammar_errors_match_postgres() {
         assert_eq!(reject("COPY (SELECT 1 AS a) FROM STDIN"), ("syntax error at or near \"FROM\"".into(), Some(22)));
         assert_eq!(
             reject("COPY t TO STDOUT WHERE a > 0"),
             ("WHERE clause not allowed with COPY TO".into(), Some(18))
         );
-        assert_eq!(
-            reject("COPY t FROM STDIN WITH (nosuch true)"),
-            ("option \"nosuch\" not recognized".into(), Some(25))
-        );
+        // Option names and values are the binder's business (`binder::copy`).
+        assert!(parse("COPY t FROM STDIN WITH (nosuch true)").is_ok());
         assert!(parse("COPY t FROM STDIN WITH (format csv, header true)").is_ok());
     }
 

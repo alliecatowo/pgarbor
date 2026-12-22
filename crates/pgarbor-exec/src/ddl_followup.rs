@@ -73,6 +73,18 @@ pub fn run_followups(
     rewrite_table_oid: Option<Oid>,
     rewrites: &[ColumnRewrite],
 ) -> Result<()> {
+    let rewrites: Vec<(Oid, ColumnRewrite)> =
+        rewrite_table_oid.iter().flat_map(|t| rewrites.iter().map(move |r| (*t, r.clone()))).collect();
+    run_followups_by_table(cx, follow_ups, &rewrites)
+}
+
+/// [`run_followups`] for a statement that changes columns of several relations (ALTER TABLE
+/// recursion): each rewritten table gets the rewrites listed under its OID.
+pub(crate) fn run_followups_by_table(
+    cx: &mut ExecContext,
+    follow_ups: &[FollowUp],
+    rewrites: &[(Oid, ColumnRewrite)],
+) -> Result<()> {
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -88,9 +100,10 @@ pub fn run_followups(
                     continue;
                 }
                 rewritten.push(*table);
-                let rw: &[ColumnRewrite] = if rewrite_table_oid == Some(*table) { rewrites } else { &[] };
+                let rw: Vec<ColumnRewrite> =
+                    rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
                 crate::event_trigger::table_rewrite(&mut *cx)?;
-                rewrite_table(&mut *cx, *table, rw)?;
+                rewrite_table(&mut *cx, *table, &rw)?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,
         }

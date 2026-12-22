@@ -1816,7 +1816,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         relation: oid,
         keyword: AlterRelKeyword::Table,
         commands: cmds,
-        only: false,
+        only: at.only,
     })))
 }
 
