@@ -1202,10 +1202,10 @@ fn make_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// C `printf("%g")`.
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if x.is_infinite() {
-        return if x < 0.0 { "-inf".to_string() } else { "inf".to_string() };
+        return if x < 0.0 { "-Infinity".to_string() } else { "Infinity".to_string() };
     }
     if x == 0.0 {
         return if x.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
@@ -1409,33 +1409,6 @@ fn bad_zone(name: &str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("time zone \"{name}\" not recognized"))
 }
 
-/// POSIX-style bare offset `[+-]h[h][:mm[:ss]]` (POSIX sign: `+05` is five hours WEST).
-/// Returns seconds EAST.
-fn posix_numeric_east(name: &str) -> Option<i32> {
-    let (sign_west, rest) = match *name.as_bytes().first()? {
-        b'+' => (1i32, &name[1..]),
-        b'-' => (-1i32, &name[1..]),
-        _ => (1i32, name),
-    };
-    if rest.is_empty() {
-        return None;
-    }
-    let mut fields = [0i32; 3];
-    let mut n = 0;
-    for part in rest.split(':') {
-        if n >= 3 || part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        fields[n] = part.parse::<i32>().ok()?;
-        n += 1;
-    }
-    if fields[0] > 24 || fields[1] > 59 || fields[2] > 59 {
-        return None;
-    }
-    let west = sign_west * (fields[0] * 3600 + fields[1] * 60 + fields[2]);
-    Some(-west)
-}
-
 /// A resolved AT TIME ZONE argument.
 enum NamedZone {
     /// Fixed offset in seconds EAST of UTC.
@@ -1456,25 +1429,10 @@ impl NamedZone {
 fn resolve_zone_name(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     let lower = name.to_ascii_lowercase();
     match tz::lookup_zone_in(&ctx.io.time_zone, &lower)? {
-        Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(NamedZone::Fixed(secs_east)),
-        Ok(ZoneSpec::Region(word)) => return Ok(NamedZone::Region(word)),
-        Err(_) => {}
+        Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
+        Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
+        Err(_) => Err(bad_zone(name)),
     }
-    if let Some(east) = posix_numeric_east(name) {
-        return Ok(NamedZone::Fixed(east));
-    }
-    // POSIX specs with a leading name, e.g. `UTC+3`.
-    let first_alpha = name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic());
-    if first_alpha && name.bytes().any(|b| b.is_ascii_digit()) && !lower.starts_with("interval") {
-        if let Ok(setting) = tz::parse_timezone_setting(name) {
-            return Ok(match setting {
-                TimeZoneSetting::Utc => NamedZone::Fixed(0),
-                TimeZoneSetting::Fixed { secs_east, .. } => NamedZone::Fixed(secs_east),
-                TimeZoneSetting::Named(n) => NamedZone::Region(n),
-            });
-        }
-    }
-    Err(bad_zone(name))
 }
 
 /// Seconds of a finite, month/day-free interval used as a time zone (ISO sign: positive = east).
@@ -1583,13 +1541,8 @@ fn timetz_at_local(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 pub(crate) fn interval_zone(name: &str, ctx: &FuncCtx) -> Result<TimeZoneSetting> {
     Ok(match resolve_zone_name(name, ctx)? {
         NamedZone::Fixed(secs_east) => TimeZoneSetting::Fixed { name: name.to_string(), secs_east },
-        NamedZone::Region(word) if tz::region_is_zone(&word) => TimeZoneSetting::Named(word),
-        NamedZone::Region(_) => {
-            return Err(PgError::unimplemented(
-                "TYP-25",
-                format!("interval arithmetic in history-dependent abbreviation \"{name}\""),
-            ));
-        }
+        // Interval arithmetic follows the zone behind an abbreviation, not the abbreviation.
+        NamedZone::Region(word) => TimeZoneSetting::Named(tz::region_zone_name(&word).to_string()),
     })
 }
 
@@ -1996,6 +1949,8 @@ mod tests {
     #[test]
     fn g_format() {
         assert_eq!(fmt_g(-1e20), "-1e+20");
+        // PostgreSQL's own printf spells the special values like this.
+        assert_eq!((fmt_g(f64::NAN), fmt_g(f64::NEG_INFINITY)), ("NaN".to_string(), "-Infinity".to_string()));
         assert_eq!(fmt_g(61.0), "61");
         assert_eq!(fmt_g(0.5), "0.5");
         assert_eq!(fmt_g(1234567.0), "1.23457e+06");

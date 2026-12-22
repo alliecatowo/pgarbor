@@ -381,6 +381,8 @@ struct Parser {
     toks: Vec<Tok>,
     /// Character offset of each token in the type string.
     starts: Vec<usize>,
+    /// The type string, to quote a token in an error as it was written.
+    src: Vec<char>,
     pos: usize,
 }
 
@@ -405,7 +407,11 @@ impl Parser {
     fn err_here(&self) -> PgError {
         match self.peek() {
             Some(t) => {
-                let err = syntax_err(format!("syntax error at or near \"{}\"", tok_text(t)));
+                let written = match (t, self.starts.get(self.pos)) {
+                    (Tok::Word(w), Some(&start)) => self.src.iter().skip(start).take(w.chars().count()).collect(),
+                    _ => tok_text(t),
+                };
+                let err = syntax_err(format!("syntax error at or near \"{written}\""));
                 match self.starts.get(self.pos) {
                     Some(start) => err.with_position(u32::try_from(start + 1).unwrap_or(u32::MAX)),
                     None => err,
@@ -472,12 +478,26 @@ impl Parser {
     }
 }
 
+/// PostgreSQL's fully reserved key words.
+const RESERVED_KEYWORDS: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast", "check",
+    "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role", "current_time",
+    "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end", "except",
+    "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in", "initially", "intersect", "into",
+    "lateral", "leading", "limit", "localtime", "localtimestamp", "not", "null", "offset", "on", "only", "or",
+    "order", "placing", "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+    "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
+    "where", "window", "with",
+];
+
 fn parse_type_name(s: &str) -> Result<TypeName> {
     let (toks, starts) = tokenize(s)?;
-    let mut p = Parser { toks, starts, pos: 0 };
+    let mut p = Parser { toks, starts, src: s.chars().collect(), pos: 0 };
     let mut parts: Vec<(String, bool)> = Vec::new();
     loop {
         match p.peek().cloned() {
+            // A reserved key word cannot start a type name.
+            Some(Tok::Word(w)) if parts.is_empty() && RESERVED_KEYWORDS.contains(&w.as_str()) => return Err(p.err_here()),
             Some(Tok::Word(w)) => parts.push((w, false)),
             Some(Tok::Quoted(q)) => parts.push((q, true)),
             _ => return Err(p.err_here()),
@@ -488,6 +508,11 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
         } else {
             break;
         }
+    }
+    if parts.len() > 3 {
+        let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
+        let message = format!("improper qualified name (too many dotted names): {}", full.join("."));
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, message));
     }
     if parts.len() > 2 {
         let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
@@ -603,6 +628,9 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
 /// e.g. `"character varying(10)[]"`, `"timestamp(3) with time zone"`, `"public.mood"`, `"\"char\""`.
 // CONTRACT
 pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
+    if is_no_type_string(s) {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("invalid type name \"{s}\"")));
+    }
     // PG reports a syntax error in the type string with the string as context.
     let tn = parse_type_name(s).map_err(|e| {
         if e.sqlstate == SqlState::SYNTAX_ERROR {
@@ -612,6 +640,15 @@ pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
         }
     })?;
     resolve_type_name(env, &tn)
+}
+
+/// A string the grammar reads but that names no type: blank, or a `SETOF` type. PostgreSQL reports it
+/// softly, so `to_regtype` returns NULL for it.
+pub(crate) fn is_no_type_string(s: &str) -> bool {
+    let s = s.trim();
+    s.is_empty()
+        || s.split_once(char::is_whitespace)
+            .is_some_and(|(first, rest)| first.eq_ignore_ascii_case("setof") && parse_type_name(rest).is_ok())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -768,6 +805,20 @@ mod tests {
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(e.position, Some(8));
         assert_eq!(e.context.as_deref(), Some("invalid type name \"syntax error ((\""));
+    }
+
+    #[test]
+    fn type_string_errors_quote_the_input_as_written() {
+        let env = builtin_env();
+        for (text, message) in [
+            ("", "invalid type name \"\""),
+            ("  ", "invalid type name \"  \""),
+            ("a B", "syntax error at or near \"B\""),
+            ("SELECT", "syntax error at or near \"SELECT\""),
+        ] {
+            let e = parse_type_string(env, text).expect_err(text);
+            assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::SYNTAX_ERROR, message), "{text:?}");
+        }
     }
 
     fn tn(name: &str, mods: &[i32]) -> TypeName {

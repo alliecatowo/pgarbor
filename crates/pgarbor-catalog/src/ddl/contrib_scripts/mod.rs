@@ -7,6 +7,7 @@ pub(super) mod citext;
 pub(super) mod cube;
 pub(super) mod earthdistance;
 pub(super) mod hstore;
+pub(super) mod intarray;
 pub(super) mod ltree;
 pub(super) mod pg_trgm;
 pub(super) mod xml2;

@@ -18,7 +18,8 @@
 //!   `json(b)_to_record`, `json(b)_to_recordset`: the target row type is `ctx.result_type` (composite:
 //!   fields via `ctx.env.composite_fields`; for `to_record` the binder registers the column definition
 //!   list as an anonymous record type and passes it the same way). Without one the BINDER raises 42601
-//!   `a column definition list is required for functions returning "record"`. Field values are produced
+//!   `a column definition list is required for functions returning "record"` in FROM; elsewhere this
+//!   module raises 0A000 `could not determine row type for result of ..`. Field values are produced
 //!   with the column type's input function applied to the JSON text (strings unescaped).
 //! Oracle: `select * from jsonb_each('{"a":1,"b":[2]}')` → (a, 1), (b, [2]).
 //!
@@ -510,8 +511,8 @@ fn jsonb_object_keys(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
 // populate_record / populate_recordset / to_record / to_recordset
 // ---------------------------------------------------------------------------------------------
 
-/// Composite fields of the row type. `to_*` functions without a column definition list get the
-/// PG parser message; the other functions get PG's `could not determine row type` error.
+/// Composite fields of the row type. A `populate_*` base argument of another type is 42804; a bare
+/// `record` that names no columns is PG's `could not determine row type` error.
 fn row_fields(ctx: &FuncCtx, row_ty: TypeId, name: &str) -> Result<Arc<[CompositeField]>> {
     let oid = registry::base_type(ctx.env, row_ty.oid);
     if let Some(fields) = ctx.env.composite_fields(oid) {
@@ -521,11 +522,8 @@ fn row_fields(ctx: &FuncCtx, row_ty: TypeId, name: &str) -> Result<Arc<[Composit
         let field = |(name, type_id)| CompositeField { name, type_id, dropped: false };
         return Ok(columns.into_iter().map(field).collect());
     }
-    if name.ends_with("_to_record") || name.ends_with("_to_recordset") {
-        return Err(PgError::new(
-            SqlState::SYNTAX_ERROR,
-            "a column definition list is required for functions returning \"record\"",
-        ));
+    if oid != oids::RECORD {
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("first argument of {name} must be a row type")));
     }
     Err(PgError::new(
         SqlState::FEATURE_NOT_SUPPORTED,

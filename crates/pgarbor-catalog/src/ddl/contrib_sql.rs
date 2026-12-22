@@ -101,3 +101,14 @@ pub(super) static XML2: &[&str] = &[
     "CREATE FUNCTION xpath_nodeset(text, text, text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
      RETURN xpath_nodeset($1, $2, '', $3)",
 ];
+
+/// The comments of intarray's install script.
+pub(super) static INTARRAY: &[&str] = &[
+    "COMMENT ON FUNCTION boolop(int4[], query_int) IS 'boolean operation with array'",
+    "COMMENT ON FUNCTION rboolop(query_int, int4[]) IS 'boolean operation with array'",
+    "COMMENT ON FUNCTION _int_contains(int4[], int4[]) IS 'contains'",
+    "COMMENT ON FUNCTION _int_contained(int4[], int4[]) IS 'contained in'",
+    "COMMENT ON FUNCTION _int_overlap(int4[], int4[]) IS 'overlaps'",
+    "COMMENT ON FUNCTION _int_same(int4[], int4[]) IS 'same as'",
+    "COMMENT ON FUNCTION _int_different(int4[], int4[]) IS 'different'",
+];

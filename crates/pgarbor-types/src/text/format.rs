@@ -551,6 +551,17 @@ fn parse_width_text(s: &str) -> Result<i32> {
     })
 }
 
+/// PostgreSQL's limit on a string it builds (`MaxAllocSize`): refuses to add `more` bytes to `len`.
+fn check_room(len: usize, more: usize) -> Result<()> {
+    const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+    if more < MAX_ALLOC_SIZE.saturating_sub(len) {
+        return Ok(());
+    }
+    let message = format!("string buffer exceeds maximum allowed length ({MAX_ALLOC_SIZE} bytes)");
+    Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, message)
+        .with_detail(format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.")))
+}
+
 /// Append `s` padded to `width` characters (PG text_format_append_string). A negative width
 /// implies left justification.
 fn push_padded(out: &mut String, s: &str, minus: bool, width: i32) -> Result<()> {
@@ -571,10 +582,12 @@ fn push_padded(out: &mut String, s: &str, minus: bool, width: i32) -> Result<()>
     let pad = w.saturating_sub(s.chars().count());
     if left {
         out.push_str(s);
+        check_room(out.len(), pad)?;
         for _ in 0..pad {
             out.push(' ');
         }
     } else {
+        check_room(out.len(), pad)?;
         for _ in 0..pad {
             out.push(' ');
         }

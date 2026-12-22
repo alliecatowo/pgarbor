@@ -88,7 +88,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         | "int84gt" => op_gt,
         "int2ge" | "int4ge" | "int8ge" | "int24ge" | "int42ge" | "int28ge" | "int82ge" | "int48ge"
         | "int84ge" => op_ge,
-        "btint2cmp" | "btint4cmp" | "btint8cmp" | "btint24cmp" | "btint42cmp" | "btint28cmp"
+        // Alone among these, `btint2cmp` returns the difference of its arguments.
+        "btint2cmp" => op_btint2cmp,
+        "btint4cmp" | "btint8cmp" | "btint24cmp" | "btint42cmp" | "btint28cmp"
         | "btint82cmp" | "btint48cmp" | "btint84cmp" => op_btcmp,
 
         // addition
@@ -279,6 +281,13 @@ fn op_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `btintNcmp`: -1, 0 or 1 as int4.
+fn op_btint2cmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    match args {
+        [Datum::Int2(a), Datum::Int2(b)] => Ok(Datum::Int4(i32::from(*a) - i32::from(*b))),
+        _ => Err(PgError::internal("btint2cmp expects two smallint arguments")),
+    }
+}
+
 fn op_btcmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let v = match cmp_args(args)? {
         Ordering::Less => -1,

@@ -293,10 +293,11 @@ impl AggState for ArrayAgg {
             Datum::Array(a) => a,
             other => return Err(unexpected("array_agg", other)),
         };
-        if a.dims.is_empty() {
-            return Err(PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays"));
-        }
+        // Only the first input is rejected for being empty; a later one is a dimension mismatch.
         if self.count == 0 {
+            if a.dims.is_empty() {
+                return Err(PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays"));
+            }
             if a.dims.len() + 1 > MAXDIM {
                 return Err(PgError::new(
                     SqlState::PROGRAM_LIMIT_EXCEEDED,

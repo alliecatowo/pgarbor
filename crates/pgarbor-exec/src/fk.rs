@@ -1148,6 +1148,7 @@ mod tests {
             predicate: None,
             constraint: None,
             method: IndexMethod::Btree,
+            checks: Vec::new(),
             rules: Vec::new(),
             support: Vec::new(),
             options: Vec::new(),
