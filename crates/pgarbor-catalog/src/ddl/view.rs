@@ -453,7 +453,7 @@ impl<'a> CatalogTxn<'a> {
         let rel = snap.relation(matview).ok_or_else(|| errors::cache_lookup_failed("relation", matview))?;
         matview_kind_check(rel)?;
         let index_oids: Vec<Oid> = snap.indexes_of(matview).iter().map(|ix| ix.oid).collect();
-        self.require_owner(&ObjectAddress::relation(matview))?;
+        self.env()?.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
 
         self.update_relation(matview, move |r| set_populated(r, with_data))?;
         if with_data {

@@ -270,21 +270,25 @@ impl CatalogEnv {
     }
 
     /// `mode` (`acl_mode` bit) privilege on `rel` for the current user, else 42501 `permission denied for
-    /// table <name>`. Used where PG checks a relation privilege while transforming a utility statement
-    /// (`CREATE TABLE ... LIKE`).
+    /// table <name>`. Used where PG checks a relation privilege while it looks up the relation of a utility
+    /// statement (`CREATE TABLE ... LIKE`, `REINDEX TABLE`).
     pub fn check_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<()> {
+        match self.has_relation_privilege(rel, mode)? {
+            true => Ok(()),
+            false => Err(crate::errors::permission_denied_for(rel.kind.description_word(), &rel.name)),
+        }
+    }
+
+    /// Whether the current user holds `mode` on `rel` (PG `pg_class_aclcheck`).
+    pub fn has_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<bool> {
         let cur = self.current_user();
         let snap = self.snapshot();
         if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
-            return Ok(());
+            return Ok(true);
         }
-        let eff = crate::acl::effective_acl(crate::acl::AclObject::Table, rel.owner, rel.acl.as_ref())?;
         let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        if crate::acl::has_privilege(&graph, cur, rel.owner, &eff, mode)? {
-            Ok(())
-        } else {
-            Err(crate::errors::permission_denied_for(rel.kind.description_word(), &rel.name))
-        }
+        let eff = crate::acl::effective_acl(crate::acl::AclObject::Table, rel.owner, rel.acl.as_ref())?;
+        crate::acl::has_privilege(&graph, cur, rel.owner, &eff, mode)
     }
 
     /// Type OID by catalog typname (builtin or user), honoring the search path (module docs).

@@ -315,8 +315,12 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
-            let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
-            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
+            let snap = cx.se.env.snapshot();
+            let (what, name) = match schema {
+                Some(schema) => ("schema", snap.namespace(schema).map(|n| n.name.clone())),
+                None => ("database", snap.database(cx.se.env.database()).map(|d| d.name.clone())),
+            };
+            Err(pgarbor_catalog::errors::must_be_owner(what, &name.unwrap_or_default()))
         }
     }
 }
