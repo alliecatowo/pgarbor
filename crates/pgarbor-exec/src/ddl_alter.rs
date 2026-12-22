@@ -314,6 +314,7 @@ fn is_null_at(row: &[Datum], slot: usize) -> bool {
 fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
     let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let bctx = BindContext {
         env: &env,
