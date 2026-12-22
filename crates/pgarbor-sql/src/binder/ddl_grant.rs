@@ -79,6 +79,8 @@ enum ObjType {
     Type,
     Domain,
     LargeObject,
+    ForeignDataWrapper,
+    ForeignServer,
 }
 
 impl ObjType {
@@ -91,6 +93,7 @@ impl ObjType {
             ObjType::Schema => acl_mode::ALL_SCHEMA,
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
             ObjType::Language => acl_mode::ALL_LANGUAGE,
+            ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
@@ -106,6 +109,8 @@ impl ObjType {
             ObjType::Function => "function",
             ObjType::Procedure => "procedure",
             ObjType::Language => "language",
+            ObjType::ForeignDataWrapper => "foreign-data wrapper",
+            ObjType::ForeignServer => "foreign server",
             ObjType::Type => "type",
             ObjType::Domain => "domain",
             ObjType::LargeObject => "large object",
@@ -671,6 +676,26 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                 out.push(language_target(env, language)?);
             }
             ObjType::Language
+        }
+        GrantObjects::Schemas(names)
+            if matches!(routine_keyword.as_deref(), Some("foreign-data wrapper" | "foreign server")) =>
+        {
+            let wrapper = routine_keyword.as_deref() == Some("foreign-data wrapper");
+            for name in names {
+                let name = single_name(b, name)?;
+                let snap = env.snapshot();
+                let addr = if wrapper {
+                    let w = snap.foreign_wrapper_by_name(&name);
+                    let w = w.ok_or_else(|| pgarbor_catalog::ddl::foreign::wrapper_does_not_exist(&name))?;
+                    ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid)
+                } else {
+                    let s = snap.foreign_server_by_name(&name);
+                    let s = s.ok_or_else(|| pgarbor_catalog::ddl::foreign::server_does_not_exist(&name))?;
+                    ObjectAddress::new(ObjClass::ForeignServer, s.oid)
+                };
+                out.push(Resolved { target: GrantTarget::Object(addr), name, is_sequence: false, relation: None });
+            }
+            if wrapper { ObjType::ForeignDataWrapper } else { ObjType::ForeignServer }
         }
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
             for name in names {

@@ -558,6 +558,10 @@ pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
 mod tests {
     use super::*;
 
+    fn env() -> CatalogEnv {
+        CatalogEnv::with_default_path(crate::snapshot::CatalogSnapshot::builtin_only().unwrap())
+    }
+
     #[test]
     fn rules_cover_only_implemented_classes() {
         let env = env();

@@ -105,6 +105,9 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         | ObjClass::TsDictionary
         | ObjClass::Language
         | ObjClass::Transform
+        | ObjClass::ForeignDataWrapper
+        | ObjClass::ForeignServer
+        | ObjClass::UserMapping
         | ObjClass::Statistic
         | ObjClass::EventTrigger => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
@@ -190,6 +193,9 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Conversion
         | ObjClass::Language
         | ObjClass::Transform
+        | ObjClass::ForeignDataWrapper
+        | ObjClass::ForeignServer
+        | ObjClass::UserMapping
         | ObjClass::EventTrigger => crate::ext::type_description_ext(env, addr).flatten(),
         ObjClass::AccessMethod => env.access_method_display_name(addr.oid).map(|_| "access method"),
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())

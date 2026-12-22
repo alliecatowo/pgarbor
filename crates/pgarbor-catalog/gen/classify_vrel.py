@@ -26,6 +26,7 @@ PRODUCERS = {
     "pg_proc": ["pg_proc", "pg_aggregate", "pg_operator", "pg_cast", "pg_language"],
     "pg_roles": ["pg_authid", "pg_auth_members", "pg_database", "pg_db_role_setting", "pg_tablespace",
                  "pg_roles", "pg_shadow", "pg_group", "pg_user"],
+    "foreign": ["pg_foreign_data_wrapper", "pg_foreign_server", "pg_user_mapping", "pg_user_mappings"],
     "pg_ext": ["pg_amop", "pg_amproc", "pg_conversion"],
     "pg_builtin": ["pg_collation", "pg_am", "pg_opclass", "pg_opfamily", "pg_extension",
                    "pg_available_extensions", "pg_available_extension_versions"],
@@ -39,6 +40,7 @@ PRODUCERS = {
               "pg_stat_xact_all_tables", "pg_stat_xact_user_tables", "pg_stat_xact_sys_tables"],
 }
 IS_PRODUCERS = {
+    "foreign": ["_pg_foreign_data_wrappers", "_pg_foreign_servers", "_pg_user_mappings", "foreign_data_wrapper_options", "foreign_data_wrappers", "foreign_server_options", "foreign_servers", "user_mapping_options", "user_mappings"],
     "is_core": ["schemata", "tables", "views", "sequences", "information_schema_catalog_name", "character_sets",
                 "collations", "collation_character_set_applicability", "enabled_roles", "applicable_roles",
                 "administrable_role_authorizations", "user_defined_types", "attributes",
@@ -58,10 +60,7 @@ IS_PRODUCERS = {
 # --- relations that are correctly EMPTY because PGArbor has no such objects (reason shown in docs)
 EMPTY = {
     ("pg_catalog", "pg_default_acl"): "ALTER DEFAULT PRIVILEGES is unsupported (binder 0A000), so no default ACL rows can exist",
-    ("pg_catalog", "pg_foreign_data_wrapper"): "foreign data wrappers are unsupported",
-    ("pg_catalog", "pg_foreign_server"): "foreign servers are unsupported",
     ("pg_catalog", "pg_foreign_table"): "foreign tables are unsupported",
-    ("pg_catalog", "pg_user_mapping"): "user mappings are unsupported",
     ("pg_catalog", "pg_largeobject"): "large objects are unsupported",
     ("pg_catalog", "pg_largeobject_metadata"): "large objects are unsupported",
     ("pg_catalog", "pg_parameter_acl"): "GRANT ON PARAMETER is unsupported",
@@ -88,7 +87,6 @@ EMPTY = {
     ("pg_catalog", "pg_stats"): "no planner statistics are collected",
     ("pg_catalog", "pg_stats_ext"): "extended statistics are unsupported",
     ("pg_catalog", "pg_stats_ext_exprs"): "extended statistics are unsupported",
-    ("pg_catalog", "pg_user_mappings"): "user mappings are unsupported",
     ("pg_catalog", "pg_stat_replication"): "no replication connections exist",
     ("pg_catalog", "pg_stat_replication_slots"): "replication is unsupported",
     ("pg_catalog", "pg_stat_subscription"): "logical replication is unsupported",
@@ -103,21 +101,12 @@ EMPTY = {
     ("pg_catalog", "pg_stat_recovery_prefetch"): "no recovery",
     ("pg_catalog", "pg_stat_user_functions"): "function call statistics are not collected (track_functions = none)",
     ("pg_catalog", "pg_stat_xact_user_functions"): "function call statistics are not collected",
-    ("information_schema", "_pg_foreign_data_wrappers"): "foreign data wrappers are unsupported",
-    ("information_schema", "_pg_foreign_servers"): "foreign servers are unsupported",
     ("information_schema", "_pg_foreign_table_columns"): "foreign tables are unsupported",
     ("information_schema", "_pg_foreign_tables"): "foreign tables are unsupported",
-    ("information_schema", "_pg_user_mappings"): "user mappings are unsupported",
     ("information_schema", "column_options"): "foreign tables are unsupported",
-    ("information_schema", "foreign_data_wrapper_options"): "foreign data wrappers are unsupported",
-    ("information_schema", "foreign_data_wrappers"): "foreign data wrappers are unsupported",
-    ("information_schema", "foreign_server_options"): "foreign servers are unsupported",
-    ("information_schema", "foreign_servers"): "foreign servers are unsupported",
     ("information_schema", "foreign_table_options"): "foreign tables are unsupported",
     ("information_schema", "foreign_tables"): "foreign tables are unsupported",
     ("information_schema", "transforms"): "transforms are unsupported",
-    ("information_schema", "user_mapping_options"): "user mappings are unsupported",
-    ("information_schema", "user_mappings"): "user mappings are unsupported",
 }
 
 # --- relations whose data exists in PG but PGArbor cannot serve yet: scan raises 0A000 (CAT-37)

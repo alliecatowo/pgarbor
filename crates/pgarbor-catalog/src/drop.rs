@@ -626,7 +626,10 @@ impl<'a> CatalogTxn<'a> {
                     }
                     true
                 }
-                ObjClass::AccessMethod => self.drop_ext_object(a)?,
+                ObjClass::AccessMethod
+                | ObjClass::ForeignDataWrapper
+                | ObjClass::ForeignServer
+                | ObjClass::UserMapping => self.drop_ext_object(a)?,
                 ObjClass::Tablespace | ObjClass::Policy => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }

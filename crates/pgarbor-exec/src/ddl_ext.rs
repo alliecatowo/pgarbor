@@ -13,6 +13,13 @@ use crate::result::ExecResult;
 pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     let tag = stmt.tag();
     cx.txn.check_writable(tag)?;
+    if let ExtDdl::Foreign(foreign) = stmt {
+        // A user-defined option validator runs before the row is stored.
+        let (check, _) = run_ddl(cx, |ddl| ddl.foreign_option_check(foreign))?;
+        if let Some(check) = check {
+            crate::plfunc::validate_options(cx, &check)?;
+        }
+    }
     let (_, outcome) = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),

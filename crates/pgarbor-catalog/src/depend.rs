@@ -241,6 +241,11 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 continue;
             }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
+            ExtObject::ForeignDataWrapper(w) => (ObjClass::ForeignDataWrapper, w.oid, w.owner, w.acl.as_ref()),
+            ExtObject::ForeignServer(s) => (ObjClass::ForeignServer, s.oid, s.owner, s.acl.as_ref()),
+            // The mapping of PUBLIC (user 0) belongs to no role.
+            ExtObject::UserMapping(m) if m.user == 0 => continue,
+            ExtObject::UserMapping(m) => (ObjClass::UserMapping, m.oid, m.user, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
             | ExtObject::RoleSetting(_) => continue,
@@ -707,6 +712,22 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         // A built-in routine depends on nothing that can be dropped.
         ExtObject::BuiltinRoutineAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
+        ExtObject::ForeignDataWrapper(w) => {
+            let me = ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid);
+            for f in [w.handler, w.validator] {
+                if f != 0 {
+                    push(out, me, proc(f), DepType::Normal);
+                }
+            }
+        }
+        ExtObject::ForeignServer(s) => {
+            let me = ObjectAddress::new(ObjClass::ForeignServer, s.oid);
+            push(out, me, ObjectAddress::new(ObjClass::ForeignDataWrapper, s.wrapper), DepType::Normal);
+        }
+        ExtObject::UserMapping(m) => {
+            let me = ObjectAddress::new(ObjClass::UserMapping, m.oid);
+            push(out, me, ObjectAddress::new(ObjClass::ForeignServer, m.server), DepType::Normal);
+        }
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
             push(out, me, proc(a.handler), DepType::Normal);

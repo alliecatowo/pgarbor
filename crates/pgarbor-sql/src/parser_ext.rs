@@ -13,6 +13,7 @@ use super::{is_eof, is_word, parse_drop_behavior, parse_if_exists, role_spec, Cx
 use crate::diag;
 use crate::strict_check::NON_COLID_KEYWORDS;
 use crate::ext_stmt::*;
+use pgarbor_catalog::ddl::foreign::OptionAction;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
     ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg, UserDefinedTypeCompositeAttributeDef,
@@ -44,6 +45,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return true;
     }
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
+        return true;
+    }
+    if is_foreign_object(&h) {
         return true;
     }
     if is_depends_on_extension(tokens) {
@@ -97,6 +101,16 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
             "SERVER", "FOREIGN", "LANGUAGE", "PROCEDURAL"].iter().any(|w| at(2, w));
     }
     false
+}
+
+/// CREATE, ALTER or DROP of a FOREIGN DATA WRAPPER, a SERVER or a USER MAPPING. `mapping` is also a role name:
+/// only FOR or IF after it makes the statement one on a mapping.
+fn is_foreign_object(h: &[String]) -> bool {
+    let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
+    (at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP"))
+        && (at(1, "SERVER")
+            || (at(1, "FOREIGN") && at(2, "DATA") && at(3, "WRAPPER"))
+            || (at(1, "USER") && at(2, "MAPPING") && (at(3, "FOR") || at(3, "IF"))))
 }
 
 /// `ALTER ... DEPENDS ON EXTENSION`, for every object kind that has it.
@@ -193,6 +207,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
         return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
+    }
+    if is_foreign_object(&h) {
+        let stmt = parse_foreign_object(cx)?;
+        cx.finish()?;
+        return Ok(ExtStmt::Foreign(stmt));
     }
     if let Some(v) = drop_enum_value_at(&cx.tokens) {
         let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
@@ -886,6 +905,156 @@ fn alter_act(cx: &mut Cx<'_>, rename: bool, owner: bool, schema: bool) -> Result
         return Ok(AlterAct::SetSchema(cx.ident()?));
     }
     Err(cx.fail_here())
+}
+
+// ------------------------------------------------------------------------------------------------
+// foreign data objects
+
+fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
+    let create = cx.word("CREATE");
+    let alter = !create && cx.word("ALTER");
+    if !create && !alter {
+        cx.expect_word("DROP")?;
+    }
+    if cx.word("USER") {
+        cx.expect_word("MAPPING")?;
+        let if_not_exists = create && if_not_exists(cx)?;
+        let if_exists = !create && !alter && parse_if_exists(cx)?;
+        cx.expect_word("FOR")?;
+        let user = mapping_user(cx)?;
+        cx.expect_word("SERVER")?;
+        let server = cx.ident()?;
+        return Ok(if create {
+            ForeignStmt::CreateMapping { if_not_exists, user, server, options: create_options(cx)? }
+        } else if alter {
+            ForeignStmt::AlterMapping { user, server, options: alter_options(cx)? }
+        } else {
+            ForeignStmt::DropMapping { if_exists, user, server }
+        });
+    }
+    let server = cx.word("SERVER");
+    if !server {
+        cx.expect_word("FOREIGN")?;
+        cx.expect_word("DATA")?;
+        cx.expect_word("WRAPPER")?;
+    }
+    if !create && !alter {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.ident())?;
+        return Ok(ForeignStmt::Drop { server, if_exists, names, cascade: parse_drop_behavior(cx) });
+    }
+    if create && server {
+        let if_not_exists = if_not_exists(cx)?;
+        let name = cx.ident()?;
+        let server_type = if cx.word("TYPE") { Some(sconst(cx)?) } else { None };
+        let version = server_version(cx)?.flatten();
+        cx.expect_word("FOREIGN")?;
+        cx.expect_word("DATA")?;
+        cx.expect_word("WRAPPER")?;
+        let wrapper = cx.ident()?;
+        let options = create_options(cx)?;
+        return Ok(ForeignStmt::CreateServer { if_not_exists, name, server_type, version, wrapper, options });
+    }
+    let name = cx.ident()?;
+    if alter && (at_word(cx, "RENAME") || at_word(cx, "OWNER")) {
+        return Ok(ForeignStmt::Alter { server, name, action: alter_act(cx, true, true, false)? });
+    }
+    if server {
+        let version = server_version(cx)?;
+        let options = if version.is_none() || at_word(cx, "OPTIONS") { alter_options(cx)? } else { Vec::new() };
+        return Ok(ForeignStmt::AlterServer { name, version, options });
+    }
+    let functions = wrapper_functions(cx)?;
+    let options = if create {
+        create_options(cx)?
+    } else if functions.is_empty() || at_word(cx, "OPTIONS") {
+        alter_options(cx)?
+    } else {
+        Vec::new()
+    };
+    Ok(ForeignStmt::Wrapper { create, name, functions, options })
+}
+
+/// gram.y `auth_ident`: a role specification, or `USER` for the current one.
+fn mapping_user(cx: &mut Cx<'_>) -> Result<Ident> {
+    let t = cx.peek();
+    if cx.word("USER") {
+        return Ok(Ident { value: "CURRENT_USER".to_string(), quote_style: None, span: t.span.clone() });
+    }
+    role_spec(cx)
+}
+
+/// `VERSION 'x' | VERSION NULL`.
+fn server_version(cx: &mut Cx<'_>) -> Result<Option<Option<String>>> {
+    if !cx.word("VERSION") {
+        return Ok(None);
+    }
+    Ok(Some(if cx.word("NULL") { None } else { Some(sconst(cx)?) }))
+}
+
+/// gram.y `fdw_options`.
+fn wrapper_functions(cx: &mut Cx<'_>) -> Result<Vec<WrapperFunction>> {
+    let mut out = Vec::new();
+    loop {
+        let pos = pos_here(cx);
+        let no = cx.word("NO");
+        let validator = if cx.word("VALIDATOR") {
+            true
+        } else if cx.word("HANDLER") {
+            false
+        } else if no {
+            return Err(cx.fail_here());
+        } else {
+            return Ok(out);
+        };
+        let function = if no { None } else { Some(cx.object_name()?) };
+        out.push(WrapperFunction { validator, function, pos });
+    }
+}
+
+/// `[OPTIONS (name 'value', ...)]`.
+fn create_options(cx: &mut Cx<'_>) -> Result<Vec<OptionElem>> {
+    if !cx.word("OPTIONS") {
+        return Ok(Vec::new());
+    }
+    cx.expect_token(&Token::LParen)?;
+    let options = cx.comma_list(|c| {
+        Ok(OptionElem { action: OptionAction::Add, name: option_name(c)?, value: sconst(c)? })
+    })?;
+    cx.expect_token(&Token::RParen)?;
+    Ok(options)
+}
+
+/// `OPTIONS ([ADD | SET | DROP] name ['value'], ...)`.
+fn alter_options(cx: &mut Cx<'_>) -> Result<Vec<OptionElem>> {
+    cx.expect_word("OPTIONS")?;
+    cx.expect_token(&Token::LParen)?;
+    let options = cx.comma_list(|c| {
+        let first = option_name(c)?;
+        // The keywords are option names too: `set 'x'` adds an option called set.
+        if let Some(value) = c.string_const() {
+            return Ok(OptionElem { action: OptionAction::Add, name: first, value });
+        }
+        let action = match first.value.to_ascii_uppercase().as_str() {
+            "ADD" if first.quote_style.is_none() => OptionAction::Add,
+            "SET" if first.quote_style.is_none() => OptionAction::Set,
+            "DROP" if first.quote_style.is_none() => OptionAction::Drop,
+            _ => return Err(c.fail_here()),
+        };
+        let name = option_name(c)?;
+        let value = if action == OptionAction::Drop { String::new() } else { sconst(c)? };
+        Ok(OptionElem { action, name, value })
+    })?;
+    cx.expect_token(&Token::RParen)?;
+    Ok(options)
+}
+
+/// gram.y `generic_option_name`, a ColLabel: reserved words are allowed.
+fn option_name(cx: &mut Cx<'_>) -> Result<Ident> {
+    let t = cx.peek();
+    let Token::Word(w) = &t.token else { return Err(cx.fail_at(&t)) };
+    cx.p.next_token();
+    Ok(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span.clone() })
 }
 
 // ------------------------------------------------------------------------------------------------

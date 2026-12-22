@@ -153,6 +153,21 @@ pub(crate) fn validate_function(cx: &mut ExecContext, validator: Oid, func: Oid)
     Ok(())
 }
 
+/// Call the user function that validates the options of a foreign object. No options are an empty array;
+/// the result is ignored.
+pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {
+    let f = lookup(cx, check.validator)?;
+    let null_is_void = f.ret == pgarbor_types::oids::VOID && f.language != pgarbor_catalog::builtin::LANG_SQL;
+    let ret = TypeId::of(f.ret);
+    let args = vec![pgarbor_catalog::vrel::rowbuild::d::text_array(&check.options), Datum::Oid(check.catalog)];
+    let types = vec![TypeId::TEXT_ARRAY, TypeId::of(pgarbor_types::oids::OID)];
+    let out = call_checked_function(cx, f, args, types, ret, false, false)?;
+    if out.into_scalar().is_null() && !null_is_void {
+        return Err(PgError::internal(format!("function {} returned NULL", check.validator)));
+    }
+    Ok(())
+}
+
 /// Run a function after its EXECUTE privilege has been checked for the appropriate role.
 pub(crate) fn call_checked_function(
     cx: &mut ExecContext,

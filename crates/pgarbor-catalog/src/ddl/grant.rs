@@ -133,6 +133,8 @@ enum Found {
     BuiltinRoutine(&'static BuiltinProc),
     Database(Database),
     Language(Language),
+    ForeignDataWrapper(ForeignDataWrapper),
+    ForeignServer(ForeignServer),
     LargeObject(Oid, Oid),
 }
 
@@ -291,6 +293,14 @@ impl<'a> CatalogTxn<'a> {
                 // `sql` and `plpgsql` rows are built in, so their ACL has nowhere to be stored yet.
                 _ => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on built-in languages")),
             },
+            ObjClass::ForeignDataWrapper => match self.ext_object(oid) {
+                Some(ExtObject::ForeignDataWrapper(w)) => Ok(Found::ForeignDataWrapper(w)),
+                _ => Err(errors::cache_lookup_failed("foreign-data wrapper", oid)),
+            },
+            ObjClass::ForeignServer => match self.ext_object(oid) {
+                Some(ExtObject::ForeignServer(s)) => Ok(Found::ForeignServer(s)),
+                _ => Err(errors::cache_lookup_failed("foreign server", oid)),
+            },
             // Tablespace ACLs need storage that the v1 catalog data does not have yet.
             ObjClass::Tablespace => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on tablespace objects")),
             // Not GRANT targets (PG `ExecGrantStmt_oids` / `objectNamesToOids` reject them by grammar).
@@ -408,6 +418,18 @@ impl<'a> CatalogTxn<'a> {
                     revoke,
                 )?;
                 self.put_ext(ExtObject::Language(l))
+            }
+            Found::ForeignDataWrapper(mut w) => {
+                let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign-data wrapper")?;
+                let kind = AclObject::ForeignDataWrapper;
+                w.acl = self.grant_plain(snap, kind, &w.name, w.owner, w.acl.as_ref(), bits, spec, revoke)?;
+                self.put_ext(ExtObject::ForeignDataWrapper(w))
+            }
+            Found::ForeignServer(mut s) => {
+                let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign server")?;
+                let kind = AclObject::ForeignServer;
+                s.acl = self.grant_plain(snap, kind, &s.name, s.owner, s.acl.as_ref(), bits, spec, revoke)?;
+                self.put_ext(ExtObject::ForeignServer(s))
             }
             Found::BuiltinRoutine(p) => {
                 let word = if p.kind == ProcKind::Procedure { "procedure" } else { "function" };

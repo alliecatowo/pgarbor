@@ -70,6 +70,8 @@ pub enum AclObject {
     Type,
     Tablespace,
     LargeObject,
+    ForeignDataWrapper,
+    ForeignServer,
 }
 
 impl AclObject {
@@ -89,6 +91,7 @@ impl AclObject {
             AclObject::Type => ALL_TYPE,
             AclObject::Tablespace => CREATE,
             AclObject::LargeObject => SELECT | UPDATE,
+            AclObject::ForeignDataWrapper | AclObject::ForeignServer => USAGE,
         }
     }
     /// Words for error messages (`permission denied for table t`): `table`, `sequence`, `column`,
@@ -105,6 +108,8 @@ impl AclObject {
             AclObject::Type => "type",
             AclObject::Tablespace => "tablespace",
             AclObject::LargeObject => "large object",
+            AclObject::ForeignDataWrapper => "foreign-data wrapper",
+            AclObject::ForeignServer => "foreign server",
         }
     }
 }
@@ -164,6 +169,7 @@ pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {
         AclObject::Type => (USAGE, ALL_TYPE),
         AclObject::Tablespace => (0, CREATE),
         AclObject::LargeObject => (0, SELECT | UPDATE),
+        AclObject::ForeignDataWrapper | AclObject::ForeignServer => (0, USAGE),
     };
     let mut acl: Acl = Vec::with_capacity(2);
     if public != 0 {

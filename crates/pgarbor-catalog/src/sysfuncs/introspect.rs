@@ -645,7 +645,9 @@ fn acldefault_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         't' => AclObject::Tablespace,
         'L' => AclObject::LargeObject,
         'T' => AclObject::Type,
-        'p' | 'F' | 'S' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
+        'F' => AclObject::ForeignDataWrapper,
+        'S' => AclObject::ForeignServer,
+        'p' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
     let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(ctx, i))).collect();

@@ -167,7 +167,8 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
-            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language => addr.class.classid(),
+            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -290,12 +291,15 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::TsDict(d) => d.owner,
                     ExtObject::Language(l) => l.owner,
                     ExtObject::EventTrigger(t) => t.owner,
+                    ExtObject::ForeignDataWrapper(w) => w.owner,
+                    ExtObject::ForeignServer(s) => s.owner,
                     ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
                     | ExtObject::AccessMethod(_)
-                    // REASSIGN OWNED leaves default privileges to DROP OWNED.
+                    // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
+                    | ExtObject::UserMapping(_)
                     | ExtObject::BuiltinRoutineAcl(_)
                     | ExtObject::DefaultAcl(_)
                     | ExtObject::RoleSetting(_) => return false,
@@ -315,6 +319,14 @@ impl<'a> CatalogTxn<'a> {
                 ExtObject::Language(mut language) => {
                     self.set_language_owner(&mut language, new_owner)?;
                     self.put_ext(ExtObject::Language(language))?;
+                    continue;
+                }
+                ExtObject::ForeignDataWrapper(wrapper) => {
+                    self.set_wrapper_owner(wrapper, new_owner)?;
+                    continue;
+                }
+                ExtObject::ForeignServer(server) => {
+                    self.set_server_owner(server, new_owner)?;
                     continue;
                 }
                 ExtObject::Operator(_) => ObjClass::Operator,

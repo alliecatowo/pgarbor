@@ -1375,6 +1375,7 @@ mod tests {
                 })
                 .collect();
             let ispec = IndexSpec {
+                user_am: 0,
                 table: tbl,
                 name: Some(name.to_string()),
                 unique,

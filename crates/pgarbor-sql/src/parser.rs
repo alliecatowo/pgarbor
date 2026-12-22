@@ -2472,6 +2472,9 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     if large_object_privilege_statement(&toks).is_some() {
         return Some("large object");
     }
+    if let Some((_, kind)) = foreign_privilege_statement(&toks) {
+        return Some(kind);
+    }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
@@ -5668,6 +5671,31 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
+/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
+/// spelled `SCHEMA`, and the kind.
+fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    if word(on + 1).as_deref() != Some("FOREIGN") {
+        return None;
+    }
+    let (rest, kind) = match (word(on + 2).as_deref(), word(on + 3).as_deref()) {
+        (Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
+        (Some("SERVER"), _) => (1, "foreign server"),
+        _ => return None,
+    };
+    let mut out = toks.to_vec();
+    out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
+    for k in 0..rest {
+        out[sig[on + 2 + k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    }
+    Some((out, kind))
+}
+
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
 /// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
@@ -6699,6 +6727,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
+    let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
     // kind back from the statement text ([`grant_routine_text`]).
     let toks = match type_privilege_statement(&toks) {

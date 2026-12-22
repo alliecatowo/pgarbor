@@ -1303,6 +1303,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         },
         ObjClass::Statistic => env.format_statistic(oid)?.map(|n| format!("statistics object {n}")),
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
+        ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|w| format!("foreign-data wrapper {}", w.name)),
+        ObjClass::ForeignServer => env.snapshot().foreign_server(oid).map(|s| format!("server {}", s.name)),
+        ObjClass::UserMapping => user_mapping_identity(env, oid).map(|(user, server)| format!("user mapping for {user} on server {server}")),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
                 "transform for {} language {}",
@@ -1314,6 +1317,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         _ => return Ok(None),
     };
     Ok(Some(s))
+}
+
+/// The role and server names of a user mapping.
+pub fn user_mapping_identity(env: &CatalogEnv, oid: Oid) -> Option<(String, String)> {
+    let snap = env.snapshot();
+    let mapping = snap.user_mappings().find(|m| m.oid == oid)?;
+    let server = snap.foreign_server(mapping.server)?;
+    Some((snap.mapping_user_name(mapping.user), server.name.clone()))
 }
 
 /// `pg_identify_object(...).type` words for the classes of [`describe_ext`].
@@ -1335,6 +1346,9 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
+        ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|_| "foreign-data wrapper"),
+        ObjClass::ForeignServer => env.snapshot().foreign_server(oid).map(|_| "server"),
+        ObjClass::UserMapping => user_mapping_identity(env, oid).map(|_| "user mapping"),
         _ => return None,
     })
 }
@@ -1367,6 +1381,10 @@ impl CatalogEnv {
             }
             ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
+            ObjClass::ForeignDataWrapper => {
+                self.snapshot().foreign_wrapper(oid).map(|w| (w.owner, "foreign-data wrapper", w.name.clone()))
+            }
+            ObjClass::ForeignServer => self.snapshot().foreign_server(oid).map(|s| (s.owner, "foreign server", s.name.clone())),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),
                 None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| (e.owner, "extension", e.name.to_string())),

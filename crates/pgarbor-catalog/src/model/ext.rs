@@ -293,6 +293,46 @@ pub struct AccessMethod {
     pub handler: Oid,
 }
 
+/// An `OPTIONS` list in stored order.
+pub type GenericOptions = Vec<(String, String)>;
+
+/// A `pg_foreign_data_wrapper` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignDataWrapper {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    /// `pg_proc` OID, 0 = NO HANDLER.
+    pub handler: Oid,
+    /// `pg_proc` OID, 0 = NO VALIDATOR.
+    pub validator: Oid,
+    pub acl: Option<Acl>,
+    pub options: GenericOptions,
+}
+
+/// A `pg_foreign_server` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignServer {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    pub wrapper: Oid,
+    pub server_type: Option<String>,
+    pub version: Option<String>,
+    pub acl: Option<Acl>,
+    pub options: GenericOptions,
+}
+
+/// A `pg_user_mapping` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserMapping {
+    pub oid: Oid,
+    /// 0 = PUBLIC.
+    pub user: Oid,
+    pub server: Oid,
+    pub options: GenericOptions,
+}
+
 /// `proacl` of a built-in routine that GRANT or REVOKE changed. The rest of its `pg_proc` row stays compiled in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltinRoutineAcl {
@@ -329,6 +369,10 @@ pub enum ExtObject {
     RoleSetting(RoleSetting),
     // Appended after RoleSetting (persisted encoding).
     BuiltinRoutineAcl(BuiltinRoutineAcl),
+    // Appended after BuiltinRoutineAcl (persisted encoding).
+    ForeignDataWrapper(ForeignDataWrapper),
+    ForeignServer(ForeignServer),
+    UserMapping(UserMapping),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -363,6 +407,9 @@ impl ExtObject {
             ExtObject::DefaultAcl(d) => d.oid,
             ExtObject::RoleSetting(s) => s.oid,
             ExtObject::BuiltinRoutineAcl(a) => a.oid,
+            ExtObject::ForeignDataWrapper(w) => w.oid,
+            ExtObject::ForeignServer(s) => s.oid,
+            ExtObject::UserMapping(m) => m.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

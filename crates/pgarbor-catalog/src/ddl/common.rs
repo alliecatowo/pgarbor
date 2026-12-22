@@ -160,6 +160,9 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Cast => "cast",
         ObjClass::Language => "language",
         ObjClass::AccessMethod => "access method",
+        ObjClass::ForeignDataWrapper => "foreign-data wrapper",
+        ObjClass::ForeignServer => "foreign server",
+        ObjClass::UserMapping => "user mapping",
         ObjClass::Extension => "extension",
         ObjClass::Trigger => "trigger",
         ObjClass::Policy => "policy",
@@ -477,7 +480,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
-            | ObjClass::Language
+            | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
@@ -555,7 +559,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
-            | ObjClass::Language
+            | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
