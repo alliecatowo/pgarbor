@@ -56,5 +56,6 @@ fn alter_type_reaches_range_types_and_refuses_a_multirange_owner() {
     execute(&mut s, "CREATE SCHEMA s1");
     execute(&mut s, "ALTER TYPE fr RENAME TO fr2");
     execute(&mut s, "ALTER TYPE fr2 SET SCHEMA s1");
-    assert_eq!(rows(&mut s, "SELECT s1.fr2(1, 2)::text"), vec![vec![Datum::Text("[1,2)".into())]]);
+    // As in PostgreSQL, the constructor functions keep their name and schema.
+    assert_eq!(rows(&mut s, "SELECT fr(1, 2)::text"), vec![vec![Datum::Text("[1,2)".into())]]);
 }

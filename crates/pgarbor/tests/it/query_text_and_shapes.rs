@@ -3,7 +3,8 @@ use crate::support::{execute, rows, session};
 use pgarbor::{Database, Datum, Session};
 
 fn definition(s: &mut Session, query: &str) -> String {
-    execute(s, &format!("CREATE OR REPLACE VIEW v AS {query}"));
+    execute(s, "DROP VIEW IF EXISTS v");
+    execute(s, &format!("CREATE VIEW v AS {query}"));
     match rows(s, "SELECT pg_get_viewdef('v')").into_iter().flatten().next() {
         Some(Datum::Text(text)) => text.split_whitespace().collect::<Vec<_>>().join(" "),
         other => panic!("no definition: {other:?}"),
