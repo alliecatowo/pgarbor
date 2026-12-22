@@ -292,16 +292,27 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let cascade = matches!(t.cascade, Some(CascadeOption::Cascade));
     let env = b.env;
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
+    let snap = env.snapshot();
     for target in &t.table_names {
-        // `BoundTruncate` carries no ONLY flag, so `TRUNCATE ONLY` would also truncate descendants;
-        // refuse it rather than run the wrong statement.
-        if target.only {
-            return Err(diag::unsupported_construct("TRUNCATE ONLY", b.pos(&target.name)));
-        }
         let q = name_of(b, &target.name)?;
         let oid = truncate_target(env, &q)?;
-        if !tables.contains(&oid) {
-            tables.push(oid);
+        if target.only {
+            // PG `ExecuteTruncate`: a partitioned table has no rows of its own to truncate.
+            if snap.relation(oid).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
+                    .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
+            }
+            if !tables.contains(&oid) {
+                tables.push(oid);
+            }
+            continue;
+        }
+        // Without ONLY the table and all of its inheritance descendants are truncated (PG
+        // `find_all_inheritors`), each listed once in breadth-first order.
+        for member in snap.inheritance_tree(oid) {
+            if !tables.contains(&member) {
+                tables.push(member);
+            }
         }
     }
     Ok(BoundStatement::Truncate(BoundTruncate { tables, restart_identity, cascade }))
@@ -879,10 +890,10 @@ mod tests {
     }
 
     #[test]
-    fn truncate_only_is_refused_with_0a000() -> Result<()> {
+    fn truncate_only_on_plain_table_binds() -> Result<()> {
         let env = env_with_table("t")?;
-        let err = with_binder(&env, "truncate only t", bind_truncate).err().expect("TRUNCATE ONLY must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+        let bound = with_binder(&env, "truncate only t", bind_truncate)?;
+        assert!(matches!(bound, BoundStatement::Truncate(ref t) if t.tables.len() == 1));
         Ok(())
     }
 
