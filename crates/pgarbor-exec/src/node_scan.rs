@@ -55,7 +55,7 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
-use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, ValuesScan, VirtualScan};
+use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
@@ -616,9 +616,51 @@ impl RowSource for IndexScanSource {
     }
 }
 
+/// The rowids a btree range leads to, for a bitmap scan.
+pub(crate) struct RowidSource(IndexScanSource);
+
+impl RowidSource {
+    pub fn new(table: &TableRef, index: &IndexRef, bounds: &IndexBounds, b: &mut BuildCtx) -> Result<RowidSource> {
+        let scan = IndexScan {
+            table: table.clone(),
+            index: index.clone(),
+            bounds: bounds.clone(),
+            index_cond: Vec::new(),
+            recheck_index_cond: false,
+            filter: None,
+            direction: ScanDirection::Forward,
+            with_rowid: false,
+            needed: vec![false; table.ncols as usize],
+        };
+        index_scan_source(&scan, b).map(RowidSource)
+    }
+
+    /// All of them, ascending. The bounds are evaluated anew on every call.
+    pub fn rowids(&mut self, ex: &mut Executor) -> Result<Vec<u64>> {
+        let scan = &mut self.0;
+        if !scan.locked {
+            lock_scan_relation(ex, scan.relid, &scan.table_name)?;
+            scan.locked = true;
+        }
+        scan.start(ex)?;
+        let mut rowids = Vec::new();
+        while let Some((_, value)) = scan.next_entry(ex)? {
+            ex.tick(&mut scan.counter)?;
+            rowids.push(rowid_of_entry_value(&value)?);
+        }
+        rowids.sort_unstable();
+        rowids.dedup();
+        Ok(rowids)
+    }
+}
+
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
+    Ok(Box::new(index_scan_source(n, b)?))
+}
+
+fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource> {
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();
     let nrange = usize::from(n.bounds.lower.is_some() || n.bounds.upper.is_some());
@@ -635,7 +677,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         .iter()
         .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first })
         .collect();
-    Ok(Box::new(IndexScanSource {
+    Ok(IndexScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),
         td,
@@ -663,7 +705,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         cur_done: false,
         after: None,
         buf: VecDeque::new(),
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

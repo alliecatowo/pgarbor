@@ -32,6 +32,8 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use pgarbor_catalog::model::stats::IndexStats;
+use pgarbor_types::physical::btree_pages;
 use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
@@ -126,6 +128,30 @@ fn with_executor<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Executor) -> Resul
     f(&mut ex)
 }
 
+/// `pg_class.relpages` and `reltuples` of a table and its new index (PG `index_update_stats`). An empty
+/// table keeps "never counted".
+fn record_build(cx: &mut ExecContext, table: Oid, index: Oid, counts: index_maint::BuildCounts) -> Result<()> {
+    if counts.rows == 0 {
+        return Ok(());
+    }
+    let average = usize::try_from(counts.key_bytes / counts.entries.max(1)).unwrap_or(usize::MAX);
+    let built = IndexStats {
+        index,
+        pages: i32::try_from(btree_pages(counts.entries, average)).unwrap_or(i32::MAX),
+        tuples: counts.entries as f32,
+        columns: Vec::new(),
+    };
+    crate::ddl_driver::run_ddl(cx, move |d| {
+        d.update_stats(table, |s| {
+            s.pages = i32::try_from(counts.pages).unwrap_or(i32::MAX);
+            s.tuples = counts.rows as f32;
+            s.indexes.retain(|i| i.index != index);
+            s.indexes.push(built);
+        })
+    })
+    .map(|_| ())
+}
+
 /// Execute one follow-up that needs only the executor (not `PopulateMatView` / `RewriteTable`).
 fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
     match fu {
@@ -134,7 +160,8 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
             let idx = td.index(*index).ok_or_else(|| {
                 PgError::internal(format!("index {index} of relation {table} is not a maintained index"))
             })?;
-            index_maint::build_index(ex, &td, idx)?;
+            let counts = index_maint::build_index(ex, &td, idx)?;
+            record_build(ex.cx, *table, *index, counts)?;
         }
         FollowUp::ValidateNotNull { table, attnum } => {
             let td = tabledesc::build_table_desc(ex.se(), *table)?;

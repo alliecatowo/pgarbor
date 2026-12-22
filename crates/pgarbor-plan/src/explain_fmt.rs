@@ -599,7 +599,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.recheck.iter());
             v.extend(n.filter.iter());
         }
-        NodeKind::BitmapIndexScan(n) => v.extend(n.probes.iter().filter_map(|p| p.test.value())),
+        NodeKind::BitmapIndexScan(n) => {
+            v.extend(n.probes.iter().filter_map(|p| p.test.value()));
+            v.extend(n.bounds.iter().flat_map(|b| b.values()));
+        }
         NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {

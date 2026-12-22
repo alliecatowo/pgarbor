@@ -58,14 +58,16 @@ use pgarbor_types::registry::element_type_of;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::bitmap::key_expr;
-use crate::context::PlannerState;
+use crate::context::{PlanOptions, PlannerState};
 use crate::cost;
 use crate::logical::{LogicalScan, ScanSource};
 use crate::plan::{
-    Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
+    BitmapHeapScan, BitmapIndexScan, Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
 };
 use crate::predicate::implied_by;
+use crate::relstats::RelEstimate;
+use crate::scan_cost::{self, Cost, IndexSearch};
 use crate::simplify::{make_and, split_conjuncts};
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
@@ -643,8 +645,14 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     n.vars = vars;
     // Read and filter every input row, but only emit the estimated matches.
     let rows = cost::estimate_scan_rows(st, scan)?;
-    let cpu = CPU_TUPLE_COST + scan.quals.len() as f64 * cost::CPU_OPERATOR_COST;
-    n.est = estimate(rows, base * cpu + pages * SEQ_PAGE_COST, width);
+    let total = match RelEstimate::of(st, table.oid) {
+        Some(rel) => scan_cost::sequential(&rel, &scan.quals).total,
+        None => {
+            let cpu = CPU_TUPLE_COST + scan.quals.len() as f64 * cost::CPU_OPERATOR_COST;
+            base * cpu + pages * SEQ_PAGE_COST
+        }
+    };
+    n.est = estimate(rows, total, width);
     Ok(n)
 }
 
@@ -734,6 +742,101 @@ pub fn choose_scan(
     wanted_order: Option<&[SortKeySpec]>,
     want_ordered_scan_for_limit: bool,
 ) -> Result<PlanNode> {
+    choose(st, scan, wanted_order, want_ordered_scan_for_limit, false)
+}
+
+/// The path for the inner side of a nested loop, whose conditions name columns of the outer row. It runs
+/// once per outer row, so an index that bounds it is used whatever one scan would cost.
+pub(crate) fn choose_lookup(st: &mut PlannerState, scan: &LogicalScan) -> Result<PlanNode> {
+    choose(st, scan, None, false, true)
+}
+
+/// The ways to read a table that a btree index bounds.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Seq,
+    Index,
+    Bitmap,
+}
+
+/// The cheapest way that is not switched off. A scan in index order saves the sort that `ordered` says
+/// the others need.
+///
+/// A sequential scan competes only when index scans are off. The recorded size is as old as the last ANALYZE
+/// or index build and nothing tells how much the table has grown since, so reading all of a table that
+/// was small then could take arbitrarily long; an index that bounds the scan never does.
+fn cheapest(options: &PlanOptions, rel: &RelEstimate, search: &IndexSearch, m: &IndexMatch, quals: &[BoundExpr], ordered: bool) -> Way {
+    let rows = rel.rows(quals);
+    let sort = |c: Cost| if ordered { c.sorted(rows) } else { c };
+    let bitmap = sort(scan_cost::bitmap_scan(rel, search, quals));
+    if options.enable_indexscan {
+        let index = scan_cost::index_scan(rel, search, &m.remaining);
+        return if options.enable_bitmapscan && bitmap.beats(index) { Way::Bitmap } else { Way::Index };
+    }
+    let seq = sort(scan_cost::sequential(rel, quals));
+    if options.enable_bitmapscan && (!options.enable_seqscan || bitmap.beats(seq)) {
+        Way::Bitmap
+    } else {
+        Way::Seq
+    }
+}
+
+/// Bitmap scan over the range of a btree index: the rowids first, then the rows in physical order.
+#[allow(clippy::too_many_arguments)]
+fn btree_bitmap_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    idx: &Index,
+    predicate: &[BoundExpr],
+    m: IndexMatch,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    (rel, search): (&RelEstimate, &IndexSearch),
+) -> PlanNode {
+    let mut recheck = m.consumed.clone();
+    recheck.extend(predicate.iter().filter(|p| !implied_by(&m.consumed, p)).cloned());
+    // A row that passes the recheck passes every condition the recheck implies.
+    let filter: Vec<BoundExpr> = m
+        .remaining
+        .into_iter()
+        .filter(|q| q.volatility() != Volatility::Immutable || !implied_by(&recheck, q))
+        .collect();
+    let mut source = st.new_node(
+        NodeKind::BitmapIndexScan(BitmapIndexScan {
+            table: table.clone(),
+            index: index_ref(idx),
+            probes: Vec::new(),
+            bounds: Some(IndexBounds { eq: m.eq, lower: m.lower, upper: m.upper }),
+            index_cond: m.consumed,
+        }),
+        crate::bitmap::bitmap_out(),
+    );
+    source.vars = vars.clone();
+    source.est = Estimate { startup_cost: 0.0, total_cost: search.cost.total, rows: search.rows, width: 0 };
+    let total = scan_cost::bitmap_scan(rel, search, &scan.quals);
+    let width = cost::output_width(&out);
+    let node = BitmapHeapScan {
+        table: table.clone(),
+        source,
+        recheck,
+        filter: make_and(filter),
+        with_rowid: scan.with_rowid,
+        needed: vec![true; out.len()],
+    };
+    let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out);
+    n.vars = vars;
+    n.est = Estimate { startup_cost: total.startup, total_cost: total.total, rows: rel.rows(&scan.quals), width };
+    n
+}
+
+fn choose(
+    st: &mut PlannerState,
+    scan: &LogicalScan,
+    wanted_order: Option<&[SortKeySpec]>,
+    want_ordered_scan_for_limit: bool,
+    lookup: bool,
+) -> Result<PlanNode> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
         ScanSource::Sample { table, .. } => (table, false),
@@ -781,13 +884,6 @@ pub fn choose_scan(
         return Ok(n);
     }
 
-    if !st.ctx.options.enable_indexscan {
-        if let Some(n) = bitmap_path(st, scan, table, &out, &vars, base)? {
-            return Ok(n);
-        }
-        return seq_scan_node(st, scan, table, out, vars, base);
-    }
-
     let env: &CatalogEnv = st.ctx.env;
     let infos = collect_infos(env, quals, rt, false);
 
@@ -807,7 +903,7 @@ pub fn choose_scan(
         let rank: u8 = match &m {
             Some(x) if x.unique_point => 3,
             Some(_) => 2,
-            None if dir.is_some() && want_ordered_scan_for_limit => 1,
+            None if dir.is_some() && want_ordered_scan_for_limit && st.ctx.options.enable_indexscan => 1,
             None => continue,
         };
         let (eq_cols, ranged) = match &m {
@@ -832,6 +928,27 @@ pub fn choose_scan(
     }
     match best {
         Some((_, idx, predicate, m, dir)) => {
+            let rel = RelEstimate::of(st, table.oid);
+            let search = rel.as_ref().map(|r| scan_cost::btree_search(r, idx, &predicate, m.as_ref()));
+            let options = &st.ctx.options;
+            let way = match (&rel, &search, &m) {
+                (Some(rel), Some(search), Some(m)) if !lookup => {
+                    if dir.is_some() && want_ordered_scan_for_limit && options.enable_indexscan {
+                        Way::Index
+                    } else {
+                        cheapest(options, rel, search, m, quals, dir.is_some())
+                    }
+                }
+                _ if options.enable_indexscan || m.is_none() => Way::Index,
+                _ => Way::Seq,
+            };
+            match (way, &rel, &search, m.clone()) {
+                (Way::Seq, ..) => return seq_scan_node(st, scan, table, out, vars, base),
+                (Way::Bitmap, Some(rel), Some(search), Some(m)) => {
+                    return Ok(btree_bitmap_node(st, scan, table, idx, &predicate, m, out, vars, (rel, search)));
+                }
+                _ => {}
+            }
             // A condition the partial predicate already guarantees needs no filter. Rows that will be
             // locked or changed keep it, since it is rechecked against newer row versions.
             let mut m = m;
@@ -842,7 +959,14 @@ pub fn choose_scan(
                     None => scan.quals.retain(|q| !implied_by(&predicate, q)),
                 }
             }
-            Ok(index_scan_node(st, &scan, table, idx, m, dir, out, vars, base))
+            let left: Vec<BoundExpr> = m.as_ref().map_or_else(|| scan.quals.clone(), |m| m.remaining.clone());
+            let rows = cost::estimate_scan_rows(st, &scan)?;
+            let mut n = index_scan_node(st, &scan, table, idx, m, dir, out, vars, base);
+            if let (Some(rel), Some(search), false) = (&rel, &search, lookup) {
+                let c = scan_cost::index_scan(rel, search, &left);
+                n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
+            }
+            Ok(n)
         }
         None => seq_scan_node(st, scan, table, out, vars, base),
     }

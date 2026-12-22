@@ -16,7 +16,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
-use crate::node_scan::{assign_cast, lock_scan_relation, needed_attnums, needed_mask, require_scannable};
+use crate::node_scan::{assign_cast, lock_scan_relation, needed_attnums, needed_mask, require_scannable, RowidSource};
 use crate::perm;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Row, RowSource};
@@ -44,6 +44,7 @@ struct BitmapSource {
 }
 
 enum Producer {
+    Range(RowidSource),
     Index { td: Rc<TableDesc>, index: usize, probes: Vec<IndexProbe> },
     Or(Vec<Box<dyn RowSource>>),
 }
@@ -68,6 +69,7 @@ impl Producer {
                 }
                 index_method::search(ex, idx, &conds)
             }
+            Producer::Range(source) => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
                 for input in inputs {
@@ -132,6 +134,10 @@ impl RowSource for BitmapSource {
 }
 
 pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    if let Some(bounds) = &n.bounds {
+        let source = RowidSource::new(&n.table, &n.index, bounds, b)?;
+        return Ok(Box::new(BitmapSource { kind: Producer::Range(source), out: None }));
+    }
     let td = b.table_desc(n.table.oid)?;
     let index = td.indexes.iter().position(|i| i.oid == n.index.oid).ok_or_else(|| {
         PgError::internal(format!("index \"{}\" of table \"{}\" is not maintained", n.index.name, n.table.name))

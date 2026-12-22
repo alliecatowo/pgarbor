@@ -284,6 +284,28 @@ fn max_varlena_size(ty: TypeId) -> Option<usize> {
     }
 }
 
+/// Average width assumed for a type without statistics (`get_typavgwidth`).
+pub fn typical_width(env: &dyn TypeEnv, ty: TypeId) -> usize {
+    let len = env.type_info(ty.oid).map_or(-1, |t| t.len);
+    if let Ok(fixed) = usize::try_from(len) {
+        return fixed;
+    }
+    match max_varlena_size(ty) {
+        // Blank-padded values always have their full length.
+        Some(max) if ty.oid == oids::BPCHAR || max <= 32 => max,
+        Some(max) if max < 1000 => 32 + (max - 32) / 2,
+        Some(_) => 32 + (1000 - 32) / 2,
+        None => 32,
+    }
+}
+
+/// Rows of these columns expected on a full page of a table without statistics.
+pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>) -> u32 {
+    let width: usize = types.into_iter().map(|ty| typical_width(env, ty)).sum();
+    let row = width + max_align(TUPLE_HEADER) + LINE_POINTER;
+    u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
+}
+
 /// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
 pub fn toast_chunks(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<u64> {
     toast(env, types, row).map(|(_, chunks)| chunks)
