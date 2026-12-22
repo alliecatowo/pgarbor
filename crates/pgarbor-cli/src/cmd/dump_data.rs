@@ -135,6 +135,8 @@ fn literal_from_text(oid: u32, text: Option<&str>) -> String {
         16 => match text { "t" | "true" => "true".to_owned(), _ => "false".to_owned() },
         21 | 23 | 20 | 26 => text.to_owned(),
         700 | 701 | 1700 if matches!(text, "NaN" | "Infinity" | "-Infinity") => quote_literal_text(text),
+        // A bare `-0` is read as the negation of the integer 0, which has no sign to keep.
+        700 | 701 if text == "-0" => quote_literal_text(text),
         700 | 701 | 1700 => text.to_owned(),
         17 if text.starts_with("\\x") => format!("'{}'", text.replace('\'', "''")),
         _ => quote_literal_text(text),
@@ -171,6 +173,8 @@ mod tests {
         assert_eq!(literal_from_text(16, Some("t")), "true");
         assert_eq!(literal_from_text(23, None), "NULL");
         assert_eq!(literal_from_text(701, Some("NaN")), "'NaN'");
+        assert_eq!(literal_from_text(700, Some("-0")), "'-0'");
+        assert_eq!(literal_from_text(701, Some("-0.5")), "-0.5");
         assert_eq!(literal_from_text(701, Some("Infinity")), "'Infinity'");
         assert_eq!(literal_from_text(1700, Some("1.25")), "1.25");
         assert_eq!(literal_from_text(1700, Some("Infinity")), "'Infinity'");
