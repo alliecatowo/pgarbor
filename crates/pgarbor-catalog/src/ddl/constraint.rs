@@ -1233,6 +1233,17 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// `Constraint "c" is derived from constraint "p" of relation "t".`, naming the topmost ancestor.
+    fn derived_from(&mut self, con: &Constraint) -> Result<String> {
+        let snap = self.snapshot()?;
+        let mut top = con;
+        while let Some(up) = snap.constraint(top.parent).filter(|_| top.parent != 0) {
+            top = up;
+        }
+        let table = snap.relation(top.table).map(|r| r.name.as_str()).unwrap_or_default();
+        Ok(format!("Constraint \"{}\" is derived from constraint \"{}\" of relation \"{table}\".", con.name, top.name))
+    }
+
     /// ALTER TABLE ALTER CONSTRAINT c [NOT] DEFERRABLE / INITIALLY ... / [NOT] ENFORCED: FK only for
     /// deferrability (`errors::constraint_not_foreign_key`, 42809); `initially_deferred` without
     /// `deferrable` -> 42601? (binder). Updates the flags.
@@ -1246,9 +1257,6 @@ impl<'a> CatalogTxn<'a> {
         enforced: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
-        if self.con_find(table, name).is_none_or(|c| c.kind != ConstraintKind::ForeignKey) {
-            reject_partitioned(&rel)?;
-        }
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1267,6 +1275,7 @@ impl<'a> CatalogTxn<'a> {
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 format!("cannot alter constraint \"{name}\" on relation \"{}\"", rel.name),
             )
+            .with_detail(self.derived_from(&con)?)
             .with_hint("You may alter the constraint it derives from instead."));
         }
 

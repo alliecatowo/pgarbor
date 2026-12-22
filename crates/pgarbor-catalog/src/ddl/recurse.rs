@@ -630,4 +630,98 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+
+    /// ADD GENERATED AS IDENTITY: partitions take the property and share the sequence; plain
+    /// inheritance children do not.
+    pub fn alter_add_identity(&mut self, table: Oid, column: &str, identity: &IdentitySpec, only: bool) -> Result<()> {
+        let integer = |c: &Column| matches!(c.type_id.oid, 20 | 21 | 23);
+        self.identity_needs_partitions(table, only, "cannot add identity to a column of only the partitioned table", |r| {
+            r.column_by_name(column).is_some_and(integer)
+        })?;
+        self.add_identity(table, column, identity)?;
+        for child in self.identity_partitions(table)? {
+            let rel = self.rec_rel(child)?;
+            let Some(col) = rel.column_by_name(column) else { continue };
+            if col.identity.is_some() {
+                return Err(crate::errors::column_already_identity(column, &rel.name));
+            }
+            if col.default.is_some() || col.generated.is_some() {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{column}\" of relation \"{}\" already has a default value", rel.name),
+                ));
+            }
+        }
+        self.copy_identity_below(table, column)
+    }
+
+    /// SET GENERATED / sequence options of an identity column, on the partitions too.
+    pub fn alter_set_identity(
+        &mut self,
+        table: Oid,
+        column: &str,
+        kind: Option<IdentityKind>,
+        options: &SequenceOptions,
+        only: bool,
+    ) -> Result<()> {
+        self.identity_needs_partitions(table, only, "cannot change identity column of only the partitioned table", |r| {
+            r.column_by_name(column).is_some()
+        })?;
+        self.set_identity(table, column, kind, options)?;
+        self.copy_identity_below(table, column)
+    }
+
+    /// DROP IDENTITY, on the partitions too.
+    pub fn alter_drop_identity(&mut self, table: Oid, column: &str, missing_ok: bool, only: bool) -> Result<()> {
+        self.identity_needs_partitions(table, only, "cannot drop identity from a column of only the partitioned table", |_| true)?;
+        self.drop_identity(table, column, missing_ok)?;
+        self.copy_identity_below(table, column)
+    }
+
+    /// `ONLY` on a partitioned table would leave its partitions with another identity property.
+    fn identity_needs_partitions(
+        &mut self,
+        table: Oid,
+        only: bool,
+        msg: &str,
+        applies: impl Fn(&Relation) -> bool,
+    ) -> Result<()> {
+        let snap = self.snapshot()?;
+        match snap.relation(table) {
+            Some(r) if only && r.kind == RelKind::PartitionedTable && applies(r) => {
+                self.require_owner(&ObjectAddress::relation(table))?;
+                Err(table_definition(msg.into()).with_hint(NO_ONLY_HINT))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The partitions below `table`; empty unless it is partitioned.
+    fn identity_partitions(&mut self, table: Oid) -> Result<Vec<Oid>> {
+        let snap = self.snapshot()?;
+        let partitioned = snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
+        Ok(if partitioned { snap.inheritance_tree(table).into_iter().skip(1).collect() } else { Vec::new() })
+    }
+
+    /// Give `column` of every partition the identity property (or its absence) of `table`.
+    fn copy_identity_below(&mut self, table: Oid, column: &str) -> Result<()> {
+        let below = self.identity_partitions(table)?;
+        let identity = self.rec_column_identity(table, column)?;
+        for child in below {
+            if self.rec_column_identity(child, column)? == identity {
+                continue;
+            }
+            self.update_relation(child, |r| {
+                if let Some(c) = r.columns.iter_mut().find(|c| !c.dropped && c.name == column) {
+                    c.identity = identity;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn rec_column_identity(&mut self, table: Oid, column: &str) -> Result<Option<Identity>> {
+        Ok(self.snapshot()?.relation(table).and_then(|r| r.column_by_name(column)).and_then(|c| c.identity))
+    }
 }

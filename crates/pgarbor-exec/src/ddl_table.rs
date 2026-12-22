@@ -104,7 +104,7 @@ fn invalid_table_definition(msg: String) -> PgError {
 
 /// tablecmds.c top-level inheritance rules: inherited columns and constraints of a
 /// child cannot be dropped, renamed or retyped from the child. Recursion downwards is
-/// `pgarbor_catalog::ddl::recurse`; the commands that do not recurse yet are a leased 0A000.
+/// `pgarbor_catalog::ddl::recurse`.
 fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, only: bool) -> Result<()> {
     let snap = ddl.snapshot()?;
     let Some(rel) = snap.relation(table) else { return Ok(()) };
@@ -128,30 +128,30 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         }
         _ => {}
     }
-    // Foreign keys of a partitioned table apply to its partitions without per-partition rows.
-    let partitioned_fk = rel.kind == RelKind::PartitionedTable
-        && match cmd {
-            AlterTableCmd::AddConstraint(spec) => {
-                if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
-                    if only {
-                        let referenced = snap.relation(*ref_table).unwrap_or(rel);
-                        return Err(PgError::new(
-                            pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
-                            format!(
-                                "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
-                                rel.name, referenced.name
-                            ),
-                        ));
-                    }
-                }
-                false
+    // Foreign keys of a partitioned table apply to its partitions without per-partition rows, and are
+    // not inherited by plain inheritance children: ALTER CONSTRAINT changes the named table's row only.
+    if only && rel.kind == RelKind::PartitionedTable {
+        match cmd {
+            AlterTableCmd::AddConstraint(pgarbor_catalog::ddl::spec::ConstraintSpec {
+                kind: ConstraintSpecKind::ForeignKey { ref_table, .. },
+                ..
+            }) => {
+                let referenced = snap.relation(*ref_table).unwrap_or(rel);
+                return Err(PgError::new(
+                    pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
+                    format!(
+                        "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
+                        rel.name, referenced.name
+                    ),
+                ));
             }
-            AlterTableCmd::AlterConstraint { name, .. } => snap
-                .constraints_of(table)
-                .iter()
-                .any(|c| &c.name == name && c.kind == ConstraintKind::ForeignKey),
-            _ => false,
-        };
+            AlterTableCmd::AlterConstraint { .. } => {
+                return Err(invalid_table_definition("constraint must be altered in child tables too".into())
+                    .with_hint("Do not specify the ONLY keyword."));
+            }
+            _ => {}
+        }
+    }
     // PRIMARY KEY / UNIQUE of a partitioned table: the catalog recurses into the partitions.
     let index_constraint = rel.kind == RelKind::PartitionedTable
         && match cmd {
@@ -165,9 +165,6 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         };
     if index_constraint && only {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
-    }
-    if matches!(cmd, AlterTableCmd::AlterConstraint { .. }) && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
-        return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
     }
     Ok(())
 }
@@ -342,13 +339,13 @@ fn apply_command(
             ddl.alter_drop_not_null(table, column, only)?;
         }
         AlterTableCmd::AddIdentity { column, identity } => {
-            ddl.add_identity(table, column, identity)?;
+            ddl.alter_add_identity(table, column, identity, only)?;
         }
         AlterTableCmd::SetIdentity { column, kind, options } => {
-            ddl.set_identity(table, column, *kind, options)?;
+            ddl.alter_set_identity(table, column, *kind, options, only)?;
         }
         AlterTableCmd::DropIdentity { column, missing_ok } => {
-            ddl.drop_identity(table, column, *missing_ok)?;
+            ddl.alter_drop_identity(table, column, *missing_ok, only)?;
         }
         AlterTableCmd::SetExpression { column, expr } => {
             for (relation, attnum) in ddl.alter_set_expression(table, column, expr.clone(), only)? {
