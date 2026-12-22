@@ -24,6 +24,7 @@
 //! | `pg_identify_object_as_address(oid, oid, int)` | record `(type, object_names text[], object_args text[])` |
 //! | `pg_get_object_address(text, text[], text[])` | `Err(unimplemented)` |
 //! | `obj_description(oid, name)`, `obj_description(oid)`, `col_description(oid, int)`, `shobj_description(oid, name)` | `snapshot.description(DescriptionKey{..})` with classoid from the catalog NAME (`pg_class` 1259, `pg_type` 1247, `pg_proc` 1255, `pg_namespace` 2615, `pg_constraint` 2606, `pg_database` 1262, `pg_authid` 1260); one-arg `obj_description` is deprecated and returns NULL; missing -> NULL |
+use crate::StoredExpr;
 use super::CatalogCallCtx;
 use crate::deparse;
 use crate::describe;
@@ -83,7 +84,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
     let env = ctx.env;
     if proc.name == "pg_get_expr" {
         // Expression columns hold canonical text already (see `sysfuncs/mod.rs`).
-        return Ok(args.first().cloned().unwrap_or(Datum::Null));
+        let text = args.first().cloned().unwrap_or(Datum::Null);
+        return Ok(match (&text, arg_oid(args, 1)) {
+            (Datum::Text(sql), Some(table)) if pretty_arg(args, 2) && env.snapshot().relation(table).is_some() => {
+                Datum::Text(ctx.session.pretty_expr(env, table, 0, &StoredExpr { sql: sql.clone(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Default::default(), null_const: false }))
+            }
+            _ => text,
+        });
     }
     // Every function here is strict in PostgreSQL; tolerate callers that did not short-circuit.
     if args.iter().any(Datum::is_null) {
@@ -92,11 +99,30 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
     match proc.name {
         "pg_get_constraintdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(opt_text(deparse::constraintdef(env, oid, pretty_arg(args, 1))?))
+            let pretty = pretty_arg(args, 1);
+            let check = env.snapshot().constraint(oid).filter(|c| pretty && c.check.is_some());
+            if let Some(c) = check {
+                let mut c = c.clone();
+                if let Some(expr) = &mut c.check {
+                    expr.sql = ctx.session.pretty_expr(env, c.table, c.domain, expr);
+                }
+                return Ok(Datum::Text(deparse::constraintdef_of(env, &c, pretty)?));
+            }
+            Ok(opt_text(deparse::constraintdef(env, oid, pretty)?))
         }
         "pg_get_indexdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             if args.len() >= 3 {
+                if let Some(index) = env.snapshot().index(oid).filter(|_| pretty_arg(args, 2)) {
+                    let mut index = index.clone();
+                    let table = index.table;
+                    let exprs = index.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(index.predicate.as_mut());
+                    for expr in exprs {
+                        expr.sql = ctx.session.pretty_expr(env, table, 0, expr);
+                    }
+                    let col = arg_int(args, 1).unwrap_or(0).max(0) as usize;
+                    return Ok(Datum::Text(deparse::indexdef_of(env, &index, col, true)?));
+                }
                 let col = arg_int(args, 1).unwrap_or(0).max(0) as usize;
                 Ok(opt_text(deparse::indexdef(env, oid, Some(col), pretty_arg(args, 2))?))
             } else {
@@ -502,6 +528,9 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<St
 fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<String>> {
     let env = ctx.env;
     let snap = env.snapshot();
+    if let Some(system) = crate::system_objects::SYSTEM_RULES.iter().find(|r| r.oid == rule) {
+        return Ok(Some(system.definition(pretty)));
+    }
     let Some(r) = snap.relation(rule) else {
         let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
         return match user {

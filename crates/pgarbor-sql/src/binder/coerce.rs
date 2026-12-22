@@ -60,12 +60,15 @@ pub fn try_coerce(
     cctx: CastContext,
     form: CoercionForm,
 ) -> Result<Option<BoundExpr>> {
-    // Coercion to `any` (and to `unknown` itself) never changes the node.
-    if target.oid == oids::ANY || target.oid == oids::UNKNOWN {
+    // Coercion to `any` (and to `unknown` itself) never changes the node, nor does coercing a
+    // value of a polymorphic type to that type (the CASE branches of `pg_stats`).
+    let same_polymorphic = is_polymorphic(target.oid) && arg.ty().oid == target.oid;
+    if target.oid == oids::ANY || target.oid == oids::UNKNOWN || same_polymorphic {
         return Ok(Some(arg.expr.clone()));
     }
-    // Polymorphic targets are substituted by function resolution before they reach here.
-    if is_polymorphic(target.oid) {
+    // Polymorphic targets are substituted by function resolution before they reach here. A user's
+    // cast of a literal goes to the type's input function (`NULL::anyarray` in `pg_stats`).
+    if is_polymorphic(target.oid) && !(arg.is_unknown() && cctx == CastContext::Explicit) {
         return Ok(None);
     }
     if arg.is_unknown() {

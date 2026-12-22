@@ -521,6 +521,10 @@ fn internal_stored(e: PgError) -> PgError {
 /// The text of a domain CHECK, whose one column is the value being checked: PostgreSQL writes it as the
 /// keyword `VALUE`, unquoted, which folds back to the `value` scope column when the text is bound again.
 pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<String> {
+    deparse_domain_check_with(b, bound, DeparseOptions::default())
+}
+
+pub(crate) fn deparse_domain_check_with(b: &Binder, bound: &BoundExpr, opts: DeparseOptions) -> Result<String> {
     struct DomainValue;
     impl ColumnNamer for DomainValue {
         fn column(&self, col: &ColumnRef) -> Option<String> {
@@ -533,7 +537,7 @@ pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<Stri
             None
         }
     }
-    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts };
     nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
 }
 

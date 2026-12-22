@@ -73,6 +73,10 @@
 //! - `viewdef`: `ViewDef::query.sql` verbatim for user views/matviews; system views: the stored
 //!   `builtin::system_view_def`. Non-views -> None (`pg_get_viewdef` returns NULL? PG raises
 //!   `"t" is not a view` 42809 for tables: return `Err(errors::not_a(name, "view"))`).
+use crate::builtin::SYSTEM_RELS;
+use crate::system_objects;
+use crate::builtin::proc_support;
+use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, BuiltinProc};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -337,6 +341,10 @@ fn qualified_relation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
 
 /// Current name of column `attnum` of `table` (PG `get_attname`).
 fn column_name(env: &CatalogEnv, table: Oid, attnum: i16) -> Result<String> {
+    let system = SYSTEM_RELS.iter().find(|r| r.oid == table);
+    if let Some(column) = system.and_then(|r| r.columns.iter().find(|c| c.attnum == attnum)) {
+        return Ok(column.name.to_string());
+    }
     env.snapshot()
         .relation(table)
         .and_then(|r| r.column(attnum))
@@ -543,10 +551,15 @@ fn build_indexdef(
 /// `pg_get_indexdef` (module docs). `Ok(None)` for an unknown OID.
 // CONTRACT
 pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: bool) -> Result<Option<String>> {
-    match env.snapshot().index(index) {
+    match env.snapshot().index(index).or_else(|| system_objects::index(index)) {
         Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None).map(Some),
         None => Ok(None),
     }
+}
+
+/// [`indexdef`] of an index value (`column` 0: the whole statement).
+pub(crate) fn indexdef_of(env: &CatalogEnv, idx: &Index, column: usize, pretty: bool) -> Result<String> {
+    build_indexdef(env, idx, column, pretty, None)
 }
 
 // ---------------------------------------------------------------- constraints
@@ -556,9 +569,15 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
 #[allow(unused_variables)]
 pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
-    let Some(c) = snap.constraint(constraint) else {
+    let Some(c) = snap.constraint(constraint).or_else(|| system_objects::system_constraint(constraint)) else {
         return Ok(None);
     };
+    constraintdef_of(env, c, pretty).map(Some)
+}
+
+/// [`constraintdef`] of a constraint value.
+pub(crate) fn constraintdef_of(env: &CatalogEnv, c: &Constraint, pretty: bool) -> Result<String> {
+    let snap = env.snapshot();
     let mut buf = String::new();
     match c.kind {
         ConstraintKind::ForeignKey => {
@@ -594,7 +613,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         }
         ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
             buf.push_str(if c.kind == ConstraintKind::PrimaryKey { "PRIMARY KEY " } else { "UNIQUE " });
-            let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
+            let idx = snap.index(c.index).or_else(|| system_objects::index(c.index)).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
             if c.kind == ConstraintKind::Unique && idx.nulls_not_distinct {
                 buf.push_str("NULLS NOT DISTINCT ");
             }
@@ -648,7 +667,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         }
         ConstraintKind::Trigger => buf.push_str("TRIGGER"),
         ConstraintKind::Exclusion => {
-            let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
+            let idx = snap.index(c.index).or_else(|| system_objects::index(c.index)).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
             buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops))?);
         }
     }
@@ -663,7 +682,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
     } else if !c.validated {
         buf.push_str(" NOT VALID");
     }
-    Ok(Some(buf))
+    Ok(buf)
 }
 
 /// PG `generate_function_name` for a function called without declared arguments.
@@ -1027,16 +1046,72 @@ fn split_guc_list(s: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `pg_get_functiondef` of a built-in routine. The SQL-language ones are implemented natively and
+/// have no body to print.
+fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
+    let kind = p.kind.as_char();
+    if kind == 'a' {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
+    }
+    if p.lang == builtin::LANG_SQL {
+        return Err(PgError::unimplemented("SQL-34", "pg_get_functiondef of a built-in SQL function"));
+    }
+    let pv = proc_view(env, p.oid).ok_or_else(|| errors::cache_lookup_failed("function", p.oid))?;
+    let mut buf = String::from("CREATE OR REPLACE FUNCTION ");
+    buf.push_str(&quote_qualified(&namespace_name(env, p.namespace)?, p.name)?);
+    buf.push('(');
+    print_function_arguments(env, &pv, false, true, &mut buf)?;
+    buf.push_str(")\n RETURNS ");
+    buf.push_str(&print_function_rettype(env, &pv)?);
+    let lang = env.snapshot().language(p.lang).ok_or_else(|| errors::cache_lookup_failed("language", p.lang))?;
+    buf.push_str("\n LANGUAGE ");
+    buf.push_str(&quote_identifier(&lang.name)?);
+    buf.push('\n');
+    let oldlen = buf.len();
+    if kind == 'w' {
+        buf.push_str(" WINDOW");
+    }
+    match p.volatility.as_char() {
+        'i' => buf.push_str(" IMMUTABLE"),
+        's' => buf.push_str(" STABLE"),
+        _ => {}
+    }
+    // As `pg_proc` reports every built-in routine.
+    buf.push_str(" PARALLEL SAFE");
+    if p.strict {
+        buf.push_str(" STRICT");
+    }
+    if builtin_leakproof(p.oid) {
+        buf.push_str(" LEAKPROOF");
+    }
+    let cost = builtin_cost(p.oid);
+    if cost != 1.0 {
+        buf.push_str(" COST ");
+        buf.push_str(&fmt_g(f64::from(cost)));
+    }
+    let support = proc_support::builtin(p.oid);
+    if support != 0 {
+        buf.push_str(" SUPPORT ");
+        buf.push_str(&function_name(env, support)?);
+    }
+    if buf.len() != oldlen {
+        buf.push('\n');
+    }
+    buf.push_str("AS ");
+    if builtin::PLPGSQL_HANDLERS.contains(&p.oid) {
+        buf.push_str("'$libdir/plpgsql', ");
+    }
+    buf.push_str(&format!("$function${}$function$\n", p.prosrc));
+    Ok(buf)
+}
+
 /// `pg_get_functiondef` (user functions; builtin -> 42809 `"x" is an aggregate function`-style
 /// errors are `internal`: builtin functions have no source: `Err(errors::cache_lookup_failed)`).
 // CONTRACT
 pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(f) = snap.function(func) else {
-        if builtin_proc(func).is_some() {
-            return Err(errors::cache_lookup_failed("function", func));
-        }
-        return Ok(None);
+        return builtin_proc(func).map(|p| builtin_functiondef(env, p)).transpose();
     };
     if f.kind == FuncKind::Aggregate {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));

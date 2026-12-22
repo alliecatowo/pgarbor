@@ -62,6 +62,7 @@ pub mod session;
 pub mod snapshot;
 pub mod stored_names;
 pub mod sysfuncs;
+pub mod system_objects;
 #[doc(hidden)]
 pub mod testing;
 pub mod txn;

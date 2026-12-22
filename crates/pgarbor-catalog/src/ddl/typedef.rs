@@ -1157,15 +1157,23 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
                 let old_owner = t.owner;
-                self.update_type(ty, |t| {
-                    t.owner = new_owner;
-                    let new_acl = match t.acl.as_ref() {
-                        Some(a) => Some(crate::acl::aclnewowner(a, old_owner, new_owner)?),
-                        None => None,
-                    };
-                    t.acl = new_acl;
-                    Ok(())
-                })
+                // A range type takes its multirange type along (PG `AlterTypeOwnerInternal`).
+                let multirange = match &t.def {
+                    TypeDef::Range(def) => Some(def.multirange),
+                    _ => None,
+                };
+                for target in std::iter::once(ty).chain(multirange) {
+                    self.update_type(target, |t| {
+                        t.owner = new_owner;
+                        let new_acl = match t.acl.as_ref() {
+                            Some(a) => Some(crate::acl::aclnewowner(a, old_owner, new_owner)?),
+                            None => None,
+                        };
+                        t.acl = new_acl;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
             }
         }
     }

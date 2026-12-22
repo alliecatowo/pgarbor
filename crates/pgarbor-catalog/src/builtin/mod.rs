@@ -26,6 +26,7 @@ pub mod proc_acl;
 pub mod proc_support;
 pub mod rel_acl;
 pub mod ext_rows;
+pub mod system_indexes;
 pub mod system_rels;
 
 pub use descriptions::BUILTIN_DESCRIPTIONS;

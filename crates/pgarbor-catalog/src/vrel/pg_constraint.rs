@@ -40,6 +40,7 @@
 //! | confdelsetcols | `delete_set_columns` as `smallint[]` or NULL |
 //! | conexclop | NULL |
 //! | conbin | CHECK expression text (`check.sql`) or NULL |
+use crate::system_objects;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, SystemRel};
@@ -96,6 +97,7 @@ fn index_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest
         Some(t) => snap.indexes_of(t),
         None => snap.data().indexes.values().chain(snap.toast_indexes()).collect(),
     };
+    candidates.extend(system_objects::indexes().iter().filter(|i| want_table.is_none_or(|t| t == i.table)));
     candidates.sort_by_key(|i| i.oid);
     let mut rows = Vec::with_capacity(candidates.len());
     for idx in candidates {
@@ -160,6 +162,14 @@ fn constraint_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRe
     } else {
         snap.data().constraints.values().collect()
     };
+    // Catalogs have neither domain constraints nor constraints a user could add.
+    match want_oid {
+        Some(o) => candidates.extend(system_objects::system_constraint(o)),
+        None if want_type.is_none() => {
+            candidates.extend(system_objects::constraints().iter().filter(|c| want_rel.is_none_or(|t| t == c.table)));
+        }
+        None => {}
+    }
     candidates.sort_by_key(|c| c.oid);
     let mut rows = Vec::with_capacity(candidates.len());
     for c in candidates {
