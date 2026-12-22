@@ -501,3 +501,20 @@ fn an_expression_key_takes_the_collation_of_its_expression() {
     assert!(taken.is_err_and(|e| e.sqlstate.code() == "23505"));
     execute(&mut s, "ALTER TABLE e ALTER s TYPE text COLLATE \"C\"; INSERT INTO e VALUES ('A', 'y')");
 }
+
+#[test]
+fn a_join_operand_keeps_its_own_collation_under_that_of_the_join() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE a(x text COLLATE \"C\"); CREATE TABLE b(y text COLLATE \"C\");
+         INSERT INTO a VALUES ('a'); INSERT INTO b VALUES ('a'), ('Z')",
+    );
+    let sql = "SELECT y FROM a JOIN b ON GREATEST(a.x, 'Z') = b.y COLLATE \"en-x-icu\"";
+    for method in ["hashjoin", "mergejoin", "nestloop"] {
+        execute(&mut s, &format!("SET enable_hashjoin = {}; SET enable_mergejoin = {}; SET enable_nestloop = {}",
+            method == "hashjoin", method == "mergejoin", method == "nestloop"));
+        assert_eq!(lines(&mut s, sql), ["a"], "{method}");
+    }
+}

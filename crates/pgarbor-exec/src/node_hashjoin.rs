@@ -117,7 +117,7 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
-            key_cols.push(KeyColumn::asc(o.ty).collated(o.collation));
+            key_cols.push(KeyColumn::asc(o.ty));
         }
         Ok(HashJoinOp {
             join_type,
@@ -322,7 +322,7 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
     let _ = node;
     let outer = b.child(&n.outer)?;
     let inner = b.child(&n.inner)?;
-    let op = HashJoinOp::new(
+    let mut op = HashJoinOp::new(
         n.join_type,
         outer,
         inner,
@@ -332,6 +332,10 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
         n.outer.width(),
         n.inner.width(),
     )?;
+    // Keys are equal under the collation of their operator, whatever that of the operands.
+    for (key, eq) in op.key_cols.iter_mut().zip(&n.eq_ops) {
+        key.collation = eq.collation;
+    }
     Ok(Box::new(op))
 }
 

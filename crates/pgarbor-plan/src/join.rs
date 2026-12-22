@@ -47,8 +47,8 @@
 //! 4. Output `vars = left.vars ++ right.vars` (Semi/Anti: left only), `out` accordingly, `ordering`:
 //!    NestedLoop/HashJoin(probe order) keep the outer ordering; MergeJoin: its key order.
 //! 5. `Plan` estimates via `cost::join_rows` etc.
-use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
@@ -72,6 +72,7 @@ pub struct EquiKey {
     pub left: BoundExpr,
     /// Expression over the right input only.
     pub right: BoundExpr,
+    /// Both sides are hashed or sorted under `op.collation`, which is not always their own.
     pub op: pgarbor_sql::ir::OpRef,
 }
 
@@ -326,10 +327,7 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     } else {
         return Ok(None);
     };
-    // Both sides are hashed or sorted under the collation of the operator.
-    let collation = op.op.collation;
-    let (left, right) = (left.clone().collated(collation), right.clone().collated(collation));
-    Ok(Some(EquiKey { left, right, op: op.op.clone() }))
+    Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
 }
 
 fn full_join_error() -> PgError {
@@ -342,6 +340,16 @@ fn full_join_error() -> PgError {
 // ---------------------------------------------------------------------------------------------
 // Physical helpers
 // ---------------------------------------------------------------------------------------------
+
+/// `e` as a sort key under `collation`. The operand itself stays as it is: its collation also decides
+/// what it computes (`GREATEST`).
+fn sort_key(e: &BoundExpr, collation: Oid) -> BoundExpr {
+    if e.collation == collation {
+        return e.clone();
+    }
+    let kind = ExprKind::Collate(Box::new(CollateExpr { arg: e.clone(), collation }));
+    BoundExpr { kind, ty: e.ty, collation }
+}
 
 /// `op(left, right)` as a boolean expression.
 fn op_conjunct(op: OpRef, left: BoundExpr, right: BoundExpr) -> BoundExpr {
@@ -507,8 +515,8 @@ fn plan_merge_join(
     keys: &[EquiKey],
     residual: Vec<BoundExpr>,
 ) -> Result<PlanNode> {
-    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
-    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
+    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.left, k.op.collation)).collect();
+    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.right, k.op.collation)).collect();
     let left = ensure_sorted(st, left, &lkeys)?;
     let right = ensure_sorted(st, right, &rkeys)?;
     let nother = residual.len();
