@@ -120,3 +120,15 @@ fn an_expression_index_is_named_after_what_its_expression_would_be_called() {
         json!([["t_coalesce_idx"], ["t_expr_idx"], ["t_f_idx"]])
     );
 }
+
+#[test]
+fn partitioned_tables_and_indexes_refuse_persistence_and_storage_parameters() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(a int PRIMARY KEY) PARTITION BY RANGE (a)"));
+    sqlstate(c.sql("main", "ALTER TABLE t SET UNLOGGED"), "42809");
+    sqlstate(c.sql("main", "ALTER TABLE t SET (fillfactor = 70)"), "42809");
+    sqlstate(c.sql("main", "ALTER INDEX t_pkey SET (fillfactor = 60)"), "42809");
+    sqlstate(c.sql("main", "ALTER INDEX t_pkey RESET (fillfactor)"), "42809");
+    json_ok(c.sql("main", "ALTER TABLE t RESET (fillfactor)"));
+}

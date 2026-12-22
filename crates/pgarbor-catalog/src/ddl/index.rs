@@ -350,6 +350,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_index_options(&mut self, index: Oid, set: &[String], reset: &[String]) -> Result<()> {
         let env = self.env()?;
         let idx = index_of(&env, index)?;
+        if self.snapshot()?.class_identity(index).is_some_and(|(_, _, k)| k == RelKind::PartitionedIndex) {
+            let action = if set.is_empty() { "RESET" } else { "SET" };
+            return Err(errors::alter_action_not_supported(action, &idx.name, "partitioned indexes"));
+        }
         self.require_owner(&ObjectAddress::relation(index))?;
         let new_set = index_am::validate_options(idx.method, set)?;
         let mut opts = idx.options.clone();
