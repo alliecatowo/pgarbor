@@ -48,6 +48,7 @@ use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
+    AccessExpr,
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
@@ -146,6 +147,14 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
                 }
             }
             AssignmentTarget::ColumnName(name) => {
+                if let Some((col, chain)) = field_path(b, target, name) {
+                    let pos = b.pos(name);
+                    super::subscript_assign::bind_field(
+                        b, &col, &chain, &a.value, target, target_rt, pos, &mut seen, &mut subscripted, &mut out,
+                    )?;
+                    mark_update(b, target_rt, col.attnum)?;
+                    continue;
+                }
                 let col = resolve_set_column(b, target, target_rt, name)?;
                 claim(&mut seen, &col)?;
                 let is_default = is_default_keyword(&a.value);
@@ -341,6 +350,22 @@ fn reject_indirected_target(name: &ObjectName) -> Result<()> {
         return Err(PgError::unimplemented("SQL-28", "subscript or field assignment in UPDATE"));
     }
     Ok(())
+}
+
+/// `SET col.field[.field..]`: the column and the fields, when the first of several names is a column
+/// of the target.
+fn field_path(b: &mut Binder, target: &TargetTable, name: &ObjectName) -> Option<(SetCol, Vec<AccessExpr>)> {
+    let mut idents = name.0.iter().map(|part| match part {
+        ObjectNamePart::Identifier(id) => Some(id),
+        _ => None,
+    });
+    let column = b.ident(idents.next()??);
+    let chain: Vec<AccessExpr> =
+        idents.map(|id| id.map(|id| AccessExpr::Dot(Expr::Identifier(id.clone())))).collect::<Option<_>>()?;
+    if chain.is_empty() {
+        return None;
+    }
+    target.live_columns().find(|c| c.name == column).map(|c| (SetCol::from_target(c), chain))
 }
 
 /// Resolve one SET target name against the DML target (PG `transformUpdateTargetList`).
