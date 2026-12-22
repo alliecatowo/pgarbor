@@ -509,9 +509,6 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     }
     // Accepted by PostgreSQL but without an effect PGArbor can report yet: turning them on is an
     // explicit 0A000 rather than a silent no-op.
-    if generic_plan {
-        return Err(diag::unsupported_construct("EXPLAIN option GENERIC_PLAN", None));
-    }
     if memory {
         return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
     }
