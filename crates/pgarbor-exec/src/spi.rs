@@ -367,6 +367,7 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     if !name.eq_ignore_ascii_case("role") {
         let rights = ParameterRights::of(&cx.se.env)?;
         cx.se.guc.set_parameter_rights(rights);
+        cx.se.env.snapshot().check_setting_object(name, value)?;
         let new_value = cx.se.guc.set(name, value, local)?;
         refresh_search_path(cx, name)?;
         return Ok(new_value);

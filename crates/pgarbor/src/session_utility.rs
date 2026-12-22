@@ -472,6 +472,13 @@ impl Session {
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
             _ => {
                 self.sync_parameter_rights(name)?;
+                if let Some([value]) = values.as_deref() {
+                    if name.eq_ignore_ascii_case("default_table_access_method")
+                        || name.eq_ignore_ascii_case("default_tablespace")
+                    {
+                        self.refresh_env()?.snapshot().check_setting_object(name, value)?;
+                    }
+                }
                 match values {
                     None => self.guc.reset(name, scope)?,
                     Some(v) => self.guc.set(name, &v, scope)?,

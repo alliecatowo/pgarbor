@@ -38,7 +38,7 @@ const MAX_RESULT: u64 = 0x3fff_ffff - 4;
 const NAMES: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
-    "lo_put", "has_largeobject_privilege",
+    "lo_put", "has_largeobject_privilege", "lo_import", "lo_export",
 ];
 
 pub(crate) fn handles(name: &str) -> bool {
@@ -107,7 +107,7 @@ pub(crate) fn writes(func: Oid) -> bool {
     pgarbor_types::catalog_data::builtin_proc(func).is_some_and(|p| {
         matches!(
             p.name,
-            "lo_creat" | "lo_create" | "lo_from_bytea" | "lo_unlink" | "lo_put" | "lowrite" | "lo_truncate" | "lo_truncate64"
+            "lo_creat" | "lo_create" | "lo_from_bytea" | "lo_import" | "lo_unlink" | "lo_put" | "lowrite" | "lo_truncate" | "lo_truncate64"
         )
     })
 }
@@ -498,6 +498,32 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
     }
 }
 
+/// The server file named by argument `i`. PostgreSQL resolves a relative name in its data
+/// directory, which a PGArbor database does not have.
+fn server_path(args: &[Datum], i: usize) -> Result<&str> {
+    let Some(Datum::Text(path)) = args.get(i) else {
+        return Err(PgError::internal("large object file function expects a path"));
+    };
+    if !std::path::Path::new(&**path).is_absolute() {
+        return Err(PgError::unimplemented("EXE-06", "large object import or export with a relative path"));
+    }
+    Ok(path)
+}
+
+/// PG `errcode_for_file_access`, with the system's message without Rust's `(os error N)`.
+fn file_error(action: &str, path: &str, e: &std::io::Error) -> PgError {
+    use std::io::ErrorKind as Kind;
+    let code = match e.kind() {
+        Kind::NotFound => SqlState::UNDEFINED_FILE,
+        Kind::PermissionDenied | Kind::ReadOnlyFilesystem => SqlState::INSUFFICIENT_PRIVILEGE,
+        Kind::NotADirectory | Kind::IsADirectory => SqlState::WRONG_OBJECT_TYPE,
+        _ => return PgError::io(&format!("could not {action} server file \"{path}\""), e),
+    };
+    let text = e.to_string();
+    let reason = text.split(" (os error").next().unwrap_or(&text);
+    PgError::new(code, format!("could not {action} server file \"{path}\": {reason}"))
+}
+
 /// Evaluate a large-object function (arguments already non-NULL: all are strict).
 pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     match name {
@@ -508,6 +534,27 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
                 Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
             })
+        }
+        "lo_import" => {
+            let path = server_path(args, 0)?;
+            let requested = if args.len() > 1 { oid_arg(args, 1)? } else { 0 };
+            ex.txn().check_writable("lo_import()")?;
+            let mut file = std::fs::File::open(path).map_err(|e| file_error("open", path, &e))?;
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| file_error("read", path, &e))?;
+            let oid = create(ex, requested, "lo_import()")?;
+            let meta = meta(ex, oid)?;
+            write(ex, oid, meta, 0, &data)?;
+            Ok(Datum::Oid(oid))
+        }
+        "lo_export" => {
+            let oid = oid_arg(args, 0)?;
+            let path = server_path(args, 1)?;
+            let meta = require_access(ex, oid, acl_mode::SELECT)?;
+            let data = read(ex, oid, Source::Statement, meta.size, 0, u64::MAX)?;
+            let mut file = std::fs::File::create(path).map_err(|e| file_error("create", path, &e))?;
+            std::io::Write::write_all(&mut file, &data).map_err(|e| file_error("write", path, &e))?;
+            Ok(Datum::Int4(1))
         }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),
         "lo_create" => Ok(Datum::Oid(create(ex, oid_arg(args, 0)?, "lo_create()")?)),

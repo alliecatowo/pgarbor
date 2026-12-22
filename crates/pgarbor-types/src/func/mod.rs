@@ -242,7 +242,8 @@ pub const XML_MAPPING_PROCS: &[&str] = &[
 
 const LARGE_OBJECT_PROCS: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
-    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
+    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get", "lo_import",
+    "lo_export",
     "lo_put",
 ];
 
