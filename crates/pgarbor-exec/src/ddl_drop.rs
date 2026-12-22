@@ -35,7 +35,7 @@ use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
-use crate::ddl_driver::run_ddl;
+use crate::ddl_driver::{run_ddl, run_shared_ddl};
 use crate::ddl_followup::run_followups;
 use crate::error::{relation_lock_not_available, relation_vanished};
 use crate::perm;
@@ -230,14 +230,14 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
 
 pub fn exec_drop_owned(cx: &mut ExecContext, roles: &[Oid], behavior: DropBehavior) -> Result<ExecResult> {
     cx.txn.check_writable("DROP OWNED")?;
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_owned(roles, behavior))?;
+    let (_, outcome) = run_shared_ddl(cx, |ddl| ddl.drop_owned(roles, behavior))?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command("DROP OWNED"))
 }
 
 pub fn exec_reassign_owned(cx: &mut ExecContext, old_roles: &[Oid], new_owner: Oid) -> Result<ExecResult> {
     cx.txn.check_writable("REASSIGN OWNED")?;
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.reassign_owned(old_roles, new_owner))?;
+    let (_, outcome) = run_shared_ddl(cx, |ddl| ddl.reassign_owned(old_roles, new_owner))?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command("REASSIGN OWNED"))
 }

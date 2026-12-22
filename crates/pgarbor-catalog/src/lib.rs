@@ -76,4 +76,4 @@ pub use persist::{CatalogStore, CatalogVersion, MemoryOids, OidSource, WithOids}
 pub use search_path::{ResolvedSearchPath, SearchPath};
 pub use session::{NullSessionInfo, SessionInfo};
 pub use snapshot::CatalogSnapshot;
-pub use txn::{ddl_lock_key, CatalogTxn, DdlOutcome, DdlResult, FollowUp};
+pub use txn::{ddl_lock_key, shared_ddl_lock_key, CatalogTxn, DdlOutcome, DdlResult, FollowUp};

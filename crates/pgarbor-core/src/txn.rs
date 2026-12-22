@@ -86,10 +86,19 @@ impl TxnSnapshot {
     }
 
     pub(crate) fn base_scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        match &self.shared {
-            Some(shared) => shared_keys::scan(&self.tree, shared, lower, upper),
-            None => self.tree.scan(lower, upper),
-        }
+        base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+    }
+}
+
+fn base_scan<'a>(
+    tree: &'a TreeSnapshot,
+    shared: Option<&'a TreeSnapshot>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    match shared {
+        Some(shared) => shared_keys::scan(tree, shared, lower, upper),
+        None => tree.scan(lower, upper),
     }
 }
 
@@ -364,17 +373,21 @@ impl Txn {
 
     /// After locking a relation, check that the statement can still use its
     /// snapshot. A rewrite needs a fresh scan. A writer only needs a current
-    /// catalog binding, even when unrelated data changed on this branch.
-    pub fn snapshot_matches_head(&self, key: Option<&[u8]>) -> Result<bool> {
+    /// catalog binding, even when unrelated data changed on this branch: with `keys`, only a
+    /// committed change of one of them counts.
+    pub fn snapshot_matches_head(&self, keys: Option<&[&[u8]]>) -> Result<bool> {
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
         let head = fresh_head(self)?;
         if head.snapshot.commit_seq() == snapshot.commit_seq {
             return Ok(true);
         }
-        match key {
-            Some(key) => Ok(base_get(&head.tree, head.shared.as_ref(), key)? == snapshot.base_get(key)?),
-            None => Ok(false),
+        let Some(keys) = keys else { return Ok(false) };
+        for key in keys {
+            if base_get(&head.tree, head.shared.as_ref(), key)? != snapshot.base_get(key)? {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
@@ -386,7 +399,7 @@ impl Txn {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let head = fresh_head(self)?;
-        let base = head.tree.scan(lower, upper)?;
+        let base = base_scan(&head.tree, head.shared.as_ref(), lower, upper)?;
         crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
     }
 
