@@ -333,8 +333,10 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             for s in sigs {
                 let r = agg_ref(b, s)?;
                 let mut types = Vec::new();
+                let mut spellings = Vec::new();
                 let mut skip = false;
                 for a in &r.args.args {
+                    spellings.push(a.ty.grammar_text());
                     match pgarbor_types::names::resolve_type_name(b.env, &a.ty) {
                         Ok(t) => types.push(t.oid),
                         Err(e) if *if_exists && e.sqlstate == SqlState::UNDEFINED_OBJECT => {
@@ -350,7 +352,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 if skip {
                     continue;
                 }
-                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false });
+                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
             }
             for n in notices {
                 b.notice(n);
