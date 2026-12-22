@@ -61,7 +61,7 @@
 //!   `overlay`; `TRIM([BOTH|LEADING|TRAILING] [chars] FROM s)` -> `btrim`/`ltrim`/`rtrim` with
 //!   `(s [, chars])`; `CEIL(x)`/`FLOOR(x)` plain `ceil`/`floor` (the `CEIL(x TO field)` and
 //!   `DateTimeField` forms are not PG: 42601).
-//! * `COLLATION FOR (expr)`, `IS NORMALIZED`, `XMLELEMENT`...: 0A000.
+//! * `COLLATION FOR (expr)`, `IS NORMALIZED`...: 0A000. The XML constructs are bound in `expr_xml`.
 //!
 //! ## Helpers used by other modules
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
