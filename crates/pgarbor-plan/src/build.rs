@@ -560,7 +560,13 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
             let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
-            ScanSource::Subquery(build_query(st, read.as_ref().unwrap_or(query))?)
+            let mut plan = build_query(st, read.as_ref().unwrap_or(query))?;
+            if let LogicalNode::Project(project) = &mut plan.node
+                && let LogicalNode::LockRows(lock) = &mut project.input.node
+            {
+                lock.barrier = crate::row_marks::is_barrier(st, entry.access.view);
+            }
+            ScanSource::Subquery(plan)
         }
         RangeKind::Function { funcs, with_ordinality } => {
             let body = if *with_ordinality { None } else { crate::inline::plan_range_function(st, funcs)? };
@@ -1002,7 +1008,7 @@ fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Resul
         return Ok(plan);
     }
     let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
-    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables }));
+    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables, barrier: false }));
     Ok(LogicalPlan { node, vars, out, rels, level })
 }
 

@@ -573,7 +573,11 @@ fn push_below_locks(
     if project.has_srf || project.exprs.iter().any(|e| e.contains_sublink() || crate::cte::expr_volatile(e)) {
         return Ok(None);
     }
+    let env = st.ctx.env;
     let movable = |q: &BoundExpr| {
+        if lock.barrier && !qual_order::leakproof(env, q) {
+            return false;
+        }
         let fixed = |e: &BoundExpr| match &e.kind {
             ExprKind::Column(c) => {
                 let known = usize::try_from(c.attnum).is_ok_and(|n| (1..=project.exprs.len()).contains(&n));

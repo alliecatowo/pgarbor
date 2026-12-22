@@ -186,3 +186,4 @@ mod joined_whole_rows;
 mod sql_grouped_queries;
 mod sql_conflict_row_checks;
 mod multi_session;
+mod barrier_views;

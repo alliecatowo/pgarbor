@@ -274,6 +274,9 @@ pub struct LogicalLockRows {
     pub input: LogicalPlan,
     /// The tables to lock, in this order; the scan of each has `with_rowid`.
     pub tables: Vec<LockedTable>,
+    /// The query is a `security_barrier` view: a condition on its rows goes below the locks only if it can tell
+    /// nothing of the rows that the view hides.
+    pub barrier: bool,
 }
 
 /// One table of [`LogicalLockRows`].
