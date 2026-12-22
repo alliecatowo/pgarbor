@@ -219,8 +219,9 @@ impl PlanNode {
     pub fn supports_backward_scan(&self) -> bool {
         let children = self.children();
         match &self.kind {
-            NodeKind::SeqScan(_)
-            | NodeKind::IndexScan(_)
+            // A sample scan cannot go back.
+            NodeKind::SeqScan(scan) => scan.sample.is_none(),
+            NodeKind::IndexScan(_)
             | NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
