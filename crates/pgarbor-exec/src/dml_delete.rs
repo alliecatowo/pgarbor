@@ -110,6 +110,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
         return Ok(false);
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
+    crate::heap_space::deleted(ex, td, rowid, old_row)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)
 }

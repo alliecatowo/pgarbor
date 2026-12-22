@@ -5,7 +5,7 @@
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
 use super::alter_column::ColumnAttribute;
-use super::inherit::remap_expr;
+use super::inherit::{reads_whole_row, remap_expr};
 use super::spec::*;
 use crate::model::*;
 use crate::txn::CatalogTxn;
@@ -518,6 +518,10 @@ impl<'a> CatalogTxn<'a> {
 
     fn add_check_below(&mut self, children: &[Oid], con: &Constraint) -> Result<()> {
         let parent = self.rec_rel(con.table)?;
+        // PG parses the constraint again for each child, whose name is not the parent's.
+        if !children.is_empty() && con.check.as_ref().is_some_and(|e| reads_whole_row(e, con.table)) {
+            return Err(PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{}\" does not exist", parent.name)));
+        }
         for &child in children {
             let rel = self.rec_rel(child)?;
             let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);

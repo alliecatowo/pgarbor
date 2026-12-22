@@ -76,10 +76,10 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
     let mut children: Vec<PlanNode> = Vec::new();
     for member in snap.inheritance_tree(parent.oid) {
         let Some(mrel) = snap.relation(member) else { continue };
-        if !mrel.kind.has_storage() {
+        if !mrel.kind.has_storage() && mrel.kind != pgarbor_catalog::model::RelKind::ForeignTable {
             continue;
         }
-        st.note_relation(member);
+        st.note_relation(member)?;
         let map = attribute_map(&prel, mrel);
         let schema = snap.namespace(mrel.namespace).map(|n| n.name.clone()).unwrap_or_default();
         let col_types: Vec<TypeId> = mrel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect();

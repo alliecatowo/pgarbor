@@ -384,7 +384,7 @@ pub fn wait_context(e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgE
 }
 
 /// Delete EVERY key whose first four bytes equal `relid` (a table's heap rows or an index's
-/// entries): DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
+/// entries) and what `heap_space` recorded for it: DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
 /// deletes through the transaction view. Returns the number of keys deleted.
 pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
     delete_keys_of(ex, relid, false)
@@ -406,6 +406,7 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
         Some(b) => Bound::Excluded(&b[..]),
         None => Bound::Unbounded,
     };
+    crate::heap_space::forget(ex.cx, relid, latest)?;
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {

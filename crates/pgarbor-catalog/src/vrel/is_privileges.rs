@@ -39,7 +39,7 @@
 //! - `nameconcatoid` (`specific_name`) is `name_<oid>` with the name truncated, never the suffix.
 //! - `usage_privileges` for sequences follows the view text literally: its ACL default is
 //!   `acldefault('r', owner)`, which has no USAGE bit, so a sequence with a NULL ACL shows no rows.
-//!   Foreign data wrappers and servers are not supported by PGArbor and produce no rows.
+//!   Foreign data wrappers and servers have the empty string for a schema.
 //! - `data_type_privileges` is defined on the `attributes`, `columns`, `domains`, `parameters` and
 //!   `routines` views, so it reuses those producers' rows (and their visibility) and keeps their
 //!   `dtd_identifier`. It therefore needs CAT-40, CAT-41 and CAT-43 to be implemented.
@@ -636,6 +636,17 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
         usage_rows(env, enabled, &obj, "DOMAIN", &mut rows)?;
     }
 
+    // foreign-data wrappers and servers: no schema
+    for w in env.snap.foreign_wrappers() {
+        let kind = AclObject::ForeignDataWrapper;
+        let obj = Obj { schema: "", name: &w.name, owner: w.owner, acl: w.acl.as_ref(), kind };
+        usage_rows(env, enabled, &obj, "FOREIGN DATA WRAPPER", &mut rows)?;
+    }
+    for s in env.snap.foreign_servers() {
+        let obj = Obj { schema: "", name: &s.name, owner: s.owner, acl: s.acl.as_ref(), kind: AclObject::ForeignServer };
+        usage_rows(env, enabled, &obj, "FOREIGN SERVER", &mut rows)?;
+    }
+
     // sequences: the view's default is acldefault('r', relowner), which has no USAGE bit
     for s in env.snap.data().sequences.values() {
         let Some(schema) = env.namespace_name(s.namespace) else {
@@ -653,7 +664,7 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
     Ok(rows)
 }
 
-/// USAGE rows of one domain or sequence.
+/// USAGE rows of one domain, foreign-data wrapper, foreign server or sequence.
 fn usage_rows(
     env: &PrivEnv<'_>,
     enabled: Option<&HashSet<Oid>>,

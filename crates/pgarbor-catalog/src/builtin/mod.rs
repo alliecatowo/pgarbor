@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 pub mod descriptions;
 pub mod objects;
 pub mod proc_acl;
+pub mod proc_support;
 pub mod ext_rows;
 pub mod system_rels;
 
@@ -292,8 +293,10 @@ pub fn builtin_relations() -> &'static [Relation] {
                     },
                     row_security: false,
                     force_row_security: false,
+                    toast: None,
                     policies: Vec::new(),
                     rules: Vec::new(),
+                    foreign: None,
                     view: system_view_def(r.oid).map(|d| ViewDef {
                         query: StoredExpr::new(d),
                         check_option: None,

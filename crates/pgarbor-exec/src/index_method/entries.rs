@@ -11,6 +11,7 @@
 //! | rule | items of a non-NULL key |
 //! |---|---|
 //! | `Hash` | the 64-bit hash of the key encoding |
+//! | `HashBy` | the same, of the integer the hash function of the operator class returns |
 //! | `GinArray` | each distinct element (`keycodec`, NULL elements too) |
 //! | `GinJsonb` | each object key and string element, each other scalar |
 //! | `GinJsonbPath` | for each scalar, a 64-bit hash of the object keys above it and the scalar |
@@ -34,6 +35,7 @@ use pgarbor_types::{registry, Datum, TypeId};
 
 use super::jsonpath::{self, Need};
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest};
+use crate::eval_call::call_operator;
 use crate::index_key::{entry_value, index_prefix, rowid_of_entry_value};
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
@@ -98,6 +100,20 @@ fn unexpected(what: &str) -> PgError {
 
 fn hash_item(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
     Ok(pg_hash_bytes_extended(&encoded(env, ty, v)?, 0)?.to_be_bytes().to_vec())
+}
+
+/// The hash function of a user operator class applied to a non-NULL key or search value: the entry is
+/// made from the integer it returns, as if that were the key.
+fn hashed_by(ex: &mut Executor, idx: &IndexDesc, column: usize, v: &Datum) -> Result<Datum> {
+    let ty = idx.key_cols.get(column).map(|k| k.ty);
+    let function = idx.support.get(column).and_then(Option::as_ref);
+    let (Some(ty), Some(function)) = (ty, function) else {
+        return Err(PgError::internal(format!("index \"{}\" has no hash function for key column {column}", idx.name)));
+    };
+    match call_operator(ex, function, &[v.clone()], &[ty], TypeId::INT4)? {
+        Datum::Null => Err(PgError::internal(format!("function {} returned NULL", function.proc))),
+        hash => Ok(hash),
+    }
 }
 
 /// Element type of the array type `ty` (or of the array under a domain).
@@ -194,20 +210,25 @@ fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(
             }
         }
         (KeyRule::TsVector, _) => return Err(unexpected("a tsvector")),
-        (KeyRule::Ordered | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
+        (KeyRule::Ordered | KeyRule::Compared | KeyRule::HashBy | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
     }
     Ok((out, cut))
 }
 
 /// Entry keys of row `rowid`.
-fn entry_keys(ex: &Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<BTreeSet<Vec<u8>>> {
-    let env: &dyn TypeEnv = &ex.cx.se.env;
+fn entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<BTreeSet<Vec<u8>>> {
     let mut out = BTreeSet::new();
     for (column, v) in keys.iter().enumerate() {
         let rule = rule(idx, column)?;
+        let hash = match rule {
+            KeyRule::HashBy if !v.is_null() => Some(hashed_by(ex, idx, column, v)?),
+            _ => None,
+        };
+        let env: &dyn TypeEnv = &ex.cx.se.env;
         let (mut items, _) = match v {
             Datum::Null if rule == KeyRule::Scan => (Items::from([ABSENT.to_vec()]), false),
             Datum::Null => continue,
+            _ if hash.is_some() => items_of(env, KeyRule::Hash, TypeId::INT4, hash.as_ref().unwrap_or(v))?,
             _ => items_of(env, rule, idx.key_cols[column].ty, v)?,
         };
         if items.is_empty() {
@@ -253,7 +274,7 @@ pub(super) fn update(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
 ) -> Result<()> {
-    let entries = |keys: Option<&[Datum]>| match keys {
+    let mut entries = |keys: Option<&[Datum]>| match keys {
         Some(keys) => entry_keys(ex, idx, rowid, keys),
         None => Ok(BTreeSet::new()),
     };
@@ -386,8 +407,15 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         if found.as_ref().is_some_and(Bitmap::is_empty) {
             break;
         }
-        let rule = rule(idx, c.column)?;
-        let rows = match &c.test {
+        let mut rule = rule(idx, c.column)?;
+        let hashed;
+        let mut test = &c.test;
+        if rule == KeyRule::HashBy {
+            hashed = hash_test(ex, idx, c.column, test)?;
+            test = &hashed;
+            rule = KeyRule::Hash;
+        }
+        let rows = match test {
             SearchTest::AnyOf(strategy, values) if rule != KeyRule::Hash => {
                 // GiST and SP-GiST read the same entries whatever the value is.
                 let values = if rule == KeyRule::Scan { values.get(..1).unwrap_or_default() } else { values };
@@ -407,11 +435,29 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
     Ok(found.unwrap_or_default())
 }
 
+/// `test` with each value replaced by its hash ([`hashed_by`]).
+fn hash_test(ex: &mut Executor, idx: &IndexDesc, column: usize, test: &SearchTest) -> Result<SearchTest> {
+    Ok(match test {
+        SearchTest::Op(strategy, v) => SearchTest::Op(*strategy, hashed_by(ex, idx, column, v)?),
+        SearchTest::AnyOf(strategy, values) => {
+            let mut hashes = Vec::with_capacity(values.len());
+            for v in values.iter().filter(|v| !v.is_null()) {
+                hashes.push(hashed_by(ex, idx, column, v)?);
+            }
+            SearchTest::AnyOf(*strategy, hashes)
+        }
+        SearchTest::Null(null) => SearchTest::Null(*null),
+    })
+}
+
 /// Rows whose key passes one condition with a single value (or `= ANY` on a hash index).
 fn search_one(ex: &mut Executor, idx: &IndexDesc, column: usize, rule: KeyRule, test: &SearchTest) -> Result<Bitmap> {
-    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
-        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
-    })?;
+    let ty = match self::rule(idx, column)? {
+        KeyRule::HashBy => TypeId::INT4,
+        _ => idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+            PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+        })?,
+    };
     let query = query_of(&ex.cx.se.env, rule, ty, test)?;
     let prefix = column_prefix(idx, column)?;
     Ok(match query {

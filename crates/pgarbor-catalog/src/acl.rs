@@ -70,6 +70,8 @@ pub enum AclObject {
     Type,
     Tablespace,
     LargeObject,
+    ForeignDataWrapper,
+    ForeignServer,
     /// A configuration parameter (`pg_parameter_acl`).
     Parameter,
 }
@@ -91,6 +93,7 @@ impl AclObject {
             AclObject::Type => ALL_TYPE,
             AclObject::Tablespace => CREATE,
             AclObject::LargeObject => SELECT | UPDATE,
+            AclObject::ForeignDataWrapper | AclObject::ForeignServer => USAGE,
             AclObject::Parameter => SET | ALTER_SYSTEM,
         }
     }
@@ -108,6 +111,8 @@ impl AclObject {
             AclObject::Type => "type",
             AclObject::Tablespace => "tablespace",
             AclObject::LargeObject => "large object",
+            AclObject::ForeignDataWrapper => "foreign-data wrapper",
+            AclObject::ForeignServer => "foreign server",
             AclObject::Parameter => "parameter",
         }
     }
@@ -191,6 +196,7 @@ pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {
         AclObject::Type => (USAGE, ALL_TYPE),
         AclObject::Tablespace => (0, CREATE),
         AclObject::LargeObject => (0, SELECT | UPDATE),
+        AclObject::ForeignDataWrapper | AclObject::ForeignServer => (0, USAGE),
         AclObject::Parameter => (0, SET | ALTER_SYSTEM),
     };
     let mut acl: Acl = Vec::with_capacity(2);

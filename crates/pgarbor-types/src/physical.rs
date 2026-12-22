@@ -93,14 +93,20 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             size - 4
         }
         Datum::Record(fields) => {
-            let types: Vec<TypeId> = match env.composite_fields(ty) {
+            // A domain over a composite type has the fields of that type.
+            let mut base = ty;
+            while let Some(info) = env.type_info(base).filter(|i| i.basetype != 0) {
+                base = info.basetype;
+            }
+            let types: Vec<TypeId> = match env.composite_fields(base) {
                 Some(f) => f.iter().map(|c| c.type_id).collect(),
                 None => Vec::new(),
             };
-            if types.len() != fields.len() {
+            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type.
+            let Some(types) = types.get(..fields.len()) else {
                 return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
-            }
-            tuple_size_untoasted(env, &types, fields)? - 4
+            };
+            tuple_size_untoasted(env, types, fields)? - 4
         }
         // `inet_struct`: family, mask bits and the address.
         Datum::Inet(i) => 2 + if i.v6 { 16 } else { 4 },
@@ -321,6 +327,11 @@ pub fn toast_pages(chunks: u64) -> u32 {
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
 pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
     toast(env, types, row).map(|(size, _)| size)
+}
+
+/// [`tuple_size`] and [`toast_chunks`] of one row.
+pub fn stored_row(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
+    toast(env, types, row)
 }
 
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.

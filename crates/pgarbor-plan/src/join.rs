@@ -806,7 +806,7 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
     let left = planner::plan_logical(st, &j.left)?;
     let mut right = planner::plan_logical(st, &j.right)?;
     let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
-    rewrite_lateral_tree(&mut right, j.right.level, &st.level_parents, &j.left.rels, &mut params)?;
+    rewrite_lateral_tree(st, &mut right, j.right.level, &j.left.rels, &mut params)?;
     let param_exprs: Vec<BoundExpr> = params
         .iter()
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
@@ -820,12 +820,12 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
 
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
 /// Only references to the owning FROM level are parameters of this nested loop.
-fn rewrite_lateral_tree(node: &mut PlanNode, owner: u32, parents: &[Option<u32>], rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> Result<()> {
+fn rewrite_lateral_tree(st: &PlannerState, node: &mut PlanNode, owner: u32, rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> Result<()> {
     let level = node.level;
     {
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
             match &x.kind {
-                ExprKind::Column(c) if column_owner(level, c.levels_up, parents) == Some(owner) && rels.contains(&c.rt_index) => {
+                ExprKind::Column(c) if st.level_above(level, c.levels_up) == Some(owner) && rels.contains(&c.rt_index) => {
                     let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
                     Ok(lateral_rewrite(local, rels, params))
                 }
@@ -835,13 +835,8 @@ fn rewrite_lateral_tree(node: &mut PlanNode, owner: u32, parents: &[Option<u32>]
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
-    for c in node.children_mut() { rewrite_lateral_tree(c, owner, parents, rels, params)?; }
+    for c in node.children_mut() { rewrite_lateral_tree(st, c, owner, rels, params)?; }
     Ok(())
-}
-
-fn column_owner(mut level: u32, levels_up: u32, parents: &[Option<u32>]) -> Option<u32> {
-    for _ in 0..levels_up { level = parents.get(level as usize).copied().flatten()?; }
-    Some(level)
 }
 
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a

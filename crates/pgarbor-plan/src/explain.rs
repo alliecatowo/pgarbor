@@ -859,9 +859,13 @@ fn ann(
         inner.filters.push((f.predicate.clone(), level));
         return ann(st, &mut f.input, inner, outer, visited);
     }
+    let drops_junk = drops_junk(node);
     if let NodeKind::Project(p) = &mut node.kind {
         node.props.clear();
         let mut inner = pend;
+        if drops_junk {
+            return ann(st, &mut p.input, inner, outer, visited);
+        }
         if inner.output.is_none() {
             // `plan_project` turns an expression the child already computes into `InputRef(slot)`;
             // show the child's bind-time term for it, as PG shows the Var of the child target list.
@@ -878,6 +882,21 @@ fn ann(
         return ann(st, &mut p.input, inner, outer, visited);
     }
     ann_shown(st, node, pend, outer, visited)
+}
+
+/// Whether `node` only takes the resjunk columns off its query level's result (`sort_limit`). PG leaves that to
+/// the executor, so the nodes below show them.
+fn drops_junk(node: &PlanNode) -> bool {
+    let NodeKind::Project(p) = &node.kind else { return false };
+    let result = match &p.input.kind {
+        NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => true,
+        NodeKind::Project(targets) => matches!(targets.input.kind, NodeKind::WindowAgg(_)),
+        _ => false,
+    };
+    result
+        && node.level == p.input.level
+        && p.exprs.len() < p.input.width()
+        && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
 /// Annotate a shown node: its properties, then its children (the inner side of a nested loop runs with

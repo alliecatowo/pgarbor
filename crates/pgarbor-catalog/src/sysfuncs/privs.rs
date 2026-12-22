@@ -33,9 +33,8 @@
 //!   for all; unknown word 22023 `unrecognized privilege type: "x"`.
 //! - `row_security_active(table)` -> false (policies unsupported; relrowsecurity without policies
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
-//! - Foreign data/server/large object/parameter variants: `has_foreign_data_wrapper_privilege`,
-//!   `has_server_privilege` -> NULL for any object (none exist);
-//!   `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
+//! - `has_foreign_data_wrapper_privilege` and `has_server_privilege` read the object's ACL;
+//!   large object variants answer NULL; `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
 use super::CatalogCallCtx;
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin;
@@ -130,7 +129,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "has_schema_privilege" => simple_privilege(ctx, args, SCHEMA_WORDS, resolve_schema),
         "has_tablespace_privilege" => simple_privilege(ctx, args, TABLESPACE_WORDS, resolve_tablespace),
         "has_type_privilege" => simple_privilege(ctx, args, USAGE_WORDS, resolve_type),
-        "has_foreign_data_wrapper_privilege" | "has_server_privilege" => null_privilege(args, USAGE_WORDS),
+        "has_foreign_data_wrapper_privilege" => simple_privilege(ctx, args, USAGE_WORDS, resolve_foreign_wrapper),
+        "has_server_privilege" => simple_privilege(ctx, args, USAGE_WORDS, resolve_foreign_server),
         "has_parameter_privilege" => has_parameter(ctx, args),
         "pg_has_role" => pg_has_role(ctx, args),
         "row_security_active" => row_security(ctx, args),
@@ -760,12 +760,22 @@ fn resolve_type(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
     Ok(owned_type(env.snapshot(), oid))
 }
 
-/// Foreign data wrapper / server / large object variants: the privilege string is validated, then
-/// NULL is returned for every object (none exist in PGArbor).
-fn null_privilege(args: &[Datum], words: &[(&str, u32)]) -> Result<Datum> {
-    let p = split_args(args, 1)?;
-    parse_privs(text_arg(p.priv_arg)?, words, false)?;
-    Ok(Datum::Null)
+fn resolve_foreign_wrapper(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
+    let snap = env.snapshot();
+    let found = match r {
+        Ref::Name(s) => Some(snap.foreign_wrapper_by_name(s).ok_or_else(|| crate::ddl::foreign::wrapper_does_not_exist(s))?),
+        Ref::Id(o) => snap.foreign_wrapper(o),
+    };
+    Ok(found.map(|w| Owned { owner: w.owner, acl: w.acl.clone(), kind: AclObject::ForeignDataWrapper }))
+}
+
+fn resolve_foreign_server(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
+    let snap = env.snapshot();
+    let found = match r {
+        Ref::Name(s) => Some(snap.foreign_server_by_name(s).ok_or_else(|| crate::ddl::foreign::server_does_not_exist(s))?),
+        Ref::Id(o) => snap.foreign_server(o),
+    };
+    Ok(found.map(|x| Owned { owner: x.owner, acl: x.acl.clone(), kind: AclObject::ForeignServer }))
 }
 
 /// has_parameter_privilege(name, priv) / (role, name, priv). An unknown parameter is not an error: it has no

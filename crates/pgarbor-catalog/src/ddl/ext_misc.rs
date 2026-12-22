@@ -752,6 +752,22 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::Extension(extension))
     }
 
+    /// `new` takes the place of `old` in what extensions own or are followed by.
+    pub(crate) fn replace_dependent(&mut self, old: &ObjectAddress, new: &ObjectAddress) -> Result<()> {
+        let extensions: Vec<Extension> = self
+            .snapshot()?
+            .user_extensions()
+            .filter(|e| e.auto_dependents.contains(old) || e.members.contains(old))
+            .cloned()
+            .collect();
+        for mut extension in extensions {
+            let listed = extension.auto_dependents.iter_mut().chain(&mut extension.members);
+            listed.filter(|m| *m == old).for_each(|m| *m = new.clone());
+            self.put_ext(ExtObject::Extension(extension))?;
+        }
+        Ok(())
+    }
+
     /// ALTER ... [NO] DEPENDS ON EXTENSION: dropping the extension then drops the object.
     pub fn alter_depends_on_extension(&mut self, object: &ExtObjRef, no: bool, name: &str) -> Result<()> {
         let env = self.env()?;

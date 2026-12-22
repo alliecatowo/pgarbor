@@ -94,7 +94,7 @@ fn index_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest
     let want_table = req.oid_eq_on(1);
     let mut candidates: Vec<&Index> = match want_table {
         Some(t) => snap.indexes_of(t),
-        None => snap.data().indexes.values().collect(),
+        None => snap.data().indexes.values().chain(snap.toast_indexes()).collect(),
     };
     candidates.sort_by_key(|i| i.oid);
     let mut rows = Vec::with_capacity(candidates.len());
@@ -102,12 +102,12 @@ fn index_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest
         if want_id.is_some_and(|o| o != idx.oid) || want_table.is_some_and(|t| t != idx.table) {
             continue;
         }
-        rows.push(index_row(rel, idx)?);
+        rows.push(index_row(rel, idx, snap.is_partitioned(idx.oid))?);
     }
     Ok(rows)
 }
 
-fn index_row(rel: &'static SystemRel, idx: &Index) -> Result<Row> {
+fn index_row(rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<Row> {
     let keys = &idx.keys;
     let exprs: Vec<&str> = keys.iter().filter_map(|k| k.expr.as_ref().map(|e| e.sql.as_str())).collect();
     let exprs_text = exprs.join(", ");
@@ -128,8 +128,9 @@ fn index_row(rel: &'static SystemRel, idx: &Index) -> Result<Row> {
         .set("indisclustered", d::bool_(idx.clustered))
         .set("indisvalid", d::bool_(idx.valid))
         .set("indcheckxmin", d::bool_(false))
-        // An index is invalid here only while a partition lacks its counterpart; inserts still maintain it.
-        .set("indisready", d::bool_(true))
+        // A partitioned index is invalid while a partition lacks its counterpart; inserts still maintain it.
+        // Any other is so after a failed concurrent build, and gets no entries.
+        .set("indisready", d::bool_(idx.valid || partitioned))
         .set("indislive", d::bool_(true))
         .set("indisreplident", d::bool_(idx.replident))
         .set("indkey", d::int2vector(&idx.indkey()))

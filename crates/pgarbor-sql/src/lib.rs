@@ -48,6 +48,7 @@ pub mod strict_check;
 pub mod syntax_error;
 pub mod lex;
 pub mod trigger_stmt;
+pub mod foreign_table;
 pub mod table_layout;
 pub mod view_trailer_opts;
 

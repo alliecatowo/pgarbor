@@ -363,13 +363,13 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
 }
 
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
-pub(crate) fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
+pub(crate) fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, am: Oid, buf: &mut String) -> Result<()> {
     let class = env
         .all_opclasses()
         .into_iter()
         .find(|c| c.oid == opclass)
         .ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
-    if index_am::default_opclass(env, keytype, method) == Some(opclass) {
+    if index_am::default_opclass_of(env, keytype, am) == Some(opclass) {
         return Ok(());
     }
     buf.push(' ');
@@ -389,6 +389,11 @@ pub(crate) fn collation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
 
 // ---------------------------------------------------------------- indexes
 
+/// Name of the access method as `USING` spells it.
+fn index_am_name(env: &CatalogEnv, idx: &Index) -> Result<String> {
+    env.access_method_display_name(idx.am_oid()).ok_or_else(|| errors::cache_lookup_failed("access method", idx.am_oid()))
+}
+
 fn build_indexdef(
     env: &CatalogEnv,
     idx: &Index,
@@ -404,7 +409,7 @@ fn build_indexdef(
 
     if let Some(_) = exclusion_ops {
         buf.push_str("EXCLUDE USING ");
-        buf.push_str(&quote_identifier(idx.method.name())?);
+        buf.push_str(&quote_identifier(&index_am_name(env, idx)?)?);
         buf.push_str(" (");
     } else if !attrs_only {
         let tbl = if pretty {
@@ -421,7 +426,7 @@ fn build_indexdef(
         buf.push_str(" ON ");
         buf.push_str(&tbl);
         buf.push_str(" USING ");
-        buf.push_str(&quote_identifier(idx.method.name())?);
+        buf.push_str(&quote_identifier(&index_am_name(env, idx)?)?);
         buf.push_str(" (");
     }
 
@@ -478,7 +483,7 @@ fn build_indexdef(
                 buf.push_str(" COLLATE ");
                 buf.push_str(&collation_name(env, key.collation)?);
             }
-            append_opclass(env, key.opclass, keycoltype, idx.method, &mut buf)?;
+            append_opclass(env, key.opclass, keycoltype, idx.am_oid(), &mut buf)?;
             if idx.method == IndexMethod::Btree {
                 if key.descending {
                     buf.push_str(" DESC");
@@ -490,9 +495,14 @@ fn build_indexdef(
                 }
             }
             if let Some(op) = exclusion_ops.and_then(|ops| ops.get(keyno)) {
-                let op = pgarbor_types::catalog_data::builtin_operator(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
+                let info = env.operator_info(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
                 buf.push_str(" WITH ");
-                buf.push_str(op.name);
+                if env.operator_is_visible(*op) {
+                    buf.push_str(&info.name);
+                } else {
+                    let ns = quote_identifier(&namespace_name(env, info.namespace)?)?;
+                    buf.push_str(&format!("OPERATOR({ns}.{})", info.name));
+                }
             }
         }
     }
@@ -1072,6 +1082,10 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         buf.push_str(" ROWS ");
         buf.push_str(&fmt_g(f.rows as f64));
     }
+    if f.support != 0 {
+        buf.push_str(" SUPPORT ");
+        buf.push_str(&function_name(env, f.support)?);
+    }
     if buf.len() != oldlen {
         buf.push('\n');
     }
@@ -1279,7 +1293,7 @@ mod tests {
             index_am::default_opclass(&env, 25, IndexMethod::Btree)
         );
         let mut s = String::new();
-        append_opclass(&env, 1978, 23, IndexMethod::Btree, &mut s).unwrap();
+        append_opclass(&env, 1978, 23, IndexMethod::Btree.am_oid(), &mut s).unwrap();
         assert_eq!(s, "");
     }
 
@@ -1310,6 +1324,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }));
         data.insert(CatalogObject::Function(Function {
             oid: 50002,
@@ -1334,6 +1349,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }));
         let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
         let env = CatalogEnv::with_default_path(snap);
@@ -1409,8 +1425,10 @@ mod tests {
             access_method: 0,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
@@ -1441,6 +1459,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
             extensions: Vec::new(),
         }
     }

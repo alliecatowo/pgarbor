@@ -68,7 +68,7 @@ use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
 use crate::binder::ddl_policy::policy_ctx;
-use crate::binder::stored::{bind_stored_expr, store_expr, table_expr_scope};
+use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -542,7 +542,8 @@ fn split_qualified(s: &str) -> Option<Vec<String>> {
 
 fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_on: &[ObjectAddress]) -> Result<String> {
     let new_sql = rename_objects(sql, change, env)?;
-    let owner = owner_table(change, depends_on);
+    // An expression that reads only the whole row depends on no column: its `t.*` names the table.
+    let owner = owner_table(change, depends_on).or_else(|| whole_row_owner(env, sql, change, depends_on));
     // A domain CHECK has no table whose columns could be renamed or bound: the token rules are all.
     let lx = lex(sql)?;
     let sig = lx.significant();
@@ -556,12 +557,13 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
     let bound = with_binder(&stored_names_env(&new_sql, env, depends_on), &new_sql, |b| {
-        table_expr_scope(b, &owner_name, &scope)?;
+        let row = owner.and_then(|oid| row_type_of(b, oid));
+        table_row_scope(b, &stored_table_name(owner, change, &owner_name), &scope, row)?;
         let bound = bind_expr(b, &ast, ExprCtx::check());
         b.scopes.pop();
         bound
     })?;
-    let namer = TableColumns { names: post_names };
+    let namer = TableColumns { names: post_names, table: owner_name };
     let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
     deparse_expr(&dctx, &bound)
 }
@@ -615,6 +617,29 @@ fn table_scope(
         }
     }
     Ok((rel.name.clone(), scope, post_names))
+}
+
+/// The table among `depends_on` that a whole-row reference `t.*` in `sql` names.
+fn whole_row_owner(env: &CatalogEnv, sql: &str, change: &NameChange, depends_on: &[ObjectAddress]) -> Option<Oid> {
+    let lx = lex(sql).ok()?;
+    let sig = lx.significant();
+    let rows: Vec<&str> = (0..sig.len())
+        .filter(|j| matches!(at(&sig, j + 1), Some(Token::Period)) && matches!(at(&sig, j + 2), Some(Token::Mul)))
+        .filter_map(|j| word_of(at(&sig, j)).map(|(name, _)| name))
+        .collect();
+    depends_on.iter().filter(|a| matches!(a.class, ObjClass::Relation)).map(|a| a.oid).find(|oid| {
+        env.snapshot()
+            .relation(*oid)
+            .is_some_and(|rel| rows.contains(&stored_table_name(Some(*oid), change, &rel.name).as_str()))
+    })
+}
+
+/// The name the stored text still calls its table by: a whole-row reference (`t.*`) spells it out.
+fn stored_table_name(owner: Option<Oid>, change: &NameChange, current: &str) -> String {
+    match change {
+        NameChange::Relation { oid, old, .. } if owner == Some(*oid) => old.clone(),
+        _ => current.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

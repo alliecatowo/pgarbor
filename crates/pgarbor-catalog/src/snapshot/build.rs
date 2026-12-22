@@ -252,6 +252,13 @@ impl CatalogSnapshot {
                 idx.sequences_by_owner.entry(owner).or_default().push(s.oid);
             }
         }
+        for (table, index) in data.relations.values().filter_map(|r| r.toast_objects()) {
+            insert_class(&mut idx, table.namespace, &table.name, ClassRef::Relation(table.oid))?;
+            insert_class(&mut idx, index.namespace, &index.name, ClassRef::Index(index.oid))?;
+            idx.indexes_by_table.entry(table.oid).or_default().push(index.oid);
+            idx.toast_tables.insert(table.oid, table);
+            idx.toast_indexes.insert(index.oid, index);
+        }
         sort_lists(&mut idx.indexes_by_table);
         sort_lists(&mut idx.constraints_by_table);
         sort_lists(&mut idx.constraints_by_domain);

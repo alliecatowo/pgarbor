@@ -186,7 +186,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn create_table(&mut self, spec: &CreateTableSpec) -> Result<Option<CreatedTable>> {
         // 1. pre-checks
         match spec.kind {
-            RelKind::Table | RelKind::PartitionedTable => {}
+            RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable => {}
             _ => return Err(PgError::internal("CREATE TABLE with a non-table relation kind")),
         }
         if spec.kind == RelKind::PartitionedTable && spec.extra.partition_key.is_none() {
@@ -352,8 +352,10 @@ impl<'a> CatalogTxn<'a> {
             on_commit: spec.extra.on_commit,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
@@ -362,6 +364,10 @@ impl<'a> CatalogTxn<'a> {
             inherits: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::relation(table_oid));
+        if let Some(foreign) = &spec.extra.foreign {
+            self.attach_foreign_table(table_oid, foreign)?;
+        }
+        self.ensure_toast(table_oid)?;
 
         // 5. sequences
         let mut sequences: Vec<Oid> = Vec::with_capacity(plans.len());
@@ -502,6 +508,31 @@ impl<'a> CatalogTxn<'a> {
         let indexes: Vec<Oid> =
             self.data().indexes.values().filter(|ix| ix.table == table_oid).map(|ix| ix.oid).collect();
         Ok(Some(CreatedTable { table: table_oid, sequences, indexes, constraints }))
+    }
+
+    /// Give a table or materialized view whose rows may be too long for a page a TOAST table (PG
+    /// `NewRelationCreateToastTable`, `AlterTableCreateToastTables`). It keeps it when the columns change.
+    /// The TOAST schemas of temporary tables do not exist, so those go without.
+    pub fn ensure_toast(&mut self, relation: Oid) -> Result<()> {
+        let Some(rel) = self.data().relations.get(&relation) else { return Ok(()) };
+        let stores = matches!(rel.kind, RelKind::Table | RelKind::MatView) && rel.persistence != Persistence::Temp;
+        if !stores || rel.toast.is_some() {
+            return Ok(());
+        }
+        let types: Vec<TypeId> = rel
+            .columns
+            .iter()
+            .filter(|c| !c.dropped && c.generated != Some(GeneratedKind::Virtual))
+            .map(|c| c.type_id)
+            .collect();
+        if !pgarbor_types::physical::needs_toast_table(&self.env()?, &types)? {
+            return Ok(());
+        }
+        let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()? };
+        self.update_relation(relation, |r| {
+            r.toast = Some(toast);
+            Ok(())
+        })
     }
 
     /// The constraints and indexes copied by LIKE clauses, with their comments (PG `expandTableLikeClause`).

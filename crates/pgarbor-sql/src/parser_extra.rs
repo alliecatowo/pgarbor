@@ -81,6 +81,36 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
 /// a syntax error at the first extra token. `DO`: the code is the single string literal (any form
 /// `Parser::parse_literal_string` accepts, incl. `$$..$$`), optional `LANGUAGE ident` before or after.
 /// Numbers in `SequenceOptionAst` keep sign and digits as text (`- 5` with the unary minus folded in).
+/// `SERVER name [OPTIONS (...)]` up to the end of the statement.
+pub(crate) fn parse_server_clause(
+    tokens: Vec<TokenWithSpan>,
+    src: &SourceMap,
+) -> Result<(Ident, Vec<crate::ext_stmt::OptionElem>)> {
+    let dialect = PostgreSqlDialect {};
+    let mut cx = Cx {
+        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        tokens,
+        src,
+    };
+    ext::server_clause(&mut cx)
+}
+
+/// `OPTIONS (name 'value', ...)`, all of `tokens`.
+pub(crate) fn parse_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<crate::ext_stmt::OptionElem>> {
+    let dialect = PostgreSqlDialect {};
+    let mut cx = Cx {
+        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        tokens,
+        src,
+    };
+    ext::create_options(&mut cx)
+}
+
+/// Does ALTER [FOREIGN] TABLE have an `OPTIONS (...)` action?
+pub(crate) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
+    ext::alters_table_options(tokens)
+}
+
 pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
     // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`; trigger
     // statements (amendment triggers-01): `parser_trigger`.
@@ -276,37 +306,25 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
-    (&["CREATE", "FOREIGN", "TABLE"], "CREATE FOREIGN TABLE"),
-    (&["CREATE", "FOREIGN", "DATA", "WRAPPER"], "CREATE FOREIGN DATA WRAPPER"),
-    (&["CREATE", "SERVER"], "CREATE SERVER"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
-    (&["CREATE", "USER", "MAPPING"], "CREATE USER MAPPING"),
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
     (&["ALTER", "TABLESPACE"], "ALTER TABLESPACE"),
-    (&["ALTER", "FOREIGN", "TABLE"], "ALTER FOREIGN TABLE"),
-    (&["ALTER", "FOREIGN", "DATA", "WRAPPER"], "ALTER FOREIGN DATA WRAPPER"),
-    (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
-    (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
-    (&["DROP", "FOREIGN", "TABLE"], "DROP FOREIGN TABLE"),
-    (&["DROP", "FOREIGN", "DATA", "WRAPPER"], "DROP FOREIGN DATA WRAPPER"),
-    (&["DROP", "SERVER"], "DROP SERVER"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
-    (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
     (&["COMMIT", "PREPARED"], "COMMIT PREPARED"),
@@ -3769,11 +3787,8 @@ mod tests {
         assert!(!is_extra("alter role r rename to s"));
         assert!(!is_extra("create table t (a int)"));
         assert!(!is_extra("create unlogged table t (a int)"));
-        // Foreign-data commands keep their unsupported route.
-        assert_eq!(
-            ok("create user mapping for u server s"),
-            ExtraStatement::Unsupported { feature: "CREATE USER MAPPING".into() }
-        );
+        // USER MAPPING is a foreign-data command, not a role.
+        assert!(matches!(ok("create user mapping for u server s"), ExtraStatement::Ext(crate::ext_stmt::ExtStmt::Foreign(_))));
     }
 
     #[test]

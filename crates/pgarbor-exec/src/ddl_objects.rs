@@ -236,7 +236,15 @@ pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -
 pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Result<ExecResult> {
     let mut function = f.function.clone();
     function.config = routine_config(cx, Vec::new(), &f.config)?;
-    ddl_command(cx, function_tag(&function.kind), |ddl| ddl.create_function(&function, f.or_replace))
+    let mut made = 0;
+    let result = ddl_command(cx, function_tag(&function.kind), |ddl| {
+        made = ddl.create_function(&function, f.or_replace)?;
+        Ok(made)
+    })?;
+    if let Some(validator) = f.validator {
+        crate::plfunc::validate_function(cx, validator, made)?;
+    }
+    Ok(result)
 }
 
 /// PG `check_role` and `check_session_authorization` for a setting that is only stored: the role may be made or

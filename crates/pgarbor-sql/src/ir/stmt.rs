@@ -686,6 +686,9 @@ pub struct BoundCreateFunction {
     pub or_replace: bool,
     /// `SET` clauses in written order (amendment pgarbor-sql-routine-statements).
     pub config: Vec<ConfigChange>,
+    /// The user function that is the validator of the routine's language: called with the routine's OID
+    /// once the routine exists. Builtin validators have already run in the binder.
+    pub validator: Option<Oid>,
 }
 
 /// One `SET` / `RESET` clause of a routine, or one stored for a role or a database. Applying it needs the session settings (current values,
@@ -1054,8 +1057,9 @@ pub struct BoundCall {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceKind {
     Reindex,
-    /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
-    ReindexConcurrently,
+    /// `REINDEX ... CONCURRENTLY`: copies of the indexes are built and then replace them. Forbidden inside a
+    /// transaction block. `multiple`: of a schema or the database.
+    ReindexConcurrently { multiple: bool },
     /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
     /// block under the given command name.
     ReindexMultiple(&'static str),
@@ -1063,6 +1067,15 @@ pub enum MaintenanceKind {
     ReindexEmptySchema { concurrently: bool },
     Cluster { verbose: bool },
     Checkpoint,
+}
+
+/// Whether VACUUM removes the index entries of dead rows (PG `VacOptValue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexCleanup {
+    /// Unless there are few of them.
+    Auto,
+    On,
+    Off,
 }
 
 /// `VACUUM` or `ANALYZE` with its options checked.
@@ -1076,6 +1089,13 @@ pub struct BoundVacuum {
     pub skip_locked: bool,
     /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
     pub only_database_stats: bool,
+    /// `PROCESS_MAIN` and `PROCESS_TOAST`: clean the table itself, its TOAST table.
+    pub process_main: bool,
+    pub process_toast: bool,
+    /// `TRUNCATE`; `None` = as the table's `vacuum_truncate`, else the setting of that name, says.
+    pub truncate: Option<bool>,
+    /// `INDEX_CLEANUP`; `None` = as the table's `vacuum_index_cleanup` says, else automatic.
+    pub index_cleanup: Option<IndexCleanup>,
     /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
     pub verbose: Option<String>,
     /// Empty = every table the role may maintain.
@@ -1235,6 +1255,7 @@ impl BoundStatement {
             BoundStatement::CreateTableAs(_) => "SELECT".into(),
             BoundStatement::Truncate(_) => "TRUNCATE TABLE".into(),
             BoundStatement::CreateSchema { .. } => "CREATE SCHEMA".into(),
+            BoundStatement::CreateTable(t) if t.kind == RelKind::ForeignTable => "CREATE FOREIGN TABLE".into(),
             BoundStatement::CreateTable(_) => "CREATE TABLE".into(),
             BoundStatement::CreateIndex(_) => "CREATE INDEX".into(),
             BoundStatement::CreateView(v) => {
@@ -1280,7 +1301,7 @@ impl BoundStatement {
             BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
                 MaintenanceKind::Reindex
-                | MaintenanceKind::ReindexConcurrently
+                | MaintenanceKind::ReindexConcurrently { .. }
                 | MaintenanceKind::ReindexMultiple(_)
                 | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
                 MaintenanceKind::Cluster { .. } => "CLUSTER",

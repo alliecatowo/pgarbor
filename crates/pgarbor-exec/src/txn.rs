@@ -259,6 +259,13 @@ pub trait ExecTxn: KvWrite {
     /// DROP SEQUENCE: delete the state.
     fn seq_drop(&mut self, relid: RelId) -> Result<()>;
 
+    /// The current subtransaction created `table`, or (`created` = false) gave it new storage.
+    fn note_new_storage(&mut self, _table: RelId, _created: bool) {}
+    /// Whether the current subtransaction or a committed child of it did so (core `Txn::has_new_storage`).
+    fn has_new_storage(&self, _table: RelId) -> bool {
+        false
+    }
+
     // ---- internal subtransactions (amendment exec-10) ----------------------------------------
     /// Start an internal subtransaction (PL/pgSQL exception block); legal in implicit transactions.
     /// Returns the token for [`ExecTxn::subxact_release`] / [`ExecTxn::subxact_rollback`].
@@ -596,6 +603,12 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn seq_drop(&mut self, relid: RelId) -> Result<()> {
         seqstore::drop(self.txn_mut(), relid)
+    }
+    fn note_new_storage(&mut self, table: RelId, created: bool) {
+        self.txn_mut().note_new_storage(table, created);
+    }
+    fn has_new_storage(&self, table: RelId) -> bool {
+        self.txn().has_new_storage(table)
     }
     fn subxact_begin(&mut self) -> Result<usize> {
         self.txn_mut().begin_subxact()

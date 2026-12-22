@@ -425,6 +425,10 @@ fn stage_tokens(
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
 
+    let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
+    let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
+    let toks = if is_foreign_table_alter(&toks) { crate::foreign_table::without_foreign(&toks, "ALTER").unwrap_or(toks) } else { toks };
+
     let mut identity_groups = Vec::new();
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
@@ -446,6 +450,9 @@ fn stage_tokens(
         }
         let (toks, layout) = table_layout::extract(toks, src)?;
         table_layout = layout;
+        if foreign.is_some() {
+            table_layout.get_or_insert_with(TableLayout::default).foreign = foreign;
+        }
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
         if is_query_statement(&toks) {
@@ -466,6 +473,7 @@ fn stage_tokens(
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
+        let toks = toast_storage_parameters(toks);
         reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
         recursive_view_needs_columns(&toks, src)?;
@@ -601,6 +609,52 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
         (Some(s), Some(e)) => Ok((s, e)),
         _ => Err(PgError::internal("token location outside the query text")),
     }
+}
+
+/// The storage parameters `toast.name` of a table's `WITH (..)`, `SET (..)` and `RESET (..)` lists:
+/// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
+fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("CREATE" | "ALTER")) || !(1..sig.len().min(5)).any(|k| word(k).as_deref() == Some("TABLE"))
+    {
+        return toks;
+    }
+    let mut merged = Vec::new();
+    let mut list_depth = None;
+    let mut depth = 0usize;
+    for k in 0..sig.len() {
+        match &toks[sig[k]].token {
+            Token::LParen => {
+                depth += 1;
+                if k > 0 && matches!(word(k - 1).as_deref(), Some("WITH" | "SET" | "RESET")) {
+                    list_depth = Some(depth);
+                }
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if list_depth.is_some_and(|d| depth < d) {
+                    list_depth = None;
+                }
+            }
+            Token::Period if list_depth == Some(depth) && k > 1 && word(k - 1).as_deref() == Some("TOAST") => {
+                let starts_item = matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma);
+                if let (true, Some(&next)) = (starts_item, sig.get(k + 1)) {
+                    if let Token::Word(name) = &toks[next].token {
+                        merged.push((sig[k - 1], next, format!("toast.{}", name.value.to_ascii_lowercase())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = toks;
+    for (first, last, name) in merged.into_iter().rev() {
+        let span = Span::new(out[first].span.start, out[last].span.end);
+        let token = Token::make_word(&name, Some('"'));
+        out.splice(first..=last, [TokenWithSpan::new(token, span)]);
+    }
+    out
 }
 
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
@@ -2425,6 +2479,19 @@ pub fn is_drop_domain_text(text: &str) -> bool {
     verb_object_text(text, "DROP", "DOMAIN")
 }
 
+/// Is `text` an `<verb> FOREIGN TABLE` statement? The parser takes the FOREIGN out.
+pub fn is_foreign_table_text(text: &str, verb: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    Tokenizer::new(&dialect, text)
+        .tokenize_with_location()
+        .is_ok_and(|toks| crate::foreign_table::without_foreign(&toks, verb).is_some())
+}
+
+/// ALTER FOREIGN TABLE without an OPTIONS action, which `parser_extra` reads itself.
+fn is_foreign_table_alter(toks: &[TokenWithSpan]) -> bool {
+    !parser_extra::alters_table_options(toks)
+}
+
 /// Do the first two unquoted words of `text` read `<verb> <object>`?
 fn verb_object_text(text: &str, verb: &str, object: &str) -> bool {
     let dialect = PostgreSqlDialect {};
@@ -2498,6 +2565,9 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     }
     if large_object_privilege_statement(&toks).is_some() {
         return Some("large object");
+    }
+    if let Some((_, kind)) = foreign_privilege_statement(&toks) {
+        return Some(kind);
     }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
@@ -5695,6 +5765,31 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
+/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
+/// spelled `SCHEMA`, and the kind.
+fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    if word(on + 1).as_deref() != Some("FOREIGN") {
+        return None;
+    }
+    let (rest, kind) = match (word(on + 2).as_deref(), word(on + 3).as_deref()) {
+        (Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
+        (Some("SERVER"), _) => (1, "foreign server"),
+        _ => return None,
+    };
+    let mut out = toks.to_vec();
+    out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
+    for k in 0..rest {
+        out[sig[on + 2 + k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    }
+    Some((out, kind))
+}
+
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
 /// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
@@ -6723,6 +6818,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
+    let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
     // kind back from the statement text ([`grant_routine_text`]).
     let toks = match type_privilege_statement(&toks) {

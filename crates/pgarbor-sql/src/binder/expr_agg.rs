@@ -59,6 +59,7 @@
 //! every `Grouping` node of the query block so `args` index `GroupBy::exprs`, raising the 42P20
 //! error for an argument that is not a grouping expression.
 use pgarbor_types::oids;
+use pgarbor_catalog::index_am;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, AggKind, CastContext, ProcKind};
 use pgarbor_types::compare::is_orderable;
@@ -72,7 +73,7 @@ use sqlparser::ast::{
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce::{coerce_strict, coerce_to_boolean};
 use super::expr::bind_expr;
-use super::expr_ops::resolve_named_op;
+use super::expr_ops::{op_ref, resolve_named_op};
 use super::window::bind_window_spec;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -277,8 +278,29 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         scan_expr(e, 0, &mut scan);
     }
     let level = scan.min_level.unwrap_or(0);
+    let owner = b
+        .scopes
+        .len()
+        .checked_sub(1 + level as usize)
+        .ok_or_else(|| PgError::internal("aggregate level exceeds the open query scopes"))?;
     if scan.agg_levels.contains(&level) {
-        return Err(diag::nested_aggregate(pos));
+        return Err(diag::nested_aggregate(nested_position(b, owner, pos)));
+    }
+    let mut direct_scan = LevelScan::default();
+    for e in &direct_out {
+        scan_expr(e, 0, &mut direct_scan);
+    }
+    if let Some((_, var_pos)) = direct_scan.min_var.filter(|(var_level, _)| *var_level < level) {
+        return Err(at(
+            PgError::new(
+                SqlState::GROUPING_ERROR,
+                "outer-level aggregate cannot contain a lower-level variable in its direct arguments",
+            ),
+            (var_pos != 0).then_some(var_pos),
+        ));
+    }
+    if direct_scan.agg_levels.iter().any(|agg_level| *agg_level <= level) {
+        return Err(diag::nested_aggregate(nested_position(b, owner, pos)));
     }
     let window_pos = b.agg_window_pos.take();
     if agg_out.iter().chain(order_by.iter().map(|s| &s.expr)).any(|e| e.contains_window()) {
@@ -298,35 +320,34 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         ));
     }
 
-    // Placement (PG `check_agglevels_and_constraints`): the call's own clause must allow aggregates.
-    if !ec.aggs_ok {
-        return Err(if b.agg_depth > 0 {
+    // Placement (PG `check_agglevels_and_constraints`): the clause of the level that evaluates the
+    // aggregate must allow it, whatever clause of a sub-select the call is written in.
+    let agg_depth = b.agg_depth;
+    let owner_scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("aggregate owner scope missing"))?;
+    let (owner_ec, owner_depth) = if level == 0 {
+        (ec, agg_depth)
+    } else if owner_scope.in_from_subquery {
+        return Err(at(
+            PgError::new(
+                SqlState::GROUPING_ERROR,
+                "aggregate functions are not allowed in FROM clause of their own query level",
+            ),
+            pos,
+        ));
+    } else {
+        owner_scope.sublink_ctx.unwrap_or((ec, agg_depth))
+    };
+    if !owner_ec.aggs_ok {
+        return Err(if owner_depth > 0 {
             diag::nested_aggregate(pos)
         } else {
-            diag::agg_not_allowed(ec.clause, pos)
+            diag::agg_not_allowed(owner_ec.clause, pos)
         });
     }
-
-    if level > 0 {
-        let owner = b.scopes.len().checked_sub(1 + level as usize).and_then(|i| b.scopes.get(i));
-        if owner.is_some_and(|scope| scope.in_from_subquery) {
-            return Err(at(
-                PgError::new(
-                    SqlState::GROUPING_ERROR,
-                    "aggregate functions are not allowed in FROM clause of their own query level",
-                ),
-                pos,
-            ));
-        }
-        return Err(PgError::unimplemented("SQL-13", "aggregate evaluated by an enclosing query level"));
-    }
-    let owner = b
-        .scopes
-        .len()
-        .checked_sub(1 + level as usize)
-        .ok_or_else(|| PgError::internal("aggregate level exceeds the open query scopes"))?;
-    let owner_scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("aggregate owner scope missing"))?;
     owner_scope.has_aggs = true;
+    if level > 0 {
+        b.outer_agg_pos.push((owner, pos));
+    }
 
     // `array_agg` over anonymous records keeps the element shape in the array type's typmod.
     let ret = match agg_out.first() {
@@ -540,19 +561,30 @@ pub fn aggregate_level(args: &[BoundExpr], filter: Option<&BoundExpr>) -> Result
 // Private helpers.
 // ---------------------------------------------------------------------------------------------
 
+/// Position of the aggregate nested in the arguments of the call at `pos` (PG `locate_agg_of_level`):
+/// the first one after it in the text that the scope `owner` evaluates.
+fn nested_position(b: &Binder, owner: usize, pos: Option<u32>) -> Option<u32> {
+    b.outer_agg_pos.iter().filter(|(scope, at)| *scope == owner && *at > pos).filter_map(|(_, at)| *at).min().or(pos)
+}
+
 /// Lowest level found and the levels of nested aggregates found.
 #[derive(Default)]
 struct LevelScan {
     /// Minimum over variables and aggregates (PG `min_varlevel` / `min_agglevel`).
     min_level: Option<u32>,
+    /// Lowest variable level with the position of its first variable (0 = unknown).
+    min_var: Option<(u32, u32)>,
     /// Levels of every aggregate found in the arguments (for the nested-aggregate check).
     agg_levels: Vec<u32>,
 }
 
 impl LevelScan {
     /// A variable reference `levels_up` levels out, seen at sub-select depth `depth`.
-    fn note_var(&mut self, levels_up: u32, depth: u32) {
+    fn note_var(&mut self, levels_up: u32, pos: u32, depth: u32) {
         if let Some(level) = levels_up.checked_sub(depth) {
+            if self.min_var.is_none_or(|(lowest, _)| level < lowest) {
+                self.min_var = Some((level, pos));
+            }
             self.min_level = Some(self.min_level.map_or(level, |m| m.min(level)));
         }
     }
@@ -569,7 +601,7 @@ impl LevelScan {
 fn scan_expr(e: &BoundExpr, depth: u32, sc: &mut LevelScan) {
     e.walk(&mut |n: &BoundExpr| {
         match &n.kind {
-            ExprKind::Column(c) => sc.note_var(c.levels_up, depth),
+            ExprKind::Column(c) => sc.note_var(c.levels_up, c.pos, depth),
             ExprKind::Aggref(a) => sc.note_agg(a.levels_up, depth),
             ExprKind::SubLink(s) => scan_query(&s.subquery, depth + 1, &mut *sc),
             _ => {}
@@ -579,17 +611,18 @@ fn scan_expr(e: &BoundExpr, depth: u32, sc: &mut LevelScan) {
 }
 
 fn scan_query(q: &BoundQuery, depth: u32, sc: &mut LevelScan) {
+    // WITH queries and the arms of a set operation open one scope each, like the query's own body.
     for cte in &q.ctes {
         if let CteBody::Query(inner) = &cte.body {
-            scan_query(inner, depth + 1, &mut *sc);
+            scan_query(inner, depth, &mut *sc);
         }
     }
     match &q.body {
         QueryBody::Select(s) => scan_select(s, depth, &mut *sc),
         QueryBody::Values(v) => scan_values(v, depth, &mut *sc),
         QueryBody::SetOp(op) => {
-            scan_query(&op.left, depth + 1, &mut *sc);
-            scan_query(&op.right, depth + 1, &mut *sc);
+            scan_query(&op.left, depth, &mut *sc);
+            scan_query(&op.right, depth, &mut *sc);
         }
     }
     if let Some(e) = &q.limit {
@@ -802,6 +835,10 @@ fn coerce_arg(b: &mut Binder, resolved: &ResolvedFunc, idx: usize, arg: &BoundAr
     coerce_strict(b, arg, TypeId::of(target), CastContext::Implicit, CoercionForm::Implicit)
 }
 
+fn user_sort_op(b: &Binder, ty: TypeId, descending: bool) -> Result<Option<crate::ir::OpRef>> {
+    index_am::user_sort_operator(b.env, ty.oid, descending).map(|op| op_ref(b, op)).transpose()
+}
+
 /// Sort key of an aggregate ORDER BY / WITHIN GROUP item: direction, null placement and the
 /// `USING` operator (PG `addTargetToSortList`, `get_sort_group_operators`). Without `USING` the
 /// type's default ordering operator is used at run time (`using_op: None`).
@@ -811,12 +848,12 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
     }
     let ty = expr.ty;
     let (descending, using_op) = match &item.options.sort {
-        None | Some(OrderBySort::Asc) => (false, None),
-        Some(OrderBySort::Desc) => (true, None),
+        None | Some(OrderBySort::Asc) => (false, user_sort_op(b, ty, false)?),
+        Some(OrderBySort::Desc) => (true, user_sort_op(b, ty, true)?),
         Some(OrderBySort::Using(name)) => {
             let op_name = bare_name(name);
             let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
-            (op_name == ">", Some(op))
+            (index_am::ordering_operator(b.env, op.op).unwrap_or(op_name == ">"), Some(op))
         }
     };
     if using_op.is_none() && !is_orderable(b.env, ty)? {

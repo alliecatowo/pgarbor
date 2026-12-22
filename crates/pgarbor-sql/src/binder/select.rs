@@ -203,7 +203,7 @@ pub fn bind_subselect(b: &mut Binder, q: &Query, column_aliases: &[String]) -> R
 // ---------------------------------------------------------------------------------------------
 
 /// Runs `f` with a fresh query scope pushed; the scope stack is restored on every path.
-fn with_scope<T>(b: &mut Binder, kind: ScopeKind, f: impl FnOnce(&mut Binder) -> Result<T>) -> Result<T> {
+pub(super) fn with_scope<T>(b: &mut Binder, kind: ScopeKind, f: impl FnOnce(&mut Binder) -> Result<T>) -> Result<T> {
     let base = b.scopes.len();
     b.scopes.push(QueryScope::new(kind));
     let out = f(b);

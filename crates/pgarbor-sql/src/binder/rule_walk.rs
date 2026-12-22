@@ -94,10 +94,13 @@ pub fn walk_select(s: &mut BoundSelect, depth: u32, f: &mut Visit<'_>) -> Result
 }
 
 pub fn walk_query(q: &mut BoundQuery, depth: u32, f: &mut Visit<'_>) -> Result<()> {
+    // A WITH query opens one scope, like the query's own body, so both sit at the same depth. Depth 0 is
+    // the statement's own level, which its WITH queries do not see.
+    let cte_depth = depth.max(1);
     for cte in &mut q.ctes {
         match &mut cte.body {
-            CteBody::Query(q) => walk_query(q, depth + 1, f)?,
-            CteBody::Modify(s) => walk_stmt(s, depth + 1, f)?,
+            CteBody::Query(q) => walk_query(q, cte_depth, f)?,
+            CteBody::Modify(s) => walk_stmt(s, cte_depth, f)?,
         }
     }
     match &mut q.body {

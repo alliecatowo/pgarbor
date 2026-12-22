@@ -73,6 +73,9 @@ pub struct SnapshotIndexes {
     pub user_types: HashMap<Oid, UserTypeRef>,
     /// table OID → its indexes (sorted by OID).
     pub indexes_by_table: HashMap<Oid, Vec<Oid>>,
+    /// The TOAST tables of `data.relations` and their indexes, by their own OIDs.
+    pub toast_tables: HashMap<Oid, Relation>,
+    pub toast_indexes: HashMap<Oid, Index>,
     /// table OID → its constraints (sorted by OID).
     pub constraints_by_table: HashMap<Oid, Vec<Oid>>,
     /// table OID → its triggers, in name order (the order they fire in).
@@ -162,10 +165,23 @@ impl CatalogSnapshot {
 
     /// User relation or builtin system table/view.
     pub fn relation(&self, oid: Oid) -> Option<&Relation> {
-        self.inner.data.relations.get(&oid).or_else(|| builtin::builtin_relation(oid))
+        let toast = || self.inner.idx.toast_tables.get(&oid);
+        self.inner.data.relations.get(&oid).or_else(|| builtin::builtin_relation(oid)).or_else(toast)
     }
     pub fn index(&self, oid: Oid) -> Option<&Index> {
-        self.inner.data.indexes.get(&oid)
+        self.inner.data.indexes.get(&oid).or_else(|| self.inner.idx.toast_indexes.get(&oid))
+    }
+    /// The TOAST tables of user relations and their indexes, which `data` does not list.
+    pub fn toast_tables(&self) -> impl Iterator<Item = &Relation> {
+        self.inner.idx.toast_tables.values()
+    }
+    pub fn toast_indexes(&self) -> impl Iterator<Item = &Index> {
+        self.inner.idx.toast_indexes.values()
+    }
+    /// The relation whose TOAST table is `toast`.
+    pub fn toast_owner(&self, toast: Oid) -> Option<&Relation> {
+        let owned = |r: &&Relation| r.toast.is_some_and(|t| t.table == toast);
+        self.inner.data.relations.values().find(owned)
     }
     pub fn sequence(&self, oid: Oid) -> Option<&Sequence> {
         self.inner.data.sequences.get(&oid)
@@ -174,7 +190,7 @@ impl CatalogSnapshot {
     pub fn class(&self, oid: Oid) -> Option<ClassRef> {
         if self.relation(oid).is_some() {
             Some(ClassRef::Relation(oid))
-        } else if self.inner.data.indexes.contains_key(&oid) {
+        } else if self.index(oid).is_some() {
             Some(ClassRef::Index(oid))
         } else if self.inner.data.sequences.contains_key(&oid) {
             Some(ClassRef::Sequence(oid))

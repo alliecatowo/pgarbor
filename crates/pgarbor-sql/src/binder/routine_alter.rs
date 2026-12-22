@@ -216,7 +216,7 @@ fn attributes(b: &mut Binder<'_>, func: Oid, name: &QualName, options: &[Routine
             "ROWS is not applicable when function does not return a set",
         ));
     }
-    attrs.check_support(b)?;
+    let support = attrs.support_function(b)?;
     let changes = FunctionChanges {
         volatility: attrs.volatility,
         strict: attrs.strict,
@@ -225,6 +225,7 @@ fn attributes(b: &mut Binder<'_>, func: Oid, name: &QualName, options: &[Routine
         parallel: attrs.parallel_code(b)?,
         cost,
         rows,
+        support,
         ..FunctionChanges::default()
     };
     Ok(AlterAction::FunctionAttrs { func, changes, config: attrs.config()? })

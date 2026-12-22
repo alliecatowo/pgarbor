@@ -93,12 +93,17 @@ pub struct DeparseCtx<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct TableColumns {
     pub names: Vec<String>,
+    /// The table's name, for its whole row (`t.*`).
+    pub table: String,
 }
 
 impl ColumnNamer for TableColumns {
     fn column(&self, col: &ColumnRef) -> Option<String> {
-        if col.levels_up != 0 || col.rt_index != 1 || col.attnum < 1 {
+        if col.levels_up != 0 || col.rt_index != 1 || col.attnum < 0 {
             return None;
+        }
+        if col.attnum == 0 {
+            return pgarbor_types::text::format::quote_identifier(&self.table).ok().map(|table| format!("{table}.*"));
         }
         self.names.get(col.attnum as usize - 1).and_then(|n| pgarbor_types::text::format::quote_identifier(n).ok())
     }

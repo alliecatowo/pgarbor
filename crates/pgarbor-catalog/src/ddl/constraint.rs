@@ -96,6 +96,7 @@ fn kind_plural(kind: RelKind) -> &'static str {
 /// 54011 `cannot have more than 32 keys in a foreign key`.
 struct ExclusionParams<'a> {
     method: IndexMethod,
+    user_am: Oid,
     keys: &'a [IndexKeySpec],
     operators: &'a [Oid],
     include: &'a [String],
@@ -361,8 +362,8 @@ impl<'a> CatalogTxn<'a> {
                 };
                 self.con_add_fk(table, spec, &p, creating)
             }
-            ConstraintSpecKind::Exclusion { method, keys, operators, include, predicate } => {
-                let p = ExclusionParams { method: *method, keys, operators, include, predicate: predicate.as_ref() };
+            ConstraintSpecKind::Exclusion { method, user_am, keys, operators, include, predicate } => {
+                let p = ExclusionParams { method: *method, user_am: *user_am, keys, operators, include, predicate: predicate.as_ref() };
                 self.con_add_exclusion(table, spec, &p, creating)
             }
         }
@@ -537,6 +538,7 @@ impl<'a> CatalogTxn<'a> {
             unique: true,
             nulls_not_distinct,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys,
             include: include.to_vec(),
             predicate: None,
@@ -650,6 +652,7 @@ impl<'a> CatalogTxn<'a> {
             unique: false,
             nulls_not_distinct: false,
             method: p.method,
+            user_am: p.user_am,
             keys: p.keys.to_vec(),
             include: p.include.to_vec(),
             predicate: p.predicate.cloned(),
@@ -1822,6 +1825,7 @@ mod tests {
             table: 20000,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: cols.iter().map(|c| key(*c)).collect(),
             n_key_columns: cols.len() as u16,
             unique,
