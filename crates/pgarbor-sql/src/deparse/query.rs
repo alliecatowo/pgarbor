@@ -427,6 +427,16 @@ impl Drop for InlinePop {
     }
 }
 
+/// [`deparse_expr`] with the line breaks of `PRETTYFLAG_INDENT`, which PostgreSQL's catalog functions always set:
+/// sub-queries and CASE start new lines.
+pub fn deparse_expr_in_lines(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
+    let frame =
+        InlineFrame { pretty: true, level: 0, enclosing: ctx.namer.refnames(), cte_stack: Vec::new(), windows: Vec::new() };
+    INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
+    let _pop = InlinePop;
+    deparse_expr(ctx, e)
+}
+
 /// For a table function written as syntax, the name its range entry has without an alias and the
 /// column names it declares.
 fn table_syntax(e: &BoundExpr) -> Option<(&'static str, Vec<String>)> {

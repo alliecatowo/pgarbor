@@ -111,7 +111,8 @@ fn maintenance_needs_the_maintain_privilege() {
     execute(&mut s, "RESET ROLE; SET ROLE keeper; CLUSTER t USING i; CLUSTER t; CLUSTER m USING mi; REINDEX TABLE t; REINDEX INDEX i");
     execute(&mut s, "REFRESH MATERIALIZED VIEW m; REFRESH MATERIALIZED VIEW CONCURRENTLY m");
     // Of a partitioned table, only the partitions the role may maintain are clustered.
-    execute(&mut s, "CLUSTER p USING pi; RESET ROLE");
+    execute(&mut s, "CLUSTER p USING pi");
+    execute(&mut s, "RESET ROLE");
     let marked = "SELECT indrelid::regclass::text FROM pg_index WHERE indisclustered AND indrelid IN ('p1'::regclass, 'p2'::regclass)";
     assert_eq!(texts(&mut s, marked), ["p1"]);
 }

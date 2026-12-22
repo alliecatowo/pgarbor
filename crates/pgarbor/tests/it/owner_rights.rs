@@ -26,7 +26,7 @@ fn only_the_owner_alters_and_only_a_maintainer_rebuilds() {
         &mut s,
         "CREATE ROLE r; CREATE ROLE m; CREATE ROLE g; GRANT pg_maintain TO m; \
          CREATE TABLE t(a int); CREATE UNIQUE INDEX i ON t(a); INSERT INTO t VALUES (2), (1); \
-         CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger(); \
+         CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger(); \
          CREATE MATERIALIZED VIEW v AS SELECT a FROM t; GRANT SELECT ON v TO PUBLIC; \
          GRANT MAINTAIN ON t, v TO g; CREATE TYPE c AS (a int); \
          CREATE TABLE p(a int) PARTITION BY LIST (a); CREATE TABLE q(a int); SET ROLE r",
@@ -65,8 +65,9 @@ fn only_the_owner_alters_and_only_a_maintainer_rebuilds() {
     execute(
         &mut s,
         "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); \
-         CREATE INDEX pi ON p(a); GRANT MAINTAIN ON p, p2 TO g; SET ROLE g; CLUSTER p USING pi",
+         CREATE INDEX pi ON p(a); GRANT MAINTAIN ON p, p2 TO g; SET ROLE g",
     );
+    execute(&mut s, "CLUSTER p USING pi");
     let clustered = "SELECT indrelid::regclass::text FROM pg_index WHERE indisclustered AND indrelid <> 't'::regclass";
     assert_eq!(rows(&mut s, clustered), vec![vec![Datum::text("p2")]]);
 }

@@ -37,14 +37,15 @@ fn owns(env: &CatalogEnv, addr: &ObjectAddress) -> Result<bool> {
 
 /// 42501 `must be owner of <kind> <name>` unless the current user owns `addr`.
 pub fn require(env: &CatalogEnv, addr: &ObjectAddress, written: Option<Written>) -> Result<()> {
+    // A role does not own itself: `require_role` has the rule.
+    if addr.class == ObjClass::Role {
+        return require_role(env, addr.oid);
+    }
     if owns(env, addr)? {
         return Ok(());
     }
     if addr.class == ObjClass::AccessMethod {
         return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
-    }
-    if addr.class == ObjClass::Role {
-        return require_role(env, addr.oid);
     }
     Err(not_owner(env, addr, written)?)
 }

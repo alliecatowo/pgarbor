@@ -192,10 +192,13 @@ pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<Bound
 
 /// Built-in routines have no catalog row that could change.
 fn user_routine(b: &Binder<'_>, oid: Oid) -> Result<Oid> {
-    require_owner(b, &ObjectAddress::proc(oid), None)?;
     match b.env.snapshot().function(oid) {
+        // The catalog asks for ownership after the rights of the action (PG `AlterObjectNamespace_internal`).
         Some(_) => Ok(oid),
-        None => Err(PgError::unimplemented("SQL-34", "ALTER of a built-in routine")),
+        None => {
+            require_owner(b, &ObjectAddress::proc(oid), None)?;
+            Err(PgError::unimplemented("SQL-34", "ALTER of a built-in routine"))
+        }
     }
 }
 

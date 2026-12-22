@@ -552,7 +552,7 @@ pub(crate) fn print_relation_expr(
     let table = rel.map(|r| r.name.as_str());
     let namer = StoredColumnNamer { table, names: &names, row: table.map(quote_identifier).transpose()? };
     let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts };
-    nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
+    nesting::readable(crate::deparse::query::deparse_expr_in_lines(&ctx, bound)?, parse_expr_text)
 }
 
 /// [`print_relation_expr`] for an expression whose result a column takes through an implicit conversion (a default):

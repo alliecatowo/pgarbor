@@ -75,7 +75,7 @@ impl CatalogEnv {
         style: PrintStyle,
     ) -> Result<Cow<'s, str>> {
         match &self.printer {
-            Some(printer) if style.pretty || self.may_name_differently(owner, stored) => {
+            Some(printer) if style.pretty || laid_out(owner, stored) || self.may_name_differently(owner, stored) => {
                 match printer.print(self, owner, stored, style) {
                     Err(_) if self.listing || system_view(owner) => Ok(Cow::Borrowed(&stored.sql)),
                     printed => printed.map(Cow::Owned),
@@ -129,6 +129,11 @@ impl CatalogEnv {
         stored.depends_on.iter().any(|d| !(d.class == ObjClass::Relation && d.sub_id != 0 && Some(d.oid) == own))
             || ["pg_catalog.", "information_schema.", "OPERATOR("].iter().any(|q| stored.sql.contains(q))
     }
+}
+
+/// Whether the text of an expression of a table has parts that the catalog functions put on lines of their own.
+fn laid_out(owner: TextOwner<'_>, stored: &StoredExpr) -> bool {
+    matches!(owner, TextOwner::Relation(_)) && ["SELECT ", "CASE "].iter().any(|word| stored.sql.contains(word))
 }
 
 /// System views may use what only the server itself binds.
