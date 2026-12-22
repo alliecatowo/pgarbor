@@ -52,9 +52,13 @@ use crate::types::{RoleAuth, SessionOptions};
 
 /// Bootstrap the catalog of `branch` (module docs). Returns true if it did work.
 pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
+    bootstrap_branch_of(db, &BranchRef::name(branch))
+}
+
+fn bootstrap_branch_of(db: &Database, branch: &BranchRef) -> Result<bool> {
     let engine = &db.inner.engine;
     // Throw-away internal session; a missing or deleted branch fails here with the branches error.
-    let handle = engine.attach_session(&SessionRequest::embedded(branch))?;
+    let handle = engine.attach_session(&SessionRequest { branch: branch.clone(), ..SessionRequest::embedded("") })?;
     let mut txn = engine.begin(&handle, &TxnOptions { kind: TxnKind::Explicit, ..TxnOptions::default() })?;
     txn.begin_statement()?;
     let created = persist::bootstrap(&mut txn.kv("BOOTSTRAP"))?;
@@ -64,20 +68,20 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, None)
+    attach(db, &BranchRef::name(branch), opts, None)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
-pub(crate) fn connect_internal(db: &Database, branch: &str, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
+pub(crate) fn connect_internal(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
     attach(db, branch, opts, Some(expected_role))
 }
 
-fn attach(db: &Database, branch: &str, opts: SessionOptions, expected_role: Option<Oid>) -> Result<Session> {
+fn attach(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Option<Oid>) -> Result<Session> {
     let internal = expected_role.is_some();
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
-    let (branch_id, snapshot) = read_catalog(db, branch)?;
+    let (branch_id, snapshot) = read_catalog_of(db, branch, POSTGRES_DATABASE_OID)?;
 
     // 3: role.
     let resolved = snapshot.role_by_name(&opts.user);
@@ -291,8 +295,12 @@ pub(crate) fn read_catalog(db: &Database, branch: &str) -> Result<(BranchId, Cat
 }
 
 pub(crate) fn read_catalog_in(db: &Database, branch: &str, database: Oid) -> Result<(BranchId, CatalogSnapshot)> {
+    read_catalog_of(db, &BranchRef::name(branch), database)
+}
+
+pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) -> Result<(BranchId, CatalogSnapshot)> {
     let engine = &db.inner.engine;
-    let rec = engine.branches().get(&BranchRef::name(branch))?;
+    let rec = engine.branches().get(branch)?;
     let id = rec.id;
     let head = engine.branch_head(&id, database)?;
     if persist::is_bootstrapped(&head.tree)? {
@@ -302,7 +310,7 @@ pub(crate) fn read_catalog_in(db: &Database, branch: &str, database: Oid) -> Res
     if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
         return Err(fatal_err(SqlState(*b"XX001"), "database is not initialized".to_string()));
     }
-    bootstrap_branch(db, branch)?;
+    bootstrap_branch_of(db, branch)?;
     let head = engine.branch_head(&id, database)?;
     let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
     Ok((id, snapshot))
@@ -384,7 +392,7 @@ mod tests {
         let expected = old.role_by_name("reader").expect("role").oid;
         admin.simple_query("DROP ROLE reader; CREATE ROLE reader").expect("replace role");
         let options = SessionOptions { user: "reader".into(), ..SessionOptions::default() };
-        let error = match connect_internal(&db, "main", options.clone(), expected) {
+        let error = match connect_internal(&db, &BranchRef::name("main"), options.clone(), expected) {
             Ok(_) => panic!("must refuse replacement role"),
             Err(error) => error,
         };
@@ -392,7 +400,7 @@ mod tests {
         let (_, current) = read_catalog(&db, "main").expect("catalog");
         let current = current.role_by_name("reader").expect("role").oid;
         assert_ne!(current, expected);
-        assert!(connect_internal(&db, "main", options, current).is_ok());
+        assert!(connect_internal(&db, &BranchRef::name("main"), options, current).is_ok());
     }
 
     #[test]

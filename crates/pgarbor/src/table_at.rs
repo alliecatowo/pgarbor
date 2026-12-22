@@ -52,7 +52,7 @@ pub(crate) fn read(
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
     startup_gucs.push(("role".to_string(), "none".to_string()));
     let opts = SessionOptions { user: request.session_role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
-    let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.session_role)?;
+    let mut reader = crate::bootstrap::connect_internal(db, &pgarbor_branches::BranchRef::name(branch), opts, request.session_role)?;
     reader.handle.shared().interrupts.set_parent(caller);
     // The caller waits for the reader from here on, which a lock cycle may run through.
     let serving = Serving::new(db, reader.handle.shared().id, caller.id);

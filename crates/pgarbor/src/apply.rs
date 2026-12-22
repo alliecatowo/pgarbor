@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pgarbor_branches::{BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind};
+use pgarbor_branches::{
+    BranchRecord, BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind, POSTGRES_DATABASE_OID,
+};
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
 use pgarbor_catalog::{CatalogSnapshot, model::{ObjClass, RelKind, Persistence}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
@@ -90,6 +92,19 @@ struct Frozen<'a> {
 }
 
 impl Frozen<'_> {
+    /// The fork point and the head of the branch `record` describes. Both are taken by id, so a
+    /// branch that took over its name is never read, and a reset since `record` was read (which may
+    /// have moved the fork point to another parent) is a serialization failure.
+    fn fork_and_head(&mut self, record: &BranchRecord) -> Result<(String, String)> {
+        let branch = BranchRef::Id(record.id);
+        let base = self.create(CreateSource::ForkPoint(branch.clone()))?;
+        let head = self.create(CreateSource::Branch(branch.clone()))?;
+        if self.db.inner.engine.branches().get(&branch)?.fork_status() != record.fork_status() {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "branch was reset during branch apply"));
+        }
+        Ok((base, head))
+    }
+
     fn create(&mut self, source: CreateSource) -> Result<String> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
@@ -138,16 +153,17 @@ impl Database {
         }
 
         let mut frozen = Frozen { db: self, names: Vec::new() };
-        let base = frozen.create(CreateSource::ForkPoint(BranchRef::name(name)))?;
-        let head = frozen.create(CreateSource::branch(name))?;
+        let (base, head) = frozen.fork_and_head(&record)?;
+        // From here on the parent is the one with the recorded id, whatever it or others are named.
+        let parent_ref = BranchRef::Id(parent.id);
         let mut report =
             ApplyReport { branch: name.to_string(), parent: parent.name.clone(), ..ApplyReport::default() };
 
         let base_catalog = crate::bootstrap::read_catalog(self, &base)?.1;
         let head_catalog = crate::bootstrap::read_catalog(self, &head)?.1;
         let ours = diff_schemas(&base_catalog, &head_catalog)?;
-        let mut base_session = open(self, &base)?;
-        let mut head_session = open(self, &head)?;
+        let mut base_session = open(self, &BranchRef::name(&base))?;
+        let mut head_session = open(self, &BranchRef::name(&head))?;
         let tables = tables(&mut head_session, "'r'")?;
         let stored = self.stored_changes(&base, &head, &mut head_session, &tables, &mut report.conflicts)?;
 
@@ -172,7 +188,7 @@ impl Database {
             }
         }
 
-        let mut target = open(self, &parent.name)?;
+        let mut target = open(self, &parent_ref)?;
         // LOCK comes before anything that takes the transaction's snapshot.
         let locked = self::tables(&mut target, "'r'")?;
         target.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
@@ -186,7 +202,7 @@ impl Database {
         if !matches!(locked_ddl, pgarbor_core::LockOutcome::Unchanged) {
             return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent schema changed during branch apply"));
         }
-        let parent_catalog = crate::bootstrap::read_catalog(self, &parent.name)?.1;
+        let parent_catalog = crate::bootstrap::read_catalog_of(self, &parent_ref, POSTGRES_DATABASE_OID)?.1;
         // Table discovery preceded locking. Under the DDL lock revalidate the set before replay;
         // a newly created referencing table must never be omitted from the final comparison.
         let listed: BTreeSet<_> = locked.iter().map(|t| t.oid).collect();
@@ -335,7 +351,7 @@ impl Database {
     }
 }
 
-fn open(db: &Database, branch: &str) -> Result<Session> {
+fn open(db: &Database, branch: &BranchRef) -> Result<Session> {
     let guc = |name: &str, value: &str| (name.to_string(), value.to_string());
     let startup_gucs = vec![
         guc("search_path", ""),
@@ -899,8 +915,45 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
 
 #[cfg(test)]
 mod tests {
+    use super::{open, scalar, BranchRef, Frozen, SqlState};
     use crate::database::Database;
     use crate::types::OpenOptions;
+
+    #[test]
+    fn freezing_and_the_target_session_follow_branch_ids_not_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("ids.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        let get = |name: &str| db.inner.engine.branches().get(&BranchRef::name(name)).expect("branch");
+        run("main", "CREATE TABLE t (id int PRIMARY KEY)");
+        db.create_branch("p", "main").expect("branch");
+        db.create_branch("other", "main").expect("branch");
+        run("other", "INSERT INTO t VALUES (2)");
+        let mut frozen = Frozen { db: &db, names: Vec::new() };
+
+        // Deleted and recreated from another parent after its record was read.
+        db.create_branch("feat", "p").expect("branch");
+        let record = get("feat");
+        db.delete_branch("feat", false).expect("delete");
+        db.create_branch("feat", "other").expect("branch");
+        assert!(frozen.fork_and_head(&record).is_err());
+
+        // Reset onto another branch after its record was read.
+        let record = get("feat");
+        let target = pgarbor_branches::ResetTarget::Branch(BranchRef::name("p"));
+        db.reset_branch("feat", target, true).expect("reset");
+        let error = frozen.fork_and_head(&record).expect_err("reset");
+        assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+
+        // The parent is renamed and another branch takes its name.
+        let parent = get("p").id;
+        db.rename_branch("p", "renamed").expect("rename");
+        db.create_branch("p", "other").expect("branch");
+        let mut session = open(&db, &BranchRef::Id(parent)).expect("open");
+        assert_eq!(scalar(&mut session, "SELECT count(*)::text FROM public.t").expect("count"), "0");
+    }
 
     #[test]
     fn applies_disjoint_changes_and_refuses_rows_changed_on_both_sides() {
