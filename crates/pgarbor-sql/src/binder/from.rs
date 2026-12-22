@@ -589,7 +589,8 @@ fn bind_function_factor(
         null_treatment: None,
         over: None,
     };
-    let call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+    let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+    let branch_columns = branch_table_columns(b, &mut call)?;
     let func_oid = match &call.kind {
         ExprKind::FuncCall(fc) => Some(fc.func),
         _ => None,
@@ -603,7 +604,12 @@ fn bind_function_factor(
     let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
 
     let mut names_from_defs = false;
-    let mut fn_columns: Vec<RangeColumn> = if !outs.is_empty() {
+    let mut fn_columns: Vec<RangeColumn> = if let Some(columns) = branch_columns {
+        if any_typed {
+            return Err(PgError::unimplemented("feat-sql", "a column definition list for pgarbor_table_at"));
+        }
+        columns
+    } else if !outs.is_empty() {
         if any_typed {
             return Err(only_record_error());
         }
@@ -1057,6 +1063,36 @@ fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> 
             (name, ty)
         })
         .collect()
+}
+
+/// `pgarbor_table_at`: the columns of the table on that branch. The call is rewritten to carry them,
+/// so that execution can refuse a table that changed after planning.
+fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<RangeColumn>>> {
+    use pgarbor_catalog::branch_read::{relation_shape, resolve_on_branch};
+    use pgarbor_types::catalog_data::{TABLE_AT_OID, TABLE_AT_SHAPED_OID};
+    let ExprKind::FuncCall(fc) = &mut call.kind else { return Ok(None) };
+    if fc.func != TABLE_AT_OID && fc.func != TABLE_AT_SHAPED_OID {
+        return Ok(None);
+    }
+    let text = |arg: Option<&BoundExpr>| match arg.map(|a| &a.kind) {
+        Some(ExprKind::Const(pgarbor_types::Datum::Text(s))) => Ok(s.clone()),
+        _ => Err(PgError::unimplemented("feat-sql", "pgarbor_table_at with arguments that are not literal text")),
+    };
+    let branch = text(fc.args.first())?;
+    let table = text(fc.args.get(1))?;
+    let Some(catalogs) = b.env.branch_catalogs() else {
+        return Err(PgError::unimplemented("feat-sql", "reading other branches without a database"));
+    };
+    let other = catalogs.env(&branch)?;
+    let rel = resolve_on_branch(b.env, &other, &branch, &table)?;
+    if fc.func == TABLE_AT_OID {
+        let Some(mut shape) = fc.args.get(1).cloned() else { return Ok(None) };
+        shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(&rel)));
+        fc.args.push(shape);
+        fc.func = TABLE_AT_SHAPED_OID;
+    }
+    let columns = rel.columns.iter().filter(|c| !c.dropped);
+    Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
 }
 
 fn only_record_error() -> PgError {
