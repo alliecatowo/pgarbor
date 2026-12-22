@@ -1016,7 +1016,10 @@ fn rows_from_member(arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)
     let mut defs = Vec::new();
     for a in it {
         match a {
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. } => {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. }
+            | FunctionArg::ExprNamed {
+                name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), ..
+            } => {
                 defs.push((name, data_type));
             }
             _ => return Err(bad()),
