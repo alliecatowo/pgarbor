@@ -43,6 +43,8 @@
 //! `oid` = `ColumnDefault::oid`, `adrelid`, `adnum` (attnum), `adbin` = the expression text
 //! (`StoredExpr::sql`; PG stores a node tree: `pg_get_expr(adbin, adrelid)` returns text unchanged,
 //! see `sysfuncs::info`). Fast path: eq on `adrelid` (col 1).
+use crate::model::IndexMethod;
+use pgarbor_types::oids;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
@@ -401,15 +403,30 @@ fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid,
 /// One row per index key and INCLUDE column (attnum 1..n), never NOT NULL.
 fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, out: &mut Vec<Row>) -> Result<()> {
     for (i, key) in ix.keys.iter().enumerate() {
-        let info = type_meta(ctx, key.type_id.oid)?;
+        let declared = key.type_id;
+        // An index column has the type the index stores (PG `ConstructTupleDescriptor`): the operator
+        // class's key type, or int4 for the hash codes of a hash index.
+        let stored = if i < usize::from(ix.n_key_columns) {
+            let class_key = ctx.env.opclass_info(key.opclass).map_or(0, |c| c.key_type);
+            match class_key {
+                0 if ix.method == IndexMethod::Hash => oids::INT4,
+                oids::ANYELEMENT => type_meta(ctx, declared.oid)?.elem,
+                other => other,
+            }
+        } else {
+            0
+        };
+        let (type_oid, typmod) =
+            if stored == 0 || stored == declared.oid { (declared.oid, declared.typmod) } else { (stored, -1) };
+        let info = type_meta(ctx, type_oid)?;
         out.push(attr_row(
             schema,
             AttrFields {
                 relid: ix.oid,
                 name: key.name.as_str(),
                 attnum: (i + 1) as i16,
-                type_oid: key.type_id.oid,
-                typmod: key.type_id.typmod,
+                type_oid,
+                typmod,
                 len: info.len,
                 byval: info.byval,
                 align: info.align,
