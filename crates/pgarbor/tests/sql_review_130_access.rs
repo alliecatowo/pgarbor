@@ -140,3 +140,34 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
         assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
     }
 }
+
+#[test]
+fn role_settings_forms_are_stored_per_database() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    execute(&mut s, "SET work_mem = '2MB'");
+    execute(&mut s, "ALTER ROLE r SET work_mem FROM CURRENT");
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres SET work_mem = '3MB'");
+    let count = "SELECT count(*) FROM pg_db_role_setting WHERE setrole = 'r'::regrole";
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(2)]]);
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(1)]]);
+    execute(&mut s, "ALTER ROLE r RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(0)]]);
+}
+
+#[test]
+fn a_failed_concurrent_build_leaves_an_invalid_index() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (1)");
+    s.simple_query("CREATE UNIQUE INDEX CONCURRENTLY i ON t(a)").expect_err("duplicates");
+    let valid = "SELECT indisvalid FROM pg_index WHERE indrelid = 't'::regclass";
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(false)]]);
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    execute(&mut s, "DELETE FROM t");
+    execute(&mut s, "REINDEX INDEX i");
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(true)]]);
+}
