@@ -422,7 +422,10 @@ fn rewrite_one(
             let mut provides = Vec::with_capacity(action.updated.len() + 1);
             for level in std::iter::once(&mut action.stmt).chain(&mut action.updated) {
                 walk_stmt(level, 0, &mut |e, depth| Ok(mark(e, depth + 1)))?;
-                attach(level, &source, qual.as_ref())?;
+                // A utility action such as NOTIFY reads no rows (and cannot have a condition).
+                if !matches!(level, BoundStatement::Notify { .. }) {
+                    attach(level, &source, qual.as_ref())?;
+                }
                 provides.push(match returning_mut(level) {
                     Some(list) => std::mem::take(list),
                     None => Vec::new(),

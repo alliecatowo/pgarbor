@@ -107,6 +107,23 @@ impl<'e> Printer<'e> {
             }
             BoundStatement::Merge(m) => self
                 .dml(&m.range_table, &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+            BoundStatement::Notify { channel, payload } => {
+                // PG `get_utility_query_def`: the command starts on a line of its own.
+                if self.pretty {
+                    let kept = self.buf.trim_end_matches(' ').len();
+                    self.buf.truncate(kept);
+                    self.buf.push('\n');
+                    for _ in 0..=self.level {
+                        self.buf.push(' ');
+                    }
+                }
+                self.buf.push_str("NOTIFY ");
+                self.buf.push_str(&pgarbor_types::text::format::quote_identifier(channel)?);
+                if let Some(payload) = payload {
+                    self.buf.push_str(&format!(", '{}'", payload.replace('\'', "''")));
+                }
+                Ok(())
+            }
             other => Err(not_a_query(other)),
         }
     }
