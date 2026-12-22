@@ -110,7 +110,7 @@ pub fn update_one(
         return Ok(None);
     };
     let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
-    let stored = store_update(ex, td, rowid, &old_row, new_row, modified, &updated)?;
+    let stored = store_update(ex, td, rowid, &old_row, new_row, modified, &updated, mode)?;
     Ok(Some((old_row, stored)))
 }
 
@@ -176,7 +176,7 @@ pub fn apply_update(
     };
     // A trigger may have changed any column.
     let hint = if has_trigger { None } else { modified_cols };
-    store_update(ex, td, rowid, old_row, new_row, hint, updated).map(Some)
+    store_update(ex, td, rowid, old_row, new_row, hint, updated, LockMode::ForUpdate).map(Some)
 }
 
 pub(crate) fn store_update(
@@ -187,13 +187,14 @@ pub(crate) fn store_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
     updated: &[i16],
+    mode: LockMode,
 ) -> Result<Vec<Datum>> {
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
         return Err(crate::partition::partition_constraint_error(ex, td, &new_row));
     }
     constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
-    rowstore::write_row(ex, td, rowid, &new_row)?;
+    rowstore::write_row_locked(ex, td, rowid, &new_row, mode)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     Ok(new_row)

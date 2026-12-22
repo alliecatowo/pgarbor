@@ -386,3 +386,22 @@ fn index_delete_supports_savepoint_rollback_and_commit() {
     let mut check = begin(&e, &s, IsolationLevel::ReadCommitted);
     assert_eq!(get(&mut check, b"idx"), None);
 }
+
+#[test]
+fn ordinary_put_escalates_an_earlier_no_key_update_lock() {
+    use pgarbor_core::{LockMode, WaitPolicy};
+    let (_v, e) = new_engine();
+    let (sa, sb) = (session(&e, "main"), session(&e, "main"));
+    let mut a = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    let mut b = begin(&e, &sb, IsolationLevel::ReadCommitted);
+    a.begin_statement().unwrap();
+    b.begin_statement().unwrap();
+    a.lock_key(b"k", LockMode::ForNoKeyUpdate, WaitPolicy::Block).unwrap();
+    b.lock_key(b"k", LockMode::ForKeyShare, WaitPolicy::Block).unwrap();
+    a.set_limits(WaitLimits { lock_timeout_ms: 50, ..WaitLimits::default() });
+    let mut kv = a.kv("UPDATE");
+    kv.put_no_key_update(b"k", b"ordinary non-key update").unwrap();
+    assert_eq!(kv.put(b"k", b"key update").unwrap_err().sqlstate.code(), "55P03");
+    b.rollback().unwrap();
+    a.rollback().unwrap();
+}

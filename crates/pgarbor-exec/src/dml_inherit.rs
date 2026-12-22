@@ -111,7 +111,7 @@ pub fn update_member(
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
     let hint = if has_trigger { None } else { Some(modified.as_slice()) };
-    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated)?;
+    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated, LockMode::ForUpdate)?;
     Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
 

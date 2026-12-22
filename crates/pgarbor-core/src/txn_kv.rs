@@ -111,9 +111,17 @@ impl<'t> TxnKv<'t> {
         self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 
+    /// An explicitly non-key-changing row update. Restore the ordinary write mode on return.
+    pub fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let previous = std::mem::replace(&mut self.no_key_update, true);
+        let result = self.put(key, value);
+        self.no_key_update = previous;
+        result
+    }
+
     /// Unlocked insert of a freshly allocated row key (module docs).
     pub fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.prepare_write(key, false, false)?;
+        self.prepare_write(key, false)?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.put(key, value)?;
         self.note_write();
@@ -124,7 +132,7 @@ impl<'t> TxnKv<'t> {
     /// existence result. The normal write protocol (including TXN-09's fresh-head outcome check),
     /// serializable read/write tracking, and overlay bookkeeping still apply.
     pub fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
-        self.prepare_write(key, true, false)?;
+        self.prepare_write(key, true)?;
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         ssi_write(&*self.txn, key)?;
@@ -134,7 +142,7 @@ impl<'t> TxnKv<'t> {
     }
 
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
-    fn prepare_write(&mut self, key: &[u8], lock: bool, overwrite: bool) -> Result<()> {
+    fn prepare_write(&mut self, key: &[u8], lock: bool) -> Result<()> {
         self.txn.check_not_failed()?;
         if self.txn.read_only {
             return Err(error::read_only_transaction(self.command));
@@ -142,10 +150,7 @@ impl<'t> TxnKv<'t> {
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
             return Ok(());
         }
-        // A caller that already locked the row chose the strength (an UPDATE that leaves the key columns
-        // alone holds FOR NO KEY UPDATE, so FOR KEY SHARE holders stay compatible): do not escalate it here.
-        let no_key_update = self.no_key_update || (overwrite && self.txn.holds_row_lock(key, LockMode::ForNoKeyUpdate));
-        let mode = if no_key_update { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
+        let mode = if self.no_key_update { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
         let outcome = self.txn.lock_key(key, mode, WaitPolicy::Block)?;
         if !self.txn.isolation.uses_statement_snapshot() {
             match outcome {
@@ -201,14 +206,14 @@ impl KvRead for TxnKv<'_> {
 
 impl KvWrite for TxnKv<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.prepare_write(key, true, true)?;
+        self.prepare_write(key, true)?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.put(key, value)?;
         self.note_write();
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.prepare_write(key, true, false)?;
+        self.prepare_write(key, true)?;
         let existed = self.get(key)?.is_some();
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
