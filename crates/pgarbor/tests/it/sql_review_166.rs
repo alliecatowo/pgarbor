@@ -946,3 +946,12 @@ fn plpgsql_analysis_is_per_input_types_and_trigger() {
         vec![text("tr2"),Datum::Bool(false)],
     ]);
 }
+
+/// `ONLY XMLCONCAT(..)` with no `ON` before it is a syntax error, not an index relation.
+#[test]
+fn leading_only_before_an_xml_keyword_is_a_syntax_error() {
+    let (_db,mut s)=setup();
+    for sql in ["ONLY XMLCONCAT(1)", "ONLY xmlelement(NAME a)"] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
+    }
+}
