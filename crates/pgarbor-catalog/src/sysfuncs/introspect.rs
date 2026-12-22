@@ -1,5 +1,5 @@
 //! Introspection helpers: sequence info, updatability, relation/database sizes, index access-method
-//! properties, keywords, option parsing, input validation, partition stubs. Lease CAT-49. PG sources:
+//! properties, keywords, option parsing, input validation, partition trees. Lease CAT-49. PG sources:
 //! `commands/sequence.c`, `utils/adt/dbsize.c`, `utils/adt/amutils.c`, `utils/adt/misc.c`
 //! (`pg_get_keywords`, `pg_input_is_valid`), `utils/adt/regproc.c`, `foreign/foreign.c`
 //! (`pg_options_to_table`), `catalog/partition.c`, `utils/adt/ruleutils.c` (`pg_get_sequence_data` is
@@ -20,7 +20,7 @@
 //! | `pg_collation_actual_version(oid)` | NULL for builtin collations |
 //! | `pg_input_is_valid(text, text)`, `pg_input_error_info(text, text)` | parse the type name with `names::parse_type_string`, call `io::input`; `is_valid` -> bool; `error_info` -> record `(message, detail, hint, sql_error_code)` (all NULL when valid); type-name errors still raise |
 //! | `_pg_truetypid(attribute record, type oid)`, `_pg_truetypmod(...)` | base type OID / typmod through domains (used by information_schema: arguments arrive as (atttypid, atttypmod)-derived values per `information_schema.sql`; implement `registry::base_type_and_typmod`) |
-//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | no partitions: `pg_partition_root(x)` -> NULL; tree/ancestors -> empty sets for tables, NULL root |
+//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | from the catalog's partition links: only partitions and partitioned tables have ancestry (others: empty sets, NULL root); the root is its own root; tree is breadth first with `isleaf` false for partitioned tables |
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
 use crate::ddl::grant::PRIV_NAMES;
@@ -104,8 +104,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "_pg_truetypmod" => {
             true_type(ctx, args).map(|found| found.map_or(Datum::Null, |(_, typmod)| Datum::Int4(typmod)))
         }
-        // No partitions exist, so no relation is a partition.
-        "pg_partition_root" => Ok(Datum::Null),
+        "pg_partition_root" => partition_root(ctx, args),
         other => Err(PgError::internal(format!("function {other} is not a scalar introspection function"))),
     }
 }
@@ -118,8 +117,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_get_keywords" => keyword_rows(),
         "pg_options_to_table" => options_rows(args),
         "aclexplode" => aclexplode_rows(ctx, args),
-        // No partitions exist: the tree and the ancestry of any relation are empty.
-        "pg_partition_tree" | "pg_partition_ancestors" => Ok(Vec::new()),
+        "pg_partition_tree" => Ok(partition_tree_rows(ctx, args)),
+        "pg_partition_ancestors" => Ok(partition_ancestors_rows(ctx, args)),
         "pg_get_catalog_foreign_keys" => {
             Err(PgError::unimplemented("CAT-49", "pg_get_catalog_foreign_keys (catalog foreign-key metadata)"))
         }
@@ -556,6 +555,80 @@ fn true_type(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Option<(Oid, i32)>>
         .and_then(Datum::as_i32)
         .ok_or_else(|| PgError::internal("_pg_truetypmod: pg_attribute row lacks atttypmod"))?;
     Ok(Some(registry::base_type_and_typmod(ctx.env, atttypid, atttypmod)))
+}
+
+// ---------------------------------------------------------------- partition trees
+
+/// True when `oid` belongs to a partition tree: a partition or a partitioned table (PG
+/// `partitionfuncs.c` tests `relispartition` / `RELKIND_PARTITIONED_TABLE`). Other relations
+/// and unknown OIDs have no partition ancestry.
+fn in_partition_tree(snap: &crate::snapshot::CatalogSnapshot, oid: Oid) -> bool {
+    snap.relation(oid).is_some_and(|rel| rel.partition_of.is_some() || rel.partition_key.is_some())
+}
+
+/// `pg_partition_root(oid)`: the top-most ancestor (the relation itself when it is a root);
+/// NULL outside a partition tree.
+fn partition_root(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Some(oid) = oid_arg(args, 0) else {
+        return Ok(Datum::Null);
+    };
+    let snap = ctx.env.snapshot();
+    if !in_partition_tree(snap, oid) {
+        return Ok(Datum::Null);
+    }
+    let root = snap.partition_ancestors(oid).last().copied().unwrap_or(oid);
+    Ok(Datum::Oid(root))
+}
+
+/// `pg_partition_ancestors(oid)`: the relation followed by its ancestors, parent first, up to
+/// the root. Empty outside a partition tree.
+fn partition_ancestors_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Vec<Datum> {
+    let Some(oid) = oid_arg(args, 0) else {
+        return Vec::new();
+    };
+    let snap = ctx.env.snapshot();
+    if !in_partition_tree(snap, oid) {
+        return Vec::new();
+    }
+    let mut out = vec![oid];
+    out.extend(snap.partition_ancestors(oid));
+    out.into_iter().map(Datum::Oid).collect()
+}
+
+/// `pg_partition_tree(oid)`: `(relid, parentrelid, isleaf, level)` for the relation and every
+/// partition below it, breadth first. The starting relation has NULL parent and level 0.
+/// Empty outside a partition tree. `isleaf` is false only for partitioned tables.
+fn partition_tree_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Vec<Datum> {
+    let Some(start) = oid_arg(args, 0) else {
+        return Vec::new();
+    };
+    let snap = ctx.env.snapshot();
+    if !in_partition_tree(snap, start) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = vec![start];
+    // (relation, parent, level) in breadth-first order.
+    let mut queue: Vec<(Oid, Option<Oid>, i32)> = vec![(start, None, 0)];
+    let mut i = 0;
+    while i < queue.len() {
+        let (oid, parent, level) = queue[i];
+        i += 1;
+        let is_leaf = snap.relation(oid).is_none_or(|rel| rel.partition_key.is_none());
+        out.push(Datum::Record(vec![
+            Datum::Oid(oid),
+            parent.map_or(Datum::Null, Datum::Oid),
+            Datum::Bool(is_leaf),
+            Datum::Int4(level),
+        ]));
+        for child in snap.ordered_children(oid) {
+            if !seen.contains(&child) {
+                seen.push(child);
+                queue.push((child, Some(oid), level + 1));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- set-returning helpers
