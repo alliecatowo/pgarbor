@@ -101,6 +101,8 @@ pub struct Txn {
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
+    /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
+    pub(crate) xid_requested: bool,
     pub(crate) started_unix_ms: u64,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
@@ -155,6 +157,7 @@ impl Txn {
             held_keys: HashMap::new(),
             limits: WaitLimits::default(),
             wrote: false,
+            xid_requested: false,
             started_unix_ms: now,
             finished: false,
         })
@@ -195,6 +198,14 @@ impl Txn {
     }
     pub fn has_written(&self) -> bool {
         self.wrote
+    }
+    /// PG `TransactionIdIsValid(GetTopTransactionIdIfAny())`: true once a write or an explicit xid request assigned one.
+    pub fn xid_assigned(&self) -> bool {
+        self.wrote || self.xid_requested
+    }
+    /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
+    pub fn request_xid(&mut self) {
+        self.xid_requested = true;
     }
     /// Whether a snapshot has been taken (PG FirstSnapshotSet).
     pub fn has_snapshot(&self) -> bool {
