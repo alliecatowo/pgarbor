@@ -68,6 +68,7 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
+        cx.txn.note_new_storage(created.table, true);
         for seq in &created.sequences {
             let present = follow_ups
                 .iter()
