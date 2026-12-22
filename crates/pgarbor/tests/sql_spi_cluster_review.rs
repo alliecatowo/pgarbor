@@ -29,3 +29,16 @@ fn replacing_a_function_with_the_same_body_analyses_it_again() {
     execute(&mut s, create);
     assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Null]]);
 }
+
+#[test]
+fn cluster_on_a_point_gist_index_follows_the_z_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(i int, p point)");
+    execute(&mut s, "INSERT INTO t VALUES (5,'(5,5)'), (0,NULL), (1,'(1,1)'), (-1,'(-1,-1)'), (3,'(3,3)')");
+    execute(&mut s, "CREATE INDEX g ON t USING gist (p)");
+    execute(&mut s, "CLUSTER t USING g");
+    let want: Vec<Vec<Datum>> = [-1, 1, 3, 5, 0].into_iter().map(|i| vec![Datum::Int4(i)]).collect();
+    // Negative coordinates have the sign bit flipped, so they come first.
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), want);
+}
