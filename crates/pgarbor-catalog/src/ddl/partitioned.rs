@@ -97,7 +97,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             };
             let (am, am_name) = if key.strategy == b'h' { (405, "hash") } else { (403, "btree") };
-            if !has_default_opclass(&env, ty.oid, am) {
+            if item.opclass.is_none() && !has_default_opclass(&env, ty.oid, am) {
                 let t = format_type(&env, ty.oid, -1)?;
                 return Err(PgError::new(
                     SqlState::UNDEFINED_OBJECT,
@@ -118,6 +118,7 @@ impl<'a> CatalogTxn<'a> {
             let mut columns = Vec::with_capacity(key.items.len());
             let mut exprs = Vec::new();
             let mut expr_types = Vec::new();
+            let mut expr_collations = Vec::new();
             for item in &key.items {
                 match (&item.column, &item.expr) {
                     (Some(name), _) => {
@@ -128,11 +129,20 @@ impl<'a> CatalogTxn<'a> {
                         columns.push(0);
                         exprs.push(Self::bind_self_deps(e, table));
                         expr_types.push(item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT));
+                        expr_collations.push(item.expr_collation);
                     }
                     (None, None) => return Err(PgError::internal("empty partition key item")),
                 }
             }
-            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types };
+            let pk = PartitionKey {
+                strategy: key.strategy,
+                columns,
+                exprs,
+                expr_types,
+                expr_collations,
+                collations: key.items.iter().map(|i| i.collation.unwrap_or(0)).collect(),
+                opclasses: key.items.iter().map(|i| i.opclass.unwrap_or(0)).collect(),
+            };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);
                 Ok(())

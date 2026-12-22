@@ -351,6 +351,13 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         push(out, me, ObjectAddress::new(ObjClass::Type, t), DepType::Normal);
     }
     if let Some(k) = &r.partition_key {
+        // PG `StorePartitionKey`: the key's collations and operator classes; builtin ones are pinned.
+        for c in k.collations.iter().chain(&k.expr_collations).filter(|c| **c != 0) {
+            push(out, me, ObjectAddress::new(ObjClass::Collation, *c), DepType::Normal);
+        }
+        for c in k.opclasses.iter().filter(|c| **c != 0) {
+            push(out, me, ObjectAddress::new(ObjClass::OpClass, *c), DepType::Normal);
+        }
         for e in &k.exprs {
             for d in e.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid)) {
                 push(out, me, *d, DepType::Normal);

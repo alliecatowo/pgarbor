@@ -268,6 +268,26 @@ pub struct PartitionKeyItemSpec {
     /// Expression key (canonical text + dependencies) and its type.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
+    /// Collation of the expression itself (0 when its type is not collatable).
+    pub expr_collation: Oid,
+    /// Explicit `COLLATE`; `None` = the collation of the column or expression.
+    pub collation: Option<Oid>,
+    /// Explicit operator class; `None` = the default class of the key type.
+    pub opclass: Option<Oid>,
+}
+
+impl PartitionKeyItemSpec {
+    /// A plain column key with its own collation and default operator class.
+    pub fn column(name: String) -> Self {
+        PartitionKeyItemSpec {
+            column: Some(name),
+            expr: None,
+            expr_type: None,
+            expr_collation: 0,
+            collation: None,
+            opclass: None,
+        }
+    }
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (...)`.

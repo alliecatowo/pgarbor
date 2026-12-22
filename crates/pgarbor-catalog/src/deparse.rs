@@ -363,7 +363,7 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
 }
 
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
-fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
+pub(crate) fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
     let class = env
         .all_opclasses()
         .into_iter()
@@ -383,7 +383,7 @@ fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMet
 }
 
 /// PG `generate_collation_name`.
-fn collation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
+pub(crate) fn collation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     env.format_collation(oid).ok_or_else(|| errors::cache_lookup_failed("collation", oid))
 }
 

@@ -267,7 +267,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     };
     if let Some(by) = &ct.partition_by {
         stored::table_expr_scope(b, &table, &scope)?;
-        let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &layout);
+        let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &hierarchy, &layout);
         b.scopes.pop();
         spec.extra.partition_key = Some(key?);
     }

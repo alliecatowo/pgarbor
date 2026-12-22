@@ -10,7 +10,7 @@
 //! | indnatts / indnkeyatts | `keys.len()` / `n_key_columns` |
 //! | indisunique, indnullsnotdistinct, indisprimary, indisexclusion, indimmediate, indisclustered, indisvalid | model flags |
 //! | indcheckxmin | false |
-//! | indisready / indislive | `valid` / true |
+//! | indisready / indislive | true / true |
 //! | indisreplident | `replident` |
 //! | indkey | `d::int2vector(&index.indkey())` (0 for expression keys) |
 //! | indcollation | `d::oidvector` of `IndexKey::collation` (0 for non-collatable; 100 for text) |
@@ -32,7 +32,7 @@
 //! | confrelid | `fk.ref_table` or 0 |
 //! | confupdtype, confdeltype, confmatchtype | FK: `FkAction::as_char` x2 and `FkMatch::as_char`; every OTHER constraint: `Char(b' ')` (a space - oracle) |
 //! | conislocal, coninhcount | fields |
-//! | connoinherit | `no_inherit` OR kind ForeignKey, or in {PrimaryKey, Unique, Exclusion} without a parent (oracle: PK/UNIQUE/FK rows show `t`, those a partition got from its parent `f`, CHECK and NOT NULL `f`) |
+//! | connoinherit | `no_inherit`, or ForeignKey of a table that is not partitioned, or in {PrimaryKey, Unique, Exclusion} without a parent (oracle: PK/UNIQUE/FK rows show `t`, those a partition got from its parent `f`, CHECK and NOT NULL `f`) |
 //! | conperiod | field |
 //! | conkey | `d::int2_array(columns)`; NULL when `columns` is empty (domain constraints, constraints without columns) |
 //! | confkey | FK `ref_columns` else NULL |
@@ -43,7 +43,7 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, SystemRel};
-use crate::model::{Constraint, ConstraintKind, Index};
+use crate::model::{Constraint, ConstraintKind, Index, RelKind};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::Datum;
@@ -128,7 +128,8 @@ fn index_row(rel: &'static SystemRel, idx: &Index) -> Result<Row> {
         .set("indisclustered", d::bool_(idx.clustered))
         .set("indisvalid", d::bool_(idx.valid))
         .set("indcheckxmin", d::bool_(false))
-        .set("indisready", d::bool_(idx.valid))
+        // An index is invalid here only while a partition lacks its counterpart; inserts still maintain it.
+        .set("indisready", d::bool_(true))
         .set("indislive", d::bool_(true))
         .set("indisreplident", d::bool_(idx.replident))
         .set("indkey", d::int2vector(&idx.indkey()))
@@ -168,12 +169,14 @@ fn constraint_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRe
         {
             continue;
         }
-        rows.push(constraint_row(rel, c)?);
+        let partitioned = snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
+        rows.push(constraint_row(rel, c, partitioned)?);
     }
     Ok(rows)
 }
 
-fn constraint_row(rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
+/// `partitioned`: the constraint's table is a partitioned table.
+fn constraint_row(rel: &'static SystemRel, c: &Constraint, partitioned: bool) -> Result<Row> {
     let fk = c.fk.as_ref();
     let (upd, del, mat) = match fk {
         Some(f) => (f.on_update.as_char(), f.on_delete.as_char(), f.match_type.as_char()),
@@ -183,7 +186,8 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
     let no_inherit = c.no_inherit
         || match c.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0,
-            ConstraintKind::ForeignKey => true,
+            // Foreign keys pass to partitions, never to inheritance children.
+            ConstraintKind::ForeignKey => c.parent == 0 && !partitioned,
             _ => false,
         };
     let confkey = fk.map_or(Datum::Null, |f| nonempty(f.ref_columns.as_slice(), d::int2_array));
