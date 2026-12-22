@@ -149,13 +149,26 @@ const SYSTEM_TYPE_SPELLINGS: &[&str] = &[
 /// Argument type as the NOTICE of an IF EXISTS skip prints it (PG `TypeNameListToString`).
 fn notice_type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if let Some(b) = builtin_type(oid) {
-        return Ok(if SYSTEM_TYPE_SPELLINGS.contains(&b.name) {
-            format!("pg_catalog.{}", b.name)
-        } else {
-            b.name.to_string()
-        });
+        // An array argument prints as its element spelling plus `[]` (the parser's TypeName keeps
+        // the array bounds, so `int[]` reads back as `pg_catalog.int4[]`).
+        if b.category == b'A' && b.elem != 0 {
+            if let Some(elem) = builtin_type(b.elem) {
+                let inner = notice_type_name_builtin(elem);
+                return Ok(format!("{inner}[]"));
+            }
+        }
+        return Ok(notice_type_name_builtin(b));
     }
     format_type(env, oid, -1)
+}
+
+/// Spelling of a builtin type in the skip NOTICE (system types get the `pg_catalog.` prefix).
+fn notice_type_name_builtin(b: &pgarbor_types::catalog_data::BuiltinType) -> String {
+    if SYSTEM_TYPE_SPELLINGS.contains(&b.name) {
+        format!("pg_catalog.{}", b.name)
+    } else {
+        b.name.to_string()
+    }
 }
 
 /// `schema.name` when qualified, else `name` (the name as NameListToString prints it).
