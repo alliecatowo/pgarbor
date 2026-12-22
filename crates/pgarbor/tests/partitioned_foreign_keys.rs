@@ -2,7 +2,8 @@
 //! partitions, with PostgreSQL 18.6's constraint and relation names.
 mod support;
 use pgarbor::{Database, Session};
-use support::{execute, session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
     let err = s.simple_query(sql).expect_err(sql);
@@ -70,4 +71,23 @@ fn referenced_partitioned_table() {
             "update or delete on table \"q1\" violates foreign key constraint \"c_x_fkey_1\" on table \"c\"",
         );
     }
+}
+
+#[test]
+fn referential_actions_move_rows_between_partitions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
+    execute(s, "CREATE TABLE r(n int, k int DEFAULT 3 REFERENCES k ON UPDATE CASCADE ON DELETE SET DEFAULT) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20)");
+    execute(s, "INSERT INTO k VALUES (1), (3)");
+    execute(s, "INSERT INTO r VALUES (100, 1)");
+    let placed = "SELECT tableoid::regclass::text, k FROM r";
+    execute(s, "UPDATE k SET id = 15 WHERE id = 1");
+    assert_eq!(rows(s, placed), [[Datum::Text("r2".into()), Datum::Int4(15)]]);
+    execute(s, "DELETE FROM k WHERE id = 15");
+    assert_eq!(rows(s, placed), [[Datum::Text("r1".into()), Datum::Int4(3)]]);
+    fails(s, "UPDATE k SET id = 50", "23514", "no partition of relation \"r\" found for row");
 }

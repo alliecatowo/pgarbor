@@ -23,7 +23,7 @@
 //!   deferred.
 //! * `RESTRICT`: the same without looking for a new row with the old key.
 //! * `CASCADE` delete: every referencing row goes through `dml_delete::apply_delete`; `CASCADE` update:
-//!   its FK columns get the new referenced values through `dml_update::apply_update`. The events those
+//!   its FK columns get the new referenced values through `dml_inherit::update_or_move` (a row may change partitions). The events those
 //!   changes cause join the queue being fired, so a chain of any length needs no recursion.
 //! * `SET NULL` / `SET DEFAULT`: update the FK columns (`delete_set_columns` if non-empty for ON
 //!   DELETE) of each referencing row to NULL / the column default; a NOT NULL FK column then fails with
@@ -49,7 +49,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
 use crate::dml_delete::apply_delete;
-use crate::dml_update::apply_update;
+use crate::dml_inherit::update_or_move;
 use crate::error::{fk_missing_parent, fk_still_referenced, key_description, row_lock_not_available};
 use crate::eval::eval;
 use crate::index_key::{entry_rowid, index_prefix};
@@ -595,6 +595,10 @@ fn change_referencing(
         fk.cols.clone()
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
+    // The table the key is declared on: PG's action statement targets it, so an update through a
+    // partitioned table can move a row to another partition.
+    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
+    let declared = table_desc(&*ex.cx, declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?)?;
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
         let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, &fk_key)? else {
             continue;
@@ -607,7 +611,7 @@ fn change_referencing(
                     for (a, v) in fk.cols.iter().zip(vals.iter()) {
                         set_col(&mut row, *a, v.clone())?;
                     }
-                    apply_update(ex, fk_td, rowid, &img, row, Some(fk.cols.as_slice())).map(|_| ())
+                    update_or_move(ex, &declared, fk_td, rowid, &img, row, &fk.cols).map(|_| ())
                 }
             },
             FkAction::SetNull | FkAction::SetDefault => {
@@ -620,7 +624,7 @@ fn change_referencing(
                     };
                     set_col(&mut row, *a, v)?;
                 }
-                apply_update(ex, fk_td, rowid, &img, row, Some(set_cols.as_slice())).map(|_| ())
+                update_or_move(ex, &declared, fk_td, rowid, &img, row, &set_cols).map(|_| ())
             }
             FkAction::NoAction | FkAction::Restrict => {
                 return Err(PgError::internal("unexpected referential action in cascade"));
@@ -630,7 +634,7 @@ fn change_referencing(
             // PG runs these actions as SPI statements, so a constraint failure on the referencing
             // row is reported with the statement as its CONTEXT (`ri_triggers.c`).
             if e.sqlstate.class() == "23" {
-                let sql = referencing_action_sql(fk_td, fk, action, &set_cols, new_fk_vals.is_some())?;
+                let sql = referencing_action_sql(&declared, fk_td, fk, action, &set_cols, new_fk_vals.is_some())?;
                 return Err(e.with_context_line(sql));
             }
             return Err(e);
@@ -643,6 +647,7 @@ fn change_referencing(
 /// SET DEFAULT / ON UPDATE CASCADE (`$1..$n` bind the new key for the update form), and the
 /// quoting always double-quotes names as `ri_triggers.c` does.
 fn referencing_action_sql(
+    declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
@@ -681,9 +686,11 @@ fn referencing_action_sql(
         wheres.push(format!("${} OPERATOR(pg_catalog.=) {}", where_base + i + 1, col_name(*a)?));
     }
     let table = format!("{}.{}", q(&fk.fk_schema), q(&fk.fk_table_name));
+    // `ri_triggers.c` leaves out ONLY for a partitioned referencing table.
+    let only = if declared.kind == RelKind::PartitionedTable { "" } else { "ONLY " };
     let head = match action {
-        FkAction::Cascade if !cascade_update => format!("DELETE FROM ONLY {table}"),
-        _ => format!("UPDATE ONLY {table} SET {}", sets.join(", ")),
+        FkAction::Cascade if !cascade_update => format!("DELETE FROM {only}{table}"),
+        _ => format!("UPDATE {only}{table} SET {}", sets.join(", ")),
     };
     Ok(format!("SQL statement \"{head} WHERE {}\"", wheres.join(" AND ")))
 }

@@ -11,6 +11,8 @@
 //!   (`ExecCrossPartitionUpdate`); otherwise 23514 `new row for relation "p" violates partition
 //!   constraint`;
 //! * RETURNING images are converted back to the target's layout.
+use std::rc::Rc;
+
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -89,30 +91,51 @@ pub fn update_member(
             }
         }
     }
-    let updated: Vec<i16> = modified.clone();
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
-    let Some(new_member) = crate::triggers::before_row(ex.cx, &mtd, event, Some(&old_member), new_member, &updated)? else {
+    let Some((leaf, stored)) = update_or_move(ex, td, &mtd, rowid, &old_member, new_member, &modified)? else {
         return Ok(None);
     };
-    if partition::is_partition(&*ex.cx, member)? && !partition::check_partition_constraint(ex, &mtd, &new_member)? {
+    let (after, row) = match &leaf {
+        Some(leaf) => (leaf.oid, partition::convert_row(leaf, td, &stored)),
+        None => (member, partition::convert_row(&mtd, td, &stored)),
+    };
+    Ok(Some((member, old_parent, after, row)))
+}
+
+/// UPDATE the row `rowid` of `mtd`, which belongs to the statement's (or the foreign key's) table
+/// `td`, moving it when it leaves its partition. Returns the partition it moved to (`None`: updated in
+/// place) and the stored row in that relation's layout; `None` when a BEFORE trigger skipped the row.
+pub(crate) fn update_or_move(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    rowid: u64,
+    old: &[Datum],
+    new: Vec<Datum>,
+    modified: &[i16],
+) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let has_trigger = crate::triggers::has_row_before(ex.cx, mtd.oid, event);
+    let Some(new) = crate::triggers::before_row(ex.cx, mtd, event, Some(old), new, modified)? else {
+        return Ok(None);
+    };
+    if partition::is_partition(&*ex.cx, mtd.oid)? && !partition::check_partition_constraint(ex, mtd, &new)? {
         if td.kind != RelKind::PartitionedTable {
-            return Err(partition::partition_constraint_error(ex, &mtd, &new_member));
+            return Err(partition::partition_constraint_error(ex, mtd, &new));
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
-        if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member)? {
+        if !dml_delete::apply_delete(ex, mtd, rowid, old)? {
             return Ok(None);
         }
         let root = table_desc(&*ex.cx, td.oid)?;
-        let routed = partition::convert_row(&mtd, &root, &new_member);
+        let routed = partition::convert_row(mtd, &root, &new);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
-        return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
+        return Ok(Some((Some(leaf), leaf_row)));
     }
-    let hint = if has_trigger { None } else { Some(modified.as_slice()) };
-    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated, LockMode::ForUpdate)?;
-    Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
+    let hint = if has_trigger { None } else { Some(modified) };
+    let stored = dml_update::store_update(ex, mtd, rowid, old, new, hint, modified, LockMode::ForUpdate)?;
+    Ok(Some((None, stored)))
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.
