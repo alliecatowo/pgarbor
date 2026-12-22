@@ -122,7 +122,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "int2abs" => op_abs::<O2>,
         "int4abs" => op_abs::<O4>,
         "int8abs" => op_abs::<O8>,
-        "int4inc" => op_inc,
+        "int4inc" => op_inc::<O4>,
+        "int8inc" => op_inc::<O8>,
         "int2larger" => op_larger::<O2>,
         "int4larger" => op_larger::<O4>,
         "int8larger" => op_larger::<O8>,
@@ -346,9 +347,9 @@ fn op_abs<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_abs(), O::W)
 }
 
-/// `int4inc`: x + 1.
-fn op_inc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    fit(int_arg(args, 0)?.checked_add(1), Width::W4)
+/// `int4inc`, `int8inc`: x + 1.
+fn op_inc<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_add(1), O::W)
 }
 
 fn op_larger<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -733,7 +734,7 @@ mod tests {
         assert_eq!(run(op_larger::<O4>, &[Datum::Int4(3), Datum::Int4(9)]).unwrap(), Datum::Int4(9));
         assert_eq!(run(op_smaller::<O2>, &[Datum::Int2(3), Datum::Int2(9)]).unwrap(), Datum::Int2(3));
         assert_eq!(
-            err(run(op_inc, &[Datum::Int4(i32::MAX)])),
+            err(run(op_inc::<O4>, &[Datum::Int4(i32::MAX)])),
             ("22003".to_string(), "integer out of range".to_string())
         );
     }
