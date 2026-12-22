@@ -1436,11 +1436,16 @@ fn bare_word(t: &Token) -> Option<String> {
 
 /// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
 /// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
-/// negative length becomes 0, which the type rejects with the same error.
-fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// negative length becomes 0, which the type rejects with the same error. A schema-qualified name before
+/// `(-1)` may also call a function, so those are rewritten only when `qualified` is set.
+fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
     for (i, t) in toks.iter().enumerate() {
         if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
+            continue;
+        }
+        let before = toks[..i].iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_)));
+        if !qualified && before.is_some_and(|t| t.token == Token::Period) {
             continue;
         }
         let mut previous = i;
@@ -5839,13 +5844,18 @@ fn is_alias_prone_type(name: &str) -> bool {
 }
 
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
-/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
-/// only when it parses, otherwise the original error is returned.
+/// fails as written is retried with signed lengths of qualified `bit` types marked
+/// ([`mark_negative_bit_length`]), then with its typed literals rewritten ([`typed_literal_as_cast`]); a retry is
+/// used only when it parses, otherwise the original error is returned.
 fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let err = match parse_ast_tokens(toks, src) {
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
+    let toks = &mark_negative_bit_length(toks, true);
+    if let Ok(stmt) = parse_ast_tokens(toks, src) {
+        return Ok(stmt);
+    }
     let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
@@ -6094,7 +6104,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
-    let toks = mark_negative_bit_length(&toks);
+    let toks = mark_negative_bit_length(&toks, false);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);

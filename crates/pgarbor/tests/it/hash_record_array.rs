@@ -41,3 +41,15 @@ fn negative_bit_length_is_a_typmod_error() {
         assert_eq!(err.sqlstate.code(), "22023", "{sql}");
     }
 }
+
+#[test]
+fn a_negative_argument_of_a_qualified_bit_function_stays_negative() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", Default::default()).expect("session");
+    s.simple_query("CREATE FUNCTION public.bit(integer) RETURNS int LANGUAGE sql AS 'SELECT $1'").expect("function");
+    s.simple_query("DO $$ BEGIN ASSERT public.bit(-1) = -1, 'argument changed'; END $$").expect("call");
+    for sql in ["SELECT '1'::pg_catalog.bit(-1)", "CREATE TABLE q (a pg_catalog.varbit(-1))"] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!(err.sqlstate.code(), "22023", "{sql}");
+    }
+}
