@@ -340,7 +340,7 @@ impl<'e> Printer<'e> {
             if i > 0 {
                 self.buf.push_str(", ");
             }
-            let t = self.expr(scope, e)?;
+            let t = self.toplevel_expr(scope, e)?;
             self.buf.push_str(&t);
         }
         Ok(())

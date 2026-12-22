@@ -140,7 +140,7 @@ use pgarbor_types::text::format::quote_identifier;
 
 use pgarbor_types::{TypeEnv, TypeId};
 
-use super::expr::{deparse_expr, sort_key};
+use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{XmlOp,
@@ -892,6 +892,18 @@ impl<'e> Printer<'e> {
     }
 
     /// Target-list entry text and its unqualified attribute name (PG `get_target_list` helper).
+    /// PG `get_variable` with `istoplevel`: a whole row standing alone in a target or VALUES list
+    /// prints as `alias.*::rowtype`, so that reading it back does not expand it into columns.
+    fn toplevel_expr(&mut self, scope: &ScopeNamer<'_>, e: &BoundExpr) -> Result<String> {
+        let mut text = self.expr(scope, e)?;
+        if matches!(&e.kind, ExprKind::Column(c) if c.attnum == 0) {
+            let ty = self.with_ctx(scope, |ctx| type_display_name(ctx, e.ty))?;
+            text.push_str("::");
+            text.push_str(&ty);
+        }
+        Ok(text)
+    }
+
     fn target_text(
         &mut self,
         scope: &ScopeNamer<'_>,
@@ -899,6 +911,10 @@ impl<'e> Printer<'e> {
         col_names_visible: bool,
     ) -> Result<(String, Option<String>)> {
         if let ExprKind::Column(c) = &e.kind {
+            if c.attnum == 0 {
+                // A whole row has no column name of its own.
+                return Ok((self.toplevel_expr(scope, e)?, None));
+            }
             if let Some(text) = scope.column(c) {
                 return Ok((text, scope.attname(c)));
             }
@@ -1297,7 +1313,7 @@ impl<'e> Printer<'e> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                let t = self.expr(scope, cell)?;
+                let t = self.toplevel_expr(scope, cell)?;
                 self.buf.push_str(&t);
             }
             self.buf.push(')');

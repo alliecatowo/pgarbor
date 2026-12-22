@@ -509,3 +509,18 @@ fn pretty_rule_text_qualifies_a_shadowed_table() {
     let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
     assert!(def.contains("ON INSERT TO s2.t"), "{def}");
 }
+
+#[test]
+fn a_rule_action_may_use_the_whole_old_or_new_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b text)");
+    execute(&mut s, "CREATE TABLE lg (x text)");
+    execute(&mut s, "CREATE RULE r AS ON UPDATE TO t WHERE old.* IS DISTINCT FROM new.* DO ALSO INSERT INTO lg VALUES (old::text), (new::text)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 'x')");
+    execute(&mut s, "UPDATE t SET a = 2");
+    assert_eq!(
+        rows(&mut s, "SELECT x FROM lg ORDER BY x"),
+        vec![vec![Datum::Text("(1,x)".into())], vec![Datum::Text("(2,x)".into())]]
+    );
+}

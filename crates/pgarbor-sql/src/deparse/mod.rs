@@ -130,7 +130,11 @@ impl ColumnNamer for RangeColumns {
         let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
         let rt = self.scopes.get(level)?;
         let (alias, cols) = rt.get(col.rt_index as usize - 1)?;
-        if col.attnum < 1 {
+        if col.attnum == 0 {
+            // The whole row (`old.*` in a rule) is qualified whatever `qualify` says.
+            return Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?));
+        }
+        if col.attnum < 0 {
             return None;
         }
         let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
