@@ -1209,6 +1209,23 @@ fn cmd_alter_column(
         AlterColumnOperation::SetDataType {
             data_type, using, ..
         } => {
+            // tablecmds.c ATPrepAlterColumnType: an inherited column cannot be retyped from the child;
+            // the error points at the column name.
+            let inherited = b
+                .env
+                .snapshot()
+                .relation(ev.oid)
+                .and_then(|r| r.column_by_name(&col))
+                .is_some_and(|c| c.inh_count > 0);
+            if inherited {
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::INVALID_TABLE_DEFINITION,
+                        format!("cannot alter inherited column \"{col}\""),
+                    ),
+                    b.pos_span(column.span),
+                ));
+            }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
         }
