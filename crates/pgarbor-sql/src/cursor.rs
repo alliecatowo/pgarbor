@@ -375,4 +375,18 @@ mod tests {
         assert!(matches!(&batch[1], SimpleStatement::Declare { query, .. } if query.index == 1));
         assert!(matches!(&batch[3], SimpleStatement::Ordinary(raw) if raw.index == 3));
     }
+
+    #[test]
+    fn binary_keyword_is_accepted_in_any_order() {
+        for sql in [
+            "DECLARE c BINARY CURSOR FOR SELECT 1",
+            "DECLARE c BINARY INSENSITIVE SCROLL CURSOR FOR SELECT 1",
+            "DECLARE c SCROLL ASENSITIVE BINARY CURSOR WITH HOLD FOR SELECT 1",
+        ] {
+            let batch = parse_simple(sql).expect("BINARY is a cursor option");
+            assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, .. }), "{sql}");
+        }
+        let plain = parse_simple("DECLARE c CURSOR FOR SELECT 1").expect("plain cursor");
+        assert!(matches!(&plain[0], SimpleStatement::Declare { binary: false, .. }));
+    }
 }
