@@ -51,7 +51,13 @@ fn typmod_routine(prosrc: &str) -> Option<ScalarFn> {
 /// Matches a proc that is the typinput, typoutput, typsend or typmod routine of a type.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let first = *proc.arg_types.first()?;
-    let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA && TYPES.iter().any(|t| t.send == proc.prosrc) {
+    let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA
+        // The array, range and record routines serve a pseudo-type argument.
+        && TYPES.iter().any(|t| {
+            t.send == proc.prosrc
+                || t.oid == first && ["array_send", "range_send", "multirange_send"].contains(&proc.prosrc)
+        })
+    {
         send
     } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| t.output == proc.prosrc) {
         output

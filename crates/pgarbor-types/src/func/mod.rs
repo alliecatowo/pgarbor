@@ -52,7 +52,9 @@ use crate::uuid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 mod helpers;
+mod helpers;
 mod io_procs;
+mod support;
 pub mod series;
 
 /// Scalar implementation: `args.len() == proc.nargs` (after default/variadic processing).
@@ -267,7 +269,13 @@ pub const EVENT_TRIGGER_REWRITE_PROCS: &[&str] =
     &["pg_event_trigger_table_rewrite_oid", "pg_event_trigger_table_rewrite_reason"];
 
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
-    match p.module {
+    // An aggregate support function, which its module only knows as part of the aggregate.
+    if matches!(p.module, ImplModule::AggBasic | ImplModule::AggStats | ImplModule::AggCollect)
+        && let Some(found) = support::lookup(p)
+    {
+        return Some(found);
+    }
+    let found = match p.module {
         ImplModule::Bool => scalar::bool::lookup(p),
         ImplModule::IntOps => scalar::int_ops::lookup(p),
         ImplModule::FloatOps => scalar::float_ops::lookup(p),
@@ -315,7 +323,8 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p))
             .or_else(|| helpers::lookup(p)),
-    }
+    };
+    found.or_else(|| support::lookup(p))
 }
 
 fn module_unsupported(p: &BuiltinProc) -> PgError {

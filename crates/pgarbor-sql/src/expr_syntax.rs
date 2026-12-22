@@ -22,6 +22,10 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         empty_distinct(&sig, &words, &partners),
         chained_comparison(&sig, &words),
         mixed_array_levels(&sig, &words, &partners),
+        second_slice_colon(&sig),
+        type_keyword_call(&sig, &words, &partners),
+        keyword_argument_name(&sig, &words),
+        xmlexists_comma(&sig, &words),
     ];
     // Bison stops at the first offending token of the statement.
     match stops.into_iter().flatten().min() {
@@ -29,6 +33,122 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         None => Ok(()),
     }
 }
+
+/// A subscript has at most one colon (`indirection_el`), so `a[:2:]` stops at the second one.
+fn second_slice_colon(sig: &[&TokenWithSpan]) -> Option<usize> {
+    // For each open bracket: is it `[`, and has it had a colon.
+    let mut levels: Vec<(bool, bool)> = Vec::new();
+    for (i, t) in sig.iter().enumerate() {
+        match t.token {
+            Token::LBracket => levels.push((true, false)),
+            Token::LParen | Token::LBrace => levels.push((false, false)),
+            Token::RBracket | Token::RParen | Token::RBrace => {
+                levels.pop();
+            }
+            Token::Colon => {
+                if let Some((true, seen)) = levels.last_mut() {
+                    if *seen {
+                        return Some(i);
+                    }
+                    *seen = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A type keyword cannot name a function: in an expression `numeric(..)` can only be a type with its
+/// modifiers before a string constant (`ConstTypename Sconst`), and `int(` not even that.
+fn type_keyword_call(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>]) -> Option<usize> {
+    // A PREPARE lists bare types between parentheses.
+    if words.first().is_some_and(|w| w == "prepare") {
+        return None;
+    }
+    (1..sig.len().saturating_sub(1)).find_map(|i| {
+        let modifiers = match words[i].as_str() {
+            "numeric" | "decimal" | "dec" | "float" | "varchar" | "char" | "character" | "bit" | "nchar" => true,
+            "int" | "integer" | "smallint" | "bigint" | "boolean" | "real" => false,
+            _ => return None,
+        };
+        // Only after a token that must be followed by an expression: elsewhere a type name is legal.
+        let starts_expression = matches!(
+            words[i - 1].as_str(),
+            "select" | "where" | "and" | "or" | "not" | "on" | "having" | "when" | "then" | "else" | "by"
+        ) || matches!(
+            sig[i - 1].token,
+            Token::LParen
+                | Token::Comma
+                | Token::Eq
+                | Token::Neq
+                | Token::Lt
+                | Token::Gt
+                | Token::LtEq
+                | Token::GtEq
+                | Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::Mod
+                | Token::StringConcat
+        );
+        if !starts_expression || !matches!(sig[i + 1].token, Token::LParen) {
+            return None;
+        }
+        if !modifiers {
+            return Some(i + 1);
+        }
+        let after = partners[i + 1]? + 1;
+        let next = sig.get(after)?;
+        let constant = matches!(
+            next.token,
+            Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_) | Token::UnicodeStringLiteral(_)
+        );
+        (!constant).then_some(after)
+    })
+}
+
+/// A named argument's name is a `type_function_name`: neither a reserved nor a `col_name_keyword`.
+fn keyword_argument_name(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    (2..sig.len()).find(|&i| {
+        matches!(sig[i].token, Token::RArrow | Token::Assignment)
+            && matches!(sig[i - 2].token, Token::LParen | Token::Comma)
+            && (is_reserved(&words[i - 1]) || COL_NAME_KEYWORDS.contains(&words[i - 1].as_str()))
+    })
+}
+
+/// `XMLEXISTS (c_expr xmlexists_argument)` has no top-level comma.
+fn xmlexists_comma(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    (1..sig.len()).filter(|&i| words[i - 1] == "xmlexists" && opens_keyword_call(sig, i)).find_map(|open| {
+        let mut depth = 0usize;
+        for (i, t) in sig.iter().enumerate().skip(open) {
+            match t.token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                Token::Comma if depth == 1 => return Some(i),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// PostgreSQL 18's `col_name_keyword`.
+const COL_NAME_KEYWORDS: &[&str] = &[
+    "between", "bigint", "bit", "boolean", "char", "character", "coalesce", "dec", "decimal", "exists", "extract",
+    "float", "greatest", "grouping", "inout", "int", "integer", "interval", "json", "json_array", "json_arrayagg",
+    "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar", "json_serialize", "json_table",
+    "json_value", "least", "merge_action", "national", "nchar", "none", "normalize", "nullif", "numeric", "out",
+    "overlay", "position", "precision", "real", "row", "setof", "smallint", "substring", "time", "timestamp",
+    "treat", "trim", "values", "varchar", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest",
+    "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
 
 fn unquoted_word(t: &Token) -> String {
     match t {

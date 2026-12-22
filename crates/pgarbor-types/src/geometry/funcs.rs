@@ -414,7 +414,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         // Polygons.
         "poly_path" => |a, _| out_path(true, polygon(a, 0)?.to_vec()),
         "poly_npoints" => |a, _| out_count(polygon(a, 0)?.len()),
-        "poly_box" => |a, _| out_box(ops::bounding_box(polygon(a, 0)?)),
+        "poly_box" | "spg_poly_quad_compress" => |a, _| out_box(ops::bounding_box(polygon(a, 0)?)),
         "poly_center" => |a, _| out_point(ops::polygon_circle(polygon(a, 0)?)?.center),
         "poly_circle" => |a, _| {
             let c = ops::polygon_circle(polygon(a, 0)?)?;
