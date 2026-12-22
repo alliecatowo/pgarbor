@@ -20,6 +20,27 @@ fn sizes(s: &mut Session, rel: &str) -> Vec<i64> {
 }
 
 #[test]
+fn an_empty_index_has_the_pages_of_its_access_method() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE am (id int4, a int4[], p point, b int4range)");
+    for (name, on, want) in [
+        ("am_btree", "btree (id)", 8192),
+        ("am_hash", "hash (id)", 32768),
+        ("am_gist", "gist (b)", 8192),
+        ("am_gin", "gin (a)", 16384),
+        ("am_spgist", "spgist (p)", 24576),
+    ] {
+        execute(&mut s, &format!("CREATE INDEX {name} ON am USING {on}"));
+        assert_eq!(sizes(&mut s, name), [want, want, 0, want], "{name}");
+    }
+    assert_eq!(sizes(&mut s, "am"), [0, 8192, 90112, 98304]);
+    // A BRIN index also has a free space map, so only its main fork is compared.
+    execute(&mut s, "CREATE INDEX am_brin ON am USING brin (id)");
+    assert_eq!(sizes(&mut s, "am_brin")[0], 24576);
+}
+
+#[test]
 fn empty_relations() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

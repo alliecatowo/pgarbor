@@ -13,7 +13,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::errors::database_does_not_exist;
 use pgarbor_catalog::index_am::KeyRule;
-use pgarbor_catalog::model::{IndexMethod, Persistence, RelKind};
+use pgarbor_catalog::model::{stats, IndexMethod, Persistence, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::kv::prefix_upper_bound;
@@ -21,7 +21,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::physical::{
-    btree_pages, needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout,
+    needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout,
     StoredColumn, PAGE_SIZE,
 };
 use pgarbor_types::{oids, Datum, TypeId};
@@ -208,7 +208,9 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     }
     let indexes = measured.iter().zip(&keys).map(|(&i, (entries, size))| {
         let average = usize::try_from(size / (*entries).max(1)).unwrap_or(usize::MAX);
-        (td.indexes[i].oid, btree_pages(*entries, average))
+        let idx = &td.indexes[i];
+        let pages = stats::index_pages(idx.method, *entries, average);
+        (idx.oid, u32::try_from(pages).unwrap_or(0))
     });
     Ok(Pages {
         heap: layout.pages(),
