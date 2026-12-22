@@ -231,3 +231,18 @@ fn initcap_titlecases_in_the_language_of_the_collation() {
         assert_eq!(got, [wanted], "{collation} {input}");
     }
 }
+
+#[test]
+fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', rules = '&a < x')");
+    // PostgreSQL 18.6, with U+FFFF, the greatest weight there is.
+    let words = [
+        "a", "azzz", "a\u{10fffd}", "a\u{fffd}", "a\u{ffff}", "a\u{ffff}a", "a\u{ffff}b", "a\u{ffff}\u{20000}",
+        "a\u{ffff}\u{3134a}", "a\u{ffff}\u{ffff}", "a\u{ffff}\u{ffff}\u{ffff}", "x", "xa", "b",
+    ];
+    let rows_of: Vec<String> = words.iter().rev().map(|w| format!("('{w}')")).collect();
+    let sql = format!("SELECT w FROM (VALUES {}) v(w) ORDER BY w COLLATE r", rows_of.join(","));
+    assert_eq!(lines(&mut s, &sql), words);
+}

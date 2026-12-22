@@ -18,7 +18,8 @@ use super::icu_rules::{Chain, IDENTICAL, PRIMARY, SECONDARY, TERTIARY};
 const LEVEL_END: u8 = 1;
 /// Combining grapheme joiner: ignored, but keeps its neighbors from combining or changing places.
 const JOINER: char = '\u{34F}';
-/// The greatest primary weight.
+/// The greatest primary weight. Twice in a row it marks a primary addition: the text being sorted never has
+/// two of them together.
 const LAST_PRIMARY: char = '\u{FFFF}';
 /// The mark with the greatest secondary weight.
 const LAST_MARK: char = '\u{20E9}';
@@ -117,7 +118,7 @@ impl Tailoring {
                 }
                 let mut stand_in = format!("{JOINER}{}", anchor.text);
                 if let Some(rank) = char::from_u32(FIRST_RANK + p).filter(|_| p > 0) {
-                    stand_in.extend([LAST_PRIMARY, rank]);
+                    stand_in.extend([LAST_PRIMARY, LAST_PRIMARY, rank]);
                 }
                 stand_in.push(JOINER);
                 stand_in.extend((0..s).map(|_| LAST_MARK));
@@ -190,6 +191,11 @@ impl Tailoring {
                 continue;
             }
             plain.push(c);
+            // A greatest weight of the text's own is told apart from the mark of an addition: something lower
+            // follows it, so every string that starts with an anchor sorts before the additions to it.
+            if c == LAST_PRIMARY {
+                plain.extend(['a', JOINER]);
+            }
             let own = match self.ascii_tertiary.get(c as usize) {
                 Some(known) => std::borrow::Cow::Borrowed(known),
                 None => std::borrow::Cow::Owned(tertiary_level(keys, c)),
