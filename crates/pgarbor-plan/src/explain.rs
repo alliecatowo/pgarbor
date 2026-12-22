@@ -383,17 +383,6 @@ fn window_texts(
     Ok(())
 }
 
-/// `e` with the expressions behind the slots it takes from a row with `vars`: a value that a sub-select went into
-/// (`subplan::process_sublinks_above`). Every other reference is a bind-time one here.
-fn spell_slots(e: BoundExpr, vars: &[BoundExpr]) -> Result<BoundExpr> {
-    e.transform(&mut |x: BoundExpr| {
-        Ok(match &x.kind {
-            ExprKind::InputRef(slot) => vars.get(*slot as usize).cloned().unwrap_or(x),
-            _ => x,
-        })
-    })
-}
-
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     render_with_windows(st, e, sc, Vec::new())
@@ -413,14 +402,7 @@ fn render_with_windows(
         namer: &namer,
         opts: DeparseOptions { explain: true, ..DeparseOptions::default() },
     };
-    if !e.contains_sublink() {
-        return deparse_expr(&ctx, e);
-    }
-    let planned = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-        let sub_plan = st.planned_sublinks.iter().find(|(sub_link, _)| *sub_link == x);
-        Ok(sub_plan.map(|(_, planned)| planned.clone()).unwrap_or(x))
-    })?;
-    deparse_expr(&ctx, &planned)
+    deparse_expr(&ctx, e)
 }
 
 fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Result<Vec<String>> {
@@ -797,10 +779,7 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     let mut outer: Vec<Vec<String>> = Vec::new();
     ann(st, root, Pending::default(), &mut outer, &mut visited)?;
     for i in 0..st.ctes.len() {
-        // A started one was done with the node that starts it.
-        if !st.started_ctes.contains(&(i as u32)) {
-            ann_cte_body(st, i, &mut outer, &mut visited)?;
-        }
+        ann_cte_body(st, i, &mut outer, &mut visited)?;
     }
     for i in 0..n {
         if !visited.get(i).copied().unwrap_or(true) {
@@ -893,17 +872,13 @@ fn ann(
     visited: &mut [bool],
 ) -> Result<()> {
     let level = node.level;
-    for start in &node.starts {
-        let args = render_all(st, &start.args, Scope { level, qualify: true, outer: outer.as_slice() })?;
-        ann_cte_body(st, start.cte_id as usize, &mut vec![args], visited)?;
-    }
     for sp in owned_subplan_refs(node) {
         ann_owned_subplan(st, &sp, level, outer, visited)?;
     }
     if let NodeKind::Filter(f) = &mut node.kind {
         node.props.clear();
         let mut inner = pend;
-        inner.filters.push((spell_slots(f.predicate.clone(), &f.input.vars)?, level));
+        inner.filters.push((f.predicate.clone(), level));
         return ann(st, &mut f.input, inner, outer, visited);
     }
     let drops_junk = drops_junk(node);
@@ -1099,8 +1074,7 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         }
         NodeKind::Aggregate(a) => {
             agg_key_props(st, &mut props, a, sc_up)?;
-            let having = a.having.clone().map(|e| spell_slots(e, &node.vars)).transpose()?;
-            push_filter(st, &mut props, "Filter", having.as_ref(), &pend_all, sc_up)?;
+            push_filter(st, &mut props, "Filter", a.having.as_ref(), &pend_all, sc_up)?;
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));

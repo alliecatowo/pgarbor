@@ -100,8 +100,7 @@ pub(crate) fn by_index(
         limit.level = level;
         let plan_id = st.subplans.len() as u32;
         let volatility = Volatility::Stable;
-        let reads = crate::subplan::started_ctes(st, &[&limit]);
-        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params: 0, is_initplan: true, volatility, reads });
+        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params: 0, is_initplan: true, volatility });
         results.push((*call, plan_id));
     }
     let value_of = |call: &Aggref, ty: TypeId, collation| {

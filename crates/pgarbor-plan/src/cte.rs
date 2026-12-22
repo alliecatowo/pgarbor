@@ -42,8 +42,8 @@ use crate::build;
 use crate::build_dml;
 use crate::context::{CteScope, PlannerState};
 use crate::logical::ScanSource;
-use crate::plan::{AppendNode, CteBodyPlan, CteDef, CteStart, NodeKind, OutCol, PlanNode};
-use crate::{planner, subplan};
+use crate::plan::{AppendNode, CteBodyPlan, CteDef, NodeKind, OutCol, PlanNode};
+use crate::planner;
 
 /// What [`register_ctes`] does with one CTE of a WITH list (PG `SS_process_ctes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,9 +56,8 @@ enum Decision {
     Materialize,
 }
 
-/// Plan/register the CTEs of one query level (module docs). Returns those the root of the query has to start:
-/// they read columns of the queries around it, or others that do.
-pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<Vec<CteStart>> {
+/// Plan/register the CTEs of one query level (module docs).
+pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
     let decs = decisions(ctes);
 
     // Reserve a consecutive id block for the materialized CTEs of this list.
@@ -75,7 +74,6 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<Vec<Cte
         }
     }
 
-    let mut starts = Vec::new();
     // Plan the materialized bodies in list order (PG plans CTEs in `cteList` order).
     for (i, (cte, dec)) in ctes.iter().zip(decs.iter()).enumerate() {
         if *dec != Decision::Materialize {
@@ -84,28 +82,11 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<Vec<Cte
         let id = base
             .checked_add(rank_before(&decs, i)?)
             .ok_or_else(|| PgError::internal("too many CTEs in one WITH list"))?;
-        let mut def = plan_cte_body(st, cte, id)?;
-        let args = correlate(st, &mut def.body)?;
-        let reads = subplan::started_ctes(st, &def.body.roots());
-        if !args.is_empty() || !reads.is_empty() {
-            st.started_ctes.push(id);
-            starts.push(CteStart { cte_id: id, args, reads });
-        }
+        let def = plan_cte_body(st, cte, id)?;
         let slot = st.ctes.get_mut(id as usize).ok_or_else(|| PgError::internal("CTE slot was not reserved"))?;
         *slot = def;
     }
-    Ok(starts)
-}
-
-/// Turn the outer references of a WITH query's body into parameters. Returns their values, in the terms of
-/// the query that has the WITH list: both count levels from the same query on.
-fn correlate(st: &PlannerState, body: &mut CteBodyPlan) -> Result<Vec<BoundExpr>> {
-    let mut found = subplan::Correlation::default();
-    for root in body.roots_mut() {
-        let level = root.level;
-        subplan::correlate_body(root, &|at| st.levels_below(at, level).unwrap_or(0), 0, &mut found)?;
-    }
-    Ok(found.args)
+    Ok(())
 }
 
 /// Leave the query level: pop the scope pushed by `register_ctes`.

@@ -841,7 +841,6 @@ fn rewrite_lateral_tree(
             }
         };
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
-        for start in &mut node.starts { map_list(&mut start.args, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
     for (c, loops) in node.children_mut_in_loops(loops) {
@@ -886,9 +885,6 @@ fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec
 fn map_exprs_in_node(node: &mut PlanNode, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
     for v in node.vars.iter_mut() {
         map_in_place(v, f)?;
-    }
-    for start in &mut node.starts {
-        map_list(&mut start.args, f)?;
     }
     map_kind_exprs(&mut node.kind, f)?;
     for c in node.children_mut() {

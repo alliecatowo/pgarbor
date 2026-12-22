@@ -505,6 +505,5 @@ fn conditions(plan: &LogicalPlan, level: u32, out: &mut Vec<BoundExpr>) {
         LogicalNode::Limit(l) => conditions(&l.input, level, out),
         LogicalNode::Distinct(d) => conditions(&d.input, level, out),
         LogicalNode::LockRows(l) => conditions(&l.input, level, out),
-        LogicalNode::Starts(s) => conditions(&s.input, level, out),
     }
 }

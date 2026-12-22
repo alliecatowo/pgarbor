@@ -230,9 +230,8 @@ pub fn build_aggregate(
                         }
                     }
                 }
-                // This level's aggregates read the input rows, not the groups, and a sub-select that is a grouping
-                // key is computed below.
-                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth) || depth == 0 && group_exprs.contains(n))
+                // This level's aggregates read the input rows, not the groups.
+                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth))
             })?;
         }
         if let Some(sets) = &mut grouping_sets {
@@ -311,20 +310,9 @@ pub fn build_aggregate(
 pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<PlanNode> {
     let level = st.cur_level;
     let n = a.group_exprs.len();
-    let mut aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
-    for call in &mut aggs {
-        let exprs = call.args.iter_mut().chain(&mut call.direct_args).chain(&mut call.filter);
-        for e in exprs.chain(call.order_by.iter_mut().map(|k| &mut k.expr)) {
-            let taken = std::mem::replace(e, BoundExpr::bool_const(false));
-            *e = crate::subplan::process_sublinks_above(st, taken, &a.input.vars)?;
-        }
-    }
+    let aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
     let wanted = st.wanted.take().unwrap_or_default();
-    let results: Vec<BoundExpr> = a.group_exprs.iter().chain(&a.aggrefs).cloned().collect();
-    let mut having = Vec::with_capacity(a.having.len());
-    for qual in &a.having {
-        having.push(crate::subplan::process_sublinks_above(st, qual.clone(), &results)?);
-    }
+    let having = crate::subplan::process_sublinks_in(st, a.having.clone())?;
     let having = crate::qual_order::filter(st, having);
     let equal = Equal::in_rows_of(&a.input);
     // One of several keys that are always equal tells the groups apart.

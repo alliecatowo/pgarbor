@@ -194,10 +194,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
             simplified.push(simplify::simplify_expr(st, e.clone())?);
         }
     }
-    let mut exprs = Vec::with_capacity(simplified.len());
-    for e in simplified {
-        exprs.push(subplan::process_sublinks_above(st, e, &child.vars)?);
-    }
+    let exprs = subplan::process_sublinks_in(st, simplified)?;
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
@@ -207,7 +204,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     // A projection over the one-row `Result` (no input columns) is the `Result` node itself
     // (`SELECT 1`): PG folds the target list into the Result as well.
     let fold = match &child.kind {
-        NodeKind::Result(r) if child.out.is_empty() && child.starts.is_empty() && !p.has_srf => Some(r.one_time_filter.clone()),
+        NodeKind::Result(r) if child.out.is_empty() && !p.has_srf => Some(r.one_time_filter.clone()),
         _ => None,
     };
     let mut node = if let Some(one_time_filter) = fold {
@@ -291,7 +288,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
     let passes_on = match &lp.node {
         LogicalNode::Project(p) => !p.has_srf,
         LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
-        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::Starts(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if passes_on {
@@ -349,11 +346,6 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::LockRows(l) => plan_lock_rows(st, l),
-        LogicalNode::Starts(s) => {
-            let mut node = plan_logical(st, &s.input)?;
-            node.starts.extend(s.starts.iter().cloned());
-            Ok(node)
-        }
     }
 }
 
@@ -603,10 +595,7 @@ fn push_below_locks(
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let mut quals = Vec::with_capacity(f.quals.len());
-    for q in &f.quals {
-        quals.push(subplan::process_sublinks_above(st, q.clone(), &child.vars)?);
-    }
+    let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),

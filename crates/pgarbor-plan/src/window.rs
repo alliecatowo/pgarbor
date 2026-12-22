@@ -171,16 +171,6 @@ struct Active {
 
 /// Stack windows over `input` (module docs).
 pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
-    // A key with a sub-select is computed below, once for each row.
-    let keys = sel.windows.iter().flat_map(|def| def.partition_by.iter().chain(def.order_by.iter().map(|s| &s.expr)));
-    let mut computed: Vec<BoundExpr> = Vec::new();
-    for key in keys.filter(|key| key.contains_sublink()) {
-        if !computed.contains(key) && !input.vars.contains(key) {
-            computed.push(key.clone());
-        }
-    }
-    let input = if computed.is_empty() { input } else { crate::build::append_columns(input, computed) };
-
     // 1. Window function calls of the target list, grouped by the window definition they use.
     let mut calls: Vec<&BoundExpr> = Vec::new();
     for te in &sel.target_list {
@@ -350,17 +340,7 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
 
     let mut calls = Vec::with_capacity(w.funcs.len());
     for f in &w.funcs {
-        let mut call = window_call(f)?;
-        for e in call.args.iter_mut().chain(&mut call.filter) {
-            *e = crate::subplan::process_sublinks_above(st, e.clone(), &w.input.vars)?;
-        }
-        calls.push(call);
-    }
-    let (mut start, mut end) = (w.start.clone(), w.end.clone());
-    for bound in [&mut start, &mut end] {
-        if let FrameBound::Preceding(e) | FrameBound::Following(e) = bound {
-            *e = crate::subplan::process_sublinks_above(st, e.clone(), &w.input.vars)?;
-        }
+        calls.push(window_call(f)?);
     }
     let mut out = input.out.clone();
     for f in &w.funcs {
@@ -377,8 +357,8 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
         order_by: w.order_by.clone(),
         frame: FrameSpec {
             units: w.units,
-            start,
-            end,
+            start: w.start.clone(),
+            end: w.end.clone(),
             exclusion: w.exclusion,
             is_default: w.frame_is_default,
             between: w.between,

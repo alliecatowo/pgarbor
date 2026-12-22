@@ -65,7 +65,7 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalStarts, Policy, ScanReads, ScanSource};
+use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::row_marks;
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
@@ -96,7 +96,9 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();
-    let starts = if has_with { cte::register_ctes(st, &q.ctes)? } else { Vec::new() };
+    if has_with {
+        cte::register_ctes(st, &q.ctes)?;
+    }
     let result = match &q.body {
         QueryBody::Select(sel) => build_select_block(st, sel, q),
         QueryBody::Values(bv) => build_values_block(st, bv, q),
@@ -105,13 +107,7 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     if has_with {
         cte::unregister_ctes(st);
     }
-    let plan = result?;
-    if starts.is_empty() {
-        return Ok(plan);
-    }
-    let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
-    let node = LogicalNode::Starts(Box::new(LogicalStarts { input: plan, starts }));
-    Ok(LogicalPlan { node, vars, out, rels, level })
+    result
 }
 
 /// Build the part of a SELECT block below ORDER BY/LIMIT (steps 1-6). Runs inside the query level
@@ -782,12 +778,12 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
 
 /// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
 /// below the aggregate: a `ProjectSet` appends the keys to the input row, and the aggregate then
-/// finds each key there by structural equality. A key with a sub-select is computed there too, once for each row.
+/// finds each key there by structural equality.
 fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
     let mut keys: Vec<BoundExpr> = Vec::new();
     for &idx in &sel.group_by.exprs {
         if let Some(entry) = sel.target_list.get(idx) {
-            if entry.expr.contains_srf() || entry.expr.contains_sublink() {
+            if entry.expr.contains_srf() {
                 keys.push(entry.expr.clone());
             }
         }
@@ -795,19 +791,18 @@ fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSel
     if keys.is_empty() {
         return Ok(input);
     }
-    Ok(append_columns(input, keys))
-}
-
-/// `input` with the values of `exprs` after its own columns.
-pub(crate) fn append_columns(input: LogicalPlan, exprs: Vec<BoundExpr>) -> LogicalPlan {
-    let has_srf = exprs.iter().any(|e| e.contains_srf());
-    let mut all = input.vars.clone();
-    let mut out = input.out.clone();
-    out.extend(exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }));
-    all.extend(exprs);
-    let (rels, level, n_visible) = (input.rels.clone(), input.level, all.len());
-    let node = LogicalNode::Project(Box::new(LogicalProject { input, exprs: all.clone(), n_visible, has_srf }));
-    LogicalPlan { node, vars: all, out, rels, level }
+    let mut exprs = input.vars.clone();
+    exprs.extend(keys);
+    let rels = input.rels.clone();
+    let level = input.level;
+    let n_visible = exprs.len();
+    Ok(LogicalPlan {
+        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf: true })),
+        vars: exprs,
+        out: Vec::new(),
+        rels,
+        level,
+    })
 }
 
 /// Step 6: `LogicalProject` over every target entry (junk entries last).

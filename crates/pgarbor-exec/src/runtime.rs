@@ -140,8 +140,6 @@ pub struct SubPlanRt {
     pub op: Option<Box<dyn RowSource>>,
     /// Result cache of an uncorrelated sub-plan.
     pub cache: Option<SubPlanCache>,
-    /// `SubPlanDef::reads`, each with the [`CteRt::generation`] the cached result was made from.
-    pub reads: Vec<(u32, u64)>,
 }
 
 /// State of a CTE at run time.
@@ -199,25 +197,10 @@ pub struct CteRt {
     pub stream: RecStream,
     /// [`Runtime::epoch`] as the operators of the body see it.
     pub epoch: u64,
-    /// Tells its results apart when a query starts it more than once (`plan::CteStart`).
-    pub generation: u64,
-    /// What the body was started with, if a query starts it.
-    pub(crate) started: Option<CteStarted>,
-    /// The body has run with other parameters and has to be rescanned first.
-    pub(crate) rescan: bool,
     /// With statistics: the store PostgreSQL's scans of it share.
     pub(crate) store: Option<SharedStore>,
     /// With statistics: the `Recursive Union` node.
     pub(crate) union: Option<UnionStats>,
-}
-
-/// See [`CteRt::started`].
-pub(crate) struct CteStarted {
-    /// The parameter frame of the body and its number in [`Runtime::frames`].
-    pub params: Rc<Vec<Datum>>,
-    pub frame: u64,
-    /// The numbers of the frames `params` came from, and the generations of the WITH queries the body reads.
-    pub from: Vec<u64>,
 }
 
 /// What a `Recursive Union` counts for EXPLAIN ANALYZE.
@@ -233,8 +216,6 @@ pub(crate) struct UnionStats {
 pub struct RecStream {
     /// The non-recursive term has been run.
     pub started: bool,
-    /// EXPLAIN ANALYZE has counted this run.
-    pub counted: bool,
     /// Rows produced by the previous iteration (the next work table).
     pub working: Vec<Row>,
     /// Keys of every row emitted so far (`UNION` de-duplication).
@@ -246,8 +227,6 @@ pub struct RecStream {
 pub struct Runtime {
     /// Parameter frames for `OuterRef` (module docs), innermost last.
     pub outer: Vec<Rc<Vec<Datum>>>,
-    /// The epoch each of them was pushed with: a parameter that was set again is in a frame with another one.
-    pub frames: Vec<u64>,
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
     /// operators compare it to decide whether a cached input is still valid.
     pub epoch: u64,
@@ -307,11 +286,9 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
         self.rt.outer.push(params);
-        self.rt.frames.push(epoch);
         let outside = std::mem::replace(&mut self.rt.epoch, epoch);
         let r = f(self);
         self.rt.epoch = outside;
-        self.rt.frames.pop();
         self.rt.outer.pop();
         r
     }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoundCte, BoundExpr};
+use pgarbor_sql::ir::BoundCte;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::plan::{CteDef, SubPlanDef};
@@ -122,8 +122,6 @@ pub struct PlannerState<'a> {
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
-    /// Ids of those that a query starts ([`crate::plan::CteStart`]).
-    pub started_ctes: Vec<u32>,
     /// Bound CTE definitions of each enclosing query level (innermost last), for CteScan planning.
     pub cte_scopes: Vec<std::sync::Arc<CteScope>>,
     /// `cte_scopes` as it stood when each query level (index = level id) was entered. Sub-links and
@@ -132,9 +130,6 @@ pub struct PlannerState<'a> {
     pub level_cte_scopes: Vec<Vec<std::sync::Arc<CteScope>>>,
     /// What relations the plan names but does not scan require (`Plan::unscanned`).
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
-    /// Sub-links and the sub-plans they became. A node's `vars` keep the sub-link of a value computed below it, which
-    /// EXPLAIN shows as the sub-plan.
-    pub planned_sublinks: Vec<(BoundExpr, BoundExpr)>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
     /// See `Plan::depends_on_role`.
@@ -174,7 +169,6 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             ctes: Vec::new(),
-            started_ctes: Vec::new(),
             wanted: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
@@ -188,7 +182,6 @@ impl<'a> PlannerState<'a> {
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
-            planned_sublinks: Vec::new(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),

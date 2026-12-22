@@ -147,10 +147,7 @@ pub(crate) fn with_ctes<'a, T>(
     if ctes.is_empty() {
         return f(st);
     }
-    // No query is around a statement that writes, nor around one in a WITH list.
-    if !cte::register_ctes(st, ctes)?.is_empty() {
-        return Err(PgError::internal("WITH list of a data-modifying statement reads an outer query"));
-    }
+    cte::register_ctes(st, ctes)?;
     let result = f(&mut *st);
     cte::unregister_ctes(st);
     result
