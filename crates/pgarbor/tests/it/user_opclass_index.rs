@@ -151,3 +151,31 @@ fn a_user_access_method_works_as_its_handler() {
     run(&mut s, "DROP ACCESS METHOD tree2 CASCADE");
     assert_eq!(column(&mut s, "SELECT count(*)::text FROM pg_class WHERE relname = 't_id'"), "0");
 }
+
+#[test]
+fn an_exclusion_constraint_depends_on_what_its_index_uses() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD hash2 TYPE INDEX HANDLER hashhandler;
+         CREATE OPERATOR CLASS int4_hash2 DEFAULT FOR TYPE int4 USING hash2 AS OPERATOR 1 =, FUNCTION 1 hashint4(int4);
+         CREATE FUNCTION positive(int4) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';
+         CREATE TABLE ex (id int4, n int4, CONSTRAINT ex_id EXCLUDE USING hash2 (id WITH =) WHERE (positive(n)))",
+    );
+    let detail = |s: &mut Session, sql: &str| s.simple_query(sql).err().and_then(|e| e.detail).unwrap_or_default();
+    assert_eq!(
+        detail(&mut s, "DROP ACCESS METHOD hash2"),
+        "constraint ex_id on table ex depends on operator class int4_hash2 for access method hash2"
+    );
+    assert_eq!(
+        detail(&mut s, "DROP FUNCTION positive(int4)"),
+        "constraint ex_id on table ex depends on function positive(integer)"
+    );
+    let left = "SELECT count(*)::text FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = 'ex_id'";
+    run(&mut s, "BEGIN; ALTER TABLE ex DROP COLUMN n");
+    assert_eq!(column(&mut s, left), "0");
+    run(&mut s, "ROLLBACK; DROP ACCESS METHOD hash2 CASCADE");
+    assert_eq!(column(&mut s, left), "0");
+    run(&mut s, "INSERT INTO ex VALUES (1, 1), (1, 1)");
+}

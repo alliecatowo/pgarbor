@@ -655,7 +655,7 @@ impl<'a> CatalogTxn<'a> {
             user_am: p.user_am,
             keys: p.keys.to_vec(),
             include: p.include.to_vec(),
-            predicate: p.predicate.cloned(),
+            predicate: p.predicate.map(|e| Self::bind_self_deps(e, table)),
             options: spec.index_options.clone(),
             if_not_exists: false,
             concurrently: false,
