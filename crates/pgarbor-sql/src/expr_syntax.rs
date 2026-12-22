@@ -25,6 +25,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         second_slice_colon(&sig),
         type_keyword_call(&sig, &words, &partners),
         keyword_argument_name(&sig, &words),
+        xmlexists_comma(&sig, &words),
     ];
     // Bison stops at the first offending token of the statement.
     match stops.into_iter().flatten().min() {
@@ -114,6 +115,27 @@ fn keyword_argument_name(sig: &[&TokenWithSpan], words: &[String]) -> Option<usi
         matches!(sig[i].token, Token::RArrow | Token::Assignment)
             && matches!(sig[i - 2].token, Token::LParen | Token::Comma)
             && (is_reserved(&words[i - 1]) || COL_NAME_KEYWORDS.contains(&words[i - 1].as_str()))
+    })
+}
+
+/// `XMLEXISTS (c_expr xmlexists_argument)` has no top-level comma.
+fn xmlexists_comma(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    (1..sig.len()).filter(|&i| words[i - 1] == "xmlexists" && opens_keyword_call(sig, i)).find_map(|open| {
+        let mut depth = 0usize;
+        for (i, t) in sig.iter().enumerate().skip(open) {
+            match t.token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                Token::Comma if depth == 1 => return Some(i),
+                _ => {}
+            }
+        }
+        None
     })
 }
 

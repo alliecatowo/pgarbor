@@ -1202,10 +1202,10 @@ fn make_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// C `printf("%g")`.
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if x.is_infinite() {
-        return if x < 0.0 { "-inf".to_string() } else { "inf".to_string() };
+        return if x < 0.0 { "-Infinity".to_string() } else { "Infinity".to_string() };
     }
     if x == 0.0 {
         return if x.is_sign_negative() { "-0".to_string() } else { "0".to_string() };

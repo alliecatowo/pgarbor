@@ -433,10 +433,10 @@ fn float_time_overflows(hour: i32, min: i32, sec: f64) -> bool {
 /// C `%g` (precision 6) for the `make_time` error message.
 fn c_fmt_g(x: f64) -> String {
     if x.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if x.is_infinite() {
-        return if x > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+        return if x > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
     }
     if x == 0.0 {
         return "0".to_string();
