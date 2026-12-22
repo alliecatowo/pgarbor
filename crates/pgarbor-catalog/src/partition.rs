@@ -37,6 +37,9 @@ pub enum RangeValue {
 pub struct BoundPositions {
     /// `FOR` (or `DEFAULT`) keyword.
     pub spec: Option<u32>,
+    /// The `IN` / `FROM` / `WITH` keyword after `FOR VALUES`: PG's `PartitionBoundSpec` location,
+    /// where a hash bound overlap is reported.
+    pub bound_keyword: Option<u32>,
     /// One per list value (after duplicate removal).
     pub list: Vec<Option<u32>>,
     pub lower: Vec<Option<u32>>,
@@ -730,7 +733,7 @@ pub fn check_new_partition_bound(
             for (n, m, r) in &others {
                 let small = (*m).min(*modulus);
                 if remainder % small == r % small {
-                    return Err(overlap(n, pos.spec));
+                    return Err(overlap(n, pos.bound_keyword));
                 }
             }
         }

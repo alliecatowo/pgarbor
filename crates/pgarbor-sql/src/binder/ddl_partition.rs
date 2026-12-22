@@ -458,6 +458,9 @@ fn bound_positions(src: &crate::source::SourceMap, start: usize) -> BoundPositio
     let mut out = BoundPositions::default();
     let Some(k) = toks.iter().position(|t| t.0 == "FOR" || t.0 == "DEFAULT") else { return out };
     out.spec = pos(toks[k].1);
+    if toks[k].0 == "FOR" && toks.get(k + 1).is_some_and(|t| t.0 == "VALUES") {
+        out.bound_keyword = toks.get(k + 2).and_then(|t| pos(t.1));
+    }
     // Items of the parenthesized list starting at token index `open`.
     let items = |open: usize| -> Vec<Option<u32>> {
         let mut v = Vec::new();

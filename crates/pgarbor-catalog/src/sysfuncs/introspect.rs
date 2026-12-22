@@ -23,7 +23,9 @@
 //! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | no partitions: `pg_partition_root(x)` -> NULL; tree/ancestors -> empty sets for tables, NULL root |
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
+use crate::ddl::grant::PRIV_NAMES;
 use crate::errors;
+use crate::snapshot::build::parse_acl_item;
 use crate::session::SizeKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -59,6 +61,7 @@ pub const NAMES: &[&str] = &[
     "pg_partition_tree",
     "pg_partition_ancestors",
     "pg_get_catalog_foreign_keys",
+    "aclexplode",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -69,6 +72,7 @@ pub const SET_NAMES: &[&str] = &[
     "pg_partition_tree",
     "pg_partition_ancestors",
     "pg_get_catalog_foreign_keys",
+    "aclexplode",
 ];
 
 /// Scalar dispatch on `proc.name` (module docs table).
@@ -113,6 +117,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
     match proc.name {
         "pg_get_keywords" => keyword_rows(),
         "pg_options_to_table" => options_rows(args),
+        "aclexplode" => aclexplode_rows(ctx, args),
         // No partitions exist: the tree and the ancestry of any relation are empty.
         "pg_partition_tree" | "pg_partition_ancestors" => Ok(Vec::new()),
         "pg_get_catalog_foreign_keys" => {
@@ -597,6 +602,48 @@ fn keyword_rows() -> Result<Vec<Datum>> {
 
 /// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
 /// NULL elements are skipped (PG `untransformRelOptions`).
+/// `aclexplode(aclitem[])`: one row (grantor, grantee, privilege_type, is_grantable) per privilege
+/// bit of each item, items in array order and privileges in ascending acl bit (PG `aclexplode`).
+fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
+    let arr = match args.first() {
+        None | Some(Datum::Null) => return Ok(Vec::new()),
+        Some(Datum::Array(arr)) => arr,
+        Some(other) => {
+            return Err(PgError::internal(format!(
+                "aclexplode: expected aclitem[], got {}",
+                other.variant_name()
+            )))
+        }
+    };
+    let role_oid = |name: &str| ctx.env.role_oid(name).ok();
+    let mut rows = Vec::new();
+    for elem in &arr.items {
+        let text = match elem {
+            Datum::Null => continue,
+            Datum::Text(s) => s.as_str(),
+            other => {
+                return Err(PgError::internal(format!(
+                    "aclexplode: expected aclitem text elements, got {}",
+                    other.variant_name()
+                )))
+            }
+        };
+        let item = parse_acl_item(text, text, &role_oid)?;
+        for (idx, name) in PRIV_NAMES.iter().enumerate() {
+            let bit = 1u32 << idx;
+            if item.privileges & bit != 0 {
+                rows.push(Datum::Record(vec![
+                    Datum::Oid(item.grantor),
+                    Datum::Oid(item.grantee),
+                    Datum::text(*name),
+                    Datum::Bool(item.grant_options & bit != 0),
+                ]));
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
     let arr = match args.first() {
         None | Some(Datum::Null) => return Ok(Vec::new()),
@@ -635,7 +682,7 @@ mod tests {
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::catalog_data::PROCS;
-    use pgarbor_types::{Array, IoConfig};
+    use pgarbor_types::{oids, Array, IoConfig};
 
     fn proc_named(name: &str) -> &'static BuiltinProc {
         PROCS.iter().find(|p| p.name == name).expect("proc is in PROCS")
@@ -673,6 +720,28 @@ mod tests {
         assert!(matches!(&rows[1], Datum::Record(f) if matches!(
             &f[..], [Datum::Text(n), Datum::Null] if n == "b"
         )));
+    }
+
+    #[test]
+    fn aclexplode_lists_each_privilege_with_grant_option() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io_config = IoConfig::default();
+        let ctx = CatalogCallCtx { env: &env, session: &NullSessionInfo, io_config: &io_config };
+        let items = Datum::Array(Box::new(Array::from_vec(
+            oids::ACLITEM,
+            vec![Datum::text("=r*w/postgres")],
+        )));
+        let rows = call_set(&ctx, proc_named("aclexplode"), &[items])?;
+        let bootstrap = 10;
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0], Datum::Record(f) if matches!(
+            &f[..], [Datum::Oid(g), Datum::Oid(0), Datum::Text(p), Datum::Bool(true)]
+                if *g == bootstrap && p == "SELECT"
+        )));
+        assert!(matches!(&rows[1], Datum::Record(f) if matches!(
+            &f[..], [Datum::Oid(_), Datum::Oid(0), Datum::Text(p), Datum::Bool(false)] if p == "UPDATE"
+        )));
+        Ok(())
     }
 
     #[test]

@@ -478,7 +478,7 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
         let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("cross-database references are not implemented: {}", full.join(".")),
+            format!("cross-database references are not implemented: \"{}\"", full.join(".")),
         ));
     }
     let mut tn = TypeName::default();
