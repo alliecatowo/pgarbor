@@ -5602,7 +5602,13 @@ fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWit
     // Matching `(` of every `)`, by significant-token number.
     let mut open = Vec::new();
     let mut opener = std::collections::HashMap::new();
+    // The innermost `(` around each significant token. The members of `ROWS FROM (..)` take a
+    // column definition list without an alias name, so none is written directly inside its parens.
+    let mut enclosing = Vec::with_capacity(sig.len());
+    let rows_from: std::collections::HashSet<usize> =
+        (0..toks.len()).filter_map(|i| rows_from_at(&toks, i)).map(|(open, _)| open).collect();
     for n in 0..sig.len() {
+        enclosing.push(open.last().copied());
         match toks[sig[n]].token {
             Token::LParen => open.push(n),
             Token::RParen => {
@@ -5634,6 +5640,7 @@ fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWit
             first -= 2;
         }
         let in_from = first > 0
+            && !enclosing[first].is_some_and(|p| rows_from.contains(&sig[p]))
             && (toks[sig[first - 1]].token == Token::Comma
                 || word_at(first - 1).is_some_and(|w| matches!(w.keyword, Keyword::FROM | Keyword::JOIN | Keyword::LATERAL)));
         if in_from {

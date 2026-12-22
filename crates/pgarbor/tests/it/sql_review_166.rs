@@ -1188,3 +1188,14 @@ fn merge_restarted_into_delete_upgrades_its_row_lock() {
     });
     assert_eq!(rows(&mut a, "SELECT v FROM t"), vec![vec![pgarbor_types::Datum::Int4(1)]]);
 }
+
+#[test]
+fn column_definitions_inside_rows_from_take_no_alias_name() {
+    let (_db,mut s)=setup();
+    let row=vec![vec![Datum::Int4(1),Datum::Int4(2)]];
+    let got=rows(&mut s,"SELECT * FROM ROWS FROM (json_to_record('{\"a\":1}') AS (a int), json_to_record('{\"b\":2}') AS (b int))");
+    assert_eq!(got,row);
+    // After the list, a comma separates FROM items again.
+    let got=rows(&mut s,"SELECT * FROM ROWS FROM (generate_series(1,1), generate_series(2,2)), json_to_record('{\"c\":3}') AS (c int)");
+    assert_eq!(got,vec![vec![Datum::Int4(1),Datum::Int4(2),Datum::Int4(3)]]);
+}
