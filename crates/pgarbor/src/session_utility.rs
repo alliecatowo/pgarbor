@@ -703,7 +703,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn show_datestyle_returns_canonical_column() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
@@ -719,7 +718,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn discard_all_inside_block_is_rejected() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
@@ -731,7 +729,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn set_unknown_role_is_22023() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
@@ -746,7 +743,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn listen_notify_delivers_one_notification_at_commit() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
@@ -758,7 +754,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn set_time_zone_utc_then_show() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
@@ -775,7 +770,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02, API-04, API-05, API-06, API-07, API-08, API-09, API-11"]
     fn show_all_has_three_columns() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;

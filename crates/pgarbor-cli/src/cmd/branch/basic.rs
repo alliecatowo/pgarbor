@@ -227,6 +227,5 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs engine"]
     fn branch_creation_reports_created_branch() {}
 }

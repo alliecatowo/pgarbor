@@ -388,7 +388,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-05"]
     fn refresh_env_without_transaction_fails_xx000() {
         let db = Database::in_memory().expect("in-memory database");
         let mut s = db.session("main", SessionOptions::default()).expect("session");

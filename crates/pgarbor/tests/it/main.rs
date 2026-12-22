@@ -11,6 +11,7 @@ mod enum_rename_persistence;
 mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
+mod rename_stored_text;
 mod sql_branch_contract;
 mod sql_cluster_semantics;
 mod sql_compaction;

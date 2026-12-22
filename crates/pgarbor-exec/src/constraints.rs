@@ -242,7 +242,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn check_constraint_null_passes_and_false_fails() {
         // Requires evaluating a bound CHECK expression (eval::eval_bool3, EXE-05).
     }

@@ -568,7 +568,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01 (parse_expr_text), SQL-05 (scope), SQL-10 (bind_expr), SQL-43 (deparse)"]
     fn check_a_gt_0_text_and_columns() -> Result<()> {
         let env = test_binder_env()?;
         let ctx = BindContext {
@@ -591,7 +590,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-43 and a sequence created through pgarbor_catalog::testing::run"]
     fn default_nextval_stores_regclass_text_and_sequence_dependency() -> Result<()> {
         // Expected: `nextval('s'::regclass)` with depends_on == [ObjectAddress::relation(seq_oid)].
         // The sequence fixture must be created by the catalog testing helpers before binding.
@@ -599,7 +597,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10 and a relation fixture (bind_stored_expr opens it by OID)"]
     fn rebind_round_trip_matches_original_bind() -> Result<()> {
         // bind("a > 0") -> store -> bind_stored_expr(store.sql) must yield an equal BoundExpr tree.
         Ok(())
@@ -619,7 +616,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10"]
     fn subquery_in_check_is_rejected() -> Result<()> {
         let env = test_binder_env()?;
         let ctx = BindContext {

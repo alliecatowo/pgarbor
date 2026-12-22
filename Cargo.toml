@@ -66,3 +66,7 @@ incremental = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Optimized so that page-level tests and the recorded corpus do not wait on debug B-tree code.
+[profile.dev.package.pgarbor-storage]
+opt-level = 2

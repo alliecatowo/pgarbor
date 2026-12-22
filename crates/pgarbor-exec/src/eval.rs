@@ -662,7 +662,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn nullif_equal_values_is_null() {
         let e = BoundExpr::new(
             ExprKind::NullIf(Box::new(NullIfExpr { left: i4(1), right: i4(1), eq: eq_op() })),
@@ -672,7 +671,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn current_date_is_a_date() {
         let e = BoundExpr::new(ExprKind::SqlValue(SqlValueOp::CurrentDate), TypeId::DATE);
         assert!(matches!(run(&e), Ok(Datum::Date(_))));

@@ -521,7 +521,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-40 and SQL-06"]
     fn begin_binds_without_catalog() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -531,7 +530,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and SQL-06"]
     fn select_one_has_no_params() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -540,7 +538,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and SQL-06"]
     fn select_cast_param_is_int4() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
@@ -550,7 +547,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-40 and SQL-06"]
     fn show_search_path_binds() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);

@@ -1056,7 +1056,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-01 (format_type / parse_type_string)"]
     fn regtype_output_uses_format_type() {
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(registry::builtin_env(), &cfg);

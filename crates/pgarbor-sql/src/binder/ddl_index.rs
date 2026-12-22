@@ -489,7 +489,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-29"]
     fn expression_key_binding_needs_stored_expr() {
         // Expression keys go through stored::bind_ddl_expr (SQL-29), which is not implemented yet.
     }

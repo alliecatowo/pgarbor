@@ -663,7 +663,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-27"]
     fn time_precision_coercion() {
         with_ctx(|ctx| {
             let ty = TypeId::new(oids::TIME, 0);
@@ -672,7 +671,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-29"]
     fn interval_typmod_coercion() {
         with_ctx(|ctx| {
             let ty = TypeId::new(oids::INTERVAL, interval_typmod_encode(iv::YEAR, iv::FULL_PRECISION));

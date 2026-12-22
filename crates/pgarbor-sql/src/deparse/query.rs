@@ -2221,7 +2221,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43"]
     fn viewdef_order_offset_limit() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
@@ -2250,7 +2249,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43"]
     fn viewdef_with_clause_layout() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut body = BoundSelect::empty();

@@ -738,7 +738,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-42"]
     fn nextval_requires_sequence_privilege() {
         let (mut txn, env, relid) = setup(default_opts());
         let _ = run_ex(&mut txn, env, |ex| call_named(ex, "nextval", &[Datum::Oid(relid)])).unwrap();

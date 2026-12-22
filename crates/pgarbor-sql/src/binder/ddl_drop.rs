@@ -781,7 +781,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07"]
     fn drop_routine_arg_types_need_type_binder() -> Result<()> {
         // Argument OIDs come from `types::resolve_data_type` (SQL-07): f(int, text) -> [23, 25].
         let (_kv, env) = testing::bootstrapped()?;
