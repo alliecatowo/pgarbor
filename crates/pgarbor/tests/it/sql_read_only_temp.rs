@@ -21,3 +21,23 @@ fn read_only_transactions_write_temporary_data_only() {
         execute(&mut s, "ROLLBACK");
     }
 }
+
+#[test]
+fn temporary_tables_need_temporary_on_the_database() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r; SET ROLE r; CREATE TEMP TABLE before (x int); RESET ROLE");
+    execute(&mut s, "REVOKE TEMP ON DATABASE postgres FROM PUBLIC; SET ROLE r");
+    // The session already has its temporary schema: CREATE on it goes with TEMPORARY.
+    let e = s.simple_query("CREATE TEMP TABLE after (x int)").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42501");
+    assert!(e.message.starts_with("permission denied for schema pg_temp_"), "{}", e.message);
+    assert_eq!(e.position, Some(19));
+
+    // A session without one may not make it.
+    let mut fresh = session(&db, "main");
+    execute(&mut fresh, "SET ROLE r");
+    let e = fresh.simple_query("CREATE TEMP TABLE t (x int)").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42501");
+    assert_eq!(e.message, "permission denied to create temporary tables in database \"postgres\"");
+}
