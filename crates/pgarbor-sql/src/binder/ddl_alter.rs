@@ -1648,7 +1648,7 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     let qn = qualify(b, name)?;
     // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
     if let Some(schema) = qn.schema_str() {
-        b.env.namespace_oid(schema)?;
+        b.env.explicit_namespace_oid(schema)?;
     }
     let (oid, kind) = match lookup_target(b, &qn)? {
         Some(found) => found,

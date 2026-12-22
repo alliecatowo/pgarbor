@@ -1036,6 +1036,7 @@ impl<'a> CatalogTxn<'a> {
                 if t.namespace == new_schema {
                     return Ok(());
                 }
+                self.check_set_namespace(t.namespace, new_schema)?;
                 self.check_creatable_namespace(new_schema, &t.name)?;
                 let snap = self.snapshot()?;
                 let ns_name = snap

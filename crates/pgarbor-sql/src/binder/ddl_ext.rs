@@ -439,7 +439,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 AlterAct::Owner(r) => AlterAction::FunctionOwner { func, new_owner: role(b, r)? },
                 AlterAct::SetSchema(s) => {
                     let s = b.ident(s);
-                    let ns = b.env.namespace_oid(&s)?;
+                    let ns = b.env.explicit_namespace_oid(&s)?;
                     AlterAction::SetFunctionSchema { func, new_schema: ns }
                 }
             };

@@ -130,7 +130,7 @@ fn commands_listable(tag: &str, none_created: bool) -> bool {
 
 fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident: &ObjectIdentity) -> bool {
     before.existing_temp_namespace().is_some_and(|temp| {
-        ident.schema.as_deref().and_then(|name| before.lookup_namespace(name)) == Some(temp)
+        ident.schema.as_deref().and_then(|name| before.explicit_namespace(name)) == Some(temp)
             || (addr.class == ObjClass::Namespace && addr.oid == temp)
             || (addr.class == ObjClass::Relation
                 && before.snapshot().class_identity(addr.oid).is_some_and(|(ns, _, _)| ns == temp))

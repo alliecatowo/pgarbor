@@ -816,3 +816,69 @@ BEGIN SELECT 1 AS id INTO r; UPDATE t SET k = k WHERE id = y AND id = r.id RETUR
     assert_eq!(error.sqlstate.code(),"P0003");
     assert_eq!(error.detail.as_deref(),Some("parameters: y = '1', id = '1'"));
 }
+
+/// PostgreSQL's `get_namespace_oid` knows no `pg_temp`: only a reference to an object inside a
+/// schema (`LookupExplicitNamespace`) and a creation target do, whether or not it exists.
+#[test]
+fn pg_temp_names_no_schema_of_its_own() {
+    let (_db,mut s)=setup();
+    let refused=[
+        "CREATE EXTENSION hstore WITH SCHEMA pg_temp",
+        "COMMENT ON SCHEMA pg_temp IS 'x'",
+        "GRANT USAGE ON SCHEMA pg_temp TO public",
+        "ALTER SCHEMA pg_temp RENAME TO zz",
+        "ALTER SCHEMA pg_temp OWNER TO current_user",
+        "REINDEX SCHEMA pg_temp",
+        "SELECT has_schema_privilege('pg_temp', 'usage')",
+        "SELECT 'pg_temp'::regnamespace",
+        "DROP SCHEMA pg_temp",
+    ];
+    let mut wrong=Vec::new();
+    for round in ["before the temporary namespace exists", "after it exists"] {
+        for sql in refused {
+            match s.simple_query(sql) {
+                Err(e) if e.sqlstate.code()=="3F000" && e.message=="schema \"pg_temp\" does not exist" => {}
+                other => wrong.push(format!("{round}: {sql}: {:?}", other.err().map(|e| (e.sqlstate.code().to_string(), e.message)))),
+            }
+        }
+        execute(&mut s,"CREATE TEMP TABLE IF NOT EXISTS z()");
+    }
+    assert!(wrong.is_empty(),"{wrong:#?}");
+    assert_eq!(rows(&mut s,"SELECT to_regnamespace('pg_temp') IS NULL"),vec![vec![Datum::Bool(true)]]);
+    for sql in [
+        "CREATE TABLE public.t(a int, b int)",
+        "CREATE TYPE pg_temp.e AS ENUM ('a')",
+        "ALTER TYPE pg_temp.e RENAME TO e2",
+        "COMMENT ON TYPE pg_temp.e2 IS 'x'",
+        "SELECT 'a'::pg_temp.e2, 'pg_temp.e2'::regtype",
+        "CREATE FUNCTION pg_temp.f() RETURNS int LANGUAGE sql AS 'select 1'",
+        "ALTER FUNCTION pg_temp.f() RENAME TO g",
+        "GRANT EXECUTE ON FUNCTION pg_temp.g() TO public",
+        "SELECT pg_temp.g(), 'pg_temp.g'::regproc",
+        "DROP FUNCTION pg_temp.g()",
+        "CREATE OPERATOR pg_temp.=== (function = int4eq, leftarg = int4, rightarg = int4)",
+        "DROP OPERATOR pg_temp.=== (int4, int4)",
+        "CREATE TEXT SEARCH CONFIGURATION pg_temp.c (COPY = simple)",
+        "DROP TEXT SEARCH CONFIGURATION pg_temp.c",
+        "CREATE COLLATION pg_temp.co FROM \"C\"",
+        "DROP COLLATION pg_temp.co",
+        "CREATE STATISTICS pg_temp.st ON a, b FROM public.t",
+        "DROP STATISTICS pg_temp.st",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA pg_temp TO public",
+        "CREATE FUNCTION public.h() RETURNS int LANGUAGE sql AS 'select 1'",
+        "CREATE DOMAIN public.d AS int",
+    ] {
+        if let Err(e)=s.simple_query(sql) { wrong.push(format!("{sql}: {} {}", e.sqlstate.code(), e.message)); }
+    }
+    for sql in ["CREATE SEQUENCE public.q", "CREATE VIEW public.v AS SELECT 1", "CREATE MATERIALIZED VIEW public.m AS SELECT 1", "CREATE TYPE public.e AS ENUM ('a')", "CREATE PROCEDURE public.pr() LANGUAGE sql AS 'select 1'"] {
+        execute(&mut s,sql);
+    }
+    for object in ["FUNCTION public.h()", "PROCEDURE public.pr()", "DOMAIN public.d", "TYPE public.e", "TABLE public.t", "SEQUENCE public.q", "VIEW public.v", "MATERIALIZED VIEW public.m"] {
+        let sql=format!("ALTER {object} SET SCHEMA pg_temp");
+        match s.simple_query(&sql) {
+            Err(e) if e.message=="cannot move objects into or out of temporary schemas" => {}
+            other => wrong.push(format!("{sql}: {:?}", other.err().map(|e| e.message))),
+        }
+    }
+    assert!(wrong.is_empty(),"{wrong:#?}");
+}

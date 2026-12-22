@@ -614,6 +614,7 @@ impl<'a> CatalogTxn<'a> {
         }
         self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
         self.require_schema_create(new_schema)?;
+        self.check_set_namespace(old.namespace, new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
         let in_types = old.in_arg_types();
         let snap = self.snapshot()?;
