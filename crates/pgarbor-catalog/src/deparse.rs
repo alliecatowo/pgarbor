@@ -963,8 +963,8 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
 
 /// PG `pg_get_triggerdef_worker`. The binder only creates `BEFORE ... FOR EACH ROW EXECUTE FUNCTION f()`
 /// triggers with no arguments, so that is the one shape rendered here. Events are listed in PostgreSQL's
-/// fixed order (INSERT, DELETE, UPDATE). `pretty` has no effect on this text, as in PostgreSQL.
-pub fn triggerdef(env: &CatalogEnv, trigger: Oid) -> Result<Option<String>> {
+/// fixed order (INSERT, DELETE, UPDATE).
+pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(t) = snap.data().triggers.get(&trigger) else { return Ok(None) };
     let (ns, func_name) = if let Some(f) = snap.function(t.function) {
@@ -989,7 +989,7 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid) -> Result<Option<String>> {
         "CREATE TRIGGER {} BEFORE {} ON {} FOR EACH ROW EXECUTE FUNCTION {func}()",
         quote_identifier(&t.name)?,
         events.join(" OR "),
-        env.qualified_class_name(t.relation)?
+        if pretty { env.qualified_class_name(t.relation)? } else { qualified_relation_name(env, t.relation)? }
     )))
 }
 
@@ -1156,13 +1156,26 @@ mod tests {
             name: "Tg 2".into(),
             events: vec![TriggerEvent::Update, TriggerEvent::Insert],
         }));
+        data.insert(CatalogObject::Relation(relation_fixture(50011, "visible", 2200)));
+        data.insert(CatalogObject::Trigger(Trigger {
+            oid: 50031,
+            relation: 50011,
+            function: 50020,
+            name: "tg".into(),
+            events: vec![TriggerEvent::Insert],
+        }));
         let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
         let env = CatalogEnv::with_default_path(snap);
         assert_eq!(
-            triggerdef(&env, 50030).unwrap().as_deref(),
+            triggerdef(&env, 50030, false).unwrap().as_deref(),
             Some("CREATE TRIGGER \"Tg 2\" BEFORE INSERT OR UPDATE ON zz_cat.t FOR EACH ROW EXECUTE FUNCTION f()")
         );
-        assert_eq!(triggerdef(&env, 99999999).unwrap(), None);
+        assert_eq!(triggerdef(&env, 50030, true).unwrap(), triggerdef(&env, 50030, false).unwrap());
+        assert_eq!(triggerdef(&env, 50031, true).unwrap().as_deref(),
+            Some("CREATE TRIGGER tg BEFORE INSERT ON visible FOR EACH ROW EXECUTE FUNCTION f()"));
+        assert_eq!(triggerdef(&env, 50031, false).unwrap().as_deref(),
+            Some("CREATE TRIGGER tg BEFORE INSERT ON public.visible FOR EACH ROW EXECUTE FUNCTION f()"));
+        assert_eq!(triggerdef(&env, 99999999, false).unwrap(), None);
     }
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
