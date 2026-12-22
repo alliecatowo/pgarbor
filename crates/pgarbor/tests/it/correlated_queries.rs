@@ -95,3 +95,27 @@ fn sub_selects_in_calls_and_keys() {
         check(&mut s, sql, expected);
     }
 }
+
+/// `depth` joins, each the left side of the next in parentheses.
+fn nested_joins(depth: usize, innermost: &str, join: impl Fn(usize) -> String) -> String {
+    let joins: String = (1..=depth).map(|i| format!("{})", join(i))).collect();
+    format!("{}{innermost} t0{joins}", "(".repeat(depth))
+}
+
+#[test]
+fn deep_joins_stop_where_postgresql_stops() {
+    let db = Database::in_memory().expect("create");
+    let mut s = setup(&db);
+    // Read without its needless parentheses, a nest gives the rows it gives with them.
+    let on = |i: usize| format!(" LEFT JOIN t3 t{i} ON t{i}.a = t{}.a AND (t{i}.c IS DISTINCT FROM (((5))))", i - 1);
+    let sql = format!("SELECT count(*)::text || ' ' || count(t40.a) FROM {}", nested_joins(40, "t1", on));
+    assert_eq!(texts(&mut s, &sql), [Some("8 6".to_string())]);
+    // PostgreSQL runs out of stack at about 6200 joins; it finds that out before it looks at any table.
+    let cross = |i: usize| format!(" CROSS JOIN t1 t{i}");
+    let sql = format!("SELECT count(*) FROM {}", nested_joins(9900, "t1", cross));
+    let err = s.simple_query(&sql).expect_err("too deep");
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("54001", "stack depth limit exceeded"));
+    let sql = format!("SELECT count(*) FROM {}", nested_joins(6000, "missing", cross));
+    let err = s.simple_query(&sql).expect_err("no such table");
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42P01", "relation \"missing\" does not exist"));
+}

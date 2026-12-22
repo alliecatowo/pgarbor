@@ -96,13 +96,25 @@ pub fn bind_from_clause(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<F
 fn bind_from_items(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<FromItem>> {
     let mut out = Vec::with_capacity(from.len());
     for twj in from {
-        let mut item = bind_table_factor(b, &twj.relation, true)?;
-        for j in &twj.joins {
-            item = join::bind_join(b, item, j)?;
-        }
-        out.push(item);
+        out.push(bind_joined(b, twj, true)?);
     }
     Ok(out)
+}
+
+/// Stack PG's `transformFromClauseItem` uses for a join, in bytes.
+const JOIN_FRAME: u32 = 336;
+
+/// A factor followed by its joins. PG binds the outermost join first and its left side below it, so the factor is as deep
+/// as there are joins; 54001 when that is too deep for it.
+fn bind_joined(b: &mut Binder, twj: &TableWithJoins, lateral_ok: bool) -> Result<FromItem> {
+    let frames = u32::try_from(twj.joins.len()).unwrap_or(u32::MAX).saturating_mul(JOIN_FRAME);
+    b.enter(frames)?;
+    let mut item = bind_table_factor(b, &twj.relation, lateral_ok)?;
+    for j in &twj.joins {
+        item = join::bind_join(b, item, j)?;
+        b.leave(JOIN_FRAME);
+    }
+    Ok(item)
 }
 
 /// Bind one table factor (without joins); registers range entry + namespace item in the innermost
@@ -211,10 +223,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
             let base = b.scope()?.namespace.len();
-            let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
-            for j in &table_with_joins.joins {
-                item = join::bind_join(b, item, j)?;
-            }
+            let item = bind_joined(b, table_with_joins, lateral_ok)?;
             if let Some(alias) = alias {
                 join::apply_join_alias(b, base, alias)?;
             }
