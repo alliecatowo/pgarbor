@@ -17,6 +17,7 @@ use crate::reports::{BranchRow, BranchSpaceRow};
 pub mod basic;
 pub mod detach_export;
 pub mod exec;
+pub mod hints;
 pub mod link;
 pub mod reset_compare;
 pub mod snapshot;
