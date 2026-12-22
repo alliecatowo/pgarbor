@@ -386,7 +386,7 @@ fn exclude_writers(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, policy: W
 fn summarize_range(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, meta: Meta, range: u64) -> Result<()> {
     let (lo, hi) = meta.rows(range);
     let mut summary = Summary::empty(idx.key_cols.len());
-    let mut cursor = HeapCursor::new(td.oid);
+    let mut cursor = HeapCursor::by_rowid(td.oid);
     cursor.seek(lo, hi);
     while let Some((_, row)) = cursor.next(ex, td, None)? {
         if let Some(keys) = keys_of(ex, idx, &row)? {
@@ -445,7 +445,7 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
 
 /// First rowid of the table at or after `from`.
 fn next_rowid(ex: &mut Executor, td: &TableDesc, from: u64) -> Result<Option<u64>> {
-    let mut cursor = HeapCursor::new(td.oid);
+    let mut cursor = HeapCursor::by_rowid(td.oid);
     cursor.seek(from, u64::MAX);
     cursor.first_rowid(ex)
 }

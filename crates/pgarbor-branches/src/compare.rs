@@ -411,7 +411,7 @@ impl Acc<'_> {
     /// Count one difference; `false` means the limit was hit and the walk must stop.
     fn record(&mut self, key: &[u8], change: Change) -> bool {
         // Not content, like the headers whose slots it numbers.
-        if pgarbor_common::rowver::is_slot_counter_key(key) {
+        if pgarbor_common::rowver::is_version_key(key) {
             return true;
         }
         if self.total >= self.max {
@@ -839,7 +839,7 @@ mod tests {
         let c = container();
         let row = |xmin: u64, slot: u64, tuple: &[u8]| {
             let mut value = Vec::new();
-            RowHeader { xmin, cid: 1, xmax: 0, slot }.encode(1, &mut value);
+            RowHeader::new(xmin, 1, slot).encode(1, &mut value);
             value.extend_from_slice(tuple);
             value
         };

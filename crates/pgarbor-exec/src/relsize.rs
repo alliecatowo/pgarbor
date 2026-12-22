@@ -149,7 +149,7 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let mut survey = Survey::open(ex.cx, &td)?;
     // Entries and total key bytes of each index.
     let mut keys = vec![(0u64, 0u64); td.indexes.len()];
-    let mut cursor = HeapCursor::new(oid);
+    let mut cursor = HeapCursor::by_rowid(oid);
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;

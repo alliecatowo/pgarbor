@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::common::acl_mode;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, RowHeader};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, PlanNode, ProbeTest};
 use pgarbor_sql::ir::BoundExpr;
@@ -19,7 +19,8 @@ use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
 use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable, RowidSource};
 use crate::perm;
-use crate::rowstore::HeapCursor;
+use crate::row_order::has_moved_rows;
+use crate::rowstore::{get_row_for_query, HeapCursor};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::TableDesc;
 
@@ -187,6 +188,11 @@ struct BitmapHeapSource {
     cursor: HeapCursor,
     /// Whether the rows of the current range need `recheck`; `None` = no current range.
     current: Option<bool>,
+    /// Whether this pass has looked for rows that are not where their row id is.
+    started: bool,
+    /// With such rows: every row of the bitmap by the position its index entries have (PG `ctid` order),
+    /// and whether it needs `recheck`.
+    placed: Option<std::vec::IntoIter<(u64, bool)>>,
     locked: bool,
     done: bool,
     /// Rows the filter removed (EXPLAIN ANALYZE).
@@ -202,23 +208,60 @@ struct BitmapHeapSource {
 }
 
 impl BitmapHeapSource {
+    /// Move to the next range of the bitmap; `None` at its end.
+    fn next_range(&mut self, ex: &mut Executor) -> Result<Option<bool>> {
+        let Some(row) = self.source.next(ex)? else { return Ok(None) };
+        let span = row_span(&row)?;
+        self.cursor.seek(span.lo, span.hi);
+        Ok(Some(span.recheck))
+    }
+
+    /// The rows of the whole bitmap in the order of a PostgreSQL bitmap, which holds the `ctid` of index
+    /// entries: a chain of heap-only updates stays where its first version was.
+    fn place_rows(&mut self, ex: &mut Executor) -> Result<Vec<(u64, bool)>> {
+        let mut rows = Vec::new();
+        while let Some(recheck) = self.next_range(ex)? {
+            while let Some((rowid, version)) = self.cursor.next_place(ex)? {
+                ex.tick(&mut self.counter)?;
+                rows.push((version.root, rowid, recheck));
+            }
+        }
+        rows.sort_unstable();
+        Ok(rows.into_iter().map(|(_, rowid, recheck)| (rowid, recheck)).collect())
+    }
+
+    /// The next row of the bitmap, and whether it needs `recheck`.
+    fn next_row(&mut self, ex: &mut Executor) -> Result<Option<(u64, RowHeader, Row, bool)>> {
+        if !std::mem::replace(&mut self.started, true) && has_moved_rows(ex, self.td.oid)? {
+            self.placed = Some(self.place_rows(ex)?.into_iter());
+        }
+        loop {
+            ex.tick(&mut self.counter)?;
+            if let Some(placed) = &mut self.placed {
+                let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
+                let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                return Ok(Some((rowid, version, row, recheck)));
+            }
+            let recheck = match self.current {
+                Some(recheck) => recheck,
+                None => {
+                    let Some(recheck) = self.next_range(ex)? else { return Ok(None) };
+                    *self.current.insert(recheck)
+                }
+            };
+            match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
+                Some((rowid, version, row)) => return Ok(Some((rowid, version, row, recheck))),
+                None => self.current = None,
+            }
+        }
+    }
+
     /// Next row of the bitmap that passes the recheck, or `None` at its end.
     fn next_match(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
-            ex.tick(&mut self.counter)?;
-            let Some(recheck) = self.current else {
-                let Some(row) = self.source.next(ex)? else { return Ok(None) };
-                let span = row_span(&row)?;
-                self.cursor.seek(span.lo, span.hi);
-                self.current = Some(span.recheck);
-                continue;
-            };
-            let Some((rowid, version, mut row)) = self.cursor.next_version(ex, &self.td, self.needed.as_deref())? else {
-                self.current = None;
-                continue;
-            };
+            let Some((rowid, version, mut row, recheck)) = self.next_row(ex)? else { return Ok(None) };
             self.last = Some(rowid);
-            let block = Some(rowid.saturating_sub(1) / self.rows_per_page);
+            let block = Some(version.slot.saturating_sub(1) / self.rows_per_page);
             if block != self.block {
                 self.block = block;
                 self.blocks += 1;
@@ -282,6 +325,8 @@ impl RowSource for BitmapHeapSource {
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.current = None;
+        self.started = false;
+        self.placed = None;
         self.block = None;
         self.locked = false;
         self.done = false;
@@ -307,6 +352,8 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         cursor: HeapCursor::for_query(n.table.oid),
         td,
         current: None,
+        started: false,
+        placed: None,
         locked: false,
         done: false,
         removed: 0,

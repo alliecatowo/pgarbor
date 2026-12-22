@@ -1,0 +1,224 @@
+//! The physical order of a table's rows (amendment `exec-row-order`).
+//!
+//! PostgreSQL returns the rows of a sequential scan by position: an UPDATE writes the new version after the
+//! others, or into space VACUUM freed, and that is where the next scan finds it. PGArbor's tree is ordered by
+//! row id, which an UPDATE keeps. Most rows are in place all the same: INSERT hands out row ids and slots
+//! together, so both grow alike. The others are marked in their header ([`RowHeader::moved`]) and have a record
+//! `slot -> row id` in key space 3 (`pgarbor_common::rowver::position_key`), written and removed in the
+//! transaction that writes and ends the version. A scan in physical order then merges two streams, both in
+//! slot order: the rows of the tree that are in place, and [`MovedRows`].
+//!
+//! Rows an older PGArbor updated have a slot but no mark. They stay where their row id is until they are
+//! written again.
+use std::collections::VecDeque;
+use std::ops::Bound;
+
+use pgarbor_common::rowver::{position_key, position_value, positions_key, split_position};
+use pgarbor_common::{Oid, Result, RowHeader};
+
+use crate::context::ExecContext;
+use crate::rowstore::{row_key, SCAN_BATCH};
+use crate::runtime::Executor;
+use crate::txn::kv_scan_vec;
+
+/// Row ids this close to each other are read with one range scan.
+const NEAR: u64 = 4;
+
+/// A stored row as read from the tree.
+#[derive(Debug)]
+pub(crate) struct StoredRow {
+    pub rowid: u64,
+    pub version: RowHeader,
+    value: Vec<u8>,
+    /// Where the tuple starts in `value`.
+    tuple: usize,
+}
+
+impl StoredRow {
+    pub(crate) fn new(rowid: u64, value: Vec<u8>) -> Result<StoredRow> {
+        let (version, tuple) = RowHeader::split(rowid, &value)?;
+        let tuple = value.len() - tuple.len();
+        Ok(StoredRow { rowid, version, value, tuple })
+    }
+
+    pub(crate) fn tuple(&self) -> &[u8] {
+        self.value.get(self.tuple..).unwrap_or_default()
+    }
+}
+
+/// Read a key range as a query's scan does (`query`: through the statement's read view), or with the
+/// latest writes.
+pub(crate) fn read_range(
+    ex: &Executor,
+    query: bool,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    match ex.cx.stmt.view.as_ref().filter(|_| query) {
+        Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, limit),
+        None => kv_scan_vec(&*ex.cx.txn, lower, upper, limit),
+    }
+}
+
+/// The rows of one table that are out of place, by slot.
+#[derive(Debug, Default)]
+pub(crate) struct MovedRows {
+    /// Key of the last record read.
+    last: Option<Vec<u8>>,
+    buf: VecDeque<StoredRow>,
+    exhausted: bool,
+}
+
+impl MovedRows {
+    pub(crate) fn peek(&mut self, ex: &Executor, relid: Oid, query: bool) -> Result<Option<&StoredRow>> {
+        while self.buf.is_empty() && !self.exhausted {
+            self.refill(ex, relid, query)?;
+        }
+        Ok(self.buf.front())
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<StoredRow> {
+        self.buf.pop_front()
+    }
+
+    fn refill(&mut self, ex: &Executor, relid: Oid, query: bool) -> Result<()> {
+        ex.check_interrupts()?;
+        let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+        // The key of the table alone holds its free slots.
+        let lower = Bound::Excluded(self.last.as_deref().unwrap_or(&start));
+        let batch = read_range(ex, query, lower, Bound::Included(&end), SCAN_BATCH)?;
+        self.exhausted = batch.len() < SCAN_BATCH;
+        let places = batch.iter().map(|(k, v)| split_position(k, v)).collect::<Result<Vec<_>>>()?;
+        if let Some((key, _)) = batch.into_iter().last() {
+            self.last = Some(key);
+        }
+        let mut rest = places.as_slice();
+        while !rest.is_empty() {
+            let (run, after) = rest.split_at(run_length(rest));
+            rest = after;
+            self.read_run(ex, relid, query, run)?;
+        }
+        Ok(())
+    }
+
+    /// Read the rows of `run`, whose row ids ascend in small steps: an UPDATE of many rows writes them in
+    /// the order it read them.
+    fn read_run(&mut self, ex: &Executor, relid: Oid, query: bool, run: &[(u64, u64)]) -> Result<()> {
+        let (Some(&(_, first)), Some(&(_, last))) = (run.first(), run.last()) else { return Ok(()) };
+        let (from, to) = (row_key(relid, first), row_key(relid, last));
+        let limit = usize::try_from(last - first).unwrap_or(usize::MAX).saturating_add(1);
+        let mut rows = read_range(ex, query, Bound::Included(&from), Bound::Included(&to), limit)?.into_iter().peekable();
+        for &(slot, rowid) in run {
+            let key = row_key(relid, rowid);
+            while rows.next_if(|(k, _)| k[..] < key[..]).is_some() {}
+            let Some((_, value)) = rows.next_if(|(k, _)| k[..] == key[..]) else { continue };
+            let row = StoredRow::new(rowid, value)?;
+            // A record the row has left behind places nothing.
+            if row.version.moved && row.version.slot == slot {
+                self.buf.push_back(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many of the first `(slot, row id)` pairs one range scan reads.
+fn run_length(places: &[(u64, u64)]) -> usize {
+    let near = |pair: &[(u64, u64)]| matches!(pair, [(_, a), (_, b)] if b.checked_sub(*a).is_some_and(|step| (1..=NEAR).contains(&step)));
+    1 + places.windows(2).take_while(|pair| near(pair)).count()
+}
+
+/// Whether a row of the table is out of place for the running query.
+pub(crate) fn has_moved_rows(ex: &Executor, relid: Oid) -> Result<bool> {
+    let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+    Ok(!read_range(ex, true, Bound::Excluded(&start), Bound::Included(&end), 1)?.is_empty())
+}
+
+/// Record the place of a version just stored. The caller holds the row, and nobody else has its slot.
+pub(crate) fn place(cx: &mut ExecContext, relid: Oid, rowid: u64, version: &RowHeader) -> Result<()> {
+    if !version.moved {
+        return Ok(());
+    }
+    cx.txn.put_fresh(&position_key(relid, version.slot), &position_value(rowid))
+}
+
+/// The version was deleted or replaced: its place is empty.
+pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Result<()> {
+    if !version.moved {
+        return Ok(());
+    }
+    cx.txn.delete_fresh(&position_key(relid, version.slot))
+}
+
+/// Forget the places of all rows of `relid`, whose storage is replaced. `latest`: also what other
+/// transactions committed since the statement's snapshot.
+pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<()> {
+    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)
+}
+
+/// Delete the keys of a range in batches.
+pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>, latest: bool) -> Result<()> {
+    loop {
+        cx.txn.check_interrupts()?;
+        let (from, to) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));
+        let batch = if latest {
+            cx.txn.latest_scan_vec(from, to, SCAN_BATCH)?
+        } else {
+            kv_scan_vec(&*cx.txn, from, to, SCAN_BATCH)?
+        };
+        for (key, _) in &batch {
+            cx.txn.delete(key)?;
+        }
+        match batch.into_iter().last() {
+            Some((key, _)) => lower = Bound::Excluded(key),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Which of the rows, given by row id in their physical order, may stay in place: the most that also
+/// ascend by row id (the longest increasing subsequence).
+pub(crate) fn in_place(rowids: impl ExactSizeIterator<Item = u64> + Clone) -> Vec<bool> {
+    // `ends[n]`: index and row id of the smallest row a sequence of n + 1 rows can end with.
+    let mut ends: Vec<(usize, u64)> = Vec::new();
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(rowids.len());
+    for (i, rowid) in rowids.clone().enumerate() {
+        let n = ends.partition_point(|&(_, end)| end < rowid);
+        before.push(n.checked_sub(1).and_then(|p| ends.get(p)).map(|e| e.0));
+        match ends.get_mut(n) {
+            Some(end) => *end = (i, rowid),
+            None => ends.push((i, rowid)),
+        }
+    }
+    let mut stays = vec![false; before.len()];
+    let mut next = ends.last().map(|e| e.0);
+    while let Some(i) = next {
+        stays[i] = true;
+        next = before[i];
+    }
+    stays
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_ascending_part_stays_in_place() {
+        let stays = |rowids: &[u64]| in_place(rowids.iter().copied());
+        assert_eq!(stays(&[]), Vec::<bool>::new());
+        assert_eq!(stays(&[1, 2, 5]), [true, true, true]);
+        assert_eq!(stays(&[1, 2, 4, 5, 3]), [true, true, true, true, false]);
+        assert_eq!(stays(&[9, 1, 2, 3]), [false, true, true, true]);
+    }
+
+    #[test]
+    fn runs_end_where_row_ids_jump_or_descend() {
+        let run = |rowids: &[u64]| run_length(&rowids.iter().map(|r| (0, *r)).collect::<Vec<_>>());
+        assert_eq!(run(&[7]), 1);
+        assert_eq!(run(&[1, 2, 4, 8, 20]), 4);
+        assert_eq!(run(&[3, 2, 1]), 1);
+        assert_eq!(run(&[3, 3]), 1);
+    }
+}

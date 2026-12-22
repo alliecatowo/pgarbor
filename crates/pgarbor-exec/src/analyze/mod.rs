@@ -179,17 +179,20 @@ struct Rows {
 struct Sampler {
     want: usize,
     total: usize,
-    rows: Vec<(usize, Vec<Datum>)>,
+    /// Tables sampled so far.
+    tables: usize,
+    /// Rows by table and slot.
+    rows: Vec<((usize, u64), Vec<Datum>)>,
     rng: StdRng,
 }
 
 impl Sampler {
     /// `seed` makes the choice repeatable: the same rows give the same statistics, and plans.
     fn new(want: usize, seed: u64) -> Self {
-        Self { want, total: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
+        Self { want, total: 0, tables: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
     }
 
-    fn push(&mut self, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
+    fn push(&mut self, slot: u64, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
         let position = self.total;
         self.total += 1;
         if self.want == 0 {
@@ -205,9 +208,9 @@ impl Sampler {
             row
         };
         if selected == self.rows.len() {
-            self.rows.push((position, row));
+            self.rows.push(((self.tables, slot), row));
         } else {
-            self.rows[selected] = (position, row);
+            self.rows[selected] = ((self.tables, slot), row);
         }
     }
 
@@ -220,7 +223,8 @@ impl Sampler {
 }
 
 fn read_rows(ex: &mut Executor, td: &TableDesc, sampler: &mut Sampler, map: Option<&[Option<usize>]>) -> Result<HeapSpace> {
-    heap_space::survey(ex, td, |row| sampler.push(row, map))
+    sampler.tables += 1;
+    heap_space::survey(ex, td, |version, row| sampler.push(version.slot, row, map))
 }
 
 /// The rows of `td` alone.
@@ -883,8 +887,8 @@ mod tests {
 
     fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
         let mut sampler = Sampler::new(want, 1);
-        for row in rows {
-            sampler.push(row, None);
+        for (slot, row) in (1..).zip(rows) {
+            sampler.push(slot, row, None);
         }
         sampler.finish().0
     }
