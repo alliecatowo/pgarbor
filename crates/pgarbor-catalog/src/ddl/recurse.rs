@@ -527,14 +527,18 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// RENAME CONSTRAINT, under the same new name in every inheritor.
+    /// RENAME CONSTRAINT, under the same new name in every inheritor (PG
+    /// `rename_constraint_internal`). As for columns, an inheritor that also gets the constraint
+    /// from a parent outside the renamed tree blocks the whole rename.
     pub fn alter_rename_constraint(&mut self, table: Oid, old: &str, new: &str, only: bool) -> Result<()> {
         let con = self.rec_constraint(table, old)?;
         self.rename_constraint(table, old, new)?;
         let inheritable = con.is_some_and(|c| {
             matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull) && !c.no_inherit
         });
-        let below = self.snapshot()?.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>();
+        let snap = self.snapshot()?;
+        let tree = snap.inheritance_tree(table);
+        let below = tree.get(1..).unwrap_or_default();
         if !inheritable || below.is_empty() {
             return Ok(());
         }
@@ -543,7 +547,15 @@ impl<'a> CatalogTxn<'a> {
                 "inherited constraint \"{old}\" must be renamed in child tables too"
             )));
         }
-        for child in below {
+        for &child in below {
+            let Some(rel) = snap.relation(child) else { continue };
+            let in_tree = rel.inherits.iter().filter(|p| tree.contains(p)).count();
+            let inherited = self.rec_constraint(child, old)?.map_or(0, |c| c.inh_count);
+            if usize::try_from(inherited).is_ok_and(|n| n > in_tree) {
+                return Err(table_definition(format!("cannot rename inherited constraint \"{old}\"")));
+            }
+        }
+        for &child in below {
             if self.rec_constraint(child, old)?.is_some() {
                 self.rename_constraint(child, old, new)?;
             }
