@@ -3126,8 +3126,8 @@ mod tests {
             ok("ALTER DATABASE d RENAME TO e"),
             ExtraStatement::AlterDatabase { name: ident("d"), action: AlterDatabaseAction::RenameTo(ident("e")) }
         );
-        let e = err("ALTER DATABASE d WITH");
-        assert_eq!(e.message, "syntax error at end of input");
+        // PG's option list may be empty.
+        assert_eq!(ok("ALTER DATABASE d WITH"), ok("ALTER DATABASE d"));
     }
 
     #[test]
