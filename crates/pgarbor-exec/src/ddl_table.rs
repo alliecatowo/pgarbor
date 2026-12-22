@@ -65,7 +65,9 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
         }
     }
     crate::rel_locks::lock_create_table(cx, spec)?;
-    let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
+    let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec)).map_err(|e| {
+        crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Type, spec.namespace, &spec.name, e)
+    })?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
         for seq in &created.sequences {
