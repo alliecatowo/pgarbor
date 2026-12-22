@@ -13,6 +13,7 @@ mod routine_hooks;
 mod user_opclass_index;
 mod view_virtual_columns;
 mod partition_key_collation;
+mod partition_move_concurrency;
 mod agg_user_moving;
 mod view_privileges;
 mod sql_stored_scope;

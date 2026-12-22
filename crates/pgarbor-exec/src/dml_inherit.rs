@@ -56,7 +56,7 @@ fn lock_member(ex: &mut Executor, mtd: &TableDesc, rowid: u64) -> Result<Option<
     match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(e, mtd, rowid, "updating"))?
     {
-        RowLock::Gone => Ok(None),
+        RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
         RowLock::Current(img) => Ok(Some(img)),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
         RowLock::Changed(_) => Err(concurrent_update()),
@@ -140,6 +140,7 @@ pub(crate) fn update_or_move(
         if !dml_delete::apply_delete(ex, mtd, rowid, old, "deleted")? {
             return Ok(None);
         }
+        ex.txn().move_row_away(mtd.oid, rowid);
         crate::fk::drop_moved_actions(ex, td.oid, mtd.oid, queued);
         let root = table_desc(&*ex.cx, td.oid)?;
         let routed = partition::convert_row(mtd, &root, &new);

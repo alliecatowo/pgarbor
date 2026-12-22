@@ -62,7 +62,7 @@ pub fn delete_one(
         .map_err(|e| rowstore::wait_context(e, td, rowid, "deleting"))?
     {
         // Deleted by a concurrent committed transaction (or by this one): nothing to delete.
-        RowLock::Gone => return Ok(None),
+        RowLock::Gone => return rowstore::check_not_moved(ex, td.oid, rowid).map(|()| None),
         // Cannot happen with WaitPolicy::Block; report it as the PG lock error rather than guessing.
         RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
         RowLock::Current(img) => img,

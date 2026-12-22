@@ -179,7 +179,7 @@ fn lock_row_targets(
             lock => lock,
         };
         match lock {
-            RowLock::Gone => return Ok(false),
+            RowLock::Gone => return rowstore::check_not_moved(ex, t.td.oid, rowid).map(|()| false),
             RowLock::Current(_) => rowstore::mark_locked(ex, t.td.oid, rowid, mode)?,
             RowLock::Changed(latest) => {
                 if multi {

@@ -91,7 +91,7 @@ pub fn update_one(
         match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
             .map_err(|e| rowstore::wait_context(e, td, rowid, "updating"))?
         {
-            RowLock::Gone => return Ok(None),
+            RowLock::Gone => return rowstore::check_not_moved(ex, td.oid, rowid).map(|()| None),
             RowLock::Current(img) => (img, None),
             RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
             RowLock::Changed(latest) => {

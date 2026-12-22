@@ -838,6 +838,7 @@ fn lock_merge_target(
         RowLock::NotAvailable => Err(error::row_lock_not_available(&td.name)),
         // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
         RowLock::Gone => {
+            rowstore::check_not_moved(ex, td.oid, rowid)?;
             Ok(TargetLock::Restart(null_target(spec, rowid_slot, target_system, input_row)?))
         }
         RowLock::Changed(latest) => {

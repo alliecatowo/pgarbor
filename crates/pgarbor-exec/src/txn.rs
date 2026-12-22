@@ -278,6 +278,12 @@ pub trait ExecTxn: KvWrite {
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
         Ok(())
     }
+    /// This transaction deletes row `rowid` to store it in another partition.
+    fn move_row_away(&mut self, _relid: RelId, _rowid: u64) {}
+    /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
+    fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
+        false
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -614,6 +620,14 @@ impl ExecTxn for TxnKv<'_> {
 
     fn release_key(&mut self, key: &[u8]) -> Result<()> {
         self.txn_mut().release_key(key)
+    }
+
+    fn move_row_away(&mut self, relid: RelId, rowid: u64) {
+        self.txn_mut().move_row_away(relid, rowid)
+    }
+
+    fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().row_moved_away(relid, rowid)
     }
 
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
