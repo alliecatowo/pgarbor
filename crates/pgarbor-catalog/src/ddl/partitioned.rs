@@ -208,6 +208,14 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let prel = snap.relation(parent).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        for (rel, allowed) in [
+            (&prel, &[RelKind::PartitionedTable][..]),
+            (&crel, &[RelKind::Table, RelKind::PartitionedTable][..]),
+        ] {
+            if !allowed.contains(&rel.kind) {
+                return Err(errors::alter_action_not_supported("ATTACH PARTITION", &rel.name, kind_plural(rel.kind)));
+            }
+        }
         self.require_owner(&ObjectAddress::relation(child))?;
         let wrong = |message: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, message);
         if crel.partition_of.is_some() {
@@ -423,5 +431,84 @@ impl<'a> CatalogTxn<'a> {
             r.partition_of = None;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ddl::spec::*;
+    use crate::env::CatalogEnv;
+    use crate::model::*;
+    use crate::testing;
+    use pgarbor_common::{MemKv, Oid, PgError};
+    use pgarbor_types::TypeId;
+
+    fn table(name: &str, kind: RelKind) -> CreateTableSpec {
+        let key = PartitionKeyItemSpec {
+            column: Some("a".into()),
+            expr: None,
+            expr_type: None,
+            collation: None,
+        };
+        CreateTableSpec {
+            namespace: 2200,
+            name: name.into(),
+            owner: 10,
+            kind,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: CreateTableExtra {
+                partition_key: (kind == RelKind::PartitionedTable)
+                    .then(|| PartitionKeySpec { strategy: b'l', items: vec![key] }),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A partitioned table `par`, a table `plain` and a view `v`, all of the bootstrap superuser.
+    fn setup() -> (MemKv, CatalogEnv, [Oid; 3]) {
+        let (mut kv, env) = testing::bootstrapped().unwrap();
+        let view = ViewSpec {
+            namespace: 2200,
+            name: "v".into(),
+            owner: 10,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            query: StoredExpr { sql: "SELECT 1 AS a".into(), ..Default::default() },
+            or_replace: false,
+            materialized: false,
+            populated: true,
+            check_option: None,
+            if_not_exists: false,
+            options: Vec::new(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&table("par", RelKind::PartitionedTable))?;
+            t.create_table(&table("plain", RelKind::Table))?;
+            t.create_view(&view).map(|_| ())
+        })
+        .unwrap();
+        let oid = |n: &str| env.snapshot().user_relations().find(|r| r.name == n).unwrap().oid;
+        let oids = [oid("par"), oid("plain"), oid("v")];
+        (kv, env, oids)
+    }
+
+    fn attach_error(kv: &mut MemKv, env: &CatalogEnv, parent: Oid, child: Oid) -> PgError {
+        let bound = crate::partition::PartitionBound::List(vec![Some("1".into())]);
+        let of = PartitionOfSpec { parent, bound, positions: Default::default() };
+        testing::run(kv, env, |t| t.attach_partition(parent, child, &of)).map(|_| ()).unwrap_err()
+    }
+
+    #[test]
+    fn attach_partition_takes_only_tables() {
+        let (mut kv, env, [par, plain, view]) = setup();
+        for (parent, child, name) in [(par, view, "v"), (plain, par, "plain")] {
+            let err = attach_error(&mut kv, &env, parent, child);
+            assert_eq!(err.sqlstate.code(), "42809");
+            assert_eq!(err.message, format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{name}\""));
+        }
     }
 }
