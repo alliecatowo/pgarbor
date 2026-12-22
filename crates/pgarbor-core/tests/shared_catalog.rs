@@ -1,0 +1,101 @@
+//! One transaction over a database's tree plus the shared-catalog tree (amendment pgarbor-core-05).
+use pgarbor_branches::{directory, BranchRef, DatabaseRoot, POSTGRES_DATABASE_OID};
+use pgarbor_common::{KvRead, KvWrite, Oid};
+use pgarbor_core::options::{EngineOptions, SessionRequest};
+use pgarbor_core::session::SessionHandle;
+use pgarbor_core::types::{LockOutcome, TxnOptions, WaitPolicy};
+use pgarbor_core::{Engine, LockMode, Txn};
+use pgarbor_storage::{MemVfs, SyncMode};
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::Arc;
+
+const OTHER: Oid = 16384;
+const ROLE: &[u8] = &[0, 0, 0, 1, b'a', 0, 0, 0x50, 0];
+const TABLE: &[u8] = &[0, 0, 0, 1, b'r', 0, 0, 0x50, 1];
+
+fn engine() -> Arc<Engine> {
+    let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), sync: SyncMode::Off, ..Default::default() };
+    let engine = Engine::create(Path::new("/t/shared.pga"), &opts).unwrap();
+    let main = engine.branches().get(&BranchRef::name("main")).unwrap();
+    engine
+        .branches()
+        .write(|dir, _| {
+            let mut record = directory::load_record(&*dir, &main.id)?.unwrap();
+            record.extra_databases.push(DatabaseRoot { db_oid: OTHER, root: record.data_root });
+            directory::store_record(dir, &record)
+        })
+        .unwrap();
+    engine
+}
+
+fn session(engine: &Arc<Engine>, database: Oid) -> SessionHandle {
+    engine
+        .attach_session(&SessionRequest {
+            branch: BranchRef::name("main"),
+            database_oid: database,
+            database_name: "d".into(),
+            user: "postgres".into(),
+            application_name: String::new(),
+            client_addr: None,
+            client_port: None,
+            cancel_key_len: 4,
+        })
+        .unwrap()
+}
+
+fn begin(engine: &Arc<Engine>, session: &SessionHandle) -> Txn {
+    let mut txn = engine.begin(session, &TxnOptions::default()).unwrap();
+    txn.begin_statement().unwrap();
+    txn
+}
+
+fn keys(txn: &mut Txn) -> Vec<Vec<u8>> {
+    let kv = txn.kv("SELECT");
+    kv.scan(Bound::Included(&[0, 0, 0, 1][..]), Bound::Excluded(&[0, 0, 0, 2][..]))
+        .unwrap()
+        .map(|r| r.unwrap().0)
+        .collect()
+}
+
+#[test]
+fn shared_keys_live_in_the_shared_tree() {
+    let engine = engine();
+    let (main, other) = (session(&engine, POSTGRES_DATABASE_OID), session(&engine, OTHER));
+
+    let mut txn = begin(&engine, &other);
+    txn.kv("CREATE ROLE").put(ROLE, b"r").unwrap();
+    txn.kv("CREATE TABLE").put(TABLE, b"t").unwrap();
+    txn.rollback().unwrap();
+    assert!(keys(&mut begin(&engine, &main)).is_empty());
+    assert!(keys(&mut begin(&engine, &other)).is_empty());
+
+    let mut txn = begin(&engine, &other);
+    txn.kv("CREATE ROLE").put(ROLE, b"r").unwrap();
+    txn.kv("CREATE TABLE").put(TABLE, b"t").unwrap();
+    assert_eq!(keys(&mut txn), [ROLE.to_vec(), TABLE.to_vec()]);
+    txn.commit().unwrap();
+    assert_eq!(keys(&mut begin(&engine, &main)), [ROLE.to_vec()]);
+    let mut txn = begin(&engine, &other);
+    assert_eq!(keys(&mut txn), [ROLE.to_vec(), TABLE.to_vec()]);
+    assert_eq!(txn.kv("SELECT").get(ROLE).unwrap(), Some(b"r".to_vec()));
+}
+
+#[test]
+fn shared_keys_lock_across_databases() {
+    let engine = engine();
+    let (main, other) = (session(&engine, POSTGRES_DATABASE_OID), session(&engine, OTHER));
+    let mut a = begin(&engine, &main);
+    let mut b = begin(&engine, &other);
+    for key in [ROLE, TABLE] {
+        a.lock_key(key, LockMode::ForUpdate, WaitPolicy::NoWait).unwrap();
+    }
+    assert!(matches!(
+        b.lock_key(ROLE, LockMode::ForUpdate, WaitPolicy::SkipLocked),
+        Ok(LockOutcome::NotAvailable)
+    ));
+    assert!(matches!(
+        b.lock_key(TABLE, LockMode::ForUpdate, WaitPolicy::SkipLocked),
+        Ok(LockOutcome::Unchanged)
+    ));
+}

@@ -204,6 +204,8 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
         Datum::Bits(_) => TypeId::of(crate::oids::BIT),
+        Datum::TsVector(_) => TypeId::of(crate::oids::TSVECTOR),
+        Datum::TsQuery(_) => TypeId::of(crate::oids::TSQUERY),
         Datum::Uuid(_) => TypeId::UUID,
         Datum::Date(_) => TypeId::DATE,
         Datum::Time(_) => TypeId::TIME,
@@ -761,7 +763,7 @@ fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u
         (oids::BPCHAR, Datum::Text(s)) => hash_bytes_s(s.trim_end_matches(' ').as_bytes(), seed),
         (oids::BYTEA, Datum::Bytea(b)) => hash_bytes_s(b.as_slice(), seed),
         (oids::UUID, Datum::Uuid(u)) => hash_bytes_s(&u[..], seed),
-        (oids::JSON, _) => Err(PgError::new(
+        (_, _) if crate::array::funcs::lacks_hash_opclass(oid) => Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify a hash function for type {}", names::display_name(ctx.env, oid)),
         )),

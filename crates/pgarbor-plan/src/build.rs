@@ -801,6 +801,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let scan = LogicalScan {
@@ -826,6 +827,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let entries = vec![function_entry("g", "n")];
@@ -855,6 +857,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let entries = vec![function_entry("a", "x"), function_entry("b", "y")];
@@ -888,6 +891,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let entries = vec![RangeEntry {
@@ -928,6 +932,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let entries = vec![RangeEntry {
@@ -959,6 +964,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let sel = BoundSelect {

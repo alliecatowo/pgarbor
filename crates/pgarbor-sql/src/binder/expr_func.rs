@@ -75,7 +75,8 @@ use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, TrimWhereField, Value,
+    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, Spanned, TrimWhereField,
+    Value,
 };
 
 use pgarbor_catalog::StoredExpr;
@@ -625,6 +626,18 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
 }
 
+/// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
+/// the word before the `(` and blanks that precede the operand's first token.
+fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
+    let text = src.text();
+    let start = src.byte_offset(operand.span().start)?;
+    let head = text.get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    ["substring", "substr"].into_iter().find_map(|kw| {
+        let at = head.len().checked_sub(kw.len())?;
+        head.get(at..)?.eq_ignore_ascii_case(kw).then(|| src.pos_of_byte(at))
+    })
+}
+
 /// `Extract`, `Substring`, `Position`, `Overlay`, `Trim`, `Ceil`, `Floor` forms (module docs
 /// "Special syntax"). `e` is the whole `Expr`; only those variants are passed.
 pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
@@ -663,7 +676,14 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            pg_call(b, name, args, pos, ec)
+            // Without FROM or FOR, gram.y reads `SUBSTRING(...)` as an ordinary call to `substring`,
+            // so resolution errors are reported at the keyword rather than at the argument.
+            let call_pos = if substring_from.is_none() && substring_for.is_none() {
+                substring_keyword_pos(b.src, expr).or(pos)
+            } else {
+                pos
+            };
+            pg_call(b, name, args, call_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
@@ -1271,6 +1291,25 @@ fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_keyword_position_precedes_the_argument() {
+        use crate::source::SourceMap;
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        for (sql, want) in [("substring( B'1011')", 1), ("substr(x)", 1), ("substring((x))", 1)] {
+            let src = SourceMap::new(sql);
+            let parsed = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("test expression parses");
+            match parsed {
+                Expr::Substring { expr, .. } => assert_eq!(substring_keyword_pos(&src, &expr), Some(want), "{sql}"),
+                _ => unreachable!("test input is a SUBSTRING call"),
+            }
+        }
+    }
 
     #[test]
     fn record_to_string_io_requires_cast_syntax() -> Result<()> {

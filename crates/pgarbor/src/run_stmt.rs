@@ -281,6 +281,9 @@ impl Session {
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
+            BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
+                self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
+            }
             _ => {}
         }
 
@@ -394,7 +397,7 @@ impl Session {
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
     /// of `COPY (query) TO`. `None` for everything the executor runs without a plan.
-    fn plan_statement(&self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
+    fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
         let copy_query: Option<BoundStatement> = match statement {
             BoundStatement::Copy(copy) => match &copy.target {
                 CopyTarget::Query(q) => Some(BoundStatement::Query(q.clone())),
@@ -413,7 +416,10 @@ impl Session {
             .ok_or_else(|| PgError::internal("statement planned without a catalog environment"))?;
         let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
         let ctx = self.plan_context(env, types.to_vec(), param_values, false)?;
-        Ok(Some(pgarbor_plan::plan(to_plan, &ctx)?))
+        let plan = pgarbor_plan::plan(to_plan, &ctx)?;
+        let notices = ctx.notices.take();
+        self.pending_notices.extend(notices);
+        Ok(Some(plan))
     }
 
     /// For `EXPLAIN EXECUTE name (args)`: the prepared statement's bound inner statement, the evaluated

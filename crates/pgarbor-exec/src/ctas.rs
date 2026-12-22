@@ -70,6 +70,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
+    // PG 18 tags `WITH NO DATA` as the utility itself (no rows are produced), `SELECT n` otherwise.
     let plan = match plan {
         Some(p) if bound.with_data => p,
         _ => return Ok(ExecResult::command("CREATE TABLE AS")),
@@ -167,8 +168,11 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
                 param_values: None,
                 options: PlanOptions::default(),
                 table_rows: HashMap::new(),
+                notices: Default::default()
             };
-            pgarbor_plan::plan(&bound.statement, &pctx)?
+            let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
+            pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+            plan
         };
 
         // Remove the old contents: heap rows, then the entries of every index of the matview.
@@ -348,6 +352,7 @@ mod tests {
                 param_values: None,
                 options: PlanOptions::default(),
                 table_rows: HashMap::new(),
+                notices: Default::default()
             };
             // Utility statements have no plan; `execute` takes `None` for them.
             pgarbor_plan::plan(&bound.statement, &pctx).ok()

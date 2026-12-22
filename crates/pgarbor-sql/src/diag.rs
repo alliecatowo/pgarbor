@@ -151,7 +151,7 @@ impl ExprClause {
             ExprClause::Values => "VALUES",
             ExprClause::CheckConstraint => "CHECK constraints",
             ExprClause::ColumnDefault => "DEFAULT expressions",
-            ExprClause::GeneratedColumn => "generated column expressions",
+            ExprClause::GeneratedColumn => "column generation expressions",
             ExprClause::IndexExpression => "index expressions",
             ExprClause::IndexPredicate => "index predicates",
             ExprClause::StatisticsExpression => "statistics expressions",
@@ -205,6 +205,19 @@ pub fn nested_aggregate(pos: Option<u32>) -> PgError {
 pub fn not_boolean(what: &str, actual_type: &str, pos: Option<u32>) -> PgError {
     at(
         PgError::new(SqlState::DATATYPE_MISMATCH, format!("argument of {what} must be type boolean, not type {actual_type}")),
+        pos,
+    )
+}
+
+/// 42804 `column "a" is of type integer but default expression is of type text` + the same HINT
+/// (PG `build_column_default`, for CREATE TABLE and ALTER COLUMN ... SET DEFAULT).
+pub fn default_type_mismatch(col: &str, col_type: &str, expr_type: &str, pos: Option<u32>) -> PgError {
+    at(
+        PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{col}\" is of type {col_type} but default expression is of type {expr_type}"),
+        )
+        .with_hint("You will need to rewrite or cast the expression."),
         pos,
     )
 }
@@ -441,6 +454,11 @@ pub fn unsupported_construct(what: &str, pos: Option<u32>) -> PgError {
     let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{what} is not supported by PGArbor yet"))
         .with_detail("pgarbor-unimplemented: SQL-14");
     at(e, pos)
+}
+
+/// [`cross_database`] for a relation name, which PG quotes (name lists of other objects are bare).
+pub fn cross_database_relation(qualified: &str, pos: Option<u32>) -> PgError {
+    cross_database(&format!("\"{qualified}\""), pos)
 }
 
 /// 0A000 `cross-database references are not implemented: db.schema.t`.

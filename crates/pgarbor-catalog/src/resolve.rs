@@ -101,6 +101,15 @@ impl CatalogEnv {
         self.lookup_class(schema, name)?.ok_or_else(|| crate::errors::relation_does_not_exist(schema, name))
     }
 
+    /// The error for a relation name that a utility command could not resolve (PG `RangeVarGetRelidExtended`):
+    /// 3F000 when a named schema does not exist, else 42P01. Such commands give no cursor position.
+    pub fn missing_relation(&self, schema: Option<&str>, name: &str) -> pgarbor_common::PgError {
+        match schema {
+            Some(s) if self.explicit_namespace(s).is_none() => crate::errors::schema_does_not_exist(s),
+            _ => crate::errors::relation_does_not_exist(schema, name),
+        }
+    }
+
     /// Resolve a FROM-clause / DML-target name to a `Relation` (table, view, matview, composite
     /// type, partitioned table, system table/view). Missing → 42P01 `relation "x" does not exist`.
     /// An index → 42809 `cannot open relation "t_pkey"` + DETAIL
@@ -170,6 +179,24 @@ impl CatalogEnv {
             Ok(())
         } else {
             Err(crate::errors::permission_denied_for("schema", &schema.name))
+        }
+    }
+
+    /// `mode` (`acl_mode` bit) privilege on `rel` for the current user, else 42501 `permission denied for
+    /// table <name>`. Used where PG checks a relation privilege while transforming a utility statement
+    /// (`CREATE TABLE ... LIKE`).
+    pub fn check_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<()> {
+        let cur = self.current_user();
+        let snap = self.snapshot();
+        if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
+            return Ok(());
+        }
+        let eff = crate::acl::effective_acl(crate::acl::AclObject::Table, rel.owner, rel.acl.as_ref())?;
+        let graph = crate::acl::RoleGraph::build(snap, self.database())?;
+        if crate::acl::has_privilege(&graph, cur, rel.owner, &eff, mode)? {
+            Ok(())
+        } else {
+            Err(crate::errors::permission_denied_for(rel.kind.description_word(), &rel.name))
         }
     }
 

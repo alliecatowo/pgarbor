@@ -128,6 +128,23 @@ pub fn coerce_assignment(b: &mut Binder, arg: &BoundArg, col_name: &str, col_typ
     }
 }
 
+/// Assignment coercion of a column DEFAULT to the column type (PG `build_column_default`): as
+/// [`coerce_assignment`], but the mismatch names the column and says `default expression`.
+pub fn coerce_column_default(b: &mut Binder, arg: &BoundArg, col_name: &str, col_type: TypeId) -> Result<BoundExpr> {
+    if matches!(arg.expr.kind, ExprKind::SetToDefault { .. }) {
+        return Ok(arg.expr.clone());
+    }
+    match try_coerce(b, arg, col_type, CastContext::Assignment, CoercionForm::Implicit)? {
+        Some(e) => Ok(e),
+        None => Err(diag::default_type_mismatch(
+            col_name,
+            &b.type_name(col_type),
+            &b.type_name(arg.ty()),
+            arg.pos,
+        )),
+    }
+}
+
 /// Coerce to boolean for WHERE/HAVING/ON/FILTER/CASE WHEN/AND/OR/NOT: unknown literal -> bool input
 /// (`where 'x'` is 22P02 `invalid input syntax for type boolean: "x"`); non-boolean typed ->
 /// implicit cast if one exists else 42804 `argument of WHERE must be type boolean, not type
@@ -265,6 +282,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
             let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            if let Datum::TsQuery(q) = &datum {
+                if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
+                    b.notice(n);
+                }
+            }
             let literal = BoundExpr::constant(datum, input_ty);
             // `io::input` cannot evaluate constraints: a literal of an array or composite type with a
             // domain inside carries a node that makes the executor check its parts.

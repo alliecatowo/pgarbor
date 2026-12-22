@@ -1264,6 +1264,7 @@ mod tests {
             options: vec![],
             acl: None,
             replica_identity: ReplicaIdentity::Default,
+            of_type: None,
             row_security: false,
             force_row_security: false,
             policies: Vec::new(),

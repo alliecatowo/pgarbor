@@ -453,6 +453,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);
@@ -483,6 +484,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(
@@ -509,6 +511,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         // Window 0: PARTITION BY b. Window 1: PARTITION BY b ORDER BY a (more keys, goes first).
@@ -541,6 +544,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], Vec::new());
@@ -559,6 +563,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let mut bad = row_number(0);
@@ -586,6 +591,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);

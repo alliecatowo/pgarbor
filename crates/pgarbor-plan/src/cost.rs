@@ -572,6 +572,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: std::collections::HashMap::new(),
+            notices: Default::default()
         };
         let user = scan_of(16384, false, Vec::new());
         let virt = scan_of(100, true, Vec::new());
@@ -595,6 +596,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: std::collections::HashMap::new(),
+            notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
         let range = scan_of(16384, false, vec![opx(">", col(1), int(1)), opx("<", col(1), int(9))]);

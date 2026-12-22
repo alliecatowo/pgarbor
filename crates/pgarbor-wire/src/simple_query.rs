@@ -22,9 +22,8 @@
 //! ReadyForQuery (PG behavior). Multi-statement strings produce one CommandComplete (and RowDescription
 //! block) per statement, in order.
 //!
-//! Known gap (documented in `contracts/crates/pgarbor-wire.md`): the session returns all results after
-//! the whole string ran, so `COPY` inside a multi-statement string cannot interleave correctly (see
-//! amendment pgarbor-wire-01).
+//! Each statement's messages are queued as soon as it finishes, before the next statement runs, so the
+//! COPY messages a later statement writes during execution follow the earlier results.
 use pgarbor::{PgError, Session, Severity};
 
 use crate::error::{WireError, WireResult};
@@ -32,54 +31,50 @@ use crate::session_loop::SessionCtx;
 
 /// Handle one Query message (module docs).
 pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> WireResult<()> {
-    // COPY data is written during execution, so it cannot follow the results of earlier statements in
-    // the same string yet (amendment pgarbor-wire-01). Refuse before anything runs.
-    let out = if pgarbor::copy_in_multi_statement(sql) {
-        let error = PgError::unimplemented("WIR-13", "COPY in a multi-statement query string (needs amendment pgarbor-wire-01)");
-        session.reject_simple_query(sql, error)
-    } else {
-        session.simple_query_raw(sql)
-    };
-
-    // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while
-    // invoking the session, which may itself write COPY data.
-    if let Some(copy) = &ctx.copy {
-        let io = ctx.io.clone();
-        copy.finish_statement(out.error.is_none(), &io)?;
-    }
-
-    let mut encoding_error = false;
-    for statement in &out.statements {
-        let result = {
-            let mut io = ctx.io.borrow_mut();
-            crate::result_encode::send_statement_output(&mut io, session, &mut ctx.reporter, statement)
-        };
-        match result {
-            Ok(()) => {}
-            Err(WireError::Pg(e)) => {
-                let mut io = ctx.io.borrow_mut();
-                crate::result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &[])?;
-                encoding_error = true;
-                break;
+    // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while the
+    // session executes; the sink below runs only between statements.
+    let io = ctx.io.clone();
+    let copy = ctx.copy.clone();
+    let reporter = &mut ctx.reporter;
+    let mut transport_error = None;
+    let out = session.simple_query_streaming(sql, |session, statement| {
+        let sent = (|| {
+            if let Some(copy) = &copy {
+                copy.finish_statement(true, &io)?;
             }
-            Err(e) => return Err(e),
-        }
-    }
-
-    if !encoding_error
-        && let Some(err) = &out.error {
-            let mut io = ctx.io.borrow_mut();
-            crate::result_encode::send_error_cycle(
-                &mut io,
-                &mut ctx.reporter,
-                &out.error_notices,
-                err,
-                &out.error_param_status,
-            )?;
-            if matches!(err.severity, Severity::Fatal | Severity::Panic) {
-                return Err(WireError::Pg(err.clone()));
+            crate::result_encode::send_statement_output(&mut io.borrow_mut(), session, reporter, &statement)
+        })();
+        match sent {
+            Ok(()) => Ok(()),
+            // A value that cannot be encoded is the statement's error.
+            Err(WireError::Pg(e)) => Err(e),
+            // The connection is unusable: stop the string; the transport error is returned below.
+            Err(e) => {
+                transport_error = Some(e);
+                Err(PgError::internal("could not send query results"))
             }
         }
+    });
+    if let Some(e) = transport_error {
+        return Err(e);
+    }
+    if let Some(copy) = &copy {
+        copy.finish_statement(false, &io)?;
+    }
+
+    if let Some(err) = &out.error {
+        let mut io = ctx.io.borrow_mut();
+        crate::result_encode::send_error_cycle(
+            &mut io,
+            &mut ctx.reporter,
+            &out.error_notices,
+            err,
+            &out.error_param_status,
+        )?;
+        if matches!(err.severity, Severity::Fatal | Severity::Panic) {
+            return Err(WireError::Pg(err.clone()));
+        }
+    }
 
     let mut io = ctx.io.borrow_mut();
     crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)

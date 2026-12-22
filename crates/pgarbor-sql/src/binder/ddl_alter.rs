@@ -52,6 +52,7 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
@@ -90,7 +91,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -187,6 +188,7 @@ impl Evolving {
             table_name: self.rel_name.clone(),
             table_oid: Some(self.oid),
             columns,
+            schema: None,
         }
     }
 }
@@ -242,7 +244,7 @@ fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
     if let Some(cat) = &qn.catalog {
         if *cat != b.ctx.session.database {
-            return Err(diag::cross_database(&qn.display(), qn.pos));
+            return Err(diag::cross_database_relation(&qn.display(), qn.pos));
         }
     }
     Ok(qn)
@@ -287,14 +289,6 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
         }
         Some(ClassRef::Sequence(oid)) => Some((oid, RelKind::Sequence)),
     })
-}
-
-/// 42P01 `relation "x" does not exist` with the statement position.
-fn missing_relation(qn: &QualName) -> PgError {
-    diag::with_position(
-        errors::relation_does_not_exist(qn.schema_str(), &qn.name),
-        qn.pos,
-    )
 }
 
 /// Syntax error at a token (generic message when the token is not known).
@@ -791,7 +785,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             &col_names,
                         )
                     })?;
-                    if !matches!(bound.volatility(), Volatility::Immutable) {
+                    if bound.volatility() != Volatility::Immutable {
                         return Err(PgError::new(
                             SqlState::INVALID_OBJECT_DEFINITION,
                             "generation expression is not immutable",
@@ -836,6 +830,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     table_name: table.clone(),
                     table_oid: Some(ev.oid),
                     columns: with_new_column(&base_cols, name.as_str(), type_id),
+                    schema: None,
                 };
                 if let Some(c) =
                     bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx)?
@@ -1182,14 +1177,15 @@ fn cmd_alter_column(
             let oid = ev.oid;
             let scope = ev.scope_cols();
             let (bound, stored) = with_table_scope(b, &ev.rel_name, &scope, |b| {
-                bind_ddl_expr(
+                bind_ddl_column_default(
                     b,
                     value,
-                    ExprCtx::column_default(),
-                    Some(ty),
+                    ty,
                     Some(oid),
+                    &col,
                     &mut Vec::new(),
                     &no_names,
+                    true,
                 )
             })?;
             reject_regrole_constants(&bound)?;
@@ -1344,7 +1340,7 @@ fn cmd_alter_expression(
                     &col_names,
                 )
             })?;
-            if !matches!(bound.volatility(), Volatility::Immutable) {
+            if bound.volatility() != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     "generation expression is not immutable",
@@ -1585,8 +1581,8 @@ fn bind_collation(b: &mut Binder, cname: &ObjectName, type_id: TypeId) -> Result
 
 /// `ALTER TYPE t {ADD | DROP | ALTER} ATTRIBUTE ..., ...`. PG looks `t` up as a relation and runs
 /// the actions in passes (drops, then type changes, then additions); a type change is prepared
-/// against the attributes that exist before the statement. CASCADE only matters for typed tables,
-/// which PGArbor does not have.
+/// against the attributes that exist before the statement. CASCADE only matters for typed tables:
+/// the executor carries the change on to them.
 pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[AttributeAction]) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
@@ -1601,6 +1597,20 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
         return Err(errors::not_a(&qn.name, "composite type"));
     }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
+    // PG prepares the actions in the order written. A type change looks up its column and type
+    // before the typed tables are checked; a drop or an addition does not.
+    if !b.env.snapshot().typed_tables_of(oid).is_empty() {
+        for action in actions {
+            if let AttributeChange::AlterType { name, data_type, .. } = &action.kind {
+                let column = b.ident(name);
+                if ev.find(&column).is_none() {
+                    return Err(errors::column_of_relation_does_not_exist(&column, &qn.name));
+                }
+                resolve_data_type(b, data_type, None)?;
+            }
+            check_typed_tables(b, oid, &qn.name, action.cascade)?;
+        }
+    }
 
     let mut retypes: Vec<AlterTableCmd> = Vec::new();
     for action in actions {
@@ -1662,6 +1672,27 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     })))
 }
 
+/// PG `find_typed_table_dependencies`: without CASCADE, a composite type that typed tables were made
+/// from cannot change. A caller who does not own the type is left to the ownership error that
+/// execution raises, which PG reports first.
+pub(super) fn check_typed_tables(b: &Binder, composite: Oid, name: &str, cascade: bool) -> Result<()> {
+    let snap = b.env.snapshot();
+    if cascade || snap.typed_tables_of(composite).is_empty() {
+        return Ok(());
+    }
+    let Some(owner) = snap.relation(composite).map(|r| r.owner) else { return Ok(()) };
+    let roles = RoleGraph::build(snap, b.env.database())?;
+    let user = b.env.current_user();
+    if !roles.is_superuser(user) && !roles.has_privs_of_role(user, owner)? {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot alter type \"{name}\" because it is the type of a typed table"),
+    )
+    .with_hint("Use ALTER ... CASCADE to alter the typed tables too."))
+}
+
 /// ALTER TABLE.
 pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatement> {
     if at.location.is_some() {
@@ -1680,14 +1711,10 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
             if at.if_exists {
                 return Ok(BoundStatement::Noop {
                     tag: "ALTER TABLE".to_string(),
-                    notices: vec![errors::kind_does_not_exist_skipping(
-                        "relation",
-                        qn.schema_str(),
-                        &qn.name,
-                    )],
+                    notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
                 });
             }
-            return Err(missing_relation(&qn));
+            return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
         }
     };
     if kind == RelKind::CompositeType {
@@ -1816,7 +1843,7 @@ pub fn bind_alter_index(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
                 let oid = match lookup_target(b, &qn)? {
                     Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
                     Some(_) => return Err(errors::not_a(&qn.name, "index")),
-                    None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+                    None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
                 };
                 let new_name = rename_target(b, index_name)?;
                 Ok(BoundStatement::Alter(Box::new(
@@ -1849,10 +1876,10 @@ pub fn bind_alter_index_rename(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let new_name = b.ident(new_name);
     Ok(BoundStatement::Alter(Box::new(AlterAction::RenameRelation {
@@ -1921,10 +1948,10 @@ pub fn bind_alter_index_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -1965,10 +1992,10 @@ pub fn bind_alter_table_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -2008,10 +2035,10 @@ pub fn bind_alter_table_cluster(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let target = match index {
         None => None,
@@ -2066,10 +2093,10 @@ pub fn bind_alter_view_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -2110,10 +2137,10 @@ pub fn bind_alter_view_column_default(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let op = match default {
         Some(value) => AlterColumnOperation::SetDefault { value: value.clone() },

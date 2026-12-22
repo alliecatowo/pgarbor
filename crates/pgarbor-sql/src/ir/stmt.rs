@@ -577,6 +577,13 @@ pub enum AlterAction {
     DatabaseConfig { name: String, guc: String, value: Option<String> },
     /// `alter_database_options(name, allow_conn, conn_limit, is_template)`.
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
+    /// `ALTER DATABASE name SET guc FROM CURRENT`: stores the session's current value of `guc`.
+    DatabaseConfigFromCurrent { name: String, guc: String },
+    /// `ALTER DATABASE name RESET ALL`: removes every database-level setting.
+    DatabaseResetAll { name: String },
+    /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
+    /// by the executor after the transaction-block check.
+    DatabaseTablespace { name: String, tablespace: String },
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
     /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
@@ -626,7 +633,10 @@ impl AlterAction {
             AlterAction::RenameDatabase { .. }
             | AlterAction::DatabaseOwner { .. }
             | AlterAction::DatabaseConfig { .. }
-            | AlterAction::DatabaseOptions { .. } => "ALTER DATABASE",
+            | AlterAction::DatabaseOptions { .. }
+            | AlterAction::DatabaseConfigFromCurrent { .. }
+            | AlterAction::DatabaseResetAll { .. }
+            | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
             AlterAction::Owner { .. } => "ALTER OWNER",
             AlterAction::Routine { tag, .. } => tag,
         }
@@ -1024,7 +1034,9 @@ pub enum BoundStatement {
     Truncate(BoundTruncate),
 
     // --- DDL ---
-    CreateSchema { name: String, owner: Oid, if_not_exists: bool },
+    /// `elements`: the schema elements in written order, bound by the executor one after another once the
+    /// schema exists (`schema_elements::arrange`).
+    CreateSchema { name: String, owner: Oid, if_not_exists: bool, elements: Vec<crate::parser::RawStatement> },
     CreateTable(Box<CreateTableSpec>),
     CreateIndex(Box<IndexSpec>),
     CreateView(Box<BoundCreateView>),

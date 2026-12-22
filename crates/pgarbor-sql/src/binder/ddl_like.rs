@@ -1,294 +1,290 @@
-//! `CREATE TABLE ... (LIKE source [INCLUDING|EXCLUDING option]...)` (PG `parse_utilcmd.c`
-//! `transformTableLikeClause` / `expandTableLikeClause`).
+//! `CREATE TABLE ... (LIKE source [INCLUDING|EXCLUDING ...])` and `CREATE TABLE ... OF type`
+//! (amendment pgarbor-catalog-10-like-and-typed-tables). PG references: `parse_utilcmd.c`
+//! (`transformTableLikeClause`, `expandTableLikeClause`, `generateClonedIndexStmt`, `transformOfType`),
+//! `tablecmds.c` (`check_of_type`).
 //!
-//! The parser leaves each clause as a marker column entry ([`LIKE_MARKER`]); it is expanded here, in
-//! place, into the source's columns and constraints. What can only be attached to an existing table
-//! (indexes that back no constraint, comments) travels in [`LikeExtras`].
-
-use std::borrow::Cow;
-
+//! PG copies names, types and NOT NULL constraints while it transforms the statement, and everything that
+//! refers to columns (generation expressions, CHECKs, indexes) once the table exists. The binder does the
+//! same in two steps: [`like_columns`] while the column list is built, [`like_objects`] once the final
+//! column positions are known. Expressions are the catalog's stored text; only their column dependencies are
+//! moved to the new table.
+use pgarbor_catalog::ddl::inherit::remap_expr;
 use pgarbor_catalog::ddl::spec::{
-    ColumnSpec, ConstraintSpec, ConstraintSpecKind, GeneratedSpec, IdentitySpec, IndexKeySpec, IndexSpec,
-    LikeCommentTarget, LikeExtras, LikeIndex, SeqBound, SequenceOptions, SELF_REL,
+    ColumnSpec, ConstraintSpec, ConstraintSpecKind, GeneratedSpec, IdentitySpec, IndexKeySpec, IndexSpec, LikeComment,
+    LikeObjectSource, LikeObject, SeqBound, SequenceOptions, SELF_REL,
 };
-use pgarbor_catalog::model::common::{ObjClass, ObjectAddress, StoredExpr};
-use pgarbor_catalog::model::constraint::ConstraintKind;
-use pgarbor_catalog::model::relation::Relation;
+use pgarbor_catalog::model::common::{DescriptionKey, ObjClass};
+use pgarbor_catalog::model::{acl_mode, Constraint, ConstraintKind, Index, RelKind, Relation};
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_catalog::CatalogTxn;
-use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ColumnDef, ColumnOption, CreateTable, DataType, Ident};
+use pgarbor_catalog::{errors, ObjectAddress, StoredExpr};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::TypeId;
+use sqlparser::ast::{DataType, ObjectName};
 
-use super::Binder;
+use super::context::Binder;
+use super::types;
 use crate::diag;
-use crate::parser::LIKE_MARKER;
+use crate::table_layout::{LikeClause, LikeOptions};
 
-// Bits of the marker's option mask, in PG's option order.
-const COMMENTS: u16 = 1;
-const COMPRESSION: u16 = 1 << 1;
-const CONSTRAINTS: u16 = 1 << 2;
-const DEFAULTS: u16 = 1 << 3;
-const GENERATED: u16 = 1 << 4;
-const IDENTITY: u16 = 1 << 5;
-const INDEXES: u16 = 1 << 6;
-// STATISTICS (1 << 7) copies extended statistics objects, of which there are none: CREATE STATISTICS
-// is not supported.
-const STORAGE: u16 = 1 << 8;
-
-/// A CREATE TABLE with its LIKE clauses expanded.
-pub(super) struct Expanded<'c> {
-    /// The statement with one option-less column entry per copied column, so that entries stay
-    /// aligned with `columns`.
-    pub stmt: Cow<'c, CreateTable>,
-    pub columns: Vec<ColumnSpec>,
-    pub constraints: Vec<ConstraintSpec>,
-    pub extras: LikeExtras,
+/// A resolved LIKE clause.
+pub(super) struct LikeSource<'r> {
+    pub rel: &'r Relation,
+    pub options: LikeOptions,
 }
 
-/// The option mask of a marker entry.
-fn marker_mask(def: &ColumnDef) -> Option<u16> {
-    def.name.value.strip_prefix(LIKE_MARKER)?.parse().ok()
-}
-
-/// Binds the column list, expanding LIKE entries; `bind_local` binds an ordinary entry.
-pub(super) fn expand<'c>(
-    b: &mut Binder,
-    ct: &'c CreateTable,
-    skip: bool,
-    mut bind_local: impl FnMut(&mut Binder, &ColumnDef) -> Result<ColumnSpec>,
-) -> Result<Expanded<'c>> {
-    let mut out = Expanded { stmt: Cow::Borrowed(ct), columns: Vec::new(), constraints: Vec::new(), extras: LikeExtras::default() };
-    let has_like = ct.columns.iter().any(|d| marker_mask(d).is_some());
-    // `IF NOT EXISTS` on an existing relation: PG looks no further.
-    if has_like && skip {
-        let stmt = out.stmt.to_mut();
-        stmt.columns.clear();
-        stmt.constraints.clear();
-        return Ok(out);
-    }
-    let mut defs = Vec::new();
-    for def in &ct.columns {
-        let first = out.columns.len();
-        match marker_mask(def) {
-            Some(mask) => {
-                copy_source(b, def, mask, &mut out)?;
-                defs.extend(out.columns[first..].iter().map(|c| ColumnDef {
-                    name: Ident::with_quote('"', c.name.clone()),
-                    data_type: DataType::Int(None),
-                    options: Vec::new(),
-                }));
-            }
-            None => {
-                let column = bind_local(b, def)?;
-                out.columns.push(column);
-                defs.push(def.clone());
-            }
-        }
-        for i in first..out.columns.len() {
-            let name = &out.columns[i].name;
-            if out.columns[..i].iter().any(|c| &c.name == name) {
-                return Err(PgError::new(SqlState::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
-            }
-        }
-    }
-    if has_like {
-        out.stmt.to_mut().columns = defs;
-    }
-    Ok(out)
-}
-
-fn invalid_source(name: &str, plural: &str) -> PgError {
-    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("relation \"{name}\" is invalid in LIKE clause"))
-        .with_detail(format!("This operation is not supported for {plural}."))
-}
-
-/// `expr` of the source relation, moved onto the new table: column dependencies follow `map`
-/// (source attnum to new attnum).
-fn moved(expr: &StoredExpr, source: &Relation, map: &[(i16, i16)]) -> StoredExpr {
-    let mut e = expr.clone();
-    for d in e.depends_on.iter_mut().filter(|d| d.class == ObjClass::Relation && d.oid == source.oid) {
-        d.oid = SELF_REL;
-        if let Some((_, new)) = map.iter().find(|(old, _)| i32::from(*old) == d.sub_id) {
-            d.sub_id = i32::from(*new);
-        }
-    }
-    e.bound = None;
-    e
-}
-
-fn copy_source(b: &mut Binder, def: &ColumnDef, mask: u16, out: &mut Expanded) -> Result<()> {
-    let Some(name) = def.options.iter().find_map(|o| match &o.option {
-        ColumnOption::ForeignKey(fk) => Some(&fk.foreign_table),
-        _ => None,
-    }) else {
-        return Err(PgError::internal("LIKE marker without a source relation"));
-    };
+/// Opens the source relation of a LIKE clause (42P01, 42809, 42501, all at its name).
+pub(super) fn open_source<'r>(b: &mut Binder<'r>, like: &LikeClause) -> Result<LikeSource<'r>> {
+    let qn = b.qual(&like.source)?;
+    let at = |e: PgError| diag::with_position(e, Some(like.pos));
     let env = b.env;
-    let qn = b.qual(name)?;
-    // PG opens the source whatever its kind, then rejects the kinds without columns to copy.
-    let at = |e: PgError| super::ddl_partition::at(e, qn.pos);
-    let rel = match env.resolve_class(qn.schema.as_deref(), &qn.name).map_err(at)? {
-        ClassRef::Relation(oid) => {
-            env.snapshot().relation(oid).ok_or_else(|| PgError::internal("LIKE source relation is missing"))?
-        }
-        ClassRef::Sequence(_) => return Err(at(invalid_source(&qn.name, "sequences"))),
-        ClassRef::Index(_) | ClassRef::SystemIndex(_) => return Err(at(invalid_source(&qn.name, "indexes"))),
+    let invalid = |plural: &str| {
+        at(errors::operation_not_supported_for(&format!("relation \"{}\" is invalid in LIKE clause", qn.name), plural))
     };
-    let snap = env.snapshot();
-    let comment = |addr: ObjectAddress| -> Option<String> {
-        if mask & COMMENTS == 0 {
-            return None;
-        }
-        snap.description(&CatalogTxn::description_key_for(&addr)?).map(str::to_owned)
+    let oid = match env.resolve_class(qn.schema.as_deref(), &qn.name).map_err(at)? {
+        ClassRef::Relation(oid) => oid,
+        ClassRef::Index(_) | ClassRef::SystemIndex(_) => return Err(invalid("indexes")),
+        ClassRef::Sequence(_) => return Err(invalid("sequences")),
     };
-    out.extras.sources.push(rel.oid);
-    let mut constraints = snap.constraints_of(rel.oid);
-    constraints.sort_by_key(|c| c.oid);
+    let rel = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+    if rel.kind != RelKind::CompositeType {
+        env.check_relation_privilege(rel, acl_mode::SELECT)?;
+    }
+    Ok(LikeSource { rel, options: like.options })
+}
 
-    let visible: Vec<_> = rel.columns.iter().filter(|c| !c.dropped).collect();
-    // (source attnum, new attnum); the column limit is checked by the caller.
-    let map: Vec<(i16, i16)> =
-        visible.iter().enumerate().map(|(i, c)| (c.attnum, (out.columns.len() + i + 1) as i16)).collect();
-    let column_name = |attnum: i16| -> Result<String> {
-        rel.column(attnum).map(|c| c.name.clone()).ok_or_else(|| PgError::internal("LIKE source column is missing"))
-    };
-    let column_names = |attnums: &[i16]| attnums.iter().map(|a| column_name(*a)).collect::<Result<Vec<_>>>();
+/// 0A000 when an expression copied from `rel` uses its whole row (PG `map_variable_attnos`).
+fn reject_whole_row(e: &StoredExpr, rel: &Relation, what: impl FnOnce() -> String) -> Result<()> {
+    if e.depends_on.iter().any(|d| d.class == ObjClass::Relation && d.oid == rel.oid && d.sub_id == 0) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
+            .with_detail(what()));
+    }
+    Ok(())
+}
 
-    for c in visible {
-        let mut column = ColumnSpec::new(c.name.clone(), c.type_id);
-        column.ndims = c.ndims;
-        column.collation = (c.collation != 0).then_some(c.collation);
-        if c.not_null {
-            let constraint = constraints.iter().find(|k| k.kind == ConstraintKind::NotNull && k.columns == [c.attnum]);
-            if constraint.is_some_and(|k| k.no_inherit) {
-                return Err(diag::unsupported_construct("LIKE of a NOT NULL NO INHERIT column", qn.pos));
-            }
-            column.not_null = Some(constraint.map(|k| k.name.clone()));
-            if let Some(text) = constraint.and_then(|k| comment(ObjectAddress::constraint(k.oid))) {
-                if let Some(k) = constraint {
-                    out.extras.comments.push((LikeCommentTarget::Constraint(k.name.clone()), text));
-                }
-            }
+/// Moves the column dependencies of `e` from `rel` to the table being created, whose columns are `scope`.
+fn move_expr(e: &StoredExpr, rel: &Relation, scope: &[(String, TypeId)]) -> StoredExpr {
+    remap_expr(e, rel.oid, SELF_REL, &|attnum| {
+        let name = &rel.column(attnum)?.name;
+        scope.iter().position(|(n, _)| n == name).and_then(|i| i16::try_from(i + 1).ok())
+    })
+}
+
+fn comment_of(b: &Binder, addr: ObjectAddress) -> Option<String> {
+    let key = DescriptionKey { objoid: addr.oid, classoid: addr.class.classid(), objsubid: addr.sub_id };
+    b.env.snapshot().description(&key).map(str::to_string)
+}
+
+/// The columns of a LIKE source with their NOT NULL constraints, identity, storage and comments. Defaults
+/// and generation expressions are added by [`like_defaults`].
+pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<LikeComment>) -> Result<Vec<ColumnSpec>> {
+    let snap = b.env.snapshot();
+    let o = src.options;
+    let mut out = Vec::new();
+    for c in src.rel.visible_columns() {
+        let mut spec = ColumnSpec::new(c.name.clone(), c.type_id);
+        spec.collation = (c.collation != 0).then_some(c.collation);
+        spec.ndims = c.ndims;
+        if o.storage {
+            spec.storage = c.storage;
         }
-        if let Some(default) = &c.default {
-            match c.generated {
-                Some(kind) if mask & GENERATED != 0 => {
-                    column.generated = Some(GeneratedSpec { kind, expr: moved(&default.expr, rel, &map) });
-                }
-                None if mask & DEFAULTS != 0 => column.default = Some(moved(&default.expr, rel, &map)),
-                _ => {}
-            }
+        if o.compression {
+            spec.compression = c.compression;
         }
-        if let Some(identity) = c.identity.as_ref().filter(|_| mask & IDENTITY != 0) {
-            let seq = snap.sequence(identity.sequence).ok_or_else(|| PgError::internal("identity sequence is missing"))?;
-            column.identity = Some(IdentitySpec {
-                kind: identity.kind,
-                options: SequenceOptions {
+        if o.identity {
+            if let Some(id) = &c.identity {
+                let seq = snap.sequence(id.sequence).ok_or_else(|| errors::cache_lookup_failed("sequence", id.sequence))?;
+                let options = SequenceOptions {
+                    type_oid: None,
                     increment: Some(seq.increment),
                     minvalue: Some(SeqBound::Value(seq.min)),
                     maxvalue: Some(SeqBound::Value(seq.max)),
                     start: Some(seq.start),
+                    restart: None,
                     cache: Some(seq.cache),
                     cycle: Some(seq.cycle),
-                    ..Default::default()
-                },
-                sequence_name: None,
-            });
-        }
-        if mask & STORAGE != 0 {
-            column.storage = c.storage;
-        }
-        if mask & COMPRESSION != 0 {
-            column.compression = c.compression;
-        }
-        if let Some(text) = comment(ObjectAddress::column(rel.oid, c.attnum)) {
-            out.extras.comments.push((LikeCommentTarget::Column(c.name.clone()), text));
-        }
-        out.columns.push(column);
-    }
-
-    if mask & CONSTRAINTS != 0 {
-        for k in constraints.iter().filter(|k| k.kind == ConstraintKind::Check) {
-            let Some(expr) = &k.check else { continue };
-            let mut spec = ConstraintSpec::new(ConstraintSpecKind::Check {
-                expr: moved(expr, rel, &map),
-                columns: column_names(&k.columns)?,
-                no_inherit: k.no_inherit,
-            });
-            spec.name = Some(k.name.clone());
-            spec.enforced = k.enforced;
-            spec.not_valid = !k.enforced;
-            out.constraints.push(spec);
-            if let Some(text) = comment(ObjectAddress::constraint(k.oid)) {
-                out.extras.comments.push((LikeCommentTarget::Constraint(k.name.clone()), text));
+                };
+                spec.identity = Some(IdentitySpec { kind: id.kind, options, sequence_name: None });
             }
         }
-    }
-
-    if mask & INDEXES != 0 {
-        let mut indexes = snap.indexes_of(rel.oid);
-        indexes.sort_by_key(|i| i.oid);
-        for index in indexes {
-            if index.exclusion {
-                return Err(diag::unsupported_construct("LIKE INCLUDING INDEXES of an exclusion constraint", qn.pos));
+        if o.comments {
+            if let Some(text) = comment_of(b, ObjectAddress::column(src.rel.oid, c.attnum)) {
+                comments.push(LikeComment::Column { name: c.name.clone(), text });
             }
-            let n_keys = usize::from(index.n_key_columns).min(index.keys.len());
-            let (keys, included) = index.keys.split_at(n_keys);
-            let include = included
-                .iter()
-                .map(|k| column_name(k.column.unwrap_or(0)))
-                .collect::<Result<Vec<_>>>()?;
-            let comment = comment(ObjectAddress::relation(index.oid));
-            if let Some(k) = index.constraint.and_then(|oid| constraints.iter().find(|k| k.oid == oid)) {
-                let columns = column_names(&k.columns)?;
-                let primary = k.kind == ConstraintKind::PrimaryKey;
-                let mut spec = ConstraintSpec::new(if primary {
-                    ConstraintSpecKind::PrimaryKey { columns: columns.clone(), include }
-                } else {
-                    ConstraintSpecKind::Unique { columns: columns.clone(), include, nulls_not_distinct: index.nulls_not_distinct }
-                });
-                spec.deferrable = k.deferrable;
-                spec.initially_deferred = k.initially_deferred;
-                spec.index_options = index.options.clone();
-                out.constraints.push(spec);
-                if let Some(text) = comment {
-                    out.extras.comments.push((LikeCommentTarget::KeyIndex { primary, columns }, text));
+        }
+        out.push(spec);
+    }
+    for con in snap.constraints_of(src.rel.oid) {
+        if con.kind != ConstraintKind::NotNull {
+            continue;
+        }
+        if con.no_inherit {
+            return Err(PgError::unimplemented("SQL-30", "LIKE of a table with a NOT NULL NO INHERIT constraint"));
+        }
+        let column = con.columns.first().and_then(|a| src.rel.column(*a)).map(|c| c.name.as_str());
+        if let Some(spec) = out.iter_mut().find(|s| Some(s.name.as_str()) == column) {
+            spec.not_null = Some(Some(con.name.clone()));
+            if o.comments {
+                if let Some(text) = comment_of(b, ObjectAddress::constraint(con.oid)) {
+                    comments.push(LikeComment::Constraint { name: con.name.clone(), text });
                 }
-                continue;
             }
-            let keys = keys
-                .iter()
-                .map(|k| {
-                    Ok(IndexKeySpec {
-                        column: k.column.map(column_name).transpose()?,
-                        expr: k.expr.as_ref().map(|e| moved(e, rel, &map)),
-                        // `lower(x)` names its index attribute `lower`, other expressions `expr[n]`.
-                        expr_func_name: (k.expr.is_some() && !k.name.starts_with("expr")).then(|| k.name.clone()),
-                        expr_type: k.expr.is_some().then_some(k.type_id),
-                        opclass: (k.opclass != 0).then_some(k.opclass),
-                        collation: (k.collation != 0).then_some(k.collation),
-                        descending: k.descending,
-                        nulls_first: Some(k.nulls_first),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            out.extras.indexes.push(LikeIndex {
-                spec: IndexSpec {
-                    table: SELF_REL,
-                    name: None,
-                    unique: index.unique,
-                    nulls_not_distinct: index.nulls_not_distinct,
-                    method: index.method,
-                    keys,
-                    include,
-                    predicate: index.predicate.as_ref().map(|e| moved(e, rel, &map)),
-                    options: index.options.clone(),
-                    if_not_exists: false,
-                    concurrently: false,
-                },
-                comment,
-            });
         }
+    }
+    Ok(out)
+}
+
+/// `INCLUDING DEFAULTS` / `INCLUDING GENERATED`: the default or generation expression of column `name`.
+pub(super) fn like_defaults(src: &LikeSource, scope: &[(String, TypeId)], column: &mut ColumnSpec) -> Result<()> {
+    let Some(c) = src.rel.column_by_name(&column.name) else { return Ok(()) };
+    let Some(d) = &c.default else { return Ok(()) };
+    match c.generated {
+        Some(kind) if src.options.generated => {
+            reject_whole_row(&d.expr, src.rel, || {
+                format!(
+                    "Generation expression for column \"{}\" contains a whole-row reference to table \"{}\".",
+                    c.name, src.rel.name
+                )
+            })?;
+            column.generated = Some(GeneratedSpec { kind, expr: move_expr(&d.expr, src.rel, scope) });
+        }
+        None if src.options.defaults => column.default = Some(move_expr(&d.expr, src.rel, scope)),
+        _ => {}
     }
     Ok(())
+}
+
+/// The CHECK constraints and indexes a LIKE clause copies, in PG's order.
+pub(super) fn like_objects(b: &Binder, src: &LikeSource, scope: &[(String, TypeId)]) -> Result<Vec<LikeObject>> {
+    let snap = b.env.snapshot();
+    let rel = src.rel;
+    let mut out = Vec::new();
+    if src.options.constraints {
+        let mut checks: Vec<&Constraint> =
+            snap.constraints_of(rel.oid).into_iter().filter(|c| c.kind == ConstraintKind::Check).collect();
+        checks.sort_by(|a, b| a.name.cmp(&b.name));
+        for c in checks {
+            let expr = c.check.as_ref().ok_or_else(|| PgError::internal("check constraint without an expression"))?;
+            reject_whole_row(expr, rel, || {
+                format!("Constraint \"{}\" contains a whole-row reference to table \"{}\".", c.name, rel.name)
+            })?;
+            let mut spec = ConstraintSpec::new(ConstraintSpecKind::Check {
+                expr: move_expr(expr, rel, scope),
+                columns: column_names(rel, &c.columns),
+                no_inherit: c.no_inherit,
+            });
+            spec.name = Some(c.name.clone());
+            spec.enforced = c.enforced;
+            let comment =
+                if src.options.comments { comment_of(b, ObjectAddress::constraint(c.oid)) } else { None };
+            out.push(LikeObject { source: LikeObjectSource::Constraint(spec), comment });
+        }
+    }
+    if src.options.indexes {
+        let mut indexes = snap.indexes_of(rel.oid);
+        indexes.sort_by_key(|i| i.oid);
+        for ix in indexes {
+            let comment = if src.options.comments { comment_of(b, ObjectAddress::relation(ix.oid)) } else { None };
+            out.push(LikeObject { source: clone_index(b, rel, ix, scope)?, comment });
+        }
+    }
+    Ok(out)
+}
+
+fn column_names(rel: &Relation, attnums: &[i16]) -> Vec<String> {
+    attnums.iter().filter_map(|a| rel.column(*a)).map(|c| c.name.clone()).collect()
+}
+
+/// PG `generateClonedIndexStmt`: the new index takes its attribute names from the source index, and a name
+/// is chosen for it.
+fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)]) -> Result<LikeObjectSource> {
+    let n_key = usize::from(ix.n_key_columns).min(ix.keys.len());
+    let include: Vec<String> = column_names(rel, &ix.keys[n_key..].iter().filter_map(|k| k.column).collect::<Vec<_>>());
+    if let Some(con) = ix.constraint {
+        let con = b.env.snapshot().constraint(con).ok_or_else(|| errors::cache_lookup_failed("constraint", con))?;
+        let columns = column_names(rel, &ix.keys[..n_key].iter().filter_map(|k| k.column).collect::<Vec<_>>());
+        let kind = match con.kind {
+            ConstraintKind::PrimaryKey => ConstraintSpecKind::PrimaryKey { columns, include },
+            ConstraintKind::Unique => {
+                ConstraintSpecKind::Unique { columns, include, nulls_not_distinct: ix.nulls_not_distinct }
+            }
+            _ => return Err(PgError::unimplemented("SQL-30", "LIKE ... INCLUDING INDEXES with an exclusion constraint")),
+        };
+        let mut spec = ConstraintSpec::new(kind);
+        spec.deferrable = con.deferrable;
+        spec.initially_deferred = con.initially_deferred;
+        spec.index_options = ix.options.clone();
+        return Ok(LikeObjectSource::Constraint(spec));
+    }
+    let whole_row = || format!("Index \"{}\" contains a whole-row table reference.", ix.name);
+    let mut keys = Vec::with_capacity(n_key);
+    for k in &ix.keys[..n_key] {
+        let column = k.column.and_then(|a| rel.column(a)).map(|c| c.name.clone());
+        let expr = match &k.expr {
+            Some(e) => {
+                reject_whole_row(e, rel, whole_row)?;
+                Some(move_expr(e, rel, scope))
+            }
+            None => None,
+        };
+        keys.push(IndexKeySpec {
+            expr_func_name: column.is_none().then(|| k.name.clone()),
+            expr_type: column.is_none().then_some(k.type_id),
+            column,
+            expr,
+            opclass: Some(k.opclass),
+            collation: (k.collation != 0).then_some(k.collation),
+            descending: k.descending,
+            nulls_first: Some(k.nulls_first),
+        });
+    }
+    let predicate = match &ix.predicate {
+        Some(p) => {
+            reject_whole_row(p, rel, whole_row)?;
+            Some(move_expr(p, rel, scope))
+        }
+        None => None,
+    };
+    Ok(LikeObjectSource::Index(IndexSpec {
+        table: SELF_REL,
+        name: None,
+        unique: ix.unique,
+        nulls_not_distinct: ix.nulls_not_distinct,
+        method: ix.method,
+        keys,
+        include,
+        predicate,
+        options: ix.options.clone(),
+        if_not_exists: false,
+        concurrently: false,
+    }))
+}
+
+/// The stand-alone composite type of `OF type`: its OID and columns.
+pub(super) fn open_of_type(b: &mut Binder, name: &ObjectName, pos: u32) -> Result<(Oid, Vec<ColumnSpec>)> {
+    let ty = types::resolve_data_type(b, &DataType::Custom(name.clone(), Vec::new()), Some(pos))?.id;
+    let env = b.env;
+    let rel = env.snapshot().user_relations().find(|r| r.rowtype != 0 && r.rowtype == ty.oid);
+    let Some(rel) = rel else {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("type {} is not a composite type", b.type_name(ty)),
+        ));
+    };
+    if rel.kind != RelKind::CompositeType {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("type {} is the row type of another table", b.type_name(ty)),
+        )
+        .with_detail("A typed table must use a stand-alone composite type created with CREATE TYPE."));
+    }
+    let columns = rel
+        .visible_columns()
+        .map(|c| {
+            let mut spec = ColumnSpec::new(c.name.clone(), c.type_id);
+            spec.collation = (c.collation != 0).then_some(c.collation);
+            spec.ndims = c.ndims;
+            spec
+        })
+        .collect();
+    Ok((ty.oid, columns))
 }

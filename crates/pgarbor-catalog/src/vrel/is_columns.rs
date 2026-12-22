@@ -219,7 +219,7 @@ fn data_type_text(env: &CatalogEnv, oid: Oid, info: &registry::TypeInfo) -> Resu
     if info.elem != 0 && info.len == -1 {
         Ok("ARRAY".to_string())
     } else if info.namespace == oids::PG_CATALOG_NAMESPACE {
-        names::format_type(env, oid, -1)
+        Ok(names::display_name(env, oid))
     } else {
         Ok("USER-DEFINED".to_string())
     }

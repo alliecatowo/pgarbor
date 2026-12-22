@@ -33,6 +33,7 @@
 //! &snap.directory(), &branch)` (absent → `branch_id_not_found`; Deleted → `branch_deleted`);
 //! `root = rec.database_root(db)` (None → `error::database_not_in_branch`); `tree = snap.tree(root)`.
 //! The three values ALWAYS come from the same snapshot.
+use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::alloc::IdAllocator;
 use crate::locks::LockManager;
 use crate::options::{EngineOptions, SessionRequest};
@@ -70,6 +71,8 @@ pub struct BranchHead {
     pub snapshot: Snapshot,
     pub record: BranchRecord,
     pub tree: TreeSnapshot,
+    /// Tree of the shared rows ([`crate::shared_keys`]); None when `tree` itself holds them.
+    pub shared: Option<TreeSnapshot>,
 }
 
 // CONTRACT
@@ -224,6 +227,10 @@ impl Engine {
     pub fn next_txn_id(&self) -> TxnId {
         TxnId(self.next_txn.fetch_add(1, Ordering::SeqCst))
     }
+    /// The id `next_txn_id` would hand out next (PG `ReadNextFullTransactionId`); nothing is allocated.
+    pub fn peek_next_txn_id(&self) -> u64 {
+        self.next_txn.load(Ordering::SeqCst)
+    }
 
     /// Latest committed head of one database of a branch (module docs).
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
@@ -241,7 +248,11 @@ impl Engine {
             .database_root(database)
             .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
         let tree = snapshot.tree(root)?;
-        Ok(BranchHead { snapshot, record, tree })
+        let shared = match record.database_root(SHARED_DATABASE_OID) {
+            Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
+            _ => None,
+        };
+        Ok(BranchHead { snapshot, record, tree, shared })
     }
 
     /// Bind a new session: closed engine → FATAL 57P01 `terminating connection due to
@@ -269,6 +280,7 @@ impl Engine {
         let source_ref: &BranchRef = match source {
             CreateSource::Branch(b) => b,
             CreateSource::Snapshot { branch, .. } => branch,
+            CreateSource::ForkPoint(b) => b,
         };
         let flush = matches!(source, CreateSource::Branch(_)).then_some(source_ref);
         let flush: Vec<&BranchRef> = flush.into_iter().collect();

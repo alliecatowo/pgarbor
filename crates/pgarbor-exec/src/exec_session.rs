@@ -24,7 +24,7 @@ use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::sequence::SequenceState;
 use pgarbor_types::catalog_data::BuiltinProc;
-use pgarbor_types::context::SessionContext;
+use pgarbor_types::context::{RegKind, SessionContext};
 use pgarbor_types::func::SetIter;
 use pgarbor_types::Datum;
 
@@ -77,6 +77,12 @@ impl SessionContext for ExecSessionContext<'_, '_> {
     fn notice(&self, notice: PgError) {
         self.se.notice(notice);
     }
+    fn default_ts_config(&self) -> Result<Oid> {
+        let name = self.se.guc.get("default_text_search_config").unwrap_or_else(|| "pg_catalog.english".into());
+        self.se.env.reg_lookup_impl(RegKind::Config, &name)?.ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("text search configuration \"{name}\" does not exist"))
+        })
+    }
     fn call_external(&self, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
         if pgarbor_catalog::sysfuncs::handles(proc) {
             let info = ExecSessionInfo::new(self.se, self.txn);
@@ -123,6 +129,7 @@ fn seq_state_row(st: SequenceState, start_value: i64) -> SequenceStateRow {
         start_value,
         log_cnt: st.log_cnt,
         is_called: st.is_called,
+        stored_value: st.last_value,
     }
 }
 

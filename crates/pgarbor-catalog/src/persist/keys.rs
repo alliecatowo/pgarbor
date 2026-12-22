@@ -107,6 +107,11 @@ pub fn version_key() -> Vec<u8> {
 }
 
 /// Key of the bootstrap marker.
+/// Version of the shared catalogs (roles, memberships, databases).
+pub fn shared_version_key() -> Vec<u8> {
+    pgarbor_common::shared_keys::shared_version_key()
+}
+
 pub fn bootstrap_key() -> Vec<u8> {
     meta_key("bootstrap")
 }

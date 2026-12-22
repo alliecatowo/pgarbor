@@ -13,8 +13,8 @@
 //! | `current_setting(name)` / `(name, missing_ok)` | `guc.get`; unknown -> 42704 `unrecognized configuration parameter "x"` unless `missing_ok` (then NULL). |
 //! | `pg_advisory_lock[_shared]`, `pg_advisory_xact_lock[_shared]`, `pg_try_advisory_*`, `pg_advisory_unlock[_shared]`, `pg_advisory_unlock_all` | `ExecTxn::advisory_*`: `(bigint)` -> `AdvisoryKey::Single`, `(int4, int4)` -> `AdvisoryKey::Pair`; `lock` forms and `unlock_all` return void (`void_result()`, a non-NULL empty text, rendered as `""`), `try` forms boolean, unlock forms boolean plus the WARNING from `UnlockResult::warning` pushed to `cx.se.notice`. Scope: session for `pg_advisory_lock*`/`pg_try_advisory_lock*`, transaction for `*_xact_*`. |
 //! | `pg_sleep(float8)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)` | sleep in slices of <= 10 ms calling `ex.check_interrupts()` between slices (cancel/statement_timeout must interrupt); returns void (`Null`). |
-//! | `txid_current()`, `pg_current_xact_id()` | `Int8(txn_id)` (xid8 maps to `Datum::Int8`); the `_if_assigned` forms return NULL until the transaction has written (use `ExecTxn::txn_id` and a "has written" hint: always return the id once any write happened, else NULL; v1 may return the id). |
-//! | `txid_status(bigint)`, `pg_xact_status(xid8)` | `committed` for ids below the current one, `in progress` for the current id, NULL otherwise (v1 approximation). |
+//! | `txid_current()`, `pg_current_xact_id()` | `Int8(txn_id)`, assigning the id (`ExecTxn::request_xid`); the `_if_assigned` forms return NULL until a write or an earlier `txid_current()` assigned one (`ExecTxn::xid_assigned`). |
+//! | `txid_status(bigint)`, `pg_xact_status(xid8)` | 0 -> NULL; ids >= `ExecTxn::next_txn_id` -> 22023 `transaction ID N is in the future` (N unsigned); `committed` below the current id, `in progress` for it, NULL otherwise (v1 approximation). |
 //! | `pg_last_committed_xact()` | 0A000 (`track_commit_timestamp` is off in PG by default: `could not get commit timestamp data`, 55000, HINT `Make sure the configuration parameter "track_commit_timestamp" is set.`). |
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
@@ -393,23 +393,39 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             sleep_for(ex, duration)?;
             Ok(void_result())
         }
-        // v1: the transaction id is returned even before the first write (module docs allow this).
-        "txid_current" | "txid_current_if_assigned" | "pg_current_xact_id" | "pg_current_xact_id_if_assigned" => {
-            let id = ex.txn().txn_id();
-            Ok(Datum::Int8(id as i64))
+        // `txid_current()` assigns the id (PG GetTopTransactionId); the `_if_assigned` forms never assign one.
+        "txid_current" | "pg_current_xact_id" => {
+            ex.txn().request_xid();
+            Ok(Datum::Int8(ex.txn().txn_id() as i64))
+        }
+        "txid_current_if_assigned" | "pg_current_xact_id_if_assigned" => {
+            if ex.txn().xid_assigned() {
+                Ok(Datum::Int8(ex.txn().txn_id() as i64))
+            } else {
+                Ok(Datum::Null)
+            }
         }
         "txid_status" | "pg_xact_status" => {
-            let id = int_arg(args, 0)?;
+            // The argument is an xid8 (PG reads the int8 as unsigned): 0 is invalid -> NULL.
+            let id = int_arg(args, 0)? as u64;
+            if id == 0 {
+                return Ok(Datum::Null);
+            }
+            if id >= ex.txn().next_txn_id() {
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("transaction ID {id} is in the future"),
+                ));
+            }
             let current = ex.txn().txn_id();
-            let status = match u64::try_from(id) {
-                Ok(v) if v < current => Some("committed"),
-                Ok(v) if v == current => Some("in progress"),
-                _ => None,
+            let status = if id < current {
+                "committed"
+            } else if id == current {
+                "in progress"
+            } else {
+                return Ok(Datum::Null);
             };
-            Ok(match status {
-                Some(s) => Datum::text(s),
-                None => Datum::Null,
-            })
+            Ok(Datum::text(status))
         }
         "pg_last_committed_xact" => Err(PgError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -675,17 +691,25 @@ mod tests {
         let (kv, env) = testing::bootstrapped().unwrap();
         txn.kv = kv;
         let out = run_ex(&mut txn, env, |ex| {
+            let unassigned = call_named(ex, "txid_current_if_assigned", &[])?;
             let cur = call_named(ex, "txid_current", &[])?;
+            let assigned = call_named(ex, "txid_current_if_assigned", &[])?;
             let committed = call_named(ex, "txid_status", &[Datum::Int8(2)])?;
             let running = call_named(ex, "pg_xact_status", &[Datum::Int8(3)])?;
-            let future = call_named(ex, "txid_status", &[Datum::Int8(4)])?;
-            Ok((cur, committed, running, future))
+            let zero = call_named(ex, "txid_status", &[Datum::Int8(0)])?;
+            let future = call_named(ex, "txid_status", &[Datum::Int8(4)]);
+            Ok((unassigned, cur, assigned, committed, running, zero, future))
         })
         .unwrap();
-        assert_eq!(out.0.as_i64(), Some(3));
-        assert_eq!(out.1.as_str(), Some("committed"));
-        assert_eq!(out.2.as_str(), Some("in progress"));
-        assert!(out.3.is_null());
+        assert!(out.0.is_null());
+        assert_eq!(out.1.as_i64(), Some(3));
+        assert_eq!(out.2.as_i64(), Some(3));
+        assert_eq!(out.3.as_str(), Some("committed"));
+        assert_eq!(out.4.as_str(), Some("in progress"));
+        assert!(out.5.is_null());
+        let err = out.6.expect_err("id at the next allocation is in the future");
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(err.message, "transaction ID 4 is in the future");
     }
 
     #[test]
