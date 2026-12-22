@@ -104,6 +104,7 @@ mod sql_where_current_of;
 mod sql_typed_tables;
 mod sql_user_casts;
 mod column_size_compressed;
+mod long_index_keys;
 mod long_value_file_format;
 mod rule_action_rows;
 mod ruledef_pretty;

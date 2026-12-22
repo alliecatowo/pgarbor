@@ -69,8 +69,8 @@ fn decode(value: &[u8]) -> Result<Entry> {
 }
 
 fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
-    index_key::check_row_size(ex, idx, keys, row)?;
     let value = [&entry_value(rowid)[..], &tuple::encode_row(keys)?].concat();
+    index_key::check_entry_size(ex, idx, rowid, keys, row, value.len())?;
     let key = entry_key(idx, rowid);
     if fresh {
         ex.txn().put_fresh(&key, &value)

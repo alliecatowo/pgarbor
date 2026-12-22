@@ -25,7 +25,8 @@
 //! subtree at split time (no suffix truncation in format v1).
 //!
 //! # Size rules (CONTRACT)
-//! - `max_key_len(ps) = ps/4 - 64` (8192 → 1984). Longer keys → `error::key_too_large` (54000).
+//! - `max_key_len(ps) = ps/4 - 64` (8192 → 1984). A longer key is stored under a stand-in of one byte
+//!   more (`btree::long_key`); no key in a node is longer than that.
 //! - values with `len > max_inline_value(ps) = ps/4` (8192 → 2048) are stored in overflow chains.
 //! - Hence every leaf cell (incl. its slot) is <= ps/2 - 55, so any two cells fit one leaf, and
 //!   every internal cell is <= ps/4 - 52, so >= 3 separators fit one internal node.

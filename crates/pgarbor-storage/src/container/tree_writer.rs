@@ -11,7 +11,7 @@
 //! w.set_directory_root(new_dir);
 //! w.commit()?;
 //! ```
-use crate::btree::read::RangeIter;
+use crate::btree::long_key::KeyIter;
 use crate::container::write::WriteTxn;
 use pgarbor_common::{KvIter, KvRead, KvWrite, PageId, Result};
 use std::ops::Bound;
@@ -38,7 +38,7 @@ impl KvRead for TreeWriter<'_, '_> {
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let src: &WriteTxn<'_> = self.txn;
-        Ok(Box::new(RangeIter::new(src, self.root, lower, upper)?))
+        Ok(Box::new(KeyIter::new(src, self.root, lower, upper)?))
     }
 }
 
