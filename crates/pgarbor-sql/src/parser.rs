@@ -893,8 +893,13 @@ fn gs_split_commas(s: &[TokenWithSpan], from: usize, to: usize) -> Vec<(usize, u
     ranges
 }
 
-/// Expand the elements of the `GROUPING SETS (...)` body `s[from..to]` into `out`: a nested
-/// `GROUPING SETS (..)` contributes its own elements, `CUBE`/`ROLLUP` their explicit sets (gram.y
+/// Function names that stand for a `ROLLUP (..)` / `CUBE (..)` element of `GROUPING SETS`; each argument
+/// is one unit, in parentheses (read back by `binder::group`).
+pub(crate) const ROLLUP_MARKER: &str = "\0pgarbor rollup";
+pub(crate) const CUBE_MARKER: &str = "\0pgarbor cube";
+
+/// Rewrite the elements of the `GROUPING SETS (...)` body `s[from..to]` into `out`: a nested
+/// `GROUPING SETS (..)` contributes its own elements, `CUBE`/`ROLLUP` become marker calls (gram.y
 /// `group_by_item`). Returns false when the body is not of that shape (the caller keeps the tokens).
 fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<TokenWithSpan>>, changed: &mut bool) -> bool {
     let mk = |t: Token| TokenWithSpan::new(t, Span::empty());
@@ -934,31 +939,19 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
                 let wrapped = matches!(s[ua].token, Token::LParen) && gs_matching_paren(s, ua) == Some(ub - 1);
                 units.push(if wrapped { s[ua + 1..ub - 1].to_vec() } else { s[ua..ub].to_vec() });
             }
-            let n = units.len();
-            if n > 12 {
-                return false;
-            }
-            let picks: Vec<Vec<usize>> = if is_cube {
-                (0..(1usize << n)).map(|m| (0..n).filter(|j| (m >> j) & 1 == 1).collect()).collect()
-            } else {
-                (0..=n).rev().map(|k| (0..k).collect()).collect()
-            };
-            for pick in picks {
-                let mut e = vec![mk(Token::LParen)];
-                let mut first = true;
-                for j in pick {
-                    if units[j].is_empty() {
-                        continue;
-                    }
-                    if !first {
-                        e.push(mk(Token::Comma));
-                    }
-                    first = false;
-                    e.extend(units[j].iter().cloned());
+            let span = s[a].span;
+            let name = if is_cube { CUBE_MARKER } else { ROLLUP_MARKER };
+            let mut e = vec![marker_word(name, span), mk(Token::LParen)];
+            for (i, unit) in units.into_iter().enumerate() {
+                if i > 0 {
+                    e.push(mk(Token::Comma));
                 }
+                e.push(mk(Token::LParen));
+                e.extend(unit);
                 e.push(mk(Token::RParen));
-                out.push(e);
             }
+            e.push(mk(Token::RParen));
+            out.push(e);
             *changed = true;
         } else {
             out.push(s[a..b].to_vec());
@@ -1016,9 +1009,9 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// `GROUP BY GROUPING SETS (a, GROUPING SETS (b, CUBE (c)), ROLLUP (d, e))`: sqlparser 0.63 reads only
-/// plain expressions and tuples as grouping-set elements. A nested `GROUPING SETS`, `CUBE` or `ROLLUP`
-/// element is equivalent to its flattened sets (PG `flatten_grouping_sets`), so it is rewritten here into
-/// explicit tuples. Statements without such an element are returned unchanged.
+/// plain expressions and tuples as grouping-set elements. A nested `GROUPING SETS` merges into the outer
+/// list (PG `flatten_grouping_sets`); `CUBE` and `ROLLUP` elements become marker calls. Statements
+/// without such an element are returned unchanged.
 fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let has_gs = toks.windows(1).any(|w| bare_word(&w[0].token).as_deref() == Some("SETS"));
     if !has_gs {
@@ -3219,7 +3212,7 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     ];
                     let operand_end = match prev {
                         Some(Token::Word(w)) => w.quote_style.is_some() || !STOP.contains(&w.value.to_ascii_uppercase().as_str()),
-                        Some(Token::RParen) | Some(Token::Number(..)) | Some(Token::SingleQuotedString(_)) => true,
+                        Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)) => true,
                         _ => false,
                     };
                     if operand_end {
@@ -7037,9 +7030,8 @@ fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 
 /// `ALTER TABLE t ALTER CONSTRAINT name { [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY .. }` (gram.y
 /// `AlterConstraintStmt`, `ConstraintAttributeSpec`). sqlparser lacks it, so the item becomes
-/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred and enforced
-/// (`y`, `n`, or `-` when not written) and one for a quoted name. `INHERIT` / `NO INHERIT` / `NOT VALID`
-/// stay 0A000.
+/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred, enforced and
+/// inherit (`y`, `n`, or `-` when not written) and one for a quoted name. `NOT VALID` is refused here.
 fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -7058,14 +7050,32 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         let conflict = |j: usize| {
             PgError::syntax("conflicting constraint properties", pos(j))
         };
-        // [deferrable, initially deferred, enforced]
-        let mut flags: [Option<bool>; 3] = [None; 3];
+        // [deferrable, initially deferred, enforced, inherit]
+        let mut flags: [Option<bool>; 4] = [None; 4];
         let mut j = k + 3;
         let mut last = k + 2;
-        while j < sig.len() {
+        // `INHERIT` is a form of its own; `NO INHERIT` is one of the attributes.
+        if word(j).as_deref() == Some("INHERIT") {
+            flags[3] = Some(true);
+            last = j;
+            j += 1;
+            if !matches!(sig.get(j).map(|&i| &toks[i].token), None | Some(Token::Comma | Token::SemiColon)) {
+                let written = sig.get(j).map(|&i| toks[i].token.to_string()).unwrap_or_default();
+                return Err(PgError::syntax(format!("syntax error at or near \"{written}\""), pos(j)));
+            }
+        }
+        while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
-            let at = j + usize::from(not);
+            let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if not && word(at).as_deref() == Some("VALID") {
+                let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
+                return Err(match pos(j) {
+                    Some(p) => err.with_position(p),
+                    None => err,
+                });
+            }
             let (slot, value, end) = match word(at).as_deref() {
+                Some("INHERIT") if word(j).as_deref() == Some("NO") => (3, false, at),
                 Some("DEFERRABLE") => (0, !not, at),
                 Some("ENFORCED") => (2, !not, at),
                 Some("INITIALLY") if !not => match word(at + 1).as_deref() {
@@ -7098,10 +7108,11 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
             None => '-',
         };
         let marked = format!(
-            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}:{}",
+            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}{}:{}",
             flag(flags[0]),
             flag(flags[1]),
             flag(flags[2]),
+            flag(flags[3]),
             flag(Some(name.quote_style.is_some())),
             name.value
         );
@@ -8698,7 +8709,8 @@ mod tests {
         let e = parse("SELECT U&\"x\\zz\"").err().expect("bad escape");
         assert_eq!(e.sqlstate.code(), "42601");
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne ENFORCED").is_ok());
-        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").err().expect("unsupported");
+        assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
     }
 

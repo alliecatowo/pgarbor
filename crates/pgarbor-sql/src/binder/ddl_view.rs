@@ -12,7 +12,7 @@
 //!   (PG 10+); column names = the optional column list (`CREATE VIEW v(a,b)`: more names than columns
 //!   42601 `CREATE VIEW specifies more column names than columns`; FEWER names than columns is accepted and
 //!   the remaining columns keep their query names - oracle) else the query's output names;
-//!   duplicate output names: 42701 `column "x" specified more than once`; a view must have >= 1 column.
+//!   duplicate output names: 42701 `column "x" specified more than once`.
 //! * `ViewSpec.columns` = `ColumnSpec::new(name, ty)` for each output (collation from the query output
 //!   type's default), `ViewSpec.query` = `StoredExpr { sql: deparse::query::deparse_viewdef(&bound),
 //!   depends_on: <relations, columns, functions, types referenced> }` in `pg_get_viewdef` format
@@ -191,7 +191,8 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         }
     }
 
-    {
+    // Replacing a view reports a repeated name against the old view's columns (the catalog does).
+    if !cv.or_replace {
         let mut seen: HashSet<&str> = HashSet::with_capacity(bq.output.len());
         for out in &bq.output {
             if !seen.insert(out.name.as_str()) {
@@ -203,9 +204,12 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     // Unknown-typed output columns resolve to text (PG 10+). The binder normally resolves them
     // already; this is the defensive equivalent for the stored column type.
     let mut columns: Vec<ColumnSpec> = Vec::with_capacity(bq.output.len());
-    for out in &bq.output {
+    let collations = super::order::output_collations(b, &bq);
+    for (out, collation) in bq.output.iter().zip(collations) {
         let ty = if out.ty.oid == oids::UNKNOWN { TypeId::TEXT } else { out.ty };
-        columns.push(ColumnSpec::new(out.name.clone(), ty));
+        let mut column = ColumnSpec::new(out.name.clone(), ty);
+        column.collation = (collation != 0 && collation != oids::INDETERMINATE_COLLATION).then_some(collation);
+        columns.push(column);
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();

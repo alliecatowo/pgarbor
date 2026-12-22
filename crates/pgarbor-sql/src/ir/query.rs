@@ -254,6 +254,11 @@ pub struct JoinItem {
     pub left: FromItem,
     pub right: FromItem,
     pub quals: Option<BoundExpr>,
+    /// The merged columns of `USING` / `NATURAL`, each with the value a reference to it reads.
+    /// The quals already hold the equalities; only the deparser needs these.
+    pub using: Vec<(String, BoundExpr)>,
+    /// `USING (...) AS alias`.
+    pub using_alias: Option<String>,
 }
 
 /// FROM-clause tree. PG `FromExpr`/`JoinExpr`/`RangeTblRef`.
@@ -316,6 +321,19 @@ pub struct GroupBy {
     /// CUBE expanded to explicit sets; each set lists indexes into `exprs`. `GROUP BY ()` is
     /// `Some(vec![vec![]])`.
     pub sets: Option<Vec<Vec<usize>>>,
+    /// With `sets`: the items as written, which the deparser prints. Empty otherwise.
+    pub written: Vec<GroupingNode>,
+}
+
+/// One item of a GROUP BY that has grouping sets. Members index into `GroupBy::exprs`.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupingNode {
+    /// One expression or a parenthesized list; `()` when empty.
+    Simple(Vec<usize>),
+    Rollup(Vec<Vec<usize>>),
+    Cube(Vec<Vec<usize>>),
+    Sets(Vec<GroupingNode>),
 }
 
 /// SELECT DISTINCT forms.
@@ -379,6 +397,10 @@ pub struct WindowDef {
     pub frame_is_default: bool,
     /// The frame was written with `BETWEEN`; `ROWS UNBOUNDED PRECEDING` is deparsed as it was written.
     pub between: bool,
+    /// The named window this one copies (`OVER (w ...)`, `v AS (w ...)`), for the deparser.
+    pub copies: Option<String>,
+    /// The ORDER BY is the copied window's.
+    pub copied_order: bool,
 }
 
 /// One ORDER BY key of a query. `target_idx` indexes the body's target list (SELECT) or output

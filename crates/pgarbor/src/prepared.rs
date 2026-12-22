@@ -355,7 +355,9 @@ impl Session {
         let env = env?;
         let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
-                let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind(r, &ctx));
+                let mut lost = Vec::new();
+                let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
+                self.pending_notices.append(&mut lost);
                 if bound.is_err() {
                     self.check_lock_table_block(r)?;
                 }

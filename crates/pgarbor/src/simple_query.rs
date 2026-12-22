@@ -292,6 +292,10 @@ impl Session {
             self.end_implicit_block();
         }
         let committed = self.finish_command();
+        // What the commit raised (deferred triggers) belongs to this statement's reply.
+        if committed.is_ok() {
+            output.notices.extend(self.take_client_notices());
+        }
         output.param_status.extend(self.guc.take_reported_changes());
         if let Err(error) = committed {
             let notices = std::mem::take(&mut output.notices);

@@ -283,6 +283,9 @@ pub struct Column {
     /// `attcompression` (b'p' pglz / b'l' lz4), None = '\0'.
     #[serde(default)]
     pub compression: Option<u8>,
+    /// What a dropped column keeps of its type: `attlen`, `attbyval`, `attalign`, `attstorage`.
+    #[serde(default)]
+    pub dropped_layout: Option<(i16, bool, u8, u8)>,
 }
 
 fn default_true() -> bool {
@@ -312,6 +315,7 @@ impl Column {
             stat_target: None,
             storage: None,
             compression: None,
+            dropped_layout: None,
         }
     }
     /// PG's name for a dropped column: `........pg.dropped.<attnum>........`.
@@ -453,6 +457,7 @@ impl Relation {
             partition_of: None,
             had_subclass: false,
             had_index: false,
+            had_trigger: false,
             inherits: Vec::new(),
             of_type: None,
             access_method: self.access_method,
@@ -542,6 +547,9 @@ pub struct Relation {
     pub had_subclass: bool,
     #[serde(default)]
     pub had_index: bool,
+    /// Likewise `relhastriggers`, after the last trigger or foreign key went.
+    #[serde(default)]
+    pub had_trigger: bool,
 }
 
 /// What a foreign table has beyond a table.

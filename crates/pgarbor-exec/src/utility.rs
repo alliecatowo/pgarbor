@@ -184,7 +184,8 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
     if !runs_plpgsql {
         return Err(PgError::unimplemented("EXE-39", format!("DO blocks in language {}", d.language)));
     }
-    let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
+    // PG `ProcessUtility`: a subtransaction is a transaction block, which makes the call atomic.
+    let nonatomic = std::mem::take(&mut cx.stmt.nonatomic) && cx.stmt.subxact_depth == 0;
     remember_boundary(cx, nonatomic);
     crate::plpgsql::run_inline(cx, &d.code, nonatomic)?;
     Ok(ExecResult::command("DO"))
@@ -198,7 +199,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     let f = crate::plfunc::lookup(cx, c.procedure)?;
     crate::perm::require_function_privilege(&cx.se, &f)?;
     // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
-    let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
+    let nonatomic = nonatomic && cx.stmt.subxact_depth == 0 && !f.security_definer && f.config.is_empty();
     remember_boundary(cx, nonatomic);
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());

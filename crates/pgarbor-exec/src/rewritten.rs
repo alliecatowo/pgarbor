@@ -56,7 +56,11 @@ pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecR
                     column.column_attnum = o.attnum;
                 }
             }
-            ExecResult::Rows { desc, rows: r.rows, tag: r.tag }
+            // The tag counts only a query of the statement's own command (PG `QueryRewrite`
+            // `canSetTag`): a RETURNING list answered by another command reports none.
+            let verb = |tag: &str| tag.split(' ').next().map(str::to_owned);
+            let tag = if verb(&r.tag) == verb(rewritten.default_tag) { r.tag } else { rewritten.default_tag.to_owned() };
+            ExecResult::Rows { desc, rows: r.rows, tag }
         }
         Some(r) => ExecResult::Command { tag: r.tag },
         None => ExecResult::command(rewritten.default_tag),

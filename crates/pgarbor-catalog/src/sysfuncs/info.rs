@@ -478,7 +478,7 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     }
     // A partition bound holds constants only.
     if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
-        return Ok(Datum::text(text));
+        return Ok(Datum::text(&deparse::case_layout(text)));
     }
     let style = PrintStyle::new(true);
     if rel == 0 {
@@ -486,13 +486,13 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
         let checks = snap.data().constraints.values().filter(|c| c.is_domain_constraint());
         let same = checks.filter_map(|c| Some((c, c.check.as_ref()?))).find(|(c, e)| env.list_stored(c.text_owner(), e) == text);
         if let Some((c, check)) = same {
-            return Ok(Datum::Text(env.print_stored(c.text_owner(), check, style)?.into_owned()));
+            return Ok(Datum::text(&deparse::case_layout(&env.print_stored(c.text_owner(), check, style)?)));
         }
     }
     // `indexprs`, `partexprs`, `stxexprs` and `proargdefaults` hold a list.
     let items = split_top_level_commas(text);
     let printed = items.iter().map(|item| env.restyle_text(rel, item.trim(), style)).collect::<Result<Vec<_>>>()?;
-    Ok(Datum::text(&printed.join(", ")))
+    Ok(Datum::text(&deparse::case_layout(&printed.join(", "))))
 }
 
 fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
@@ -922,10 +922,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             };
             Ok(Some(Ident {
                 schema: Some(schema),
-                name: Some(c.name.clone()),
+                // Constraint names are not unique in a schema, so PG reports no object name.
+                name: None,
                 identity: format!("{} on {}", qi(&c.name)?, qual(&owner_schema, &owner_name)?),
-                names: vec![owner_schema, owner_name, c.name.clone()],
-                args: Vec::new(),
+                // A domain constraint is addressed by the domain's type name and its own name.
+                names: match c.table {
+                    0 => vec![qual(&owner_schema, &owner_name)?],
+                    _ => vec![owner_schema, owner_name, c.name.clone()],
+                },
+                args: match c.table {
+                    0 => vec![c.name.clone()],
+                    _ => Vec::new(),
+                },
             }))
         }
         ObjClass::AttrDefault => {
@@ -982,7 +990,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let schema = nsname_or_temp(env, r.namespace);
             Ok(Some(Ident {
                 schema: None,
-                name: Some("_RETURN".to_string()),
+                name: None,
                 identity: format!("\"_RETURN\" on {}", qual(&schema, &r.name)?),
                 names: vec![schema, r.name.clone(), "_RETURN".to_string()],
                 args: Vec::new(),

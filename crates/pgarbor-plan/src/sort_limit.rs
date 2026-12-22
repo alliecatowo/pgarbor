@@ -68,6 +68,54 @@ pub(crate) fn sort_below_lock(input: LogicalPlan, sel: &BoundSelect, q: &BoundQu
     Ok(wrap_sort(input, sort_key_specs(&q.order_by, &targets)?))
 }
 
+/// The projection with set-returning functions that runs above `Unique`, and the keys of the sort
+/// and of the `Unique` rewritten to the rows below it.
+struct Postponed {
+    exprs: Vec<BoundExpr>,
+    out: Vec<crate::plan::OutCol>,
+    order_by: Vec<SortKey>,
+    distinct: DistinctSpec,
+}
+
+/// PG `make_sort_input_target`: with ORDER BY, set-returning functions that are no sort key are
+/// expanded after the sort, and so after DISTINCT ON has picked its rows. The projection below
+/// then holds the input columns and the keys only.
+fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
+    let DistinctSpec::On(on) = &sel.distinct else { return (projected, None) };
+    let LogicalNode::Project(p) = &projected.node else { return (projected, None) };
+    let is_plain_key = |&i: &usize| p.exprs.get(i).is_some_and(|e| !e.contains_srf());
+    if !p.has_srf
+        || q.order_by.is_empty()
+        || !q.order_by.iter().map(|k| &k.target_idx).chain(on).all(is_plain_key)
+    {
+        return (projected, None);
+    }
+    let mut lower = p.input.vars.clone();
+    let mut lower_out = vec![None; lower.len()];
+    let mut slot_of = |i: usize| {
+        lower.push(p.exprs[i].clone());
+        lower_out.push(projected.out.get(i).cloned());
+        lower.len() - 1
+    };
+    let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
+    let distinct = DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect());
+    let out: Vec<_> = lower
+        .iter()
+        .zip(lower_out)
+        .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
+        .collect();
+    let later = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct };
+    let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: false };
+    let plan = LogicalPlan {
+        node: LogicalNode::Project(Box::new(below)),
+        vars: lower,
+        out,
+        rels: projected.rels.clone(),
+        level: projected.level,
+    };
+    (plan, Some(later))
+}
+
 /// Append Distinct/Sort/Limit (and the junk-stripping projection) above `projected` (module docs).
 pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, sel: Option<&BoundSelect>, q: &BoundQuery) -> Result<LogicalPlan> {
     let _ = st;
@@ -75,8 +123,19 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
         LogicalNode::Project(p) => p.n_visible.min(projected.width()),
         _ => projected.width(),
     };
-    let mut cur = projected;
-    match sel.map(|s| &s.distinct) {
+    let (mut cur, postponed) = match sel {
+        Some(sel) => postpone_srfs(projected, sel, q),
+        None => (projected, None),
+    };
+    let distinct = match &postponed {
+        Some(later) => Some(&later.distinct),
+        None => sel.map(|s| &s.distinct),
+    };
+    let q_order = match &postponed {
+        Some(later) => &later.order_by,
+        None => &q.order_by,
+    };
+    match distinct {
         Some(DistinctSpec::All) => {
             // ORDER BY keys first, then every remaining visible slot, so that Sorted de-duplication sees
             // equal rows adjacent and the output stays ordered by the ORDER BY keys.
@@ -94,7 +153,7 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
             cur = wrap_distinct(cur, key_slots, false);
         }
         Some(DistinctSpec::On(idxs)) => {
-            let keys = sort_key_specs(&q.order_by, &cur.vars)?;
+            let keys = sort_key_specs(q_order, &cur.vars)?;
             if !keys.is_empty() {
                 cur = wrap_sort(cur, keys);
             }
@@ -114,6 +173,17 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
                 cur = wrap_sort(cur, keys);
             }
         }
+    }
+    if let Some(later) = postponed {
+        let rels = cur.rels.clone();
+        let level = cur.level;
+        cur = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject { input: cur, exprs: later.exprs.clone(), n_visible, has_srf: true })),
+            vars: later.exprs,
+            out: later.out,
+            rels,
+            level,
+        };
     }
     if q.limit.is_some() || q.offset.is_some() || q.limit_with_ties {
         let ties_keys = if q.limit_with_ties { sort_key_specs(&q.order_by, &cur.vars)? } else { Vec::new() };

@@ -275,7 +275,14 @@ impl Interp {
             PlStmtKind::Assign { target, expr, full } => {
                 let (v, t) = self.eval_expr(cx, expr, Some(full))?;
                 self.check_constant(target)?;
-                self.assign_target(cx, target, v, t)?;
+                self.assign_target(cx, target, v, t).map_err(|e| {
+                    // An unassigned record has no field to type the assignment by: PG fails while it
+                    // prepares the assignment, under that statement's context.
+                    match e.sqlstate == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE && target.name.len() > 1 {
+                        true => e.with_context_line(format!("PL/pgSQL assignment \"{}\"", full.text)),
+                        false => e,
+                    }
+                })?;
                 Ok(Flow::Normal)
             }
             PlStmtKind::If { arms, else_body } => {
@@ -1258,7 +1265,8 @@ impl Interp {
             }
         }
         let is_error = level == RaiseLevel::Exception;
-        let code = match code {
+        // `00000` packs to zero, which PG cannot tell from no SQLSTATE at all.
+        let code = match code.filter(|c| c != "00000") {
             Some(c) => c,
             None if is_error => "P0001".to_string(),
             None if level == RaiseLevel::Warning => "01000".to_string(),
