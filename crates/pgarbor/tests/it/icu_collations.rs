@@ -113,6 +113,23 @@ fn collations_of_columns_and_conflicts() {
 }
 
 #[test]
+fn collation_for_a_subquery() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    for (argument, wanted) in [
+        ("(SELECT 'a' COLLATE ci)", "ci"),
+        ("lower((SELECT 'a' COLLATE ci))", "ci"),
+        ("ARRAY(SELECT 'a' COLLATE ci)", "ci"),
+        ("(SELECT 1::text COLLATE \"C\")", "\"C\""),
+        ("(SELECT 'a')", "\"default\""),
+        ("EXISTS (SELECT 'a' COLLATE ci)::text", "\"default\""),
+    ] {
+        assert_eq!(lines(&mut s, &format!("SELECT COLLATION FOR ({argument})")), [wanted], "{argument}");
+    }
+}
+
+#[test]
 fn custom_rules_sort() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
