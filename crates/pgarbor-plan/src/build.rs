@@ -290,6 +290,15 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 _ => None,
             })
         }
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => {
+            let mut query = query.clone();
+            if let QueryBody::Select(sel) = &mut query.body {
+                if let Some(table) = sel.range_table.first_mut() {
+                    table.access.select_cols = entry.access.select_cols.clone();
+                }
+            }
+            ScanSource::Subquery(build_query(st, &query)?)
+        }
         RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
         RangeKind::Function { funcs, with_ordinality } => {
             let mut items: Vec<FunctionItem> = Vec::with_capacity(funcs.len());
