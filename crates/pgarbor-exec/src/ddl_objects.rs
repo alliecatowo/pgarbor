@@ -150,7 +150,14 @@ pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> 
 }
 
 pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<ExecResult> {
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&v.spec))?;
+    // A materialized view that names no access method takes `default_table_access_method`.
+    let mut spec = std::borrow::Cow::Borrowed(&v.spec);
+    if spec.materialized && spec.access_method.is_none() {
+        if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
+            spec.to_mut().access_method = Some(name);
+        }
+    }
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))?;
     let mut populated = None;
     for follow_up in &outcome.follow_ups {
         match follow_up {

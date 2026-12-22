@@ -374,7 +374,10 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: None,
-            access_method: 0,
+            access_method: match &spec.access_method {
+                Some(name) => self.table_access_method(name)?,
+                None => 0,
+            },
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(relation))?;
@@ -538,6 +541,7 @@ mod tests {
             query: StoredExpr::new(" SELECT 1 AS a;"),
             or_replace,
             materialized: false,
+            access_method: None,
             populated: true,
             options: Vec::new(),
             check_option: None,

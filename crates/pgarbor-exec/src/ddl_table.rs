@@ -93,11 +93,15 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         check_no_pending_events(cx, cx.se.env.snapshot(), table, "ALTER TABLE")?;
     }
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
+    let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
     let ((), outcome) = run_ddl(cx, |ddl| {
         for cmd in &alter.commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
+            } else if let AlterTableCmd::SetAccessMethod(method) = cmd {
+                let default = method.is_none().then_some(default_am.as_str());
+                ddl.set_access_method(table, method.as_deref(), default)?;
             } else {
                 apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
             }
@@ -380,6 +384,7 @@ fn apply_command(
             let persistence = if *logged { Persistence::Permanent } else { Persistence::Unlogged };
             ddl.set_persistence(table, persistence)?;
         }
+        AlterTableCmd::SetAccessMethod(_) => return Err(PgError::internal("access method command reached apply_command")),
         AlterTableCmd::ReplicaIdentity(setting) => {
             ddl.set_replica_identity(table, setting)?;
         }

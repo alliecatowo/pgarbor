@@ -27,6 +27,7 @@ mod inline_volatility;
 pub mod context;
 pub mod copy;
 pub mod cte;
+mod cte_search;
 pub mod ddl_alter;
 pub mod ddl_alter_other;
 pub mod ddl_constraint;

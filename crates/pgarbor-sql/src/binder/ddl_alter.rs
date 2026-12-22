@@ -53,7 +53,7 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
-use crate::parser::ALTER_CONSTRAINT_MARKER;
+use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER};
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
@@ -391,6 +391,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::RenameConstraint { .. } => "RENAME CONSTRAINT",
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
             "ALTER CONSTRAINT"
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
+            "SET ACCESS METHOD"
         }
         AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
         AlterTableOperation::AlterColumn { op, .. } => match op {
@@ -1589,6 +1592,14 @@ fn bind_op(
         }
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
             out.push(alter_constraint_cmd(b, name)?);
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
+            if out.iter().any(|c| matches!(c, AlterTableCmd::SetAccessMethod(_))) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET ACCESS METHOD subcommands"));
+            }
+            let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
+            out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } => {

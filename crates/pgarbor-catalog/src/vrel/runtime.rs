@@ -31,8 +31,11 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
-use pgarbor_common::{Oid, Result};
+use crate::session::SessionInfo;
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
+use pgarbor_types::datetime::zone;
+use pgarbor_types::datum::Interval;
 use pgarbor_types::{oids, Datum};
 
 /// `regtype[]` (element OID 2206). Empty input gives the empty array, not NULL.
@@ -263,6 +266,46 @@ impl VirtualRelation for PgCursors {
     }
 }
 
+/// `(name, abbrev, utc_offset, is_dst)` of every zone as of the transaction start (PG
+/// `pg_timezone_names()`).
+pub(crate) fn timezone_names(session: &dyn SessionInfo) -> Result<Vec<(&'static str, String, Interval, bool)>> {
+    let Some(now) = session.transaction_timestamp() else {
+        return Err(PgError::unimplemented("CAT-48", "pg_timezone_names without a session clock"));
+    };
+    // Timestamps count from 2000-01-01, zone transitions from 1970-01-01.
+    let unix = now.div_euclid(1_000_000) + 946_684_800;
+    Ok(zone::names()
+        .filter_map(|name| {
+            let local = zone::zone(name)?.at(unix);
+            Some((name, local.abbrev.clone(), Interval::new(0, 0, i64::from(local.east) * 1_000_000), local.dst))
+        })
+        .collect())
+}
+
+/// Producer for `pg_timezone_names`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgTimezoneNames;
+
+impl VirtualRelation for PgTimezoneNames {
+    fn oid(&self) -> Oid {
+        relid::PG_TIMEZONE_NAMES
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let mut rows = Vec::new();
+        for (name, abbrev, utc_offset, is_dst) in timezone_names(ctx.session)? {
+            let mut b = RowBuilder::new(schema);
+            b.set("name", d::text(name))
+                .set("abbrev", d::text(&abbrev))
+                .set("utc_offset", Datum::Interval(utc_offset))
+                .set("is_dst", d::bool_(is_dst));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_stat_ssl`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
@@ -315,7 +358,7 @@ impl VirtualRelation for PgStatGssapi {
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] =
-    &[&PgSettings, &PgStatActivity, &PgLocks, &PgPreparedStatements, &PgCursors, &PgStatSsl, &PgStatGssapi];
+    &[&PgSettings, &PgStatActivity, &PgLocks, &PgPreparedStatements, &PgCursors, &PgTimezoneNames, &PgStatSsl, &PgStatGssapi];
 
 #[cfg(test)]
 mod tests {
