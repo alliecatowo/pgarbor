@@ -252,4 +252,3 @@ fn qualified_whole_row_preserves_visible_relation() {
         vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]]);
     assert!(s.simple_query("SELECT (public.t.*) IS NULL FROM public.t AS alias").is_err());
 }
-
