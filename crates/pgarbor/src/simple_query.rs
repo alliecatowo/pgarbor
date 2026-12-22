@@ -616,6 +616,24 @@ mod row_trigger_tests {
     }
 
     #[test]
+    fn suppress_redundant_updates_keeps_columns_in_place_after_a_dropped_column() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (a int, b int, c text);
+            ALTER TABLE t DROP COLUMN b;
+            CREATE TRIGGER z BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();
+            INSERT INTO t VALUES (1, 'x');
+        ").unwrap();
+        let out = s.simple_query("UPDATE t SET c = 'y' RETURNING a, c").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(1), Datum::Text("y".into())]]);
+        let out = s.simple_query("UPDATE t SET c = 'y' RETURNING a, c").unwrap();
+        assert!(out[0].result.rows().is_empty());
+        let out = s.simple_query("SELECT a, c FROM t").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(1), Datum::Text("y".into())]]);
+    }
+
+    #[test]
     fn before_row_triggers_rewrite_skip_and_rollback() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
