@@ -82,7 +82,13 @@ impl CatalogEnv {
     pub fn lookup_class(&self, schema: Option<&str>, name: &str) -> Result<Option<ClassRef>> {
         match schema {
             Some(s) => match self.explicit_namespace(s) {
-                Some(ns) => Ok(self.class_in_ns(ns, name)),
+                Some(ns) => {
+                    // PG `LookupExplicitNamespace`. Stored text was checked by whoever wrote it.
+                    if !self.binds_stored_text() {
+                        self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
+                    }
+                    Ok(self.class_in_ns(ns, name))
+                }
                 None => Ok(None),
             },
             None => {
