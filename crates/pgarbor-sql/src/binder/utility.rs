@@ -778,7 +778,9 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
         Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
             bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
         }
-        Some(ExtraStatement::Cluster { table, index }) => bind_cluster(b, table.as_ref(), index.as_ref()),
+        Some(ExtraStatement::Cluster { table, index, verbose }) => {
+            bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
+        }
         Some(ExtraStatement::Checkpoint) => {
             Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new() })
         }
@@ -1194,7 +1196,12 @@ fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid]) {
 
 /// CLUSTER [table [USING index]]. Plain `CLUSTER table` needs a previously clustered index
 /// (indisclustered), else 42704; `targets` = `[table]` or `[table, index]`.
-fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident>) -> Result<BoundStatement> {
+fn bind_cluster(
+    b: &mut Binder,
+    table: Option<&ObjectName>,
+    index: Option<&Ident>,
+    verbose: bool,
+) -> Result<BoundStatement> {
     let mut targets: Vec<Oid> = Vec::new();
     match table {
         Some(name) => {
@@ -1223,6 +1230,7 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
                                     format!("\"{idx_name}\" is not an index for table \"{}\"", rel.name),
                                 ));
                             }
+                            super::ddl_alter::check_index_is_clusterable(env.snapshot(), oid)?;
                             // `targets[1]` is the index that becomes indisclustered (exec records it).
                             targets.push(oid);
                         }
@@ -1259,7 +1267,7 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
             }
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { verbose }, targets })
 }
 
 // ---------------------------------------------------------------------------------------------

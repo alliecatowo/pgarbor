@@ -1065,7 +1065,7 @@ pub enum MaintenanceKind {
     ReindexMultiple(&'static str),
     /// `REINDEX SCHEMA` of a schema with nothing to rebuild: the same transaction-block rule, no work.
     ReindexEmptySchema { concurrently: bool },
-    Cluster,
+    Cluster { verbose: bool },
     Checkpoint,
 }
 
@@ -1273,7 +1273,7 @@ impl BoundStatement {
                 | MaintenanceKind::ReindexConcurrently
                 | MaintenanceKind::ReindexMultiple(_)
                 | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
-                MaintenanceKind::Cluster => "CLUSTER",
+                MaintenanceKind::Cluster { .. } => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
             }
             .into(),

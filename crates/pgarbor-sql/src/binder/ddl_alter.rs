@@ -2248,6 +2248,22 @@ pub fn bind_alter_table_options(
     })))
 }
 
+/// PG `check_index_is_clusterable`: an index can only order its table if its access method can, it
+/// covers every row and it is valid.
+pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::CatalogSnapshot, index: Oid) -> Result<()> {
+    let Some(index) = snap.index(index) else { return Ok(()) };
+    let reason = if !index.method.can_cluster() {
+        format!("cannot cluster on index \"{}\" because access method does not support clustering", index.name)
+    } else if index.predicate.is_some() {
+        format!("cannot cluster on partial index \"{}\"", index.name)
+    } else if !index.valid {
+        format!("cannot cluster on invalid index \"{}\"", index.name)
+    } else {
+        return Ok(());
+    };
+    Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
+}
+
 /// `ExtraStatement::AlterTableCluster`: `ALTER TABLE [IF EXISTS] t CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
 /// The index is looked up in the table's namespace and must index this table (tablecmds.c
 /// `ATExecClusterOn`: 42704 `index "i" for table "t" does not exist`).
@@ -2275,7 +2291,10 @@ pub fn bind_alter_table_cluster(
             let idx_name = b.ident(id);
             let found = b.env.snapshot().indexes_of(oid).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
             match found {
-                Some(i) => Some(i),
+                Some(i) => {
+                    check_index_is_clusterable(b.env.snapshot(), i)?;
+                    Some(i)
+                }
                 None => {
                     return Err(PgError::new(
                         SqlState::UNDEFINED_OBJECT,

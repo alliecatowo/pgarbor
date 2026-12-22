@@ -312,11 +312,11 @@ impl Session {
         match &statement {
             BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
-            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } if targets.is_empty() => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
             // A partitioned table is clustered one partition per transaction.
-            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } => {
                 let env = self.refresh_env()?;
                 let kind = targets.first().and_then(|t| env.snapshot().relation(*t)).map(|r| r.kind);
                 if kind == Some(pgarbor_catalog::model::RelKind::PartitionedTable) {
@@ -636,7 +636,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
-        MaintenanceKind::Cluster => "CLUSTER",
+        MaintenanceKind::Cluster { .. } => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }
 }
