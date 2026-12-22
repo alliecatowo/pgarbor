@@ -36,3 +36,24 @@ fn commit_is_refused_in_a_query_loop_that_changes_data() {
     let err = s.simple_query(cursor).expect_err("cursor loop portal writes");
     assert_eq!(err.message, "cannot perform transaction commands inside a cursor loop that is not read-only");
 }
+
+#[test]
+fn dynamic_execute_runs_nested_call_and_do_atomically() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t (a int)").expect("table");
+    s.simple_query("CREATE PROCEDURE child() LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (2); COMMIT; END'")
+        .expect("child");
+    s.simple_query(
+        "CREATE PROCEDURE parent(q text) LANGUAGE plpgsql AS \
+         $$BEGIN INSERT INTO t VALUES (1); EXECUTE q; END$$",
+    )
+    .expect("parent");
+    for call in ["CALL parent('CALL child()')", "CALL parent('DO $x$ BEGIN COMMIT; END $x$')"] {
+        let err = s.simple_query(call).expect_err("dynamic SQL is atomic");
+        assert_eq!(err.sqlstate.code(), "2D000", "{call}");
+        assert_eq!(err.message, "invalid transaction termination");
+    }
+    // Nothing was committed on the way, and a static CALL may still commit.
+    s.simple_query("DO $$ BEGIN ASSERT (SELECT count(*) FROM t) = 0; CALL child(); END $$").expect("static call");
+}

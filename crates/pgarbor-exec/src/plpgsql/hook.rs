@@ -479,6 +479,8 @@ impl Interp {
             }
             err.with_context_line(format!("SQL statement \"{}\"", text))
         };
+        // PG runs dynamic SQL atomically: a CALL or DO in it may not end the transaction.
+        cx.stmt.nonatomic = false;
         let mark = cx.se.notices.borrow().len();
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
