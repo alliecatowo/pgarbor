@@ -53,6 +53,13 @@ impl Interp {
         let r = self.exec_block(cx, block);
         self.flush_notices(cx);
         match r {
+            // EXIT with the label of the routine leaves it without a RETURN.
+            Ok(Flow::Exit(_) | Flow::Continue(_)) => {
+                let what = if self.ret_type.oid == oids::TRIGGER { "trigger procedure" } else { "function" };
+                self.set_site(ErrSite::None);
+                Err(PgError::new(sqlstate("2F005"), format!("control reached end of {what} without RETURN"))
+                    .with_context_line(self.site_line()))
+            }
             Ok(_) => Ok(()),
             // A re-thrown error keeps the context it was caught with.
             Err(e) if e.context.is_some() && e.context == self.rethrown_context => Err(e),
@@ -941,10 +948,6 @@ impl Interp {
             self.returned = true;
             return Ok(Flow::Return);
         };
-        let is_void = self.ret_type.oid == oids::VOID;
-        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
-            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-        }
         let (v, t) = self.eval_expr(cx, e, None)?;
         let returns_row = matches!(self.ret_type.oid, oids::TRIGGER | oids::RECORD)
             || plfunc::composite_fields(cx, self.ret_type.oid).is_some();
@@ -963,7 +966,7 @@ impl Interp {
     /// The variable a RETURN or RETURN NEXT names, when its whole operand is one (PG compiles that
     /// form to a variable reference, not to an expression). A record's field is an expression.
     fn returned_variable(&self, e: &PlSql) -> Result<Option<usize>> {
-        let toks = tokenize(&e.text)?;
+        let (toks, _) = tokenize(&e.text);
         let mut parts = Vec::new();
         for (k, tok) in toks.iter().enumerate() {
             match k % 2 {
@@ -982,14 +985,8 @@ impl Interp {
     }
 
     fn exec_return_next(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
-        if !self.retset {
-            return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot use RETURN NEXT in a non-SETOF function"));
-        }
         match expr {
             None => {
-                if self.out_vars.is_empty() {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN NEXT must have a parameter"));
-                }
                 let row = self.out_row();
                 self.ret_rows.push(row);
             }

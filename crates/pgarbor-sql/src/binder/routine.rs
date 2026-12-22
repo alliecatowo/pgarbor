@@ -881,7 +881,10 @@ fn validate(
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
-    check_plpgsql_body(b, f, source, lang)
+    if lang.engine() != LanguageEngine::PlPgSql {
+        return Ok(());
+    }
+    check_plpgsql_body(b, f)
 }
 
 fn is_pseudo(b: &Binder<'_>, ty: Oid) -> Result<bool> {

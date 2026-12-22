@@ -24,9 +24,9 @@ use std::rc::Rc;
 
 use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_sql::plpgsql::{parse_body, PlBlock, PlFunction, PlSql, PlStmt, PlStmtKind};
+use pgarbor_sql::plpgsql::{compile_body, Compile, PlFunction, Routine};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -38,115 +38,40 @@ pub use state::Interp;
 
 thread_local! {
     static TRIGGER_DEPTH: Cell<i32> = const { Cell::new(0) };
-    static PARSED: RefCell<HashMap<String, Rc<PlFunction>>> = RefCell::new(HashMap::new());
+    static COMPILED: RefCell<HashMap<String, Rc<PlFunction>>> = RefCell::new(HashMap::new());
 }
 
-/// Parse (cached) a body. Syntax errors with a cursor position are moved into the statement text
-/// that contains the body (PG `function_parse_error_transpose`), or reported as an internal position
-/// in the body; other compile errors get the `compilation of PL/pgSQL function "f" near line N`
-/// CONTEXT line.
-pub fn compile(body: &str, fname: &str, query: Option<&str>) -> Result<Rc<PlFunction>> {
-    if let Some(f) = PARSED.with(|p| p.borrow().get(body).cloned()) {
+/// Compile (cached) the body of a routine. `CREATE FUNCTION` and `DO` have done it before; what is refused
+/// here was created with `check_function_bodies` off, or names an object that is gone.
+fn compile(cx: &ExecContext, body: &str, routine: &Routine) -> Result<Rc<PlFunction>> {
+    let key = format!("{routine:?}\n{body}");
+    if let Some(f) = COMPILED.with(|p| p.borrow().get(&key).cloned()) {
         return Ok(f);
     }
-    match parse_body(body) {
-        Ok(f) => {
-            let f = Rc::new(f);
-            PARSED.with(|p| {
-                let mut m = p.borrow_mut();
-                if m.len() > 512 {
-                    m.clear();
-                }
-                m.insert(body.to_string(), Rc::clone(&f));
-            });
-            Ok(f)
+    let compiled = compile_body(body, &Compile { env: &cx.se.env, routine, check_syntax: false });
+    let f = Rc::new(compiled.map_err(|e| e.report(body, &routine.name, None))?);
+    COMPILED.with(|p| {
+        let mut m = p.borrow_mut();
+        if m.len() > 512 {
+            m.clear();
         }
-        Err(pe) => {
-            let mut e = pe.error;
-            e.position = None;
-            match pe.offset {
-                Some(off) => {
-                    let cursor = body.get(..off.min(body.len())).map(|s| s.chars().count()).unwrap_or(0) + 1;
-                    match query.and_then(|q| transpose_position(body, q, cursor)) {
-                        Some(p) => e.position = Some(p as u32),
-                        None => {
-                            e.internal_position = Some(cursor as u32);
-                            e.internal_query = Some(body.to_string());
-                        }
-                    }
-                    Err(e)
-                }
-                None => {
-                    let line = body.get(..pe.near.min(body.len())).map(|s| s.matches('\n').count() + 1).unwrap_or(1);
-                    Err(e.with_context_line(format!("compilation of PL/pgSQL function \"{fname}\" near line {line}")))
-                }
-            }
-        }
-    }
+        m.insert(key, Rc::clone(&f));
+    });
+    Ok(f)
 }
 
-/// PG `match_prosrc_to_query`: the 1-based character position in `query` of character `cursor` of
-/// `prosrc`, when `prosrc` occurs exactly once in `query` as a dollar-quoted or single-quoted literal.
-pub fn transpose_position(prosrc: &str, query: &str, cursor: usize) -> Option<usize> {
-    let q = query.as_bytes();
-    let p = prosrc.as_bytes();
-    let mut matchpos: Option<usize> = None;
-    if q.len() < p.len() {
-        return None;
-    }
-    for cur in 0..(q.len() - p.len()) {
-        if q[cur] == b'$' && q.get(cur + 1..cur + 1 + p.len()) == Some(p) && q.get(cur + 1 + p.len()) == Some(&b'$') {
-            if matchpos.is_some() {
-                return None;
-            }
-            let chars_before = query.get(..cur + 1).map(|s| s.chars().count())?;
-            matchpos = Some(chars_before + cursor);
-        } else if q[cur] == b'\'' {
-            if let Some(newcp) = match_literal(prosrc, &query[cur + 1..], cursor) {
-                if matchpos.is_some() {
-                    return None;
-                }
-                let chars_before = query.get(..cur + 1).map(|s| s.chars().count())?;
-                matchpos = Some(chars_before + newcp);
-            }
-        }
-    }
-    matchpos.filter(|m| *m > 0)
-}
-
-/// PG `match_prosrc_to_literal`.
-fn match_literal(prosrc: &str, literal: &str, cursor: usize) -> Option<usize> {
-    let lit = literal.as_bytes();
-    let mut li = 0usize;
-    let mut newcp = cursor as i64;
-    let mut cursorpos = cursor as i64;
-    for ch in prosrc.chars() {
-        cursorpos -= 1;
-        if lit.get(li) == Some(&b'\\') {
-            li += 1;
-            if cursorpos > 0 {
-                newcp += 1;
-            }
-        } else if lit.get(li) == Some(&b'\'') {
-            if lit.get(li + 1) != Some(&b'\'') {
-                return None;
-            }
-            li += 1;
-            if cursorpos > 0 {
-                newcp += 1;
-            }
-        }
-        let mut buf = [0u8; 4];
-        let enc = ch.encode_utf8(&mut buf).as_bytes();
-        if lit.get(li..li + enc.len()) != Some(enc) {
-            return None;
-        }
-        li += enc.len();
-    }
-    if lit.get(li) == Some(&b'\'') && lit.get(li + 1) != Some(&b'\'') {
-        return Some(newcp.max(0) as usize);
-    }
-    None
+/// The types of all parameters of `f` in a call with input arguments of these types.
+fn parameter_types(cx: &ExecContext, f: &Function, arg_types: &[TypeId]) -> Vec<Oid> {
+    let mut given = arg_types.iter();
+    (f.args.iter())
+        .map(|a| match a.mode {
+            ArgMode::In | ArgMode::InOut | ArgMode::Variadic => match given.next() {
+                Some(t) if pgarbor_types::registry::is_polymorphic(a.type_oid) => t.oid,
+                _ => a.type_oid,
+            },
+            ArgMode::Out | ArgMode::Table => plfunc::resolve_declared_type(cx, f, a.type_oid, arg_types).oid,
+        })
+        .collect()
 }
 
 /// Call a PL/pgSQL function (scalar or set-returning). `result_type` is the call's resolved type.
@@ -159,11 +84,9 @@ pub fn call_function(
 ) -> Result<CallOutput> {
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
-    let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
-    let is_procedure = f.kind == FuncKind::Procedure;
-    let rejection = return_value_rejection(f.retset, has_out, is_procedure, result_type.oid == oids::VOID);
-    check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), rejection)?;
+    let types = parameter_types(cx, f, &arg_types);
+    let ast = compile(cx, &f.body, &Routine::called(f, &types, result_type.oid))?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
@@ -221,73 +144,14 @@ pub fn call_function(
     }
 }
 
-/// PG `make_return_stmt`: why a RETURN with a value is rejected in a routine of this shape, or None
-/// when a value is allowed. The checks run in PG's order: set result, OUT parameters, procedure, void.
-pub fn return_value_rejection(retset: bool, has_out: bool, is_procedure: bool, is_void: bool) -> Option<&'static str> {
-    if retset {
-        Some("RETURN cannot have a parameter in function returning set")
-    } else if has_out {
-        Some("RETURN cannot have a parameter in function with OUT parameters")
-    } else if is_procedure {
-        Some("RETURN cannot have a parameter in a procedure")
-    } else if is_void {
-        Some("RETURN cannot have a parameter in function returning void")
-    } else {
-        None
-    }
-}
-
-/// The first RETURN with a value in a statement list, depth first in source order.
-fn first_return_value(stmts: &[PlStmt]) -> Option<&PlSql> {
-    stmts.iter().find_map(|s| match &s.kind {
-        PlStmtKind::Return { expr: Some(e) } => Some(e),
-        PlStmtKind::Block(b) => first_return_value_in_block(b),
-        PlStmtKind::If { arms, else_body } | PlStmtKind::Case { arms, else_body, .. } => arms
-            .iter()
-            .find_map(|(_, body)| first_return_value(body))
-            .or_else(|| else_body.as_deref().and_then(first_return_value)),
-        PlStmtKind::Loop { body, .. }
-        | PlStmtKind::While { body, .. }
-        | PlStmtKind::ForInt { body, .. }
-        | PlStmtKind::ForQuery { body, .. }
-        | PlStmtKind::ForCursor { body, .. }
-        | PlStmtKind::Foreach { body, .. } => first_return_value(body),
-        _ => None,
-    })
-}
-
-fn first_return_value_in_block(b: &PlBlock) -> Option<&PlSql> {
-    first_return_value(&b.body).or_else(|| b.handlers.as_ref().and_then(|hs| hs.iter().find_map(|h| first_return_value(&h.body))))
-}
-
-/// Compile-time RETURN check (PG rejects it while parsing, before any statement runs). Errors at the
-/// expression, positioned in the statement text when it can be mapped back to it.
-pub fn check_return_values(block: &PlBlock, body: &str, query: Option<&str>, rejection: Option<&'static str>) -> Result<()> {
-    let (Some(msg), Some(e)) = (rejection, first_return_value_in_block(block)) else {
-        return Ok(());
-    };
-    let mut err = PgError::new(SqlState::DATATYPE_MISMATCH, msg);
-    let cursor = body.get(..e.offset.min(body.len())).map(|s| s.chars().count()).unwrap_or(0) + 1;
-    match query.and_then(|q| transpose_position(body, q, cursor)) {
-        Some(p) => err.position = Some(p as u32),
-        None => {
-            err.internal_position = Some(cursor as u32);
-            err.internal_query = Some(body.to_string());
-        }
-    }
-    Err(err)
-}
-
 /// Run a DO block (`inline_code_block`). `nonatomic`: transaction control is allowed.
 pub fn run_inline(cx: &mut ExecContext, code: &str, nonatomic: bool) -> Result<()> {
-    let query = cx.se.services.current_query();
-    let ast = compile(code, "inline_code_block", query.as_deref())?;
+    let ast = compile(cx, code, &Routine::inline())?;
     let _guard = plfunc::DepthGuard::enter(plfunc::PLPGSQL_FRAME)?;
     let mut interp = Interp::new("inline_code_block".to_string(), "inline_code_block".to_string(), 0, ast.options);
     interp.ret_type = TypeId::of(oids::VOID);
     interp.is_inline = true;
     interp.atomic = !nonatomic;
-    check_return_values(&ast.block, code, query.as_deref(), return_value_rejection(false, false, false, true))?;
     interp.push_scope(None);
     interp.declare_found(cx)?;
     let r = interp.run_block_top(cx, &ast.block);
@@ -303,9 +167,13 @@ pub fn call_procedure(
     arg_types: Vec<TypeId>,
     nonatomic: bool,
 ) -> Result<Vec<Datum>> {
-    let ast = compile(&f.body, &f.name, None)?;
-    let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
-    check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), return_value_rejection(false, has_out, true, true))?;
+    let types: Vec<Oid> = (f.args.iter().enumerate())
+        .map(|(i, a)| match arg_types.get(i) {
+            Some(t) if pgarbor_types::registry::is_polymorphic(a.type_oid) => t.oid,
+            _ => a.type_oid,
+        })
+        .collect();
+    let ast = compile(cx, &f.body, &Routine::called(f, &types, f.ret))?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
@@ -373,7 +241,7 @@ fn run_trigger_function(
     new: Option<&[Datum]>,
     tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
-    let ast = compile(&f.body, &f.name, None)?;
+    let ast = compile(cx, &f.body, &Routine::called(f, &[], f.ret))?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.transition_tables = Rc::new(tables);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
@@ -476,7 +344,7 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
 }
 
 fn run_event_trigger_function(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
-    let ast = compile(&f.body, &f.name, None)?;
+    let ast = compile(cx, &f.body, &Routine::called(f, &[], f.ret))?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);
@@ -506,32 +374,4 @@ pub(crate) fn at_trigger_depth<T>(body: impl FnOnce() -> T) -> T {
 
 pub(crate) fn trigger_depth() -> i32 {
     TRIGGER_DEPTH.with(Cell::get)
-}
-
-#[cfg(test)]
-mod return_rejection_tests {
-    use super::return_value_rejection;
-
-    #[test]
-    fn rejection_follows_pg_order() {
-        // A set-returning routine is reported as such even when it is also void.
-        assert_eq!(
-            return_value_rejection(true, false, false, true),
-            Some("RETURN cannot have a parameter in function returning set")
-        );
-        // OUT parameters win over the procedure and void reasons.
-        assert_eq!(
-            return_value_rejection(false, true, true, true),
-            Some("RETURN cannot have a parameter in function with OUT parameters")
-        );
-        assert_eq!(
-            return_value_rejection(false, false, true, true),
-            Some("RETURN cannot have a parameter in a procedure")
-        );
-        assert_eq!(
-            return_value_rejection(false, false, false, true),
-            Some("RETURN cannot have a parameter in function returning void")
-        );
-        assert_eq!(return_value_rejection(false, false, false, false), None);
-    }
 }

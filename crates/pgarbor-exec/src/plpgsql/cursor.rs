@@ -21,7 +21,8 @@ fn pid(cx: &ExecContext) -> i32 {
 impl Interp {
     /// The cursor variable `name` (must be a refcursor variable).
     fn cursor_var(&self, name: &str) -> Result<usize> {
-        match self.resolve(&[name.to_string()]) {
+        let block_qualified = || self.resolve(&name.split('.').map(str::to_string).collect::<Vec<_>>());
+        match self.resolve(&[name.to_string()]).or_else(block_qualified) {
             Some(VarRef::Var(i)) => {
                 let ty = self.vars.borrow()[i].ty;
                 if ty.oid != oids::REFCURSOR {
