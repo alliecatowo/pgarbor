@@ -151,3 +151,34 @@ fn maintenance_keeps_the_page_estimate_for_brin_indexes() {
     execute(&mut s, "VACUUM t");
     assert_eq!(rows(&mut s, sql), before);
 }
+
+#[test]
+fn skip_locked_drops_the_partitions_of_a_parent_it_cannot_look_at() {
+    let db = Database::in_memory().unwrap();
+    let mut owner = session(&db, "main");
+    let mut maintainer = session(&db, "main");
+    execute(&mut owner, "CREATE TABLE pp(a int) PARTITION BY RANGE (a)");
+    execute(&mut owner, "CREATE TABLE leaf PARTITION OF pp FOR VALUES FROM (0) TO (100)");
+    execute(&mut owner, "INSERT INTO pp VALUES (1)");
+    let tuples = "SELECT reltuples FROM pg_class WHERE relname = 'leaf'";
+    let skipped = |s: &mut pgarbor::Session, sql: &str, verb: &str| {
+        let output = s.simple_query(sql).unwrap();
+        let messages: Vec<&str> = output[0].notices.iter().map(|n| n.message.as_str()).collect();
+        assert_eq!(messages, [format!("skipping {verb} of \"pp\" --- lock not available")], "{sql}");
+    };
+
+    execute(&mut owner, "BEGIN; LOCK TABLE ONLY pp IN ACCESS EXCLUSIVE MODE");
+    skipped(&mut maintainer, "VACUUM (SKIP_LOCKED) pp", "vacuum");
+    skipped(&mut maintainer, "ANALYZE (SKIP_LOCKED) pp", "analyze");
+    assert_eq!(rows(&mut maintainer, tuples), vec![vec![Datum::Float4(-1.0)]]);
+    // A partition named on its own is still processed.
+    skipped(&mut maintainer, "VACUUM (SKIP_LOCKED) pp, leaf", "vacuum");
+    assert_eq!(rows(&mut maintainer, tuples), vec![vec![Datum::Float4(1.0)]]);
+    execute(&mut owner, "ROLLBACK");
+
+    // SHARE only blocks the work on the parent: its partitions were already listed.
+    execute(&mut owner, "INSERT INTO pp VALUES (2)");
+    execute(&mut owner, "BEGIN; LOCK TABLE ONLY pp IN SHARE MODE");
+    skipped(&mut maintainer, "VACUUM (SKIP_LOCKED) pp", "vacuum");
+    assert_eq!(rows(&mut maintainer, tuples), vec![vec![Datum::Float4(2.0)]]);
+}
