@@ -73,6 +73,8 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
         Datum::Bytea(b) => b.len(),
         Datum::Bits(b) => 4 + (b.len() as usize).div_ceil(8),
         Datum::Numeric(n) => numeric_payload(n),
+        // `path` and `polygon`, the variable-length geometry; `datum_size` counts the 4-byte header.
+        Datum::Geo(g) => g.datum_size() - 4,
         Datum::Jsonb(j) => jsonb_payload(j),
         Datum::Array(a) => {
             let elem = shape(env, a.elem)?;
@@ -419,6 +421,9 @@ mod tests {
         assert_eq!(size(1562, "101010101010"), 7);
         assert_eq!(size(16, "t"), 1);
         assert_eq!(size(1186, "1 day"), 16);
+        // path and polygon.
+        assert_eq!(size(602, "[(0,0),(1,1)]"), 45);
+        assert_eq!(size(604, "((0,0),(1,1),(2,0))"), 85);
     }
 
     fn incompressible_text(len: usize) -> String {

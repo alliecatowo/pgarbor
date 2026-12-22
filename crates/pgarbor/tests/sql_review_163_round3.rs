@@ -151,3 +151,21 @@ fn statistics_source_may_have_column_aliases() {
     assert_eq!(code(&mut s,"CREATE STATISTICS s3 ON x, y FROM t AS r(x, y)"), "42703");
     assert_eq!(code(&mut s,"CREATE STATISTICS s4 ON a, b FROM generate_series(1,2) r(x)"), "0A000");
 }
+
+#[test]
+fn paths_and_polygons_have_a_physical_size() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_column_size('((0,0),(1,1))'::path), pg_column_size('((0,0),(1,1),(2,0))'::polygon)"),
+        vec![vec![Datum::Int4(48), Datum::Int4(88)]]
+    );
+    execute(&mut s, "CREATE TABLE g(p path, q polygon)");
+    execute(&mut s, "INSERT INTO g VALUES ('[(0,0),(1,1)]', '((0,0),(1,1),(2,0))')");
+    // ANALYZE measures the stored values: short varlena headers, as PostgreSQL stores them.
+    execute(&mut s, "ANALYZE g");
+    assert_eq!(
+        rows(&mut s, "SELECT avg_width FROM pg_stats WHERE tablename = 'g' ORDER BY attname"),
+        vec![vec![Datum::Int4(45)], vec![Datum::Int4(85)]]
+    );
+}
