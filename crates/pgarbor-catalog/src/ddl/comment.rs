@@ -637,6 +637,12 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::Language => {
+                let language = self.snapshot()?.language(addr.oid);
+                let mut language = language.ok_or_else(|| errors::cache_lookup_failed("language", addr.oid))?;
+                language.acl = acl;
+                self.put_ext(ExtObject::Language(language))
+            }
             ObjClass::ParameterAcl => {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;

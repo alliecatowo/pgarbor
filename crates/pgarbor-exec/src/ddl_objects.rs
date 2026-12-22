@@ -487,6 +487,8 @@ fn lock_for_refresh(cx: &mut ExecContext, view: Oid, with_data: bool, concurrent
 }
 
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
+    // MAINTAIN, not ownership, permits a refresh; it is asked for before the lock.
+    crate::perm::require_relation_privilege(&cx.se, view, pgarbor_catalog::model::acl_mode::MAINTAIN, &[])?;
     // The new contents are computed with the snapshot taken before any lock wait.
     cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;

@@ -450,7 +450,7 @@ impl<'a> CatalogTxn<'a> {
             index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
         }
         let oid = self.new_oid()?;
-        let index = Index {
+        let index = Index { filenode: 0,
             oid,
             name,
             namespace: rel.namespace,

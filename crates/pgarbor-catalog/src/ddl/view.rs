@@ -357,7 +357,7 @@ impl<'a> CatalogTxn<'a> {
         let array_type_name = if array_name == naming::array_type_name(&spec.name) { None } else { Some(array_name) };
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
-        let relation = Relation {
+        let relation = Relation { filenode: 0,
     had_subclass: false, had_index: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),

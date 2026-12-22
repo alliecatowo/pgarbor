@@ -633,6 +633,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if let Some(toast) = toast {
         crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
     }
+    if v.vacuum && v.full && v.process_main && !partitioned {
+        crate::utility::rewritten(cx, oid)?;
+    }
     // After the catalog: taking its lock may restart the statement, which must not have written yet.
     match space {
         SpaceChange::None => {}

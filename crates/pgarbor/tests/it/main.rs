@@ -48,6 +48,7 @@ mod index_only_scan;
 mod index_paths;
 mod pretty_viewdef;
 mod stored_definitions;
+mod maintenance_rights;
 mod relation_size;
 mod toast_catalog;
 mod toast_chunks;

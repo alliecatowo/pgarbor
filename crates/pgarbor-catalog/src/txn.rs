@@ -347,6 +347,22 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Index(r))
     }
 
+    /// Give a table or an index whose storage was rewritten a new `relfilenode`.
+    pub fn new_filenode(&mut self, oid: Oid) -> Result<()> {
+        let filenode = self.new_oid()?;
+        if self.data.indexes.contains_key(&oid) {
+            self.update_index(oid, |i| {
+                i.filenode = filenode;
+                Ok(())
+            })
+        } else {
+            self.update_relation(oid, |r| {
+                r.filenode = filenode;
+                Ok(())
+            })
+        }
+    }
+
     /// Modify a persisted sequence.
     pub fn update_sequence(&mut self, oid: Oid, f: impl FnOnce(&mut Sequence) -> Result<()>) -> Result<()> {
         let mut r =
