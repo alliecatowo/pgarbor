@@ -13,6 +13,8 @@ use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -47,12 +49,27 @@ pub fn transform_null_equals(cx: &ExecContext) -> bool {
 }
 
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
-pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
+/// The views it reads are locked ACCESS SHARE to the end of the transaction, as for top-level SQL.
+pub fn bind(cx: &mut ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
     bind_with_null_equals(cx, raw, declared, hook, transform_null_equals(cx))
 }
 
 /// [`bind`] under a `transform_null_equals` remembered from an earlier analysis.
 pub(crate) fn bind_with_null_equals(
+    cx: &mut ExecContext,
+    raw: &RawStatement,
+    declared: &[TypeId],
+    hook: Option<Rc<dyn PlVarHook>>,
+    transform_null_equals: bool,
+) -> Result<BindOutput> {
+    let bound = analyze(cx, raw, declared, hook, transform_null_equals)?;
+    lock_views(cx, &bound)?;
+    Ok(bound)
+}
+
+/// The binding alone, for a caller that holds a borrow of the environment over it. It must call
+/// [`lock_views`] before it plans the statement.
+pub(crate) fn analyze(
     cx: &ExecContext,
     raw: &RawStatement,
     declared: &[TypeId],
@@ -71,6 +88,15 @@ pub(crate) fn bind_with_null_equals(
         Some(h) => bind_with_hook(raw, &ctx, h),
         None => pgarbor_sql::bind(raw, &ctx),
     }
+}
+
+/// ACCESS SHARE on the views the statement reads, held to the end of the transaction. The plan scans
+/// only the relations under a view, so nothing else makes DROP and ALTER of the view wait.
+pub(crate) fn lock_views(cx: &mut ExecContext, bound: &BindOutput) -> Result<()> {
+    for &view in &bound.views {
+        cx.txn.lock_relation(view, LockMode::AccessShare, WaitPolicy::Block)?;
+    }
+    Ok(())
 }
 
 /// Planner options from the session GUCs (`enable_*`).

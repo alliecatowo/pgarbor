@@ -181,7 +181,7 @@ impl Interp {
     /// trigger has its own plans. `site` tells equal texts at different places of the body apart.
     fn bind_cached(
         &self,
-        cx: &ExecContext,
+        cx: &mut ExecContext,
         raw: &RawStatement,
         text: &str,
         site: usize,
