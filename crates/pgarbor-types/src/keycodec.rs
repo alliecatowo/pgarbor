@@ -171,6 +171,16 @@ fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], o
     Ok(())
 }
 
+/// GREATEST and LEAST look up their comparison before reading a value. An array or composite type
+/// has one of its own, which only fails once it compares a member that has none.
+pub fn require_scalar_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
+    let base = registry::base_type(env, oid);
+    if env.type_info(base).is_some_and(|info| info.is_array() || info.is_composite()) {
+        return Ok(());
+    }
+    require_comparison(env, base)
+}
+
 /// PG `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
 /// a type without one is still 42883.
 fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {

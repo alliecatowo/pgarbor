@@ -210,6 +210,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u
     let bound = bind_args(b, args, ec)?;
     let context = if greatest { "GREATEST" } else { "LEAST" };
     let (exprs, ty) = coerce::coerce_to_common(b, bound, context)?;
+    pgarbor_types::keycodec::require_scalar_comparison(b.env as &dyn TypeEnv, ty.oid)?;
     Ok(BoundExpr::new(ExprKind::MinMax(Box::new(MinMaxExpr { greatest, args: exprs })), ty))
 }
 

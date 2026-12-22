@@ -19,3 +19,12 @@ fn text_casts_to_xml_and_record_out() {
         ("SELECT record_out(row(1,'a b',null))::text", "(1,\"a b\",)"),
     ]);
 }
+
+#[test]
+fn minmax_needs_a_comparison_function() {
+    check(&[
+        ("SELECT greatest('(1,2)'::point,'(1,2)'::point)", "42883 could not identify a comparison function for type point"),
+        ("SELECT least('<a/>'::xml)", "42883 could not identify a comparison function for type xml"),
+        ("SELECT greatest(1,2)", "2"),
+    ]);
+}
