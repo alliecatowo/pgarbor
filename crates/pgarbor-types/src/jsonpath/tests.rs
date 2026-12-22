@@ -106,3 +106,19 @@ fn long_operator_chains_do_not_overflow_the_stack() {
 fn radix_literals_are_arbitrary_precision() {
     assert_eq!(run("1", "0x100000000000000000000000000000000").unwrap(), ["340282366920938463463374607431768211456"]);
 }
+
+#[test]
+fn lax_existence_checks_stop_at_the_first_item() {
+    let exists = |doc: &str, path: &str| {
+        let doc = parse_jsonb(doc).ok()?;
+        let path = parse(path).ok()?;
+        let vars = Vars::default();
+        let io = IoConfig::default();
+        let zone = Zone { io: &io, use_tz: false };
+        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, false).ok().map(|f| !f.items.is_empty())
+    };
+    assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
+    assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));
+    assert_eq!(exists(r#"["x", 1]"#, "$[*].abs()"), None);
+    assert_eq!(exists(r#"[1, "x"]"#, "strict $[*].abs()"), None);
+}

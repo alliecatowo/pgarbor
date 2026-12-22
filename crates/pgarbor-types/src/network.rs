@@ -369,20 +369,34 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// One `sscanf` `%x` / `%2x` conversion: leading blanks, then up to `width` hex digits.
+/// One `sscanf` `%x` / `%2x` conversion: leading blanks, then at most `width` characters of an
+/// optional sign, an optional `0x` prefix and hex digits. The result is truncated to 32 bits.
 fn scan_hex(b: &[u8], mut i: usize, width: usize) -> Option<(u64, usize)> {
     while b.get(i).is_some_and(|&c| is_space(c)) {
         i += 1;
     }
+    let end = b.len().min(i.saturating_add(width));
+    let field = b.get(..end)?;
+    let negative = field.get(i) == Some(&b'-');
+    if matches!(field.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    // A bare `0x` converts to zero, as glibc does.
+    let mut matched = false;
+    if field.get(i) == Some(&b'0') && matches!(field.get(i + 1), Some(b'x' | b'X')) {
+        i += 2;
+        matched = true;
+    }
     let mut value = 0u64;
-    let mut n = 0;
-    while n < width {
-        let Some(digit) = b.get(i).and_then(|&c| (c as char).to_digit(16)) else { break };
+    while let Some(digit) = field.get(i).and_then(|&c| (c as char).to_digit(16)) {
         value = value.saturating_mul(16).saturating_add(u64::from(digit));
         i += 1;
-        n += 1;
+        matched = true;
     }
-    (n > 0).then_some((value, i))
+    if negative && value != u64::MAX {
+        value = value.wrapping_neg();
+    }
+    matched.then_some((value & u64::from(u32::MAX), i))
 }
 
 /// The input layouts `macaddr_in` tries: field width and the separator before fields 2..6.
@@ -810,5 +824,20 @@ mod tests {
         assert!(parse_macaddr("08:00-2b:01:02:03").is_err());
         assert_eq!(parse_macaddr8("08002b:010203").unwrap(), [8, 0, 0x2b, 0xff, 0xfe, 1, 2, 3]);
         assert!(parse_macaddr8("08:00:2b:01:02:03:04").is_err());
+    }
+}
+
+#[cfg(test)]
+mod macaddr_hex_prefix_tests {
+    use super::parse_macaddr;
+
+    #[test]
+    fn octets_take_sign_and_hex_prefix_as_sscanf_does() {
+        let mac = [8, 0, 0x2b, 1, 2, 3];
+        assert_eq!(parse_macaddr("0x08:00:2b:01:02:03").ok(), Some(mac));
+        assert_eq!(parse_macaddr("+8:-0:+2b:0x1:0X2:3").ok(), Some(mac));
+        assert_eq!(parse_macaddr("0x:00:2b:01:02:03").ok(), Some([0, 0, 0x2b, 1, 2, 3]));
+        assert!(parse_macaddr("0x08002b010203").is_err());
+        assert!(parse_macaddr("-1:0:0:0:0:0").is_err());
     }
 }
