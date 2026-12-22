@@ -358,7 +358,6 @@ fn reject_stored_ctid(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<Bou
             | ExprClause::IndexPredicate
             | ExprClause::StatisticsExpression
             | ExprClause::PolicyExpression
-            | ExprClause::TriggerWhen
             | ExprClause::CopyWhere
             | ExprClause::ConflictTarget
             | ExprClause::AlterColumnType
