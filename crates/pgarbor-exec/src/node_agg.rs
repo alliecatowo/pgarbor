@@ -661,6 +661,7 @@ fn is_stored(input: &PlanNode, expr: &BoundExpr) -> bool {
         | NodeKind::CteScan(_) => true,
         NodeKind::Project(n) => n.exprs.get(*slot as usize).is_some_and(|e| is_stored(&n.input, e)),
         NodeKind::Filter(n) => is_stored(&n.input, expr),
+        NodeKind::BindCtes(n) => is_stored(&n.input, expr),
         NodeKind::Limit(n) => is_stored(&n.input, expr),
         // The inner rows are those of the hash table.
         NodeKind::HashJoin(n) => (*slot as usize) >= n.outer.out.len() || is_stored(&n.outer, expr),

@@ -246,6 +246,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         }
         NodeKind::Filter(f) => label_of(&f.input, verbose)?,
         NodeKind::Project(p) => label_of(&p.input, verbose)?,
+        NodeKind::BindCtes(b) => label_of(&b.input, verbose)?,
         NodeKind::ProjectSet(_) => "ProjectSet".to_string(),
         NodeKind::NestedLoop(n) => match join_word(n.join_type) {
             None => "Nested Loop".to_string(),
@@ -670,6 +671,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         NodeKind::WorkTableScan(w) => exprs.extend(w.filter.iter()),
         NodeKind::TransitionScan(t) => exprs.extend(t.filter.iter()),
         NodeKind::Filter(f) => exprs.push(&f.predicate),
+        NodeKind::BindCtes(b) => exprs.extend(b.binds.iter().flat_map(|b| &b.params)),
         NodeKind::Project(p) => exprs.extend(p.exprs.iter()),
         NodeKind::ProjectSet(p) => exprs.extend(p.exprs.iter()),
         NodeKind::NestedLoop(n) => {
@@ -777,8 +779,15 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     let n = st.subplans.len();
     let mut visited = vec![false; n];
     let mut outer: Vec<Vec<String>> = Vec::new();
+    // The bodies that read outer columns are annotated where they are given them.
+    let mut bound: Vec<usize> = Vec::new();
+    each_node(st, root, &mut |node| {
+        if let NodeKind::BindCtes(b) = &node.kind {
+            bound.extend(b.binds.iter().map(|b| b.cte_id as usize));
+        }
+    });
     ann(st, root, Pending::default(), &mut outer, &mut visited)?;
-    for i in 0..st.ctes.len() {
+    for i in (0..st.ctes.len()).filter(|i| !bound.contains(i)) {
         ann_cte_body(st, i, &mut outer, &mut visited)?;
     }
     for i in 0..n {
@@ -880,6 +889,17 @@ fn ann(
         let mut inner = pend;
         inner.filters.push((f.predicate.clone(), level));
         return ann(st, &mut f.input, inner, outer, visited);
+    }
+    if let NodeKind::BindCtes(b) = &mut node.kind {
+        node.props.clear();
+        for bind in &b.binds {
+            let args = render_all(st, &bind.params, Scope { level, qualify: true, outer: outer.as_slice() })?;
+            outer.push(args);
+            let res = ann_cte_body(st, bind.cte_id as usize, outer, visited);
+            outer.pop();
+            res?;
+        }
+        return ann(st, &mut b.input, pend, outer, visited);
     }
     let drops_junk = drops_junk(node);
     if let NodeKind::Project(p) = &mut node.kind {
@@ -1271,7 +1291,7 @@ pub fn explain_plan(
 /// Is `kind` rendered as a node in the EXPLAIN tree? (`Project` and `Filter` are folded into their
 /// child, see the label table.) Fully implemented.
 pub fn is_shown(kind: &NodeKind) -> bool {
-    !matches!(kind, NodeKind::Project(_) | NodeKind::Filter(_))
+    !matches!(kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::BindCtes(_))
 }
 
 #[cfg(test)]

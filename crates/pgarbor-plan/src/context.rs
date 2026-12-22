@@ -8,7 +8,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundCte;
 use pgarbor_types::{Datum, TypeId};
 
-use crate::plan::{CteDef, SubPlanDef};
+use crate::plan::{CteBind, CteDef, SubPlanDef};
 use crate::wanted::Wanted;
 
 /// Planner switches (PG `enable_*` GUCs and EXPLAIN needs).
@@ -122,6 +122,9 @@ pub struct PlannerState<'a> {
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
+    /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
+    /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
+    pub cte_binds: Vec<CteBind>,
     /// Bound CTE definitions of each enclosing query level (innermost last), for CteScan planning.
     pub cte_scopes: Vec<std::sync::Arc<CteScope>>,
     /// `cte_scopes` as it stood when each query level (index = level id) was entered. Sub-links and
@@ -167,6 +170,7 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             ctes: Vec::new(),
+            cte_binds: Vec::new(),
             wanted: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),

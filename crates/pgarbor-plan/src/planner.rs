@@ -287,7 +287,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
     let passes_on = match &lp.node {
         LogicalNode::Project(p) => !p.has_srf,
         LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
-        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if passes_on {
@@ -345,6 +345,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::LockRows(l) => plan_lock_rows(st, l),
+        LogicalNode::BindCtes(b) => crate::cte::plan_bind_ctes(st, b),
     }
 }
 
@@ -765,6 +766,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::Limit(_)
         | NodeKind::Distinct(_)
         | NodeKind::LockRows(_)
+        | NodeKind::BindCtes(_)
         | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {

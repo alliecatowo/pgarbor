@@ -230,7 +230,12 @@ impl PlanNode {
             | NodeKind::Sort(_)
             | NodeKind::Materialize(_) => true,
             // These pass the question to their input; a `Result` without one cannot go back.
-            NodeKind::Result(_) | NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::Limit(_) | NodeKind::Append(_) => {
+            NodeKind::Result(_)
+            | NodeKind::Filter(_)
+            | NodeKind::Project(_)
+            | NodeKind::BindCtes(_)
+            | NodeKind::Limit(_)
+            | NodeKind::Append(_) => {
                 !children.is_empty() && children.iter().all(|c| c.supports_backward_scan())
             }
             _ => false,
@@ -266,6 +271,7 @@ impl PlanNode {
             NodeKind::Append(n) => n.children.iter().collect(),
             NodeKind::Materialize(n) => vec![&n.input],
             NodeKind::LockRows(n) => vec![&n.input],
+            NodeKind::BindCtes(n) => vec![&n.input],
             NodeKind::ModifyTable(n) => vec![&n.input],
         }
     }
@@ -299,6 +305,7 @@ impl PlanNode {
             NodeKind::Append(n) => n.children.iter_mut().collect(),
             NodeKind::Materialize(n) => vec![&mut n.input],
             NodeKind::LockRows(n) => vec![&mut n.input],
+            NodeKind::BindCtes(n) => vec![&mut n.input],
             NodeKind::ModifyTable(n) => vec![&mut n.input],
         }
     }
@@ -358,6 +365,8 @@ pub enum NodeKind {
     Materialize(Box<MaterializeNode>),
     /// `SELECT ... FOR UPDATE/SHARE`.
     LockRows(Box<LockRowsNode>),
+    /// Gives the WITH queries of a level the outer columns they read.
+    BindCtes(Box<BindCtesNode>),
     ModifyTable(Box<ModifyTableNode>),
 }
 
@@ -725,6 +734,26 @@ pub struct CteScan {
     /// The name of the range table entry (EXPLAIN).
     pub alias: String,
     pub filter: Option<BoundExpr>,
+}
+
+/// Top of a query level whose WITH queries read columns from around it: every (re)start of the level gives them the
+/// present values of those columns and forgets what they, and what depends on them, returned for the values before.
+/// Output row = the input's. EXPLAIN does not show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindCtesNode {
+    pub input: PlanNode,
+    pub binds: Vec<CteBind>,
+    /// Every CTE of the level that depends on the values: those of `binds` and the ones that read them.
+    pub ctes: Vec<u32>,
+    /// The sub-plans of the level that depend on the values in the same way.
+    pub subplans: Vec<u32>,
+}
+
+/// The body of CTE `cte_id` reads `params[i]` as `OuterRef { levels_up: 0, index: i }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteBind {
+    pub cte_id: u32,
+    pub params: Vec<BoundExpr>,
 }
 
 /// Working-table scan (only inside the recursive term of `CteDef::Recursive`).

@@ -57,6 +57,7 @@ mod rename_stored_text;
 mod server_files;
 mod database_locale;
 mod shared_catalog_ddl;
+mod correlated_queries;
 mod sql_analyze_statistics;
 mod window_user_aggregate;
 mod sql_branch_admin;

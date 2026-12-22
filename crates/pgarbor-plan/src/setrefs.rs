@@ -243,6 +243,7 @@ fn grouping_mode(node: &PlanNode) -> GroupingMode {
         NodeKind::Distinct(n) => grouping_mode(&n.input),
         NodeKind::Materialize(n) => grouping_mode(&n.input),
         NodeKind::LockRows(n) => grouping_mode(&n.input),
+        NodeKind::BindCtes(n) => grouping_mode(&n.input),
         NodeKind::WindowAgg(n) => grouping_mode(&n.input),
         _ => GroupingMode::Absent,
     }
@@ -496,6 +497,11 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
         NodeKind::Filter(n) => f(&mut n.predicate, Scope::Input)?,
         NodeKind::Project(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
         NodeKind::ProjectSet(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
+        NodeKind::BindCtes(n) => {
+            for bind in &mut n.binds {
+                each_vec(&mut bind.params, Scope::Input, f)?;
+            }
+        }
         NodeKind::NestedLoop(n) => {
             each_opt(&mut n.qual, Scope::Input, f)?;
             each_vec(&mut n.inner_params, Scope::Outer, f)?;
@@ -646,7 +652,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 }
 
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
-fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
+pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
@@ -707,6 +713,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
         NodeKind::Filter(n) => out.push(&n.predicate),
         NodeKind::Project(n) => out.extend(n.exprs.iter()),
         NodeKind::ProjectSet(n) => out.extend(n.exprs.iter()),
+        NodeKind::BindCtes(n) => out.extend(n.binds.iter().flat_map(|b| &b.params)),
         NodeKind::NestedLoop(n) => {
             out.extend(n.qual.iter());
             out.extend(n.inner_params.iter());

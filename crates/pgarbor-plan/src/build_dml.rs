@@ -148,9 +148,11 @@ pub(crate) fn with_ctes<'a, T>(
         return f(st);
     }
     cte::register_ctes(st, ctes)?;
-    let result = f(&mut *st);
-    cte::unregister_ctes(st);
-    result
+    let result = f(&mut *st)?;
+    if !cte::unregister_ctes(st).is_empty() {
+        return Err(PgError::internal("WITH query of a data-modifying statement reads outer columns"));
+    }
+    Ok(result)
 }
 
 pub(crate) fn in_level<'a, T>(

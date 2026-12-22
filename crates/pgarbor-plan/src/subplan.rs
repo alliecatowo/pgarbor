@@ -101,9 +101,8 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
         _ => 0.0,
     };
     let mut root = planner::plan_query_share(&mut *st, &subquery, fraction)?;
-    let root_level = root.level;
-    // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
-    let mut corr = correlate_body(&mut root, &|level| st.levels_below(level, root_level).unwrap_or(0))?;
+    let mut corr = Correlation::default();
+    correlate_body(st, &mut root, &mut corr)?;
     // An aggregate this level evaluates for the sub-query is a result of its Aggregate node.
     for arg in &mut corr.args {
         let ExprKind::Column(c) = &arg.kind else { continue };
@@ -167,31 +166,38 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
 // ---------------------------------------------------------------------------------------------
 
 /// Result of rewriting the references of one sub-plan body.
-struct Correlation {
+pub(crate) struct Correlation {
+    /// `(levels_up, rt_index, attnum)` of each parameter as the body's own level writes it.
+    keys: Vec<(u32, u32, i16)>,
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
-    args: Vec<BoundExpr>,
+    pub(crate) args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
     volatility: Volatility,
 }
 
+impl Default for Correlation {
+    fn default() -> Self {
+        Correlation { keys: Vec::new(), args: Vec::new(), volatility: Volatility::Immutable }
+    }
+}
+
 /// Rewrite every outer `Column` of the sub-plan tree `root` into a parameter (module docs, step 2).
-/// `below` tells how many query levels a node's level is under the root's.
-fn correlate_body(root: &mut PlanNode, below: &dyn Fn(u32) -> u32) -> Result<Correlation> {
-    let mut keys: Vec<(u32, u32, i16)> = Vec::new();
-    let mut args: Vec<BoundExpr> = Vec::new();
-    let mut volatility = Volatility::Immutable;
+/// The trees of a body that has two share `corr`.
+pub(crate) fn correlate_body(st: &PlannerState, root: &mut PlanNode, corr: &mut Correlation) -> Result<()> {
+    let Correlation { keys, args, volatility } = corr;
+    let root_level = root.level;
     visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
-        let below = below(level);
+        // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
+        let below = st.levels_below(level, root_level).unwrap_or(0);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, &mut keys, &mut args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, keys, args) })?;
         let v = rewritten.volatility();
-        if v > volatility {
-            volatility = v;
+        if v > *volatility {
+            *volatility = v;
         }
         *x = rewritten;
         Ok(())
-    })?;
-    Ok(Correlation { args, volatility })
+    })
 }
 
 /// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
@@ -358,6 +364,11 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
         }
         NodeKind::Project(n) => {
             visit_vec(&mut n.exprs, f)?;
+        }
+        NodeKind::BindCtes(n) => {
+            for bind in &mut n.binds {
+                visit_vec(&mut bind.params, f)?;
+            }
         }
         NodeKind::ProjectSet(n) => {
             visit_vec(&mut n.exprs, f)?;

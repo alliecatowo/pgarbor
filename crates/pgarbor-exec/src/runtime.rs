@@ -197,6 +197,10 @@ pub struct CteRt {
     pub stream: RecStream,
     /// [`Runtime::epoch`] as the operators of the body see it.
     pub epoch: u64,
+    /// The outer columns the body reads, as its `OuterRef { levels_up: 0, .. }` (`BindCtes` sets them).
+    pub params: Option<Rc<Vec<Datum>>>,
+    /// The operators of the body are to be started again before the next row is read.
+    pub restart: bool,
     /// With statistics: the store PostgreSQL's scans of it share.
     pub(crate) store: Option<SharedStore>,
     /// With statistics: the `Recursive Union` node.

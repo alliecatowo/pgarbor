@@ -63,6 +63,8 @@ pub enum LogicalNode {
     Distinct(Box<LogicalDistinct>),
     SetOp(Box<LogicalSetOp>),
     LockRows(Box<LogicalLockRows>),
+    /// The level's WITH queries read columns from around it ([`crate::plan::BindCtesNode`]).
+    BindCtes(Box<LogicalBindCtes>),
 }
 
 /// What a leaf scan reads.
@@ -252,6 +254,13 @@ pub struct LogicalSetOp {
 pub enum LogicalSetKind {
     UnionAll,
     Setop(SetOpCmd),
+}
+
+/// Top of a query level some of whose WITH queries read outer columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalBindCtes {
+    pub input: LogicalPlan,
+    pub binds: Vec<crate::plan::CteBind>,
 }
 
 /// Row locking above a join tree (`FOR UPDATE`).
