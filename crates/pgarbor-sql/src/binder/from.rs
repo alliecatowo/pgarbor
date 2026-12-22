@@ -427,7 +427,20 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             return register_entry(b, entry);
         }
     }
-    let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, pos))?;
+    let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
+        Ok(rel) => rel,
+        Err(e) if qn.schema.is_none() && qn.catalog.is_none() && cte::is_future_cte(b, &qn.name) => {
+            // PG `errorMissingRTE`: a WITH item that cannot be referenced from here (forward or self reference).
+            let e = e
+                .with_detail(format!(
+                    "There is a WITH item named \"{}\", but it cannot be referenced from this part of the query.",
+                    qn.name
+                ))
+                .with_hint("Use WITH RECURSIVE, or re-order the WITH items to remove forward references.");
+            return Err(at(e, pos));
+        }
+        Err(e) => return Err(at(e, pos)),
+    };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
     if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
