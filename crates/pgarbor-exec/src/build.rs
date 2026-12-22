@@ -8,9 +8,9 @@
 //!    numbered after the main tree in `id` order, then CTEs in `id` order; `explain_exec` maps the
 //!    resulting `PlanStream::actuals()` vector onto the plan in exactly that order);
 //! 3. builds a `SubPlanRt` per `Plan::subplans` entry and a `CteRt` per `Plan::ctes` entry;
-//! 4. runs the data-modifying CTEs eagerly (`node_cte::run_modify_ctes`, only when the plan has any),
-//!    because PG executes them to completion even when unreferenced;
-//! 5. returns the resumable [`PlanStream`].
+//! 4. returns the resumable [`PlanStream`]. Nothing has executed yet: a plan that writes runs as a
+//!    whole on the first fetch, data-modifying CTEs first (PG runs them to completion even when
+//!    unreferenced).
 //! Per-node builders live in the `node_*` modules and have the signature
 //! `fn(node: &PlanNode, spec: &<NodeStruct>, b: &mut BuildCtx) -> Result<Box<dyn RowSource>>`:
 //! they COPY what they need out of the plan node (module `runtime` docs: operators own their data)
@@ -132,19 +132,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
             && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
     let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
-    let mut cte_events = Vec::new();
-    if modify_ctes {
-        let outer = cx.stmt.view.clone();
-        cx.stmt.view = view.clone().or_else(|| outer.clone());
-        // Their row events are this statement's: they fire with the main plan's, when it ends.
-        let caller_events = std::mem::take(&mut cx.stmt.after);
-        let ran = node_cte::run_modify_ctes(&mut Executor::new(&mut rt, cx));
-        cte_events = std::mem::replace(&mut cx.stmt.after, caller_events);
-        cx.stmt.view = outer;
-        ran?;
-    }
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
-    stream.after = cte_events;
+    stream.writes = modify_ctes
+        || matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     Ok(stream)
 }
