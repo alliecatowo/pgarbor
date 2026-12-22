@@ -199,15 +199,30 @@ pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
-    let tokens = match Tokenizer::new(&dialect, sql).tokenize_with_location() {
-        Ok(t) => t,
-        Err(e) => {
-            let err = syntax_error::translate_tokenizer_error(&e.message, e.location, src)?;
-            return Err(err);
-        }
+    let tokenize = |text: &str| match Tokenizer::new(&dialect, text).tokenize_with_location() {
+        Ok(t) => Ok(t),
+        Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
     };
-
-    Ok(tokens)
+    let mut tokens = tokenize(sql)?;
+    // sqlparser's `@-` branch swallows the character after the operator. Lex those places as `^-`
+    // (two one-character tokens); `spell_operator_runs` reads the real name from the source text.
+    let mut patched = sql.as_bytes().to_vec();
+    loop {
+        let mut changed = false;
+        for token in &tokens {
+            let Some(at) = src.byte_offset(token.span.start) else { continue };
+            let rest = sql.get(at..).unwrap_or("");
+            if rest.starts_with("@-") && !rest.starts_with("@-@") && patched.get(at) == Some(&b'@') {
+                patched[at] = b'^';
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(tokens);
+        }
+        let text = std::str::from_utf8(&patched).map_err(|_| PgError::internal("patched query text"))?;
+        tokens = tokenize(text)?;
+    }
 }
 
 fn parse_ranges(
@@ -6747,6 +6762,25 @@ mod tablesample_tests {
             let toks = Tokenizer::new(&PostgreSqlDialect {}, prefix).tokenize_with_location().unwrap_or_default();
             assert!(!toks.is_empty());
             assert_eq!(follows_relation(&toks), relation, "{prefix}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod at_minus_tests {
+    use super::*;
+
+    #[test]
+    fn at_minus_does_not_swallow_the_next_character() {
+        for sql in ["SELECT 2 @- 3", "SELECT @-(-5)", "SELECT @- -5"] {
+            let src = SourceMap::new(sql);
+            let tokens = tokenize_batch(sql, &src).unwrap_or_default();
+            let text: String = tokens
+                .iter()
+                .filter_map(|t| token_bytes(&src, &t.span).ok())
+                .map(|(start, end)| src.slice(start, end))
+                .collect();
+            assert_eq!(text, sql);
         }
     }
 }
