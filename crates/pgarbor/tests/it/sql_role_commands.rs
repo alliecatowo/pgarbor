@@ -2,7 +2,17 @@
 use crate::support;
 
 use pgarbor::{Database, Session};
-use support::{execute, session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+/// The one text column that `sql` returns.
+fn texts(s: &mut Session, sql: &str) -> Vec<String> {
+    let rows = rows(s, sql);
+    rows.into_iter().map(|row| match row.into_iter().next() {
+        Some(Datum::Text(t)) => t,
+        other => panic!("expected text from {sql}: {other:?}"),
+    }).collect()
+}
 
 /// The error of `sql`: SQLSTATE, message and detail.
 fn refused(s: &mut Session, sql: &str) -> (String, String, String) {
@@ -68,4 +78,40 @@ fn a_granted_role_is_a_name() {
     let columns = "column names cannot be included in GRANT/REVOKE ROLE".to_string();
     assert_eq!(refused(&mut s, "GRANT a (x) TO c"), ("0LP01".into(), columns, String::new()));
     execute(&mut s, "GRANT a TO current_user; ALTER ROLE ALL SET work_mem = '5MB'");
+}
+
+#[test]
+fn maintenance_needs_the_maintain_privilege() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE t (a int); CREATE INDEX i ON t (a); INSERT INTO t VALUES (1);
+         CREATE MATERIALIZED VIEW m AS SELECT a FROM t; CREATE UNIQUE INDEX mi ON m (a);
+         CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); CREATE INDEX pi ON p (a);
+         CREATE ROLE nobody; CREATE ROLE keeper; GRANT MAINTAIN ON t, m, p, p1 TO keeper; SET ROLE nobody",
+    );
+    let maintain = [
+        ("CLUSTER t USING i", "table t"),
+        ("CLUSTER t", "table t"),
+        ("CLUSTER m USING mi", "materialized view m"),
+        ("REINDEX TABLE t", "table t"),
+        ("REINDEX TABLE CONCURRENTLY t", "table t"),
+        ("REINDEX INDEX i", "index i"),
+        ("REINDEX INDEX pg_class_oid_index", "index pg_class_oid_index"),
+        ("REFRESH MATERIALIZED VIEW m", "materialized view m"),
+        ("REFRESH MATERIALIZED VIEW t", "table t"),
+    ];
+    for (sql, what) in maintain {
+        assert_eq!(refused(&mut s, sql), ("42501".into(), format!("permission denied for {what}"), String::new()), "{sql}");
+    }
+    assert_eq!(refused(&mut s, "REINDEX DATABASE").1, "must be owner of database postgres");
+    // The holder reads nothing of the tables: the view's owner does.
+    execute(&mut s, "RESET ROLE; SET ROLE keeper; CLUSTER t USING i; CLUSTER t; CLUSTER m USING mi; REINDEX TABLE t; REINDEX INDEX i");
+    execute(&mut s, "REFRESH MATERIALIZED VIEW m; REFRESH MATERIALIZED VIEW CONCURRENTLY m");
+    // Of a partitioned table, only the partitions the role may maintain are clustered.
+    execute(&mut s, "CLUSTER p USING pi; RESET ROLE");
+    let marked = "SELECT indrelid::regclass::text FROM pg_index WHERE indisclustered AND indrelid IN ('p1'::regclass, 'p2'::regclass)";
+    assert_eq!(texts(&mut s, marked), ["p1"]);
 }
