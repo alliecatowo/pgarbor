@@ -25,7 +25,7 @@
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::persist::is_bootstrapped;
@@ -48,7 +48,12 @@ pub(crate) struct DbInner {
     pub(crate) path: PathBuf,
     /// Open time as timestamptz us since 2000-01-01 (`pg_postmaster_start_time()`).
     pub(crate) start_time_us: i64,
+    /// See [`Database::on_branch_renamed`].
+    pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
 }
+
+/// Called after a branch was renamed; returns whether to stay registered.
+pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// An open database (module docs).
 #[derive(Clone)]
@@ -78,6 +83,7 @@ impl Database {
                 opts,
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
+                rename_hooks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -95,6 +101,17 @@ impl Database {
     /// Options the database was opened with.
     pub fn options(&self) -> &OpenOptions {
         &self.inner.opts
+    }
+
+    /// Run `hook` after every branch rename through this database (SQL or API), before the rename
+    /// call returns, until it returns `false`. It must not rename branches, and as the database
+    /// keeps it, it must not hold a `Database` itself (hold a `Weak` to its owner).
+    pub fn on_branch_renamed(&self, hook: impl Fn() -> bool + Send + Sync + 'static) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
+    }
+
+    pub(crate) fn branch_renamed(&self) {
+        self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).retain(|hook| hook());
     }
 
     /// The notification hub (the wire layer registers wake-up callbacks per session pid).

@@ -5,7 +5,7 @@
 //! ## Files (next to the database)
 //! * `<db>.serve.json` - [`crate::reports::ServeInfo`] as pretty JSON, `format = "pgarbor-serve/1"`.
 //!   Written atomically (write `<db>.serve.json.tmp`, `fsync`, `rename`) by `serve` after the listener
-//!   is up; rewritten whenever listeners change (on-demand listeners); removed on clean shutdown.
+//!   is up; rewritten whenever listeners change (on-demand listeners) or a branch is renamed; removed on clean shutdown.
 //! * `<db>.serve.sock` - control socket (unix only, see `control.rs`). If the path would exceed
 //!   100 bytes use `<temp_dir>/pgarbor-<16 hex of DefaultHasher(db absolute path)>.sock`.
 //!

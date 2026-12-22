@@ -132,8 +132,13 @@ fn resolve_listen_branch(db: &Database, req: &Request) -> Result<BoundBranch, Cl
 }
 
 /// The running listeners, primary first, each with its branch's current name.
+///
+/// Lock order: `entries` before the serve info.
 #[cfg(unix)]
-fn listener_records(state: &UnixState) -> Vec<crate::reports::ListenerInfo> {
+fn listener_records(
+    state: &UnixState,
+    entries: &std::collections::HashMap<BranchId, OnDemand>,
+) -> Vec<crate::reports::ListenerInfo> {
     let branches = state.db.list_branches(false).unwrap_or_default();
     let record = |id: &BranchId, started_as: &str, host: &str, port: u16| {
         let id = id.to_hyphenated();
@@ -153,9 +158,7 @@ fn listener_records(state: &UnixState) -> Vec<crate::reports::ListenerInfo> {
         on_demand: false,
         ..record(&cfg.primary_branch_id, &cfg.primary_branch, &cfg.primary_host, cfg.primary_port)
     }];
-    if let Ok(entries) = state.entries.lock() {
-        out.extend(entries.iter().map(|(id, e)| record(id, &e.branch, &e.host, e.port)));
-    }
+    out.extend(entries.iter().map(|(id, e)| record(id, &e.branch, &e.host, e.port)));
     out
 }
 
@@ -217,6 +220,15 @@ impl ControlServer {
                 entries: std::sync::Mutex::new(std::collections::HashMap::new()),
                 workers: std::sync::Mutex::new(Vec::new()),
             });
+            // Branch names change without any listener changing (`pgarbor_rename_branch`).
+            let hook_state = std::sync::Arc::downgrade(&state);
+            let hook_info = std::sync::Arc::downgrade(&info);
+            state.db.on_branch_renamed(move || {
+                let (Some(state), Some(info)) = (hook_state.upgrade(), hook_info.upgrade()) else { return false };
+                relabel_info(&info, &state);
+                !state.stopped.load(std::sync::atomic::Ordering::Acquire)
+            });
+            relabel_info(&info, &state);
             let thread_state = std::sync::Arc::clone(&state);
             let thread_info = std::sync::Arc::clone(&info);
             let path_for_thread = socket_path.clone();
@@ -299,12 +311,13 @@ impl ControlServer {
             }
             let _ = std::fs::remove_file(&self.socket_path);
             if !already_stopped {
+                let listeners = self.listeners();
                 let mut info = self
                     .info
                     .lock()
                     .map_err(|_| CliError::internal("serve info lock poisoned"))?;
                 info.control = None;
-                info.listeners = self.listeners();
+                info.listeners = listeners;
                 crate::serve_registry::write_info(&self.state.cfg.db_path, &info)?;
             }
             Ok(())
@@ -317,7 +330,8 @@ impl ControlServer {
     pub fn listeners(&self) -> Vec<crate::reports::ListenerInfo> {
         #[cfg(unix)]
         {
-            listener_records(&self.state)
+            let entries = self.state.entries.lock().unwrap_or_else(|e| e.into_inner());
+            listener_records(&self.state, &entries)
         }
         #[cfg(not(unix))]
         { Vec::new() }
@@ -331,10 +345,29 @@ impl Drop for ControlServer {
 
 #[cfg(unix)]
 fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo>>, state: &UnixState) {
+    let Ok(entries) = state.entries.lock() else { return };
     if let Ok(mut record) = info.lock() {
-        record.listeners = listener_records(state);
+        record.listeners = listener_records(state, &entries);
         let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
     }
+}
+
+/// Give the recorded listeners their branches' current names after a rename. It leaves `entries`
+/// alone: a forwarded branch command renames while holding it.
+#[cfg(unix)]
+fn relabel_info(info: &std::sync::Mutex<crate::reports::ServeInfo>, state: &UnixState) {
+    let Ok(mut record) = info.lock() else { return };
+    if state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let branches = state.db.list_branches(false).unwrap_or_default();
+    for listener in &mut record.listeners {
+        let id = listener.branch_id.as_deref();
+        if let Some(branch) = branches.iter().find(|b| Some(b.id.as_str()) == id) {
+            listener.branch.clone_from(&branch.name);
+        }
+    }
+    let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
 }
 
 /// Run a forwarded branch command on the served database.
@@ -596,5 +629,50 @@ mod tests {
         template.listen.push(pgarbor_wire::ListenAddr::Unix { dir: PathBuf::from("/tmp/pgsock"), port: 5432 });
         let cfg_with = ControlConfig { template, ..cfg_without };
         assert_eq!(primary_socket_dir(&cfg_with), Some("/tmp/pgsock".to_owned()));
+    }
+
+    #[test]
+    fn serve_info_follows_a_sql_rename_of_the_served_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("test.pga");
+        let db = Database::create(&path, Default::default()).expect("create");
+        let main = db.list_branches(false).expect("branches").remove(0);
+        let served = crate::reports::ListenerInfo {
+            branch: main.name.clone(),
+            branch_id: Some(main.id.clone()),
+            host: "127.0.0.1".into(),
+            port: 5432,
+            socket_dir: None,
+            on_demand: false,
+        };
+        let info = crate::reports::ServeInfo {
+            format: crate::serve_registry::INFO_FORMAT.into(),
+            pid: std::process::id(),
+            db_path: path.display().to_string(),
+            db_uuid: db.engine().container().db_uuid().to_hyphenated(),
+            started_unix_ms: 0,
+            listeners: vec![served],
+            control: None,
+        };
+        crate::serve_registry::write_info(&path, &info).expect("write");
+        let control = ControlServer::start(
+            db.clone(),
+            ControlConfig {
+                db_path: path.clone(),
+                primary_branch: main.name.clone(),
+                primary_branch_id: BranchId::parse(&main.id).expect("id"),
+                primary_host: "127.0.0.1".into(),
+                primary_port: 5432,
+                template: ServerConfig::loopback("main"),
+            },
+        )
+        .expect("control");
+        let mut session = db.session("main", Default::default()).expect("session");
+        for sql in ["SELECT pgarbor_rename_branch('main', 'trunk')", "SELECT pgarbor_create_branch('main', 'trunk')"] {
+            session.simple_query(sql).expect(sql);
+        }
+        let read = crate::serve_registry::read_info(&path).expect("read").expect("live");
+        assert_eq!(read.listeners[0].branch, "trunk");
+        control.stop().expect("stop");
     }
 }

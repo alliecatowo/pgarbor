@@ -143,6 +143,7 @@ impl Database {
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<BranchInfo> {
         stack::deep(|| {
             let rec = self.inner.engine.rename_branch(&BranchRef::name(old), new)?;
+            self.branch_renamed();
             info_of(self, &rec)
         })
     }
