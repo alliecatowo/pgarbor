@@ -30,6 +30,7 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 /// RETURNING (tag from the stream), `Command` for DML without RETURNING.
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
+    crate::perm::require_plan_functions(&cx.se, plan)?;
     let mut stream = open_plan(plan, cx)?;
     if for_cursor && stream.locks_rows {
         // PG locks a row when it is fetched, not when the cursor opens.
