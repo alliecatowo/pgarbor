@@ -36,7 +36,6 @@ pub mod join;
 pub mod logical;
 pub mod plan;
 pub mod planner;
-mod predicate;
 pub mod pushdown;
 pub mod setop;
 pub mod setrefs;

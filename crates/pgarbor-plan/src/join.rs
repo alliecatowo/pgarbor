@@ -921,6 +921,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for k in n.bounds.eq.iter_mut() {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => map_in_place(e, f)?,
+                    KeyEq::IsNull => {}
                 }
             }
             map_range(&mut n.bounds.lower, f)?;

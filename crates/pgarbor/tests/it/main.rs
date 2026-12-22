@@ -64,3 +64,4 @@ mod plpgsql_call_targets;
 mod plpgsql_compiled_names;
 mod record_shape_paths;
 mod record_shape_reassign;
+mod index_conditions;
