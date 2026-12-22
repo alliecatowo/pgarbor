@@ -1202,10 +1202,10 @@ fn make_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// C `printf("%g")`.
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if x.is_infinite() {
-        return if x < 0.0 { "-inf".to_string() } else { "inf".to_string() };
+        return if x < 0.0 { "-Infinity".to_string() } else { "Infinity".to_string() };
     }
     if x == 0.0 {
         return if x.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
@@ -1996,6 +1996,8 @@ mod tests {
     #[test]
     fn g_format() {
         assert_eq!(fmt_g(-1e20), "-1e+20");
+        // PostgreSQL's own printf spells the special values like this.
+        assert_eq!((fmt_g(f64::NAN), fmt_g(f64::NEG_INFINITY)), ("NaN".to_string(), "-Infinity".to_string()));
         assert_eq!(fmt_g(61.0), "61");
         assert_eq!(fmt_g(0.5), "0.5");
         assert_eq!(fmt_g(1234567.0), "1.23457e+06");

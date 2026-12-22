@@ -296,10 +296,10 @@ fn interval_of(d: &Datum) -> Result<Interval> {
 /// C `%g` (precision 6) for the out-of-range percentile message.
 fn fmt_g(v: f64) -> String {
     if v.is_nan() {
-        return "nan".to_string();
+        return "NaN".to_string();
     }
     if v.is_infinite() {
-        return if v > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+        return if v > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
     }
     if v == 0.0 {
         return if v.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
@@ -682,6 +682,6 @@ mod tests {
         assert_eq!(fmt_g(1e-5), "1e-05");
         assert_eq!(fmt_g(0.0001), "0.0001");
         assert_eq!(fmt_g(1e20), "1e+20");
-        assert_eq!(fmt_g(f64::NAN), "nan");
+        assert_eq!(fmt_g(f64::NAN), "NaN");
     }
 }
