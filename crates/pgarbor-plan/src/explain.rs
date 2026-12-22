@@ -222,6 +222,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             Some(ExprKind::FuncCall(call)) => format!("Function Scan on {}", quote_identifier(&call.name)?),
             _ => return Err(PgError::new(SqlState::INTERNAL_ERROR, "function scan without a function call")),
         },
+        NodeKind::TransitionScan(_) => "Named Tuplestore Scan".to_string(),
         NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
             return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
@@ -297,9 +298,13 @@ struct Scope<'x> {
 /// `PlanColumnNamer` plus the forms it cannot render: whole-row (`t.*`) and system columns (`t.ctid`).
 struct PropNamer {
     base: PlanColumnNamer,
+    windows: Vec<(BoundExpr, String)>,
 }
 
 impl ColumnNamer for PropNamer {
+    fn window_call(&self, call: &BoundExpr) -> Option<String> {
+        self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
+    }
     fn column(&self, col: &ColumnRef) -> Option<String> {
         if col.levels_up != 0 || col.attnum > 0 {
             return self.base.column(col);
@@ -331,22 +336,46 @@ impl ColumnNamer for PropNamer {
     }
 }
 
-/// Whether `e` contains a window function call.
-fn has_window_func(e: &BoundExpr) -> bool {
-    let mut found = false;
-    e.walk(&mut |x: &BoundExpr| -> bool {
-        if matches!(x.kind, ExprKind::WindowFunc(_)) {
-            found = true;
+/// `f(args) [FILTER (WHERE ..)] OVER w` for every window call computed by `node` or below it. PG
+/// parenthesizes a call that an upper node merely passes through (its `Var` points at a non-`Var`).
+fn window_texts(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    sc: Scope<'_>,
+    own: bool,
+    out: &mut Vec<(BoundExpr, String)>,
+) -> Result<()> {
+    if let NodeKind::WindowAgg(w) = &node.kind {
+        let first = node.vars.len().saturating_sub(w.funcs.len());
+        for (expr, call) in node.vars.iter().skip(first).zip(&w.funcs) {
+            let args = if call.star { "*".to_string() } else { render_all(st, &call.args, sc)?.join(", ") };
+            let mut text = format!("{}({args})", quote_identifier(&call.name)?);
+            if let Some(filter) = &call.filter {
+                text.push_str(&format!(" FILTER (WHERE {})", render_one(st, filter, sc)?));
+            }
+            text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
+            out.push((expr.clone(), if own { text } else { format!("({text})") }));
         }
-        !found
-    });
-    found
+    }
+    for child in node.children() {
+        window_texts(st, child, sc, false, out)?;
+    }
+    Ok(())
 }
 
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
+    render_with_windows(st, e, sc, Vec::new())
+}
+
+fn render_with_windows(
+    st: &PlannerState<'_>,
+    e: &BoundExpr,
+    sc: Scope<'_>,
+    windows: Vec<(BoundExpr, String)>,
+) -> Result<String> {
     let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
-    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() } };
+    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() }, windows };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,
@@ -616,6 +645,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         }
         NodeKind::CteScan(c) => exprs.extend(c.filter.iter()),
         NodeKind::WorkTableScan(w) => exprs.extend(w.filter.iter()),
+        NodeKind::TransitionScan(t) => exprs.extend(t.filter.iter()),
         NodeKind::Filter(f) => exprs.push(&f.predicate),
         NodeKind::Project(p) => exprs.extend(p.exprs.iter()),
         NodeKind::ProjectSet(p) => exprs.extend(p.exprs.iter()),
@@ -902,13 +932,14 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             },
         };
         if let Some((exprs, lvl)) = src {
-            // PG prints window calls as `f(..) OVER w` (and parenthesized above their WindowAgg);
-            // the window-name table that needs is not wired into the namer yet.
-            if matches!(node.kind, NodeKind::WindowAgg(_)) || exprs.iter().any(has_window_func) {
-                return Err(PgError::unimplemented("PLN-15", "EXPLAIN VERBOSE output of window functions"));
-            }
             // PG `show_plan_tlist`: Vars are prefixed only when the range table has several entries.
-            let items = render_all(st, exprs, Scope { level: lvl, qualify: multi_relation(st), outer })?;
+            let scope = Scope { level: lvl, qualify: multi_relation(st), outer };
+            let mut windows = Vec::new();
+            window_texts(st, node, scope, true, &mut windows)?;
+            let mut items = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                items.push(render_with_windows(st, e, scope, windows.clone())?);
+            }
             if !items.is_empty() {
                 props.push(prop_list("Output", items));
             }
@@ -961,6 +992,7 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         NodeKind::FunctionScan(f) => push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::CteScan(c) => push_filter(st, &mut props, "Filter", c.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::WorkTableScan(w) => push_filter(st, &mut props, "Filter", w.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::TransitionScan(t) => push_filter(st, &mut props, "Filter", t.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::NestedLoop(n) => {
             if let Some(q) = &n.qual {
                 props.push(prop_text("Join Filter", render_one(st, q, sc_up)?));

@@ -56,7 +56,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
-use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, ProcKind};
+use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind, AGGREGATES};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, registry};
 use crate::window_funcs::WinFrame;
@@ -465,7 +465,9 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     let mut calls = Vec::with_capacity(n.aggs.len());
     for call in &n.aggs {
         let mut rt = build_call(call);
-        if builtin_aggregate(call.agg).is_none() {
+        if let Some(builtin) = builtin_equivalent(b.cx, call.agg)? {
+            rt.call.agg = builtin;
+        } else if builtin_aggregate(call.agg).is_none() {
             let catalog = CatalogCall::resolve(b.cx, call)?;
             // nodeAgg.c does not sort the input of an ordered-set aggregate itself; a transition
             // function written in SQL sees the rows in input order.
@@ -498,6 +500,28 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         input_done: false,
         cur: None,
     }))
+}
+
+/// The builtin aggregate that runs user aggregate `agg`, when the two share an `internal` state and
+/// the same builtin support functions. Only the builtin's own state can hold an `internal` value.
+fn builtin_equivalent(cx: &ExecContext, agg: Oid) -> Result<Option<Oid>> {
+    let snap = cx.se.env.snapshot();
+    let (Some(def), Some(function)) = (snap.aggregate_def(agg), snap.function(agg)) else { return Ok(None) };
+    if def.transtype != oids::INTERNAL {
+        return Ok(None);
+    }
+    let (Some(transfn), Some(finalfn)) = (builtin_proc(def.transfn), builtin_proc(def.finalfn)) else {
+        return Ok(None);
+    };
+    let found = AGGREGATES.iter().find(|a| {
+        a.transtype == oids::INTERNAL
+            && a.transfn == transfn.name
+            && a.finalfn == finalfn.name
+            && (a.kind == AggKind::Normal) == (def.kind == b'n')
+    });
+    let Some(found) = found else { return Ok(None) };
+    crate::perm::require_function_privilege(&cx.se, function)?;
+    Ok(Some(found.oid))
 }
 
 /// Static information of one aggregate call.

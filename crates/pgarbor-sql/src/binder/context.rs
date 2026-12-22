@@ -193,6 +193,8 @@ pub struct Binder<'a> {
     pub ctx: &'a BindContext<'a>,
     pub env: &'a CatalogEnv,
     pub src: &'a SourceMap,
+    /// Source of the stored view definition being bound, when it differs from `src`.
+    pub stored_src: Option<std::sync::Arc<SourceMap>>,
     /// NOTICEs collected for [`BindOutput::notices`].
     pub notices: Vec<PgError>,
     /// `$n` types (declared + inferred).
@@ -214,6 +216,8 @@ pub struct Binder<'a> {
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
+    /// Position of the first window call seen inside aggregate arguments.
+    pub agg_window_pos: Option<u32>,
     /// Binding a definition that is stored as text (a SQL-standard routine body): views stay range entries
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
@@ -235,11 +239,15 @@ pub struct Binder<'a> {
     /// A view that DML statements take as written, without automatic updating: the further bindings
     /// that give the rules of each view their OLD and NEW rows.
     pub plain_view: Option<Oid>,
+    /// The target being opened is that of a MERGE, which INSTEAD OF triggers do not handle yet.
+    pub merge_target: bool,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
     /// Scratch map for modules that need to remember a per-statement fact by name.
     pub scratch: HashMap<&'static str, String>,
+    /// The first `$n` bound in this statement: number and position.
+    pub first_param_ref: Option<(u32, Option<u32>)>,
     /// Identity option lists of the statement (`identity_opts`), consumed front to back by each
     /// identity column the binder processes.
     pub identity_groups: VecDeque<crate::identity_opts::IdentityGroup>,
@@ -282,6 +290,8 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             expanding_views: Vec::new(),
+            agg_window_pos: None,
+            stored_src: None,
             storing_definition: false,
             bare_outer: None,
             keep_virtual_columns: false,
@@ -289,8 +299,10 @@ impl<'a> Binder<'a> {
             inherited: Vec::new(),
             ruled_views: Vec::new(),
             plain_view: None,
+            merge_target: false,
             deps: Vec::new(),
             scratch: HashMap::new(),
+            first_param_ref: None,
             identity_groups: VecDeque::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,

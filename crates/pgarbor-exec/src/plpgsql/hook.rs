@@ -13,7 +13,7 @@ use pgarbor_catalog::model::ObjClass;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::deparse::query::statement_dependencies;
-use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransactionStmt};
+use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransactionStmt, TransitionTable};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -21,6 +21,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
 use crate::context::{ExecContext, PlAnalysis, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
+use crate::triggers::TransitionTables;
 
 thread_local! {
     static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
@@ -79,6 +80,7 @@ pub struct VarHook {
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
+    tables: Rc<TransitionTables>,
 }
 
 struct Lookup {
@@ -161,6 +163,9 @@ impl VarHook {
 }
 
 impl PlVarHook for VarHook {
+    fn transition_table(&self, name: &str) -> Option<TransitionTable> {
+        self.tables.get(name)
+    }
     fn resolve(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let found = self.reference(qualifier, name, pos)?;
         let ty = found.as_ref().map(|e| e.ty);
@@ -230,6 +235,7 @@ impl Interp {
             refs: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
+            tables: Rc::clone(&self.transition_tables),
         })
     }
 
@@ -286,13 +292,16 @@ impl Interp {
         ptypes: &[TypeId],
     ) -> Result<(Rc<BindOutput>, Rc<VarHook>)> {
         let (transform, first) = self.null_equals(cx, text, site, ptypes)?;
+        // A bound transition table holds the rows of one firing, and its name may hide a table: such
+        // a trigger function binds afresh every time.
+        let keep = self.transition_tables.is_empty();
         let kept = self.statements(cx);
         if first.is_some() {
             if let Some(m) = kept.borrow_mut().get_mut(&site) {
                 m.remove(text);
             }
         }
-        let earlier = kept.borrow().get(&site).and_then(|m| m.get(text)).cloned();
+        let earlier = keep.then(|| kept.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
             if cx.se.env.binds_like(&k.context) && k.transform == transform && k.params == ptypes {
                 let hook = self.make_hook();
@@ -316,7 +325,7 @@ impl Interp {
             cx.se.services.plpgsql_analyzed(key, analysis);
         }
         let bound = Rc::new(bound);
-        if bound.statement.is_plannable() && !other_branch {
+        if keep && bound.statement.is_plannable() && !other_branch {
             let statement = Rc::new(KeptStatement {
                 context: cx.se.env.binding_context(),
                 transform,
@@ -393,7 +402,7 @@ impl Interp {
         let (ptypes, pvalues) = self.param_values();
         let (bound, hook) = self.bind_kept(cx, &raws[0], text, site, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
-        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+        if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
@@ -601,7 +610,9 @@ impl Interp {
             let Some(raw) = raws.first() else {
                 return Ok(SpiResult::default());
             };
-            let mut bound = spi::bind(cx, raw, &types, None).map_err(decorate)?;
+            let tables = &self.transition_tables;
+            let dynhook = (!tables.is_empty()).then(|| Rc::new(DynamicHook(Rc::clone(tables))) as Rc<dyn PlVarHook>);
+            let mut bound = spi::bind(cx, raw, &types, dynhook).map_err(decorate)?;
             // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
             if !types.is_empty()
                 && matches!(
@@ -651,6 +662,21 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     for item in n.iter_mut().take(len).skip(from) {
         let old = std::mem::replace(item, PgError::notice(""));
         *item = old.with_context_line(line.to_string());
+    }
+}
+
+/// Binds dynamic SQL (EXECUTE), which sees the function's transition tables but not its variables.
+struct DynamicHook(Rc<TransitionTables>);
+
+impl PlVarHook for DynamicHook {
+    fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        Ok(None)
+    }
+    fn conflict(&self) -> PlConflict {
+        PlConflict::UseColumn
+    }
+    fn transition_table(&self, name: &str) -> Option<TransitionTable> {
+        self.0.get(name)
     }
 }
 

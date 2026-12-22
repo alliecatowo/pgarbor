@@ -813,7 +813,7 @@ fn validate_sql(
 }
 
 /// Bind one statement of the body of `f`. Its notices are passed on; the parameters are those of `f`.
-fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawStatement, storing: bool) -> Result<BoundStatement> {
+pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawStatement, storing: bool) -> Result<BoundStatement> {
     let inputs = || f.args.iter().filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic));
     let types: Vec<TypeId> = inputs().map(|a| TypeId::of(a.type_oid)).collect();
     let hook = SqlFunctionHook {

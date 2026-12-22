@@ -796,7 +796,11 @@ fn plpgsql_statement_syntax(text: &str) -> Option<(usize, PgError)> {
         }
         let stmt_start = match k.checked_sub(1).map(|p| &toks[p].1) {
             Some(PlTok::Other(';')) => true,
-            Some(PlTok::Word(w)) => matches!(w.as_str(), "begin" | "loop"),
+            // The `loop` of `END LOOP label` opens nothing: the word after it is the end label.
+            Some(PlTok::Word(w)) if w.as_str() == "loop" => {
+                !matches!(k.checked_sub(2).map(|p| &toks[p].1), Some(PlTok::Word(e)) if e.as_str() == "end")
+            }
+            Some(PlTok::Word(w)) => w.as_str() == "begin",
             _ => false,
         };
         if !stmt_start || PLPGSQL_STMT_WORDS.contains(&word.as_str()) {
@@ -1598,6 +1602,11 @@ mod tests {
         for ok in ["<< a >>\nBEGIN RETURN 1; END a", "<< a >>\nBEGIN RETURN 1; END a;", "BEGIN RETURN 1; END;", "BEGIN RETURN 1; END"] {
             assert_eq!(plpgsql_end_label_mismatch(ok), None, "{ok}");
         }
+    }
+
+    #[test]
+    fn plpgsql_end_loop_label_is_not_a_statement() {
+        assert!(plpgsql_statement_syntax("BEGIN <<a>> LOOP EXIT a; END LOOP a; END").is_none());
     }
 
     #[test]

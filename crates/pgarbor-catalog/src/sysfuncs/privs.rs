@@ -34,7 +34,7 @@
 //! - `row_security_active(table)` -> false (policies unsupported; relrowsecurity without policies
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
 //! - Foreign data/server/large object/parameter variants: `has_foreign_data_wrapper_privilege`,
-//!   `has_server_privilege`, `has_largeobject_privilege` -> NULL for any object (none exist);
+//!   `has_server_privilege` -> NULL for any object (none exist);
 //!   `has_parameter_privilege(name, priv)` true for superusers only.
 use super::CatalogCallCtx;
 use crate::acl::{self, AclObject, RoleGraph};
@@ -64,7 +64,6 @@ pub const NAMES: &[&str] = &[
     "has_type_privilege",
     "has_foreign_data_wrapper_privilege",
     "has_server_privilege",
-    "has_largeobject_privilege",
     "has_parameter_privilege",
     "pg_has_role",
     "row_security_active",
@@ -132,7 +131,6 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "has_tablespace_privilege" => simple_privilege(ctx, args, TABLESPACE_WORDS, resolve_tablespace),
         "has_type_privilege" => simple_privilege(ctx, args, USAGE_WORDS, resolve_type),
         "has_foreign_data_wrapper_privilege" | "has_server_privilege" => null_privilege(args, USAGE_WORDS),
-        "has_largeobject_privilege" => null_privilege(args, LARGEOBJECT_WORDS),
         "has_parameter_privilege" => has_parameter(ctx, args),
         "pg_has_role" => pg_has_role(ctx, args),
         "row_security_active" => row_security(ctx, args),
@@ -658,6 +656,27 @@ fn simple_privilege(
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    Ok(Datum::Bool(owned.check(&graph, user, mask)?))
+}
+
+/// `has_largeobject_privilege`: NULL for a missing object. The executor supplies `find` (owner and
+/// ACL), because large objects live outside the catalog snapshot.
+pub fn has_large_object_privilege(
+    env: &CatalogEnv,
+    args: &[Datum],
+    find: impl FnOnce(Oid) -> Result<Option<(Oid, Option<Acl>)>>,
+) -> Result<Datum> {
+    let p = split_args(args, 1)?;
+    let user = user_of(env, p.user, true)?;
+    let Ref::Id(oid) = obj_ref(&p.objs[0])? else {
+        return Err(PgError::internal("large object argument must be an oid"));
+    };
+    let mask = parse_privs(text_arg(p.priv_arg)?, LARGEOBJECT_WORDS, false)?;
+    let Some((owner, acl)) = find(oid)? else {
+        return Ok(Datum::Null);
+    };
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let owned = Owned { owner, acl, kind: AclObject::LargeObject };
     Ok(Datum::Bool(owned.check(&graph, user, mask)?))
 }
 

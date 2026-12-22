@@ -690,7 +690,13 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::SubLink(s) => sublink_expr(ctx, s, out),
         ExprKind::SubPlan(p) => subplan_expr(ctx, p, out),
         ExprKind::Aggref(a) => agg_expr(ctx, a, out),
-        ExprKind::WindowFunc(w) => window_expr(ctx, w, out),
+        ExprKind::WindowFunc(w) => match ctx.namer.window_call(e) {
+            Some(text) => {
+                out.push_str(&text);
+                Ok(())
+            }
+            None => window_expr(ctx, w, out),
+        },
         ExprKind::Grouping(_) => {
             Err(PgError::unimplemented("SQL-43", "GROUPING() deparse (needs the grouping key list)"))
         }

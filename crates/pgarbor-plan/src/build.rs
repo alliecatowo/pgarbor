@@ -126,6 +126,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
     }
+    // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
     if sort_limit::sorts_below_lock(sel, q) {
@@ -404,6 +405,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let (source, _columns) = cte::plan_cte_reference(st, &entry.kind)?;
             source
         }
+        RangeKind::Transition { name, table } => ScanSource::Transition { name: name.clone(), table: table.clone() },
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
@@ -694,9 +696,6 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     out
 }
 
-/// One `LogicalLockRows` per locking clause (PG `create_lockrows_path`), each locking the tables the
-/// clause names (`of` empty = every base table of the block). Only base tables carry a row identity;
-/// a subquery or function in a locking clause is not supported yet.
 fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     for clause in &q.locking {
         let mut tables: Vec<(Oid, u32)> = Vec::new();

@@ -546,6 +546,7 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
             info(cx, format!("analyzing \"{schema}.{}\"{tree}", rel.name));
         }
     }
+    let started = std::time::Instant::now();
     // PG `do_analyze_rel` / `vacuum_rel`: index expressions, predicates and statistics expressions run as
     // the table's owner in a security-restricted operation, never with the rights of the caller.
     let stats = crate::ctas::with_restricted_search_path(cx, rel.owner, true, |cx| {
@@ -554,7 +555,49 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
         }
         collect(cx, v, work, &snap, partitioned)
     })?;
-    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats)).map(|_| ())
+    let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
+    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats))?;
+    if let Some(database) = &v.verbose {
+        if v.analyze && !partitioned {
+            let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or_default();
+            analyze_report(cx, database, schema, &rel.name, f64::from(rows), pages, started);
+        }
+    }
+    Ok(())
+}
+
+/// The INFO lines that end PG `ANALYZE VERBOSE` of one table (analyze.c `acquire_sample_rows` and
+/// `do_analyze_rel`). Every page is read, core keeps no dead rows, and there are no shared buffers or
+/// WAL records to count.
+fn analyze_report(
+    cx: &mut ExecContext,
+    database: &str,
+    schema: &str,
+    name: &str,
+    rows: f64,
+    pages: i32,
+    started: std::time::Instant,
+) {
+    let target = cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<u32>().ok()).unwrap_or(100);
+    let sampled = rows.min(f64::from(target) * 300.0);
+    info(
+        cx,
+        format!(
+            "\"{name}\": scanned {pages} of {pages} pages, containing {rows:.0} live rows and 0 dead rows; \
+             {sampled:.0} rows in sample, {rows:.0} estimated total rows"
+        ),
+    );
+    let elapsed = started.elapsed().as_secs_f64();
+    info(
+        cx,
+        format!(
+            "finished analyzing table \"{database}.{schema}.{name}\"\n\
+             avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s\n\
+             buffer usage: 0 hits, 0 reads, 0 dirtied\n\
+             WAL usage: 0 records, 0 full page images, 0 bytes, 0 buffers full\n\
+             system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: {elapsed:.2} s"
+        ),
+    );
 }
 
 /// Read the rows of one relation and compute what is recorded for it.

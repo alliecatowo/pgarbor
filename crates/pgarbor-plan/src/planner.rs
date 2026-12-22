@@ -59,7 +59,7 @@ use crate::join;
 use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
-    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, ValuesScan, WorkTableScan,
+    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
@@ -325,7 +325,12 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 with_rowid: scan.with_rowid,
             };
             let never = is_const_false(&scan_with_quals.quals);
-            let mut node = index::choose_scan(st, &scan_with_quals, None, false)?;
+            let wanted = st
+                .wanted_order
+                .as_ref()
+                .filter(|(level, rt, _)| (*level, *rt) == (lp.level, scan.rt_index))
+                .map(|(.., keys)| keys.clone());
+            let mut node = index::choose_scan(st, &scan_with_quals, wanted.as_deref(), wanted.is_some())?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
@@ -399,6 +404,16 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, filter: simplify::make_and(quals) });
+            scan_node(st, lp, kind, "seqscan", rows)
+        }
+        ScanSource::Transition { name, table } => {
+            let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+            let rows = scan_rows(st, scan, &quals)?;
+            let kind = NodeKind::TransitionScan(TransitionScan {
+                name: name.clone(),
+                table: table.clone(),
+                filter: simplify::make_and(quals),
+            });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::OneRow => {

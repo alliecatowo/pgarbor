@@ -14,8 +14,8 @@ use super::rule_ddl::{bind_action, bind_qual, NEW_RT, OLD_RT};
 use super::rule_walk::{walk_expr, walk_stmt};
 use super::target_table::DmlKind;
 use crate::ir::{
-    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
-    BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, ExprKind, FromItem, InsertSource,
+    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundCte, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
+    BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, CteBody, ExprKind, FromItem, InsertSource,
     MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RulePrivilege,
     TargetEntry, TargetTable,
 };
@@ -65,7 +65,7 @@ pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
     b.plain_view == Some(rel.oid)
         || has_instead_rule(rel, kind)
-        || (kind == DmlKind::Insert && has_instead_of_trigger(b, rel.oid, kind))
+        || (!b.merge_target && has_instead_of_trigger(b, rel.oid, kind))
 }
 
 /// Whether `view` has a row-level INSTEAD OF trigger for this kind of change.
@@ -81,9 +81,34 @@ pub(super) fn has_instead_of_trigger(b: &Binder, view: Oid, kind: DmlKind) -> bo
         .any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
 }
 
-/// The executor fires INSTEAD OF triggers only for an INSERT that names their view.
+/// An UPDATE or DELETE that `view`'s INSTEAD OF triggers handle finds its rows by running the view: make
+/// the target's range-table entry the view's query. Other targets are left alone.
+pub(super) fn read_triggered_view(
+    b: &mut Binder,
+    view: Oid,
+    kind: DmlKind,
+    range_table: &mut [RangeEntry],
+    target_rt: u32,
+) -> Result<()> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
+    if !has_instead_of_trigger(b, view, kind) || has_instead_rule(rel, kind) {
+        return Ok(());
+    }
+    if !firing(rel, kind).is_empty() {
+        return Err(unsupported("INSTEAD OF triggers on a view that also has rules for the statement"));
+    }
+    let query = super::from::bind_view_query(b, rel, None)?;
+    let entry = (target_rt as usize)
+        .checked_sub(1)
+        .and_then(|i| range_table.get_mut(i))
+        .ok_or_else(|| PgError::internal("target of a view statement is not in its range table"))?;
+    entry.kind = RangeKind::Subquery { query: Box::new(query) };
+    Ok(())
+}
+
 pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "INSTEAD OF triggers for UPDATE, DELETE, MERGE or through an outer view")
+    PgError::unimplemented("SQL-04", "MERGE into a view with INSTEAD OF triggers")
 }
 
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
@@ -91,9 +116,6 @@ pub(super) fn unsupported_instead_of() -> PgError {
 /// [`bind_levels`].
 pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) -> Result<()> {
     let env = b.env;
-    if info.levels.iter().any(|l| has_instead_of_trigger(b, l.view_oid, kind)) {
-        return Err(unsupported_instead_of());
-    }
     let mut ruled = false;
     for level in &info.levels {
         let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind)).unwrap_or_default();
@@ -102,7 +124,10 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
         }
         ruled |= rules.iter().any(|r| !r.actions.is_empty());
     }
-    let stops_at_view = info.base.and_then(|o| env.snapshot().relation(o)).is_some_and(|r| r.kind == RelKind::View);
+    let stops_at_view = info
+        .base
+        .and_then(|o| env.snapshot().relation(o))
+        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind).is_empty());
     if ruled || stops_at_view {
         b.ruled_views = info.levels.iter().map(|l| l.view_oid).collect();
     }
@@ -340,12 +365,12 @@ fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
 }
 
 /// The WITH list of a data-modifying statement.
-fn has_with(stmt: &BoundStatement) -> bool {
+fn ctes_of(stmt: &BoundStatement) -> &[BoundCte] {
     match stmt {
-        BoundStatement::Insert(i) => !i.ctes.is_empty(),
-        BoundStatement::Update(u) => !u.ctes.is_empty(),
-        BoundStatement::Delete(d) => !d.ctes.is_empty(),
-        _ => false,
+        BoundStatement::Insert(i) => &i.ctes,
+        BoundStatement::Update(u) => &u.ctes,
+        BoundStatement::Delete(d) => &d.ctes,
+        _ => &[],
     }
 }
 
@@ -426,7 +451,10 @@ fn rewrite_one(
             let mut provides = Vec::with_capacity(action.updated.len() + 1);
             for level in std::iter::once(&mut action.stmt).chain(&mut action.updated) {
                 walk_stmt(level, 0, &mut |e, depth| Ok(mark(e, depth + 1)))?;
-                attach(level, &source, qual.as_ref())?;
+                // A utility action such as NOTIFY reads no rows (and cannot have a condition).
+                if !matches!(level, BoundStatement::Notify { .. }) {
+                    attach(level, &source, qual.as_ref())?;
+                }
                 provides.push(match returning_mut(level) {
                     Some(list) => std::mem::take(list),
                     None => Vec::new(),
@@ -501,13 +529,16 @@ fn rewrite_one(
     if !rewritten.is_empty() || !unconditional {
         requires.splice(requires_at..requires_at, needs);
     }
-    if has_with(&stmt) {
+    if !ctes_of(&stmt).is_empty() {
         // Every query would need the WITH list, which must run only once.
         let kept = usize::from(keeps_original && !unconditional);
         if rewritten.len() + kept > 1 {
             return Err(feature("WITH cannot be used in a query that is rewritten by rules into multiple queries"));
         }
-        if added > 0 || (kept > 0 && !conditions.is_empty()) {
+        // A single action carries the list along with the rows it reads. A data-modifying CTE must run
+        // at the top level, whether or not the action reads those rows.
+        let modifies = ctes_of(&stmt).iter().any(|c| matches!(c.body, CteBody::Modify(_)));
+        if (added > 0 && modifies) || (kept > 0 && !conditions.is_empty()) {
             return Err(unsupported("WITH on a statement that rules rewrite"));
         }
     }
@@ -665,8 +696,12 @@ impl Source {
             .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: None })
             .collect();
         let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+        // The statement's WITH list goes with the rows it produces: references from `sel` keep their
+        // level, and the action that reads the rows runs each CTE once.
+        let mut rows = query_of(QueryBody::Select(Box::new(sel)), output);
+        rows.ctes = ctes_of(stmt).to_vec();
         let entry = RangeEntry {
-            kind: RangeKind::Subquery { query: Box::new(query_of(QueryBody::Select(Box::new(sel)), output)) },
+            kind: RangeKind::Subquery { query: Box::new(rows) },
             alias: "*rule_rows*".to_string(),
             columns,
             lateral: false,

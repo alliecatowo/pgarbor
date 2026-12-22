@@ -212,6 +212,7 @@ impl<'a> CatalogTxn<'a> {
         table: Oid,
         column: &str,
         only: bool,
+        set_not_null: bool,
         add: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let rel = self.rec_rel(table)?;
@@ -232,8 +233,9 @@ impl<'a> CatalogTxn<'a> {
         }
         if only {
             if rel.kind == RelKind::PartitionedTable {
-                return Err(table_definition("constraint must be added to child tables too".into())
-                    .with_hint(NO_ONLY_HINT));
+                let e = table_definition("constraint must be added to child tables too".into());
+                // PG gives the hint for SET NOT NULL only, not for ADD CONSTRAINT.
+                return Err(if set_not_null { e.with_hint(NO_ONLY_HINT) } else { e });
             }
             return self.update_constraint(con.oid, |c| {
                 c.no_inherit = true;
@@ -250,7 +252,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// ALTER COLUMN SET NOT NULL with recursion.
     pub fn alter_set_not_null(&mut self, table: Oid, column: &str, only: bool) -> Result<()> {
-        self.not_null_recursing(table, column, only, |ddl| ddl.set_not_null(table, column))
+        self.not_null_recursing(table, column, only, true, |ddl| ddl.set_not_null(table, column))
     }
 
     /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one;
@@ -426,7 +428,7 @@ impl<'a> CatalogTxn<'a> {
             self.not_null_for_only_primary_key(&rel, columns)?;
         }
         match &spec.kind {
-            ConstraintSpecKind::NotNull { column } => self.not_null_recursing(table, column, only, |ddl| {
+            ConstraintSpecKind::NotNull { column } => self.not_null_recursing(table, column, only, false, |ddl| {
                 ddl.add_constraint(table, spec).map(|_| ())
             }),
             ConstraintSpecKind::Check { no_inherit, .. } => {
@@ -442,8 +444,7 @@ impl<'a> CatalogTxn<'a> {
                     return Ok(());
                 }
                 if only {
-                    let e = table_definition("constraint must be added to child tables too".into());
-                    return Err(if partitioned { e.with_hint(NO_ONLY_HINT) } else { e });
+                    return Err(table_definition("constraint must be added to child tables too".into()));
                 }
                 for oid in created {
                     let con = self.snapshot()?.constraint(oid).cloned();
@@ -520,7 +521,7 @@ impl<'a> CatalogTxn<'a> {
                     ));
                 }
             }
-            self.not_null_recursing(rel.oid, column, false, |ddl| {
+            self.not_null_recursing(rel.oid, column, false, false, |ddl| {
                 ddl.ensure_not_null(rel.oid, attnum, None, true).map(|_| ())
             })?;
         }

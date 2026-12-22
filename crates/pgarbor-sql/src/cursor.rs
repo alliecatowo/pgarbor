@@ -3,7 +3,8 @@ use super::*;
 
 pub enum SimpleStatement {
     Ordinary(RawStatement),
-    Declare { name: String, query: RawStatement, hold: bool, scroll: bool, binary: bool },
+    /// `scroll` is `None` when neither option was given: the plan then decides.
+    Declare { name: String, query: RawStatement, hold: bool, scroll: Option<bool>, binary: bool },
     Read { name: String, direction: Direction, moving: bool },
     Close(Option<String>),
 }
@@ -22,7 +23,7 @@ enum StagedSimple {
         query: Staged,
         hold: bool,
         binary: bool,
-        scroll: bool,
+        scroll: Option<bool>,
         unsupported: Option<PgError>,
     },
     CursorCommand(SimpleStatement),
@@ -168,18 +169,8 @@ impl Header<'_> {
             && !matches!(self.peek(), Some(Token::LParen)) {
             return Err(self.error());
         }
-        let (lock, omitted) = self.locks()?;
-        let query = if omitted.is_empty() {
-            stage_statement(self.src, self.tokens, start, self.end)?
-        } else {
-            // sqlparser only accepts UPDATE/SHARE and a single OF target.
-            // Retain the original lock strength for the unsupported diagnostic.
-            let tokens: Vec<_> = (start..self.end)
-                .filter(|i| omitted.binary_search(i).is_err())
-                .map(|i| self.tokens[i].clone())
-                .collect();
-            stage_statement(self.src, &tokens, 0, tokens.len())?
-        };
+        let lock = self.locks();
+        let query = stage_statement(self.src, self.tokens, start, self.end)?;
         let Parsed::Ast(stmt) = &query.parsed else { return Err(self.error()) };
         let Statement::Query(ast) = stmt.as_ref() else { return Err(self.error()) };
         let unsupported = if conflicting_scroll {
@@ -197,66 +188,27 @@ impl Header<'_> {
                 Some(lock) if hold || insensitive || scroll == Some(true) => {
                     Some(lock_error(lock, hold, insensitive))
                 }
-                // These clauses were stripped for sqlparser, so running the query would lock wrongly.
-                Some(_) if !omitted.is_empty() => Some(PgError::unimplemented("SQL-01", "locking cursor query")),
                 _ => None,
             }
         };
         // A locking cursor cannot scan backwards unless SCROLL was given, which is rejected above.
-        let scroll = scroll.unwrap_or(lock.is_none());
+        let scroll = scroll.or(lock.map(|_| false));
         self.indices.clear();
         Ok(StagedSimple::Declare { name, query, hold, scroll, binary, unsupported })
     }
 
-    fn locks(&self) -> Result<(Option<&'static str>, Vec<usize>)> {
-        // Keep rejecting locking clauses in nested SELECTs too.
-        let sig: Vec<_> = self.indices.iter().map(|&i| &self.tokens[i]).collect();
-        let word = |i: usize| sig.get(i).and_then(|t| bare_word(&t.token));
-        let token = |i: usize| sig.get(i).map(|t| &t.token);
-        let mut first = None;
-        let mut modifiers = Vec::new();
-        for i in 0..self.indices.len() {
-            if word(i).as_deref() != Some("FOR") {
-                continue;
+    /// Strength of the first row-locking clause at any query level.
+    fn locks(&self) -> Option<&'static str> {
+        let word = |i: usize| self.indices.get(i).and_then(|&at| bare_word(&self.tokens[at].token));
+        (0..self.indices.len()).filter(|&i| word(i).as_deref() == Some("FOR")).find_map(|i| {
+            match (word(i + 1).as_deref(), word(i + 2).as_deref(), word(i + 3).as_deref()) {
+                (Some("UPDATE"), ..) => Some("UPDATE"),
+                (Some("SHARE"), ..) => Some("SHARE"),
+                (Some("KEY"), Some("SHARE"), _) => Some("KEY SHARE"),
+                (Some("NO"), Some("KEY"), Some("UPDATE")) => Some("NO KEY UPDATE"),
+                _ => None,
             }
-            let lock = match word(i + 1).as_deref() {
-                Some("UPDATE") => "UPDATE",
-                Some("SHARE") => "SHARE",
-                Some("KEY") if word(i + 2).as_deref() == Some("SHARE") => {
-                    modifiers.push(self.indices[i + 1]);
-                    "KEY SHARE"
-                }
-                Some("NO") if word(i + 2).as_deref() == Some("KEY")
-                    && word(i + 3).as_deref() == Some("UPDATE") => {
-                    modifiers.extend([self.indices[i + 1], self.indices[i + 2]]);
-                    "NO KEY UPDATE"
-                }
-                _ => continue,
-            };
-            first.get_or_insert(lock);
-            let of = i + match lock {
-                "NO KEY UPDATE" => 4,
-                "KEY SHARE" => 3,
-                _ => 2,
-            };
-            if word(of).as_deref() == Some("OF") {
-                let name_end = |start| {
-                    let mut end = strict_check::colid(&sig, start, self.src)?;
-                    while matches!(token(end), Some(Token::Period)) {
-                        end = strict_check::colid(&sig, end + 1, self.src)?;
-                    }
-                    Ok::<usize, PgError>(end)
-                };
-                let keep = name_end(of + 1)?;
-                let mut end = keep;
-                while matches!(token(end), Some(Token::Comma)) {
-                    end = name_end(end + 1)?;
-                }
-                modifiers.extend((keep..end).map(|i| self.indices[i]));
-            }
-        }
-        modifiers.sort_unstable();
-        Ok((first, modifiers))
+        })
     }
 }
 
@@ -406,7 +358,7 @@ mod declare_option_tests {
     fn binary_and_locking_cursors_are_declared() {
         let batch = parse_simple("DECLARE b BINARY CURSOR FOR SELECT 1; DECLARE l CURSOR FOR SELECT * FROM t FOR UPDATE")
             .expect("parses");
-        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: true, .. }));
-        assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: false, .. }));
+        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: None, .. }));
+        assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: Some(false), .. }));
     }
 }

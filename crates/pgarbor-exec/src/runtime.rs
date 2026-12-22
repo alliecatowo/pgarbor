@@ -372,11 +372,14 @@ pub struct PlanStream {
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
     /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
     after: Vec<crate::after::AfterEvent>,
-    statement_triggers: crate::context::StatementTriggers,
+    /// What the plan changed so far, for the triggers' transition tables.
+    changes: Vec<crate::triggers::TableChange>,
     /// The plan writes (DML, or a data-modifying CTE) and has not run yet: the first fetch runs all of
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
+    /// The plan has a `LockRows` node: its scans follow the latest row versions.
+    pub(crate) locks_rows: bool,
     /// Set for a cursor's query: the positions before the first row, then those of each row.
     pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
@@ -403,7 +406,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), statement_triggers: Default::default(), writes: false, ran: false }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -414,7 +417,8 @@ impl PlanStream {
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
-        std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);
+        let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
+        let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
         // Taken before the fetch drops the finished stream's view.
         let view = self.view.clone();
         let mut out = self.fetch_from_view(cx, max_rows);
@@ -426,8 +430,19 @@ impl PlanStream {
             cx.stmt.trigger_view = outer_view;
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
-        std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);
+        self.changes = std::mem::replace(&mut cx.stmt.changes, outer_changes);
+        cx.stmt.requeued_after = outer_requeued;
         out
+    }
+
+    /// Keep a query that is about to be suspended reading the data as it is now (PostgreSQL keeps
+    /// the portal's snapshot): call before the first fetch. A stream that writes has run to its
+    /// end by the time it suspends, and `FOR UPDATE` / `SHARE` scans keep reading live rows.
+    pub fn pin_snapshot(&mut self, cx: &mut ExecContext) -> Result<()> {
+        if self.view.is_none() && !self.writes && !self.locks_rows && !self.done {
+            self.view = cx.txn.open_pinned_view()?;
+        }
+        Ok(())
     }
 
     fn fetch_from_view(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {

@@ -53,7 +53,9 @@ fn concurrent_update() -> PgError {
 
 /// Lock and read a member row; `None` when it is gone.
 fn lock_member(ex: &mut Executor, mtd: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
-    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
+    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+        .map_err(|e| rowstore::wait_context(e, mtd, rowid, "updating"))?
+    {
         RowLock::Gone => Ok(None),
         RowLock::Current(img) => Ok(Some(img)),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
@@ -143,6 +145,8 @@ pub(crate) fn update_or_move(
         let routed = partition::convert_row(mtd, &root, &new);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
+        // A BEFORE INSERT trigger of the destination may have changed the row.
+        crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         crate::fk::queue_moved_actions(ex, td, mtd, &leaf, old, &leaf_row)?;
         return Ok(Some((Some(leaf), leaf_row)));

@@ -22,7 +22,7 @@ use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
-use pgarbor_sql::ir::{BoundStatement, CopyTarget, SetValue};
+use pgarbor_sql::ir::{TransactionStmt, BoundStatement, CopyTarget, SetValue};
 use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -204,12 +204,19 @@ pub fn execute_bound(
     types: &[TypeId],
     values: &[Datum],
 ) -> Result<SpiResult> {
+    use BoundStatement as S;
+    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) {
+        cx.stmt.snapshot_unused = false;
+    }
     if let Some(r) = session_statement(cx, stmt)? {
         return Ok(r);
     }
     let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
     let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
+    // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
+    let outer_wco = std::mem::take(&mut cx.stmt.wco);
     let out = execute(stmt, plan, cx);
+    cx.stmt.wco = outer_wco;
     cx.se.params = saved_params;
     cx.se.param_types = saved_types;
     Ok(match out? {
@@ -420,6 +427,11 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 processed: 1,
                 returns_rows: true,
             }))
+        }
+        // PostgreSQL parses this one as `SET`, so procedural code may run it.
+        S::Transaction(TransactionStmt::SetTransaction(modes)) => {
+            cx.txn.set_transaction_modes(modes, cx.stmt.snapshot_unused)?;
+            Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
         S::Transaction(_) => Err(unsupported_transaction_command()),
         // PreventInTransactionBlock(isTopLevel = false): 25001 `X cannot be executed from a function`.

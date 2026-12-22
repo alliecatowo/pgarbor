@@ -223,7 +223,11 @@ fn with_scope<T>(b: &mut Binder, kind: ScopeKind, f: impl FnOnce(&mut Binder) ->
 fn bind_query_levels(b: &mut Binder, q: &Query, qctx: &QueryCtx, cte_base: usize) -> Result<BoundQuery> {
     reject_query_clauses(q)?;
     reject_ties_with_skip_locked(b, q)?;
-    let mut ctes = match q.with.as_ref() {
+    // The parser's placeholder WITH list on a parenthesized query is not a WITH clause.
+    let with = q.with.as_ref().filter(|w| {
+        !w.cte_tables.iter().any(|cte| cte.alias.name.value == crate::parser::PARENTHESIZED_QUERY_MARKER)
+    });
+    let mut ctes = match with {
         Some(with) => cte::bind_with(b, with, qctx.top_level)?,
         None => Vec::new(),
     };
@@ -232,7 +236,7 @@ fn bind_query_levels(b: &mut Binder, q: &Query, qctx: &QueryCtx, cte_base: usize
         SetExpr::Query(inner) => bind_parenthesized(b, q, inner, qctx)?,
         _ => bind_plain_body(b, q, qctx, order_items)?,
     };
-    if q.with.is_some() {
+    if with.is_some() {
         // The frame pushed by `bind_with` is still present here (the caller truncates it).
         if let Some(frame) = b.cte_frames.get(cte_base) {
             for entry in &frame.entries {
@@ -746,7 +750,19 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             for id in names {
                 let name = b.ident(id);
                 match s.range_table.iter().position(|entry| entry.alias == name) {
-                    Some(idx) => of.push(idx as u32 + 1),
+                    Some(idx) => {
+                        let what = match s.range_table[idx].kind {
+                            RangeKind::Values { .. } => Some("VALUES"),
+                            RangeKind::Cte { .. } => Some("a WITH query"),
+                            RangeKind::Transition { .. } => Some("a named tuplestore"),
+                            _ => None,
+                        };
+                        if let Some(what) = what {
+                            let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to {what}"));
+                            return Err(diag::with_position(e, b.pos_span(id.span)));
+                        }
+                        of.push(idx as u32 + 1)
+                    }
                     None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),
                 }
             }

@@ -5,6 +5,7 @@
 #[path = "../process_support/mod.rs"]
 mod support;
 
+mod assignment_targets;
 mod branch_error_hints;
 mod branch_process_e2e;
 mod cli_22;

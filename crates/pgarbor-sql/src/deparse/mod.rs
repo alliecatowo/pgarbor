@@ -51,6 +51,10 @@ pub trait ColumnNamer {
     }
     /// Text for a plan-time input slot (`a`, `t.a`, or `INNER_VAR.col`-style for join outputs).
     fn input_ref(&self, index: u32) -> Option<String>;
+    /// The text of a window function call, for callers that know the window names (EXPLAIN).
+    fn window_call(&self, _call: &crate::ir::BoundExpr) -> Option<String> {
+        None
+    }
     /// Text for a correlated parameter, e.g. `t.a` of the outer plan (EXPLAIN prints the outer column).
     fn outer_ref(&self, outer: &OuterRef) -> Option<String>;
     /// Text for a plan-time sub-plan reference, e.g. `(SubPlan 1)` / `(InitPlan 2).col1`.

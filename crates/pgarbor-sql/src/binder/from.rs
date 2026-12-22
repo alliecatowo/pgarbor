@@ -147,13 +147,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     if fa.settings.is_some() {
                         return Err(diag::unsupported_construct("SETTINGS in a table function", pos));
                     }
-                    if is_marker_name(name, parser::ROWS_FROM_MARKER) {
-                        return bind_rows_from(b, fa.args.clone(), *with_ordinality, alias.as_ref());
-                    }
-                    if let Some(members) = multi_array_unnest_members(name, &fa.args) {
-                        return bind_rows_from(b, members, *with_ordinality, alias.as_ref());
-                    }
-                    bind_function_factor(b, name, fa.args.clone(), *with_ordinality, alias.as_ref())
+                    bind_table_function(b, name, &fa.args, *with_ordinality, alias.as_ref())
                 }
                 None => {
                     // Reserved SQL value functions are function calls even without parentheses.
@@ -172,7 +166,8 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
         }
         TableFactor::Function { name, args, with_ordinality, alias, .. } => {
-            bind_function_factor(b, name, args.clone(), *with_ordinality, alias.as_ref())
+            // `LATERAL f(..)` parses to this form; it takes `ROWS FROM` and multi-array UNNEST too.
+            bind_table_function(b, name, args, *with_ordinality, alias.as_ref())
         }
         TableFactor::UNNEST { alias, array_exprs, with_offset, with_offset_alias, with_ordinality } => {
             if *with_offset || with_offset_alias.is_some() {
@@ -402,6 +397,23 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         }
     }
 
+    if qn.schema.is_none() && qn.catalog.is_none() && !b.storing_definition {
+        if let Some(table) = super::plhook::transition_table(b.src, &qn.name) {
+            let rel = b
+                .env
+                .snapshot()
+                .relation(table.relation)
+                .ok_or_else(|| PgError::internal(format!("table of transition table \"{}\" not found", qn.name)))?;
+            let mut entry = relation_range_entry(b, rel, Some(alias_name.as_deref().unwrap_or(&qn.name)), false)?;
+            entry.kind = RangeKind::Transition { name: qn.name.clone(), table };
+            entry.access = AccessNeeded::default();
+            if let Some(a) = alias {
+                apply_column_aliases(b, &mut entry, a)?;
+            }
+            return register_entry(b, entry);
+        }
+    }
+
     let env: &CatalogEnv = b.env;
     // `SELECT * FROM seq`: a sequence reads as a one-row relation (last_value, log_cnt, is_called).
     if let Ok(Some(pgarbor_catalog::snapshot::ClassRef::Sequence(seq_oid))) = env.lookup_class(qn.schema.as_deref(), &qn.name) {
@@ -494,6 +506,24 @@ fn expand_view(
     alias: Option<&TableAlias>,
     pos: Option<u32>,
 ) -> Result<FromItem> {
+    let bound = bind_view_query(b, rel, pos)?;
+    let columns = range_columns(&bound.output);
+    let mut entry = RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new(bound) },
+        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
+        columns,
+        lateral: false,
+        visible: true,
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
+    };
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
+    }
+    register_entry(b, entry)
+}
+
+/// Bind the stored definition of view `rel`; its output has the names of the view's columns.
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) -> Result<crate::ir::BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -538,8 +568,11 @@ fn expand_view(
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
     let outer = std::mem::replace(&mut b.check_as, check_as);
     let depth = std::mem::take(&mut b.depth);
+    let stored = std::sync::Arc::new(crate::source::SourceMap::new(&view.query.sql));
+    let outer_src = b.stored_src.replace(stored);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
     b.depth = depth;
+    b.stored_src = outer_src;
     b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
@@ -549,20 +582,7 @@ fn expand_view(
     for (i, col) in bound.output.iter_mut().enumerate() {
         col.origin = Some(crate::ir::ColumnOrigin { table: rel.oid, attnum: i16::try_from(i + 1).unwrap_or(i16::MAX) });
     }
-
-    let columns = range_columns(&bound.output);
-    let mut entry = RangeEntry {
-        kind: RangeKind::Subquery { query: Box::new(bound) },
-        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
-        columns,
-        lateral: false,
-        visible: true,
-        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
-    };
-    if let Some(a) = alias {
-        apply_column_aliases(b, &mut entry, a)?;
-    }
-    register_entry(b, entry)
+    Ok(bound)
 }
 
 /// A derived table: `(SELECT ...)`, `(VALUES ...)` or `LATERAL (...)`.
@@ -637,6 +657,23 @@ fn is_sql_value_function(name: &ObjectName) -> bool {
             "current_catalog" | "current_date" | "current_role" | "current_schema" | "current_time"
                 | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "user"
         )
+}
+
+/// A function call in FROM: `ROWS FROM (..)`, multi-array `unnest`, or a single function.
+fn bind_table_function(
+    b: &mut Binder,
+    name: &ObjectName,
+    args: &[FunctionArg],
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
+    if is_marker_name(name, parser::ROWS_FROM_MARKER) {
+        return bind_rows_from(b, args.to_vec(), with_ordinality, alias);
+    }
+    if let Some(members) = multi_array_unnest_members(name, args) {
+        return bind_rows_from(b, members, with_ordinality, alias);
+    }
+    bind_function_factor(b, name, args.to_vec(), with_ordinality, alias)
 }
 
 fn bind_function_factor(

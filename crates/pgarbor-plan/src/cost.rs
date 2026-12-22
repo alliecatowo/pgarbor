@@ -99,6 +99,7 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
         },
         // The working table of a recursive CTE has no estimate of its own: use the default.
         ScanSource::WorkTable { .. } => Ok(opts.default_table_rows),
+        ScanSource::Transition { table, .. } => Ok(table.rows.len() as f64),
         ScanSource::OneRow => Ok(1.0),
     }
 }

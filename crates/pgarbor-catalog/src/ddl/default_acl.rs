@@ -19,6 +19,7 @@ fn objtype_code(kind: AclObject) -> Result<u8> {
         AclObject::Function => Ok(b'f'),
         AclObject::Type => Ok(b'T'),
         AclObject::Schema => Ok(b'n'),
+        AclObject::LargeObject => Ok(b'L'),
         _ => Err(PgError::internal("object kind without default privileges")),
     }
 }
@@ -30,6 +31,7 @@ fn objtype_plural(code: u8) -> &'static str {
         b'S' => "sequences",
         b'f' => "functions",
         b'T' => "types",
+        b'L' => "large objects",
         _ => "schemas",
     }
 }
@@ -175,6 +177,14 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// Give a new large object its owner's default privileges.
+    pub fn apply_large_object_default_acl(&mut self, oid: Oid, owner: Oid) -> Result<()> {
+        if let Some(acl) = self.default_acl_for(AclObject::LargeObject, owner, 0)? {
+            crate::large_object::put_acl(&mut *self.store, oid, Some(&acl))?;
+        }
+        Ok(())
+    }
+
     fn default_acl_for(&mut self, kind: AclObject, owner: Oid, namespace: Oid) -> Result<Option<Acl>> {
         let code = objtype_code(kind)?;
         let snap = self.snapshot()?;
@@ -229,6 +239,7 @@ impl<'a> CatalogTxn<'a> {
                 b'f' => AclObject::Function,
                 b'T' => AclObject::Type,
                 b'n' => AclObject::Schema,
+                b'L' => AclObject::LargeObject,
                 _ => return Err(errors::cache_lookup_failed("default ACL", d.oid)),
             };
             let base = if d.namespace == 0 { acl::acldefault(kind, d.role)? } else { Vec::new() };

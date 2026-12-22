@@ -54,6 +54,8 @@ impl<'q> Walk<'_, '_, 'q> {
                         self.cte(*cte_index as usize, *levels_up as usize)?;
                     }
                 }
+                // A trigger's transition table carries no privileges of its own.
+                RangeKind::Transition { .. } => {}
             }
         }
         for item in &sel.from {

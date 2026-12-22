@@ -197,7 +197,14 @@ pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> 
 }
 
 pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<ExecResult> {
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&v.spec))?;
+    // A materialized view that names no access method takes `default_table_access_method`.
+    let mut spec = std::borrow::Cow::Borrowed(&v.spec);
+    if spec.materialized && spec.access_method.is_none() {
+        if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
+            spec.to_mut().access_method = Some(name);
+        }
+    }
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))?;
     let mut populated = None;
     for follow_up in &outcome.follow_ups {
         match follow_up {
@@ -526,10 +533,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
     match command {
         TriggerCommand::Create(spec) => {
             let t = &spec.trigger;
-            // Accepted by the catalog, but the executor cannot fire these yet.
-            if t.old_table.is_some() || t.new_table.is_some() {
-                return Err(unsupported_trigger("trigger transition tables"));
-            }
             lock_trigger_table(cx, t.relation, LockMode::ShareRowExclusive)?;
             ddl_command(cx, tag, |ddl| {
                 if let Some(f) = ddl.env()?.snapshot().function(t.function) {

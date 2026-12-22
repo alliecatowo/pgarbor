@@ -53,7 +53,7 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
-use crate::parser::ALTER_CONSTRAINT_MARKER;
+use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
@@ -88,7 +88,9 @@ use crate::ir::{
 };
 use crate::names::QualName;
 
+use super::inline_volatility::inlined_volatility;
 use super::coerce::try_coerce;
+use super::target_table::type_default;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
@@ -392,6 +394,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
             "ALTER CONSTRAINT"
         }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
+            "SET ACCESS METHOD"
+        }
         AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
         AlterTableOperation::AlterColumn { op, .. } => match op {
             AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN TYPE",
@@ -657,18 +662,6 @@ fn fast_default_of(b: &Binder, e: &BoundExpr) -> Result<(Option<String>, bool)> 
     }
 }
 
-/// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
-    use pgarbor_catalog::model::TypeDef;
-    use pgarbor_catalog::snapshot::UserTypeRef;
-    let snap = b.env.snapshot();
-    let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
-    let obj = snap.type_obj(t)?;
-    match &obj.def {
-        TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
-        _ => None,
-    }
-}
 
 /// `serial`, `serial2/4/8`, `smallserial`, `bigserial` (arrive as custom type names).
 fn serial_kind(dt: &DataType) -> Option<SerialKind> {
@@ -855,7 +848,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             &col_names,
                         )
                     })?;
-                    if bound.volatility() != Volatility::Immutable {
+                    if inlined_volatility(b, &bound)? != Volatility::Immutable {
                         return Err(PgError::new(
                             SqlState::INVALID_OBJECT_DEFINITION,
                             "generation expression is not immutable",
@@ -918,9 +911,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
             spec.not_null = Some(None);
         }
     } else if !has_default && !is_identity && !is_generated {
-        // A column of a domain with a DEFAULT: existing rows take the domain's default as the
+        // A column of a type with a DEFAULT: existing rows take the type's default as the
         // column's missing value (PG `ATExecAddColumn` uses `get_typdefault`).
-        if let Some(stored) = domain_default(b, type_id.oid) {
+        if let Some(stored) = type_default(b, type_id.oid) {
             let coerced = bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?;
             let (fast, volatile) = fast_default_of(b, &coerced)?;
             if !volatile {
@@ -1460,7 +1453,7 @@ fn cmd_alter_expression(
                     &col_names,
                 )
             })?;
-            if bound.volatility() != Volatility::Immutable {
+            if inlined_volatility(b, &bound)? != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     "generation expression is not immutable",
@@ -1589,6 +1582,14 @@ fn bind_op(
         }
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
             out.push(alter_constraint_cmd(b, name)?);
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
+            if out.iter().any(|c| matches!(c, AlterTableCmd::SetAccessMethod(_))) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET ACCESS METHOD subcommands"));
+            }
+            let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
+            out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } => {
@@ -1880,6 +1881,11 @@ pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition:
     let qn = qualify(b, name)?;
     let Some((oid, kind)) = lookup_target(b, &qn)? else {
         return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
+    };
+    // `lookup_target` reports every index as `Index`; the catalog knows the partitioned ones.
+    let kind = match kind {
+        RelKind::Index => b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k),
+        other => other,
     };
     match kind {
         RelKind::PartitionedIndex => {}
@@ -2277,6 +2283,22 @@ pub fn bind_alter_table_options(
     })))
 }
 
+/// PG `check_index_is_clusterable`: an index can only order its table if its access method can, it
+/// covers every row and it is valid.
+pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::CatalogSnapshot, index: Oid) -> Result<()> {
+    let Some(index) = snap.index(index) else { return Ok(()) };
+    let reason = if !index.method.can_cluster() {
+        format!("cannot cluster on index \"{}\" because access method does not support clustering", index.name)
+    } else if index.predicate.is_some() {
+        format!("cannot cluster on partial index \"{}\"", index.name)
+    } else if !index.valid {
+        format!("cannot cluster on invalid index \"{}\"", index.name)
+    } else {
+        return Ok(());
+    };
+    Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
+}
+
 /// `ExtraStatement::AlterTableCluster`: `ALTER TABLE [IF EXISTS] t CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
 /// The index is looked up in the table's namespace and must index this table (tablecmds.c
 /// `ATExecClusterOn`: 42704 `index "i" for table "t" does not exist`).
@@ -2304,7 +2326,10 @@ pub fn bind_alter_table_cluster(
             let idx_name = b.ident(id);
             let found = b.env.snapshot().indexes_of(oid).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
             match found {
-                Some(i) => Some(i),
+                Some(i) => {
+                    check_index_is_clusterable(b.env.snapshot(), i)?;
+                    Some(i)
+                }
                 None => {
                     return Err(PgError::new(
                         SqlState::UNDEFINED_OBJECT,

@@ -25,6 +25,7 @@ use sqlparser::ast::{
     PartitionBoundValue,
 };
 
+use super::inline_volatility::inlined_volatility;
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::resolve_table_opclass;
@@ -363,7 +364,14 @@ fn bind_partition_expr(
             return Ok(PartitionKeyItemSpec { collation, ..PartitionKeyItemSpec::column(name) });
         }
     }
-    if super::order::table_expr_collation(b, &bound, collation_of)?.is_none() {
+    let collation = super::order::table_expr_collation(b, &bound, collation_of)?;
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
+        return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
+    }
+    if matches!(inner.kind, ExprKind::Const(_)) {
+        return Err(invalid("cannot use constant expression as partition key"));
+    }
+    if collation.is_none() {
         return Err(PgError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             format!(
@@ -375,12 +383,6 @@ fn bind_partition_expr(
     }
     // That of the stored expression: none where only the stripped COLLATE settled it.
     let expr_collation = super::order::table_expr_collation(b, inner, collation_of)?.unwrap_or(0);
-    if bound.volatility() != Volatility::Immutable {
-        return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
-    }
-    if matches!(inner.kind, ExprKind::Const(_)) {
-        return Err(invalid("cannot use constant expression as partition key"));
-    }
     Ok(PartitionKeyItemSpec {
         column: None,
         expr: Some(stored_expr),

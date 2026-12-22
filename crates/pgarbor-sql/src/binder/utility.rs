@@ -552,6 +552,8 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     if memory {
         return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
     }
+    // Marker read (and cleared) by `bind_explain`.
+    o.unbound_param = generic_plan.then_some((0, None));
     Ok(o)
 }
 
@@ -633,7 +635,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         let pos = b.pos(inner).or(body_pos);
         return Err(syntax_error_at(b, pos));
     }
-    let explain_options = match options {
+    let mut explain_options = match options {
         Some(list) => parse_explain_options(b, list)?,
         None => {
             // Legacy `EXPLAIN [ANALYZE] [VERBOSE] stmt`: the same defaults as the option list.
@@ -648,6 +650,12 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
     };
     let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
     let bound = super::rule_rewrite::rewrite(b, levels)?;
+    if explain_options.unbound_param.is_some() {
+        // GENERIC_PLAN: unbound parameters are what it is for.
+        explain_options.unbound_param = None;
+    } else {
+        explain_options.unbound_param = b.first_param_ref;
+    }
     Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
 }
 
@@ -774,7 +782,9 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
         Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
             bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
         }
-        Some(ExtraStatement::Cluster { table, index }) => bind_cluster(b, table.as_ref(), index.as_ref()),
+        Some(ExtraStatement::Cluster { table, index, verbose }) => {
+            bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
+        }
         Some(ExtraStatement::Checkpoint) => {
             Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new() })
         }
@@ -1077,7 +1087,9 @@ fn bind_reindex(
                 .collect();
             tables.sort_unstable();
             if tables.is_empty() {
-                return Ok(BoundStatement::Noop { tag: "REINDEX".to_string(), notices: Vec::new() });
+                // Still a REINDEX SCHEMA: the transaction-block check precedes the schema scan.
+                let kind = MaintenanceKind::ReindexEmptySchema { concurrently };
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new() });
             }
             tables
         }
@@ -1188,7 +1200,12 @@ fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid]) {
 
 /// CLUSTER [table [USING index]]. Plain `CLUSTER table` needs a previously clustered index
 /// (indisclustered), else 42704; `targets` = `[table]` or `[table, index]`.
-fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident>) -> Result<BoundStatement> {
+fn bind_cluster(
+    b: &mut Binder,
+    table: Option<&ObjectName>,
+    index: Option<&Ident>,
+    verbose: bool,
+) -> Result<BoundStatement> {
     let mut targets: Vec<Oid> = Vec::new();
     match table {
         Some(name) => {
@@ -1217,6 +1234,7 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
                                     format!("\"{idx_name}\" is not an index for table \"{}\"", rel.name),
                                 ));
                             }
+                            super::ddl_alter::check_index_is_clusterable(env.snapshot(), oid)?;
                             // `targets[1]` is the index that becomes indisclustered (exec records it).
                             targets.push(oid);
                         }
@@ -1253,7 +1271,7 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
             }
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { verbose }, targets })
 }
 
 // ---------------------------------------------------------------------------------------------

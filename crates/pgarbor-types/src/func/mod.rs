@@ -167,6 +167,18 @@ pub fn call_set(proc_oid: Oid, args: &[Datum], ctx: &FuncCtx) -> Result<SetIter>
     implementation(proc_oid)?.call_set(args, ctx)
 }
 
+/// Recovery status and control; the catalog answers them as a primary does.
+const RECOVERY_PROCS: &[&str] = &[
+    "pg_last_wal_receive_lsn",
+    "pg_last_wal_replay_lsn",
+    "pg_last_xact_replay_timestamp",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "pg_is_wal_replay_paused",
+    "pg_get_wal_replay_pause_state",
+    "pg_promote",
+];
+
 /// Large-object functions need the transaction, so the executor implements them. `lo_import` and
 /// `lo_export` (server files) are not supported.
 /// The SQL/XML mapping functions, which run queries and so belong to the executor.
@@ -238,6 +250,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::External => Some(FuncImpl::External),
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))

@@ -68,9 +68,18 @@ impl<'t> TxnKv<'t> {
         self.txn.overlay.open_view()
     }
 
+    /// [`TxnKv::open_read_view`] that also keeps the current snapshot's tree, so that later
+    /// statements' newer snapshots do not show through it (a suspended portal's view).
+    pub fn open_pinned_view(&mut self) -> Result<ReadView> {
+        let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
+        let mut view = self.txn.overlay.open_view();
+        view.base = Some(std::sync::Arc::new(base));
+        Ok(view)
+    }
+
     /// `get` as of `view`.
     pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         match self.txn.overlay.view_get(view, key) {
             Some(entry) => Ok(entry),
@@ -86,7 +95,7 @@ impl<'t> TxnKv<'t> {
         upper: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, lower, upper)?;
         let base = snap.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(view, base, lower, upper, limit)
@@ -141,13 +150,13 @@ impl<'t> TxnKv<'t> {
     }
 
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
-    fn prepare_write(&mut self, key: &[u8], lock: bool) -> Result<()> {
+    fn prepare_write(&mut self, key: &[u8], lock: bool) -> Result<Option<LockOutcome>> {
         self.txn.check_not_failed()?;
         if self.txn.read_only && !self.txn.temp_writes {
             return Err(error::read_only_transaction(self.command));
         }
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
-            return Ok(());
+            return Ok(None);
         }
         let mode = if self.no_key_update { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
         let outcome = self.txn.lock_key(key, mode, WaitPolicy::Block)?;
@@ -158,7 +167,7 @@ impl<'t> TxnKv<'t> {
                 LockOutcome::Unchanged | LockOutcome::NotAvailable => {}
             }
         }
-        Ok(())
+        Ok(Some(outcome))
     }
 
     /// Bookkeeping after a successful overlay write.
@@ -208,8 +217,15 @@ impl KvWrite for TxnKv<'_> {
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.prepare_write(key, true)?;
-        let existed = self.get(key)?.is_some();
+        let outcome = self.prepare_write(key, true)?;
+        let mut existed = self.get(key)?.is_some();
+        // A row committed after the statement snapshot (READ COMMITTED, e.g. found by a
+        // referential action) is there to delete although the snapshot does not have it.
+        if let Some(LockOutcome::Changed(latest)) = outcome
+            && self.txn.overlay.get(key).is_none()
+        {
+            existed = latest.is_some();
+        }
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
         self.note_write();
