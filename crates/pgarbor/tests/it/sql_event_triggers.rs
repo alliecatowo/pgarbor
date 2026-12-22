@@ -126,3 +126,28 @@ fn object_identities_name_the_sessions_temporary_schema_pg_temp() {
         assert_eq!(format!("{got:?}"), format!("[[Text({names:?})]]"), "{object}");
     }
 }
+
+#[test]
+fn dropped_parts_of_a_temporary_table_are_listed_in_pg_temp() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS 'begin return new; end'");
+    execute(
+        &mut s,
+        "CREATE TEMP TABLE t(a int DEFAULT 1);
+         CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION g(); CREATE POLICY p ON t;
+         CREATE FUNCTION l() RETURNS event_trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN
+           FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP
+             RAISE NOTICE '% % % %', r.object_type, r.schema_name, r.object_identity, r.is_temporary;
+           END LOOP; END $$;
+         CREATE EVENT TRIGGER e ON sql_drop EXECUTE FUNCTION l()",
+    );
+    for (sql, listed) in [
+        ("DROP TRIGGER tg ON t", "trigger pg_temp tg on pg_temp.t t"),
+        ("DROP POLICY p ON t", "policy pg_temp p on pg_temp.t t"),
+        ("ALTER TABLE t ALTER a DROP DEFAULT", "default value pg_temp for pg_temp.t.a t"),
+    ] {
+        let notices: Vec<_> = s.simple_query(sql).expect(sql).into_iter().flat_map(|o| o.notices).map(|n| n.message).collect();
+        assert_eq!(notices, [listed], "{sql}");
+    }
+}

@@ -17,6 +17,7 @@
 //! | `txid_status(bigint)`, `pg_xact_status(xid8)` | 0 -> NULL; ids >= `ExecTxn::next_txn_id` -> 22023 `transaction ID N is in the future` (N unsigned); `committed` below the current id, `in progress` for it, NULL otherwise (v1 approximation). |
 //! | `pg_last_committed_xact()` | 0A000 (`track_commit_timestamp` is off in PG by default: `could not get commit timestamp data`, 55000, HINT `Make sure the configuration parameter "track_commit_timestamp" is set.`). |
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
+//! | `pg_notification_queue_usage()` | 0: there is no bounded queue to fill. |
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
 //! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | `services.cancel_backend(pid, terminate)`. |
 //! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | 0A000. |
@@ -66,9 +67,12 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_current_xact_id_if_assigned",
     "txid_status",
     "pg_xact_status",
+    "txid_current_snapshot",
+    "pg_current_snapshot",
     "pg_last_committed_xact",
     "pg_notify",
     "pg_listening_channels",
+    "pg_notification_queue_usage",
     "pg_cancel_backend",
     "pg_terminate_backend",
     "pg_trigger_depth",
@@ -416,6 +420,11 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                 Ok(Datum::Null)
             }
         }
+        "txid_current_snapshot" | "pg_current_snapshot" => {
+            let (xmin, xmax, running) = ex.txn().xid_snapshot();
+            let running: Vec<String> = running.iter().map(u64::to_string).collect();
+            Ok(Datum::text(format!("{xmin}:{xmax}:{}", running.join(","))))
+        }
         "txid_status" | "pg_xact_status" => {
             // The argument is an xid8 (PG reads the int8 as unsigned): 0 is invalid -> NULL.
             let id = int_arg(args, 0)? as u64;
@@ -459,6 +468,9 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             ex.se().services.notify(channel, payload)?;
             Ok(void_result())
         }
+        // Notifications are handed to their listeners at commit and never accumulate in a bounded
+        // shared queue, so the occupied fraction is zero, as PostgreSQL reports for an empty queue.
+        "pg_notification_queue_usage" => Ok(Datum::Float8(0.0)),
         "pg_listening_channels" => Err(PgError::internal(
             "set-returning function pg_listening_channels called in a scalar position",
         )),
@@ -569,7 +581,7 @@ mod tests {
     fn run_ex<T>(txn: &mut MemTxn, env: CatalogEnv, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(txn, se);
         let mut rt = Runtime::default();

@@ -18,6 +18,8 @@
 //! ## `plan_join(st, j)` physical choice
 //! 1. Plan both inputs (`planner::plan_logical`; for a nested-loop with an index-parameterized inner
 //!    plan the inner side is planned by `plan_inner_with_params`).
+//!    A join without equi-join keys whose inner table has a GIN index for one of the join conditions
+//!    is a nested loop over a bitmap scan of that index (`try_bitmap_nested_loop`).
 //! 2. Split `j.quals` into **equi-join keys** and residual: a conjunct `L = R` (operator `=` resolved
 //!    for the operands, hashable/mergeable type) where `expr_relids(L)` is within the left input's rels and
 //!    `expr_relids(R)` within the right's (or swapped: swap them) and neither side is volatile; the rest
@@ -184,6 +186,9 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
     if keys.is_empty() {
         if j.join_type == JoinType::Full {
             return Err(full_join_error());
+        }
+        if let Some(node) = try_bitmap_nested_loop(st, j, &residual)? {
+            return Ok(node);
         }
         let left_node = planner::plan_logical(st, &j.left)?;
         let right_node = planner::plan_logical(st, &j.right)?;
@@ -680,6 +685,82 @@ fn try_index_nested_loop(
     Ok(IndexTry::Used(node))
 }
 
+/// Nested loop that looks up each outer row in a GIN index of the inner table (`t.tags @> ARRAY[o.tag]`), for joins without an equality to hash. The inner side is the right
+/// input, the left one of a RIGHT join, and either one of an inner join.
+fn try_bitmap_nested_loop(st: &mut PlannerState, j: &LogicalJoin, residual: &[BoundExpr]) -> Result<Option<PlanNode>> {
+    if !st.ctx.options.enable_bitmapscan {
+        return Ok(None);
+    }
+    let sides: &[bool] = match j.join_type {
+        JoinType::Inner => &[false, true],
+        JoinType::Left | JoinType::Semi | JoinType::Anti => &[false],
+        JoinType::Right => &[true],
+        JoinType::Full => &[],
+    };
+    for &swapped in sides {
+        let (outer, inner) = if swapped { (&j.right, &j.left) } else { (&j.left, &j.right) };
+        let Some(lookup) = bitmap_lookup(st, inner, residual)? else { continue };
+        let outer = planner::plan_logical(st, outer)?;
+        let mut inner = planner::plan_logical(st, &lookup.inner)?;
+        let mut params: Vec<BoundExpr> = Vec::new();
+        map_exprs_in_node(&mut inner, &mut |x: BoundExpr| {
+            let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+            if c.levels_up != MARK_LEVEL {
+                return Ok(x);
+            }
+            let (column, ty) = (BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..c.clone() }), x.ty), x.ty);
+            let index = params.iter().position(|p| *p == column).unwrap_or_else(|| {
+                params.push(column);
+                params.len() - 1
+            });
+            Ok(BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: index as u32 }), ty))
+        })?;
+        let jt = if j.join_type == JoinType::Right { JoinType::Left } else { j.join_type };
+        let qual = simplify::make_and(lookup.rest);
+        let node = build_nested_loop(st, jt, outer, inner, qual, params, 0, residual.len())?;
+        return finish_join(st, j, node, swapped).map(Some);
+    }
+    Ok(None)
+}
+
+/// The inner side of [`try_bitmap_nested_loop`].
+struct BitmapLookup {
+    /// The scan with the join conditions it can check, columns of the outer row at [`MARK_LEVEL`].
+    inner: LogicalPlan,
+    /// Join conditions that say nothing about the inner table.
+    rest: Vec<BoundExpr>,
+}
+
+/// `None` when no index of the table answers a join condition.
+fn bitmap_lookup(st: &mut PlannerState, inner: &LogicalPlan, residual: &[BoundExpr]) -> Result<Option<BitmapLookup>> {
+    let LogicalNode::Scan(scan) = &inner.node else { return Ok(None) };
+    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return Ok(None) };
+    let rt = scan.rt_index;
+    if st.is_inherit_scan(inner.level, rt) {
+        return Ok(None);
+    }
+    let mut lookup = scan.as_ref().clone();
+    let mut rest = Vec::new();
+    for q in residual {
+        let marked = q.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            Ok(if matches!(&x.kind, ExprKind::Column(c) if c.rt_index != rt) { mark_column(x) } else { x })
+        })?;
+        let subplan = marked.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_)));
+        // Anything of the outer row that is not a plain column keeps its relation here.
+        if !subplan && expr_relids(&marked) == [rt] {
+            lookup.quals.push(marked);
+        } else {
+            rest.push(q.clone());
+        }
+    }
+    let of_join = scan.quals.len()..lookup.quals.len();
+    if of_join.is_empty() || !crate::bitmap::answers_any(st, table, rt, &lookup.quals, of_join)? {
+        return Ok(None);
+    }
+    let inner = LogicalPlan { node: LogicalNode::Scan(Box::new(lookup)), ..inner.clone() };
+    Ok(Some(BitmapLookup { inner, rest }))
+}
+
 /// Replace every column of level 0 by the marker level (outer-row columns for a parameterized scan).
 fn mark_outer(e: BoundExpr) -> Result<BoundExpr> {
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> { Ok(mark_column(x)) })
@@ -975,6 +1056,7 @@ mod tests {
     fn table_plan(rt: u32, oid: Oid, ncols: u32) -> LogicalPlan {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
             oid,
             schema: "public".to_string(),
             name: format!("t{rt}"),

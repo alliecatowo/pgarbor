@@ -48,8 +48,8 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; for DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
-//! column declared with the composite type (see `typedef.rs`). ADD ATTRIBUTE queues nothing.
+//! all four functions; ALTER TYPE queues `FollowUp::RequireEmptyTable` and ADD/DROP ATTRIBUTE may queue
+//! `FollowUp::ConformComposite` for each table column that stores the composite type (see `typedef.rs`).
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
 //! - unknown -> 42703 `column "x" does not exist` (note: no `of relation` here, oracle);
@@ -209,6 +209,13 @@ fn rewrite_if(
     Ok(if new != *expr { Some(new) } else { None })
 }
 
+/// "Is dropped" per attribute, in attnum order.
+fn dropped_flags(rel: &Relation) -> Vec<bool> {
+    let mut cols: Vec<_> = rel.columns.iter().filter(|c| c.attnum > 0).collect();
+    cols.sort_by_key(|c| c.attnum);
+    cols.iter().map(|c| c.dropped).collect()
+}
+
 impl<'a> CatalogTxn<'a> {
     /// Ownership, system-catalog and relkind checks shared by ADD / DROP / ALTER TYPE (PG
     /// `RangeVarCallbackForAlterRelation` + `ATSimplePermissions`). Returns a copy of the relation.
@@ -305,6 +312,29 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// A composite type gained or lost an attribute: rewrite the values already stored.
+    fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
+        let old_dropped = dropped_flags(before);
+        let new_dropped = match self.snapshot()?.relation(before.oid) {
+            Some(after) => dropped_flags(after),
+            None => return Err(PgError::internal(format!("composite type relation {} vanished", before.oid))),
+        };
+        // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
+        if !new_dropped.contains(&true) {
+            return Ok(());
+        }
+        for (table, attnum) in self.columns_storing(before)? {
+            self.follow_up(FollowUp::ConformComposite {
+                table,
+                attnum,
+                type_oid: before.rowtype,
+                old_dropped: old_dropped.clone(),
+                new_dropped: new_dropped.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// ALTER TABLE ADD COLUMN (module docs). Returns the new attnum, or `None` when skipped by
     /// `IF NOT EXISTS`.
     // CONTRACT
@@ -366,7 +396,7 @@ impl<'a> CatalogTxn<'a> {
             } else if column.identity.is_some() {
                 want_not_null = Some(None);
                 rewrite = true;
-            } else if let Some(d) = &column.default {
+            } else if let Some(d) = column.default.as_ref().filter(|d| !d.null_const) {
                 let oid = self.new_oid()?;
                 col.default = Some(ColumnDefault { oid, expr: Self::bind_self_deps(d, table) });
                 if column.default_is_volatile {
@@ -466,6 +496,9 @@ impl<'a> CatalogTxn<'a> {
         if !composite && (rewrite || column.fast_default.is_some()) {
             self.queue_composite_followups(&rel)?;
         }
+        if composite {
+            self.queue_composite_conform(&rel)?;
+        }
         Ok(Some(attnum))
     }
 
@@ -486,9 +519,12 @@ impl<'a> CatalogTxn<'a> {
                 return Err(errors::column_of_relation_does_not_exist(column, &rel.name));
             }
         };
+        if in_partition_key(&rel, attnum) {
+            return Err(errors::column_in_partition_key("drop", column, &rel.name));
+        }
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
         if rel.kind == RelKind::CompositeType {
-            self.queue_composite_followups(&rel)?;
+            self.queue_composite_conform(&rel)?;
         }
         Ok(true)
     }
@@ -648,6 +684,16 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+        for f in self.data.functions.values() {
+            if let Some(b) = &f.sql_body {
+                if let Some(n) = rewrite_if(b, false, &addr, &change, rewriter, &env)? {
+                    let mut nf = f.clone();
+                    nf.sql_body = Some(n);
+                    puts.push(CatalogObject::Function(nf));
+                }
+            }
+        }
+
         for o in puts {
             self.put(o)?;
         }
@@ -705,6 +751,9 @@ impl<'a> CatalogTxn<'a> {
                 return Err(errors::column_of_relation_does_not_exist(column, &rel.name));
             }
         };
+        if in_partition_key(&rel, attnum) {
+            return Err(errors::column_in_partition_key("alter", column, &rel.name));
+        }
         let old_col = rel.columns[(attnum - 1) as usize].clone();
         let addr = ObjectAddress::column(table, attnum);
         let snap = self.snapshot()?;
@@ -939,6 +988,14 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a column is a partition key column of `rel`, directly or inside a key expression.
+fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
+    let addr = ObjectAddress::column(rel.oid, attnum);
+    rel.partition_key
+        .as_ref()
+        .is_some_and(|pk| pk.columns.contains(&attnum) || pk.exprs.iter().any(|e| e.depends_on.contains(&addr)))
 }
 
 #[cfg(test)]

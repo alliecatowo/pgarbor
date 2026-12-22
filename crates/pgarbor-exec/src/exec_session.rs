@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -71,8 +71,16 @@ impl SessionContext for ExecSessionContext<'_, '_> {
     fn random_f64(&self) -> f64 {
         self.se.next_random()
     }
+    fn random_through(&self, max: u64) -> u64 {
+        if let Some(seed) = self.se.guc.take_seed() {
+            self.se.reseed(seed);
+        }
+        pgarbor_types::prng::next_through(self.se.rng, max)
+    }
     fn set_seed(&self, seed: f64) {
-        self.se.rng.set((((seed + 1.0) * 1e15) as u64) | 1);
+        // An earlier `SET seed` must not override this call later.
+        self.se.guc.take_seed();
+        self.se.reseed(seed);
     }
     fn notice(&self, notice: PgError) {
         self.se.notice(notice);
@@ -228,11 +236,11 @@ mod tests {
         fn set(&self, _name: &str, value: &str, _is_local: bool) -> Result<String> {
             Ok(value.to_string())
         }
-        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
-            crate::context::GucAccess::check_setting(&NoGuc, name, value)
-        }
         fn check_reset(&self, name: &str) -> Result<()> {
             crate::context::GucAccess::check_reset(&NoGuc, name)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            crate::context::GucAccess::check_setting(&NoGuc, name, value)
         }
         fn settings(&self) -> Result<Vec<SettingRow>> {
             Ok(vec![SettingRow { name: "datestyle".to_string(), setting: Some("ISO, MDY".to_string()), ..Default::default() }])
@@ -244,7 +252,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let cx = ExecSessionContext::new(&se, &txn);
@@ -258,7 +266,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let cx = ExecSessionContext::new(&se, &txn);
@@ -276,7 +284,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = OneGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let info = ExecSessionInfo::new(&se, &txn);
@@ -293,7 +301,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let info = ExecSessionInfo::new(&se, &txn);

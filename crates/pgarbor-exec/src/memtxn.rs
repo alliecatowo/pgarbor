@@ -142,6 +142,9 @@ impl ExecTxn for MemTxn {
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }
+    fn lock_shared_ddl(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, _scope: AdvisoryScope, _wait: bool) -> Result<bool> {
         let shared = matches!(mode, AdvisoryMode::Shared);
         *self.advisory.entry((key, shared)).or_insert(0) += 1;

@@ -42,7 +42,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 
 use super::context::Binder;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_casts, query_dependencies};
+use crate::deparse::query::{deparse_viewdef, query_casts, view_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -182,7 +182,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
     let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?, parse)?;
 
-    let mut deps = query_dependencies(b.env, &bq)?;
+    let mut deps = view_dependencies(b.env, &bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {
             deps.push(dep);
@@ -234,6 +234,13 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
 pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: bool, with_data: bool) -> Result<BoundStatement> {
     let qn = b.qual(name)?;
     check_catalog_qualifier(b, &qn)?;
+    // A utility command looks the schema up first (PG `LookupExplicitNamespace`), so a missing one is
+    // 3F000 rather than a missing relation.
+    if let Some(schema) = qn.schema_str() {
+        if schema != "pg_temp" && b.env.lookup_namespace(schema).is_none() {
+            return Err(pgarbor_catalog::errors::schema_does_not_exist(schema));
+        }
+    }
     let oid = match b.env.resolve_class(qn.schema_str(), &qn.name)? {
         ClassRef::Relation(oid) => oid,
         _ => {
@@ -430,6 +437,13 @@ fn option_value_text(e: &Expr) -> Option<String> {
         Expr::Identifier(id) => Some(fold_ident(id)),
         _ => None,
     }
+}
+
+/// Whether view `rel` has `security_invoker` set (PG `RelationHasSecurityInvoker`).
+pub(super) fn is_security_invoker(rel: &pgarbor_catalog::Relation) -> bool {
+    rel.options.iter().any(|o| {
+        o.split_once('=').is_some_and(|(name, value)| name == "security_invoker" && parse_pg_bool(value) == Some(true))
+    })
 }
 
 /// PG `parse_bool`: case-insensitive; `true/false`, `yes/no`, `on/off`, `1/0`, and unique prefixes

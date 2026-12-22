@@ -61,7 +61,7 @@ use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, Gener
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Whitespace, Word};
 
 use crate::extra_stmt::RoutineBody;
 use crate::classify;
@@ -341,6 +341,7 @@ fn stage_tokens(
         let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
+        let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
@@ -1076,6 +1077,53 @@ fn marker_set(marker: &str, value: Token) -> Vec<Token> {
     ]
 }
 
+/// `INTERVAL (p) 'str'` (gram.y `ConstInterval '(' Iconst ')' Sconst`, a cast of the constant):
+/// sqlparser drops the precision, so the tokens become `CAST('str' AS INTERVAL (p))`.
+fn interval_precision_literals(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let starts: Vec<usize> = sig
+        .windows(5)
+        .filter(|w| {
+            bare_word(&toks[w[0]].token).as_deref() == Some("INTERVAL")
+                && matches!(toks[w[1]].token, Token::LParen)
+                && matches!(toks[w[2]].token, Token::Number(..))
+                && matches!(toks[w[3]].token, Token::RParen)
+                && matches!(
+                    toks[w[4]].token,
+                    Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)
+                )
+        })
+        .map(|w| w[0])
+        .collect();
+    if starts.is_empty() {
+        return toks;
+    }
+    let kw = |s: &str, keyword: Keyword| Token::Word(Word { value: s.to_string(), quote_style: None, keyword });
+    let mut out = Vec::with_capacity(toks.len() + 8 * starts.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if !starts.contains(&i) {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(at) = sig.iter().position(|&s| s == i) else { return toks };
+        let value = sig[at + 4];
+        let (head, literal) = (toks[i].span, toks[value].span);
+        let space = TokenWithSpan::new(Token::Whitespace(Whitespace::Space), literal);
+        out.push(TokenWithSpan::new(kw("CAST", Keyword::CAST), head));
+        out.push(TokenWithSpan::new(Token::LParen, head));
+        out.push(toks[value].clone());
+        out.push(space.clone());
+        out.push(TokenWithSpan::new(kw("AS", Keyword::AS), literal));
+        out.push(space);
+        out.extend_from_slice(&toks[i..value]);
+        out.push(TokenWithSpan::new(Token::RParen, literal));
+        i = value + 1;
+    }
+    out
+}
+
 /// `CREATE OPERATOR op (.., SORT1 = x, SORT2 = x, LTCMP = x, GTCMP = x, ..)`: the obsolete sort options
 /// (gram.y accepts any `def_elem` name; `DefineOperator` ignores these four except that they imply
 /// `MERGES`) are not in sqlparser 0.63's option list. They are removed from the tokens so the statement
@@ -1386,6 +1434,45 @@ fn bare_word(t: &Token) -> Option<String> {
     }
 }
 
+/// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
+/// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
+/// negative length becomes 0, which the type rejects with the same error.
+fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = toks.to_vec();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
+            continue;
+        }
+        let mut previous = i;
+        let is_bit = loop {
+            if bare_word(&toks[i].token).as_deref() != Some("VARYING") {
+                break true;
+            }
+            let Some(j) = previous.checked_sub(1) else { break false };
+            previous = j;
+            if !matches!(toks[j].token, Token::Whitespace(_)) {
+                break bare_word(&toks[j].token).as_deref() == Some("BIT");
+            }
+        };
+        let Some(open) = next_significant(toks, i + 1).filter(|&j| is_bit && toks[j].token == Token::LParen) else {
+            continue;
+        };
+        let Some(minus) = next_significant(toks, open + 1).filter(|&j| toks[j].token == Token::Minus) else {
+            continue;
+        };
+        let Some(number) = next_significant(toks, minus + 1)
+            .filter(|&j| matches!(&toks[j].token, Token::Number(n, _) if n.parse::<i32>().is_ok()))
+        else {
+            continue;
+        };
+        if next_significant(toks, number + 1).is_some_and(|j| toks[j].token == Token::RParen) {
+            out[minus].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            out[number].token = Token::Number("0".to_string(), false);
+        }
+    }
+    out
+}
+
 /// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
 /// after `VARIADIC`). sqlparser 0.63 has no `VARIADIC expr` argument form, so [`mark_variadic_args`]
 /// rewrites the keyword into a synthetic named argument: a synthetic identifier containing a NUL,
@@ -1672,7 +1759,8 @@ fn spell_operator_runs(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<
                 && pieces.iter().zip(&toks[i..end]).all(|((a, b), t)| {
                     token_bytes(src, &t.span).map(|(s, e)| s - start_byte == *a && e - start_byte == *b).unwrap_or(false)
                 });
-            if aligned && !matches!(toks[i].token, Token::CustomBinaryOperator(_)) && end - i == 1 {
+            // sqlparser's own `<=>` is MySQL's operator; PostgreSQL has only an ordinary operator of that name.
+            if aligned && !matches!(toks[i].token, Token::CustomBinaryOperator(_) | Token::Spaceship) && end - i == 1 {
                 // A plain single token: nothing to re-spell.
             } else if run.is_empty() || run.contains("--") || run.contains("/*") {
                 // Comment starts are the tokenizer's business.
@@ -1740,7 +1828,7 @@ fn single_operator_token(piece: &str) -> Option<Token> {
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, piece).tokenize().ok()?;
     match toks.as_slice() {
-        [t] => Some(t.clone()),
+        [t] if *t != Token::Spaceship => Some(t.clone()),
         _ => None,
     }
 }
@@ -4524,7 +4612,23 @@ fn opens_expression(tok: &Token) -> bool {
     }
 }
 
+/// Prefix of the marker identifier; the rest of it is the operator's name, schema-qualified as written.
 pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator\0";
+
+/// Whether `tok` is an operator that sqlparser's `op ANY (array)` parser rejects (`?`, `@>`, `&&`, `*`, ...).
+/// It takes only the comparison, regular-expression and LIKE operators.
+fn needs_quantified_marker(tok: &Token) -> bool {
+    if matches!(tok, Token::Word(_) | Token::Whitespace(_)) {
+        return false;
+    }
+    let op = tok.to_string();
+    !op.is_empty()
+        && op.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c))
+        && !matches!(
+            op.as_str(),
+            "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*"
+        )
+}
 
 /// Read the operator syntax in `OPERATOR([schema.]op)`, including a quoted schema identifier.
 /// Returns the name used by the binder and the index of the closing parenthesis.
@@ -4549,9 +4653,9 @@ fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usi
     Some((schema.map_or_else(|| name.clone(), |schema| format!("{schema}.{name}")), close))
 }
 
-/// sqlparser 0.63's quantified expression parser accepts a limited set of comparison operators.
-/// Use a regex token to reach that parser for multiplication and custom operators, carrying the
-/// original operator name and location to the scalar-array binder in a marked tuple.
+/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
+/// Use a regex token to reach that parser and carry the original operator and its location to
+/// the scalar-array binder in a marked tuple.
 fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
@@ -4561,11 +4665,10 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         if skip_through.is_some_and(|end| i <= end) {
             continue;
         }
-        let candidate = match &t.token {
-            Token::Mul => Some(("*".to_string(), i)),
-            Token::CustomBinaryOperator(name) => Some((name.clone(), i)),
-            token if bare_word(token).as_deref() == Some("OPERATOR") => quantified_qualified_operator(toks, src, i),
-            _ => None,
+        let candidate = if bare_word(&t.token).as_deref() == Some("OPERATOR") {
+            quantified_qualified_operator(toks, src, i)
+        } else {
+            needs_quantified_marker(&t.token).then(|| (t.token.to_string(), i))
         };
         if let Some((name, end)) = candidate {
             if let Some(paren) = next_significant(toks, end + 1)
@@ -5921,7 +6024,7 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
 }
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
-fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let (toks, ctas_names) = match ctas_column_name_list(toks) {
         Some((from, to, names)) => {
             let kept: Vec<TokenWithSpan> = toks[..from].iter().chain(&toks[to + 1..]).cloned().collect();
@@ -5991,6 +6094,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
+    let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);

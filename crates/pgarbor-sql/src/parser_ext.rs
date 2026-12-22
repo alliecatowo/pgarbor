@@ -120,9 +120,11 @@ fn is_depends_on_extension(tokens: &[TokenWithSpan]) -> bool {
     }
     let routine = at(1, "FUNCTION") || at(1, "PROCEDURE") || at(1, "ROUTINE");
     let trigger = at(1, "TRIGGER");
-    let name = if at(1, "MATERIALIZED") && at(2, "VIEW") { 3 }
+    let mut name = if at(1, "MATERIALIZED") && at(2, "VIEW") { 3 }
         else if routine || trigger || at(1, "INDEX") { 2 }
         else { return false };
+    // Not in this form, but only the word DEPENDS shows that (`depends_after_if_exists`).
+    if !routine && !trigger && at(name, "IF") && at(name + 1, "EXISTS") { name += 2; }
     let Some(mut i) = skip_name(name) else { return false };
     if routine && matches!(words.get(i).map(|t| &t.token), Some(Token::LParen)) {
         let mut depth = 1usize;
@@ -1139,7 +1141,8 @@ fn parse_alter_opfamily(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             };
             let number = iconst(cx)?;
             cx.expect_token(&Token::LParen)?;
-            let types = cx.comma_list(|c| c.data_type().map(Some))?;
+            // `type_list`: `NONE` is a column-name keyword, never a type name.
+            let types = cx.comma_list(|c| if at_word(c, "NONE") { Err(c.fail_here()) } else { c.data_type().map(Some) })?;
             cx.expect_token(&Token::RParen)?;
             Ok(OpFamilyDropItem { is_operator, number, types, pos })
         })?;

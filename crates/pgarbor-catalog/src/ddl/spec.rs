@@ -639,6 +639,10 @@ pub enum FollowUp {
     /// table whose row type is `type_oid` (ADD COLUMN that rewrites), which raises 0A000
     /// `cannot alter table "t" because column "u.c" uses its row type` (`errors::cannot_alter_table_column_uses_row_type`).
     RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid, origin_table: bool },
+    /// ALTER TYPE ADD/DROP ATTRIBUTE: reshape the values of composite `type_oid` stored (at any depth)
+    /// in column `attnum` of `table`. The flags are "is dropped" per attribute, before and after.
+    /// Once an attribute is dropped, stored values carry every attribute position.
+    ConformComposite { table: Oid, attnum: i16, type_oid: Oid, old_dropped: Vec<bool>, new_dropped: Vec<bool> },
     /// Partitioning (amendment pgarbor-catalog-09): every row of `table` (and of its partitions,
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be

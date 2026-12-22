@@ -5,8 +5,9 @@
 # Needs cargo, and for the Node apps node and pnpm (each app installs its own dependencies).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CARGO=(cargo)
-command -v mise >/dev/null 2>&1 && CARGO=(mise exec -- cargo)
+# Prefix that puts the tools pinned in mise.toml and rust-toolchain.toml first; run it from $ROOT.
+PINNED=(env)
+command -v mise >/dev/null 2>&1 && PINNED=(mise exec --)
 
 apps=("$@")
 [ ${#apps[@]} -gt 0 ] || apps=(sqlx node-pg drizzle prisma)
@@ -16,7 +17,7 @@ done
 
 BIN="${PGARBOR_BIN:-}"
 if [ -z "$BIN" ]; then
-  (cd "$ROOT" && "${CARGO[@]}" build --release --locked --quiet -p pgarbor-cli) || exit 2
+  (cd "$ROOT" && "${PINNED[@]}" cargo build --release --locked --quiet -p pgarbor-cli) || exit 2
   BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/pgarbor"
 fi
 
@@ -30,9 +31,14 @@ trap 'stop_server; rm -rf "$work"' EXIT
 
 status=0
 results=()
+# An app that never got to run still gets a result line, and the apps after it still run.
+not_run() { # app reason
+  results+=("FIXTURE_RESULT {\"name\":\"$1\",\"passed\":0,\"failed\":1,\"steps\":1,\"first_failure\":\"$2\"}")
+  status=1
+}
 for app in "${apps[@]}"; do
   echo "#### $app"
-  "$BIN" create --quiet "$work/$app.pga" >/dev/null || { echo "app-fixtures: create failed" >&2; exit 2; }
+  "$BIN" create --quiet "$work/$app.pga" >/dev/null || { not_run "$app" "create failed"; continue; }
   "$BIN" serve "$work/$app.pga" --host 127.0.0.1 --port 0 >"$work/$app.server.log" 2>&1 &
   server=$!
   port=""
@@ -44,20 +50,16 @@ for app in "${apps[@]}"; do
   done
   if [ -z "$port" ]; then
     cat "$work/$app.server.log" >&2
-    results+=("FIXTURE_RESULT {\"name\":\"$app\",\"passed\":0,\"failed\":1,\"steps\":1,\"first_failure\":\"server did not start\"}")
-    status=1
+    not_run "$app" "server did not start"
     stop_server
     continue
   fi
-  DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" bash "$ROOT/tests/apps/$app/run.sh" 2>&1 | tee "$work/$app.log"
+  (cd "$ROOT" && DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
+    "${PINNED[@]}" bash "tests/apps/$app/run.sh") 2>&1 | tee "$work/$app.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
   # drizzle-kit leaves a spinner on the line, so the marker is not always at its start.
   line="$(grep -o 'FIXTURE_RESULT {.*' "$work/$app.log" | tail -1)"
-  if [ -z "$line" ]; then
-    line="FIXTURE_RESULT {\"name\":\"$app\",\"passed\":0,\"failed\":1,\"steps\":1,\"first_failure\":\"no result line\"}"
-    status=1
-  fi
-  results+=("$line")
+  if [ -n "$line" ]; then results+=("$line"); else not_run "$app" "no result line"; fi
   if ! kill -0 "$server" 2>/dev/null; then
     echo "app-fixtures: the server died while running $app:" >&2
     tail -20 "$work/$app.server.log" >&2

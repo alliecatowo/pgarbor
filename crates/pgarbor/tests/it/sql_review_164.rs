@@ -69,8 +69,8 @@ fn null_container_skips_subscript_evaluation() {
     execute(&mut s, "CREATE VIEW v AS SELECT j['a'][0] AS x FROM d");
     execute(&mut s, "INSERT INTO d VALUES ('{\"a\":[7]}')");
     assert_eq!(rows(&mut s, "SELECT x::text FROM v"), vec![vec![Datum::Text("7".into())]]);
-    let error = s.simple_query("INSERT INTO d(j['a']) VALUES ('1')").expect_err("jsonb element insert");
-    assert_eq!(error.sqlstate.code(), "0A000");
+    execute(&mut s, "DELETE FROM d; INSERT INTO d(j['a']) VALUES ('1')");
+    assert_eq!(rows(&mut s, "SELECT j::text FROM d"), vec![vec![Datum::Text("{\"a\": 1}".into())]]);
 }
 
 #[test]

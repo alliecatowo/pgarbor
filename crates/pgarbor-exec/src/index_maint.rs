@@ -626,7 +626,7 @@ mod tests {
                 key_cols: vec![KeyColumn::asc(TypeId::INT4)],
                 predicate: None,
                 constraint: None,
-                method: pgarbor_catalog::model::IndexMethod::Btree,
+                method: IndexMethod::Btree,
                 exclusion: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
                 options: Vec::new(),
@@ -644,7 +644,7 @@ mod tests {
         let (_, catalog) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(catalog, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(txn, se);
         let mut rt = Runtime::default();

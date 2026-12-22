@@ -308,7 +308,7 @@ impl<'a> CatalogTxn<'a> {
                     oid: self.new_oid()?,
                     expr: CatalogTxn::bind_self_deps(&g.expr, table_oid),
                 });
-            } else if let Some(d) = &c.default {
+            } else if let Some(d) = c.default.as_ref().filter(|d| !d.null_const) {
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
                     expr: CatalogTxn::bind_self_deps(d, table_oid),
@@ -431,10 +431,26 @@ impl<'a> CatalogTxn<'a> {
         specs.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::Exclusion { .. })).cloned());
         let foreign_keys: Vec<ConstraintSpec> =
             spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::ForeignKey { .. })).cloned().collect();
+        // A partition gets its parent's indexes first, then the constraints it declares itself.
+        let mut own: Vec<ConstraintSpec> = Vec::new();
+        if spec.extra.partition_of.is_some() {
+            let on_index = |c: &ConstraintSpec| {
+                matches!(
+                    c.kind,
+                    ConstraintSpecKind::PrimaryKey { .. }
+                        | ConstraintSpecKind::Unique { .. }
+                        | ConstraintSpecKind::Exclusion { .. }
+                )
+            };
+            (own, specs) = specs.into_iter().partition(on_index);
+            own.extend(foreign_keys.iter().cloned());
+        }
         // The objects of LIKE clauses come between the table's own indexes and its foreign keys.
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
-        constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
+        if spec.extra.partition_of.is_none() {
+            constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
+        }
 
         // Re-assert Column::not_null for the folded NOT NULL columns.
         let need_fix = match self.data().relations.get(&table_oid) {
@@ -457,6 +473,10 @@ impl<'a> CatalogTxn<'a> {
             self.finish_inheritance(table_oid, m, spec)?;
         }
         self.finish_partitioning(table_oid, spec)?;
+        if !own.is_empty() {
+            constraints.extend(self.add_constraints_to_new_table(table_oid, &own)?);
+            self.check_partitioned_indexes(table_oid)?;
+        }
         if let Some(p) = &spec.extra.partition_of {
             self.clone_row_triggers_to_partition(p.parent, table_oid)?;
         }

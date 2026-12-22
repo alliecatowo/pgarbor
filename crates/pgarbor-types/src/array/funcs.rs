@@ -315,11 +315,19 @@ fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
 }
 
 /// PG `array_cmp` (also `btarraycmp`): element-wise, then item count, ndims, dims, lbounds.
-fn array_cmp_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<Ordering> {
+fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
+    let env = ctx.env;
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
-    let elem = TypeId::of(x.elem);
+    // Anonymous records name their field types in the typmod of the argument arrays.
+    let mut elem = TypeId::of(x.elem);
+    if x.elem == oids::RECORD {
+        let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
+        if ctx.arg_types.iter().all(|t| t.typmod == shape) {
+            elem = TypeId::new(x.elem, shape);
+        }
+    }
     if !compare::is_orderable(env, elem)? {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
@@ -367,37 +375,37 @@ fn array_ne_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn array_lt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? == Ordering::Less))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? == Ordering::Less))
 }
 
 fn array_gt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? == Ordering::Greater))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? == Ordering::Greater))
 }
 
 fn array_le_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? != Ordering::Greater))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? != Ordering::Greater))
 }
 
 fn array_ge_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? != Ordering::Less))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? != Ordering::Less))
 }
 
 fn btarraycmp_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Int4(ordering_i32(array_cmp_impl(ctx.env, x, y)?)))
+    Ok(Datum::Int4(ordering_i32(array_cmp_impl(ctx, x, y)?)))
 }
 
 fn array_larger_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    if array_cmp_impl(ctx.env, x, y)? > Ordering::Equal {
+    if array_cmp_impl(ctx, x, y)? > Ordering::Equal {
         Ok(arg(args, 0)?.clone())
     } else {
         Ok(arg(args, 1)?.clone())
@@ -407,7 +415,7 @@ fn array_larger_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn array_smaller_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    if array_cmp_impl(ctx.env, x, y)? < Ordering::Equal {
+    if array_cmp_impl(ctx, x, y)? < Ordering::Equal {
         Ok(arg(args, 0)?.clone())
     } else {
         Ok(arg(args, 1)?.clone())
@@ -529,8 +537,14 @@ pub(crate) fn lacks_hash_opclass(oid: Oid) -> bool {
     )
 }
 
+/// PG's 42883 text, which names the extended support function separately.
+pub(crate) fn missing_hash_function(ty: &str, extended: bool) -> String {
+    let kind = if extended { "an extended hash" } else { "a hash" };
+    format!("could not identify {kind} function for type {ty}")
+}
+
 /// Element hash support. Errors are raised before any element is hashed, as PG does at lookup time.
-fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
+fn hash_kind(env: &dyn TypeEnv, elem: Oid, extended: bool) -> Result<HashKind> {
     let base = hash_base_type(env, elem);
     Ok(match base {
         oids::BOOL => HashKind::Bool,
@@ -560,7 +574,7 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
         _ if lacks_hash_opclass(base) => {
             return Err(PgError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                format!("could not identify a hash function for type {}", display_name(env, elem)),
+                missing_hash_function(&display_name(env, elem), extended),
             ))
         }
         _ if env.enum_labels(base).is_some() => HashKind::Enum(base),
@@ -658,7 +672,7 @@ fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64
 
 /// PostgreSQL's default hash of one non-NULL value of type `ty` (32-bit, or 64-bit when seeded).
 pub(crate) fn hash_element(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u64>) -> Result<u64> {
-    let kind = hash_kind(env, ty)?;
+    let kind = hash_kind(env, ty, seed.is_some())?;
     match seed {
         None => Ok(u64::from(hash32(env, kind, d)?)),
         Some(seed) => hash64(env, kind, d, seed),
@@ -667,7 +681,7 @@ pub(crate) fn hash_element(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u
 
 /// `hash_array` body, or `hash_array_extended` when `seed` is given (the result is then 64-bit).
 pub(crate) fn hash_array_value(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) -> Result<u64> {
-    let kind = hash_kind(env, a.elem)?;
+    let kind = hash_kind(env, a.elem, seed.is_some())?;
     let mut result: u64 = 1;
     for item in &a.items {
         let h = match seed {

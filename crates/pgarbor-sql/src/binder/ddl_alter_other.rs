@@ -653,8 +653,36 @@ pub fn bind_alter_matview_cmds(
     let env = b.env;
     let rel_name = bind_name(b, name)?.name;
     let mut commands = Vec::with_capacity(cmds.len());
+    if cmds.iter().filter(|c| matches!(c, MatViewCmd::AccessMethod(_))).count() > 1 {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET ACCESS METHOD subcommands"));
+    }
     for cmd in cmds {
         match cmd {
+            // `heap` is the only method a materialized view can have here, so naming it (or the
+            // default, which is heap) changes nothing.
+            MatViewCmd::AccessMethod(method) => {
+                let Some(method) = method else { continue };
+                let am = b.ident(method);
+                match am.as_str() {
+                    "heap" => {}
+                    "btree" | "hash" | "gist" | "gin" | "spgist" | "brin" => {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("access method \"{am}\" is not of type TABLE"),
+                        ));
+                    }
+                    _ => {
+                        return Err(match env.snapshot().user_access_method_by_name(&am) {
+                            Some(user) if !user.index => unsupported("ALTER MATERIALIZED VIEW ... SET ACCESS METHOD"),
+                            Some(_) => PgError::new(
+                                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                format!("access method \"{am}\" is not of type TABLE"),
+                            ),
+                            None => PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{am}\" does not exist")),
+                        });
+                    }
+                }
+            }
             MatViewCmd::Options(RelOptionAction::SetOptions(opts)) => {
                 commands.push(AlterTableCmd::SetOptions { set: opts.clone(), reset: Vec::new() });
             }

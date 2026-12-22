@@ -387,6 +387,9 @@ pub struct BoundCreateTableAs {
     pub query: Box<BoundQuery>,
     /// `WITH NO DATA` = false.
     pub with_data: bool,
+    /// `AS EXECUTE`: the session replaces `query` and the table's columns with those of the prepared
+    /// statement before planning.
+    pub execute: Option<Box<(BoundExecute, Vec<String>)>>,
 }
 
 /// CREATE [MATERIALIZED] VIEW.
@@ -437,8 +440,13 @@ pub enum AlterTableCmd {
         new_ndims: i32,
         using: Option<BoundExpr>,
         new_default: Option<Option<StoredExpr>>,
+        /// The own default of each inheritor that has one, converted to the new type.
+        inheritor_defaults: Vec<(Oid, StoredExpr)>,
         needs_rewrite: bool,
     },
+    /// `cmd` on `table`, a typed table that follows its composite type through ALTER ATTRIBUTE ... TYPE
+    /// ... CASCADE. The other attribute changes need no command of their own.
+    OnTypedTable { table: Oid, cmd: Box<AlterTableCmd> },
     /// `set_column_default(table, column, expr)` (`None` = DROP DEFAULT).
     SetDefault { column: String, expr: Option<StoredExpr> },
     /// `set_not_null`.
@@ -885,6 +893,14 @@ pub enum ExplainFormat {
     Yaml,
 }
 
+/// `SERIALIZE` output format: which wire representation EXPLAIN ANALYZE measures.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainSerialize {
+    Text,
+    Binary,
+}
+
 /// EXPLAIN options (PG defaults: COSTS on, others off).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -897,6 +913,8 @@ pub struct ExplainOptions {
     pub summary: bool,
     pub settings: bool,
     pub wal: bool,
+    /// `None` is `SERIALIZE NONE`.
+    pub serialize: Option<ExplainSerialize>,
     pub format: ExplainFormat,
 }
 
@@ -911,6 +929,7 @@ impl Default for ExplainOptions {
             summary: false,
             settings: false,
             wal: false,
+            serialize: None,
             format: ExplainFormat::Text,
         }
     }
@@ -1010,6 +1029,9 @@ pub struct BoundCall {
     /// The argument supplied for each OUT / INOUT parameter, in declared order, before coercion.
     /// PL/pgSQL assigns the results only to variables, so these are what it checks and targets.
     pub outputs: Vec<BoundExpr>,
+    /// The row the call returns (one column per OUT / INOUT parameter, polymorphic types resolved);
+    /// empty when the procedure has none.
+    pub columns: Vec<OutputColumn>,
 }
 
 /// Maintenance commands PGArbor accepts without doing physical work.
@@ -1286,7 +1308,7 @@ impl BoundStatement {
                 }
                 ExplainFormat::Xml | ExplainFormat::Yaml => text_col("QUERY PLAN"),
             }]),
-            BoundStatement::Call(_) => None,
+            BoundStatement::Call(c) => (!c.columns.is_empty()).then(|| c.columns.clone()),
             _ => None,
         }
     }

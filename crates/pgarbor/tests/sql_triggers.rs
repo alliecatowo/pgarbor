@@ -159,6 +159,83 @@ fn truncate_fires_statement_triggers() {
     assert_eq!(log(&mut s), ["t BEFORE STATEMENT TRUNCATE", "t AFTER STATEMENT TRUNCATE"]);
 }
 
+/// View `v` over `base`, whose INSTEAD OF triggers log each row, mark NEW and refuse to delete id 3.
+fn setup_view(s: &mut Session) {
+    execute(
+        s,
+        "CREATE TABLE base(id int PRIMARY KEY, label text);
+         INSERT INTO base VALUES (1, 'a'), (2, 'b'), (3, 'c');
+         CREATE VIEW v AS SELECT id, label, length(label) AS n FROM base WHERE id < 100;
+         CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO log(m) VALUES (TG_TABLE_NAME || ' ' || TG_OP || ' ' || coalesce(OLD::text, '-') || ' ' || coalesce(NEW::text, '-'));
+           IF TG_OP = 'DELETE' THEN
+             IF OLD.id = 3 THEN RETURN NULL; END IF;
+             RETURN OLD;
+           END IF;
+           NEW.label := NEW.label || '!';
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER t INSTEAD OF INSERT OR UPDATE OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION io()",
+    );
+}
+
+fn texts(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql)
+        .into_iter()
+        .map(|r| match &r[0] {
+            Datum::Text(t) => t.to_string(),
+            other => panic!("not text: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn suppress_redundant_updates_keeps_columns_after_a_dropped_one_in_place() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE d(gone int, a int, b int); ALTER TABLE d DROP COLUMN gone;
+         CREATE TRIGGER s BEFORE UPDATE ON d FOR EACH ROW
+           EXECUTE FUNCTION suppress_redundant_updates_trigger();
+         INSERT INTO d VALUES (1, 2); UPDATE d SET a = 3",
+    );
+    assert_eq!(rows(&mut s, "SELECT a, b FROM d"), vec![vec![Datum::Int4(3), Datum::Int4(2)]]);
+}
+
+#[test]
+fn suppress_redundant_updates_ignores_uncomputed_generated_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE d(gone int, a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+         ALTER TABLE d DROP COLUMN gone;
+         CREATE TRIGGER quiet BEFORE UPDATE ON d FOR EACH ROW
+           EXECUTE FUNCTION suppress_redundant_updates_trigger();
+         INSERT INTO d VALUES (1)",
+    );
+    assert_eq!(rows(&mut s, "UPDATE d SET a = 1 RETURNING a, b"), Vec::<Vec<Datum>>::new());
+    assert_eq!(rows(&mut s, "UPDATE d SET a = 2 RETURNING a, b"), vec![vec![Datum::Int4(2), Datum::Int4(4)]]);
+}
+
+#[test]
+fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE m(gone int, body text, tsv tsvector);
+         ALTER TABLE m DROP COLUMN gone;
+         CREATE TRIGGER idx BEFORE INSERT OR UPDATE ON m FOR EACH ROW
+           EXECUTE FUNCTION tsvector_update_trigger(tsv, 'pg_catalog.simple', body);
+         INSERT INTO m(body) VALUES ('a');
+         UPDATE m SET body = 'b c'",
+    );
+    let found = rows(&mut s, "SELECT body, tsv::text FROM m");
+    assert_eq!(found, vec![vec![Datum::Text("b c".into()), Datum::Text("'b':1 'c':2".into())]]);
+}
+
 #[test]
 fn statement_trigger_replacement_keeps_partition_row_clones_like_postgres() {
     let (_db, mut s) = setup();

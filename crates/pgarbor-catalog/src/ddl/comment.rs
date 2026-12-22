@@ -292,8 +292,8 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
-                    | ExtObject::AccessMethod(_)
-                    | ExtObject::Transform(_) => return false,
+                    | ExtObject::Transform(_)
+                    | ExtObject::AccessMethod(_) => return false,
                 };
                 old_roles.contains(&owner)
             })

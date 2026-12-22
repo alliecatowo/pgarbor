@@ -226,11 +226,11 @@ pub struct Binder<'a> {
     pub views: Vec<Oid>,
     /// Relations named in FROM without `ONLY`: their inheritance children are read too.
     pub inherited: Vec<Oid>,
-    /// Set when a view statement was retargeted at its base table and the view's `DO ALSO` rules
-    /// still have to fire (`rule_rewrite`).
-    pub also_view: Option<Oid>,
-    /// A view that DML statements take as written, without automatic updating: the second binding
-    /// that gives `DO ALSO` rules their OLD and NEW rows.
+    /// The views a DML statement was retargeted through, outermost first, when rules on them or on the
+    /// view it stopped at still have to fire (`rule_rewrite::bind_levels`).
+    pub ruled_views: Vec<Oid>,
+    /// A view that DML statements take as written, without automatic updating: the further bindings
+    /// that give the rules of each view their OLD and NEW rows.
     pub plain_view: Option<Oid>,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
@@ -283,7 +283,7 @@ impl<'a> Binder<'a> {
             bare_outer: None,
             views: Vec::new(),
             inherited: Vec::new(),
-            also_view: None,
+            ruled_views: Vec::new(),
             plain_view: None,
             deps: Vec::new(),
             scratch: HashMap::new(),

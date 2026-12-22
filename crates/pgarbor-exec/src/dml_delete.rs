@@ -56,6 +56,8 @@ pub fn delete_one(
         )));
     }
 
+    let change = if policy.merge { "updated or deleted" } else { "deleted" };
+    check_before_delete(ex, td, rowid, change)?;
     let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
         // Deleted by a concurrent committed transaction (or by this one): nothing to delete.
         RowLock::Gone => return Ok(None),
@@ -74,20 +76,31 @@ pub fn delete_one(
         }
     };
 
-    if !apply_delete(ex, td, rowid, &old)? {
+    if !apply_delete(ex, td, rowid, &old, change)? {
         return Ok(None);
     }
     Ok(Some(old))
 }
 
+/// Fail if a nested command already wrote the row this one is about to delete. A table with BEFORE
+/// DELETE triggers finds out while fetching the row for them, where PostgreSQL says "updated".
+pub(crate) fn check_before_delete(ex: &Executor, td: &TableDesc, rowid: u64, change: &str) -> Result<()> {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
+    let change = if crate::triggers::has_row_before(ex.cx, td.oid, event) { "updated" } else { change };
+    rowstore::check_not_self_modified(ex, td.oid, rowid, change)
+}
+
 /// Remove a heap row and its index entries and queue its AFTER events (module docs).
 /// `old_row` must be the exact stored image of row `rowid` (index entries are recomputed from it).
 /// Returns `false` (and does nothing else) when the heap key does not exist in the transaction view.
-pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<bool> {
+/// `change`: see [`dml_update::store_update`](crate::dml_update::store_update).
+pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum], change: &str) -> Result<bool> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
+    check_before_delete(ex, td, rowid, change)?;
     if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[])?.is_none() {
         return Ok(false);
     }
+    rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     let existed = rowstore::delete_heap(ex, td.oid, rowid)?;
     if !existed {
         return Ok(false);
@@ -103,7 +116,7 @@ mod tests {
 
     #[test]
     fn epq_without_quals_is_serialization_failure() {
-        let policy = EpqPolicy { quals: None };
+        let policy = EpqPolicy { quals: None, merge: false };
         match epq_quals(&policy) {
             Ok(_) => panic!("EPQ without quals must fail"),
             Err(e) => {
@@ -115,7 +128,7 @@ mod tests {
 
     #[test]
     fn epq_with_empty_quals_checks_nothing() {
-        let policy = EpqPolicy { quals: Some(Vec::new()) };
+        let policy = EpqPolicy { quals: Some(Vec::new()), merge: false };
         match epq_quals(&policy) {
             Ok(q) => assert!(q.is_empty()),
             Err(_) => panic!("empty quals must be accepted"),

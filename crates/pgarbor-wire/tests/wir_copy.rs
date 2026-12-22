@@ -1,6 +1,7 @@
 //! COPY over the wire (lease WIR-13). The COPY response announces the real overall format and column
-//! count, data moves in order, and COPY inside a multi-statement string is refused with 0A000 before
-//! anything runs. Raw frames are used so the tests see every backend message.
+//! count, data and notices move in order, also inside a multi-statement string, and a failed COPY leaves
+//! the session usable unless the client's messages are out of step. Raw frames are used so the tests see
+//! every backend message; the message sequences are those of PostgreSQL 18.6.
 use pgarbor::Database;
 use pgarbor_wire::client::WireClient;
 use pgarbor_wire::{Server, ServerConfig};
@@ -136,6 +137,233 @@ fn failed_copy_from_stdin_reports_the_error_and_leaves_the_session_usable() {
     assert!(read.error.is_none());
     assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"0"[..]));
     server.shutdown().expect("shutdown");
+}
+
+/// Field `code` of an ErrorResponse / NoticeResponse body.
+fn field(body: &[u8], code: u8) -> Option<String> {
+    let found = body.split(|b| *b == 0).find(|f| f.first() == Some(&code))?;
+    Some(String::from_utf8_lossy(&found[1..]).into_owned())
+}
+
+fn connect(addr: std::net::SocketAddr) -> WireClient {
+    WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect")
+}
+
+fn run(client: &mut WireClient, sql: &str) {
+    let out = client.simple_query(sql).expect("query");
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error.as_ref().map(|e| e.get(b'M')));
+}
+
+/// Send `sql` and then `replies` without waiting, and read the answer.
+fn exchange(client: &mut WireClient, sql: &str, replies: &[Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
+    let mut bytes = query_frame(sql);
+    bytes.extend(replies.concat());
+    client.send_raw(&bytes).expect("send");
+    read_cycle(client)
+}
+
+/// Parse, Bind and Execute of the unnamed statement and portal.
+fn extended(sql: &str) -> Vec<u8> {
+    let mut parse = vec![0];
+    parse.extend(sql.as_bytes());
+    parse.extend([0, 0, 0]);
+    [frame(b'P', &parse), frame(b'B', &[0; 8]), frame(b'E', &[0; 5])].concat()
+}
+
+fn data(bytes: &[u8]) -> Vec<u8> {
+    frame(b'd', bytes)
+}
+
+fn done() -> Vec<u8> {
+    frame(b'c', &[])
+}
+
+const NOISY: &str = "create function noisy(i int) returns int language plpgsql as \
+    $$begin raise notice 'n%', i; return i; end$$";
+
+fn binary_rows(rows: &[i32], tail: &[u8]) -> Vec<u8> {
+    let mut out = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for row in rows {
+        out.extend([0, 1, 0, 0, 0, 4]);
+        out.extend(row.to_be_bytes());
+    }
+    out.extend(tail);
+    out
+}
+
+#[test]
+fn csv_and_binary_copy_from_stdin() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, "create table wire_formats (a int)");
+    let csv = exchange(&mut client, "copy wire_formats from stdin (format csv, header)", &[data(b"a\n\"1\"\n"), data(b"2\n"), done()]);
+    assert_eq!(tags(&csv), b"GCZ".to_vec());
+    assert_eq!(csv[1].1, b"COPY 2\0".to_vec());
+    let rows = binary_rows(&[3, 4], &[0xff, 0xff]);
+    let (head, tail) = rows.split_at(25);
+    let binary = exchange(&mut client, "copy wire_formats from stdin (format binary)", &[data(head), data(tail), done()]);
+    assert_eq!(tags(&binary), b"GCZ".to_vec());
+    assert_eq!(copy_response(&binary[0].1), (1, vec![1]));
+    assert_eq!(binary[1].1, b"COPY 2\0".to_vec());
+    let read = client.simple_query("select sum(a) from wire_formats").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"10"[..]));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn a_foreign_message_during_copy_from_stdin_ends_the_connection() {
+    let (server, addr) = server();
+    for in_extended in [false, true] {
+        let mut client = connect(addr);
+        run(&mut client, "create table if not exists wire_sync (a int)");
+        let sql = "copy wire_sync from stdin";
+        let mut bytes = if in_extended { extended(sql) } else { query_frame(sql) };
+        bytes.extend([data(b"1\n"), query_frame("select 9")].concat());
+        client.send_raw(&bytes).expect("send");
+        let messages = read_cycle(&mut client);
+        assert_eq!(tags(&messages), if in_extended { b"12GEE".to_vec() } else { b"GEE".to_vec() });
+        let [.., (_, error), (_, fatal)] = messages.as_slice() else { panic!("two errors") };
+        assert_eq!(field(error, b'S').as_deref(), Some("ERROR"));
+        assert_eq!(field(error, b'M').as_deref(), Some("unexpected message type 0x51 during COPY from stdin"));
+        assert_eq!(field(error, b'W').as_deref(), Some("COPY wire_sync, line 2"));
+        assert_eq!(field(fatal, b'S').as_deref(), Some("FATAL"));
+        assert_eq!(field(fatal, b'C').as_deref(), Some("08P01"));
+        assert_eq!(
+            field(fatal, b'M').as_deref(),
+            Some("terminating connection because protocol synchronization was lost")
+        );
+    }
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn an_oversized_copy_fail_is_an_unusable_message() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, "create table wire_big (a int)");
+    let mut reason = vec![b'x'; 20_000];
+    reason.push(0);
+    let messages = exchange(&mut client, "copy wire_big from stdin", &[frame(b'f', &reason)]);
+    assert_eq!(tags(&messages), b"GEE".to_vec());
+    assert_eq!(field(&messages[1].1, b'C').as_deref(), Some("08006"));
+    assert_eq!(
+        field(&messages[1].1, b'M').as_deref(),
+        Some("unexpected EOF on client connection with an open transaction")
+    );
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn the_copy_stream_is_read_to_its_end_after_the_data_ends() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, "create table wire_marker (a int)");
+    let text = "copy wire_marker from stdin";
+    let binary = "copy wire_marker from stdin (format binary)";
+    let trailer = binary_rows(&[1], &[0xff, 0xff]);
+    let fail = frame(b'f', b"late\0");
+
+    // Text after the marker is ignored, but the client can still fail the COPY.
+    assert_eq!(tags(&exchange(&mut client, text, &[data(b"1\n\\.\n"), data(b"junk\n"), done()])), b"GCZ".to_vec());
+    for (sql, input, last, message) in [
+        (text, data(b"1\n\\.\n"), fail.clone(), "COPY from stdin failed: late"),
+        (binary, data(&trailer), fail, "COPY from stdin failed: late"),
+        (binary, data(&trailer), data(b"x"), "received copy data after EOF marker"),
+    ] {
+        let messages = exchange(&mut client, sql, &[input, last, done()]);
+        assert_eq!(tags(&messages), b"GEZ".to_vec(), "{message}");
+        assert_eq!(field(&messages[1].1, b'M').as_deref(), Some(message));
+        assert_eq!(field(&messages[1].1, b'W').as_deref(), Some("COPY wire_marker, line 2"));
+    }
+    // Binary input may also end without a trailer.
+    let messages = exchange(&mut client, binary, &[data(&binary_rows(&[2], &[])), done()]);
+    assert_eq!(messages[1].1, b"COPY 1\0".to_vec());
+    let read = client.simple_query("select count(*) from wire_marker").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"2"[..]));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn notices_and_errors_keep_their_place_among_the_rows() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, NOISY);
+    let rows = "copy (select noisy(i) from generate_series(1, 2) i) to stdout";
+    let messages = exchange(&mut client, rows, &[]);
+    assert_eq!(tags(&messages), b"HNdNdcCZ".to_vec());
+    assert_eq!(field(&messages[3].1, b'M').as_deref(), Some("n2"));
+
+    let failing = "copy (select noisy(i) / (2 - i) from generate_series(1, 2) i) to stdout";
+    assert_eq!(tags(&exchange(&mut client, failing, &[])), b"HNdNEZ".to_vec());
+    client.send_raw(&[extended(failing), frame(b'S', &[])].concat()).expect("send");
+    assert_eq!(tags(&read_cycle(&mut client)), b"12HNdNEZ".to_vec());
+
+    run(&mut client, "set client_min_messages = warning");
+    assert_eq!(tags(&exchange(&mut client, rows, &[])), b"HddcCZ".to_vec());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn notices_raised_for_an_input_row_name_that_row() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, NOISY);
+    run(&mut client, "create table wire_rows (a int check (noisy(a) > 0))");
+    let messages = exchange(
+        &mut client,
+        "copy wire_rows from stdin (on_error ignore, log_verbosity verbose)",
+        &[data(b"1\nz\n"), done()],
+    );
+    assert_eq!(tags(&messages), b"GNNNCZ".to_vec());
+    let context: Vec<Option<String>> = messages[1..4].iter().map(|(_, body)| field(body, b'W')).collect();
+    assert_eq!(
+        context,
+        vec![
+            Some("PL/pgSQL function noisy(integer) line 1 at RAISE\nCOPY wire_rows, line 1: \"1\"".to_string()),
+            Some("COPY wire_rows".to_string()),
+            None,
+        ]
+    );
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn a_failed_extended_message_sends_its_notices_first() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    let block = "do $$begin raise notice 'hi'; raise exception 'boom'; end$$";
+    client.send_raw(&[extended(block), frame(b'S', &[])].concat()).expect("send");
+    assert_eq!(tags(&read_cycle(&mut client)), b"12NEZ".to_vec());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn extended_copy_from_stdin_ignores_sync_until_the_data_ends() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, "create table wire_ext (a int)");
+    let sync = frame(b'S', &[]);
+    let copy = extended("copy wire_ext from stdin");
+    client.send_raw(&[copy.clone(), frame(b'f', b"why\0"), sync.clone()].concat()).expect("send");
+    assert_eq!(tags(&read_cycle(&mut client)), b"12GEZ".to_vec());
+    client.send_raw(&[copy, sync.clone(), data(b"4\n"), done(), sync].concat()).expect("send");
+    assert_eq!(tags(&read_cycle(&mut client)), b"12GCZ".to_vec());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn shutdown_ends_a_copy_that_waits_for_its_client() {
+    let (server, addr) = server();
+    let mut client = connect(addr);
+    run(&mut client, "create table wire_wait (a int)");
+    client.send_raw(&query_frame("copy wire_wait from stdin")).expect("send");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    server.shutdown().expect("shutdown");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"E".to_vec());
+    assert_eq!(field(&messages[0].1, b'C').as_deref(), Some("57P01"));
+    assert_eq!(field(&messages[0].1, b'W').as_deref(), Some("COPY wire_wait, line 1"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Rewrite rules beyond the recorded cases: rule-taking views, renames, and views over views.
 use crate::support;
-use pgarbor::Database;
+use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -124,8 +124,8 @@ fn prepared_statements_are_rewritten_by_rules() {
     execute(&mut s, "CREATE RULE i AS ON INSERT TO v DO INSTEAD INSERT INTO log VALUES (new.a)");
     execute(&mut s, "PREPARE pv(int) AS INSERT INTO v VALUES ($1)");
     execute(&mut s, "EXECUTE pv(9)");
-    let error = s.simple_query("EXPLAIN EXECUTE pv(9)").expect_err("no plan for a rewritten statement");
-    assert_eq!(error.sqlstate.code(), "0A000", "{error:?}");
+    let plan = format!("{:?}", rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE pv(9)"));
+    assert!(plan.contains("Insert on log"), "{plan}");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), rows(&mut s, "SELECT 0::bigint"));
     assert_eq!(
         rows(&mut s, "SELECT a FROM log ORDER BY a"),
@@ -293,6 +293,186 @@ fn a_rule_action_may_be_a_table_command() {
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE src (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO src DO ALSO TABLE src");
+}
+
+/// `SELECT who, o, nw FROM log ORDER BY n`, one `who:o:nw` per row.
+fn logged(s: &mut Session) -> Vec<Vec<Datum>> {
+    rows(s, "SELECT string_agg(concat_ws(':', who, coalesce(o::text, '-'), coalesce(nw::text, '-')), ' ' ORDER BY n) FROM log")
+}
+
+fn text(value: &str) -> Vec<Vec<Datum>> {
+    vec![vec![Datum::Text(value.into())]]
+}
+
+#[test]
+fn also_rules_fire_on_every_view_of_a_chain() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int DEFAULT 7)");
+    execute(&mut s, "CREATE TABLE log (n serial, who text, o int, nw int)");
+    execute(&mut s, "CREATE VIEW v1 AS SELECT a, b FROM t WHERE a < 100");
+    execute(&mut s, "CREATE VIEW v2 AS SELECT b AS y, a AS x FROM v1 WHERE a > 0");
+    execute(&mut s, "CREATE VIEW v3 AS SELECT x, y FROM v2");
+    for (rule, on, a, b) in [("v1", "v1", "a", "b"), ("v3", "v3", "x", "y"), ("t", "t", "a", "b")] {
+        execute(&mut s, &format!("CREATE RULE i AS ON INSERT TO {on} DO ALSO INSERT INTO log (who, nw) VALUES ('{rule}i', new.{a})"));
+        execute(&mut s, &format!("CREATE RULE u AS ON UPDATE TO {on} DO ALSO INSERT INTO log (who, o, nw) VALUES ('{rule}u', old.{b}, new.{b})"));
+        execute(&mut s, &format!("CREATE RULE d AS ON DELETE TO {on} DO ALSO INSERT INTO log (who, o) VALUES ('{rule}d', old.{a})"));
+    }
+    let int = Datum::Int4;
+    // An INSERT runs before the actions, UPDATE and DELETE after them.
+    assert_eq!(rows(&mut s, "INSERT INTO v3 VALUES (1, 10) RETURNING x, y"), vec![vec![int(1), int(10)]]);
+    assert_eq!(rows(&mut s, "UPDATE v3 SET y = y + 1 WHERE x = 1 RETURNING x, y"), vec![vec![int(1), int(11)]]);
+    // The view in the middle has no rules of its own.
+    execute(&mut s, "UPDATE v2 SET y = 0 WHERE x = 1");
+    execute(&mut s, "DELETE FROM v3 WHERE x = 1");
+    assert_eq!(
+        logged(&mut s),
+        text("ti:-:1 v1i:-:1 v3i:-:1 v3u:10:11 v1u:10:11 tu:10:11 v1u:11:0 tu:11:0 v3d:1:- v1d:1:- td:1:-")
+    );
+    // A rule action on a view with rules fires them too, and is stored with the view it names.
+    execute(&mut s, "TRUNCATE log");
+    execute(&mut s, "CREATE TABLE src (k int)");
+    execute(&mut s, "CREATE RULE i AS ON INSERT TO src DO ALSO INSERT INTO v3 VALUES (new.k, new.k * 2)");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO src DO ALSO UPDATE v3 SET y = new.k WHERE x = old.k");
+    execute(&mut s, "CREATE RULE d AS ON DELETE TO src DO ALSO DELETE FROM v3 WHERE x = old.k");
+    execute(&mut s, "INSERT INTO src VALUES (50)");
+    execute(&mut s, "UPDATE src SET k = 60 WHERE k = 50");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM t"), vec![vec![int(50), int(60)]]);
+    execute(&mut s, "INSERT INTO src VALUES (51)");
+    execute(&mut s, "DELETE FROM src WHERE k = 51");
+    assert_eq!(
+        logged(&mut s),
+        text("ti:-:50 v1i:-:50 v3i:-:50 v3u:100:60 v1u:100:60 tu:100:60 ti:-:51 v1i:-:51 v3i:-:51 v3d:51:- v1d:51:- td:51:-")
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_ruledef(r.oid) FROM pg_rewrite r JOIN pg_class c ON c.oid = ev_class WHERE relname = 'src' AND rulename = 'd'"),
+        text("CREATE RULE d AS\n    ON DELETE TO public.src DO  DELETE FROM v3\n  WHERE (v3.x = old.k);")
+    );
+}
+
+#[test]
+fn rules_of_a_view_underneath_replace_the_statement() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int DEFAULT 7)");
+    execute(&mut s, "CREATE TABLE log (n serial, who text, o int, nw int)");
+    execute(&mut s, "CREATE VIEW w1 AS SELECT a, b FROM t");
+    execute(&mut s, "CREATE VIEW w2 AS SELECT a AS x, b AS y FROM w1 WHERE a > 0 WITH CHECK OPTION");
+    // The default of the view underneath applies on the way down.
+    execute(&mut s, "ALTER VIEW w1 ALTER b SET DEFAULT 11");
+    let int = Datum::Int4;
+    assert_eq!(rows(&mut s, "INSERT INTO w2 (x) VALUES (20) RETURNING y"), vec![vec![int(11)]]);
+
+    execute(&mut s, "CREATE RULE a AS ON INSERT TO w1 DO ALSO INSERT INTO log (who, nw) VALUES ('w1a', new.b)");
+    let error = s.simple_query("INSERT INTO w2 VALUES (-1, 4)").expect_err("check option");
+    assert_eq!(error.sqlstate.code(), "44000", "{error:?}");
+    assert_eq!(error.message, "new row violates check option for view \"w2\"");
+    assert_eq!(rows(&mut s, "INSERT INTO w2 (x) VALUES (9) RETURNING *"), vec![vec![int(9), int(11)]]);
+    for (sql, message) in [
+        (
+            "WITH q AS (INSERT INTO w2 VALUES (21, 1) RETURNING x) SELECT * FROM q",
+            "DO ALSO rules are not supported for data-modifying statements in WITH",
+        ),
+        (
+            "WITH q AS (SELECT 30 AS k) INSERT INTO w2 SELECT k, k FROM q",
+            "WITH cannot be used in a query that is rewritten by rules into multiple queries",
+        ),
+        ("COPY (INSERT INTO w2 VALUES (41, 1) RETURNING x) TO STDOUT", "DO ALSO rules are not supported for COPY"),
+        (
+            "MERGE INTO w2 USING (VALUES (9)) z(q) ON x = q WHEN MATCHED THEN UPDATE SET y = 9",
+            "cannot execute MERGE on relation \"w1\"",
+        ),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", message), "{sql}");
+    }
+    execute(&mut s, "PREPARE p(int) AS INSERT INTO w2 VALUES ($1, $1)");
+    execute(&mut s, "EXECUTE p(42)");
+    assert_eq!(logged(&mut s), text("w1a:-:11 w1a:-:42"));
+    execute(&mut s, "DROP RULE a ON w1");
+
+    // An unconditional INSTEAD rule underneath takes the statement; the check option above is not applied.
+    execute(&mut s, "TRUNCATE log");
+    execute(&mut s, "CREATE RULE i AS ON INSERT TO w1 DO INSTEAD INSERT INTO log (who, nw) VALUES ('w1i', new.b) RETURNING o, nw");
+    execute(&mut s, "CREATE RULE a AS ON INSERT TO w2 DO ALSO INSERT INTO log (who, nw) VALUES ('w2a', new.y)");
+    assert_eq!(rows(&mut s, "INSERT INTO w2 (x) VALUES (2) RETURNING x, y"), vec![vec![Datum::Null, int(11)]]);
+    execute(&mut s, "INSERT INTO w2 VALUES (-5, 1)");
+    assert_eq!(logged(&mut s), text("w1i:-:11 w2a:-:- w1i:-:1 w2a:-:1"));
+    execute(&mut s, "DROP RULE i ON w1");
+    execute(&mut s, "CREATE RULE c AS ON INSERT TO w1 WHERE new.a > 5 DO INSTEAD NOTHING");
+    let error = s.simple_query("INSERT INTO w2 VALUES (3, 3)").expect_err("conditional rule");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("55000", "cannot insert into view \"w1\""));
+    assert_eq!(rows(&mut s, "SELECT string_agg(a::text, ',' ORDER BY a) FROM t"), text("9,20,42"));
+}
+
+#[test]
+fn rules_read_the_values_of_a_multiple_column_assignment() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m (a int, b int)");
+    execute(&mut s, "CREATE VIEW mv AS SELECT a, b FROM m");
+    execute(&mut s, "CREATE TABLE ml (x int, y int)");
+    execute(&mut s, "INSERT INTO m VALUES (1, 2)");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO mv DO ALSO INSERT INTO ml VALUES (new.a, new.b)");
+    execute(&mut s, "UPDATE mv SET (a, b) = (3, 4)");
+    execute(&mut s, "UPDATE mv SET (a, b) = ROW(5, 6)");
+    let message = "NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command";
+    let error = s.simple_query("UPDATE mv SET (a, b) = (SELECT 7, 8)").expect_err("NEW of a sub-SELECT");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", message));
+    // A rule that reads only OLD does not mind.
+    execute(&mut s, "DROP RULE u ON mv");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO mv DO ALSO INSERT INTO ml (x) VALUES (old.a)");
+    execute(&mut s, "UPDATE mv SET (a, b) = (SELECT 7, 8)");
+    let int = Datum::Int4;
+    assert_eq!(
+        rows(&mut s, "SELECT x, y FROM ml ORDER BY x, y"),
+        vec![vec![int(3), int(4)], vec![int(5), int(6)], vec![int(5), Datum::Null]]
+    );
+    assert_eq!(rows(&mut s, "SELECT a, b FROM m"), vec![vec![int(7), int(8)]]);
+    execute(&mut s, "CREATE RULE c AS ON UPDATE TO m WHERE new.a > 8 DO INSTEAD NOTHING");
+    let error = s.simple_query("UPDATE m SET (a, b) = (SELECT 9, 9)").expect_err("NEW in a condition");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", message));
+    execute(&mut s, "UPDATE m SET (a, b) = (9, 9)");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM m"), vec![vec![int(7), int(8)]]);
+}
+
+#[test]
+fn update_to_default_through_a_view_uses_the_default_of_the_view() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int DEFAULT 7, c int GENERATED ALWAYS AS (a * 2) STORED)");
+    execute(&mut s, "CREATE VIEW g1 AS SELECT * FROM g");
+    let int = Datum::Int4;
+    assert_eq!(rows(&mut s, "INSERT INTO g1 (a) VALUES (1) RETURNING b"), vec![vec![int(7)]]);
+    assert_eq!(rows(&mut s, "UPDATE g1 SET b = DEFAULT RETURNING b"), vec![vec![Datum::Null]]);
+    execute(&mut s, "ALTER VIEW g1 ALTER b SET DEFAULT 11");
+    assert_eq!(rows(&mut s, "UPDATE g1 SET (b, a) = (DEFAULT, 5) RETURNING a, b"), vec![vec![int(5), int(11)]]);
+    let error = s.simple_query("UPDATE g1 SET c = DEFAULT").expect_err("generated column");
+    assert_eq!(error.message, "column \"c\" can only be updated to DEFAULT");
+}
+
+#[test]
+fn explain_shows_every_query_the_rules_produce() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b int)");
+    execute(&mut s, "CREATE TABLE l (x int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a, b FROM t");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO v DO ALSO INSERT INTO l VALUES (old.a)");
+    execute(&mut s, "INSERT INTO v VALUES (1, 1), (2, 2)");
+    let plan = rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE v SET b = 3 WHERE a = 1");
+    let line = |value: &str| vec![Datum::Text(value.into())];
+    let at = |value: &str| plan.iter().position(|row| *row == line(value));
+    assert_eq!(at("Insert on l"), Some(0), "{plan:?}");
+    // A blank line separates the plans; the update runs after the action.
+    let after = at("").and_then(|i| plan.get(i + 1));
+    assert!(format!("{after:?}").contains("Update on t"), "{plan:?}");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM l"), rows(&mut s, "SELECT 0::bigint"));
+    rows(&mut s, "EXPLAIN (ANALYZE, COSTS OFF) UPDATE v SET b = 3 WHERE a = 1");
+    assert_eq!(rows(&mut s, "SELECT x FROM l"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT b FROM t WHERE a = 1"), vec![vec![Datum::Int4(3)]]);
+    execute(&mut s, "CREATE RULE n AS ON INSERT TO l DO INSTEAD NOTHING");
+    assert_eq!(rows(&mut s, "EXPLAIN INSERT INTO l VALUES (1)"), vec![line("Query rewrites to nothing")]);
 }
 
 

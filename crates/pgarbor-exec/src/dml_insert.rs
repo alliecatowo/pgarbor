@@ -25,7 +25,7 @@
 use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
-use pgarbor_sql::ir::{BoundExpr, WcoKind};
+use pgarbor_sql::ir::WcoKind;
 use pgarbor_types::Datum;
 
 use crate::constraints;
@@ -103,32 +103,22 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
 }
 
 /// The BEFORE ROW INSERT triggers of `td`, then the stored generated columns of the row they return.
-/// `None`: a trigger skipped the row. Without such triggers the row is already complete.
-pub(crate) fn before_insert(
-    ex: &mut Executor,
-    td: &TableDesc,
-    generated: &[(i16, BoundExpr)],
-    row: Vec<Datum>,
-) -> Result<Option<Vec<Datum>>> {
+/// `None`: a trigger skipped the row. Without such triggers [`assemble_row`] completed the row.
+pub(crate) fn before_insert(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
     if !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert) {
         return Ok(Some(row));
     }
-    let Some(mut row) = crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])? else {
-        return Ok(None);
-    };
-    crate::dml_update::recompute_generated(ex, generated, &mut row)?;
-    Ok(Some(row))
+    crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, row, &[])
 }
 
-/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it.
+/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it, then its
+/// stored generated columns, by the partition's own expressions.
 pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    let triggered = crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert);
-    let Some(mut row) = before_insert(ex, leaf, &leaf.stored_generated, row)? else { return Ok(None) };
-    // Routing left the generated columns of an untriggered row to be computed here.
-    if !triggered {
-        crate::dml_update::recompute_generated(ex, &leaf.stored_generated, &mut row)?;
-    }
-    if !crate::partition::check_partition_constraint(ex, leaf, &row)? {
+    let row = crate::triggers::before_row_computing(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])?;
+    let Some(row) = row else { return Ok(None) };
+    if crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert)
+        && !crate::partition::check_partition_constraint(ex, leaf, &row)?
+    {
         return Err(PgError::new(
             pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
             "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
@@ -139,6 +129,10 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
+    if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
+        // Callers route first: the partition's triggers may skip the row.
+        return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
+    }
     constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
     crate::partition::check_direct_insert(ex, td, row)?;
     let rowid = rowstore::insert_heap(ex, td, row)?;
@@ -150,22 +144,7 @@ fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u6
 
 /// constraints -> heap -> index entries -> FK hooks; returns the new rowid.
 pub fn insert_row(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<u64> {
-    insert_row_maybe(ex, td, row)?.ok_or_else(|| {
-        PgError::internal("unexpected skipped row in insert that requires a rowid")
-    })
-}
-
-/// Insert a row, routing partitioned targets and allowing a leaf BEFORE trigger to skip the row.
-pub fn insert_row_maybe(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<Option<u64>> {
-    if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
-        let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
-        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
-        return match before_routed_insert(ex, &leaf, leaf_row)? {
-            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row).map(Some),
-            None => Ok(None),
-        };
-    }
-    insert_row_ref(ex, td, &row).map(Some)
+    insert_row_ref(ex, td, &row)
 }
 
 /// ON CONFLICT of a partitioned target names the parent's arbiter indexes: translate them to the
@@ -222,7 +201,17 @@ pub fn insert_input_row(
             }
         };
     }
-    let Some(row) = before_insert(ex, td, &spec.generated, row)? else { return Ok(None) };
+    // A view stores nothing: its INSTEAD OF triggers do the work, and the row they return is what
+    // RETURNING sees.
+    if td.kind == pgarbor_catalog::model::RelKind::View {
+        if spec.on_conflict.is_some() {
+            return Err(PgError::unimplemented("SQL-04", "ON CONFLICT on a view with INSTEAD OF triggers"));
+        }
+        let Some(row) = crate::triggers::instead_of_insert(ex.cx, td, row)? else { return Ok(None) };
+        ex.cx.stmt.rows_modified += 1;
+        return Ok(Some(InsertedRow { table: td.oid, rowid: 0, old: None, row }));
+    }
+    let Some(row) = before_insert(ex, td, row)? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
@@ -288,7 +277,7 @@ mod tests {
     fn with_executor<T>(f: impl FnOnce(&mut Executor<'_, '_, '_>) -> T) -> T {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &cell, 0, 0);

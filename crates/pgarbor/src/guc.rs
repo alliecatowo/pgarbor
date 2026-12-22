@@ -180,6 +180,8 @@ pub struct GucInner {
     pub(crate) superuser: bool,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
     placeholders: std::collections::BTreeMap<String, Placeholder>,
+    /// Value of the last `seed` assignment the session PRNG has not applied yet.
+    pending_seed: Option<f64>,
 }
 
 /// The table (module docs).
@@ -242,7 +244,7 @@ impl GucTable {
 
     /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
     /// these as superuser with WARNING elevel (`ProcessGUCArray`). For PGArbor this requires
-    /// persisted proof of a superuser setter (legacy entries are treated as unprivileged). An entry that
+    /// persisted proof of a setter with the right to set it (legacy entries are treated as unprivileged). An entry that
     /// cannot be applied is skipped. Returns the WARNING notice for a skipped entry.
     pub fn apply_stored(&self, name: &str, value: &str, source: GucSource, authorized: bool) -> Option<PgError> {
         let mut guard = self.inner.borrow_mut();
@@ -283,6 +285,11 @@ impl GucTable {
         Ok(value)
     }
 
+    /// The `seed` assignment still waiting to reach the session PRNG, if any.
+    pub(crate) fn take_seed(&self) -> Option<f64> {
+        self.inner.borrow_mut().pending_seed.take()
+    }
+
     /// `set_config()` and saved settings: `text` is the whole stored value (PG takes it verbatim), so
     /// a list such as `a, b` is not quoted as one element the way a `SET` value would be.
     fn set_text(&self, name: &str, text: &str, scope: GucScope) -> Result<String> {
@@ -296,7 +303,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let value = validate_value(def, &inner.slots[idx].value, text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
-        Ok(value)
+        Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
 
     /// Assignment of an `Internal` parameter by the session layer: no validation, but saved on the
@@ -496,6 +503,10 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn take_seed(&self) -> Option<f64> {
+        GucTable::take_seed(self)
+    }
+
     fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
         let scope = if is_local { GucScope::Local } else { GucScope::Session };
         self.set_text("role", name, scope)?;
@@ -512,6 +523,11 @@ impl pgarbor_exec::GucAccess for GucTable {
         let inner = self.inner.borrow();
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
+    }
+    fn transaction_boundary(&self, committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
+        self.at_txn_end(committed)?;
+        self.at_txn_start()?;
+        crate::guc_derive::txn_defaults(self)
     }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
@@ -557,9 +573,25 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
+        check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(format!("{}={text}", def.name))
+    }
+
+    fn check_reset(&self, name: &str) -> Result<()> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            return if inner.superuser {
+                Ok(())
+            } else {
+                Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
+            };
+        }
+        let idx = lookup(inner, name)?;
+        check_settable(inner, inner.slots[idx].def, false)
     }
 
     fn define_placeholder(&self, name: &str) -> Result<()> {
@@ -580,25 +612,12 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
-        check_settable(inner, def, true)?;
+        check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())
     }
 
-    fn check_reset(&self, name: &str) -> Result<()> {
-        let guard = self.inner.borrow();
-        let inner: &GucInner = &guard;
-        if is_placeholder_name(name) {
-            check_custom_name(name)?;
-            return if inner.superuser {
-                Ok(())
-            } else {
-                Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
-            };
-        }
-        check_settable(inner, inner.slots[lookup(inner, name)?].def, false)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1036,6 +1055,11 @@ fn savepoint_index(inner: &GucInner, name: &str) -> Result<usize> {
 /// Outside any transaction a session assignment is permanent; `SET LOCAL` has no lasting effect.
 fn assign(inner: &mut GucInner, idx: usize, value: String, source: GucSource, scope: GucScope) {
     let slot = &inner.slots[idx];
+    // `seed` only acts: nothing is stored, so there is nothing to roll back either.
+    if slot.def.name == "seed" {
+        inner.pending_seed = value.parse().ok();
+        return;
+    }
     let prior = (slot.value.clone(), slot.source);
     if record_assignment(&mut inner.saved, inner.levels.len(), slot.def.name.to_string(), prior, scope) {
         put(inner, idx, value, source);
@@ -1498,6 +1522,19 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "42501");
         assert_eq!(e.message, "permission denied to set parameter \"log_statement\"");
         assert!(GucTable::new(true).check_setting("log_statement", "all").is_ok());
+    }
+
+    #[test]
+    fn stored_settings_reject_parameters_fixed_at_connection_start() {
+        use pgarbor_exec::GucAccess;
+        let table = GucTable::new(true);
+        for name in ["max_connections", "server_version", "ignore_system_indexes"] {
+            let e = table.check_setting(name, "1").expect_err(name);
+            assert_eq!(e.sqlstate.code(), "55P02");
+            assert_eq!(table.check_reset(name).expect_err(name).sqlstate.code(), "55P02");
+        }
+        assert_eq!(GucTable::new(false).check_reset("log_statement").expect_err("permission").sqlstate.code(), "42501");
+        assert_eq!(table.check_reset("no_such").expect_err("unknown").sqlstate.code(), "42704");
     }
 
     #[test]

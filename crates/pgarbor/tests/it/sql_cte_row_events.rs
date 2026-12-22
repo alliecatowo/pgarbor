@@ -169,3 +169,65 @@ fn unread_modifying_ctes_run_after_the_statement_last_first() {
     let order = rows(&mut s, "SELECT string_agg(v, ',' ORDER BY n) FROM log");
     assert_eq!(order, vec![vec![Datum::Text("main,b,a".to_string())]]);
 }
+
+#[test]
+fn after_triggers_of_a_cte_fire_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE t(id int);
+         CREATE TABLE log(what text, id int);
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN IF TG_LEVEL = 'ROW' THEN INSERT INTO log VALUES ('row', new.id);
+                      ELSE INSERT INTO log VALUES (TG_WHEN, 0); END IF; RETURN NULL; END $$;
+         CREATE TRIGGER bs BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION note();
+         CREATE TRIGGER st AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION note()",
+    );
+    let logged = |s: &mut Session| {
+        let got = ints(s, "SELECT id FROM log ORDER BY id");
+        execute(s, "DELETE FROM log");
+        got
+    };
+    execute(&mut s, "WITH i AS (INSERT INTO t VALUES (1),(2) RETURNING *) SELECT * FROM i LIMIT 1");
+    // One entry for each statement-level trigger, one for each row.
+    assert_eq!(logged(&mut s), [0, 0, 1, 2]);
+    execute(&mut s, "WITH i AS (INSERT INTO t VALUES (3) RETURNING *) SELECT 1");
+    assert_eq!(logged(&mut s), [0, 0, 3]);
+    // The CTE and the outer statement write the same table.
+    execute(&mut s, "WITH i AS (INSERT INTO t VALUES (6) RETURNING *) INSERT INTO t VALUES (7)");
+    assert_eq!(logged(&mut s), [0, 0, 6, 7]);
+
+    s.parse("", "WITH i AS (INSERT INTO t VALUES (4),(5) RETURNING *) SELECT * FROM i", &[]).unwrap();
+    s.bind("", "", &[], &[], &[]).unwrap();
+    assert_eq!(s.execute("", 1).unwrap().status, PortalStatus::Suspended);
+    s.sync().unwrap();
+    assert_eq!(logged(&mut s), [0, 0, 4, 5]);
+}
+
+#[test]
+fn a_modifying_cte_changes_one_row_per_read() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE log(n serial, w text)",
+        "CREATE TABLE t(a int)",
+        "CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN INSERT INTO log(w) VALUES ('trig ' || new.a); RETURN new; END$$",
+        "CREATE TRIGGER bt BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bt()",
+        "CREATE FUNCTION seen(x int) RETURNS int LANGUAGE plpgsql AS
+         $$BEGIN INSERT INTO log(w) VALUES ('read ' || x); RETURN x; END$$",
+    ] {
+        execute(&mut s, sql);
+    }
+    let read = "WITH w AS (INSERT INTO t SELECT g FROM generate_series(1,3) g RETURNING a) SELECT seen(a) FROM w";
+    assert_eq!(ints(&mut s, read), [1, 2, 3]);
+    // The rows the reader leaves are changed after it, without it.
+    let limited = "WITH w AS (INSERT INTO t SELECT g FROM generate_series(4,6) g RETURNING a) SELECT seen(a) FROM w LIMIT 1";
+    assert_eq!(ints(&mut s, limited), [4]);
+    assert_eq!(
+        rows(&mut s, "SELECT string_agg(w, ',' ORDER BY n) FROM log"),
+        [[Datum::text("trig 1,read 1,trig 2,read 2,trig 3,read 3,trig 4,read 4,trig 5,trig 6")]]
+    );
+}

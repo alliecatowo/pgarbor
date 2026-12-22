@@ -142,6 +142,7 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
         AlterTableCmd::SetOptions { .. }
         | AlterTableCmd::SetLogged(_)
         | AlterTableCmd::ReplicaIdentity(_)
+        | AlterTableCmd::OnTypedTable { .. }
         | AlterTableCmd::RowSecurity { .. }
         | AlterTableCmd::ClusterOn { .. } => false,
     }

@@ -64,25 +64,7 @@ use crate::tabledesc::{
 /// None = DELETE.
 pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&[Datum]>, new: Option<&[Datum]>) -> Result<()> {
     if let Some(old) = old {
-        for (i, fk) in td.fks_in.iter().enumerate() {
-            // One event per constraint: firing it visits every referencing partition.
-            if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
-                continue;
-            }
-            if !triggers_fire(ex, fk.oid, td.oid, false) {
-                continue;
-            }
-            let old_key = key_vals(old, &fk.ref_cols)?;
-            if old_key.iter().any(Datum::is_null) {
-                continue;
-            }
-            let new_key = match new {
-                Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
-                Some(new) => Some(key_vals(new, &fk.ref_cols)?),
-                None => None,
-            };
-            ex.cx.stmt.after.push(AfterEvent::FkAction { fk: fk.oid, table: td.oid, old_key, new_key });
-        }
+        queue_referenced(ex, td, old, new)?;
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
@@ -95,6 +77,30 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             }
         }
         ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
+    }
+    Ok(())
+}
+
+/// The referenced-side events of one row change of `td`.
+fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Option<&[Datum]>) -> Result<()> {
+    for (i, fk) in td.fks_in.iter().enumerate() {
+        // One event per constraint: firing it visits every referencing partition.
+        if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
+            continue;
+        }
+        if !triggers_fire(ex, fk.oid, td.oid, false) {
+            continue;
+        }
+        let old_key = key_vals(old, &fk.ref_cols)?;
+        if old_key.iter().any(Datum::is_null) {
+            continue;
+        }
+        let new_key = match new {
+            Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) => Some(key_vals(new, &fk.ref_cols)?),
+            None => None,
+        };
+        ex.cx.stmt.after.push(AfterEvent::FkAction { fk: fk.oid, table: td.oid, old_key, new_key });
     }
     Ok(())
 }
@@ -221,19 +227,43 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -
 pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, table)?;
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
-    // PG runs an action as one statement on the declared referencing table, whatever it matches.
-    let statement = action_statement(ex, fk, new_key.is_some())?;
-    if let Some((table, event, columns)) = &statement {
-        crate::triggers::before_statement_once(ex.cx, *table, *event, columns)?;
+    // A referential action is not checked against the running statement's WITH CHECK OPTIONs.
+    let outer_wco = std::mem::take(&mut ex.cx.stmt.wco);
+    let result = crate::plpgsql::at_trigger_depth(|| {
+        // PG runs the action as one statement on the table that declares the key, so that table's
+        // statement triggers fire, whether or not a row matches.
+        let statement = action_statement(ex, fk, new_key.is_some())?;
+        if let Some((declared, event, updated)) = &statement {
+            as_owner(ex, *declared, |ex| crate::triggers::before_statement_once(ex.cx, *declared, *event, updated))?;
+        }
+        for fk in &referencing {
+            let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
+            fire_action_on(ex, &fk_td, fk, old_key, new_key)?;
+        }
+        match &statement {
+            Some((declared, event, updated)) => crate::triggers::queue_after_statement(ex.cx, *declared, *event, updated),
+            None => Ok(()),
+        }
+    });
+    ex.cx.stmt.wco = outer_wco;
+    result
+}
+
+/// Run `body` as the owner of `table`, as PG runs referential actions.
+fn as_owner(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> Result<()>) -> Result<()> {
+    let owner = ex
+        .cx
+        .se
+        .env
+        .snapshot()
+        .relation(table)
+        .ok_or_else(|| PgError::internal("referencing table not found"))?
+        .owner;
+    if owner == ex.cx.se.env.current_user() {
+        return body(ex);
     }
-    for fk in referencing {
-        let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
-        fire_action_on(ex, &fk_td, &fk, old_key, new_key)?;
-    }
-    if let Some((table, event, columns)) = &statement {
-        crate::triggers::queue_after_statement(ex.cx, *table, *event, columns)?;
-    }
-    Ok(())
+    let rt = &mut *ex.rt;
+    crate::plfunc::as_user(&mut *ex.cx, owner, |cx| body(&mut Executor::new(rt, cx)))
 }
 
 /// The table, kind and assigned columns of the statement a referential action runs; `None` for
@@ -563,23 +593,23 @@ fn referenced_row_exists(
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
-    // A partitioned table's keys are in the indexes of its partitions.
-    let mut sides = vec![(Rc::clone(&ref_td), fk.clone())];
+    // A partitioned referenced table (the target of a cross-partition UPDATE) stores its keys in
+    // its leaves' partitions of the index.
+    let mut sides = Vec::new();
     if ref_td.kind == RelKind::PartitionedTable {
-        let snap = ex.cx.se.env.snapshot().clone();
-        sides.clear();
-        for leaf in leaf_partitions(&snap, ref_td.oid)? {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
             let mut on_leaf = fk.clone();
-            move_referenced_side(&snap, &mut on_leaf, leaf)?;
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
             sides.push((table_desc(&*ex.cx, leaf)?, on_leaf));
         }
+    } else {
+        sides.push((ref_td, fk.clone()));
     }
-    for (td, side) in sides {
-        let idx = td.index(side.ref_index).ok_or_else(|| {
-            PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, td.oid))
+    for (side_td, side) in &sides {
+        let idx = side_td.index(side.ref_index).ok_or_else(|| {
+            PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, side_td.oid))
         })?;
-        let pos = index_order(idx, &side.ref_cols)?;
-        let probe = reorder(old_key, &pos)?;
+        let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
         if index_maint::lookup_unique(ex, idx, &probe)?.is_some() {
             return Ok(());
         }
@@ -704,9 +734,34 @@ fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, at
     cast_value(ex, &value, expr.ty, col_ty)
 }
 
-/// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs).
+/// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
+/// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
 fn change_referencing(
     ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    old_key: &[Datum],
+    new_key: Option<&[Datum]>,
+) -> Result<()> {
+    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
+    let declared = table_desc(&*ex.cx, declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?)?;
+    let snapshot = ex.cx.se.env.snapshot();
+    // Its BEFORE triggers may write the rows it is about to change.
+    let has_triggers = snapshot
+        .triggers_of(fk_td.oid)
+        .any(|t| t.row && t.timing == pgarbor_catalog::model::TriggerTiming::Before);
+    let view = if has_triggers { ex.cx.txn.open_read_view() } else { None };
+    let caller_view = std::mem::replace(&mut ex.cx.stmt.view, view);
+    let out = as_owner(ex, declared.oid, |ex| change_referencing_rows(ex, &declared, fk_td, fk, action, old_key, new_key));
+    ex.cx.stmt.view = caller_view;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn change_referencing_rows(
+    ex: &mut Executor,
+    declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
@@ -726,51 +781,61 @@ fn change_referencing(
         fk.cols.clone()
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
-    // The table the key is declared on: PG's action statement targets it, so an update through a
-    // partitioned table can move a row to another partition.
-    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
-    let declared = table_desc(&*ex.cx, declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?)?;
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
-        let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, &fk_key)? else {
-            continue;
-        };
-        let applied = match action {
-            FkAction::Cascade => match &new_fk_vals {
-                None => apply_delete(ex, fk_td, rowid, &img).map(|_| ()),
-                Some(vals) => {
-                    let mut row = img.clone();
-                    for (a, v) in fk.cols.iter().zip(vals.iter()) {
-                        set_col(&mut row, *a, v.clone())?;
-                    }
-                    update_or_move(ex, &declared, fk_td, rowid, &img, row, &fk.cols).map(|_| ())
-                }
-            },
-            FkAction::SetNull | FkAction::SetDefault => {
-                let mut row = img.clone();
-                for a in &set_cols {
-                    let v = if action == FkAction::SetNull {
-                        Datum::Null
-                    } else {
-                        column_default(ex, &declared, fk_td, *a)?
-                    };
-                    set_col(&mut row, *a, v)?;
-                }
-                update_or_move(ex, &declared, fk_td, rowid, &img, row, &set_cols).map(|_| ())
-            }
-            FkAction::NoAction | FkAction::Restrict => {
-                return Err(PgError::internal("unexpected referential action in cascade"));
-            }
-        };
-        if let Err(e) = applied {
-            // PG runs these actions as SPI statements, so a constraint failure on the referencing
-            // row is reported with the statement as its CONTEXT (`ri_triggers.c`).
-            if e.sqlstate.class() == "23" {
-                let sql = referencing_action_sql(&declared, fk_td, fk, action, &set_cols, new_fk_vals.is_some())?;
-                return Err(e.with_context_line(sql));
-            }
-            return Err(e);
+        let new_vals = new_fk_vals.as_deref();
+        if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
+            // PG runs these actions as SPI statements, so an error of the referencing row's constraints
+            // or triggers is reported with the statement as its CONTEXT (`ri_triggers.c`).
+            let sql = referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_vals.is_some())?;
+            return Err(e.with_context_line(sql));
         }
     }
+    Ok(())
+}
+
+/// Apply the action to one referencing row, unless it stopped referencing the old key.
+#[allow(clippy::too_many_arguments)]
+fn change_referencing_row(
+    ex: &mut Executor,
+    declared: &TableDesc,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    rowid: u64,
+    mode: LockMode,
+    fk_key: &[Datum],
+    new_fk_vals: Option<&[Datum]>,
+    set_cols: &[i16],
+) -> Result<()> {
+    // Only the table's own BEFORE triggers, fired for an earlier row, can have written this one.
+    // PostgreSQL notices while fetching the row for them and says "updated" for a DELETE as well.
+    rowstore::check_not_self_modified(ex, fk_td.oid, rowid, "updated")?;
+    let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, fk_key)? else { return Ok(()) };
+    let mut row = img.clone();
+    let changed = match (action, new_fk_vals) {
+        (FkAction::Cascade, None) => return apply_delete(ex, fk_td, rowid, &img, "deleted").map(|_| ()),
+        (FkAction::Cascade, Some(vals)) => {
+            for (a, v) in fk.cols.iter().zip(vals.iter()) {
+                set_col(&mut row, *a, v.clone())?;
+            }
+            fk.cols.as_slice()
+        }
+        (FkAction::SetNull | FkAction::SetDefault, _) => {
+            for a in set_cols {
+                let v = if action == FkAction::SetNull {
+                    Datum::Null
+                } else {
+                    column_default(ex, declared, fk_td, *a)?
+                };
+                set_col(&mut row, *a, v)?;
+            }
+            set_cols
+        }
+        (FkAction::NoAction | FkAction::Restrict, _) => {
+            return Err(PgError::internal("unexpected referential action in cascade"));
+        }
+    };
+    update_or_move(ex, declared, fk_td, rowid, &img, row, changed)?;
     Ok(())
 }
 

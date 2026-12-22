@@ -79,6 +79,8 @@ pub struct Interp {
     pub sig: String,
     pub fname: String,
     pub fn_oid: Oid,
+    /// The function is STABLE or IMMUTABLE: its statements may not write.
+    pub read_only: bool,
     /// The trigger this call runs for, else 0.
     pub trigger_oid: Oid,
     pub options: PlOptions,
@@ -103,6 +105,8 @@ pub struct Interp {
     pub notice_mark: usize,
     /// Errors being handled (innermost last): `GET STACKED DIAGNOSTICS`, bare `RAISE`.
     pub handling: Vec<PgError>,
+    /// CONTEXT of the last error re-thrown by a bare `RAISE`: it is already complete up to this frame.
+    pub rethrown_context: Option<String>,
     /// Cursors opened by this frame without a holder outside (closed at exit when unnamed).
     pub local_portals: Vec<String>,
     /// Counter for `<unnamed portal N>` names.
@@ -137,6 +141,7 @@ impl Interp {
             sig,
             fname,
             fn_oid,
+            read_only: false,
             trigger_oid: 0,
             options,
             vars: Rc::new(RefCell::new(Vec::new())),
@@ -157,6 +162,7 @@ impl Interp {
             err_site: ErrSite::None,
             notice_mark: 0,
             handling: Vec::new(),
+            rethrown_context: None,
             local_portals: Vec::new(),
             portal_seq: 0,
         };

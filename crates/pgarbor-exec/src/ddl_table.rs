@@ -39,13 +39,14 @@ use pgarbor_catalog::ddl::ext_spec::StatisticsKey;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
-use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_catalog::model::stats::StatisticExt;
+use pgarbor_plan::inherit::{attribute_map, map_columns};
 use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
 use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use pgarbor_sql::SourceMap;
-use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
+use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
@@ -83,8 +84,14 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     let mut tables = vec![table];
     if alter.keyword == AlterRelKeyword::Type {
         tables.extend(cx.se.env.snapshot().typed_tables_of(table));
-        if tables.len() > 1 && alter.commands.iter().any(|c| matches!(c, AlterTableCmd::AlterColumnType { .. })) {
-            return Err(PgError::unimplemented("EXE-33", "changing an attribute type of a typed table"));
+    }
+    // A type change converts the rows of each table, so the binder gives the typed tables their own.
+    let mut commands: Vec<(Oid, &AlterTableCmd)> = Vec::new();
+    for cmd in &alter.commands {
+        match cmd {
+            AlterTableCmd::OnTypedTable { table, cmd } => commands.push((*table, cmd)),
+            AlterTableCmd::AlterColumnType { .. } => commands.push((table, cmd)),
+            _ => commands.extend(tables.iter().map(|&table| (table, cmd))),
         }
     }
     for &table in &tables {
@@ -110,28 +117,21 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         }
     }
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
-    let env = cx.se.env.clone();
-    let bind = BindContext {
-        env: &env,
-        session: BindSession { database: cx.se.services.database_name() },
-        io_config: cx.se.io.clone(),
-        statement_timestamp: cx.se.txn_ts,
-        declared_params: Vec::new(),
-        transform_null_equals: false,
-    };
     let ((), outcome) = run_ddl(cx, |ddl| {
-        for (cmd, &table) in alter.commands.iter().flat_map(|cmd| tables.iter().map(move |table| (cmd, table))) {
+        for &(table, cmd) in &commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
             } else {
-                apply_command(ddl, table, cmd, alter.only, &mut rewrites, &bind)?;
+                apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
             }
         }
         Ok(())
     })?;
     // After every sub-command, so that expressions see all the new types; before any row is read.
-    redefine_statistics(cx, table, &alter.commands)?;
+    for &table in &tables {
+        redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
+    }
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
     }
@@ -140,11 +140,14 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
 
 /// Rebind the extended statistics over the columns whose type `commands` changed. A definition that
 /// no longer binds fails the ALTER TABLE.
-fn redefine_statistics(cx: &mut ExecContext, table: Oid, commands: &[AlterTableCmd]) -> Result<()> {
+fn redefine_statistics<'c>(
+    cx: &mut ExecContext,
+    table: Oid,
+    commands: impl Iterator<Item = &'c AlterTableCmd>,
+) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     let Some(rel) = snap.relation(table) else { return Ok(()) };
     let attnums: Vec<i16> = commands
-        .iter()
         .filter_map(|c| match c {
             AlterTableCmd::AlterColumnType { column, .. } => rel.column_by_name(column).map(|c| c.attnum),
             _ => None,
@@ -192,7 +195,7 @@ fn invalid_table_definition(msg: String) -> PgError {
 
 /// tablecmds.c top-level inheritance rules: inherited columns and constraints of a
 /// child cannot be dropped, renamed or retyped from the child. Recursion downwards is
-/// `pgarbor_catalog::ddl::recurse`; the commands that do not recurse yet are a leased 0A000.
+/// `pgarbor_catalog::ddl::recurse`.
 fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, only: bool) -> Result<()> {
     let snap = ddl.snapshot()?;
     let Some(rel) = snap.relation(table) else { return Ok(()) };
@@ -201,9 +204,6 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
     match cmd {
         AlterTableCmd::DropColumn { name, .. } if inherited_col(name) => {
             return Err(invalid_table_definition(format!("cannot drop inherited column \"{name}\"")));
-        }
-        AlterTableCmd::RenameColumn { old, .. } if inherited_col(old) => {
-            return Err(invalid_table_definition(format!("cannot rename inherited column \"{old}\"")));
         }
         AlterTableCmd::AlterColumnType { column, .. } if inherited_col(column) => {
             return Err(invalid_table_definition(format!("cannot alter inherited column \"{column}\"")));
@@ -219,52 +219,29 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         }
         _ => {}
     }
-    // Foreign keys of a partitioned table apply to its partitions without per-partition rows.
-    let partitioned_fk = rel.kind == RelKind::PartitionedTable
-        && match cmd {
-            AlterTableCmd::AddConstraint(spec) => {
-                if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
-                    if only {
-                        let referenced = snap.relation(*ref_table).unwrap_or(rel);
-                        return Err(PgError::new(
-                            pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
-                            format!(
-                                "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
-                                rel.name, referenced.name
-                            ),
-                        ));
-                    }
-                }
-                false
+    // Foreign keys of a partitioned table apply to its partitions without per-partition rows, and are
+    // not inherited by plain inheritance children: ALTER CONSTRAINT changes the named table's row only.
+    if only && rel.kind == RelKind::PartitionedTable {
+        match cmd {
+            AlterTableCmd::AddConstraint(pgarbor_catalog::ddl::spec::ConstraintSpec {
+                kind: ConstraintSpecKind::ForeignKey { ref_table, .. },
+                ..
+            }) => {
+                let referenced = snap.relation(*ref_table).unwrap_or(rel);
+                return Err(PgError::new(
+                    pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
+                    format!(
+                        "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
+                        rel.name, referenced.name
+                    ),
+                ));
             }
-            AlterTableCmd::AlterConstraint { name, .. } => snap
-                .constraints_of(table)
-                .iter()
-                .any(|c| &c.name == name && c.kind == ConstraintKind::ForeignKey),
-            _ => false,
-        };
-    // PRIMARY KEY / UNIQUE of a partitioned table: the catalog recurses into the partitions.
-    let index_constraint = rel.kind == RelKind::PartitionedTable
-        && match cmd {
-            AlterTableCmd::AddConstraint(spec) => {
-                matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. })
+            AlterTableCmd::AlterConstraint { .. } => {
+                return Err(invalid_table_definition("constraint must be altered in child tables too".into())
+                    .with_hint("Do not specify the ONLY keyword."));
             }
-            AlterTableCmd::DropConstraint { name, .. } => snap.constraints_of(table).iter().any(|c| {
-                c.name == *name && matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique)
-            }),
-            _ => false,
-        };
-    if index_constraint && only {
-        return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
-    }
-    let unrecursed = matches!(
-        cmd,
-        AlterTableCmd::AlterConstraint { .. }
-            | AlterTableCmd::DropExpression { .. }
-            | AlterTableCmd::SetExpression { .. }
-    );
-    if unrecursed && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
-        return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -276,74 +253,41 @@ fn alter_column_type_tree(
     cmd: &AlterTableCmd,
     only: bool,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
-    bind: &BindContext,
 ) -> Result<()> {
-    let AlterTableCmd::AlterColumnType { column, using, needs_rewrite, .. } = cmd else {
+    let AlterTableCmd::AlterColumnType { column, using, needs_rewrite, new_default, inheritor_defaults, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
-    let snap = ddl.snapshot()?;
-    let below = snap.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>();
+    let below = ddl.inheritors_with_parents(table)?;
     if only && !below.is_empty() {
         return Err(invalid_table_definition(format!(
             "type of inherited column \"{column}\" must be changed in child tables too"
         )));
     }
-    // All direct parents contributing an inherited column must be changed by
-    // this recursion. A diamond within this tree is fine; an outside parent is not.
-    for child in below.iter().filter_map(|oid| snap.relation(*oid)) {
-        if let Some(col) = child.column_by_name(column) {
-            let changing_parents = child.inherits.iter()
-                .filter(|parent| **parent == table || below.contains(parent))
-                .count();
-            if usize::try_from(col.inh_count).unwrap_or_default() > changing_parents {
-                return Err(invalid_table_definition(format!(
-                    "cannot alter inherited column \"{column}\" of relation \"{}\"", child.name
-                )));
-            }
+    let snap = ddl.snapshot()?;
+    let using = using.as_ref().filter(|_| *needs_rewrite);
+    let mut children = Vec::with_capacity(below.len());
+    for (child, parents) in below {
+        let (Some(parent), Some(rel)) = (snap.relation(table), snap.relation(child)) else {
+            return Err(PgError::internal(format!("relation {child} missing during ALTER TABLE")));
+        };
+        let sources = rel.column_by_name(column).map_or(0, |c| usize::try_from(c.inh_count).unwrap_or(0));
+        if sources > parents {
+            return Err(invalid_table_definition(format!(
+                "cannot alter inherited column \"{column}\" of relation \"{}\"",
+                rel.name
+            )));
         }
+        // The bound USING expression reads rows in the parent's column layout.
+        let expr = match using {
+            Some(e) => Some(map_columns(e.clone(), 1, &attribute_map(parent, rel))?),
+            None => None,
+        };
+        let default = inheritor_defaults.iter().find(|(oid, _)| *oid == child).map(|(_, d)| Some(d.clone()));
+        children.push((child, expr, default));
     }
-    // The bound USING expression reads rows in the parent's column layout.
-    if *needs_rewrite && using.is_some() {
-        if let Some(parent) = snap.relation(table) {
-            let differs = below.iter().filter_map(|c| snap.relation(*c)).any(|child| {
-                parent.columns.iter().any(|p| {
-                    !p.dropped && child.column_by_name(&p.name).is_none_or(|c| c.attnum != p.attnum)
-                })
-            });
-            if differs {
-                return Err(PgError::unimplemented(
-                    "EXE-33",
-                    "ALTER COLUMN TYPE on inheritors whose column order differs from the parent",
-                ));
-            }
-        }
-    }
-    alter_column_type_one(ddl, table, cmd, rewrites)?;
-    for child in below {
-        let env = ddl.env()?;
-        let mut child_cmd = cmd.clone();
-        if let AlterTableCmd::AlterColumnType { new_default, new_type, .. } = &mut child_cmd {
-            *new_default = None;
-            if let Some(col) = env.snapshot().relation(child).and_then(|r| r.column_by_name(column)) {
-                if let Some(default) = col.default.as_ref().filter(|_| col.type_id != *new_type) {
-                    let ctx = BindContext {
-                        env: &env,
-                        session: bind.session.clone(),
-                        io_config: bind.io_config.clone(),
-                        statement_timestamp: bind.statement_timestamp,
-                        declared_params: Vec::new(),
-                        transform_null_equals: false,
-                    };
-                    let source = SourceMap::new(&default.expr.sql);
-                    let mut binder = Binder::new(&ctx, &source);
-                    let expr = pgarbor_sql::binder::ddl_alter::rebind_alter_column_default(
-                        &mut binder, &default.expr, child, column, *new_type,
-                    )?;
-                    *new_default = Some(Some(expr));
-                }
-            }
-        }
-        alter_column_type_one(ddl, child, &child_cmd, rewrites)?;
+    alter_column_type_one(ddl, table, cmd, using.cloned(), new_default.clone(), rewrites)?;
+    for (child, expr, default) in children {
+        alter_column_type_one(ddl, child, cmd, expr, default, rewrites)?;
     }
     Ok(())
 }
@@ -352,18 +296,11 @@ fn alter_column_type_one(
     ddl: &mut CatalogTxn<'_>,
     table: Oid,
     cmd: &AlterTableCmd,
+    using: Option<BoundExpr>,
+    default: Option<Option<StoredExpr>>,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
 ) -> Result<()> {
-    let AlterTableCmd::AlterColumnType {
-        column,
-        new_type,
-        new_collation,
-        new_ndims,
-        using,
-        new_default,
-        needs_rewrite,
-    } = cmd
-    else {
+    let AlterTableCmd::AlterColumnType { column, new_type, new_collation, new_ndims, needs_rewrite, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
     let old_missing = if *needs_rewrite {
@@ -374,12 +311,11 @@ fn alter_column_type_one(
     } else {
         None
     };
-    ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, new_default.clone(), *needs_rewrite)?;
+    ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, default, *needs_rewrite)?;
     if *needs_rewrite {
         let (attnum, _) = column_info(ddl, table, column)?;
-        let expr = using
-            .clone()
-            .ok_or_else(|| PgError::internal("ALTER COLUMN TYPE needs a row rewrite but has no USING expression"))?;
+        let expr =
+            using.ok_or_else(|| PgError::internal("ALTER COLUMN TYPE needs a row rewrite but has no USING expression"))?;
         rewrites.push((table, ColumnRewrite::Using { attnum, expr, old_missing }));
     }
     Ok(())
@@ -445,7 +381,6 @@ fn apply_command(
     cmd: &AlterTableCmd,
     only: bool,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
-    bind: &BindContext,
 ) -> Result<()> {
     match cmd {
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
@@ -462,7 +397,7 @@ fn apply_command(
         AlterTableCmd::RenameColumn { old, new } => {
             ddl.alter_rename_column(table, old, new, only, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
-        AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites, bind)?,
+        AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites)?,
         AlterTableCmd::SetDefault { column, expr } => {
             ddl.set_column_default(table, column, expr.clone())?;
             if !only {
@@ -478,26 +413,26 @@ fn apply_command(
             ddl.alter_drop_not_null(table, column, only)?;
         }
         AlterTableCmd::AddIdentity { column, identity } => {
-            ddl.add_identity(table, column, identity)?;
+            ddl.alter_add_identity(table, column, identity, only)?;
         }
         AlterTableCmd::SetIdentity { column, kind, options } => {
-            ddl.set_identity(table, column, *kind, options)?;
+            ddl.alter_set_identity(table, column, *kind, options, only)?;
         }
         AlterTableCmd::DropIdentity { column, missing_ok } => {
-            ddl.drop_identity(table, column, *missing_ok)?;
+            ddl.alter_drop_identity(table, column, *missing_ok, only)?;
         }
         AlterTableCmd::SetExpression { column, expr } => {
-            ddl.set_generation_expression(table, column, expr.clone())?;
-            let (attnum, stored) = column_info(ddl, table, column)?;
-            if stored {
-                rewrites.push((table, ColumnRewrite::Generated { attnum }));
+            for (relation, attnum) in ddl.alter_set_expression(table, column, expr.clone(), only)? {
+                if column_info(ddl, relation, column)?.1 {
+                    rewrites.push((relation, ColumnRewrite::Generated { attnum }));
+                }
             }
         }
         AlterTableCmd::DropExpression { column, missing_ok } => {
-            ddl.drop_expression(table, column, *missing_ok)?;
+            ddl.alter_drop_expression(table, column, *missing_ok, only)?;
         }
         AlterTableCmd::SetColumnAttribute { column, attr } => {
-            ddl.set_column_attribute(table, column, attr)?;
+            ddl.alter_column_attribute(table, column, attr, only)?;
         }
         AlterTableCmd::AddConstraint(spec) => {
             ddl.alter_add_constraint(table, spec, only)?;
@@ -529,6 +464,7 @@ fn apply_command(
             // Policies are enforced by the binder (pgarbor_sql::binder::rls, amendment pgarbor-exec-merge-wco-rls).
             ddl.set_row_security(table, *enable, *force)?;
         }
+        AlterTableCmd::OnTypedTable { table, cmd } => apply_command(ddl, *table, cmd, only, rewrites)?,
         AlterTableCmd::ClusterOn { index } => {
             // cluster.c `mark_index_clustered`: the chosen index gets the flag, its siblings lose it.
             let changes: Vec<(Oid, bool)> = ddl
@@ -555,7 +491,7 @@ mod tests {
     use crate::context::{NoGuc, NoServices, SessionEnv};
     use crate::memtxn::MemTxn;
     use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind};
-    use pgarbor_catalog::{testing, CatalogEnv, RelKind, StoredExpr};
+    use pgarbor_catalog::{testing, CatalogEnv, RelKind};
     use pgarbor_common::SqlState;
     use pgarbor_types::context::IoConfig;
     use pgarbor_types::TypeId;
@@ -597,7 +533,7 @@ mod tests {
     #[test]
     fn alter_table_recurses_into_inheritance_children() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -627,7 +563,7 @@ mod tests {
     #[test]
     fn alter_table_locks_a_shared_descendant_once() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -661,7 +597,7 @@ mod tests {
     #[test]
     fn create_table_then_if_not_exists_skips_with_notice() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -683,7 +619,7 @@ mod tests {
     #[test]
     fn alter_add_column_rename_and_duplicate_error() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -719,7 +655,7 @@ mod tests {
     #[test]
     fn alter_add_column_constant_default_is_stored_as_missing_value() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -741,7 +677,7 @@ mod tests {
     #[test]
     fn alter_add_not_valid_check_constraint() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -766,7 +702,7 @@ mod tests {
     #[test]
     fn alter_column_type_using_rewrites_rows() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -785,6 +721,7 @@ mod tests {
                 new_ndims: 0,
                 using: None,
                 new_default: None,
+                inheritor_defaults: Vec::new(),
                 needs_rewrite: false,
             }],
         );

@@ -135,10 +135,8 @@ impl Session {
     /// Check each result before commit and emit the completed statement only afterwards. The emit
     /// callback is for delivery (transport failure can stop the query string after a commit).
     pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
-    where C: FnMut(&Session, &StatementResult) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
-        stack::deep(|| {
-            self.run_simple_string(sql, &mut |session, output| check(session, &output.result), &mut emit)
-        })
+    where C: FnMut(&Session, &StatementOutput) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        stack::deep(|| self.run_simple_string(sql, &mut check, &mut emit))
     }
 
     fn run_simple_string(
@@ -161,7 +159,11 @@ impl Session {
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.
             Ok(statements) if statements.is_empty() => {
-                let output = StatementOutput { result: StatementResult::Empty, notices: self.take_notices(), param_status: self.guc.take_reported_changes() };
+                let output = StatementOutput {
+                    result: StatementResult::Empty,
+                    notices: self.take_notices(),
+                    param_status: self.guc.take_reported_changes(),
+                };
                 if let Err(error) = check_output(self, &output) {
                     self.fail_query(&mut out, StepFailure { error, notices: output.notices });
                 } else if let Err(error) = emit(self, output) {
@@ -219,7 +221,7 @@ impl Session {
         }
         // 4d.
         let result = match raw {
-            SimpleStatement::Ordinary(stmt) => self.run_statement(stmt, &ParamValues::default()),
+            SimpleStatement::Ordinary(stmt) => self.run_statement_started(stmt, &ParamValues::default(), started),
             _ => self.run_cursor(raw),
         };
         let mut output = match result {

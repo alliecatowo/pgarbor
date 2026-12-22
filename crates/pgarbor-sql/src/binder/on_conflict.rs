@@ -168,7 +168,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     }
     attnums.sort_unstable();
     let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
-    if super::plhook::defer_arbiter_inference(b.src) {
+    if planned_later(b) {
         // PG picks the arbiter indexes when the statement is planned.
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }
@@ -220,7 +220,7 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         }
     };
     let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
-    if super::plhook::defer_arbiter_inference(b.src) {
+    if planned_later(b) {
         // PG looks only the name up at parse analysis; `infer_arbiter_indexes` and the executor
         // check the index itself.
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
@@ -243,6 +243,11 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
     }
     check_arbiters_immediate(&[idx], target)?;
     Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
+}
+
+/// Whether the statement is only analyzed here: a definition to be stored, or a routine body to validate.
+fn planned_later(b: &Binder) -> bool {
+    b.storing_definition || super::plhook::defer_arbiter_inference(b.src)
 }
 
 /// Deferrable unique/exclusion indexes cannot arbitrate: PG raises this from the executor

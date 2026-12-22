@@ -175,6 +175,22 @@ pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Resul
     }
 }
 
+/// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
+/// after the query took its read view. Callers rule out the query's own writes first. A query without
+/// a view has nothing that could nest a write (`build::nested_writes_possible`).
+pub(crate) fn written_since_query_start(ex: &Executor, relid: Oid, rowid: u64) -> bool {
+    ex.cx.stmt.view.as_ref().is_some_and(|view| view.written(&row_key(relid, rowid)))
+}
+
+/// Refuse to write a row a nested command wrote (PG `TM_SelfModified` with a later command id): the
+/// change would be lost.
+pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, change: &str) -> Result<()> {
+    if written_since_query_start(ex, relid, rowid) {
+        return Err(crate::error::tuple_already_modified(change));
+    }
+    Ok(())
+}
+
 /// Overwrite an existing row's value in place (UPDATE keeps the rowid). Plain `put` (takes the key
 /// lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
@@ -237,6 +253,17 @@ pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, p
 /// entries): DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
 /// deletes through the transaction view. Returns the number of keys deleted.
 pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
+    delete_keys_of(ex, relid, false)
+}
+
+/// [`delete_relation_data`] over the rows as of the latest commit merged with this transaction's
+/// writes, not the statement snapshot. `REFRESH MATERIALIZED VIEW` needs it: PG replaces the old
+/// contents after its lock wait, so rows another transaction committed meanwhile must go too.
+pub fn delete_relation_data_latest(ex: &mut Executor, relid: Oid) -> Result<u64> {
+    delete_keys_of(ex, relid, true)
+}
+
+fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
     let prefix = relid.to_be_bytes();
     let next = relid.checked_add(1).map(|r| r.to_be_bytes());
     let upper: Bound<&[u8]> = match &next {
@@ -253,7 +280,11 @@ pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
                 Some(k) => Bound::Excluded(k.as_slice()),
                 None => Bound::Included(&prefix[..]),
             };
-            kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?
+            if latest {
+                ex.txn().latest_scan_vec(lower, upper, SCAN_BATCH)?
+            } else {
+                kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?
+            }
         };
         let n = batch.len();
         for (k, _) in batch {
@@ -432,7 +463,7 @@ mod tests {
     fn with_ex<T>(txn: &mut MemTxn, f: impl FnOnce(&mut Executor<'_, '_, '_>) -> T) -> T {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let (_, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap catalog");
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(txn, se);
@@ -551,6 +582,20 @@ mod tests {
         assert_eq!(deleted, 600);
         assert_eq!(txn.scan_prefix(&RELID.to_be_bytes()).unwrap().count(), 0);
         assert!(txn.get(&row_key(RELID - 1, 1)).unwrap().is_some());
+        assert!(txn.get(&row_key(RELID + 1, 1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_relation_data_latest_removes_same_prefix_rows() {
+        let mut txn = MemTxn::new();
+        let val = tuple::encode_row(&[Datum::Int4(1)]).unwrap();
+        for r in 1..=3u64 {
+            txn.put(&row_key(RELID, r), &val).unwrap();
+        }
+        txn.put(&row_key(RELID + 1, 1), &val).unwrap();
+        let deleted = with_ex(&mut txn, |ex| delete_relation_data_latest(ex, RELID).unwrap());
+        assert_eq!(deleted, 3);
+        assert_eq!(txn.scan_prefix(&RELID.to_be_bytes()).unwrap().count(), 0);
         assert!(txn.get(&row_key(RELID + 1, 1)).unwrap().is_some());
     }
 

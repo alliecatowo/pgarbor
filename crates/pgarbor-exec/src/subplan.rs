@@ -543,7 +543,7 @@ mod tests {
     /// Run `f` with a fresh executor over an in-memory transaction and the bootstrapped catalog.
     fn with_exec<T>(f: impl FnOnce(&mut Executor) -> T) -> T {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let (_, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap catalog");
