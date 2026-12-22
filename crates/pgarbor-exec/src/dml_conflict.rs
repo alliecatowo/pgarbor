@@ -133,11 +133,10 @@ fn resolve_conflict(
     // SET expressions use the target layout. Stored generated columns belong to the leaf layout.
     let mut new_row = partition::convert_row(root, td, &new_row);
     dml_update::recompute_generated(ex, generated, &mut new_row)?;
-    let mut modified: Vec<i16> = assignments.iter()
+    let modified: Vec<i16> = assignments.iter()
         .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
         .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
         .collect();
-    modified.extend(generated.iter().map(|(attnum, _)| *attnum));
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };

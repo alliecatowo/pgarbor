@@ -175,7 +175,14 @@ pub fn apply_update(
         return Ok(None);
     };
     // A trigger may have changed any column.
-    let hint = if has_trigger { None } else { modified_cols };
+    // Stored generated columns were recomputed, so their indexes are maintained too. `UPDATE OF`
+    // matching is given the assigned columns only and adds the generated ones itself.
+    let written = modified_cols.map(|cols| {
+        let mut out = cols.to_vec();
+        out.extend(td.stored_generated.iter().map(|(attnum, _)| *attnum));
+        out
+    });
+    let hint = if has_trigger { None } else { written.as_deref() };
     store_update(ex, td, rowid, old_row, new_row, hint, updated, LockMode::ForUpdate).map(Some)
 }
 

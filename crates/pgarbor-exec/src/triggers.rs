@@ -58,12 +58,15 @@ pub(crate) fn has_row_before(cx: &ExecContext, relation: Oid, event: TriggerEven
 /// Include generated columns that depend on directly assigned columns.
 fn expanded_update_columns(cx: &ExecContext, relation: Oid, updated: &[i16]) -> Vec<i16> {
     let mut all = updated.to_vec();
+    // PG `ExecInitGenerated`: a BEFORE UPDATE row trigger, even a disabled one, may change any column,
+    // so every generated column counts as updated.
+    let every = has_row_before(cx, relation, TriggerEvent::Update);
     if let Some(rel) = cx.se.env.snapshot().relation(relation) {
         for col in &rel.columns {
             if col.dropped || col.generated.is_none() || all.contains(&col.attnum) {
                 continue;
             }
-            if col.default.as_ref().is_some_and(|d| d.expr.depends_on.iter().any(|dep| {
+            if every || col.default.as_ref().is_some_and(|d| d.expr.depends_on.iter().any(|dep| {
                 dep.class == ObjClass::Relation && dep.oid == relation
                     && i16::try_from(dep.sub_id).is_ok_and(|attnum| updated.contains(&attnum))
             })) {

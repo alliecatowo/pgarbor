@@ -139,6 +139,26 @@ fn generated_column_triggers_match_updates_and_conflicts() {
 }
 
 #[test]
+fn unrelated_assignments_do_not_match_generated_column_triggers() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int primary key, a int, b int, g int generated always as (b*2) stored);
+        INSERT INTO t VALUES (1,1,1);
+        CREATE TRIGGER r AFTER UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION note();
+        CREATE TRIGGER st AFTER UPDATE OF g ON t FOR EACH STATEMENT EXECUTE FUNCTION note()");
+    let conflict = "INSERT INTO t(id,a,b) VALUES (1,2,3) ON CONFLICT(id) DO UPDATE SET a=excluded.a";
+    execute(&mut s, conflict);
+    assert!(log(&mut s).is_empty());
+    execute(&mut s, "INSERT INTO t(id,a,b) VALUES (1,2,3) ON CONFLICT(id) DO UPDATE SET b=excluded.b");
+    assert_eq!(log(&mut s), ["t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"]);
+    execute(&mut s, "CREATE TRIGGER off BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION note();
+        ALTER TABLE t DISABLE TRIGGER off");
+    for sql in [conflict, "UPDATE t SET a=5"] {
+        execute(&mut s, sql);
+        assert_eq!(log(&mut s), ["t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"], "{sql}");
+    }
+}
+
+#[test]
 fn before_delete_trigger_runs_on_generated_column_table() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE t(a int, g int generated always as (a+1) stored);
