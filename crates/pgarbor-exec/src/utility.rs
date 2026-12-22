@@ -879,6 +879,10 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
     }
+    // Readers of the table have its indexes locked until their transactions end.
+    for index in &item.indexes {
+        cx.txn.lock_more(*index, CoreLockMode::AccessExclusive)?;
+    }
     Ok(())
 }
 

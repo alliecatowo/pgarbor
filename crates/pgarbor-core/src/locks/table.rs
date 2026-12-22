@@ -107,9 +107,22 @@ pub struct LockInfo {
     pub wait_start_unix_ms: Option<u64>,
 }
 
+/// A session that waits for a key: a row, or a unique index entry.
+#[derive(Clone, Debug)]
+pub struct KeyWait {
+    pub session: SessionId,
+    pub key: Vec<u8>,
+    pub mode: LockMode,
+    pub since_unix_ms: u64,
+    /// Sessions that hold the key in a conflicting mode.
+    pub holders: Vec<SessionId>,
+    /// Sessions that asked earlier for a conflicting mode and still wait.
+    pub ahead: Vec<SessionId>,
+}
+
 // CONTRACT
 /// Serializable copy of a tag's identity for diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct LockTagInfo {
     pub locktype: &'static str,
     pub database: u32,

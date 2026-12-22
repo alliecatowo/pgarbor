@@ -105,7 +105,7 @@ fn base_scan<'a>(
     }
 }
 
-fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
     match shared {
         Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
         _ => tree.get(key),

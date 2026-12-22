@@ -102,6 +102,8 @@ pub fn update_one(
     rowstore::check_not_self_modified(ex, td.oid, rowid, if has_trigger { "updated" } else { change })?;
 
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
+    // PG has a transaction id before it waits.
+    ex.txn().write_xid();
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
         match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
             .map_err(|e| rowstore::wait_context(e, td, rowid, "updating"))?

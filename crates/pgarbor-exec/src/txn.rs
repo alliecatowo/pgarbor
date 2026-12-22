@@ -296,6 +296,11 @@ pub trait ExecTxn: KvWrite {
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// Lock an index or a child of a table that is locked already, or a table a check reads. True when it waited
+    /// and others have committed since the statement's snapshot.
+    fn lock_more(&mut self, _relid: RelId, _mode: LockMode) -> Result<bool> {
+        Ok(false)
+    }
     /// Release one successful `lock_relation` of this statement before the transaction ends
     /// (PG `UnlockRelationOid`).
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
@@ -668,6 +673,14 @@ impl ExecTxn for TxnKv<'_> {
 
     fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
         self.txn_mut().unlock_relation_session(relid, mode)
+    }
+
+    fn lock_more(&mut self, relid: RelId, mode: LockMode) -> Result<bool> {
+        if self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        self.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
+        Ok(self.txn().isolation().uses_statement_snapshot() && !self.txn().snapshot_matches_head(None)?)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {

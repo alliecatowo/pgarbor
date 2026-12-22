@@ -5,9 +5,13 @@
 //! Column semantics follow PG18 (`contracts/reference/pg18/catalog_attributes.csv` lists the exact
 //! columns): fields we cannot know are None (rendered NULL).
 use crate::engine::Engine;
+use crate::locks::table::LockTagInfo;
+use crate::locks::{KeyWait, LockMode};
 use crate::session::{BackendState, SessionShared};
 use crate::types::SessionId;
+use pgarbor_common::rowver::RowHeader;
 use pgarbor_common::{Result, TxnId};
+use std::collections::HashSet;
 
 /// `pg_authid` OID of the bootstrap superuser `postgres` (every v1 session runs as it).
 const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
@@ -71,8 +75,8 @@ pub struct LockRow {
     pub locktype: String,
     pub database: Option<u32>,
     pub relation: Option<u32>,
-    pub page: Option<i32>,
-    pub tuple: Option<i16>,
+    /// Slot of the row version of a `tuple` row, which gives its page and tuple.
+    pub slot: Option<u64>,
     pub virtualxid: Option<String>,
     pub transactionid: Option<u64>,
     pub classid: Option<u32>,
@@ -95,12 +99,16 @@ pub struct LockRow {
 /// function takes the viewing session's branch filter.
 pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId>) -> Result<Vec<ActivityRow>> {
     let mut rows = Vec::new();
+    let key_waits = engine.locks().key_waits()?;
     // `all()` is sorted by pid already.
     for s in engine.sessions().all() {
         if !in_scope(&s, branch_filter) {
             continue;
         }
         let a = s.activity();
+        let queued = key_waits
+            .iter()
+            .any(|w| w.session == s.id && !w.ahead.is_empty() && row_slot(engine, &s, &w.key).is_some());
         rows.push(ActivityRow {
             datid: s.database_oid,
             datname: s.database_name.clone(),
@@ -119,7 +127,7 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             query_start_ms: a.query_start_ms,
             state_change_ms: Some(a.state_change_ms),
             wait_event_type: a.wait.map(|w| w.event_type.to_string()),
-            wait_event: a.wait.map(|w| w.event.to_string()),
+            wait_event: a.wait.map(|w| if queued { "tuple" } else { w.event }.to_string()),
             // A backend blocked on a lock is always executing a statement (PG reports `active`
             // for any waiting backend), so a wait overrides the idle/in-transaction state.
             state: Some(if a.wait.is_some() { BackendState::Active } else { a.state }.as_pg_str().to_string()),
@@ -134,24 +142,59 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
     Ok(rows)
 }
 
-/// `pg_locks` rows from `LockManager::snapshot()` (filtered to `branch_filter`'s tags):
-/// relation → locktype `relation`, database, relation; key → locktype `tuple`, database, relation
-/// = `LockTag::key_relation()`, page/tuple None; advisory → `advisory`, database, classid = key1,
-/// objid = key2, objsubid = field4; object → `object`, classid/objid/objsubid. Plus, like PG, one
-/// `virtualxid` ExclusiveLock row per session with an open transaction (virtualxid =
-/// virtualtransaction = `<pid>/<txn>`), and one `transactionid` ExclusiveLock row per transaction
-/// that has written (`backend_xid`).
+/// Slot of the committed version of the row under `key`, which `session` waits for; `None` for the entry of a unique
+/// index, where PG waits for the transaction that wrote it and locks no tuple.
+fn row_slot(engine: &Engine, session: &SessionShared, key: &[u8]) -> Option<u64> {
+    let rowid = u64::from_be_bytes(key.get(4..)?.try_into().ok()?);
+    let head = engine.branch_head(&session.branch, session.database_oid).ok()?;
+    let value = crate::txn::base_get(&head.tree, head.shared.as_ref(), key).ok()??;
+    Some(RowHeader::split(rowid, &value).ok()?.0.slot)
+}
+
+/// A `pg_locks` row that names no object yet.
+fn lock_row(locktype: &str, session: SessionId, txn: Option<TxnId>, mode: LockMode) -> Result<LockRow> {
+    Ok(LockRow {
+        locktype: locktype.to_string(),
+        database: None,
+        relation: None,
+        slot: None,
+        virtualxid: None,
+        transactionid: None,
+        classid: None,
+        objid: None,
+        objsubid: None,
+        virtualtransaction: Some(vxid_of(session, txn)),
+        pid: Some(session.0),
+        mode: mode.pg_name()?.to_string(),
+        granted: true,
+        fastpath: false,
+        waitstart_ms: None,
+    })
+}
+
+/// `pg_locks` rows of the sessions in `branch_filter`:
+/// * the lock table (`LockManager::snapshot`), one row for each session, object and mode, however often and in
+///   whatever scope the session holds it: relation -> `relation`, advisory key -> `advisory` (classid, objid,
+///   objsubid = key1, key2, field4), other objects -> `object`;
+/// * for every session that waits for a row what PG shows there ([`key_wait_rows`]). Row locks that are held stand
+///   on the rows themselves and are not shown;
+/// * for every open transaction its `virtualxid`, and its `transactionid` once it has one.
 pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId>) -> Result<Vec<LockRow>> {
     let sessions = engine.sessions();
-    let exclusive = crate::locks::LockMode::Exclusive.pg_name()?;
     let mut rows = Vec::new();
 
-    // Lock table entries. LockInfo carries no branch, so the branch comes from the owning session
-    // (a lock's tag always belongs to its session's branch).
-    for info in engine.locks().snapshot()? {
-        // PG keeps held row locks on the tuples themselves: pg_locks shows a tuple only while a
-        // backend waits for it.
-        if info.granted && info.tag.locktype == "tuple" {
+    let locks = engine.locks().snapshot()?;
+    // PG moves the weak locks of a relation out of the fast path when a stronger one is asked for.
+    let strong: HashSet<(u32, Option<u32>)> = locks
+        .iter()
+        .filter(|info| info.tag.locktype == "relation" && info.mode > LockMode::ShareUpdateExclusive)
+        .map(|info| (info.tag.database, info.tag.relation))
+        .collect();
+    let mut shown: HashSet<(SessionId, LockTagInfo, LockMode)> = HashSet::new();
+    // LockInfo carries no branch, so the branch comes from the owning session (a lock's tag always belongs to its
+    // session's branch).
+    for info in locks {
+        if info.tag.locktype == "tuple" || info.granted && !shown.insert((info.session, info.tag.clone(), info.mode)) {
             continue;
         }
         let owner = sessions.get(info.session);
@@ -161,88 +204,44 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
                 _ => continue,
             }
         }
-        let pid = info.session.0;
-        let txn = owner.as_deref().and_then(current_txn);
-        let (database, relation, classid, objid, objsubid) = match info.tag.locktype {
-            "relation" | "tuple" => (Some(info.tag.database), info.tag.relation, None, None, None),
-            "advisory" | "object" => (
-                Some(info.tag.database),
-                None,
-                info.tag.classid,
-                info.tag.objid,
-                // PG stores objsubid as uint16 and reports it through int2: truncate like PG.
-                info.tag.objsubid.map(|v| v as i16),
-            ),
-            _ => (None, None, None, None, None),
-        };
-        let vxid = vxid_of(info.session, txn);
+        let relation = info.tag.locktype == "relation";
         rows.push(LockRow {
-            locktype: info.tag.locktype.to_string(),
-            database,
-            relation,
-            page: None,
-            tuple: None,
-            virtualxid: None,
-            transactionid: None,
-            classid,
-            objid,
-            objsubid,
-            virtualtransaction: Some(vxid),
-            pid: Some(pid),
-            mode: info.mode.pg_name()?.to_string(),
+            database: Some(info.tag.database),
+            relation: info.tag.relation,
+            classid: info.tag.classid,
+            objid: info.tag.objid,
+            // PG stores objsubid as uint16 and reports it through int2: truncate like PG.
+            objsubid: info.tag.objsubid.map(|v| v as i16),
             granted: info.granted,
-            fastpath: false,
+            fastpath: relation
+                && info.granted
+                && info.mode < LockMode::ShareUpdateExclusive
+                && !strong.contains(&(info.tag.database, info.tag.relation)),
             waitstart_ms: if info.granted { None } else { info.wait_start_unix_ms },
+            ..lock_row(info.tag.locktype, info.session, owner.as_deref().and_then(current_txn), info.mode)?
         });
     }
 
-    // Per session: a virtualxid row while a transaction is open, and a transactionid row once it
-    // has written (PG holds both as ExclusiveLock for the transaction's lifetime).
+    for wait in engine.locks().key_waits()? {
+        match sessions.get(wait.session) {
+            Some(s) if in_scope(&s, branch_filter) => key_wait_rows(engine, &s, &wait, &mut rows)?,
+            _ => {}
+        }
+    }
+
+    // PG holds both as ExclusiveLock for the transaction's lifetime.
     for s in sessions.all() {
         if !in_scope(&s, branch_filter) {
             continue;
         }
         let a = s.activity();
-        if let Some(txn) = a.txn {
-            let vxid = vxid_of(s.id, Some(txn));
-            rows.push(LockRow {
-                locktype: "virtualxid".to_string(),
-                database: None,
-                relation: None,
-                page: None,
-                tuple: None,
-                virtualxid: Some(vxid.clone()),
-                transactionid: None,
-                classid: None,
-                objid: None,
-                objsubid: None,
-                virtualtransaction: Some(vxid),
-                pid: Some(s.id.0),
-                mode: exclusive.to_string(),
-                granted: true,
-                fastpath: false,
-                waitstart_ms: None,
-            });
+        if a.txn.is_some() {
+            let row = lock_row("virtualxid", s.id, a.txn, LockMode::Exclusive)?;
+            rows.push(LockRow { virtualxid: row.virtualtransaction.clone(), fastpath: true, ..row });
         }
         if let Some(xid) = a.backend_xid {
-            rows.push(LockRow {
-                locktype: "transactionid".to_string(),
-                database: None,
-                relation: None,
-                page: None,
-                tuple: None,
-                virtualxid: None,
-                transactionid: Some(xid.0),
-                classid: None,
-                objid: None,
-                objsubid: None,
-                virtualtransaction: Some(vxid_of(s.id, a.txn)),
-                pid: Some(s.id.0),
-                mode: exclusive.to_string(),
-                granted: true,
-                fastpath: false,
-                waitstart_ms: None,
-            });
+            let row = lock_row("transactionid", s.id, a.txn, LockMode::Exclusive)?;
+            rows.push(LockRow { transactionid: Some(xid.0), ..row });
         }
     }
 
@@ -251,8 +250,44 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     Ok(rows)
 }
 
-/// `pg_blocking_pids(pid)` → `LockManager::blocking_sessions` as i32 pids.
+/// The first session that waits for a row holds the lock of its tuple and waits for the transaction that has the
+/// row; the ones behind it wait for the tuple.
+fn key_wait_rows(engine: &Engine, s: &SessionShared, wait: &KeyWait, rows: &mut Vec<LockRow>) -> Result<()> {
+    let txn = current_txn(s);
+    let mut waits_for_tuple = false;
+    if let Some(slot) = row_slot(engine, s, &wait.key) {
+        waits_for_tuple = !wait.ahead.is_empty();
+        rows.push(LockRow {
+            database: Some(s.database_oid),
+            relation: wait.key.get(..4).and_then(|relid| Some(u32::from_be_bytes(relid.try_into().ok()?))),
+            slot: Some(slot),
+            granted: !waits_for_tuple,
+            waitstart_ms: waits_for_tuple.then_some(wait.since_unix_ms),
+            ..lock_row("tuple", s.id, txn, wait.mode)?
+        });
+    }
+    if !waits_for_tuple {
+        let holder = wait.holders.first().and_then(|id| engine.sessions().get(*id));
+        rows.push(LockRow {
+            transactionid: holder.and_then(|h| h.activity().backend_xid).map(|xid| xid.0),
+            granted: false,
+            waitstart_ms: Some(wait.since_unix_ms),
+            ..lock_row("transactionid", s.id, txn, LockMode::Share)?
+        });
+    }
+    Ok(())
+}
+
+/// `pg_blocking_pids(pid)` → `LockManager::blocking_sessions` as i32 pids. A session that waits for a row waits for
+/// those ahead of it, or else for the holders.
 pub fn blocking_pids(engine: &Engine, pid: SessionId) -> Result<Vec<i32>> {
+    if let Some(wait) = engine.locks().key_waits()?.into_iter().find(|w| w.session == pid) {
+        let queued = !wait.ahead.is_empty()
+            && engine.sessions().get(pid).is_some_and(|s| row_slot(engine, &s, &wait.key).is_some());
+        let mut pids: Vec<i32> = if queued { wait.ahead } else { wait.holders }.into_iter().map(|s| s.0).collect();
+        pids.sort_unstable();
+        return Ok(pids);
+    }
     Ok(engine.locks().blocking_sessions(pid)?.into_iter().map(|s| s.0).collect())
 }
 

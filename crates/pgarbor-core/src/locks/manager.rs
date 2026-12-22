@@ -51,7 +51,7 @@ use crate::error;
 use crate::locks::deadlock;
 use crate::locks::mode::LockMode;
 use crate::locks::table::{
-    Grant, LockEntry, LockInfo, LockScope, LockTable, LockTagInfo, WaitSlot, WaitStatus, Waiter,
+    KeyWait, Grant, LockEntry, LockInfo, LockScope, LockTable, LockTagInfo, WaitSlot, WaitStatus, Waiter,
 };
 use crate::locks::tag::LockTag;
 use crate::session::{SessionShared, WaitEvent};
@@ -656,6 +656,39 @@ impl LockManager {
             ))
         });
         Ok(rows.into_iter().map(|(_, i)| i).collect())
+    }
+
+    /// Every session that waits for a key, with those it waits for.
+    pub fn key_waits(&self) -> Result<Vec<KeyWait>> {
+        let t = self.lock();
+        let mut waits = Vec::new();
+        for (session, tag) in &t.waiting_on {
+            let (LockTag::Key { key, .. }, Some(entry)) = (tag, t.entries.get(tag)) else { continue };
+            let Some(pos) = entry.waiters.iter().position(|w| w.session == *session) else { continue };
+            let waiter = &entry.waiters[pos];
+            let blocks = |other: SessionId, mode: LockMode| Ok(other != *session && waiter.mode.conflicts_with(mode)?);
+            let mut wait = KeyWait {
+                session: *session,
+                key: key.clone(),
+                mode: waiter.mode,
+                since_unix_ms: waiter.since_unix_ms,
+                holders: Vec::new(),
+                ahead: Vec::new(),
+            };
+            for g in &entry.granted {
+                if blocks(g.session, g.mode)? && !wait.holders.contains(&g.session) {
+                    wait.holders.push(g.session);
+                }
+            }
+            for w in entry.waiters.iter().take(pos) {
+                if blocks(w.session, w.mode)? {
+                    wait.ahead.push(w.session);
+                }
+            }
+            waits.push(wait);
+        }
+        waits.sort_by_key(|w| w.session);
+        Ok(waits)
     }
 
     /// `pg_blocking_pids(pid)`: sessions holding a conflicting grant on the tag `session` waits on,

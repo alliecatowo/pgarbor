@@ -270,6 +270,7 @@ impl ModifyTableOp {
         if !locked {
             return Err(error::relation_lock_not_available(&self.target.table.name));
         }
+        ex.rt.target_locks.push((oid, LockMode::RowExclusive));
         let td = table_desc(&*ex.cx, oid)?;
 
         let events = self.statement_events()?;
