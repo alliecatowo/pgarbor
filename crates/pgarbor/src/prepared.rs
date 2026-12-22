@@ -444,7 +444,7 @@ impl Session {
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: p.name.clone(),
-            text: p.text.clone(),
+            text: p.query_string.clone(),
             raw,
             declared: p.param_types.clone(),
             param_types: p.param_types.clone(),

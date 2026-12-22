@@ -927,6 +927,8 @@ pub struct BoundPrepare {
     pub statement: Box<BoundStatement>,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
+    /// The whole submitted string, which `pg_prepared_statements.statement` shows.
+    pub query_string: String,
 }
 
 /// EXECUTE name (args). Arguments are bound in an empty scope; the SESSION coerces them to the
