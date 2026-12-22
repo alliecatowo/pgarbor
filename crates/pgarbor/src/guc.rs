@@ -940,7 +940,11 @@ fn client_encoding_value(text: &str, server: i32) -> Result<String> {
     let client = encoding::encoding_id(text).ok_or_else(invalid)?;
     let (from, to) = (encoding::name_of(client), encoding::name_of(server));
     encoding::check_client_encoding(client, server)
-        .map_err(|_| invalid().with_detail(format!("Conversion between {from} and {to} is not supported.")))?;
+        .map_err(|_| {
+            let mut e = invalid().with_detail(format!("Conversion between {from} and {to} is not supported."));
+            e.sqlstate = SqlState::FEATURE_NOT_SUPPORTED;
+            e
+        })?;
     Ok(from.to_string())
 }
 

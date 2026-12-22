@@ -65,6 +65,7 @@ fn every_trigger_a_statement_calls_is_listed() {
             "UPDATE pk SET id = 20 WHERE id = 1",
             &[
                 "Trigger for constraint fk1_id_fkey on pk: calls=1",
+                "Trigger for constraint par_id_fkey on pk: calls=1",
                 "Trigger a_row on pk: calls=1",
                 "Trigger b_row on pk: calls=1",
                 "Trigger s_after on pk: calls=1",
@@ -76,6 +77,7 @@ fn every_trigger_a_statement_calls_is_listed() {
             "DELETE FROM pk WHERE id = 2",
             &[
                 "Trigger for constraint fk1_id_fkey: calls=1",
+                "Trigger for constraint par_id_fkey: calls=1",
                 "Trigger a_row: calls=1",
                 "Trigger b_row: calls=1",
                 "Trigger s_after: calls=1",

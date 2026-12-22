@@ -497,7 +497,12 @@ impl<'a> Builder<'a> {
             return Ok(inner);
         }
         let (node_type, extra) = self.describe(node)?;
-        let label = if self.want_labels { node_label(node, self.opts.verbose)? } else { String::new() };
+        let label = match &node.kind {
+            _ if !self.want_labels => String::new(),
+            NodeKind::CteScan(s) => self.cte_label("CTE Scan", s.cte_id, &s.alias)?,
+            NodeKind::WorkTableScan(s) => self.cte_label("WorkTable Scan", s.cte_id, &s.alias)?,
+            _ => node_label(node, self.opts.verbose)?,
+        };
         let actual = match (index, self.actual) {
             (Some(i), Some(stats)) => stats.nodes.get(i).copied(),
             _ => None,
@@ -577,6 +582,16 @@ impl<'a> Builder<'a> {
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
         props.splice(at..at, hash);
         props
+    }
+
+    /// PG `ExplainTargetRel` of a scan of a WITH query: its name, and the alias where that differs.
+    fn cte_label(&self, scan: &str, id: u32, alias: &str) -> Result<String> {
+        let name = self.cte_name(id)?;
+        let mut label = format!("{scan} on {}", pgarbor_types::text::format::quote_identifier(&name)?);
+        if !alias.is_empty() && alias != name {
+            label = format!("{label} {}", pgarbor_types::text::format::quote_identifier(alias)?);
+        }
+        Ok(label)
     }
 
     fn cte_name(&self, id: u32) -> Result<String> {

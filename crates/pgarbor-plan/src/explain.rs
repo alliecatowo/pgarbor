@@ -341,7 +341,7 @@ impl ColumnNamer for PropNamer {
             crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
-        Some(format!("{alias}.{system}"))
+        Some(if self.base.qualify { format!("{alias}.{system}") } else { system.to_string() })
     }
     fn input_ref(&self, index: u32) -> Option<String> {
         self.base.input_ref(index)
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn cte_scan_label_is_unimplemented_without_the_name() {
-        let scan = CteScan { cte_id: 0, filter: None };
+        let scan = CteScan { cte_id: 0, alias: String::new(), filter: None };
         let node = PlanNode::new(NodeKind::CteScan(scan), Vec::new());
         assert!(node_label(&node, false).is_err());
     }

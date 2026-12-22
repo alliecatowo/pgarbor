@@ -423,13 +423,13 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, filter: simplify::make_and(quals) });
+            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, filter: simplify::make_and(quals) });
+            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::Transition { name, table } => {
@@ -608,6 +608,13 @@ fn scan_rows(st: &PlannerState, scan: &LogicalScan, quals: &[BoundExpr]) -> Resu
 
 /// A leaf scan node that reads its own rows (layout and bind-time vars from `lp`), with the quals
 /// already stored in `kind`.
+/// The name of range table entry `rt_index` of the query level being planned.
+fn range_alias(st: &PlannerState, rt_index: u32) -> String {
+    let names = st.range_names.get(st.cur_level as usize);
+    let entry = names.and_then(|names| names.get((rt_index as usize).checked_sub(1)?));
+    entry.map(|(alias, _)| alias.clone()).unwrap_or_default()
+}
+
 fn scan_node(st: &PlannerState, lp: &LogicalPlan, kind: NodeKind, shape: &str, rows: f64) -> Result<PlanNode> {
     let est = cost::cost_node(shape, rows, width_of(lp), &[])?;
     let mut node = st.new_node(kind, lp.out.clone());

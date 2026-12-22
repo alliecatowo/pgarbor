@@ -179,7 +179,7 @@ fn a_character_the_encoding_lacks_is_refused() {
         ("SELECT chr(256)", "54000", "requested character too large for encoding: 256"),
         ("SELECT normalize('a')", "42601", "Unicode normalization can only be performed if server encoding is UTF8"),
         ("SELECT 'a' COLLATE \"C.utf8\"", "42704", "collation \"C.utf8\" for encoding \"LATIN1\" does not exist"),
-        ("SET client_encoding = 'LATIN2'", "22023", "invalid value for parameter \"client_encoding\": \"LATIN2\""),
+        ("SET client_encoding = 'LATIN2'", "0A000", "invalid value for parameter \"client_encoding\": \"LATIN2\""),
     ] {
         assert_eq!(error(&mut own, sql), (state.to_string(), message.to_string()), "{sql}");
     }

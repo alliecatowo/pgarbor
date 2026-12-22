@@ -171,7 +171,8 @@ fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option
 fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
     let start = src.byte_offset(span.start.clone())?;
     let end = src.byte_offset(span.end.clone())?;
-    src.text().get(start..end.checked_add(1)?)
+    // The last token of the text has nothing after it.
+    src.text().get(start..end.checked_add(1)?).or_else(|| src.text().get(start..end))
 }
 
 /// Body of a `U&'..'` token between its quotes (the parser decodes `UESCAPE` forms itself).

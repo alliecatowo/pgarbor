@@ -173,7 +173,8 @@ fn an_exclusion_constraint_depends_on_what_its_index_uses() {
         "constraint ex_id on table ex depends on function positive(integer)"
     );
     let left = "SELECT count(*)::text FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = 'ex_id'";
-    run(&mut s, "BEGIN; ALTER TABLE ex DROP COLUMN n");
+    assert_eq!(detail(&mut s, "ALTER TABLE ex DROP COLUMN n"), "constraint ex_id on table ex depends on column n of table ex");
+    run(&mut s, "BEGIN; ALTER TABLE ex DROP COLUMN n CASCADE");
     assert_eq!(column(&mut s, left), "0");
     run(&mut s, "ROLLBACK; DROP ACCESS METHOD hash2 CASCADE");
     assert_eq!(column(&mut s, left), "0");

@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::text::encoding::{unicode_to_server, UTF8};
+use crate::binder::literal::decode_escape_string;
 use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -262,14 +263,44 @@ pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<Sou
     Ok((body, src))
 }
 
+/// The values of the `E''` strings that were masked for the tokenizer, decoded from the source as PostgreSQL's lexer
+/// does.
+fn decode_masked_strings(tokens: &mut [TokenWithSpan], masked: &str, src: &SourceMap) -> Result<()> {
+    for t in tokens {
+        if !matches!(t.token, Token::EscapedStringLiteral(_)) {
+            continue;
+        }
+        let (start, end) = token_bytes(src, &t.span)?;
+        let source = src.slice(start, end);
+        if masked.get(start..end) != Some(source) {
+            let body = source.get(2..source.len().saturating_sub(1)).unwrap_or_default();
+            // PostgreSQL gives no position for bytes that are not text in the encoding.
+            let value = decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))).map_err(|mut e| {
+                if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE {
+                    e.position = None;
+                }
+                e
+            })?;
+            t.token = Token::EscapedStringLiteral(value);
+        }
+    }
+    Ok(())
+}
+
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     let masked = crate::legacy_strings::mask_continued_escapes(sql);
     let sql = masked.as_deref().unwrap_or(sql);
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
-    let tokenize = |text: &str| match Tokenizer::new(&dialect, text).tokenize_with_location() {
-        Ok(t) => Ok(t),
-        Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
+    let tokenize = |text: &str| -> Result<Vec<TokenWithSpan>> {
+        let mut tokens = match Tokenizer::new(&dialect, text).tokenize_with_location() {
+            Ok(t) => t,
+            Err(e) => return Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
+        };
+        if masked.is_some() {
+            decode_masked_strings(&mut tokens, sql, src)?;
+        }
+        Ok(tokens)
     };
     // sqlparser's `@-` branch consumes the character after the operator, or fails on it. Lex those
     // places as `^-` (two one-character tokens); `spell_operator_runs` reads the real name from the

@@ -717,6 +717,8 @@ pub struct FunctionScan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CteScan {
     pub cte_id: u32,
+    /// The name of the range table entry (EXPLAIN).
+    pub alias: String,
     pub filter: Option<BoundExpr>,
 }
 
@@ -725,6 +727,8 @@ pub struct CteScan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkTableScan {
     pub cte_id: u32,
+    /// The name of the range table entry (EXPLAIN).
+    pub alias: String,
     pub filter: Option<BoundExpr>,
 }
 
