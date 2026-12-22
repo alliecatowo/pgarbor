@@ -14,7 +14,7 @@ use std::ops::Bound;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
-use pgarbor_core::WaitPolicy;
+use pgarbor_core::{IsolationLevel, WaitPolicy};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::eval_call::call_operator;
@@ -122,6 +122,19 @@ fn latest_image(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<
     let key = rowstore::row_key(td.oid, rowid);
     let range = (Bound::Included(key.as_slice()), Bound::Included(key.as_slice()));
     Ok(ex.txn().latest_scan_vec(range.0, range.1, 1)?.pop().map(|(_, image)| image))
+}
+
+/// 40001 if a transaction snapshot cannot see the conflicting row (PG `ExecCheckTIDVisible`). The
+/// row is not locked: a conflict with a row someone else has only locked is skipped at once.
+pub(crate) fn check_visible(ex: &mut Executor, td: &TableDesc, c: &Conflict) -> Result<()> {
+    if ex.txn().isolation() == IsolationLevel::ReadCommitted {
+        return Ok(());
+    }
+    let key = rowstore::row_key(td.oid, c.rowid);
+    if ex.txn().get(&key)? != latest_image(ex, td, c.rowid)? {
+        return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+    }
+    Ok(())
 }
 
 /// Let other transactions' checks see row `rowid`, which has just passed this one's.

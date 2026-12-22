@@ -474,3 +474,20 @@ fn exclusion_on_conflict_probe_waits_for_a_pending_row() {
         });
     }
 }
+
+#[test]
+fn exclusion_on_conflict_do_nothing_does_not_wait_for_a_locked_row() {
+    let (db, mut a) = setup();
+    execute(&mut a, "CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+    execute(&mut a, "INSERT INTO t VALUES ('[1,10)')");
+    let mut b = session(&db, "main");
+    execute(&mut b, "SET lock_timeout = '100ms'");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "SELECT * FROM t FOR UPDATE");
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        execute(&mut b, &format!("BEGIN ISOLATION LEVEL {level}"));
+        assert!(rows(&mut b, "INSERT INTO t VALUES ('[5,8)') ON CONFLICT DO NOTHING RETURNING 1").is_empty());
+        execute(&mut b, "COMMIT");
+    }
+    execute(&mut a, "COMMIT");
+}
