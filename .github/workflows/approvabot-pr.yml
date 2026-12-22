@@ -33,7 +33,7 @@ jobs:
         github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
         !github.event.workflow_run.pull_requests[1]))
     concurrency:
-      group: approvabot-${{ github.event_name == 'workflow_dispatch' && 'preview' || 'publish' }}-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
+      group: approvabot-${{ github.event_name }}-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.pull_requests[0].base.sha }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 8
