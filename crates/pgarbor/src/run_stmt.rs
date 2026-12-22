@@ -210,6 +210,9 @@ impl Session {
                         && self.read_committed()
                         && !self.mid_statement_commit => continue,
                 Err(e) => {
+                    if let Some(txn) = self.txn.as_mut() {
+                        txn.unpin_snapshot();
+                    }
                     // Notices raised before the failure stay queued for the caller (sent before the error).
                     self.pending_notices.append(&mut notices);
                     // The cached catalog may predate what a procedure committed before failing.
@@ -220,6 +223,10 @@ impl Session {
                 }
             }
         };
+
+        if let Some(txn) = self.txn.as_mut() {
+            txn.unpin_snapshot();
+        }
 
         // Notices in wire order: bind and executor notices (already in `notices`), then the notices the
         // transaction-control layer queued while running this statement.
