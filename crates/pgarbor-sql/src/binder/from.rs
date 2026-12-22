@@ -479,9 +479,6 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
         return expand_view(b, rel, alias_name, alias, pos);
     }
-    if rel.kind == RelKind::Toast {
-        return Err(at(PgError::unimplemented("CAT-49", "reading the chunks of a TOAST table"), pos));
-    }
     if rel.kind == RelKind::CompositeType {
         let e = PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", qn.name))
             .with_detail("This operation is not supported for composite types.");

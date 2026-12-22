@@ -40,6 +40,7 @@ mod index_only_scan;
 mod pretty_viewdef;
 mod relation_size;
 mod toast_catalog;
+mod toast_chunks;
 mod reindex_concurrently;
 mod copy_freeze;
 mod row_versions;

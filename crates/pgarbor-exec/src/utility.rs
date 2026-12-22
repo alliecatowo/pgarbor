@@ -33,6 +33,7 @@ use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::toast;
 use crate::index_method::compared;
 use crate::index_key;
 use crate::txn::kv_scan_vec;
@@ -412,18 +413,26 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
     Ok(())
 }
 
+/// A row that CLUSTER moves as it is.
+struct ClusteredRow {
+    version: pgarbor_common::RowHeader,
+    values: Vec<pgarbor_common::LongValue>,
+    row: Vec<Datum>,
+}
+
 /// Move the rows of `td` into the order of its btree or point GiST index `index`. Returns the number of rows and
 /// the pages they filled before.
 fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
     let columns = stored_columns(td);
     let mut layout = HeapLayout::new(100);
-    let mut rows: BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)> = BTreeMap::new();
+    let mut rows: BTreeMap<u64, ClusteredRow> = BTreeMap::new();
     let mut cursor = rowstore::HeapCursor::new(td.oid);
     let mut ticks = 0u32;
     while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(stored_row(&ex.se().env, &columns, &row)?.0);
-        rows.insert(rowid, (version, row));
+        let values = std::mem::take(&mut cursor.long_values);
+        layout.place(stored_row(&ex.se().env, &toast::columns_as_written(&columns, &values), &row)?.0);
+        rows.insert(rowid, ClusteredRow { version, values, row });
     }
     let found = (rows.len(), layout.pages());
     let slots: Vec<u64> = rows.keys().copied().collect();
@@ -456,9 +465,9 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
     ex.txn().new_storage(td.oid);
-    for (to, (version, row)) in writes {
+    for (to, r) in writes {
         ex.tick(&mut ticks)?;
-        rowstore::move_row(ex, td, to, *version, row)?;
+        rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
         for idx in &td.indexes {
@@ -501,14 +510,14 @@ fn point_gist_order(
     ex: &mut Executor,
     td: &tabledesc::TableDesc,
     index: Oid,
-    rows: &BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)>,
+    rows: &BTreeMap<u64, ClusteredRow>,
 ) -> Result<Option<Vec<u64>>> {
     let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Gist) else { return Ok(None) };
     if idx.keys.iter().any(|k| k.ty.oid != pgarbor_types::oids::POINT) {
         return Ok(None);
     }
     let mut keyed = Vec::with_capacity(rows.len());
-    for (&rowid, (_, row)) in rows {
+    for (&rowid, ClusteredRow { row, .. }) in rows {
         ex.check_interrupts()?;
         let mut key = Vec::with_capacity(idx.keys.len());
         for k in &idx.keys {

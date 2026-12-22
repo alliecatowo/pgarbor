@@ -334,6 +334,7 @@ impl RowSource for SeqScanSource {
             let Some((version, mut row)) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
             row.push(tid::from_rowid(rowid)?);
             ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
             return Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row));
         }
         loop {
@@ -354,6 +355,7 @@ impl RowSource for SeqScanSource {
                 row.push(tid::from_rowid(rowid)?);
             }
             ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
             if eval_opt_qual(ex, &self.filter, &row)? {
                 self.last = Some(rowid);
                 return Ok(Some(row));
@@ -680,6 +682,7 @@ impl RowSource for IndexScanSource {
                             row.push(tid::from_rowid(rowid)?);
                         }
                         ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+                        crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
                         row
                     }
                     None => continue, // stale index entry
@@ -967,6 +970,9 @@ impl RowSource for VirtualScanSource {
 }
 
 pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    if let Some(scan) = crate::toast::build_scan(node, n, b)? {
+        return Ok(scan);
+    }
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
         perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;

@@ -49,6 +49,7 @@ pub mod window;
 
 pub use context::{PlanContext, PlanOptions};
 pub use plan::{ColumnDesc, Plan, PlanKind, PlanNode};
+pub use planner::{PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM};
 
 use pgarbor_common::Result;
 use pgarbor_sql::ir::BoundStatement;

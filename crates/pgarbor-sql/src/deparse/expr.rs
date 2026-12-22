@@ -729,6 +729,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
 }
 
 fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -> Result<()> {
+    // The planner added how the column's row keeps its values.
+    if f.packed_arg && f.args.len() > 1 {
+        let shown = FuncCallExpr { args: f.args[..1].to_vec(), ..f.clone() };
+        return func_call(ctx, &shown, ty, out);
+    }
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
     }

@@ -525,7 +525,7 @@ impl<'a> CatalogTxn<'a> {
             .columns
             .iter()
             .filter(|c| !c.dropped && c.generated != Some(GeneratedKind::Virtual))
-            .map(|c| StoredColumn { ty: c.type_id, storage: c.storage })
+            .map(|c| StoredColumn { storage: c.storage, ..StoredColumn::from(c.type_id) })
             .collect();
         if !needs_toast_table(&self.env()?, &columns)? {
             return Ok(());

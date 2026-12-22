@@ -93,6 +93,8 @@ impl Executor<'_, '_, '_> {
                 XMIN => xid(version.xmin),
                 XMAX => xid(xmax),
                 CMIN | CMAX => Datum::Oid(cid),
+                // Filled in by `toast::add_stored_forms`, which reads the whole row.
+                crate::toast::STORED_FORMS => Datum::Null,
                 _ => Datum::Oid(relid),
             });
         }

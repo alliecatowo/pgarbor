@@ -7,7 +7,7 @@
   the owner by `Relation::toast_objects` in the snapshot builder. `CatalogSnapshot::relation`, `index`, `class` and
   name lookup find them; `user_relations` and `CatalogData` do not list them. Use `toast_tables`, `toast_indexes`
   and `toast_owner`.
-- Commands treat them as PostgreSQL does (`IsSystemClass`). Reading the chunks and granting privileges on a TOAST
-  table return 0A000.
+- Commands treat them as PostgreSQL does (`IsSystemClass`). Granting privileges on a TOAST table returns
+  0A000. Reading the chunks: amendment `exec-toast-values`.
 - Without TOAST relations: temporary tables (no `pg_toast_temp_N` schemas), system catalogs, and tables created
   before this change until a column is added or retyped.

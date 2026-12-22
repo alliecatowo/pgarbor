@@ -88,6 +88,7 @@ pub mod node_scan;
 pub mod node_setops;
 pub mod node_sort;
 mod tablesample;
+mod toast;
 pub mod node_window;
 pub mod perm;
 pub mod plfunc;

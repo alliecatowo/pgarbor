@@ -206,6 +206,7 @@ mod tests {
             identity: None,
             missing: None,
             storage: None,
+            compression: None,
         }
     }
 

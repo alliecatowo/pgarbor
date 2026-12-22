@@ -1284,7 +1284,7 @@ fn choose(
     let names = if is_virtual && st.ctx.env.snapshot().sequence(table.oid).is_some() {
         // `SELECT * FROM seq` (sequence.c): last_value, log_cnt, is_called.
         vec!["last_value".to_string(), "log_cnt".to_string(), "is_called".to_string()]
-    } else if is_virtual {
+    } else if is_virtual && table.oid < pgarbor_common::FIRST_NORMAL_OID {
         virtual_names(table.oid, ncols)?
     } else {
         table_names(st.ctx.env, table.oid, ncols)?

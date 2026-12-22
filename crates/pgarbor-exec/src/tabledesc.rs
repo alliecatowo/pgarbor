@@ -38,6 +38,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
+use pgarbor_types::varlena::Compression;
 use pgarbor_types::physical::StoredColumn;
 use pgarbor_types::{Datum, TypeId};
 
@@ -59,11 +60,13 @@ pub struct ColDesc {
     pub missing: Option<Datum>,
     /// `attstorage`, `None` for that of the type.
     pub storage: Option<u8>,
+    /// `attcompression`, `None` for `default_toast_compression`.
+    pub compression: Option<Compression>,
 }
 
 impl From<&ColDesc> for StoredColumn {
     fn from(c: &ColDesc) -> StoredColumn {
-        StoredColumn { ty: c.ty, storage: c.storage }
+        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default() }
     }
 }
 
@@ -496,6 +499,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         identity: c.identity.map(|i| i.kind),
         missing,
         storage: c.storage,
+        compression: c.compression.and_then(Compression::from_char),
     })
 }
 
