@@ -1,5 +1,6 @@
 //! Pattern matching under a nondeterministic ICU collation. Strings are compared by ICU4X, whose root
 //! data and tailorings are those of CLDR, like the ICU library PostgreSQL uses.
+use std::collections::HashMap;
 use std::cmp::Ordering;
 
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, MaxVariable, Strength};
@@ -56,10 +57,22 @@ impl IcuCollator {
     /// any number of them whatever the collation ignores, and each part of the pattern between wildcards
     /// matches a substring that the collation calls equal.
     pub fn like(&self, text: &str, pattern: &str) -> Result<bool> {
-        Ok(self.matches(text, pattern)? == Match::Yes)
+        Ok(self.matches(text, pattern, &mut Decided::new())? == Match::Yes)
     }
 
-    fn matches(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+    /// Every split of the text between wildcards comes back to the same pairs of suffixes, so each pair is
+    /// decided once: without that, the time grows exponentially with the number of `%`.
+    fn matches(&self, text: &str, pattern: &str, decided: &mut Decided) -> Result<Match> {
+        let suffixes = (text.len(), pattern.len());
+        if let Some(&known) = decided.get(&suffixes) {
+            return Ok(known);
+        }
+        let result = self.matches_undecided(text, pattern, decided)?;
+        decided.insert(suffixes, result);
+        Ok(result)
+    }
+
+    fn matches_undecided(&self, mut text: &str, mut pattern: &str, decided: &mut Decided) -> Result<Match> {
         // Every part of the pattern recurses (PG `check_stack_depth` in `GenericMatchText`).
         pgarbor_common::stack::check()?;
         if pattern == "%" {
@@ -70,9 +83,9 @@ impl IcuCollator {
                 text = after_first(text);
                 pattern = rest;
             } else if pattern.starts_with('%') {
-                return self.matches_after_percent(text, pattern);
+                return self.matches_after_percent(text, pattern, decided);
             } else {
-                return self.matches_literal(text, pattern);
+                return self.matches_literal(text, pattern, decided);
             }
         }
         if !text.is_empty() {
@@ -83,7 +96,7 @@ impl IcuCollator {
     }
 
     /// `pattern` starts with `%`.
-    fn matches_after_percent(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+    fn matches_after_percent(&self, mut text: &str, mut pattern: &str, decided: &mut Decided) -> Result<Match> {
         loop {
             if let Some(rest) = pattern.strip_prefix('%') {
                 pattern = rest;
@@ -104,9 +117,9 @@ impl IcuCollator {
             return Err(escape_end_error());
         }
         while !text.is_empty() {
-            match self.matches(text, pattern)? {
+            match self.matches(text, pattern, decided)? {
                 Match::No => text = after_first(text),
-                decided => return Ok(decided),
+                settled => return Ok(settled),
             }
         }
         Ok(Match::TextTooShort)
@@ -114,14 +127,14 @@ impl IcuCollator {
 
     /// `pattern` starts with a part without wildcards: try every prefix of `text` that equals it. A longer
     /// prefix may be equal too (a combining mark may follow), so the rest is matched for each of them.
-    fn matches_literal(&self, text: &str, pattern: &str) -> Result<Match> {
+    fn matches_literal(&self, text: &str, pattern: &str, decided: &mut Decided) -> Result<Match> {
         let (literal, rest) = split_literal(pattern)?;
         if rest.is_empty() {
             return Ok(if self.equal(&literal, text) { Match::Yes } else { Match::No });
         }
         let ends = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len()));
         for end in ends {
-            if self.equal(&literal, &text[..end]) && self.matches(&text[end..], rest)? == Match::Yes {
+            if self.equal(&literal, &text[..end]) && self.matches(&text[end..], rest, decided)? == Match::Yes {
                 return Ok(Match::Yes);
             }
         }
@@ -136,6 +149,9 @@ enum Match {
     /// No match, and none is possible for a later start in the text either.
     TextTooShort,
 }
+
+/// What is already known of a LIKE, by the byte lengths of the remaining text and pattern.
+type Decided = HashMap<(usize, usize), Match>;
 
 fn after_first(text: &str) -> &str {
     let mut chars = text.chars();
@@ -177,6 +193,14 @@ mod tests {
         let collator = IcuCollator::open("und-u-ks-level2").expect("collator");
         let error = collator.like(&"ab".repeat(100_000), &"a_".repeat(100_000)).expect_err("too deep");
         assert_eq!(error.message, "stack depth limit exceeded");
+    }
+
+    #[test]
+    fn like_with_many_wildcards_decides_a_mismatch_without_trying_every_split() {
+        let text = "a".repeat(200);
+        let pattern = "a%".repeat(20);
+        assert!(!like("und-u-ks-level2", &text, &format!("{pattern}b")));
+        assert!(like("und-u-ks-level2", &text, &format!("{pattern}A")));
     }
 
     // Expected values were taken from PostgreSQL 18.
