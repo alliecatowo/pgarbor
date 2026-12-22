@@ -114,9 +114,6 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         AlterTableCmd::DropColumn { name, .. } if inherited_col(name) => {
             return Err(invalid_table_definition(format!("cannot drop inherited column \"{name}\"")));
         }
-        AlterTableCmd::RenameColumn { old, .. } if inherited_col(old) => {
-            return Err(invalid_table_definition(format!("cannot rename inherited column \"{old}\"")));
-        }
         AlterTableCmd::AlterColumnType { column, .. } if inherited_col(column) => {
             return Err(invalid_table_definition(format!("cannot alter inherited column \"{column}\"")));
         }
@@ -169,13 +166,7 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
     if index_constraint && only {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
     }
-    let unrecursed = matches!(
-        cmd,
-        AlterTableCmd::AlterConstraint { .. }
-            | AlterTableCmd::DropExpression { .. }
-            | AlterTableCmd::SetExpression { .. }
-    );
-    if unrecursed && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
+    if matches!(cmd, AlterTableCmd::AlterConstraint { .. }) && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
     }
     Ok(())
@@ -333,13 +324,7 @@ fn apply_command(
             ddl.alter_drop_column(table, name, behavior(*cascade), *missing_ok, only)?;
         }
         AlterTableCmd::RenameColumn { old, new } => {
-            ddl.rename_column(table, old, new, &pgarbor_sql::rewrite::SqlExprRewriter)?;
-            // PG `renameatt` recurses to every inheritor, each under the same column name.
-            if !only {
-                for child in ddl.snapshot()?.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>() {
-                    ddl.rename_column(child, old, new, &pgarbor_sql::rewrite::SqlExprRewriter)?;
-                }
-            }
+            ddl.alter_rename_column(table, old, new, only, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites)?,
         AlterTableCmd::SetDefault { column, expr } => {
@@ -366,17 +351,17 @@ fn apply_command(
             ddl.drop_identity(table, column, *missing_ok)?;
         }
         AlterTableCmd::SetExpression { column, expr } => {
-            ddl.set_generation_expression(table, column, expr.clone())?;
-            let (attnum, stored) = column_info(ddl, table, column)?;
-            if stored {
-                rewrites.push((table, ColumnRewrite::Generated { attnum }));
+            for (relation, attnum) in ddl.alter_set_expression(table, column, expr.clone(), only)? {
+                if column_info(ddl, relation, column)?.1 {
+                    rewrites.push((relation, ColumnRewrite::Generated { attnum }));
+                }
             }
         }
         AlterTableCmd::DropExpression { column, missing_ok } => {
-            ddl.drop_expression(table, column, *missing_ok)?;
+            ddl.alter_drop_expression(table, column, *missing_ok, only)?;
         }
         AlterTableCmd::SetColumnAttribute { column, attr } => {
-            ddl.set_column_attribute(table, column, attr)?;
+            ddl.alter_column_attribute(table, column, attr, only)?;
         }
         AlterTableCmd::AddConstraint(spec) => {
             ddl.alter_add_constraint(table, spec, only)?;

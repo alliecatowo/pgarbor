@@ -1,8 +1,10 @@
 //! ALTER TABLE recursion into inheritance children and partitions (tablecmds.c `ATExecAddColumn`,
 //! `ATExecDropColumn`, `ATExecSetNotNull`, `ATAddCheckNNConstraint`, `dropconstraint_internal`,
-//! `rename_constraint_internal`, `ATExecValidateConstraint`). Each operation applies the
+//! `rename_constraint_internal`, `ATExecValidateConstraint`, `ATExecSetExpression`,
+//! `ATPrepDropExpression`, `ATExecAddIdentity`, `renameatt_internal`). Each operation applies the
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
+use super::alter_column::ColumnAttribute;
 use super::inherit::remap_expr;
 use super::spec::*;
 use crate::model::*;
@@ -518,6 +520,113 @@ impl<'a> CatalogTxn<'a> {
             if self.rec_constraint(child, name)?.is_some() {
                 self.validate_constraint(child, name)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Every inheritor of `table` (without `table`), each with the number of its direct parents that
+    /// belong to the tree (pg_inherits.c `find_all_inheritors`, `numparents`).
+    pub fn inheritors_with_parents(&mut self, table: Oid) -> Result<Vec<(Oid, usize)>> {
+        let snap = self.snapshot()?;
+        let tree = snap.inheritance_tree(table);
+        Ok(tree
+            .iter()
+            .skip(1)
+            .map(|&oid| {
+                let parents = snap.relation(oid).map_or(0, |r| r.inherits.iter().filter(|p| tree.contains(p)).count());
+                (oid, parents)
+            })
+            .collect())
+    }
+
+    /// RENAME COLUMN, under the same new name in every inheritor. An inheritor whose column also
+    /// comes from a parent outside the tree refuses the rename.
+    pub fn alter_rename_column(
+        &mut self,
+        table: Oid,
+        old: &str,
+        new: &str,
+        only: bool,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let below = self.inheritors_with_parents(table)?;
+        if !below.is_empty() {
+            self.require_owner(&ObjectAddress::relation(table))?;
+        }
+        if only && !below.is_empty() {
+            return Err(table_definition(format!("inherited column \"{old}\" must be renamed in child tables too")));
+        }
+        for (oid, parents) in below.into_iter().chain([(table, 0)]) {
+            let sources = self
+                .snapshot()?
+                .relation(oid)
+                .and_then(|r| r.column_by_name(old))
+                .map_or(0, |c| usize::try_from(c.inh_count).unwrap_or(0));
+            if sources > parents {
+                return Err(table_definition(format!("cannot rename inherited column \"{old}\"")));
+            }
+            self.rename_column(oid, old, new, rewriter)?;
+        }
+        Ok(())
+    }
+
+    /// SET EXPRESSION on `table` and, without `ONLY`, on every inheritor. Returns the
+    /// `(relation, attnum)` of each changed column.
+    pub fn alter_set_expression(
+        &mut self,
+        table: Oid,
+        column: &str,
+        expr: StoredExpr,
+        only: bool,
+    ) -> Result<Vec<(Oid, i16)>> {
+        self.set_generation_expression(table, column, expr)?;
+        let parent = self.rec_rel(table)?;
+        let missing = || PgError::internal(format!("column \"{column}\" lost its generation expression"));
+        let pcol = parent.column_by_name(column).ok_or_else(missing)?;
+        let stored = pcol.default.as_ref().map(|d| d.expr.clone()).ok_or_else(missing)?;
+        let mut changed = vec![(table, pcol.attnum)];
+        if only {
+            return Ok(changed);
+        }
+        for (child, _) in self.inheritors_with_parents(table)? {
+            let rel = self.rec_rel(child)?;
+            let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
+            self.set_generation_expression(child, column, remap_expr(&stored, table, child, &names))?;
+            changed.push((child, names(pcol.attnum).ok_or_else(missing)?));
+        }
+        Ok(changed)
+    }
+
+    /// DROP EXPRESSION on `table` and every inheritor: a child column may not stay generated when
+    /// its parent column no longer is, so `ONLY` and inherited columns are refused.
+    pub fn alter_drop_expression(&mut self, table: Oid, column: &str, missing_ok: bool, only: bool) -> Result<()> {
+        let below = self.inheritors_with_parents(table)?;
+        if only && !below.is_empty() {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / DROP EXPRESSION must be applied to child tables too",
+            ));
+        }
+        let snap = self.snapshot()?;
+        if snap.relation(table).and_then(|r| r.column_by_name(column)).is_some_and(|c| c.inh_count > 0) {
+            return Err(table_definition("cannot drop generation expression from inherited column".into()));
+        }
+        self.drop_expression(table, column, missing_ok)?;
+        for (child, _) in below {
+            self.drop_expression(child, column, missing_ok)?;
+        }
+        Ok(())
+    }
+
+    /// SET STATISTICS / STORAGE recurse (`ATSimpleRecursion`); COMPRESSION and the attribute options
+    /// change the named table only.
+    pub fn alter_column_attribute(&mut self, table: Oid, column: &str, attr: &ColumnAttribute, only: bool) -> Result<()> {
+        self.set_column_attribute(table, column, attr)?;
+        if only || !matches!(attr, ColumnAttribute::Statistics(_) | ColumnAttribute::Storage(_)) {
+            return Ok(());
+        }
+        for (child, _) in self.inheritors_with_parents(table)? {
+            self.set_column_attribute(child, column, attr)?;
         }
         Ok(())
     }
