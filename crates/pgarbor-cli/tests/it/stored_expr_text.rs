@@ -43,3 +43,15 @@ fn policy_reads_the_whole_row() {
     json_ok(c.sql("main", "CREATE TABLE t(a int); CREATE POLICY p ON t USING (t IS NOT NULL)"));
     assert_eq!(c.rows("main", "SELECT qual FROM pg_policies"), json!([["(t.* IS NOT NULL)"]]));
 }
+
+#[test]
+fn policy_sub_select_reaches_the_table_past_an_alias_of_its_name() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE t(id int); CREATE TABLE u(x int); \
+         CREATE POLICY p ON t USING (EXISTS (SELECT 1 FROM u t WHERE public.t.id = t.x))",
+    ));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_policies"), json!([[1]]));
+}
