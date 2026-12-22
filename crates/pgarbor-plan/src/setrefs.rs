@@ -54,6 +54,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CaseArm, CaseExpr, ColumnRef, ExprKind, FrameBound, GroupingExpr, NullTest, RowExpr};
 use pgarbor_types::{Datum, TypeId};
 
+use crate::agg::grouping_mask;
 use crate::plan::{
     AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
     ProjectNode, TableRef,
@@ -236,6 +237,8 @@ fn aggregate_mode(a: &AggregateNode) -> GroupingMode {
 /// nodes down to an Aggregate.
 fn grouping_mode(node: &PlanNode) -> GroupingMode {
     match &node.kind {
+        // A projection puts the mask where its var is ([`mode_of`]).
+        NodeKind::Project(n) if grouping_mode(&n.input) == GroupingMode::Zero => GroupingMode::Zero,
         NodeKind::Aggregate(a) => aggregate_mode(a),
         NodeKind::Filter(n) => grouping_mode(&n.input),
         NodeKind::Sort(n) => grouping_mode(&n.input),
@@ -246,6 +249,12 @@ fn grouping_mode(node: &PlanNode) -> GroupingMode {
         NodeKind::WindowAgg(n) => grouping_mode(&n.input),
         _ => GroupingMode::Absent,
     }
+}
+
+/// `mode` of a row whose columns are `vars`: the mask column is where its var is.
+fn mode_of(vars: &[BoundExpr], mode: GroupingMode) -> GroupingMode {
+    let mask = grouping_mask();
+    vars.iter().position(|v| *v == mask).map_or(mode, |slot| GroupingMode::Slot(slot as u32))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -872,7 +881,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     ensure_out(node)?;
     let own_vars: Vec<BoundExpr> = std::mem::take(&mut node.vars);
     let own_mode = match &node.kind {
-        NodeKind::Aggregate(a) => aggregate_mode(a),
+        NodeKind::Aggregate(a) => mode_of(&own_vars, aggregate_mode(a)),
         _ => GroupingMode::Absent,
     };
     let scan = match &node.kind {
@@ -895,7 +904,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     let mut child_modes: Vec<GroupingMode> = Vec::new();
     for child in node.children_mut() {
         ensure_out(child)?;
-        child_modes.push(grouping_mode(child));
+        child_modes.push(mode_of(&child.vars, grouping_mode(child)));
         child_widths.push(child.width() as u32);
         child_vars.push(std::mem::take(&mut child.vars));
     }

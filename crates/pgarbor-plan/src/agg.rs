@@ -14,9 +14,9 @@
 //!   expressions are moved BELOW the aggregate as filters on the input (PG does this; result-equivalent
 //!   for plain GROUP BY, NOT for grouping sets or `Plain` aggregation without GROUP BY... only when
 //!   there is a GROUP BY and no grouping sets).
-//! * Output `vars = group_exprs ++ aggrefs` (+ `Const` mask placeholder `Column`-free var for the mask
-//!   when grouping sets: a `Grouping`-less `Const(Int8(0))` marker is NOT used: setrefs finds the mask
-//!   slot by position `group_exprs.len() + aggrefs.len()` from `AggregateNode`).
+//! * Output `vars = group_exprs ++ aggrefs` (+ [`grouping_mask`] when there are grouping sets: every
+//!   output slot has its var, so nodes that append columns to this row count them right, and setrefs
+//!   finds the mask by that var).
 //! * The query's target list is evaluated above (`Project`), where `Aggref` nodes and group-expression
 //!   subtrees are matched to aggregate output slots by `setrefs`.
 //!
@@ -36,7 +36,7 @@
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, SortExpr};
+use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
@@ -277,7 +277,10 @@ pub fn build_aggregate(
     let level = input.level;
     let mut vars: Vec<BoundExpr> = group_exprs.clone();
     vars.extend(aggrefs.iter().cloned());
-    let out = output_cols(st, level, &group_exprs, &aggrefs, false);
+    if grouping_sets.is_some() {
+        vars.push(grouping_mask());
+    }
+    let out = output_cols(st, level, &group_exprs, &aggrefs, grouping_sets.is_some());
     // Plain column group keys are exposed directly by the aggregate's output.
     let mut rels: Vec<u32> = Vec::new();
     for g in &group_exprs {
@@ -337,6 +340,9 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
 
     let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
     vars.extend(a.aggrefs.iter().cloned());
+    if a.grouping_sets.is_some() {
+        vars.push(grouping_mask());
+    }
     let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
 
     let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {
@@ -471,6 +477,12 @@ fn output_cols(st: &PlannerState, level: u32, group_exprs: &[BoundExpr], aggrefs
         out.push(OutCol { name: "grouping".to_string(), ty: TypeId::INT8 });
     }
     out
+}
+
+/// The var of the grouping mask column of an aggregation with grouping sets. No query can write a
+/// `GROUPING` without arguments, so it equals no other expression.
+pub fn grouping_mask() -> BoundExpr {
+    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None })), TypeId::INT8)
 }
 
 /// Name of a plain local column from the range table of `level`; `?column?` otherwise.
