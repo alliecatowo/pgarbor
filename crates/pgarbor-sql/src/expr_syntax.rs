@@ -46,6 +46,9 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
         if !opens_keyword_call(sig, open) || !matches!(name, "coalesce" | "greatest" | "least" | "nullif") {
             continue;
         }
+        if open >= 2 && words[open - 2] == "into" {
+            continue;
+        }
         if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
             return Some(open + 1);
         }
@@ -162,8 +165,13 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
                     }
                     // Any other reserved word ends the operand or binds looser than a comparison.
                     Token::Word(_) if is_reserved(&words[i]) || words[i] == "set" || words[i] == "is" => {
-                        let set = words[i] == "set";
-                        *level = Level { compared: false, assigning: set, set_list: set };
+                        if words[i] == "set" {
+                            *level = Level { compared: false, assigning: true, set_list: true };
+                        } else if matches!(words[i].as_str(), "where" | "from" | "returning" | "when") {
+                            *level = Level::default();
+                        } else {
+                            level.compared = false;
+                        }
                     }
                     Token::SemiColon => *level = Level::default(),
                     _ => {}
@@ -228,6 +236,7 @@ mod tests {
         stops_at("SELECT NULLIF(1)", ")", 16);
         stops_at("SELECT NULLIF(f(1, 2), ARRAY[1, 2], 3)", ",", 35);
         accepts("SELECT NULLIF(f(1, 2), 3), coalesce(1), s.least()");
+        accepts("INSERT INTO nullif(a) VALUES (1)");
     }
 
     #[test]
@@ -238,6 +247,7 @@ mod tests {
         accepts("SELECT (1 < 2) < true, a = b, c = d, 1 < 2 IS TRUE = b");
         accepts("SELECT 1 BETWEEN 0 AND 2 < true, a = ANY (x) = true, a = b OR c = d AND e = f");
         accepts("UPDATE t SET a = b = c, d = e = f WHERE a = b RETURNING a = b");
+        accepts("UPDATE t SET a = b AND c, d = e = f");
         accepts("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a = 1 DO UPDATE SET a = 1 = 1, b = 2 WHERE t.a = 3");
         accepts("SELECT CASE WHEN a = b THEN c = d ELSE e = f END FROM t JOIN u ON a = b JOIN v ON c = d");
     }

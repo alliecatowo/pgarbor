@@ -253,7 +253,21 @@ fn stage_tokens(
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
-    if let Some(copy) = copy_stmt::parse(src, tokens, start, end)? {
+
+    // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
+    // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
+    // broke the statement, so an error found at the EOF is reported at the `;` (syntax_error::parser_problem).
+    let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
+    let eof_loc = last.span.end;
+    let eof_span = match tokens[end..].iter().find(|t| !matches!(t.token, Token::Whitespace(_))) {
+        Some(t) if matches!(t.token, Token::SemiColon) => t.span,
+        _ => Span::new(eof_loc, eof_loc),
+    };
+    toks.push(TokenWithSpan::new(Token::EOF, eof_span));
+    let toks = pg_lexical_tokens(toks);
+    let toks = unicode_escapes(toks, src)?;
+    lexical_problem(&toks, src)?;
+    if let Some(copy) = copy_stmt::parse(src, &toks, 0, toks.len() - 1)? {
         return Ok(Staged {
             parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
             identity_groups: Vec::new(),
@@ -270,19 +284,6 @@ fn stage_tokens(
         });
     }
 
-    // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
-    // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
-    // broke the statement, so an error found at the EOF is reported at the `;` (syntax_error::parser_problem).
-    let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
-    let eof_loc = last.span.end;
-    let eof_span = match tokens[end..].iter().find(|t| !matches!(t.token, Token::Whitespace(_))) {
-        Some(t) if matches!(t.token, Token::SemiColon) => t.span,
-        _ => Span::new(eof_loc, eof_loc),
-    };
-    toks.push(TokenWithSpan::new(Token::EOF, eof_span));
-    let toks = pg_lexical_tokens(toks);
-    let toks = unicode_escapes(toks, src)?;
-    lexical_problem(&toks, src)?;
     let toks = deallocate_prepare_name(toks);
     let toks = merge_operator_names(toks, src)?;
     let toks = spell_operator_runs(toks, src)?;
@@ -5536,10 +5537,26 @@ fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
         return Ok(());
     }
     let Some(index_at) = (1..sig.len().min(4)).find(|&k| word(k).as_deref() == Some("INDEX")) else { return Ok(()) };
-    let Some(inc) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1))
-    else {
-        return Ok(());
-    };
+    // The key group comes before the INCLUDE clause. Skip it (and every other
+    // parenthesized group) so calls named include inside expressions do not match.
+    let mut k = index_at + 1;
+    let mut inc = None;
+    let mut seen_keys = false;
+    while k < sig.len() {
+        if seen_keys && word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1) {
+            inc = Some(k);
+            break;
+        }
+        if is_lparen(k) {
+            seen_keys = true;
+            let next = after_group(toks, &sig, k);
+            if next == k { break; }
+            k = next;
+        } else {
+            k += 1;
+        }
+    }
+    let Some(inc) = inc else { return Ok(()) };
     let end = after_group(toks, &sig, inc + 1).saturating_sub(1);
     if (inc + 2..end).any(is_lparen) {
         return Err(expression_in_include());
@@ -6871,6 +6888,7 @@ mod tests {
 
     #[test]
     fn index_include_rejects_expressions_but_not_names() {
+        assert!(parse("CREATE INDEX i ON t (include(lower(a)))").is_ok());
         let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());

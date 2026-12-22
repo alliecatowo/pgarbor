@@ -234,7 +234,7 @@ fn argument(cx: &mut Cx<'_>) -> Result<String> {
     }
     let t = cx.peek();
     let text = match &t.token {
-        Token::Word(w) if w.quote_style.is_none() => w.value.to_lowercase(),
+        Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
         Token::Word(w) => w.value.clone(),
         // An integer constant is printed back from its value; anything else keeps its spelling.
         Token::Number(n, _) => integer_constant(n).map_or_else(|| n.clone(), |v| v.to_string()),

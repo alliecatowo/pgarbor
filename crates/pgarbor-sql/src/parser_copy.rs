@@ -393,8 +393,15 @@ impl CopyParser<'_> {
         let Some(&first) = self.sig.get(self.at) else { return Err(self.error()) };
         let last = self.sig[self.sig.len() - 1];
         let start = self.tokens[first].span.start;
-        let mut toks = vec![TokenWithSpan::new(Token::make_keyword("SELECT"), Span::new(start, start))];
+        let end = self.tokens[last].span.end;
+        // Parenthesize the whole expression. Query-only clauses such as WHERE,
+        // ORDER BY and aliases are invalid inside that expression.
+        let mut toks = vec![
+            TokenWithSpan::new(Token::make_keyword("SELECT"), Span::new(start, start)),
+            TokenWithSpan::new(Token::LParen, Span::new(start, start)),
+        ];
         toks.extend(self.tokens[first..=last].iter().cloned());
+        toks.push(TokenWithSpan::new(Token::RParen, Span::new(end, end)));
         let staged = stage_statement(self.src, &toks, 0, toks.len())?;
         let mut parsed = None;
         if let Parsed::Ast(stmt) = staged.parsed {
@@ -402,8 +409,8 @@ impl CopyParser<'_> {
                 if let sqlparser::ast::SetExpr::Select(s) = *q.body {
                     let mut items = s.projection;
                     if items.len() == 1 && s.from.is_empty() {
-                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(e)) = items.pop() {
-                            parsed = Some(e);
+                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(Expr::Nested(e))) = items.pop() {
+                            parsed = Some(*e);
                         }
                     }
                 }
@@ -450,6 +457,8 @@ mod tests {
     #[test]
     fn where_and_nested_statements() {
         assert!(copy("COPY t FROM STDIN WHERE a > 1 AND b LIKE 'x%'").where_.is_some());
+        assert!(copy("COPY U&\"d\\0061t\" TO STDOUT").where_.is_none());
+        assert!(fail("COPY t FROM STDIN WHERE true WHERE false").0.contains("syntax error"));
         let c = copy("COPY (INSERT INTO t VALUES (1) RETURNING a) TO STDOUT (FORMAT csv)");
         assert!(matches!(c.source, CopySourceAst::Query { .. }));
         assert_eq!(fail("COPY t TO STDOUT WHERE a > 1"), ("WHERE clause not allowed with COPY TO".into(), Some(18)));

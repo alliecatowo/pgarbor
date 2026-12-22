@@ -387,7 +387,8 @@ impl Reader {
                     let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
                     let text = self.buf[self.pos..self.pos + used - ending].to_vec();
                     // Line breaks inside quoted CSV fields count as lines.
-                    self.line += text.iter().filter(|b| **b == b'\n').count() as u64;
+                    let newline = if self.eol == Some(Eol::Cr) { b'\r' } else { b'\n' };
+                    self.line += text.iter().filter(|b| **b == newline).count() as u64;
                     self.record = Some(text);
                 }
                 self.pos += used;
