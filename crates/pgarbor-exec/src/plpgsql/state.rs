@@ -79,6 +79,8 @@ pub struct Interp {
     pub sig: String,
     pub fname: String,
     pub fn_oid: Oid,
+    /// The trigger this call runs for, else 0.
+    pub trigger_oid: Oid,
     pub options: PlOptions,
     pub vars: Rc<RefCell<Vec<Var>>>,
     pub scopes: Rc<RefCell<Vec<Scope>>>,
@@ -135,6 +137,7 @@ impl Interp {
             sig,
             fname,
             fn_oid,
+            trigger_oid: 0,
             options,
             vars: Rc::new(RefCell::new(Vec::new())),
             scopes: Rc::new(RefCell::new(Vec::new())),

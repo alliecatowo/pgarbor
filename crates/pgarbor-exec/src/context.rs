@@ -137,12 +137,16 @@ impl GucAccess for NoGuc {
 /// `SearchPathMatchesCurrentEnvironment`): the schemas searched for relations and the creation schema.
 pub type PlSearchPath = (Vec<Oid>, Option<Oid>);
 
-/// One static statement or expression of a PL/pgSQL function.
+/// One static statement or expression of a PL/pgSQL function, as one specialization of it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlStatementKey {
     pub function: Oid,
     /// Hash of the body: a replaced body is analysed anew.
     pub body: u64,
+    /// Resolved input types: a polymorphic function is analysed for each.
+    pub arg_types: Vec<TypeId>,
+    /// The trigger calling a trigger function, else 0: it is analysed for each.
+    pub trigger: Oid,
     pub site: usize,
     pub text: String,
 }

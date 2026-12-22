@@ -914,3 +914,35 @@ fn plpgsql_analysis_follows_the_resolved_search_path() {
     execute(&mut s,"SET search_path = pg_catalog, b, public");
     assert_eq!(rows(&mut s,"SELECT x.f()"),unknown);
 }
+
+/// PostgreSQL's function cache holds one compiled function per set of input types and per trigger,
+/// so each takes `transform_null_equals` from its own first analysis.
+#[test]
+fn plpgsql_analysis_is_per_input_types_and_trigger() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "CREATE FUNCTION f(x anyelement) RETURNS boolean LANGUAGE plpgsql AS 'BEGIN RETURN x = NULL; END'",
+        "CREATE TABLE t(a int)",
+        "CREATE TABLE seen(name text, is_null boolean)",
+        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO seen VALUES (tg_name, (new.a = NULL) IS NULL); RETURN new; END'",
+        "CREATE TRIGGER tr1 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tg()",
+        "SET transform_null_equals = off",
+    ] {
+        execute(&mut s,sql);
+    }
+    let unknown=vec![vec![Datum::Null]];
+    let no=vec![vec![Datum::Bool(false)]];
+    assert_eq!(rows(&mut s,"SELECT f(1)"),unknown);
+    execute(&mut s,"INSERT INTO t VALUES (1)");
+    execute(&mut s,"CREATE TRIGGER tr2 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tg()");
+    execute(&mut s,"SET transform_null_equals = on");
+    assert_eq!(rows(&mut s,"SELECT f('a'::text)"),no,"text is analysed now");
+    assert_eq!(rows(&mut s,"SELECT f(1)"),unknown,"integer keeps its plan");
+    execute(&mut s,"INSERT INTO t VALUES (1)");
+    let text=|v: &str| Datum::Text(v.to_string());
+    assert_eq!(rows(&mut s,"SELECT name, is_null FROM seen ORDER BY name, is_null"),vec![
+        vec![text("tr1"),Datum::Bool(true)],
+        vec![text("tr1"),Datum::Bool(true)],
+        vec![text("tr2"),Datum::Bool(false)],
+    ]);
+}

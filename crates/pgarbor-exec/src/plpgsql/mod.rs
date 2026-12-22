@@ -348,6 +348,7 @@ pub(crate) fn call_trigger(
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.ret_type = TypeId::of(oids::TRIGGER);
+    interp.trigger_oid = trigger.oid;
     interp.push_scope(Some(f.name.clone()));
     for (name, image) in [("old", old), ("new", new)] {
         let value = match image {

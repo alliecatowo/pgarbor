@@ -177,7 +177,8 @@ impl Interp {
 
     /// Bind a static statement of the body. PG analyses it once per session and keeps the plan, so
     /// `transform_null_equals` stays as it was then, until the resolved search path changes or the
-    /// plans are discarded. `site` tells equal texts at different places of the body apart.
+    /// plans are discarded. As in PostgreSQL's function cache, each set of input types and each
+    /// trigger has its own plans. `site` tells equal texts at different places of the body apart.
     fn bind_cached(
         &self,
         cx: &ExecContext,
@@ -193,7 +194,14 @@ impl Interp {
         if self.fn_oid != Oid::default() && text.to_ascii_lowercase().contains("null") {
             let mut body = DefaultHasher::new();
             crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
-            let key = PlStatementKey { function: self.fn_oid, body: body.finish(), site, text: text.to_string() };
+            let key = PlStatementKey {
+                function: self.fn_oid,
+                body: body.finish(),
+                arg_types: ptypes.to_vec(),
+                trigger: self.trigger_oid,
+                site,
+                text: text.to_string(),
+            };
             let path = cx.se.env.path();
             let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
             match cx.se.services.plpgsql_analysis(&key, &search_path) {
