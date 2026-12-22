@@ -80,6 +80,7 @@ mod sql_file_durability;
 mod sql_domain_collation;
 mod sql_geometry_subscript_update;
 mod sql_grant_signatures;
+mod sql_implicit_block;
 mod sql_init_privs;
 mod sql_name_subscript;
 mod sql_matview_contract;
