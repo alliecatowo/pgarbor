@@ -312,7 +312,7 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
             let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
             for &attnum in &attnums {
                 let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None });
+                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, pos: None, indirect: None });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();
