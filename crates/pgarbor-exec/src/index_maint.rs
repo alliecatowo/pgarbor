@@ -285,7 +285,16 @@ pub fn update_entries(
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
-pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+///
+/// `lock_row = false` (DO NOTHING under READ COMMITTED) leaves the conflicting row of a unique index
+/// unlocked, as PG `ExecCheckIndexConstraints` does: its `ConflictRow::row` is then empty.
+pub fn find_conflict(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    lock_row: bool,
+) -> Result<Option<ConflictRow>> {
     for idx in td.indexes.iter().filter(|i| i.unique || !i.exclusion.is_empty()) {
         if let Some(list) = arbiters {
             if !list.contains(&idx.oid) {
@@ -328,6 +337,9 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             }
         };
         let rowid = index_key::rowid_of_entry_value(&value)?;
+        if !lock_row {
+            return Ok(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false }));
+        }
         match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
             RowLock::Current(img) => {
                 return Ok(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false }));
@@ -594,11 +606,11 @@ mod tests {
         run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
             let rowid = rowstore::insert_heap(ex, &td, &[Datum::Int4(9)])?;
             insert_entries(ex, &td, rowid, &[Datum::Int4(9)])?;
-            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None)?;
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None, true)?;
             let found = found.ok_or_else(|| PgError::internal("expected a conflicting row"))?;
             assert_eq!(found.rowid, rowid);
             assert_eq!(found.row, vec![Datum::Int4(9)]);
-            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None)?.is_none());
+            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None, true)?.is_none());
             Ok(())
         })
     }
