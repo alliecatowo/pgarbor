@@ -351,6 +351,14 @@ pub fn date2isoyearday(year: i32, mon: i32, mday: i32) -> Result<i32> {
     i32::try_from(doy).map_err(|_| out_of_range("date"))
 }
 
+/// (ISO year, ISO week, day of the ISO year) of calendar fields that need not form a date: `to_char`
+/// formats interval fields, where month and day can be zero or negative, by the same arithmetic.
+pub fn iso_fields(year: i32, mon: i32, mday: i32) -> (i64, i64, i64) {
+    let dayn = jd64(i64::from(year), i64::from(mon), i64::from(mday));
+    let (iso_year, week) = iso_year_and_week(i64::from(year), dayn);
+    (iso_year, week, dayn - iso_week1_monday(iso_year) + 1)
+}
+
 /// Julian day of Monday of ISO week `week` of ISO year `year` (PG `isoweek2j`).
 // CONTRACT
 pub fn isoweek2j(year: i32, week: i32) -> Result<i32> {

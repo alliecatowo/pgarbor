@@ -4714,7 +4714,11 @@ fn scan_target_list(
                 return;
             }
             if entry_start {
-                if let Some((first, last)) = indirection_extent(toks, i, insert_list) {
+                // A SET target that only selects fields parses as a qualified name; one with a
+                // subscript anywhere in its path (`c.tags[2]`, `l[1].z`) needs the rewrite.
+                let subscripted =
+                    |&(first, last): &(usize, usize)| toks[first..=last].iter().any(|t| t.token == Token::LBracket);
+                if let Some((first, last)) = indirection_extent(toks, i).filter(|e| insert_list || subscripted(e)) {
                     found.push((i, first, last, insert_list));
                     i = last + 1;
                     entry_start = false;
@@ -4733,9 +4737,9 @@ fn scan_target_list(
     }
 }
 
-/// Extent of the indirection that follows the column name at token `i`: `[..]` groups and, when `dots`
-/// is set, `.name` parts. Returns (first suffix token, last suffix token), or `None` when there is none.
-fn indirection_extent(toks: &[TokenWithSpan], i: usize, dots: bool) -> Option<(usize, usize)> {
+/// Extent of the indirection that follows the column name at token `i`: `[..]` groups and `.name`
+/// parts. Returns (first suffix token, last suffix token), or `None` when there is none.
+fn indirection_extent(toks: &[TokenWithSpan], i: usize) -> Option<(usize, usize)> {
     if !matches!(toks[i].token, Token::Word(_)) {
         return None;
     }
@@ -4747,7 +4751,7 @@ fn indirection_extent(toks: &[TokenWithSpan], i: usize, dots: bool) -> Option<(u
                 Some(close) => close,
                 None => break,
             },
-            Token::Period if dots => match next_significant(toks, k + 1) {
+            Token::Period => match next_significant(toks, k + 1) {
                 Some(w) if matches!(toks[w].token, Token::Word(_)) => w,
                 _ => break,
             },

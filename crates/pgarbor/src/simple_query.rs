@@ -48,11 +48,11 @@ struct StepFailure {
     notices: Vec<PgError>,
 }
 
-/// Wall-clock time in unix milliseconds for `pg_stat_activity` (0 if the clock is before 1970).
-fn now_unix_ms() -> u64 {
+/// Wall-clock time in unix microseconds for `pg_stat_activity` (0 if the clock is before 1970).
+fn now_unix_us() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -243,7 +243,7 @@ impl Session {
         // PostgreSQL: a transaction begun by a Query message starts when the message arrived, so
         // `now()` and `statement_timestamp()` agree there.
         if begins {
-            self.handle.shared().update_activity(|a| a.xact_start_ms = Some(started));
+            self.handle.shared().update_activity(|a| a.xact_start_us = Some(started));
         }
         // 4c: every statement of the string starts (or continues) the implicit block.
         if implicit {
@@ -310,13 +310,13 @@ impl Session {
 
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
     fn set_activity(&self, state: BackendState, query: Option<&str>) -> u64 {
-        let now = now_unix_ms();
+        let now = now_unix_us();
         self.handle.shared().update_activity(|a| {
             a.state = state;
-            a.state_change_ms = now;
+            a.state_change_ms = now / 1000;
             if let Some(text) = query {
                 a.query = text.to_string();
-                a.query_start_ms = Some(now);
+                a.query_start_us = Some(now);
             }
         });
         now
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn clock_is_after_2020() {
-        assert!(now_unix_ms() > 1_577_836_800_000);
+        assert!(now_unix_us() > 1_577_836_800_000_000);
     }
 
     #[test]

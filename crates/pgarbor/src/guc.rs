@@ -43,7 +43,7 @@
 //!   `ISO, MDY`; error `invalid value for parameter "DateStyle": "foo"` DETAIL `Unrecognized key
 //!   word: "foo".`; conflicting -> DETAIL `Conflicting "datestyle" specifications.`), `TimeZone`
 //!   (`pgarbor_types::datetime::tz::parse_timezone_setting`; failure: `invalid value for parameter
-//!   "TimeZone": "Nowhere/Bad"`; `LOCAL`/`DEFAULT` -> `UTC`), `IntervalStyle`, `client_encoding` (any
+//!   "TimeZone": "Nowhere/Bad"`), `IntervalStyle`, `client_encoding` (any
 //!   encoding that converts to the database's, stored under its canonical name), `standard_conforming_strings` (bool), `bytea_output`, `extra_float_digits` (range), `search_path`
 //!   (any string; stored as given), `transaction_isolation` / `default_transaction_isolation`
 //!   (`core::IsolationLevel::parse`), `statement_timeout` / `lock_timeout` /
@@ -918,12 +918,9 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
     Ok(value)
 }
 
-/// `TimeZone` hook: `LOCAL`/`DEFAULT` mean `UTC`; otherwise the types crate resolves the zone and
-/// its SHOW form is returned.
+/// `TimeZone` hook: the types crate resolves the zone and its SHOW form is returned. The keywords
+/// `LOCAL` and `DEFAULT` never get here; the same words as strings are zone names.
 fn timezone_value(text: &str) -> Result<String> {
-    if text.eq_ignore_ascii_case("LOCAL") || text.eq_ignore_ascii_case("DEFAULT") {
-        return Ok("UTC".to_string());
-    }
     let setting = parse_timezone_setting(text)?;
     Ok(setting_display(&setting))
 }

@@ -754,8 +754,9 @@ impl CatalogEnv {
                 let Some((name, ns, _)) = self.routine_identity(oid) else {
                     return Ok(None);
                 };
-                let vis = self.function_is_visible(oid)?;
-                Ok(Some(self.qualified_if_invisible(ns, &name, vis)?))
+                // As regprocout: the bare name only when it alone would be read back as this routine.
+                let only = matches!(self.function_candidates(None, &name)?.as_slice(), [c] if c.oid == oid);
+                Ok(Some(self.qualified_if_invisible(ns, &name, only)?))
             }
             RegKind::Procedure => {
                 let Some((name, ns, args)) = self.routine_identity(oid) else {

@@ -1026,7 +1026,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 let v = if id == Dch::DDD {
                     tm.yday
                 } else {
-                    calendar::date2isoyearday(tm.year, tm.mon, tm.mday)?
+                    calendar::iso_fields(tm.year, tm.mon, tm.mday).2 as i32
                 };
                 out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 3 }))?);
             }
@@ -1050,8 +1050,8 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 2 }))?);
             }
             Dch::IW => {
-                let v = calendar::date2isoweek(tm.year, tm.mon, tm.mday)?;
-                out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 2 }))?);
+                let v = calendar::iso_fields(tm.year, tm.mon, tm.mday).1;
+                out.push_str(&apply_th(sfx, zpad(v, if fm { 0 } else { 2 }))?);
             }
             Dch::Q => {
                 if tm.mon == 0 {
@@ -1086,10 +1086,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
             Dch::YYYY | Dch::IYYY | Dch::YYY | Dch::IYY | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
                 let iso = matches!(id, Dch::IYYY | Dch::IYY | Dch::IY | Dch::I);
                 let y = if iso {
-                    adjust_year(
-                        calendar::date2isoyear(tm.year, tm.mon, tm.mday)?,
-                        is_interval,
-                    )
+                    adjust_year(calendar::iso_fields(tm.year, tm.mon, tm.mday).0 as i32, is_interval)
                 } else {
                     adjust_year(tm.year, is_interval)
                 };
