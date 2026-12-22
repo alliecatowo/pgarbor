@@ -49,6 +49,8 @@ struct Family {
     array: Oid,
     range: Oid,
     multirange: Oid,
+    /// Some input was the declared pseudo-type itself (PG `allow_poly`).
+    pseudo_input: bool,
 }
 
 fn declared_name(d: Oid) -> &'static str {
@@ -169,6 +171,9 @@ fn resolve(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) ->
         // A polymorphic actual type equal to its declared type (aggregate transition-function lookup,
         // PG allow_poly) constrains nothing: it passes through as the same pseudo-type.
         if a == d && is_polymorphic(a) {
+            if !family2 {
+                r.simple.pseudo_input = true;
+            }
             continue;
         }
         let base = base_type(env, a);
@@ -214,6 +219,14 @@ fn resolve_simple(env: &dyn TypeEnv, f: &mut Family, declared: &[Oid], strict: b
     // An unknown argument cannot prove that it is an enum, so such an overload is not a candidate and
     // function resolution reports 42883.
     let anyenum = declared.contains(&oids::ANYENUM);
+    if f.elem == 0 && f.pseudo_input {
+        // Nothing concrete to deduce from: the family stays polymorphic.
+        f.elem = oids::ANYELEMENT;
+        f.array = oids::ANYARRAY;
+        f.range = oids::ANYRANGE;
+        f.multirange = oids::ANYMULTIRANGE;
+        return Ok(());
+    }
     if f.elem == 0 {
         // Only way to get here: every family 1 input is unknown.
         if strict || anyenum {

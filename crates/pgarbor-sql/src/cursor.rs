@@ -202,7 +202,10 @@ impl Header<'_> {
         while i < self.end {
             if bare_word(&self.tokens[i].token).as_deref() == Some("INTO") {
                 let mut j = i + 1;
-                while j < self.end && matches!(bare_word(&self.tokens[j].token).as_deref(), Some("TEMP" | "TEMPORARY" | "UNLOGGED" | "TABLE")) {
+                while j < self.end
+                    && (matches!(self.tokens[j].token, Token::Whitespace(_))
+                        || matches!(bare_word(&self.tokens[j].token).as_deref(), Some("TEMP" | "TEMPORARY" | "UNLOGGED" | "TABLE")))
+                {
                     j += 1;
                 }
                 return self.tokens.get(j).and_then(|t| self.src.char_pos(t.span.start));

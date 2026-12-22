@@ -305,7 +305,15 @@ impl<'a> CatalogTxn<'a> {
                     "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
                 ));
             }
-            other => return Err(PgError::internal(format!("cache lookup failed for language {other}"))),
+            // A language made with CREATE LANGUAGE: untrusted ones need superuser.
+            other => {
+                let Some(lang) = self.snapshot()?.language(other) else {
+                    return Err(PgError::internal(format!("cache lookup failed for language {other}")));
+                };
+                if !lang.trusted && !self.is_superuser(cur_user)? {
+                    return Err(errors::permission_denied_for("language", &lang.name));
+                }
+            }
         }
         self.store_function(f, or_replace)
     }

@@ -165,9 +165,10 @@ fn resolve_language(env: &CatalogEnv, name: &str) -> Result<Language> {
     }
 }
 
-/// The language runs through PL/pgSQL's handler (its checks and its statements apply).
-fn is_plpgsql(lang: &Language) -> bool {
-    lang.engine() == LanguageEngine::PlPgSql
+/// PL/pgSQL's creation-time checks apply: the language runs through its handler and has a validator
+/// (`ProcedureCreate` checks nothing for a `NO VALIDATOR` language).
+fn validates_plpgsql(lang: &Language) -> bool {
+    lang.engine() == LanguageEngine::PlPgSql && lang.validator != 0
 }
 
 fn map_mode(m: Option<&SqlArgMode>) -> ArgMode {
@@ -1143,7 +1144,7 @@ fn check_plpgsql_body(
     lang: &Language,
     params: &[ParamSpec<'_>],
 ) -> Result<()> {
-    if !is_plpgsql(lang) {
+    if !validates_plpgsql(lang) {
         return Ok(());
     }
     let Some(open) = plpgsql_unterminated_comment(text) else {
@@ -1188,7 +1189,7 @@ fn check_plpgsql_compile(
     lang: &Language,
     params: &[ParamSpec<'_>],
 ) -> Result<()> {
-    if !is_plpgsql(lang) {
+    if !validates_plpgsql(lang) {
         return Ok(());
     }
     // pl_gram.y `pl_block`: a `;` right after the opening BEGIN is a syntax error. No earlier token can fail, so
@@ -1846,12 +1847,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         }
         check_sql_arg_types(b, &specs)?;
     }
-    if is_plpgsql(&lang) && ret == oids::TRIGGER && !in_types.is_empty() {
+    if validates_plpgsql(&lang) && ret == oids::TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
-    if is_plpgsql(&lang) && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
+    if validates_plpgsql(&lang) && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
