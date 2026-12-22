@@ -374,7 +374,8 @@ pub struct IndexRef {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexKeyRef {
-    /// Table attnum for column keys; `None` for expression keys (not usable by `IndexBounds` in v1).
+    /// Table attnum for column keys; `None` for expression keys. `IndexBounds` values for an
+    /// expression key are compared with the stored expression value of type `ty`.
     pub column: Option<i16>,
     pub ty: TypeId,
     pub descending: bool,
