@@ -474,7 +474,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
-                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as, locked: entry.access.update });
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
             ScanSource::Subquery(build_query(st, query)?)
         }

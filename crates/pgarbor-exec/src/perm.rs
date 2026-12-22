@@ -142,11 +142,6 @@ pub(crate) fn require_select(se: &SessionEnv, rel: Oid, columns: &[i16], check_a
     require_columns(se, rel, acl_mode::SELECT, columns, check_as)
 }
 
-/// `UPDATE` on a table whose rows a query locks, or on any one of its columns.
-pub(crate) fn require_row_locks(se: &SessionEnv, rel: Oid, check_as: Option<Oid>) -> Result<()> {
-    require_columns(se, rel, acl_mode::UPDATE, &[], check_as)
-}
-
 /// A privilege a statement recorded while it was bound.
 pub(crate) fn require(se: &SessionEnv, need: &RulePrivilege) -> Result<()> {
     require_columns(se, need.table, need.mode, &need.columns, need.check_as)

@@ -1088,8 +1088,9 @@ mod tests {
         ] {
             let out = bind_sql(&env, sql).expect(sql);
             let q = query_of(&out).expect("query");
-            assert!(matches!(q.ctes[0].body, CteBody::Modify(_)));
-            assert!(!q.ctes[0].recursive);
+            // The items come back as PostgreSQL sorts them, each after those it reads.
+            let modify = q.ctes.iter().find(|c| matches!(c.body, CteBody::Modify(_))).expect("the writing item");
+            assert!(!modify.recursive);
         }
 
         let sql = "WITH RECURSIVE d(n) AS (INSERT INTO t SELECT n FROM d RETURNING x) SELECT 1";

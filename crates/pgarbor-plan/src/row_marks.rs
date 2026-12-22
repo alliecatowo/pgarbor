@@ -3,11 +3,12 @@
 //! `FOR UPDATE` also locks the rows that the sub-selects and views in FROM read. [`spread`] gives every table of the
 //! query its lock. A sub-select that only joins and filters becomes part of the query around it (PG
 //! `pull_up_simple_subquery`), so that just the rows of the joined result are locked; any other one locks its own rows.
+use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_select};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, LockStrength,
-    LockWait, LockingClause, QueryBody, RangeKind, RowExpr,
+    LockWait, LockingClause, QueryBody, RangeKind, RowExpr, RulePrivilege,
 };
 use pgarbor_sql::locking::clause_name;
 
@@ -40,7 +41,11 @@ pub(crate) fn spread(st: &mut PlannerState, q: &BoundQuery) -> Result<BoundQuery
         if !nullable && !is_barrier(st, entry.access.view) && is_simple(query)? {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
-                st.view_access.push(ViewAccess { view, select_cols, check_as, locked: true });
+                // PG checks the view before what it reads: these come before the needs of its tables.
+                for (mode, columns) in [(acl_mode::SELECT, select_cols.clone()), (acl_mode::UPDATE, Vec::new())] {
+                    st.unscanned.push(RulePrivilege { table: view, mode, columns, check_as });
+                }
+                st.view_access.push(ViewAccess { view, select_cols, check_as });
             }
             for inner in pull_up(sel, rt)? {
                 mark(&mut marks, sel, inner, &clause)?;

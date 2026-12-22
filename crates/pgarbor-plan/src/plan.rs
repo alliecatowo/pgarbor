@@ -145,8 +145,6 @@ pub struct ViewAccess {
     /// Referenced attnums (empty: any one column will do).
     pub select_cols: Vec<i16>,
     pub check_as: Option<Oid>,
-    /// `FOR UPDATE` or `FOR SHARE` covers the view, which takes `UPDATE` on it.
-    pub locked: bool,
 }
 
 /// A complete plan.
