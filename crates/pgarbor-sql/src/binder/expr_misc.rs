@@ -631,6 +631,22 @@ fn empty_array_error(pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
 }
 
+/// Whether a parenthesis that follows `previous` only groups an expression, rather than belonging to a
+/// function call, `ANY`, `IN`, `ROW` or the like.
+fn groups(previous: Option<&Token>) -> bool {
+    const BEFORE_EXPRESSION: [&str; 17] = [
+        "select", "distinct", "where", "and", "or", "not", "when", "then", "else", "case", "having", "on", "by",
+        "returning", "between", "like", "from",
+    ];
+    match previous {
+        Some(Token::Word(w)) => {
+            w.quote_style.is_none() && BEFORE_EXPRESSION.iter().any(|k| w.value.eq_ignore_ascii_case(k))
+        }
+        Some(Token::RParen | Token::RBracket) => false,
+        _ => true,
+    }
+}
+
 /// Position of the first `ARRAY[]` of the statement that no cast names a type for, which is the one PG
 /// reports. sqlparser gives an empty constructor no span, so it is found in the source text.
 fn uncast_empty_array_pos(src: &SourceMap) -> Option<u32> {
@@ -645,17 +661,19 @@ fn uncast_empty_array_pos(src: &SourceMap) -> Option<u32> {
             if !is(k, "array") || !matches!(at(k + 1), Some(Token::LBracket)) || !matches!(at(k + 2), Some(Token::RBracket)) {
                 return false;
             }
-            // `ARRAY[]::t`, `(ARRAY[])::t` and `CAST(ARRAY[] AS t)` are typed.
-            let mut after = k + 3;
-            while matches!(at(after), Some(Token::RParen)) {
-                after += 1;
+            // `ARRAY[]::t`, `(ARRAY[])::t` and `CAST(ARRAY[] AS t)` are typed. Only parentheses that wrap
+            // the constructor alone are looked through: in `f(ARRAY[])::t` the cast types the call.
+            let (mut open, mut close) = (k, k + 3);
+            while open > 0
+                && matches!(at(open - 1), Some(Token::LParen))
+                && matches!(at(close), Some(Token::RParen))
+                && groups(at(open.wrapping_sub(2)))
+            {
+                open -= 1;
+                close += 1;
             }
-            let mut before = k;
-            while before > 0 && matches!(at(before - 1), Some(Token::LParen)) {
-                before -= 1;
-            }
-            let in_cast = before < k && before > 0 && is(before - 1, "cast") && is(k + 3, "as");
-            !matches!(at(after), Some(Token::DoubleColon)) && !in_cast
+            let in_cast = open > 1 && matches!(at(open - 1), Some(Token::LParen)) && is(open - 2, "cast") && is(close, "as");
+            !matches!(at(close), Some(Token::DoubleColon)) && !in_cast
         })
         .and_then(|k| src.char_pos(sig[k].span.start))
 }
