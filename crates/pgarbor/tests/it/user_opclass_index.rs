@@ -198,6 +198,34 @@ fn on_conflict_waits_for_the_row_without_the_index_lock() {
     assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", nothing), "1:3 9:100");
 }
 
+/// An insert that waits for the writer removing a key of one unique index must not keep other writers
+/// out of the compared indexes it found free before. Results from PostgreSQL 18.6.
+#[test]
+fn a_blocked_insert_waits_without_the_locks_of_earlier_indexes() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DROP TABLE t; CREATE TABLE t (a int, b int, c int, CONSTRAINT t_c EXCLUDE USING btree (c WITH =));
+        CREATE UNIQUE INDEX t_a ON t (a abs_ops); CREATE UNIQUE INDEX t_b ON t (b abs_ops);
+        INSERT INTO t VALUES (1, 1, 1); SET lock_timeout = '10s'");
+    run(&mut a, "BEGIN; DELETE FROM t WHERE abs(b) = 1");
+    let insert = "INSERT INTO t VALUES (5, -1, 5) ON CONFLICT ON CONSTRAINT t_c DO NOTHING";
+    // A session stays on its thread, so the insert that waits has one of its own.
+    thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            let mut b = session(&db);
+            run(&mut b, "SET lock_timeout = '10s'");
+            run(&mut b, insert);
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the insert must wait for the delete");
+        run(&mut a, "INSERT INTO t VALUES (7, 9, 9)");
+        run(&mut a, "COMMIT");
+        waiting.join().expect("the waiting insert");
+    });
+    assert_eq!(column(&mut a, "SELECT a::text FROM t ORDER BY a"), "5 7");
+}
+
 /// citext has a key encoding of its own, which a class with another equality must not use.
 #[test]
 fn a_hash_class_on_an_extension_type_hashes_with_its_function() {

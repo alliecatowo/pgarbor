@@ -332,7 +332,7 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
         let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
-            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
+            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters, &mut probed)? {
                 Some(blocker) => Some(blocker),
                 None => return Ok(None),
             },
@@ -391,12 +391,15 @@ enum Blocker<'a> {
 
 /// Go through the indexes that do not arbitrate, in the order the insert will: take their unique
 /// keys, so that the insert does not wait for one, and find the first thing it would wait for. A
-/// conflict is the insert's error.
+/// conflict is the insert's error. `probed` collects the compared index locks this pass took: each
+/// covers its whole index, so the wait gives them up. The single keys stay locked, as PostgreSQL has
+/// inserted their entries by the time it waits.
 fn blocked_insert<'a>(
     ex: &mut Executor,
     td: &'a TableDesc,
     row: &[Datum],
     arbiters: Option<&[Oid]>,
+    probed: &mut Vec<Vec<u8>>,
 ) -> Result<Option<Blocker<'a>>> {
     for idx in td.indexes.iter().filter(|i| !i.deferrable && !is_arbiter(i, arbiters)) {
         if !idx.exclusion.is_empty() {
@@ -414,18 +417,16 @@ fn blocked_insert<'a>(
             if let Some(lock) = compared::lock_busy(ex, idx, row)? {
                 return Ok(Some(Blocker::UniqueKey(idx, lock, Vec::new())));
             }
+            if !held {
+                probed.push(compared::lock_key(idx));
+            }
             match compared::look(ex, idx, None, row)? {
                 compared::Look::Clear => {}
                 compared::Look::Conflict(_, values) => {
                     crate::exclusion::release_all(ex, td)?;
                     return Err(taken_key(ex, td, idx, &values)?);
                 }
-                compared::Look::Wait(writer) => {
-                    if !held {
-                        ex.txn().release_key(&index_key::index_prefix(idx.oid))?;
-                    }
-                    return Ok(Some(Blocker::Writer(writer)));
-                }
+                compared::Look::Wait(writer) => return Ok(Some(Blocker::Writer(writer))),
             }
         } else if idx.unique {
             let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
