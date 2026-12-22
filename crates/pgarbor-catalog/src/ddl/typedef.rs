@@ -56,7 +56,7 @@
 //! no defaults/constraints.
 //! `ALTER TYPE c ADD/DROP/RENAME ATTRIBUTE` and `ALTER ATTRIBUTE ... TYPE` are
 //! `alter_table::{add_column, drop_column, rename_column, alter_column_type}` on the composite's
-//! relation OID. For ADD/DROP/ALTER TYPE they additionally queue `FollowUp::RequireEmptyTable` for every
+//! relation OID. For DROP/ALTER TYPE they additionally queue `FollowUp::RequireEmptyTable` for every
 //! table column declared with the composite type (oracle PG 18.6: `create type c as (a int, b text);
 //! create table u(c c); alter type c add attribute z int; alter type c drop attribute a; alter type c
 //! rename attribute b to bb` ALL succeed while `u` is empty; PG refuses with 0A000 `cannot alter type
@@ -949,6 +949,7 @@ impl<'a> CatalogTxn<'a> {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(rel))?;

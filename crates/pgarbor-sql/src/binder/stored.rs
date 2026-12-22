@@ -306,8 +306,8 @@ pub fn bind_ddl_expr(
     bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, strip_pos)
 }
 
-/// [`bind_ddl_expr`] for CREATE TABLE column clauses: `DefineRelation` passes the query string to
-/// `AddRelationNewConstraints`, so DEFAULT errors keep their cursor position.
+/// [`bind_ddl_expr`] for CREATE TABLE column clauses and CREATE DOMAIN DEFAULT: both are cooked with
+/// the query string (`AddRelationNewConstraints`, `cookDefault`), so DEFAULT errors keep their cursor position.
 pub fn bind_ddl_expr_with_source(
     b: &mut Binder,
     e: &sqlparser::ast::Expr,

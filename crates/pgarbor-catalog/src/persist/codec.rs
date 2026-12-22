@@ -52,6 +52,7 @@ pub fn encode_object(obj: &CatalogObject) -> Result<Vec<u8>> {
         CatalogObject::Database(o) => encode(o),
         CatalogObject::Trigger(v) => encode(v),
         CatalogObject::Ext(o) => encode(o),
+        CatalogObject::Stats(o) => encode(&**o),
     }
 }
 
@@ -70,6 +71,7 @@ pub fn decode_object(kind: ObjKind, key: &[u8], bytes: &[u8]) -> Result<CatalogO
         ObjKind::Database => CatalogObject::Database(decode(key, bytes)?),
         ObjKind::Trigger => CatalogObject::Trigger(decode(key, bytes)?),
         ObjKind::Ext => CatalogObject::Ext(decode(key, bytes)?),
+        ObjKind::Stats => CatalogObject::Stats(std::sync::Arc::new(decode(key, bytes)?)),
         ObjKind::Description => return Err(PgError::internal("description rows are not objects")),
     })
 }

@@ -75,7 +75,7 @@
 use super::spec::*;
 use crate::errors;
 use crate::model::*;
-use crate::naming;
+use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{TypeEnv, TypeId};
@@ -210,6 +210,9 @@ impl<'a> CatalogTxn<'a> {
                         *expr = super::inherit::remap_expr(expr, SELF_REL, SELF_REL, &pmap);
                     }
                 }
+                for e in s.extra.like_objects.iter_mut().flat_map(LikeObject::exprs_mut) {
+                    *e = super::inherit::remap_expr(e, SELF_REL, SELF_REL, &pmap);
+                }
                 merged_spec = s;
                 &merged_spec
             }
@@ -338,6 +341,7 @@ impl<'a> CatalogTxn<'a> {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: spec.extra.of_type,
             inherits: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::relation(table_oid));
@@ -422,12 +426,13 @@ impl<'a> CatalogTxn<'a> {
                 specs.push(c.clone());
             }
         }
-        for c in &spec.constraints {
-            if matches!(c.kind, ConstraintSpecKind::ForeignKey { .. } | ConstraintSpecKind::Exclusion) {
-                specs.push(c.clone());
-            }
-        }
-        let constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
+        specs.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::Exclusion)).cloned());
+        let foreign_keys: Vec<ConstraintSpec> =
+            spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::ForeignKey { .. })).cloned().collect();
+        // The objects of LIKE clauses come between the table's own indexes and its foreign keys.
+        let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
+        constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
+        constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
 
         // Re-assert Column::not_null for the folded NOT NULL columns.
         let need_fix = match self.data().relations.get(&table_oid) {
@@ -454,7 +459,7 @@ impl<'a> CatalogTxn<'a> {
             self.clone_row_triggers_to_partition(p.parent, table_oid)?;
         }
 
-        self.finish_like(table_oid, &spec.extra.like)?;
+        self.apply_like_comments(table_oid, &spec.extra.comments)?;
 
         // 7. result
         let indexes: Vec<Oid> =
@@ -462,53 +467,77 @@ impl<'a> CatalogTxn<'a> {
         Ok(Some(CreatedTable { table: table_oid, sequences, indexes, constraints }))
     }
 
-    /// The indexes and comments `LIKE` copies, which need the new table.
-    fn finish_like(&mut self, table: Oid, like: &LikeExtras) -> Result<()> {
-        for &source in &like.sources {
-            let snap = self.snapshot()?;
-            if let Some(rel) = snap.relation(source).filter(|r| r.kind == RelKind::CompositeType) {
-                self.require_type_usage(rel.rowtype)?;
+    /// The constraints and indexes copied by LIKE clauses, with their comments (PG `expandTableLikeClause`).
+    /// Returns the created constraint OIDs.
+    fn create_like_objects(&mut self, table: Oid, objects: &[LikeObject]) -> Result<Vec<Oid>> {
+        let mut constraints = Vec::new();
+        for o in objects {
+            let mut o = o.clone();
+            for e in o.exprs_mut() {
+                *e = CatalogTxn::bind_self_deps(e, table);
             }
-        }
-        for index in &like.indexes {
-            let mut spec = index.spec.clone();
-            spec.table = table;
-            let exprs = spec.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(spec.predicate.as_mut());
-            for expr in exprs {
-                *expr = super::inherit::remap_expr(expr, SELF_REL, table, &Some);
-            }
-            let created = self.create_index(&spec)?;
-            if let (Some(oid), Some(text)) = (created, &index.comment) {
-                self.comment_on(&ObjectAddress::relation(oid), Some(text))?;
-            }
-        }
-        for (target, text) in &like.comments {
-            let snap = self.snapshot()?;
-            let address = match target {
-                LikeCommentTarget::Column(name) => snap
-                    .relation(table)
-                    .and_then(|r| r.column_by_name(name))
-                    .map(|c| ObjectAddress::column(table, c.attnum)),
-                LikeCommentTarget::Constraint(name) => {
-                    snap.constraints_of(table).iter().find(|c| &c.name == name).map(|c| ObjectAddress::constraint(c.oid))
+            let commented = match &mut o.source {
+                LikeObjectSource::Constraint(c) => {
+                    let rel = self.data().relations.get(&table).map(|r| r.name.clone()).unwrap_or_default();
+                    if let Some(name) = &c.name {
+                        if self.data().constraints.values().any(|x| x.table == table && &x.name == name) {
+                            return Err(errors::constraint_already_exists(name, &rel));
+                        }
+                    }
+                    let created = self.add_constraints_to_new_table(table, std::slice::from_ref(c))?;
+                    constraints.extend(created.iter().copied());
+                    // A primary key also creates NOT NULL constraints, before itself.
+                    created.last().map(|oid| match self.data().constraints.get(oid) {
+                        Some(k) if k.index != 0 => ObjectAddress::relation(k.index),
+                        _ => ObjectAddress::constraint(*oid),
+                    })
                 }
-                LikeCommentTarget::KeyIndex { primary, columns } => {
-                    let kind = if *primary { ConstraintKind::PrimaryKey } else { ConstraintKind::Unique };
-                    let relation = snap.relation(table);
-                    snap.constraints_of(table)
+                LikeObjectSource::Index(ix) => {
+                    ix.table = table;
+                    let sources: Vec<IndexKeySource> = ix
+                        .keys
                         .iter()
-                        .find(|c| {
-                            c.kind == kind
-                                && c.columns.len() == columns.len()
-                                && c.columns.iter().zip(columns).all(|(attnum, name)| {
-                                    relation.and_then(|r| r.column(*attnum)).is_some_and(|col| &col.name == name)
-                                })
+                        .map(|k| match (&k.column, &k.expr_func_name) {
+                            (Some(c), _) => IndexKeySource::Column(c.clone()),
+                            (None, Some(f)) => IndexKeySource::FunctionCall(f.clone()),
+                            (None, None) => IndexKeySource::Expression,
                         })
-                        .map(|c| ObjectAddress::relation(c.index))
+                        .chain(ix.include.iter().map(|c| IndexKeySource::Column(c.clone())))
+                        .collect();
+                    let names = naming::choose_index_column_names(&sources)?;
+                    let snap = self.snapshot()?;
+                    let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+                    ix.name =
+                        Some(naming::choose_index_name(&snap, rel.namespace, &rel.name, &names, false, false, &[])?);
+                    Some(ObjectAddress::relation(self.create_index_internal(ix, None, false, true)?))
                 }
             };
-            let address = address.ok_or_else(|| PgError::internal("LIKE comment target is missing"))?;
-            self.comment_on(&address, Some(text))?;
+            if let (Some(addr), Some(text)) = (commented, &o.comment) {
+                self.comment_on(&addr, Some(text))?;
+            }
+        }
+        Ok(constraints)
+    }
+
+    fn apply_like_comments(&mut self, table: Oid, comments: &[LikeComment]) -> Result<()> {
+        for c in comments {
+            let snap = self.snapshot()?;
+            let (addr, text) = match c {
+                LikeComment::Column { name, text } => {
+                    let col = snap.relation(table).and_then(|r| r.column_by_name(name)).map(|c| c.attnum);
+                    let attnum = col.ok_or_else(|| errors::column_does_not_exist(name))?;
+                    (ObjectAddress::column(table, attnum), text)
+                }
+                LikeComment::Constraint { name, text } => {
+                    let con = snap.constraints_of(table).into_iter().find(|c| &c.name == name).map(|c| c.oid);
+                    let oid = con.ok_or_else(|| {
+                        let rel = snap.relation(table).map(|r| r.name.as_str()).unwrap_or_default();
+                        errors::constraint_does_not_exist(name, rel)
+                    })?;
+                    (ObjectAddress::constraint(oid), text)
+                }
+            };
+            self.comment_on(&addr, Some(text))?;
         }
         Ok(())
     }

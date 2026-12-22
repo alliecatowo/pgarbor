@@ -58,10 +58,10 @@ use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
-use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTable, ReindexKind};
+use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
 use crate::ir::{
-    BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, CoercionForm, ExplainFormat,
-    ExplainOptions, ExprKind, LockMode, MaintenanceKind,
+    BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, BoundVacuum, CoercionForm,
+    ExplainFormat, ExplainOptions, ExprKind, LockMode, MaintenanceKind, VacuumTarget,
 };
 use crate::names::QualName;
 
@@ -106,7 +106,7 @@ fn syntax_error_at(b: &Binder, pos: Option<u32>) -> PgError {
 fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if *cat != b.ctx.session.database => {
-            Err(diag::cross_database(&format!("{cat}.{}", qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{cat}.{}", qn.display()), qn.pos))
         }
         _ => Ok(()),
     }
@@ -693,12 +693,9 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
 
 /// VACUUM / ANALYZE and the extras REINDEX / CLUSTER / CHECKPOINT.
 pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<&ExtraStatement>) -> Result<BoundStatement> {
-    if let Some(s) = stmt {
-        return match s {
-            Statement::Vacuum(v) => bind_vacuum(b, v),
-            Statement::Analyze(a) => bind_analyze(b, a),
-            _ => Err(PgError::internal("bind_maintenance called with an unexpected statement")),
-        };
+    // `VACUUM` and `ANALYZE` are parsed as `ExtraStatement::Maintenance` (see [`bind_vacuum`]).
+    if stmt.is_some() {
+        return Err(PgError::internal("bind_maintenance called with an unexpected statement"));
     }
     match extra {
         Some(ExtraStatement::Reindex { kind, name, concurrently }) => {
@@ -710,84 +707,6 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
         }
         _ => Err(PgError::internal("bind_maintenance called with an unexpected statement")),
     }
-}
-
-/// `VACUUM [FULL] [table]`. Accepted with no physical effect; the table must exist.
-fn bind_vacuum(b: &mut Binder, v: &VacuumStatement) -> Result<BoundStatement> {
-    let non_pg = if v.sort_only {
-        Some("SORT")
-    } else if v.delete_only {
-        Some("DELETE")
-    } else if v.reindex {
-        Some("REINDEX")
-    } else if v.recluster {
-        Some("RECLUSTER")
-    } else if v.threshold.is_some() {
-        Some("TO")
-    } else if v.boost {
-        Some("BOOST")
-    } else {
-        None
-    };
-    if let Some(token) = non_pg {
-        return Err(diag::syntax_error_near(token, None));
-    }
-    let mut targets: Vec<Oid> = Vec::new();
-    if let Some(name) = &v.table_name {
-        // PG ExecVacuum reports a missing relation without a cursor position.
-        let (rel, _pos) = resolve_relation(b, name).map_err(|mut e| {
-            e.position = None;
-            e
-        })?;
-        if is_table_like(rel.kind) {
-            targets.push(rel.oid);
-        } else {
-            skip_warning(b, &rel.name, "vacuum");
-        }
-    }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets })
-}
-
-/// `ANALYZE [table [(column, ...)]]`.
-fn bind_analyze(b: &mut Binder, a: &Analyze) -> Result<BoundStatement> {
-    let hive_token = if a.partitions.is_some() {
-        Some("PARTITION")
-    } else if a.for_columns {
-        Some("FOR")
-    } else if a.cache_metadata {
-        Some("CACHE")
-    } else if a.noscan {
-        Some("NOSCAN")
-    } else if a.compute_statistics {
-        Some("COMPUTE")
-    } else if a.has_table_keyword {
-        Some("TABLE")
-    } else {
-        None
-    };
-    if let Some(token) = hive_token {
-        return Err(diag::syntax_error_near(token, None));
-    }
-    let mut targets: Vec<Oid> = Vec::new();
-    if let Some(name) = &a.table_name {
-        // PG ExecVacuum reports a missing relation or column without a cursor position.
-        let (rel, _pos) = resolve_relation(b, name).map_err(|mut e| {
-            e.position = None;
-            e
-        })?;
-        if is_table_like(rel.kind) {
-            for id in &a.columns {
-                let col = b.ident(id);
-                if !rel.columns.iter().any(|c| c.name == col) {
-                    return Err(diag::column_of_relation_missing(&col, &rel.name, None));
-                }
-            }
-            targets.push(rel.oid);
-        } else {
-            skip_warning(b, &rel.name, "analyze");
-        }
-    }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Analyze, targets })
 }
 
 /// Options of `ANALYZE (...)` and `VACUUM (...)` accepted by PG's `ExecVacuum` (names are upper-cased).
@@ -809,17 +728,16 @@ const VACUUM_OPTIONS: &[&str] = &[
     "BUFFER_USAGE_LIMIT",
 ];
 
-/// `VACUUM` / `ANALYZE` with an option list, legacy keywords or a table list (`ExtraStatement::Maintenance`).
-/// Checked the way PG's `ExecVacuum` checks them: option names (42601), `BUFFER_USAGE_LIMIT` (22023), boolean
-/// values (42601), then the column lists. Maintenance has no physical effect in PGArbor, so an option changes
-/// the result only where it would change what the statement does: `VERBOSE` writes one INFO line per table
-/// (the statistics lines PG adds after it are not produced), `VACUUM ANALYZE` runs as VACUUM, and
-/// `SKIP_LOCKED` is not implemented (0A000, EXE-39).
-pub fn bind_maintenance_options(
+/// `VACUUM` / `ANALYZE` (`ExtraStatement::Maintenance`), checked the way PG's `ExecVacuum` checks them:
+/// option names (42601), `BUFFER_USAGE_LIMIT` (22023), boolean values (42601), the combinations, then the
+/// relation names. Relation kinds, privileges and columns are checked per table when the executor reaches
+/// it, which also writes the `VERBOSE` line of each table (the buffer and WAL statistics PG adds after it
+/// are not produced).
+pub fn bind_vacuum(
     b: &mut Binder,
     vacuum: bool,
     options: &[MaintenanceOption],
-    tables: &[MaintenanceTable],
+    targets: &[MaintenanceTarget],
 ) -> Result<BoundStatement> {
     let word = if vacuum { "VACUUM" } else { "ANALYZE" };
     let allowed = if vacuum { VACUUM_OPTIONS } else { ANALYZE_OPTIONS };
@@ -889,7 +807,7 @@ pub fn bind_maintenance_options(
     // PG ExecVacuum, ONLY_DATABASE_STATS: no table work, so no table list and no option that changes the
     // table work (ANALYZE, FULL, FREEZE, SKIP_LOCKED, SKIP_DATABASE_STATS). VERBOSE and PROCESS_MAIN/TOAST pass.
     if only_database_stats {
-        if !tables.is_empty() {
+        if !targets.is_empty() {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "ONLY_DATABASE_STATS cannot be specified with a list of tables",
@@ -902,53 +820,36 @@ pub fn bind_maintenance_options(
             ));
         }
     }
-    if !analyze && tables.iter().any(|t| !t.columns.is_empty()) {
+    if !analyze && targets.iter().any(|t| !t.columns.is_empty()) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "ANALYZE option must be specified when a column list is provided",
         ));
     }
-    let mut targets: Vec<Oid> = Vec::new();
-    for t in tables {
-        // PG ExecVacuum reports a missing relation or column without a cursor position.
-        let (rel, _pos) = resolve_relation(b, &t.name).map_err(|mut e| {
-            e.position = None;
-            e
-        })?;
-        if is_table_like(rel.kind) {
-            for id in &t.columns {
-                let col = b.ident(id);
-                if !rel.columns.iter().any(|c| c.name == col) {
-                    return Err(diag::column_of_relation_missing(&col, &rel.name, None));
-                }
+    let mut bound = Vec::with_capacity(targets.len());
+    for t in targets {
+        let qn = b.qual(&t.table)?;
+        check_database(b, &qn)?;
+        let env: &CatalogEnv = b.env;
+        let class = env.lookup_class(qn.schema.as_deref(), &qn.name)?;
+        let oid = match class {
+            Some(ClassRef::Relation(o) | ClassRef::Index(o) | ClassRef::Sequence(o) | ClassRef::SystemIndex(o)) => o,
+            None => {
+                let shown = qn.schema.as_deref().map_or_else(|| qn.name.clone(), |s| format!("{s}.{}", qn.name));
+                return Err(PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{shown}\" does not exist")));
             }
-            if vacuum && t.only && rel.kind == RelKind::PartitionedTable {
-                // PG ExecVacuum: ONLY has nothing to process for a partitioned table.
-                let msg = format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name);
-                b.notice(PgError::new(SqlState::WARNING, msg).with_severity(Severity::Warning));
-            }
-            if verbose {
-                // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
-                let schema = b.env.snapshot().namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
-                let line = if vacuum {
-                    format!("vacuuming \"{}.{}.{}\"", b.ctx.session.database, schema, rel.name)
-                } else {
-                    format!("analyzing \"{schema}.{}\"", rel.name)
-                };
-                b.notice(PgError::notice(line).with_severity(Severity::Info));
-            }
-            targets.push(rel.oid);
-        } else {
-            skip_warning(b, &rel.name, if vacuum { "vacuum" } else { "analyze" });
-        }
+        };
+        bound.push(VacuumTarget { relation: oid, only: t.only, columns: t.columns.iter().map(|c| b.ident(c)).collect() });
     }
-    // Unimplemented locking options come after the table and column lookups, as PG's vacuum() does them after
-    // ExecVacuum has checked the option values; a missing relation is still reported as 42P01.
-    if skip_locked {
-        return Err(PgError::unimplemented("SQL-41", "SKIP_LOCKED"));
-    }
-    let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
-    Ok(BoundStatement::Maintenance { kind, targets })
+    Ok(BoundStatement::Vacuum(Box::new(BoundVacuum {
+        vacuum,
+        analyze,
+        full,
+        skip_locked,
+        only_database_stats,
+        verbose: verbose.then(|| b.ctx.session.database.clone()),
+        targets: bound,
+    })))
 }
 
 /// `PARALLEL n` (PG `ExecVacuum`): a value is required, read as an integer (`defGetInt32`) and must lie in
@@ -1311,18 +1212,6 @@ mod tests {
         let src = SourceMap::new("lock table nosuch in share mode nowait");
         let mut b = Binder::new(&ctx, &src);
         let err = bind_lock(&mut b, &parse_one("lock table nosuch in share mode nowait")).err().expect("missing table");
-        assert_eq!(err.sqlstate.0, *b"42P01");
-        Ok(())
-    }
-
-    #[test]
-    fn vacuum_missing_table_is_42p01() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
-        let ctx = context(&env);
-        let src = SourceMap::new("vacuum full nosuch");
-        let mut b = Binder::new(&ctx, &src);
-        let stmt = parse_one("vacuum full nosuch");
-        let err = bind_maintenance(&mut b, Some(&stmt), None).err().expect("missing table");
         assert_eq!(err.sqlstate.0, *b"42P01");
         Ok(())
     }

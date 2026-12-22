@@ -654,9 +654,15 @@ pub fn not_a_domain(name: &str) -> PgError {
     PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{name} is not a domain"))
 }
 
-/// 42809 `"t" is not an enum` (ALTER TYPE ADD VALUE on a non-enum).
+/// 42809 `"x" is not a domain` for DROP DOMAIN: PG quotes the name as written (`NameListToString`,
+/// schema-qualified when the statement qualified it).
+pub fn drop_not_a_domain(written_name: &str) -> PgError {
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{written_name}\" is not a domain"))
+}
+
+/// 42809 `t is not an enum` (ALTER TYPE ADD VALUE on a non-enum; oracle: NO quotes).
 pub fn not_an_enum(name: &str) -> PgError {
-    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{name}\" is not an enum"))
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{name} is not an enum"))
 }
 
 /// 42809 `constraint "c" of relation "t" is not a foreign key constraint`.
@@ -834,7 +840,7 @@ pub fn identity_bad_type() -> PgError {
 
 /// 42804 `column data type integer can only have storage PLAIN`.
 pub fn bad_storage_for_type(type_name: &str) -> PgError {
-    PgError::new(SqlState::DATATYPE_MISMATCH, format!("column data type {type_name} can only have storage PLAIN"))
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("column data type {type_name} can only have storage PLAIN"))
 }
 
 /// 22023 `unrecognized parameter "x"`.
@@ -854,6 +860,12 @@ pub fn cannot_alter_type_column_uses_it(type_name: &str, column: &str) -> PgErro
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter type \"{type_name}\" because column \"{column}\" uses it"))
 }
 
+/// 0A000 `cannot alter table "t" because column "u.c" uses its row type` (ALTER TABLE on `t` whose
+/// row type a non-empty table column uses; `column` is `table.column`).
+pub fn cannot_alter_table_column_uses_row_type(table_name: &str, column: &str) -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter table \"{table_name}\" because column \"{column}\" uses its row type"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +882,12 @@ mod tests {
         assert_eq!(w.message, "\"zz_i\" is not a table");
         assert_eq!(w.hint.as_deref(), Some("Use DROP INDEX to remove an index."));
         assert_eq!(kind_does_not_exist("index", None, "x").sqlstate.code(), "42704");
+    }
+
+    #[test]
+    fn not_an_enum_has_no_quotes() {
+        let e = not_an_enum("compfoo");
+        assert_eq!(e.message, "compfoo is not an enum");
+        assert_eq!(e.sqlstate.code(), "42809");
     }
 }

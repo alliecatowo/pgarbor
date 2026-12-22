@@ -67,6 +67,7 @@ pub mod rule;
 pub mod schema;
 pub mod sequence;
 pub mod spec;
+pub mod statistics;
 pub mod table;
 pub mod text_search;
 pub mod trigger;

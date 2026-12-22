@@ -95,8 +95,11 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
         param_values: None,
         options: plan_options(cx),
         table_rows: Default::default(),
+        notices: Default::default()
     };
-    Ok(Some(pgarbor_plan::plan(to_plan, &ctx)?))
+    let plan = pgarbor_plan::plan(to_plan, &ctx)?;
+    ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+    Ok(Some(plan))
 }
 
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
@@ -144,6 +147,22 @@ pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Da
         out.push(execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, values)?);
     }
     Ok(out)
+}
+
+/// Run the single query a function takes as text, returning column types and rows.
+pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec<Datum>>)> {
+    let stmts = parse(text)?;
+    let [raw] = stmts.as_slice() else {
+        return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
+    };
+    let bound = bind(cx, raw, &[], None)?;
+    if !matches!(bound.statement, BoundStatement::Query(_)) {
+        return Err(PgError::new(SqlState(*b"42P11"), "cannot open non-SELECT query as cursor"));
+    }
+    let types = merged_types(&[], &bound.param_types);
+    let plan = plan(cx, &bound.statement, &types)?;
+    let result = execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?;
+    Ok((result.columns.iter().map(|c| c.type_id.oid).collect(), result.rows))
 }
 
 /// Declared types extended by the binder's final parameter types.
@@ -264,7 +283,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::Transaction(_) => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")),
         // PreventInTransactionBlock(isTopLevel = false): 25001 `X cannot be executed from a function`.
-        S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Vacuum, .. } => {
+        S::Vacuum(v) if v.vacuum => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "VACUUM cannot be executed from a function"))
         }
         S::CreateIndex(spec) if spec.concurrently => {

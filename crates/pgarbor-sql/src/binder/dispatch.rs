@@ -90,6 +90,8 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
     b.overriding = stmt.overriding;
+    b.table_layout = stmt.table_layout.clone();
+    b.schema_elements = stmt.schema_elements.clone();
     b.storing_definition = super::plhook::is_storing(&stmt.source);
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
     if let Parsed::Ast(ast) = &stmt.parsed {
@@ -244,6 +246,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterIndex { if_exists, name, actions } => {
             ddl_alter::bind_alter_index_options(b, *if_exists, name, actions)
         }
+        ExtraStatement::AlterIndexColumnOptions { if_exists, name, set } => {
+            ddl_alter::bind_alter_index_column_options(b, *if_exists, name, *set)
+        }
         ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
@@ -283,11 +288,12 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_alter_other::bind_alter_type_rename_attribute(b, name, old, new, *cascade)
         }
         ExtraStatement::DropOwned { .. } | ExtraStatement::ReassignOwned { .. } => ddl_drop::bind_owned(b, stmt),
-        ExtraStatement::Maintenance { vacuum, options, tables } => {
-            utility::bind_maintenance_options(b, *vacuum, options, tables)
-        }
+        ExtraStatement::Maintenance { vacuum, options, targets } => utility::bind_vacuum(b, *vacuum, options, targets),
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
+        }
+        ExtraStatement::CommentConstraint { name, table, domain, comment } => {
+            ddl_drop::bind_comment_constraint(b, name, table, *domain, comment.as_deref())
         }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
@@ -364,6 +370,8 @@ mod tests {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
             text: sql.to_string(),
             byte_start: 0,
             byte_end: sql.len(),

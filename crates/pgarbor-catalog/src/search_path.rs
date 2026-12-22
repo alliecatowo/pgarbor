@@ -144,8 +144,8 @@ fn split_identifiers(value: &str) -> Option<Vec<SearchPathItem>> {
 }
 
 /// Parse a double-quoted identifier whose opening quote is at byte `start`. Returns the name (case
-/// kept, `""` collapsed to `"`) and the byte index just past the closing quote. An empty name is
-/// invalid, and so is an unterminated quote.
+/// kept, `""` collapsed to `"`) and the byte index just past the closing quote. The name may be empty (it
+/// names no schema: `SET search_path TO ''`); an unterminated quote is invalid.
 fn quoted_identifier(value: &str, start: usize) -> Option<(String, usize)> {
     let bytes = value.as_bytes();
     let n = bytes.len();
@@ -170,9 +170,6 @@ fn quoted_identifier(value: &str, start: usize) -> Option<(String, usize)> {
         } else {
             j += 1;
         }
-    }
-    if name.is_empty() {
-        return None;
     }
     Some((name, j + 1))
 }
@@ -313,6 +310,12 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_empty_name_is_one_item() {
+        assert_eq!(items("\"\""), vec![name("")]);
+        assert_eq!(items("a, \"\""), vec![name("a"), name("")]);
+    }
+
+    #[test]
     fn empty_and_blank_values_are_empty_lists() {
         assert!(items("").is_empty());
         assert!(items("   \t ").is_empty());
@@ -320,7 +323,7 @@ mod tests {
 
     #[test]
     fn syntax_errors_are_rejected() {
-        for bad in ["a,,b", "a,", ",a", "\"abc", "\"\"", "\"a\"b", "a b", "a\0b", "\"a\"\"", ","] {
+        for bad in ["a,,b", "a,", ",a", "\"abc", "\"a\"b", "a b", "a\0b", "\"a\"\"", ","] {
             assert!(SearchPath::parse(bad).is_err(), "expected syntax error for {bad:?}");
         }
     }

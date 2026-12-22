@@ -6,9 +6,9 @@
 //!
 //! Locking uses `fs2::FileExt` called with fully-qualified syntax, because `std::fs::File` (Rust
 //! >= 1.89) has inherent `try_lock_shared`/`unlock` methods with different signatures that would
-//! otherwise win method resolution. fs2 uses `flock(2)` on Unix (lock follows the open file
-//! description; it survives `rename` of the path, which compaction relies on) and `LockFileEx` on
-//! Windows.
+//! > otherwise win method resolution. fs2 uses `flock(2)` on Unix (lock follows the open file
+//! > description; it survives `rename` of the path, which compaction relies on) and `LockFileEx` on
+//! > Windows.
 use super::file_io::{FileIo, LockMode};
 use super::vfs::{OpenMode, Vfs};
 use std::fs::{File, OpenOptions as FsOpenOptions};

@@ -28,6 +28,7 @@
 //! `node_scan` + `node_basic` + `eval*` + `constraints`.
 #![allow(clippy::too_many_arguments)]
 
+mod analyze;
 pub mod after;
 mod triggers;
 pub mod build;

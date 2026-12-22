@@ -65,7 +65,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::names::format_type;
+use pgarbor_types::names::{display_name, format_type};
 use pgarbor_types::oids;
 use pgarbor_types::text::format::quote_identifier;
 
@@ -109,7 +109,7 @@ pub fn format_signature(env: &CatalogEnv, namespace: Oid, name: &str, arg_types:
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format_type(env, *t, -1)?);
+        s.push_str(&display_name(env, *t));
     }
     s.push(')');
     Ok(s)

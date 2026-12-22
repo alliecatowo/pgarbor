@@ -19,7 +19,7 @@
 //! |---|---|
 //! | oid, relname, relnamespace, relowner | object fields (system relations: owner 10, namespace from the entry) |
 //! | reltype | `Relation::rowtype` (system: `SystemRel::rowtype`); indexes and sequences 0 |
-//! | reloftype | 0 |
+//! | reloftype | `of_type`, else 0 |
 //! | relam | tables/matviews 2 (heap); indexes `IndexMethod::am_oid` (system indexes 403); views, composite types, sequences 0 |
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
 //! | reltablespace | 0 |
@@ -413,6 +413,11 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     let mut c = ClassCols::new(rel.oid, &rel.name, rel.namespace, rel.owner, rel.kind.as_char());
     c.reltype = rel.rowtype;
     c.relam = if storage { HEAP_AM } else { 0 };
+    if let Some(stats) = snap.relation_stats(rel.oid) {
+        c.relpages = stats.pages;
+        c.reltuples = stats.tuples;
+        c.relallvisible = stats.all_visible;
+    }
     c.relfilenode = if rel.kind.has_storage() { rel.oid } else { 0 };
     c.relpersistence = rel.persistence.as_char();
     c.relnatts = count16(rel.columns.len());
@@ -439,6 +444,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     }
     c.relacl = d::acl_array(rel.acl.as_ref(), snap);
     c.reloptions = text_or_null(&rel.options);
+    c.reloftype = rel.of_type.unwrap_or(0);
     c.relpartbound = match &rel.partition_of {
         Some((_, bound)) => d::text(bound),
         None => Datum::Null,
@@ -457,6 +463,10 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relfilenode = idx.oid;
     c.relpages = 1;
     c.reltuples = 0.0;
+    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
+        c.relpages = stats.pages;
+        c.reltuples = stats.tuples;
+    }
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
@@ -674,6 +684,7 @@ mod tests {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: Vec::new(),
         }
     }

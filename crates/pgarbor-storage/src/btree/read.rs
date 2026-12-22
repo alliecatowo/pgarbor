@@ -117,22 +117,20 @@ fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>) -> Result<
     if !matches!(page.kind, PageKind::Leaf | PageKind::Internal) {
         return Err(error::invalid_page(id, format!("expected a b-tree node, found {} page", page.kind.name())));
     }
-    if page.kind == PageKind::Leaf {
-        if let Some(x) = expected.filter(|x| *x != 0) {
+    if page.kind == PageKind::Leaf
+        && let Some(x) = expected.filter(|x| *x != 0) {
             return Err(error::invalid_page(id, format!("expected level {x}, found 0")));
         }
-    }
     match parse_node(&page, id)? {
         Parsed::Leaf(spans) => Ok(Loaded::Leaf { page, spans }),
         Parsed::Internal(level, first_child, spans) => {
             if level == 0 {
                 return Err(error::invalid_page(id, "internal page has level 0"));
             }
-            if let Some(x) = expected {
-                if x != level {
+            if let Some(x) = expected
+                && x != level {
                     return Err(error::invalid_page(id, format!("expected level {x}, found {level}")));
                 }
-            }
             Ok(Loaded::Internal { page, level, first_child, spans })
         }
     }

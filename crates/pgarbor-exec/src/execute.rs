@@ -102,7 +102,9 @@ fn dispatch(
         S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Merge(_) => execute_plan(need_plan(plan, &stmt.tag())?, cx),
         S::CreateTableAs(b) => ctas::exec_create_table_as(cx, b, plan),
         S::Truncate(t) => ddl_drop::exec_truncate(cx, t),
-        S::CreateSchema { name, owner, if_not_exists } => ddl_objects::exec_create_schema(cx, name, *owner, *if_not_exists),
+        S::CreateSchema { name, owner, if_not_exists, elements } => {
+            ddl_objects::exec_create_schema(cx, name, *owner, *if_not_exists, elements)
+        }
         S::CreateTable(spec) => ddl_table::exec_create_table(cx, spec),
         S::CreateIndex(spec) => ddl_objects::exec_create_index(cx, spec),
         S::CreateView(v) => ddl_objects::exec_create_view(cx, v),
@@ -135,6 +137,7 @@ fn dispatch(
         S::RefreshMatView { view, with_data, concurrently } => {
             ddl_objects::exec_refresh_matview(cx, *view, *with_data, *concurrently)
         }
+        S::Vacuum(v) => crate::analyze::exec_vacuum(cx, v),
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::SetConstraints(set) => {
