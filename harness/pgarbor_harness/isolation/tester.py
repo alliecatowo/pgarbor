@@ -63,6 +63,7 @@ because every spec's teardown drops its objects.
 
 from __future__ import annotations
 
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -283,6 +284,8 @@ class _Run:
 
     # -- connections -----------------------------------------------------------------------
     def connect_all(self) -> None:
+        # The isolation suite is run by pg_regress too: libpq reads the same settings from here.
+        os.environ.update({k: config.REGRESS_ENV[k] for k in ("PGTZ", "PGDATESTYLE", "PGOPTIONS")})
         try:
             self.ctrl = Session(self.endpoint, "control connection", self.max_wait)
             self.ctrl.connect()

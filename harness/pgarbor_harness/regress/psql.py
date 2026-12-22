@@ -16,7 +16,7 @@ pg_regress_main.c psql_start_test; reference reading):
   * environment (config.REGRESS_ENV plus): ``PGAPPNAME=pg_regress/<testname>``,
     ``PG_ABS_SRCDIR=<regress_dir>``, ``PG_ABS_BUILDDIR=<out_dir>``, ``PG_LIBDIR=<regress_dir>``
     (no regress.so exists there; tests needing it fail identically on every target),
-    ``PG_DLSUFFIX=.so``, ``PGHOST``, ``PGPORT``, ``PGUSER=postgres``, ``PGOPTIONS`` unset;
+    ``PG_DLSUFFIX=.so``, ``PGHOST``, ``PGPORT``, ``PGUSER=postgres``;
     LC_ALL/LANGUAGE unset.
   * mounts: identical-path mounts of regress_dir (ro) and out_dir (rw) — see
     oracle.container.regress_mounts — so ``\\getenv abs_srcdir`` paths are valid for psql's

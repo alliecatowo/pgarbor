@@ -82,6 +82,7 @@ DIFFERENTIAL_SESSION_GUCS: dict[str, str] = {
 REGRESS_ENV: dict[str, str] = {
     "PGTZ": "America/Los_Angeles",
     "PGDATESTYLE": "Postgres, MDY",
+    "PGOPTIONS": "-c intervalstyle=postgres_verbose",
     "LC_MESSAGES": "C",
     "LANG": "C",
     "PGAPPNAME": "pg_regress",
