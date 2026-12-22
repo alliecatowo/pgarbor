@@ -292,6 +292,7 @@ pub fn exec_maintenance(
     cx: &mut ExecContext,
     kind: MaintenanceKind,
     targets: &[Oid],
+    tablespace: Option<&str>,
 ) -> Result<ExecResult> {
     match kind {
         MaintenanceKind::Cluster { verbose } => {
@@ -304,10 +305,20 @@ pub fn exec_maintenance(
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex => reindex(cx, targets, false, false),
-        MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
-        MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
-        MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
+        // Every relation such a command names is one of the system, and those stay where they are.
+        MaintenanceKind::ReindexMultiple("REINDEX SYSTEM") if tablespace.is_some() => {
+            reindex_tablespace(cx, targets, tablespace)?;
+            let e = PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "cannot move system relations, skipping all");
+            cx.notice(e.with_severity(Severity::Warning));
+            Ok(ExecResult::command("REINDEX"))
+        }
+        MaintenanceKind::Reindex => reindex(cx, targets, false, false, tablespace),
+        MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true, tablespace),
+        MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple, tablespace),
+        MaintenanceKind::ReindexEmptySchema { .. } => {
+            reindex_tablespace(cx, targets, tablespace)?;
+            Ok(ExecResult::command("REINDEX"))
+        }
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
             let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
             Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
@@ -834,8 +845,15 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
-fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
+fn reindex(
+    cx: &mut ExecContext,
+    targets: &[Oid],
+    concurrently: bool,
+    multiple: bool,
+    tablespace: Option<&str>,
+) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
+    let space = reindex_tablespace(cx, targets, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
@@ -844,7 +862,7 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: 
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
         if concurrently && !temporary {
-            if !reindex_concurrently(cx, item, targets)? && named_table == Some(item.table) {
+            if !reindex_concurrently(cx, item, targets, space)? && named_table == Some(item.table) {
                 nothing_to_reindex(cx, item, "that can be reindexed concurrently")?;
             }
             continue;
@@ -859,11 +877,31 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: 
         }
         let built = build_indexes(cx, item.table, &item.indexes)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
+        move_indexes(cx, &item.indexes, space)?;
         if built.is_empty() && named_table == Some(item.table) {
             nothing_to_reindex(cx, item, "to reindex")?;
         }
     }
     Ok(ExecResult::command("REINDEX"))
+}
+
+/// The tablespace of `REINDEX (TABLESPACE name)`. A system index the command names cannot move.
+fn reindex_tablespace(cx: &mut ExecContext, targets: &[Oid], name: Option<&str>) -> Result<Option<Oid>> {
+    let Some(name) = name else { return Ok(None) };
+    let (space, _) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.target_tablespace(name))?;
+    for &target in targets {
+        let first = pgarbor_catalog::builtin::first_index_of(target);
+        if let Some(system) = first {
+            move_indexes(cx, &[system], Some(space))?;
+        }
+    }
+    Ok(Some(space))
+}
+
+fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Result<()> {
+    let Some(space) = space else { return Ok(()) };
+    crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().try_for_each(|index| ddl.set_relation_tablespace(*index, space)))
+        .map(|_| ())
 }
 
 /// The NOTICE of PG `ReindexTable`. A TOAST table has an index, so a table with one is never without.
@@ -940,7 +978,12 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid])
 /// REINDEX CONCURRENTLY of one table (PG `ReindexRelationConcurrently`): commit an invalid copy of each
 /// index, build the copies, then let them take the place of the originals. A failed build leaves the
 /// originals as they were, and the invalid copies. Returns whether there was an index to rebuild.
-fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<bool> {
+fn reindex_concurrently(
+    cx: &mut ExecContext,
+    item: &ReindexItem,
+    targets: &[Oid],
+    space: Option<Oid>,
+) -> Result<bool> {
     let indexes = concurrent_indexes(cx, item, targets)?;
     if indexes.is_empty() {
         return Ok(false);
@@ -950,7 +993,7 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
     crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
     lock_for_reindex(cx, item)?;
     let mut held = Vec::with_capacity(1 + 2 * indexes.len());
-    let rebuilt = rebuild_concurrently(cx, item, &indexes, &mut held);
+    let rebuilt = rebuild_concurrently(cx, item, &indexes, space, &mut held);
     let released = held
         .into_iter()
         .try_for_each(|oid| cx.txn.unlock_relation_session(oid, CoreLockMode::ShareUpdateExclusive));
@@ -958,7 +1001,13 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
 }
 
 /// The two transactions of `reindex_concurrently`. `held` collects the session locks taken.
-fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid], held: &mut Vec<Oid>) -> Result<()> {
+fn rebuild_concurrently(
+    cx: &mut ExecContext,
+    item: &ReindexItem,
+    indexes: &[Oid],
+    space: Option<Oid>,
+    held: &mut Vec<Oid>,
+) -> Result<()> {
     let mut hold = |cx: &mut ExecContext, oid: Oid| -> Result<()> {
         cx.txn.lock_relation_session(oid, CoreLockMode::ShareUpdateExclusive)?;
         held.push(oid);
@@ -968,6 +1017,7 @@ fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid
         hold(cx, oid)?;
     }
     let (copies, _) = crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().map(|i| ddl.copy_index(*i)).collect::<Result<Vec<Oid>>>())?;
+    move_indexes(cx, &copies, space)?;
     for &copy in &copies {
         hold(cx, copy)?;
     }
@@ -1062,7 +1112,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[]).unwrap().tag(), "REINDEX");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[], None).unwrap().tag(), "REINDEX");
     }
 
     #[test]
@@ -1074,7 +1124,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999]).is_err());
+        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999], None).is_err());
     }
 
     #[test]

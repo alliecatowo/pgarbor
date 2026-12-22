@@ -1644,6 +1644,7 @@ mod tests {
             ],
             constraints: Vec::new(),
             options: Vec::new(),
+            tablespace: None,
             if_not_exists: false,
             inherits: Vec::new(),
             extra: Default::default(),

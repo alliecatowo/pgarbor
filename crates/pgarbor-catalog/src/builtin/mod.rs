@@ -236,6 +236,21 @@ pub fn system_rel(oid: Oid) -> Option<&'static SystemRel> {
     SYSTEM_RELS.binary_search_by_key(&oid, |r| r.oid).ok().map(|i| &SYSTEM_RELS[i])
 }
 
+/// `oid` when it is a system index, and for a system table its index with the lowest OID. The names of these indexes
+/// begin with the name of their table.
+pub fn first_index_of(oid: Oid) -> Option<Oid> {
+    let rel = system_rel(oid)?;
+    let of_table = |r: &&SystemRel| {
+        r.kind == b'i'
+            && r.namespace == rel.namespace
+            && r.name.strip_prefix(rel.name).is_some_and(|rest| rest.starts_with('_'))
+    };
+    if rel.kind == b'i' {
+        return Some(oid);
+    }
+    SYSTEM_RELS.iter().find(of_table).map(|r| r.oid)
+}
+
 /// System relation (any kind) by namespace OID and exact name.
 pub fn system_rel_by_name(namespace: Oid, name: &str) -> Option<&'static SystemRel> {
     static MAP: OnceLock<HashMap<(Oid, &'static str), usize>> = OnceLock::new();

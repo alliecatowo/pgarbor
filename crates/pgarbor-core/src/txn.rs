@@ -376,6 +376,21 @@ impl Txn {
         Ok(())
     }
 
+    /// 55006 when another session is connected to database `oid`, called `name`.
+    pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
+        match self.other_database_sessions(oid).len() {
+            0 => Ok(()),
+            others => Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others)),
+        }
+    }
+
+    /// The latest committed tree of another database of the branch, `None` for one without a tree (a
+    /// compiled-in template).
+    pub fn committed_database(&self, oid: Oid) -> Result<Option<TreeSnapshot>> {
+        let head = self.engine.branch_head(&self.branch, self.database)?;
+        head.record.database_root(oid).map(|root| head.snapshot.tree(root)).transpose()
+    }
+
     /// Roles of the other sessions connected to database `oid` (who a forced drop would terminate).
     // CONTRACT
     pub fn other_database_session_users(&self, oid: Oid) -> Vec<String> {

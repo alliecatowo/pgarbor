@@ -476,6 +476,11 @@ impl Session {
                 self.refresh_env()?.check_default_table_access_method(&value)?;
                 self.guc.set(name, &[value], scope)?;
             }
+            "temp_tablespaces" if values.is_some() => {
+                let values = values.unwrap_or_default();
+                self.refresh_env()?.check_temp_tablespaces(&values)?;
+                self.guc.set(name, &values, scope)?;
+            }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
             _ => {

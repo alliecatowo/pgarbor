@@ -117,13 +117,10 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         return Err(diag::syntax_error_near("MATERIALIZED", None));
     }
     reject_unsupported_syntax(cv)?;
-    // `parser::table_storage_clauses` carries a materialized view's `USING name` as a leading name part.
+    // `parser::table_storage_clauses` carries a materialized view's `USING` and `TABLESPACE` names as name parts.
     let mut cv = cv.clone();
-    let am = cv.name.0.first().and_then(|p| p.as_ident()).and_then(|i| i.value.strip_prefix(crate::parser::TABLE_AM_MARKER));
-    let access_method = am.map(str::to_string);
-    if access_method.is_some() {
-        cv.name.0.remove(0);
-    }
+    let access_method = crate::names::take_marked(&mut cv.name, crate::parser::TABLE_AM_MARKER);
+    let tablespace = crate::names::take_marked(&mut cv.name, crate::parser::TABLESPACE_MARKER);
     let cv = &cv;
     let qn = b.qual(&cv.name)?;
     check_catalog_qualifier(b, &qn)?;
@@ -235,6 +232,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         or_replace: cv.or_replace,
         materialized: cv.materialized,
         access_method,
+        tablespace,
         // `WITH NO DATA` leaves the matview unpopulated (scans fail 55000 until a plain REFRESH).
         populated: with_data,
         options,

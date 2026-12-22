@@ -202,6 +202,7 @@ fn column_names(rel: &Relation, attnums: &[i16]) -> Vec<String> {
 fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)]) -> Result<LikeObjectSource> {
     let n_key = usize::from(ix.n_key_columns).min(ix.keys.len());
     let include: Vec<String> = column_names(rel, &ix.keys[n_key..].iter().filter_map(|k| k.column).collect::<Vec<_>>());
+    let tablespace = b.env.snapshot().tablespace(ix.tablespace).map(|t| t.name.clone());
     if let Some(con) = ix.constraint {
         let con = b.env.snapshot().constraint(con).ok_or_else(|| errors::cache_lookup_failed("constraint", con))?;
         let columns = column_names(rel, &ix.keys[..n_key].iter().filter_map(|k| k.column).collect::<Vec<_>>());
@@ -216,6 +217,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         spec.deferrable = con.deferrable;
         spec.initially_deferred = con.initially_deferred;
         spec.index_options = ix.options.clone();
+        spec.index_tablespace = tablespace;
         return Ok(LikeObjectSource::Constraint(spec));
     }
     let whole_row = || format!("Index \"{}\" contains a whole-row table reference.", ix.name);
@@ -258,6 +260,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         include,
         predicate,
         options: ix.options.clone(),
+        tablespace,
         if_not_exists: false,
         concurrently: false,
         only: false,

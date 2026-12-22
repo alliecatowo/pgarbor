@@ -57,7 +57,6 @@ use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectN
 
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
-use super::ddl_alter::check_tablespace_name;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
@@ -791,7 +790,7 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
             bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
         }
         Some(ExtraStatement::Checkpoint) => {
-            Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new() })
+            Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new(), tablespace: None })
         }
         _ => Err(PgError::internal("bind_maintenance called with an unexpected statement")),
     }
@@ -1053,8 +1052,11 @@ fn bind_reindex(
 ) -> Result<BoundStatement> {
     let opts = reindex_options(options)?;
     if let Some(tablespace) = &opts.tablespace {
-        check_tablespace_name(tablespace)?;
+        if b.env.snapshot().tablespace_by_name(tablespace).is_none() {
+            return Err(pgarbor_catalog::errors::tablespace_does_not_exist(tablespace));
+        }
     }
+    let tablespace = opts.tablespace.clone();
     let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.
     if kind == ReindexKind::System && concurrently {
@@ -1105,7 +1107,7 @@ fn bind_reindex(
                 };
             if !allowed {
                 let kind = MaintenanceKind::ReindexNotOwner { schema: ns, concurrently };
-                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new() });
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             let mut tables: Vec<Oid> = b
                 .env
@@ -1117,8 +1119,11 @@ fn bind_reindex(
             tables.sort_unstable();
             if tables.is_empty() {
                 // Still a REINDEX SCHEMA: the transaction-block check precedes the schema scan.
+                if tablespace.is_some() && ns == pgarbor_catalog::builtin::PG_CATALOG_NAMESPACE {
+                    b.notice(super::ddl_alter::system_relations_stay());
+                }
                 let kind = MaintenanceKind::ReindexEmptySchema { concurrently };
-                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new() });
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             tables
         }
@@ -1169,7 +1174,7 @@ fn bind_reindex(
         ReindexKind::System => MaintenanceKind::ReindexMultiple("REINDEX SYSTEM"),
         ReindexKind::Index | ReindexKind::Table => MaintenanceKind::Reindex,
     };
-    Ok(BoundStatement::Maintenance { kind, targets })
+    Ok(BoundStatement::Maintenance { kind, targets, tablespace })
 }
 
 /// `REINDEX (...)` options as PG `ReindexParseOptions` reads them: VERBOSE and CONCURRENTLY take a Boolean
@@ -1302,7 +1307,7 @@ fn bind_cluster(
             }
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { verbose }, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { verbose }, targets, tablespace: None })
 }
 
 // ---------------------------------------------------------------------------------------------

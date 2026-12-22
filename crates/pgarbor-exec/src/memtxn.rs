@@ -181,6 +181,14 @@ impl ExecTxn for MemTxn {
         Vec::new()
     }
 
+    fn require_unused_database(&self, _oid: Oid, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn committed_database(&self, _oid: Oid) -> Result<Option<Box<dyn KvRead>>> {
+        Ok(None)
+    }
+
     fn drop_database(&mut self, _oid: Oid, _name: &str, _force: bool) -> Result<()> {
         Err(PgError::unimplemented("BS-6", "DROP DATABASE on an in-memory transaction"))
     }

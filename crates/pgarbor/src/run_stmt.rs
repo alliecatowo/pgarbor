@@ -364,6 +364,8 @@ impl Session {
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
+            BoundStatement::CreateTablespace(_) => self.prevent_in_transaction_block("CREATE TABLESPACE")?,
+            BoundStatement::DropTablespace { .. } => self.prevent_in_transaction_block("DROP TABLESPACE")?,
             BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
                 self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
             }
@@ -671,6 +673,8 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Alter(action) => action.tag(),
         S::Drop(d) => drop_command(d.kind),
         S::DropDatabase { .. } => "DROP DATABASE",
+        S::CreateTablespace(_) => "CREATE TABLESPACE",
+        S::DropTablespace { .. } => "DROP TABLESPACE",
         S::Comment { .. } => "COMMENT",
         S::Ext(e) => e.tag(),
         S::Grant { revoke: true, .. } | S::RevokeRole { .. } => "REVOKE",

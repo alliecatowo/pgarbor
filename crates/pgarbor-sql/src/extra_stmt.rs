@@ -22,6 +22,7 @@ use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg};
 use sqlparser::tokenizer::Span;
 
 use crate::ir::stmt::Overriding;
+use pgarbor_catalog::ddl::tablespace::MovedKind;
 use crate::parser::Parsed;
 
 /// The `ON <kind>` target of `ALTER DEFAULT PRIVILEGES` (gram.y `defacl_privilege_target`).
@@ -240,6 +241,15 @@ pub enum AlterDomainAction {
     SetSchema(Ident),
 }
 
+/// The action of `ALTER TABLESPACE name ...`. Options are `name[=value]` strings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterTablespaceAction {
+    RenameTo(Ident),
+    OwnerTo(Ident),
+    SetOptions(Vec<String>),
+    ResetOptions(Vec<String>),
+}
+
 /// One action of `ALTER DATABASE name ...`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -339,6 +349,10 @@ pub enum DatabaseOptionValue {
 pub enum ExtraStatement {
     /// `DROP DATABASE [IF EXISTS] name [[WITH] (FORCE, ...)]`.
     DropDatabase { name: Ident, if_exists: bool, force: bool },
+    /// `CREATE TABLESPACE name [OWNER role] LOCATION 'directory' [WITH (option = value, ...)]`.
+    CreateTablespace { name: Ident, owner: Option<Ident>, location: String, options: Vec<String> },
+    DropTablespace { name: Ident, if_exists: bool },
+    AlterTablespace { name: Ident, action: AlterTablespaceAction },
     /// `COPY`.
     Copy(Box<CopyStmt>),
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
@@ -426,7 +440,7 @@ pub enum ExtraStatement {
         target: i32,
     },
     /// `ALTER INDEX ALL IN TABLESPACE from SET TABLESPACE to [NOWAIT]`.
-    AlterIndexAllInTablespace { from: Ident, to: Ident },
+    AlterAllInTablespace { kind: MovedKind, from: Ident, owners: Vec<Ident>, to: Ident, nowait: bool },
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (the form without `IF EXISTS` stays with sqlparser).
     AlterIndexRename { if_exists: bool, name: ObjectName, new_name: Ident },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name ATTACH PARTITION partition {FOR VALUES ... | DEFAULT}`.
@@ -508,6 +522,7 @@ pub enum MatViewCmd {
     ClusterOn(Option<Ident>),
     /// `SET ACCESS METHOD name` (`Some`) / `SET ACCESS METHOD DEFAULT` (`None`).
     AccessMethod(Option<Ident>),
+    Tablespace(Ident),
 }
 
 /// The column-level subcommands of `ALTER MATERIALIZED VIEW ... ALTER [COLUMN] c` (PG `AT_SetStatistics`,

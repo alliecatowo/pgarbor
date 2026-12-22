@@ -281,6 +281,9 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     if cx.se.env.check_function_bodies() {
         for (name, value) in function.config.iter().filter_map(|c| c.split_once('=')) {
             cx.se.env.snapshot().check_setting_object(name, value)?;
+            if name == "temp_tablespaces" {
+                cx.se.env.check_temp_tablespace_list(value)?;
+            }
         }
     }
     let mut made = 0;
@@ -303,6 +306,15 @@ fn notice_unusable_role(cx: &ExecContext, entry: &str) -> Result<()> {
     let Some((name, value)) = entry.split_once('=') else { return Ok(()) };
     if let Some(missing) = cx.se.env.snapshot().missing_setting_object(name, value)? {
         cx.notice(PgError::new(SqlState::UNDEFINED_OBJECT, missing).with_severity(Severity::Notice));
+        return Ok(());
+    }
+    if name == "temp_tablespaces" {
+        let snap = cx.se.env.snapshot();
+        let names = pgarbor_catalog::search_path::split_identifier_string(value).unwrap_or_default();
+        for name in names.iter().filter(|n| !n.is_empty() && snap.tablespace_by_name(n).is_none()) {
+            let e = format!("tablespace \"{name}\" does not exist");
+            cx.notice(PgError::new(SqlState::UNDEFINED_OBJECT, e).with_severity(Severity::Notice));
+        }
         return Ok(());
     }
     let session = name == "session_authorization";
@@ -402,9 +414,15 @@ pub fn exec_create_database(cx: &mut ExecContext, d: &BoundCreateDatabase) -> Re
         strategy: d.strategy.as_deref(),
         oid: d.oid,
     };
+    // Only a database that leaves the tablespace of its template can clash with relations of the template.
+    let template = cx.se.env.snapshot().database_by_name(d.template.as_deref().unwrap_or("template1")).map(|t| t.oid);
+    let template = match template.filter(|_| d.tablespace.is_some()) {
+        Some(oid) => crate::tablespace::committed_catalog(cx, oid)?,
+        None => None,
+    };
     let mut made = None;
     let result = ddl_command(cx, "CREATE DATABASE", |ddl| {
-        made = Some(ddl.create_database(&new)?);
+        made = Some(ddl.create_database(&new, template.as_ref())?);
         Ok(())
     })?;
     let (oid, template) = made.ok_or_else(|| PgError::internal("CREATE DATABASE made no row"))?;

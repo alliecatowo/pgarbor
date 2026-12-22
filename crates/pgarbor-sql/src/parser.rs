@@ -2752,11 +2752,9 @@ fn ident_text(t: &Token) -> Option<String> {
 }
 
 /// The `USING access_method` and `TABLESPACE name` clauses of `CREATE TABLE [AS]` and `CREATE MATERIALIZED
-/// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements. PGArbor
-/// has the built-in access methods only (`heap` for tables, the index methods for indexes) and the
-/// `pg_default` tablespace, so the clauses are validated here (PG `get_table_am_oid`, `get_tablespace_oid`)
-/// and removed when they name the defaults: 55000 `access method "btree" is not of type TABLE`, 42704 for
-/// unknown names, and the `pg_global` rejection of `DefineRelation`.
+/// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements, so they are
+/// removed, and the names travel as leading parts of the table name. The built-in index methods are refused
+/// here: 55000 `access method "btree" is not of type TABLE`.
 fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().take(8).map(|&i| bare_word(&toks[i].token).unwrap_or_default()).collect();
@@ -2775,6 +2773,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     let mut depth = 0usize;
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
+    let mut tablespace: Option<String> = None;
     let mut n = 0;
     while n < sig.len() {
         let i = sig[n];
@@ -2799,21 +2798,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                                 _ => user_am = Some(name.clone()),
                             }
                         } else {
-                            match name.as_str() {
-                                "pg_default" => {}
-                                "pg_global" => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                                        "only shared relations can be placed in pg_global tablespace",
-                                    ));
-                                }
-                                _ => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::UNDEFINED_OBJECT,
-                                        format!("tablespace \"{name}\" does not exist"),
-                                    ));
-                                }
-                            }
+                            tablespace = Some(name);
                         }
                         remove.push(i);
                         remove.push(sig[n + 1]);
@@ -2831,26 +2816,69 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     }
     let mut out: Vec<TokenWithSpan> =
         toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
-    if let Some(am) = user_am {
-        // `MATERIALIZED VIEW` is one word longer than `TABLE`.
-        let name_at = if is_matview { k + 2 } else { k + 1 };
-        let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
-        if let Some(&at) = sig.get(after) {
-            let marker = Word {
-                value: format!("{TABLE_AM_MARKER}{am}"),
-                quote_style: Some('"'),
-                keyword: Keyword::NoKeyword,
-            };
-            let span = toks[at].span;
-            // Nothing is removed before the name, so its index is unchanged.
-            out.splice(
-                at..at,
-                [TokenWithSpan::new(Token::Word(marker), span), TokenWithSpan::new(Token::Period, span)],
-            );
+    let markers = [(TABLE_AM_MARKER, user_am), (TABLESPACE_MARKER, tablespace)];
+    // `MATERIALIZED VIEW` is one word longer than `TABLE`.
+    let name_at = if is_matview { k + 2 } else { k + 1 };
+    let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
+    if let Some(&at) = sig.get(after) {
+        // Nothing is removed before the name, so its index is unchanged.
+        for (marker, name) in markers {
+            if let Some(name) = name {
+                insert_name_part(&mut out, at, &format!("{marker}{name}"));
+            }
         }
     }
     Ok(out)
 }
+
+/// Puts `part` in front of the name that starts at token `at`.
+fn insert_name_part(toks: &mut Vec<TokenWithSpan>, at: usize, part: &str) {
+    let Some(span) = toks.get(at).map(|t| t.span) else { return };
+    let part = Token::make_word(part, Some('"'));
+    toks.splice(at..at, [TokenWithSpan::new(part, span), TokenWithSpan::new(Token::Period, span)]);
+}
+
+/// The `TABLESPACE name` of `CREATE INDEX`, which sqlparser does not read: removed, and carried as a part of the
+/// table name.
+fn index_tablespace_clause(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
+    if word(0).as_deref() != Some("CREATE") || word(index_at).as_deref() != Some("INDEX") {
+        return toks;
+    }
+    let Some(on) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return toks };
+    let table = if word(on + 1).as_deref() == Some("ONLY") { on + 2 } else { on + 1 };
+    let mut k = table;
+    let mut seen_keys = false;
+    while k < sig.len() {
+        if matches!(toks[sig[k]].token, Token::LParen) {
+            seen_keys = true;
+            let next = after_group(&toks, &sig, k);
+            if next == k {
+                break;
+            }
+            k = next;
+            continue;
+        }
+        match word(k).as_deref() {
+            Some("WHERE") if seen_keys => break,
+            Some("TABLESPACE") if seen_keys => {
+                let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else { break };
+                let mut out = toks.clone();
+                out.drain(sig[k]..=sig[k + 1]);
+                insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
+                return out;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    toks
+}
+
+/// Prefix of the marker name part that carries the `TABLESPACE name` clause of a CREATE statement.
+pub const TABLESPACE_MARKER: &str = "\0pgarbor tablespace ";
 
 /// Prefix of the marker name part that carries `CREATE TABLE ... USING <user access method>`.
 pub const TABLE_AM_MARKER: &str = "\0pgarbor table am ";
@@ -6305,7 +6333,7 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
-/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
+/// `GRANT` or `REVOKE ... ON {FOREIGN DATA WRAPPER | FOREIGN SERVER | TABLESPACE} name [, ...]`: the statement with the object kind
 /// spelled `SCHEMA`, and the kind.
 fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
@@ -6314,6 +6342,9 @@ fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithS
         return None;
     }
     let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    if word(on + 1).as_deref() == Some("TABLESPACE") && sig.len() > on + 2 {
+        return Some((keyword_as_schema(toks.to_vec(), sig[on + 1]), "tablespace"));
+    }
     if word(on + 1).as_deref() != Some("FOREIGN") {
         return None;
     }
@@ -6933,8 +6964,11 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
 /// (see [`mark_set_access_method`]). The method name follows; nothing follows for `DEFAULT`.
 pub const SET_ACCESS_METHOD_MARKER: &str = "\0pgarbor set access method:";
 
-/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`). sqlparser lacks it,
-/// so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
+/// The same for `SET TABLESPACE`; the tablespace name follows.
+pub const SET_TABLESPACE_MARKER: &str = "\0pgarbor set tablespace:";
+
+/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`) and `SET TABLESPACE name`.
+/// sqlparser lacks them, so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
 fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -6945,15 +6979,16 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut copied = 0usize;
     for k in 2..sig.len() {
         // A method named `set` belongs to the clause before it and starts no clause of its own.
-        if sig[k] < copied
-            || word(k).as_deref() != Some("SET")
-            || word(k + 1).as_deref() != Some("ACCESS")
-            || word(k + 2).as_deref() != Some("METHOD")
-        {
+        if sig[k] < copied || word(k).as_deref() != Some("SET") {
             continue;
         }
-        let Some(&name_at) = sig.get(k + 3) else { continue };
-        let name = if word(k + 3).as_deref() == Some("DEFAULT") {
+        let (marker, name_k) = match (word(k + 1).as_deref(), word(k + 2).as_deref()) {
+            (Some("ACCESS"), Some("METHOD")) => (SET_ACCESS_METHOD_MARKER, k + 3),
+            (Some("TABLESPACE"), _) => (SET_TABLESPACE_MARKER, k + 2),
+            _ => continue,
+        };
+        let Some(&name_at) = sig.get(name_k) else { continue };
+        let name = if marker == SET_ACCESS_METHOD_MARKER && word(name_k).as_deref() == Some("DEFAULT") {
             String::new()
         } else {
             match ident_text(&toks[name_at].token) {
@@ -6967,7 +7002,7 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
         out.push(TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span));
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
-        out.push(TokenWithSpan::new(Token::make_word(&format!("{SET_ACCESS_METHOD_MARKER}{name}"), Some('"')), toks[name_at].span));
+        out.push(TokenWithSpan::new(Token::make_word(&format!("{marker}{name}"), Some('"')), toks[name_at].span));
         copied = name_at + 1;
     }
     out.extend_from_slice(&toks[copied..]);
@@ -7472,7 +7507,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
     let toks = notify_dollar_payload(&toks);
-    let toks = table_storage_clauses(&toks)?;
+    let toks = index_tablespace_clause(table_storage_clauses(&toks)?);
     let toks = alter_column_type_collation(toks);
     let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);

@@ -11,10 +11,11 @@
 //! | `pg_sequence_last_value(oid)`, `pg_get_sequence_data(oid)` | from `session.sequence_state` (NULL when never called) |
 //! | `pg_relation_is_updatable(oid, bool)` / `pg_column_is_updatable(oid, int2, bool)` | bitmask of UPDATE 4 + INSERT 8 + DELETE 16: all for tables, the auto-updatability analysis for views, 0 otherwise; column variant needs UPDATE and DELETE |
 //! | `pg_relation_filenode(oid)` | the relation's OID for relkinds with storage, NULL otherwise |
+//! | `pg_relation_filepath(regclass)` | the path PostgreSQL would use for that filenode |
 //! | `pg_filenode_relation(oid, oid)` | the relation with that filenode in that tablespace, else NULL |
 //! | `aclcontains`, `aclitemeq`, `hash_aclitem` | over parsed items; `aclinsert`/`aclremove` raise 0A000 as in PostgreSQL |
 //! | `pg_relation_size` and the other size functions | implemented by the executor (`pgarbor-exec/src/relsize.rs`) |
-//! | `pg_tablespace_location(oid)` | empty string for pg_default/pg_global |
+//! | `pg_tablespace_location(oid)` | empty string for pg_default/pg_global, `pg_tblspc/<oid>` for the others |
 //! | `pg_indexam_has_property(oid, text)`, `pg_index_has_property(regclass, text)`, `pg_index_column_has_property(regclass, int, text)`, `_pg_index_position(oid, int)` | the properties of PG `amutils.c` for every index method (`am_traits`); a user access method has those of its handler; unknown property -> NULL |
 //! | `pg_get_keywords()` (SRF) | rows `(word text, catcode "char", barelabel bool, catdesc text, baredesc text)` from `contracts/reference/pg18/pg_keywords.csv` (embed with `include_str!`); order by word |
 //! | `pg_options_to_table(text[])` (SRF) | rows `(option_name, option_value)` splitting `name=value`; value NULL when absent |
@@ -25,6 +26,7 @@
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
 use crate::acl::{acldefault, AclObject};
+use crate::builtin::{DEFAULT_TABLESPACE, GLOBAL_TABLESPACE};
 use crate::ddl::grant::PRIV_NAMES;
 use crate::index_am;
 use crate::model::{AclItem, IndexMethod};
@@ -45,6 +47,7 @@ pub const NAMES: &[&str] = &[
     "pg_relation_is_updatable",
     "pg_column_is_updatable",
     "pg_relation_filenode",
+    "pg_relation_filepath",
     "pg_filenode_relation",
     "pg_tablespace_location",
     "pg_indexam_has_property",
@@ -96,6 +99,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_relation_is_updatable" => relation_is_updatable(ctx, args),
         "pg_column_is_updatable" => column_is_updatable(ctx, args),
         "pg_relation_filenode" => relation_filenode(ctx, args),
+        "pg_relation_filepath" => relation_filepath(ctx, args),
         "pg_filenode_relation" => filenode_relation(ctx, args),
         "makeaclitem" => makeaclitem(ctx, args),
         "acldefault" => acldefault_fn(ctx, args),
@@ -111,7 +115,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             format!("{} is no longer supported", proc.name),
         )),
         "hash_aclitem" => hash_aclitem(ctx, args),
-        "pg_tablespace_location" => tablespace_location(args),
+        "pg_tablespace_location" => tablespace_location(ctx, args),
         "pg_indexam_has_property" => indexam_has_property(ctx, args),
         "pg_index_has_property" => index_has_property(ctx, args),
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
@@ -196,10 +200,6 @@ fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
 
 /// `DEFAULT_COLLATION_OID` (pg_collation `default`).
 const DEFAULT_COLLATION_OID: Oid = 100;
-/// `DEFAULTTABLESPACE_OID` (pg_default).
-const DEFAULT_TABLESPACE_OID: Oid = 1663;
-/// `GLOBALTABLESPACE_OID` (pg_global).
-const GLOBAL_TABLESPACE_OID: Oid = 1664;
 /// `pg_relation_is_updatable` bits: UPDATE (4) | INSERT (8) | DELETE (16).
 const UPDATABLE_BITS: i32 = 4 | 8 | 16;
 /// Keyword table compiled in from the PG 18 reference.
@@ -325,20 +325,55 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(tablespace), Some(filenode)) = (oid_arg(args, 0), oid_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    let home = if crate::vrel::pg_class::SHARED_CATALOGS.contains(&filenode) { GLOBAL_TABLESPACE_OID } else { DEFAULT_TABLESPACE_OID };
-    let tablespace = if tablespace == 0 { DEFAULT_TABLESPACE_OID } else { tablespace };
-    let stored = ctx.env.snapshot().class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
-    Ok(if stored && tablespace == home { Datum::Oid(filenode) } else { Datum::Null })
+    let snap = ctx.env.snapshot();
+    let tablespace = if tablespace == 0 { snap.default_tablespace_of(ctx.env.database()) } else { tablespace };
+    let stored = snap.class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
+    let found = stored && tablespace == relation_tablespace(ctx.env, filenode);
+    Ok(if found { Datum::Oid(filenode) } else { Datum::Null })
 }
 
-fn tablespace_location(args: &[Datum]) -> Result<Datum> {
+/// The tablespace that holds the relation or index `oid`.
+fn relation_tablespace(env: &CatalogEnv, oid: Oid) -> Oid {
+    let snap = env.snapshot();
+    if crate::vrel::pg_class::SHARED_CATALOGS.contains(&oid) {
+        return GLOBAL_TABLESPACE;
+    }
+    let index = || snap.index(oid).or_else(|| snap.toast_indexes().find(|i| i.oid == oid)).map(|i| i.tablespace);
+    match snap.relation(oid).map(|r| r.tablespace).or_else(index) {
+        Some(tablespace) if tablespace != 0 => tablespace,
+        _ => snap.default_tablespace_of(env.database()),
+    }
+}
+
+/// `pg_relation_filepath`: where PostgreSQL keeps a relation with that filenode (PG `GetRelationPath`).
+fn relation_filepath(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Datum::Oid(filenode) = relation_filenode(ctx, args)? else { return Ok(Datum::Null) };
+    let snap = ctx.env.snapshot();
+    let database = ctx.env.database();
+    let namespace = snap.class_identity(filenode).map_or(0, |(namespace, _, _)| namespace);
+    // The files of temporary relations carry the number of the session, as its schema `pg_temp_N` does.
+    let session = snap.namespace(namespace).and_then(|n| n.name.strip_prefix("pg_temp_"));
+    let file = session.map_or_else(|| filenode.to_string(), |n| format!("t{n}_{filenode}"));
+    Ok(Datum::text(match relation_tablespace(ctx.env, filenode) {
+        GLOBAL_TABLESPACE => format!("global/{file}"),
+        DEFAULT_TABLESPACE => format!("base/{database}/{file}"),
+        space => format!("pg_tblspc/{space}/PG_18_202506291/{database}/{file}"),
+    }))
+}
+
+fn tablespace_location(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Some(oid) = oid_arg(args, 0) else {
         return Ok(Datum::Null);
     };
-    // Zero means the database's default tablespace (pg_default for database postgres).
-    let oid = if oid == 0 { DEFAULT_TABLESPACE_OID } else { oid };
-    if oid == DEFAULT_TABLESPACE_OID || oid == GLOBAL_TABLESPACE_OID {
+    // Zero means the database's default tablespace.
+    let snap = ctx.env.snapshot();
+    let oid = if oid == 0 { snap.default_tablespace_of(ctx.env.database()) } else { oid };
+    if oid == DEFAULT_TABLESPACE || oid == GLOBAL_TABLESPACE {
         return Ok(Datum::text(""));
+    }
+    // PG shows an in-place tablespace by its path in the data directory.
+    if snap.tablespace(oid).is_some() {
+        return Ok(Datum::text(format!("pg_tblspc/{oid}")));
     }
     Err(PgError::new(
         SqlState::UNDEFINED_FILE,

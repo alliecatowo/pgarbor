@@ -308,6 +308,10 @@ pub trait ExecTxn: KvWrite {
     fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()>;
     /// Roles of the other sessions connected to database `oid`.
     fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
+    /// 55006 when another session is connected to database `oid`, called `name`.
+    fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()>;
+    /// The latest committed rows of another database, `None` for one that stores none.
+    fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
@@ -718,6 +722,14 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().other_database_session_users(oid)
     }
 
+    fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
+        self.txn().require_unused_database(oid, name)
+    }
+
+    fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>> {
+        Ok(self.txn().committed_database(oid)?.map(|tree| Box::new(tree) as Box<dyn KvRead>))
+    }
+
     fn lock_shared_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
         lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key())
@@ -800,17 +812,25 @@ impl<'a> ExecCatalogStore<'a> {
     /// start again does so only while it has written nothing: the retry does not undo rows. One that
     /// writes local rows first locks up front (`ddl_driver::run_shared_ddl`).
     fn before_write(&mut self, key: &[u8]) -> Result<()> {
-        if !self.shared_locked && pgarbor_common::shared_keys::is_shared_key(key) {
-            self.txn.lock_shared_ddl().map_err(|e| {
-                if self.wrote && crate::error::is_catalog_retry(&e) {
-                    PgError::internal("tuple concurrently updated")
-                } else {
-                    e
-                }
-            })?;
-            self.shared_locked = true;
+        if pgarbor_common::shared_keys::is_shared_key(key) {
+            self.take_shared_lock()?;
         }
         self.wrote = true;
+        Ok(())
+    }
+
+    fn take_shared_lock(&mut self) -> Result<()> {
+        if self.shared_locked {
+            return Ok(());
+        }
+        self.txn.lock_shared_ddl().map_err(|e| {
+            if self.wrote && crate::error::is_catalog_retry(&e) {
+                PgError::internal("tuple concurrently updated")
+            } else {
+                e
+            }
+        })?;
+        self.shared_locked = true;
         Ok(())
     }
 }
@@ -836,6 +856,9 @@ impl KvWrite for ExecCatalogStore<'_> {
 }
 
 impl pgarbor_catalog::OidSource for ExecCatalogStore<'_> {
+    fn lock_shared(&mut self) -> Result<()> {
+        self.take_shared_lock()
+    }
     fn next_oid(&mut self) -> Result<Oid> {
         self.txn.alloc_oid(&|kv| pgarbor_catalog::persist::oid_seed(kv))
     }

@@ -113,6 +113,12 @@ pub fn open_srf_desc(
             if proc.strict && args.iter().any(|a| a.is_null()) {
                 return Ok(Box::new(std::iter::empty::<Result<Datum>>()));
             }
+            if proc.name == "pg_tablespace_databases" {
+                let Some(space) = args.first().and_then(Datum::as_oid) else {
+                    return Err(PgError::internal("tablespace argument is not an oid"));
+                };
+                return Ok(values_iter(crate::tablespace::databases_in(&mut *ex.cx, space)?));
+            }
             if session_fns::handles(proc) {
                 let vals = session_fns::call_set(ex, proc, &args)?;
                 return Ok(values_iter(vals));

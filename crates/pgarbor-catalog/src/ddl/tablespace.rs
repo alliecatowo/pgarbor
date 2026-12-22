@@ -10,9 +10,9 @@
 //! `Relation::tablespace` and `Index::tablespace` are `reltablespace`: 0 stands for the default tablespace of
 //! the database, and that tablespace is never stored under its own OID.
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
-use crate::builtin::{DEFAULT_TABLESPACE, GLOBAL_TABLESPACE};
+use crate::builtin::GLOBAL_TABLESPACE;
 use crate::data::CatalogData;
-use crate::ddl::alter_column::merge_tablespace_options;
+use crate::ddl::alter_column::{kind_plural, merge_tablespace_options};
 use crate::ddl::schema::{check_can_set_role, is_reserved_name};
 use crate::errors;
 use crate::model::*;
@@ -29,12 +29,14 @@ pub struct TablespaceSettings {
     pub next_temporary: u64,
 }
 
-/// CREATE TABLESPACE. `location` is the checked directory, empty for an in-place tablespace.
+/// CREATE TABLESPACE.
 #[derive(Clone, Copy, Debug)]
 pub struct NewTablespace<'a> {
     pub name: &'a str,
     pub owner: Option<&'a str>,
     pub location: &'a str,
+    /// `allow_in_place_tablespaces`: an empty location is one.
+    pub in_place: bool,
     /// `name=value` strings.
     pub options: &'a [String],
 }
@@ -54,6 +56,24 @@ fn global_is_for_shared_relations() -> PgError {
 
 fn find<'s>(snap: &'s CatalogSnapshot, name: &str) -> Result<&'s Tablespace> {
     snap.tablespace_by_name(name).ok_or_else(|| errors::tablespace_does_not_exist(name))
+}
+
+/// The checks PostgreSQL makes on the text of a location.
+fn check_location(location: &str, in_place: bool) -> Result<()> {
+    // Room for `/PG_18_202506291/<database>/<filenode>_<fork>.<segment>` within MAXPGPATH.
+    const LONGEST: usize = 1024 - 54;
+    if location.contains('\'') {
+        return Err(PgError::new(SqlState::INVALID_NAME, "tablespace location cannot contain single quotes"));
+    }
+    if !in_place && !location.starts_with('/') {
+        let e = "tablespace location must be an absolute path";
+        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, e));
+    }
+    if location.len() > LONGEST {
+        let e = format!("tablespace location \"{location}\" is too long");
+        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, e));
+    }
+    Ok(())
 }
 
 /// 42501 unless `role` has CREATE on `space`.
@@ -84,6 +104,30 @@ pub fn partitioned_relations_in(data: &CatalogData, space: Oid) -> Vec<ObjectAdd
     oids.into_iter().map(ObjectAddress::relation).collect()
 }
 
+impl crate::env::CatalogEnv {
+    /// PG `check_temp_tablespaces`: what `SET temp_tablespaces` accepts. Every named tablespace exists and the
+    /// user has CREATE on it, unless it is the default of the database.
+    pub fn check_temp_tablespaces(&self, names: &[String]) -> Result<()> {
+        let snap = self.snapshot();
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            let space = find(snap, name)?;
+            if space.oid != snap.default_tablespace_of(self.database()) {
+                require_create(&RoleGraph::build(snap, self.database())?, self.current_user(), space)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for a list as text (`set_config`).
+    pub fn check_temp_tablespace_list(&self, value: &str) -> Result<()> {
+        let names = crate::search_path::split_identifier_string(value).ok_or_else(|| {
+            let e = format!("invalid value for parameter \"temp_tablespaces\": \"{value}\"");
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, e).with_detail("List syntax is invalid.")
+        })?;
+        self.check_temp_tablespaces(&names)
+    }
+}
+
 impl CatalogTxn<'_> {
     /// The tablespaces the session's settings name (see [`TablespaceSettings`]).
     pub fn with_tablespace_settings(mut self, settings: TablespaceSettings) -> Self {
@@ -91,10 +135,14 @@ impl CatalogTxn<'_> {
         self
     }
 
-    /// CREATE TABLESPACE in PG `CreateTableSpace` order. The executor has looked at the location text.
+    /// CREATE TABLESPACE in PG `CreateTableSpace` order.
     // CONTRACT
     pub fn create_tablespace(&mut self, new: &NewTablespace<'_>) -> Result<Oid> {
         let snap = self.snapshot()?;
+        if !snap.role(self.current_user()).is_some_and(|r| r.superuser) {
+            return Err(errors::permission_denied_to(&format!("create tablespace \"{}\"", new.name))
+                .with_hint("Must be superuser to create a tablespace."));
+        }
         let owner = match new.owner {
             Some(name) => {
                 let role = snap.role_by_name(name);
@@ -105,6 +153,8 @@ impl CatalogTxn<'_> {
             }
             None => self.current_user(),
         };
+        let in_place = new.in_place && new.location.is_empty();
+        check_location(new.location, in_place)?;
         if is_reserved_name(new.name) {
             return Err(errors::reserved_tablespace_name(new.name));
         }
@@ -112,7 +162,7 @@ impl CatalogTxn<'_> {
             return Err(errors::tablespace_already_exists(new.name));
         }
         let options = merge_tablespace_options(&[], new.options, &[])?;
-        if !new.location.is_empty() {
+        if !in_place {
             let what = "a tablespace in a directory of its own (a PGArbor database is a single file)";
             return Err(PgError::unimplemented("SQL-14", what)
                 .with_hint("Set allow_in_place_tablespaces to on and use LOCATION ''."));
@@ -122,16 +172,6 @@ impl CatalogTxn<'_> {
         self.put(CatalogObject::Tablespace(row))?;
         self.record_created(ObjectAddress::new(ObjClass::Tablespace, oid));
         Ok(oid)
-    }
-
-    /// 42501 unless the current user may run CREATE TABLESPACE.
-    pub fn require_create_tablespace(&mut self, name: &str) -> Result<()> {
-        let snap = self.snapshot()?;
-        if snap.role(self.current_user()).is_some_and(|r| r.superuser) {
-            return Ok(());
-        }
-        Err(errors::permission_denied_to(&format!("create tablespace \"{name}\""))
-            .with_hint("Must be superuser to create a tablespace."))
     }
 
     /// DROP TABLESPACE of an existing tablespace. `others` are the catalogs of the other databases: a
@@ -281,9 +321,7 @@ impl CatalogTxn<'_> {
         if space == GLOBAL_TABLESPACE {
             return Err(global_is_for_shared_relations());
         }
-        if space != DEFAULT_TABLESPACE {
-            self.store.lock_shared()?;
-        }
+        self.store.lock_shared()?;
         Ok(space)
     }
 
@@ -295,6 +333,11 @@ impl CatalogTxn<'_> {
         let graph = RoleGraph::build(snap, self.env.database())?;
         let mut usable = Vec::new();
         for name in &self.tablespaces.temporary {
+            // An empty name stands for the default of the database.
+            if name.is_empty() {
+                usable.push(0);
+                continue;
+            }
             match snap.tablespace_by_name(name) {
                 Some(t) if t.oid == home => usable.push(0),
                 Some(t) if require_create(&graph, self.current_user(), t).is_ok() => usable.push(t.oid),
@@ -322,6 +365,24 @@ impl CatalogTxn<'_> {
         Ok(space.oid)
     }
 
+    /// ALTER TABLE, INDEX or MATERIALIZED VIEW `relation` SET TABLESPACE `name`.
+    // CONTRACT
+    pub fn alter_relation_tablespace(&mut self, relation: Oid, name: &str) -> Result<()> {
+        use RelKind::{Index, MatView, PartitionedIndex, PartitionedTable, Table};
+        let snap = self.snapshot()?;
+        let shown = snap.class_identity(relation).map(|(_, name, kind)| (name.to_string(), kind));
+        let (shown, kind) = shown.ok_or_else(|| errors::cache_lookup_failed("relation", relation))?;
+        if !matches!(kind, Table | PartitionedTable | MatView | Index | PartitionedIndex) {
+            return Err(errors::alter_action_not_supported("SET TABLESPACE", &shown, kind_plural(kind)));
+        }
+        self.require_owner(&ObjectAddress::relation(relation))?;
+        if self.is_system_class(relation) {
+            return Err(errors::system_catalog_permission(&shown));
+        }
+        let space = self.target_tablespace(name)?;
+        self.set_relation_tablespace(relation, space)
+    }
+
     /// Move a table, materialized view or index to the tablespace `space` of
     /// [`CatalogTxn::target_tablespace`]. A TOAST table goes with its owner, indexes stay.
     // CONTRACT
@@ -343,7 +404,7 @@ impl CatalogTxn<'_> {
         if new == GLOBAL_TABLESPACE {
             return Err(global_is_for_shared_relations());
         }
-        if new >= pgarbor_common::FIRST_NORMAL_OID {
+        if new != 0 {
             self.store.lock_shared()?;
         }
         if index.is_some() {
