@@ -138,7 +138,11 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
         match &t.token {
             Token::Word(w) if set_aliases.contains(&i) => {
-                let alias = Word { value: w.value.to_ascii_lowercase(), quote_style: Some('"'), ..w.clone() };
+                let alias = Word {
+                    value: w.value.to_ascii_lowercase(),
+                    quote_style: Some('"'),
+                    keyword: sqlparser::keywords::Keyword::NoKeyword,
+                };
                 out.push(synth(Token::Word(alias), t.span));
             }
             _ => out.push(t.clone()),
