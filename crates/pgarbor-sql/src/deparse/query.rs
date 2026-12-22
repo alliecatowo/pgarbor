@@ -1021,12 +1021,13 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
                 if let Some(ExprKind::JsonTable(table)) = funcs.first().map(|f| &f.expr.kind) {
-                    if refname != "json_table" {
-                        self.push_alias(&refname)?;
-                    }
                     let declared = super::json::column_names(&table.root);
                     let names: Vec<String> =
                         funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
+                    // A column list can only follow an alias, whatever the alias is called.
+                    if refname != "json_table" || declared != names {
+                        self.push_alias(&refname)?;
+                    }
                     if declared != names {
                         self.push_col_list(&names)?;
                     }
