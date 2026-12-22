@@ -689,11 +689,19 @@ fn qualified_column(
     }
 }
 
+/// [`Binder::scratch`] key set while binding the USING expression of a column type change that
+/// recurses to inheritors, whose rows do not have the parent's row type.
+pub(super) const INHERITED_USING: &str = "inherited USING";
+
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
 fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     match &entry.kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.
+        RangeKind::Relation { oid: 0, .. } if b.scratch.contains_key(INHERITED_USING) => Err(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
+                .with_detail("USING expression contains a whole-row table reference."),
+        ),
         RangeKind::Relation { oid: 0, .. } => {
             Err(crate::diag::unsupported_construct("a whole-row reference in a table constraint expression", pos))
         }
