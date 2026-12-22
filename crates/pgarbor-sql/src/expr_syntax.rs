@@ -273,8 +273,10 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
                     // Any other reserved word ends the operand or binds looser than a comparison.
                     Token::Word(_) if is_reserved(&words[i]) || words[i] == "set" || words[i] == "is" => {
                         let previous = i.checked_sub(1).map(|p| words[p].as_str());
-                        // `t.case` and `AS end` are names, not the ends of a `CASE`.
-                        let is_name = previous == Some("as") || i > 0 && sig[i - 1].token == Token::Period;
+                        // `t.where` and `AS set` are names: they neither start nor end anything.
+                        if previous == Some("as") || i > 0 && sig[i - 1].token == Token::Period {
+                            continue;
+                        }
                         let starts_clause = match words[i].as_str() {
                             "where" | "returning" => true,
                             // `IS [NOT] DISTINCT FROM` is an operator, not a FROM clause.
@@ -289,8 +291,8 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
                         } else {
                             level.compared = false;
                             match words[i].as_str() {
-                                "case" if !is_name => level.cases += 1,
-                                "end" if !is_name => level.cases = level.cases.saturating_sub(1),
+                                "case" => level.cases += 1,
+                                "end" => level.cases = level.cases.saturating_sub(1),
                                 _ => {}
                             }
                         }
@@ -446,6 +448,17 @@ mod tests {
         accepts("UPDATE t SET a = x IS DISTINCT FROM y, b = 1 = 1, c = x IS NOT DISTINCT FROM y, d = 1 = 1");
         accepts("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 1, b = 2 WHEN NOT MATCHED AND s.a = 1 THEN DO NOTHING");
         stops_at("UPDATE t SET a = CASE WHEN true THEN 1 END, b = c = d = e", "=", 55);
+    }
+
+    #[test]
+    fn keywords_used_as_names_keep_the_comparison_state() {
+        accepts("UPDATE t SET a = t.where, b = 1 = 1");
+        accepts("UPDATE t SET a = t.returning, b = 1 = 1");
+        stops_at("SELECT a < t.where < 1 FROM t", "<", 20);
+        stops_at("SELECT a < t.set < 1 FROM t", "<", 18);
+        stops_at("SELECT a < t.and < 1 FROM t", "<", 18);
+        stops_at("SELECT a = t.set, b = 1 = 1 FROM t", "=", 25);
+        stops_at("SELECT a < 1 AS and < 2 FROM t", "<", 21);
     }
 
     #[test]
