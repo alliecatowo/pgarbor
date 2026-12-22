@@ -297,6 +297,7 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::AccessMethod(_)
                     // REASSIGN OWNED leaves default privileges to DROP OWNED.
                     | ExtObject::BuiltinRoutineAcl(_)
+                    | ExtObject::DroppedBuiltin(_)
                     | ExtObject::DefaultAcl(_)
                     | ExtObject::RoleSetting(_) => return false,
                 };

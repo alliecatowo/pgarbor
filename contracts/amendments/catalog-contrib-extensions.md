@@ -1,15 +1,27 @@
 # Bundled extensions (CAT-EXT-05)
 
-- `CREATE EXTENSION` installs `citext` 1.8 and `hstore` 1.8 through the ordinary DDL paths
-  (`ddl/contrib.rs`; object lists in `ddl/contrib_scripts.rs`, taken from PostgreSQL 18.6 catalogs).
-  Their `LANGUAGE c` functions are built in (`pgarbor_types::contrib`); users still cannot create
-  C functions.
+- Bundled: `btree_gin`, `btree_gist`, `citext`, `cube`, `earthdistance`, `hstore`, `ltree`, `pg_trgm`,
+  `plpgsql`, `xml2`. `ddl/contrib.rs` has their control data (`CONTROLS`), `ddl/contrib_scripts/` their
+  objects per version, taken from PostgreSQL 18.6 catalogs, and `ddl/contrib_sql.rs` the functions and
+  domains that need the SQL layer. `LANGUAGE c` functions are looked up by symbol in
+  `pgarbor_types::contrib`; one that is missing there fails with 0A000 when called. Users still cannot
+  create C functions.
+- `CREATE EXTENSION` runs in the executor (`ddl_ext::create_extension`): `CatalogTxn::plan_extension`
+  checks the clauses and names the missing dependency, `install_extension` makes the objects, and the
+  SQL statements then run as the script role on the script's search path. `CatalogTxn::create_extension`
+  is gone.
+- `DROP EXTENSION plpgsql` works: `ExtObject::DroppedBuiltin(oid)` (new, last variant) marks a dropped
+  compiled-in object, and `CREATE EXTENSION plpgsql` removes the marks.
+- `TypeEnv::type_order(oid)` (default `None`) is the order of an extension's base type: the comparison
+  function of its default btree operator class, as a `contrib::Order`.
+- `index_am::{key_rule, search_strategy}` take the environment, because operator classes may be stored ones.
+  GiST, SP-GiST and GIN classes of extensions read every row and check it with the operator.
 - `ExtDdl` gains `DependsOnExtension`; `ExtObjRef` gains `Relation`, `Type`, `Schema`, `Routine` and
   `Trigger`. The SQL AST gains `ExtStmt::DependsOnExtension` and `ObjectRef::Trigger`.
-- `CatalogTxn::create_extension` takes the `VERSION` and `CASCADE` clauses.
 - A user base type over a builtin type's I/O code is binary compatible with that type when an
   `internal` function is declared over it.
 
-Not provided: btree/hash/gin/gist operator classes and their support functions, `citext`'s SQL-bodied
-text functions, `hstore` subscripting, record conversion, hashing and binary I/O, non-default
-versions, non-superuser installation.
+Not provided: other `contrib` extensions, `btree_gist` before 1.6, `ALTER EXTENSION ... UPDATE` between
+versions, `hstore` subscripting and record conversion, `xpath_table`, `xslt_process`, calling index support
+functions, btree indexes on `cube`, and index searches through a btree index on an extension type (the
+index enforces uniqueness only).

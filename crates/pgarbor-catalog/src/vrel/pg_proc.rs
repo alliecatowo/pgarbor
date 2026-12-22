@@ -85,7 +85,7 @@ impl VirtualRelation for PgProc {
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
-            if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) {
+            if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) || snap.builtin_dropped(p.oid) {
                 continue;
             }
             rows.push(builtin_proc_row(schema, p, snap)?);

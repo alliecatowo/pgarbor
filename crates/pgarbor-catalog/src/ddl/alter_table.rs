@@ -898,7 +898,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                 } else {
                     // A class that was named stays, if it takes the new type.
-                    if let Some(class) = index_am::builtin_opclass(key.opclass) {
+                    if let Some(class) = env.opclass_info(key.opclass) {
                         if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
                             let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
                             return Err(PgError::new(

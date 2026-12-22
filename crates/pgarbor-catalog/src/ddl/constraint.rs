@@ -104,19 +104,17 @@ struct ExclusionParams<'a> {
 
 /// The operator of an exclusion element must be commutative and searchable by the key's index.
 fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Result<()> {
-    let op = builtin_operator(operator)
-        .ok_or_else(|| PgError::unimplemented("CAT-12", "exclusion constraints with user-defined operators"))?;
+    let op = env.operator_info(operator).ok_or_else(|| errors::cache_lookup_failed("operator", operator))?;
     let type_name = |oid: Oid| env.type_info(oid).map(|t| t.name.to_string()).unwrap_or_else(|| oid.to_string());
     let signature = format!("{}({},{})", op.name, type_name(op.left), type_name(op.right));
     if op.commutator != operator {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("operator {signature} is not commutative"))
             .with_detail("Only commutative operators can be used in exclusion constraints."));
     }
-    if index_am::search_strategy(opclass, operator).is_none() {
-        let family = index_am::builtin_opclass(opclass)
-            .and_then(|c| builtin::OPFAMILIES.rows.iter().find(|r| r.first().copied().flatten() == Some(c.family.to_string().as_str())))
-            .and_then(|r| r.get(2).copied().flatten())
-            .unwrap_or("?");
+    if index_am::search_strategy(env, opclass, operator).is_none() {
+        let family = index_am::opclass_family(env, opclass)
+            .and_then(|f| env.opfamily_info(f))
+            .map_or_else(|| "?".to_string(), |f| f.name);
         return Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
             format!("operator {signature} is not a member of operator family \"{family}\""),

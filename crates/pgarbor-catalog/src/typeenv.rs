@@ -830,6 +830,9 @@ impl TypeEnv for CatalogEnv {
         }
         self.user_type_info(oid).ok().flatten()
     }
+    fn type_order(&self, oid: Oid) -> Option<pgarbor_types::contrib::Order> {
+        self.snapshot().type_order(oid)
+    }
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
         self.lookup_type(schema, typname).ok().flatten()
     }

@@ -355,11 +355,12 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method
     let Some(oid) = user else {
         return resolve_builtin_opclass(b, n, key_type, method);
     };
-    // A user class is usable only when the index would behave exactly as with a builtin one.
-    let builtin = equivalent_btree_opclass(env, oid).and_then(builtin_opclass).ok_or_else(|| {
-        PgError::unimplemented("CAT-13", "index on a user-defined operator class")
-    })?;
-    check_opclass_type(b, &qn, key_type, builtin.input_type)?;
+    // `require_key_rule` refuses the classes an index cannot be built with.
+    let input_type = match equivalent_btree_opclass(env, oid).and_then(builtin_opclass) {
+        Some(builtin) => builtin.input_type,
+        None => env.opclass_info(oid).map_or(0, |c| c.input_type),
+    };
+    check_opclass_type(b, &qn, key_type, input_type)?;
     Ok(oid)
 }
 

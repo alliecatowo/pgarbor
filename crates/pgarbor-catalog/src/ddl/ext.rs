@@ -354,11 +354,11 @@ impl<'a> CatalogTxn<'a> {
             }
             _ => {}
         }
+        if a.oid < pgarbor_common::FIRST_NORMAL_OID {
+            return self.drop_builtin_object(a);
+        }
         if !self.data().ext.contains_key(&a.oid) {
-            return Err(PgError::new(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop builtin {:?} {}", a.class, a.oid),
-            ));
+            return Err(errors::cache_lookup_failed("object", a.oid));
         }
         if a.class == ObjClass::Operator {
             // PG `OperatorUpd(..., isDelete=true)`: clear the partner links that point at it.
@@ -382,6 +382,18 @@ impl<'a> CatalogTxn<'a> {
             self.forget_statistic_data(a.oid)?;
         }
         self.remove(ObjKind::Ext, a.oid)?;
+        self.clear_descriptions(a.class.classid(), a.oid)?;
+        self.forget_extension_member(a)?;
+        Ok(true)
+    }
+
+    /// Record that this database dropped a compiled-in object. Only the preinstalled `plpgsql` extension
+    /// and its members can be dropped; the rest are pinned (`plan_drop`).
+    pub(crate) fn drop_builtin_object(&mut self, a: ObjectAddress) -> Result<bool> {
+        if a.is_pinned() {
+            return Err(PgError::internal(format!("drop of pinned object {:?} {}", a.class, a.oid)));
+        }
+        self.put_ext(ExtObject::DroppedBuiltin(a.oid))?;
         self.clear_descriptions(a.class.classid(), a.oid)?;
         self.forget_extension_member(a)?;
         Ok(true)

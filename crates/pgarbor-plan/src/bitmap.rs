@@ -206,7 +206,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     let env: &'c CatalogEnv = st.ctx.env;
     let mut out = Vec::new();
     'next: for index in env.snapshot().indexes_of(table.oid) {
-        if !index.valid || index.key_columns().iter().any(|k| key_rule(k.opclass).is_none_or(|r| r == KeyRule::Ordered)) {
+        if !index.valid || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered)) {
             continue;
         }
         let mut predicate = Vec::new();
@@ -227,7 +227,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
                 },
                 _ => continue 'next,
             };
-            if let Some(rule) = key_rule(k.opclass) {
+            if let Some(rule) = key_rule(env, k.opclass) {
                 keys.push(Key { column: i as u16, ty: k.type_id, opclass: k.opclass, rule, expr });
             }
         }
@@ -352,7 +352,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
             } else {
                 return None;
             };
-            let strategy = search_strategy(k.opclass, op.op).filter(|s| k.rule.answers(*s))?;
+            let strategy = search_strategy(env, k.opclass, op.op).filter(|s| k.rule.answers(*s))?;
             if !value_ok(value, rt, false) {
                 return None;
             }
@@ -378,7 +378,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
 
 /// `key OP ANY (array)`: a search for each element of the array.
 fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<ProbeTest> {
-    let strategy = search_strategy(k.opclass, s.op.op).filter(|st| k.rule.answers(*st))?;
+    let strategy = search_strategy(env, k.opclass, s.op.op).filter(|st| k.rule.answers(*st))?;
     let elem = env.type_info(registry::base_type(env, s.right.ty.oid))?.elem;
     if !takes_operand(env, k, elem) || !value_ok(&s.right, rt, false) {
         return None;
