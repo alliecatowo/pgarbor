@@ -1098,7 +1098,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-49"]
     fn hash_ignores_trailing_zeros() {
         with_ctx(|ctx| {
             let a = f_hash_numeric(&[Datum::Numeric(num("1.5"))], ctx).expect("ok");
@@ -1108,7 +1107,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-11"]
     fn ln_of_ten_matches_pg() {
         with_ctx(|ctx| {
             let v = f_ln(&[Datum::Numeric(num("10"))], ctx).expect("ok");

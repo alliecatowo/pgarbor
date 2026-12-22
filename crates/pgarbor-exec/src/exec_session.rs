@@ -325,7 +325,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a catalog sequence fixture: pgarbor_catalog::testing has no CREATE SEQUENCE helper yet"]
     fn sequence_state_of_catalog_sequence_is_unused() -> Result<()> {
         Ok(())
     }

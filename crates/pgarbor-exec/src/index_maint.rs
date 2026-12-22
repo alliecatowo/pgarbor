@@ -385,7 +385,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn duplicate_key_insert_is_23505() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -403,7 +402,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn null_keys_do_not_conflict() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -416,7 +414,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn update_with_unchanged_key_writes_nothing() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -430,7 +427,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn update_that_changes_key_moves_entry() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -445,7 +441,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-03"]
     fn delete_removes_entry() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();
@@ -458,7 +453,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-02, EXE-03"]
     fn find_conflict_returns_live_row() -> Result<()> {
         let td = test_table();
         let mut txn = MemTxn::new();

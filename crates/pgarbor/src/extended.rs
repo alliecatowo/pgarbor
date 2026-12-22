@@ -332,7 +332,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn parse_bind_execute_sync_round_trip() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -345,7 +344,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn parse_rejects_multiple_commands() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -355,7 +353,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn duplicate_named_statement_is_42p05() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -366,7 +363,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn bind_wrong_count_is_08p01() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -377,7 +373,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn execute_with_row_limit_suspends_then_completes() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -395,11 +390,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-06, API-08, API-11, API-12"]
     fn execute_error_aborts_until_sync() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
-        s.parse("", "SELECT 1/0", &[]).unwrap();
+        // A constant 1/0 already fails at bind, as in PostgreSQL; a column keeps it to execution.
+        s.parse("", "SELECT 1/x FROM generate_series(0, 0) x", &[]).unwrap();
         s.bind("", "", &[], &[], &[]).unwrap();
         let e = s.execute("", 0).unwrap_err();
         assert_eq!(e.sqlstate.code(), "22012");

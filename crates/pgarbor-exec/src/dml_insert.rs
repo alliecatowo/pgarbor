@@ -246,7 +246,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn defaults_fill_unsupplied_columns_and_generated_sees_full_row() {
         let td = table(vec![col(1, "a", false), col(2, "b", false), col(3, "c", false)]);
         let spec = InsertSpec {
@@ -260,7 +259,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-31, EXE-02, EXE-04, EXE-32"]
     fn insert_row_rejects_null_in_not_null_column() {
         let mut c = col(1, "a", false);
         c.not_null = true;

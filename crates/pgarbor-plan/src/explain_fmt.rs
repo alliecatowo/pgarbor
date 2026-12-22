@@ -1142,7 +1142,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-15"]
     fn text_seq_scan_from_plan_uses_node_label() {
         let lines = render(&seq_scan_plan(), &opts(false)).expect("render");
         assert_eq!(lines, vec!["Seq Scan on t".to_string(), "  Filter: (a = 5)".to_string()]);

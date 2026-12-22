@@ -483,7 +483,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-34"]
     fn alter_column_type_using_rewrites_rows() {
         let (mut txn, env) = setup();
         let rng = Cell::new(1u64);

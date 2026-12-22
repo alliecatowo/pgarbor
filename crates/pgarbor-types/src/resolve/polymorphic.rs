@@ -402,7 +402,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-54"]
     fn compatible_append_numeric() {
         let env = builtin_env();
         let d = [oids::ANYCOMPATIBLEARRAY, oids::ANYCOMPATIBLE];
@@ -413,7 +412,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-54"]
     fn compatible_unknown_and_mismatch() {
         let env = builtin_env();
         let d = [oids::ANYCOMPATIBLEARRAY, oids::ANYCOMPATIBLE];

@@ -366,7 +366,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_creates_table_and_reports_row_count() -> Result<()> {
         with_session(|cx| {
             let tag = run_sql(cx, "CREATE TABLE t_ctas AS SELECT 1 AS a UNION ALL SELECT 2")?.tag().to_string();
@@ -377,7 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_with_no_data_creates_empty_table() -> Result<()> {
         with_session(|cx| {
             let tag = run_sql(cx, "CREATE TABLE t_nodata AS SELECT 1 AS a WITH NO DATA")?.tag().to_string();
@@ -388,7 +386,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_if_not_exists_skip_does_not_run_query() -> Result<()> {
         with_session(|cx| {
             run_sql(cx, "CREATE TABLE t_skip AS SELECT 1 AS a")?;
@@ -402,7 +399,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-02, EXE-27, EXE-33"]
     fn refresh_matview_replaces_rows() -> Result<()> {
         with_session(|cx| {
             run_sql(cx, "CREATE TABLE t_base AS SELECT 1 AS a")?;

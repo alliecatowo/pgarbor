@@ -5881,7 +5881,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_two_statements() {
         let v = parse("select 1; select 2").expect("parses");
         assert_eq!(v.len(), 2);
@@ -5893,7 +5892,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_empty_strings_yield_nothing() {
         assert!(parse("").expect("parses").is_empty());
         assert!(parse(";;").expect("parses").is_empty());
@@ -5901,14 +5899,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_literal_semicolons() {
         assert_eq!(parse("select ';'; select 2").expect("parses").len(), 2);
         assert_eq!(parse("select $$a;b$$").expect("parses").len(), 1);
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_syntax_error_fails_whole_string() {
         let err = parse("select 1; select 2 3").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -5917,7 +5913,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_select_1_2_is_42601_at_10() {
         let err = parse("select 1 2").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -5926,7 +5921,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
+    #[ignore = "missing: BEGIN ATOMIC function bodies (0A000, SQL-01)"]
     fn parse_begin_atomic_is_one_statement() {
         let v = parse("create function f() returns int language sql begin atomic select 1; select 2; end")
             .expect("parses");
@@ -5934,7 +5929,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_refresh_is_extra() {
         let v = parse("refresh materialized view v").expect("parses");
         assert!(v[0].as_extra().is_some());
@@ -6027,7 +6021,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_one_requires_exactly_one() {
         assert!(parse_one("select 1; select 2").is_err());
         assert!(parse_one("select 1").is_ok());

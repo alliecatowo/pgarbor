@@ -343,14 +343,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn in_memory_database_is_already_bootstrapped() {
         let db = Database::in_memory().expect("in-memory database");
         assert!(!bootstrap_branch(&db, "main").expect("bootstrap"));
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn connect_resolves_role_and_database() {
         let db = Database::in_memory().expect("in-memory database");
         let mut unknown = SessionOptions::default();

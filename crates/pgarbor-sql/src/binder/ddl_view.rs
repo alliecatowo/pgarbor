@@ -566,13 +566,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn view_parameter_is_42p02() {
         assert_eq!(error_state("create view v as select $1"), Some(SqlState::UNDEFINED_PARAMETER));
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn view_column_list_renames_and_checks_count() {
         match bind_sql("create view v(x, y) as select 1, 2") {
             Ok(BoundStatement::CreateView(v)) => {
@@ -595,7 +593,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn unknown_output_column_resolves_to_text() {
         match bind_sql("create view v as select 'a'") {
             Ok(BoundStatement::CreateView(v)) => {

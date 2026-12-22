@@ -138,7 +138,6 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    #[ignore = "needs engine"]
     fn exec_command_prints_table() {
         let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false };
         let _ = args;

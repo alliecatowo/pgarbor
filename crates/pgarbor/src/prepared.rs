@@ -654,7 +654,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01 (parser)"]
     fn parse_prepared_text_counts_statements() {
         assert!(parse_prepared_text("").unwrap().is_none());
         assert!(parse_prepared_text("SELECT 1").unwrap().is_some());
@@ -664,7 +663,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, API-06, API-08, API-09, SQL-41"]
     fn sql_prepare_execute_returns_inner_tag() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -676,7 +674,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, API-06, API-08, API-09, SQL-41"]
     fn duplicate_sql_prepare_is_42p05() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();

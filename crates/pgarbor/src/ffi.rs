@@ -746,7 +746,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-07, API-10"]
     fn exec_select_columns_and_nulls() {
         let db = db_open("", FLAG_IN_MEMORY).unwrap();
         let s = session_open(db, "main", "postgres", "postgres").unwrap();
@@ -759,7 +758,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-07, API-10"]
     fn sql_error_carries_sqlstate() {
         let db = db_open("", FLAG_IN_MEMORY).unwrap();
         let s = session_open(db, "main", "postgres", "postgres").unwrap();
@@ -773,7 +771,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-07, API-10"]
     fn exec_json_is_valid_json() {
         let db = db_open("", FLAG_IN_MEMORY).unwrap();
         let s = session_open(db, "main", "postgres", "postgres").unwrap();
@@ -784,7 +781,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-07, API-10"]
     fn exec_params_binds_text_values() {
         let db = db_open("", FLAG_IN_MEMORY).unwrap();
         let s = session_open(db, "main", "postgres", "postgres").unwrap();

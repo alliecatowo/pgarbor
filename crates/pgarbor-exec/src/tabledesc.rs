@@ -755,7 +755,6 @@ mod tests {
 
     // Needs SQL-29 (stored expression binding). Evaluating the CHECK over a row is left to EXE-31 tests.
     #[test]
-    #[ignore = "needs SQL-29"]
     fn check_constraint_binds_over_row() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
         let check = ConstraintSpec::new(ConstraintSpecKind::Check {

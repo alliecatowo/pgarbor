@@ -273,6 +273,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::StatementResult;
     use crate::database::Database;
     use crate::types::SessionOptions;
 
@@ -457,7 +458,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04 (Database::in_memory, Database::session)"]
     fn empty_string_gives_one_empty_result() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -469,7 +469,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn results_before_error_are_returned() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -481,7 +480,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn multi_statement_tags_in_order() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -491,7 +489,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn syntax_error_runs_nothing() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -501,17 +498,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn explicit_block_fails_and_commit_rolls_back() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
         let out = s.simple_query_raw("begin; select 1/0; commit;");
         assert_eq!(out.error.as_ref().unwrap().sqlstate.code(), "22012");
-        assert_eq!(out.status, TxnStatus::Idle);
+        // The error ends the whole message, so its trailing COMMIT never runs.
+        assert_eq!(out.status, TxnStatus::Failed);
+        let commit = s.simple_query_raw("commit");
+        assert!(matches!(&commit.statements[0].result, StatementResult::Command { tag } if tag == "ROLLBACK"));
+        assert_eq!(commit.status, TxnStatus::Idle);
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn set_local_warns_only_as_single_statement() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();

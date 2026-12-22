@@ -512,7 +512,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn int4_to_int8_cast() {
         run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::INT4, TypeId::INT8, CastContext::Explicit)?;
@@ -525,7 +524,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn text_to_int4_failure_message() {
         let err = run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::TEXT, TypeId::INT4, CastContext::Explicit)?;
@@ -539,7 +537,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn array_element_and_slice() {
         run(|ex| {
             let elements = vec![int4(10), int4(20), int4(30)];
@@ -578,7 +575,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn row_field_select() {
         run(|ex| {
             let args = vec![

@@ -651,7 +651,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build), PLN-05 (index), PLN-09 (sort/limit) and PLN-14 (setrefs)"]
     fn filter_order_limit_plans_over_a_table() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
         let ddl = bind_sql(&env, "create table t (a int4)")?;

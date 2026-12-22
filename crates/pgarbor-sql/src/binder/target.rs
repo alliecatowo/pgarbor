@@ -542,7 +542,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07"]
     fn names_of_casts_use_type_names() {
         assert_eq!(colname("1::int"), "int4");
         assert_eq!(colname("'a'::text"), "text");

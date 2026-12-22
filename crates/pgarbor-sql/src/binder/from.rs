@@ -1132,7 +1132,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05"]
     fn aliased_relation_registers_range_entry_and_namespace() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let ctx = ctx_for(&env);
@@ -1147,7 +1146,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05, SQL-12"]
     fn scalar_set_returning_function_is_named_after_alias() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let ctx = ctx_for(&env);

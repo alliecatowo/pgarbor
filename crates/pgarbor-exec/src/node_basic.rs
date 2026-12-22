@@ -394,7 +394,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn filter_keeps_only_true_rows() -> Result<()> {
         with_ex(|ex| {
             let pulls = Rc::new(Cell::new(0usize));
@@ -409,7 +408,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn project_evaluates_expressions_per_row() -> Result<()> {
         with_ex(|ex| {
             let pulls = Rc::new(Cell::new(0usize));

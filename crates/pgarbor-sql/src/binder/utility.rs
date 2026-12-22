@@ -1337,7 +1337,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-04 (dispatch) and SQL-06 (params)"]
     fn prepare_declared_param_type() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = context(&env);
@@ -1352,7 +1351,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-04 (dispatch) and SQL-09 (coercion)"]
     fn execute_coerces_text_literal_to_int() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let src = SourceMap::new("execute p('1')");

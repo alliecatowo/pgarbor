@@ -254,7 +254,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04/API-05 (Database::in_memory, Session connect) and API-11 (prepared store)"]
     fn activity_and_notify_over_session() {
         let db = Database::in_memory().expect("in-memory database");
         let s = db.session("main", SessionOptions::default()).expect("session");
