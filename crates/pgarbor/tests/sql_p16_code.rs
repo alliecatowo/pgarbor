@@ -157,3 +157,13 @@ fn plpgsql_context_lines_name_only_what_postgresql_names() {
         assert_eq!(e.context.as_deref(), Some(context), "{sql}");
     }
 }
+
+#[test]
+fn every_out_parameter_needs_an_input_that_determines_its_type() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "CREATE FUNCTION a(anycompatiblearray, text) RETURNS TABLE(x anyelement, y anyarray) \
+               LANGUAGE plpgsql AS $$ begin return next; end $$";
+    let e = s.simple_query(sql).expect_err(sql);
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P13", "cannot determine result data type"));
+}
