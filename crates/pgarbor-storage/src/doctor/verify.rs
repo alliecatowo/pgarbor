@@ -3,8 +3,9 @@
 //! Corruption is REPORTED as `Issue`s (verification continues with sibling subtrees); only
 //! non-corruption failures (I/O errors, SQLSTATE class 58/53) abort with `Err`. Distinguish via
 //! `err.sqlstate == SqlState::DATA_CORRUPTED`.
+use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    decode_node, internal_span_key, internal_spans, leaf_spans, max_inline_value, max_key_len, node_capacity,
+    decode_node, internal_span_key, internal_spans, leaf_spans, max_inline_value, node_capacity,
     span_key, span_value, LeafValueRef,
 };
 use crate::btree::overflow::chain_pages;
@@ -70,7 +71,7 @@ pub fn verify_tree(
         label,
         seen_in_tree: HashSet::new(),
         stats: TreeStats::default(),
-        max_key: max_key_len(ps),
+        max_key: max_stored_key_len(ps),
         cap: node_capacity(ps),
         max_inline: max_inline_value(ps),
     };

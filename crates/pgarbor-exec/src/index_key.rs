@@ -47,12 +47,16 @@
 //! with prefix `x`).
 use std::ops::Bound;
 
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::compare::not_distinct;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::registry::type_info;
+use pgarbor_types::physical::{index_tuple_size, StoredColumn};
+use pgarbor_types::tid::rowid_text;
+use pgarbor_types::varlena::Compression;
 use pgarbor_types::{tuple, Datum, TypeId};
 
 use crate::eval;
@@ -242,7 +246,6 @@ pub fn make_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum])
     // carries no rowid suffix. Everything else (non-unique, or unique with a NULL) gets the suffix.
     let own_key = idx.unique && (!has_null || idx.nulls_not_distinct);
     let env: &dyn TypeEnv = &ex.cx.se.env;
-    check_tuple_size(env, idx, &values, &includes)?;
     let mut key = Vec::with_capacity(4 + 16 * values.len() + 8);
     key.extend_from_slice(&index_prefix(idx.oid));
     keycodec::encode_key(env, &idx.key_cols, &values, &mut key)?;
@@ -266,35 +269,67 @@ fn include_values(idx: &IndexDesc, row: &[Datum]) -> Result<Vec<Datum>> {
     Ok(out)
 }
 
-/// [`check_tuple_size`] for the entry of `row` with key values `keys`.
-pub(crate) fn check_row_size(ex: &Executor, idx: &IndexDesc, keys: &[Datum], row: &[Datum]) -> Result<()> {
-    check_tuple_size(&ex.cx.se.env, idx, keys, &include_values(idx, row)?)
-}
-
 /// PG's index tuple size limit (`INDEX_SIZE_MASK`, enforced by `index_form_tuple`).
 pub const MAX_INDEX_TUPLE_SIZE: usize = 8191;
+/// The longest entry of a B-tree (`BTMaxItemSize`): three fit on a page.
+pub const MAX_BTREE_ENTRY_SIZE: usize = 2704;
+/// An entry whose stored form is shorter than this is within every limit.
+const SURELY_SHORT: usize = 512;
 
-/// Enforce PG's index tuple size limit for the entry of a row. PG forms the index tuple over EVERY
-/// index column, INCLUDE columns too.
-/// Size: 8-byte header (plus the null bitmap when a value is NULL), then each non-NULL datum aligned
-/// per `typalign`, with a 4-byte varlena header or the 1-byte short header when packable (payload
-/// of at most 126 bytes, storage other than PLAIN); the total is MAXALIGNed. Over the limit:
-/// 54000 `index row requires N bytes, maximum size is 8191`.
-/// Not modelled: in-line compression of oversized values (`TOAST_INDEX_HACK`), so this is an upper
-/// bound for compressible payloads.
-fn check_tuple_size(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum], includes: &[Datum]) -> Result<()> {
-    let types: Vec<TypeId> = idx.keys.iter().chain(idx.include.iter()).map(|k| k.ty).collect();
-    let has_null = keys.iter().chain(includes).any(|v| v.is_null());
-    let data = tuple_data_size(env, &types, keys.iter().chain(includes))?;
-    let header = if has_null { align_up(8 + types.len().div_ceil(8), 8) } else { 8 };
-    let size = align_up(header + data, 8);
+/// Enforce PG's limits on the length of the entry for row `rowid`, which is about to be stored in `idx`.
+/// PG forms the index tuple over EVERY index column, INCLUDE columns too, and compresses long values
+/// first. `stored` is the length of the entry here.
+pub(crate) fn check_entry_size(ex: &Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum], row: &[Datum], stored: usize) -> Result<()> {
+    // A hash index stores the hash codes of its keys.
+    if stored < SURELY_SHORT || idx.method == IndexMethod::Hash {
+        return Ok(());
+    }
+    let env = &ex.cx.se.env;
+    let snap = env.snapshot();
+    let table = snap.index(idx.oid).and_then(|i| snap.relation(i.table));
+    let default = ex.se().guc.get("default_toast_compression").and_then(|name| Compression::from_name(&name)).unwrap_or_default();
+    let columns: Vec<StoredColumn> = idx
+        .keys
+        .iter()
+        .chain(&idx.include)
+        .map(|key| {
+            let column = key.column.and_then(|attnum| table?.columns.iter().find(|c| c.attnum == attnum));
+            let compression = column.and_then(|c| c.compression).and_then(Compression::from_char).unwrap_or(default);
+            StoredColumn { storage: column.and_then(|c| c.storage), compression, ..StoredColumn::from(key.ty) }
+        })
+        .collect();
+    let mut values = keys.to_vec();
+    values.extend(include_values(idx, row)?);
+    let size = index_tuple_size(env, &columns, &values)?;
     if size > MAX_INDEX_TUPLE_SIZE {
         return Err(PgError::new(
             SqlState::PROGRAM_LIMIT_EXCEEDED,
             format!("index row requires {size} bytes, maximum size is {MAX_INDEX_TUPLE_SIZE}"),
         ));
     }
+    if idx.method == IndexMethod::Btree && size > MAX_BTREE_ENTRY_SIZE {
+        let schema = table.and_then(|t| snap.namespace(t.namespace)).map_or("", |n| n.name.as_str());
+        let table = table.map_or("", |t| t.name.as_str());
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("index row size {size} exceeds btree version 4 maximum {MAX_BTREE_ENTRY_SIZE} for index \"{}\"", idx.name),
+        )
+        .with_detail(format!("Index row references tuple {} in relation \"{table}\".", rowid_text(rowid)?))
+        .with_hint(
+            "Values larger than 1/3 of a buffer page cannot be indexed.\nConsider a function index of an MD5 hash of \
+             the value, or use full text indexing.",
+        )
+        .with_table(schema, table)
+        .with_constraint(&idx.name));
+    }
     Ok(())
+}
+
+impl EntryKey {
+    /// [`check_entry_size`] before this entry of `row` is stored.
+    pub fn check_size(&self, ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+        check_entry_size(ex, idx, rowid, &self.values, row, self.key.len() + self.value.len())
+    }
 }
 
 /// Bytes the non-NULL values take in a PostgreSQL tuple, alignment padding included and the tuple
@@ -719,6 +754,7 @@ mod tests {
             constraint: None,
             method: pgarbor_catalog::model::IndexMethod::Btree,
             exclusion: Vec::new(),
+            without_overlaps: false,
             checks: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
             support: vec![None],
@@ -791,7 +827,15 @@ mod tests {
         let small = make_entry(&mut ex, &idx, 1, &[Datum::Int4(1), Datum::Text("small".to_string())])?;
         assert!(small.is_some());
         let big = Datum::Text("x".repeat(12800));
-        let err = make_entry(&mut ex, &idx, 2, &[Datum::Int4(2), big]).err().expect("oversized tuple must fail");
+        let row = [Datum::Int4(2), big];
+        let entry = make_entry(&mut ex, &idx, 2, &row)?.expect("entry");
+        // It compresses well, as in PostgreSQL.
+        entry.check_size(&ex, &idx, 2, &row)?;
+        let mut state = 1u32;
+        let mut noise = || { state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); char::from(b' ' + (state >> 24) as u8 % 90) };
+        let row = [Datum::Int4(3), Datum::Text((0..12800).map(|_| noise()).collect())];
+        let entry = make_entry(&mut ex, &idx, 3, &row)?.expect("entry");
+        let err = entry.check_size(&ex, &idx, 3, &row).expect_err("oversized tuple must fail");
         assert_eq!(err.sqlstate.code(), "54000");
         Ok(())
     }

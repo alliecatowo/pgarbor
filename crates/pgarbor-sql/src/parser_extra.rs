@@ -13,8 +13,9 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
-use crate::extra_stmt::{GrantedRole, LargeObjectAction, RoutineSetting};
+use crate::extra_stmt::{AlterTablespaceAction, GrantedRole, LargeObjectAction, RoutineSetting};
 use crate::ir::stmt::TransactionStmt;
+use pgarbor_catalog::ddl::tablespace::MovedKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -54,7 +55,7 @@ use crate::syntax_error::location_from_message;
 ///   [TRUSTED] [PROCEDURAL] LANGUAGE|TEMP...}`, `ALTER {SYSTEM|DEFAULT PRIVILEGES|RULE|PUBLICATION|
 ///   SUBSCRIPTION|EXTENSION|TABLESPACE|FOREIGN TABLE|...}`, `SECURITY LABEL`, `IMPORT FOREIGN
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
-///   TABLESPACE|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
+///   FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
 /// `CREATE EXTENSION`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
@@ -173,6 +174,8 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::Do => parse_do(&mut cx),
             Known::DropOwned => parse_drop_owned(&mut cx),
             Known::DropDatabase => parse_drop_database(&mut cx),
+            Known::Tablespace => parse_tablespace(&mut cx),
+            Known::AlterAllInTablespace => parse_alter_all_in_tablespace(&mut cx),
             Known::ReassignOwned => parse_reassign_owned(&mut cx),
             Known::AlterSequence => parse_alter_sequence(&mut cx),
             Known::AlterOperator => parse_alter_operator(&mut cx),
@@ -183,6 +186,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterDefaultPrivileges => parse_alter_default_privileges(&mut cx),
             Known::AlterDatabase => parse_alter_database(&mut cx),
             Known::CreateDatabase => parse_create_database(&mut cx),
+            Known::AlterMaterializedView if is_word(&cx.p.peek_nth_token(3), "ALL") => parse_alter_all_in_tablespace(&mut cx),
             Known::AlterMaterializedView => parse_alter_matview(&mut cx),
             Known::AlterIndex => parse_alter_index(&mut cx),
             Known::AlterView => parse_alter_view(&mut cx),
@@ -225,6 +229,8 @@ enum Known {
     Do,
     DropOwned,
     DropDatabase,
+    Tablespace,
+    AlterAllInTablespace,
     ReassignOwned,
     AlterSequence,
     AlterDomain,
@@ -298,6 +304,9 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["DO"], Known::Do),
     (&["DROP", "OWNED"], Known::DropOwned),
     (&["DROP", "DATABASE"], Known::DropDatabase),
+    (&["CREATE", "TABLESPACE"], Known::Tablespace),
+    (&["ALTER", "TABLESPACE"], Known::Tablespace),
+    (&["DROP", "TABLESPACE"], Known::Tablespace),
     (&["CREATE", "DATABASE"], Known::CreateDatabase),
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
@@ -320,7 +329,6 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "CAST"], "CREATE CAST"),
-    (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -331,11 +339,9 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
-    (&["ALTER", "TABLESPACE"], "ALTER TABLESPACE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["DROP", "CAST"], "DROP CAST"),
-    (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
@@ -472,8 +478,8 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
     } else {
         return None;
     };
-    if kind == "INDEX" && is(2, "ALL") && is(3, "IN") && is(4, "TABLESPACE") {
-        return Some(Known::AlterIndex);
+    if matches!(kind, "INDEX" | "TABLE") && is(2, "ALL") && is(3, "IN") && is(4, "TABLESPACE") {
+        return Some(Known::AlterAllInTablespace);
     }
     let mut i = 2;
     let mut has_if_exists = false;
@@ -518,6 +524,7 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
             Some(Known::AlterPartitionCmd)
         }
         ("VIEW", Some("SET")) | ("VIEW", Some("RESET")) if lparen => Some(Known::AlterView),
+        ("VIEW", Some("SET")) if is(i + 1, "TABLESPACE") => Some(Known::AlterView),
         ("VIEW", Some("ALTER")) => Some(Known::AlterViewColumnDefault),
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
         ("TABLE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTableSetSchema),
@@ -2486,7 +2493,7 @@ fn matview_item(cx: &mut Cx<'_>) -> Result<MatViewItem> {
         return Ok(MatViewItem::Cmd(MatViewCmd::AccessMethod(name)));
     }
     if cx.word("TABLESPACE") {
-        return Ok(MatViewItem::Unsupported("ALTER MATERIALIZED VIEW ... SET TABLESPACE"));
+        return Ok(MatViewItem::Cmd(MatViewCmd::Tablespace(cx.ident()?)));
     }
     cx.expect_token(&Token::LParen)?;
     let options = cx.comma_list(|c| reloption_def(c))?;
@@ -2520,28 +2527,86 @@ fn column_attr_action(cx: &mut Cx<'_>) -> Result<ColumnAttrAction> {
     Ok(ColumnAttrAction::Options(options))
 }
 
+/// `CREATE`, `DROP` and `ALTER TABLESPACE` (gram.y `CreateTableSpaceStmt`, `DropTableSpaceStmt`,
+/// `AlterTblSpcStmt` and the rename and owner forms).
+fn parse_tablespace(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let statement = if cx.word("CREATE") {
+        cx.expect_word("TABLESPACE")?;
+        let name = cx.ident()?;
+        let owner = if cx.word("OWNER") { Some(role_spec(cx)?) } else { None };
+        cx.expect_word("LOCATION")?;
+        let location = cx.string_const().ok_or_else(|| cx.fail_here())?;
+        let options = if cx.word("WITH") { tablespace_options(cx)? } else { Vec::new() };
+        ExtraStatement::CreateTablespace { name, owner, location, options }
+    } else if cx.word("DROP") {
+        cx.expect_word("TABLESPACE")?;
+        let if_exists = parse_if_exists(cx)?;
+        ExtraStatement::DropTablespace { name: cx.ident()?, if_exists }
+    } else {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("TABLESPACE")?;
+        let name = cx.ident()?;
+        let action = if cx.word("RENAME") {
+            cx.expect_word("TO")?;
+            AlterTablespaceAction::RenameTo(cx.ident()?)
+        } else if cx.word("OWNER") {
+            cx.expect_word("TO")?;
+            AlterTablespaceAction::OwnerTo(role_spec(cx)?)
+        } else if cx.word("SET") {
+            AlterTablespaceAction::SetOptions(tablespace_options(cx)?)
+        } else {
+            cx.expect_word("RESET")?;
+            AlterTablespaceAction::ResetOptions(tablespace_options(cx)?)
+        };
+        ExtraStatement::AlterTablespace { name, action }
+    };
+    cx.finish()?;
+    Ok(statement)
+}
+
+fn tablespace_options(cx: &mut Cx<'_>) -> Result<Vec<String>> {
+    cx.expect_token(&Token::LParen)?;
+    let options = cx.comma_list(|c| reloption_def(c))?;
+    cx.expect_token(&Token::RParen)?;
+    Ok(options)
+}
+
+/// `ALTER {TABLE | INDEX | MATERIALIZED VIEW} ALL IN TABLESPACE from [OWNED BY role, ...] SET TABLESPACE to
+/// [NOWAIT]` (gram.y `AlterTableMoveAllStmt`).
+fn parse_alter_all_in_tablespace(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    let kind = if cx.word("TABLE") {
+        MovedKind::Table
+    } else if cx.word("INDEX") {
+        MovedKind::Index
+    } else {
+        cx.expect_word("MATERIALIZED")?;
+        cx.expect_word("VIEW")?;
+        MovedKind::MatView
+    };
+    cx.expect_word("ALL")?;
+    cx.expect_word("IN")?;
+    cx.expect_word("TABLESPACE")?;
+    let from = cx.ident()?;
+    let owners = if cx.word("OWNED") {
+        cx.expect_word("BY")?;
+        role_list(cx)?
+    } else {
+        Vec::new()
+    };
+    cx.expect_word("SET")?;
+    cx.expect_word("TABLESPACE")?;
+    let to = cx.ident()?;
+    let nowait = cx.word("NOWAIT");
+    cx.finish()?;
+    Ok(ExtraStatement::AlterAllInTablespace { kind, from, owners, to, nowait })
+}
+
 /// `ALTER INDEX [IF EXISTS] name action, ...` with `SET (..)`, `RESET (..)` or `SET TABLESPACE t`
-/// (PG `AlterTableStmt` with `OBJECT_INDEX`), and `ALTER INDEX ALL IN TABLESPACE from SET TABLESPACE
-/// to [NOWAIT]` (PG `AlterTableMoveAllStmt`). The `OWNED BY` role filter is 0A000.
+/// (PG `AlterTableStmt` with `OBJECT_INDEX`).
 fn parse_alter_index(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("INDEX")?;
-    if cx.word("ALL") {
-        cx.expect_word("IN")?;
-        cx.expect_word("TABLESPACE")?;
-        let from = cx.ident()?;
-        if cx.word("OWNED") {
-            cx.expect_word("BY")?;
-            role_list(cx)?;
-            return Ok(unsupported("ALTER INDEX ALL IN TABLESPACE ... OWNED BY"));
-        }
-        cx.expect_word("SET")?;
-        cx.expect_word("TABLESPACE")?;
-        let to = cx.ident()?;
-        cx.word("NOWAIT");
-        cx.finish()?;
-        return Ok(ExtraStatement::AlterIndexAllInTablespace { from, to });
-    }
     let if_exists = parse_if_exists(cx)?;
     let name = cx.object_name()?;
     let actions = cx.comma_list(|c| rel_option_action(c, true))?;
@@ -2556,7 +2621,7 @@ fn parse_alter_view(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("VIEW")?;
     let if_exists = parse_if_exists(cx)?;
     let name = cx.object_name()?;
-    let actions = cx.comma_list(|c| rel_option_action(c, false))?;
+    let actions = cx.comma_list(|c| rel_option_action(c, true))?;
     cx.finish()?;
     Ok(ExtraStatement::AlterView { if_exists, name, actions })
 }
@@ -3293,7 +3358,7 @@ mod tests {
         );
         assert_eq!(
             ok("ALTER INDEX ALL IN TABLESPACE a SET TABLESPACE b NOWAIT"),
-            ExtraStatement::AlterIndexAllInTablespace { from: ident("a"), to: ident("b") }
+            ExtraStatement::AlterAllInTablespace { kind: MovedKind::Index, from: ident("a"), owners: Vec::new(), to: ident("b"), nowait: true }
         );
         assert_eq!(
             ok("ALTER VIEW v SET (check_option = LOCAL)"),

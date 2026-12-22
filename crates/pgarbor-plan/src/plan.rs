@@ -273,6 +273,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&n.left, &n.right],
             NodeKind::Append(n) => n.children.iter().collect(),
             NodeKind::Materialize(n) => vec![&n.input],
+            NodeKind::Memoize(n) => vec![&n.input],
             NodeKind::LockRows(n) => vec![&n.input],
             NodeKind::BindCtes(n) => vec![&n.input],
             NodeKind::ModifyTable(n) => vec![&n.input],
@@ -307,6 +308,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&mut n.left, &mut n.right],
             NodeKind::Append(n) => n.children.iter_mut().collect(),
             NodeKind::Materialize(n) => vec![&mut n.input],
+            NodeKind::Memoize(n) => vec![&mut n.input],
             NodeKind::LockRows(n) => vec![&mut n.input],
             NodeKind::BindCtes(n) => vec![&mut n.input],
             NodeKind::ModifyTable(n) => vec![&mut n.input],
@@ -366,6 +368,8 @@ pub enum NodeKind {
     Append(AppendNode),
     /// Buffers its input so it can be rescanned (inner side of a nested loop).
     Materialize(Box<MaterializeNode>),
+    /// The inner side of a nested loop with a cache in front of it.
+    Memoize(Box<MemoizeNode>),
     /// `SELECT ... FOR UPDATE/SHARE`.
     LockRows(Box<LockRowsNode>),
     /// Gives the WITH queries of a level the outer columns they read.
@@ -416,8 +420,7 @@ pub struct SeqScan {
     /// System columns appended after that slot, by `attnum` (module docs).
     pub system: Vec<i16>,
     /// Per attnum-1: the column is read by some ancestor expression (others may stay Null).
-    /// v1: the planner always sets every entry to `true` (column pruning is a later optimization; the
-    /// executor must still honor `false` entries by leaving the slot Null if it wants to).
+    /// Computed by `narrow` (amendment pgarbor-plan-narrow-rows).
     pub needed: Vec<bool>,
     /// `TABLESAMPLE`: the rows are sampled before `filter` is applied.
     pub sample: Option<Box<TableSample>>,
@@ -726,7 +729,21 @@ pub struct FunctionItem {
 pub struct FunctionScan {
     pub funcs: Vec<FunctionItem>,
     pub with_ordinality: bool,
+    /// The name of the range table entry (EXPLAIN).
+    pub alias: String,
+    /// Schema of the function, if there is only one (EXPLAIN).
+    pub schema: String,
     pub filter: Option<BoundExpr>,
+}
+
+impl FunctionScan {
+    /// The name of the function, if there is only one and it is not a value with a syntax of its own (`CURRENT_DATE`).
+    pub fn function_name(&self) -> Option<&str> {
+        match self.funcs.as_slice() {
+            [FunctionItem { expr: BoundExpr { kind: ExprKind::FuncCall(call), .. }, .. }] => Some(&call.name),
+            _ => None,
+        }
+    }
 }
 
 /// CTE reference. Output row: the CTE's output columns. `filter` over that row.
@@ -817,6 +834,8 @@ pub enum JoinType {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct NestedLoopNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub outer: PlanNode,
     pub inner: PlanNode,
@@ -833,6 +852,8 @@ pub struct NestedLoopNode {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct HashJoinNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub outer: PlanNode,
     pub inner: PlanNode,
@@ -858,6 +879,8 @@ pub struct MergeKey {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeJoinNode {
+    /// An outer row has at most one partner by the conditions on the keys (EXPLAIN `Inner Unique`).
+    pub inner_unique: bool,
     pub join_type: JoinType,
     pub left: PlanNode,
     pub right: PlanNode,
@@ -910,6 +933,8 @@ pub struct AggregateNode {
     pub group_keys: Vec<BoundExpr>,
     pub aggs: Vec<AggCall>,
     pub grouping_sets: Option<Vec<Vec<usize>>>,
+    /// Groups expected for each grouping set, or for the one there is without them. Hash tables are made for so many.
+    pub expected_groups: Vec<f64>,
     pub having: Option<BoundExpr>,
 }
 
@@ -1068,6 +1093,19 @@ pub struct AppendNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterializeNode {
     pub input: PlanNode,
+}
+
+/// `Memoize`: keeps the rows its input returned for the values of `keys`, and returns them again when the enclosing nested
+/// loop restarts it with the same ones. Output = input rows.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoizeNode {
+    pub input: PlanNode,
+    /// The parameters of the nested loop that the input reads (`OuterRef { levels_up: 0, .. }`).
+    pub keys: Vec<BoundExpr>,
+    /// `Cache Mode: binary`: values are the same only if their bytes are, since the input may tell them apart. Otherwise
+    /// the input only compares them with `=`.
+    pub binary: bool,
 }
 
 /// Row lock strengths (same as `pgarbor_sql::ir::LockStrength`).

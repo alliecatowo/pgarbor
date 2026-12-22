@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 pub(crate) mod agg;
 pub(crate) mod funcs;
 pub(crate) mod io;
+pub mod period;
 
 /// Lease ID of range behavior PGArbor does not implement.
 const LEASE: &str = "TYP-RANGE";

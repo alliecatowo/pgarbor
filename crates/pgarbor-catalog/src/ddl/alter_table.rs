@@ -836,6 +836,16 @@ impl<'a> CatalogTxn<'a> {
                         &pts,
                     ));
                 }
+                if c.period && pf.len() + 1 == c.columns.len() {
+                    // The two sides have the same type, so `&&` is that of the referenced index.
+                    let class = index_am::default_opclass(&env, pt, IndexMethod::Gist);
+                    let class = class.ok_or_else(|| errors::no_default_opclass(&pt.to_string(), "gist"))?;
+                    let overlaps = index_am::compare_operator(&env, class, index_am::Compare::Overlap)?;
+                    for operators in [&mut pf, &mut pp, &mut ff] {
+                        operators.push(overlaps);
+                    }
+                    continue;
+                }
                 match (eq_operator(&env, pt, ft), eq_operator(&env, pt, pt), eq_operator(&env, ft, ft)) {
                     (Some(a), Some(b), Some(d)) => {
                         pf.push(a);
@@ -868,6 +878,16 @@ impl<'a> CatalogTxn<'a> {
         let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
         for (ix_oid, positions) in &index_updates {
             let Some(ix) = snap.index(*ix_oid) else { continue };
+            let constraint = ix.constraint.filter(|_| ix.exclusion).and_then(|c| snap.constraint(c));
+            if constraint.is_some_and(|c| c.period) && positions.contains(&(usize::from(ix.n_key_columns) - 1)) {
+                let base = env.type_info(pgarbor_types::registry::base_type(&env, new_type.oid));
+                if !base.is_some_and(|t| t.is_range() || t.is_multirange()) {
+                    return Err(PgError::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!("column \"{}\" in WITHOUT OVERLAPS is not a range or multirange type", old_col.name),
+                    ));
+                }
+            }
             for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                 let Some(key) = ix.keys.get(p) else { continue };
                 let was_default = Some(key.opclass) == index_am::default_opclass_of(&env, old_col.type_id.oid, ix.am_oid());

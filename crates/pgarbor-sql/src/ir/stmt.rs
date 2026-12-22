@@ -23,10 +23,11 @@ use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::*;
+use pgarbor_catalog::ddl::tablespace::MovedKind;
 use pgarbor_catalog::ddl::trigger::{TriggerSelector, TriggerSpec};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{
-    Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
+    Function, GeneratedKind, IdentityKind, ObjClass, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
 };
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::TypeId;
@@ -516,6 +517,8 @@ pub enum AlterTableCmd {
     SetLogged(bool),
     /// `set_access_method`; `None` is `DEFAULT` (`default_table_access_method`).
     SetAccessMethod(Option<String>),
+    /// `alter_relation_tablespace`.
+    SetTablespace(String),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
@@ -655,10 +658,36 @@ pub enum AlterAction {
     /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
     /// by the executor after the transaction-block check.
     DatabaseTablespace { name: String, tablespace: String },
+    /// `rename_tablespace(name, new_name)`.
+    RenameTablespace { name: String, new_name: String },
+    /// `alter_tablespace_options(name, set, reset)`.
+    TablespaceOptions { name: String, set: Vec<String>, reset: Vec<String> },
+    MoveAllInTablespace(MoveAllInTablespace),
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
     /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
     Routine { tag: &'static str, inner: Box<AlterAction> },
+}
+
+/// `ALTER {TABLE | INDEX | MATERIALIZED VIEW} ALL IN TABLESPACE from [OWNED BY owners] SET TABLESPACE to [NOWAIT]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveAllInTablespace {
+    pub kind: MovedKind,
+    pub from: String,
+    /// Empty without `OWNED BY`.
+    pub owners: Vec<Oid>,
+    pub to: String,
+    pub nowait: bool,
+}
+
+/// CREATE TABLESPACE.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundCreateTablespace {
+    pub name: String,
+    pub owner: Option<String>,
+    pub location: String,
+    /// `name=value` strings.
+    pub options: Vec<String>,
 }
 
 impl AlterAction {
@@ -707,6 +736,13 @@ impl AlterAction {
             | AlterAction::DatabaseOptions { .. }
             | AlterAction::DatabaseRefreshCollation { .. }
             | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
+            AlterAction::RenameTablespace { .. } | AlterAction::TablespaceOptions { .. } => "ALTER TABLESPACE",
+            AlterAction::MoveAllInTablespace(m) => match m.kind {
+                MovedKind::Table => "ALTER TABLE",
+                MovedKind::Index => "ALTER INDEX",
+                MovedKind::MatView => "ALTER MATERIALIZED VIEW",
+            },
+            AlterAction::Owner { addr, .. } if addr.class == ObjClass::Tablespace => "ALTER TABLESPACE",
             AlterAction::Owner { .. } => "ALTER OWNER",
             AlterAction::Routine { tag, .. } => tag,
         }
@@ -1236,6 +1272,8 @@ pub enum BoundStatement {
     Alter(Box<AlterAction>),
     Drop(Box<BoundDrop>),
     DropDatabase { name: String, if_exists: bool, force: bool },
+    CreateTablespace(Box<BoundCreateTablespace>),
+    DropTablespace { name: String, if_exists: bool },
     Comment { addr: ObjectAddress, text: Option<String> },
     /// `ALTER LARGE OBJECT` / `COMMENT ON LARGE OBJECT` (amendment pgarbor-large-objects).
     LargeObject { oid: Oid, change: LargeObjectChange },
@@ -1257,7 +1295,8 @@ pub enum BoundStatement {
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },
-    Maintenance { kind: MaintenanceKind, targets: Vec<Oid> },
+    /// `tablespace` is where REINDEX (TABLESPACE name) puts the rebuilt indexes.
+    Maintenance { kind: MaintenanceKind, targets: Vec<Oid>, tablespace: Option<String> },
     /// `VACUUM` / `ANALYZE` (amendment pgarbor-sql-statistics).
     Vacuum(Box<BoundVacuum>),
 
@@ -1349,6 +1388,8 @@ impl BoundStatement {
             BoundStatement::Alter(a) => a.tag().into(),
             BoundStatement::Drop(d) => format!("DROP {}", drop_kind_word(d.kind)),
             BoundStatement::DropDatabase { .. } => "DROP DATABASE".into(),
+            BoundStatement::CreateTablespace(_) => "CREATE TABLESPACE".into(),
+            BoundStatement::DropTablespace { .. } => "DROP TABLESPACE".into(),
             BoundStatement::Comment { .. } => "COMMENT".into(),
             BoundStatement::LargeObject { change: LargeObjectChange::Comment(_), .. } => "COMMENT".into(),
             BoundStatement::LargeObject { change: LargeObjectChange::Owner(_), .. } => "ALTER LARGE OBJECT".into(),

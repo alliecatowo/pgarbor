@@ -507,6 +507,13 @@ pub(crate) fn expr_volatile(e: &BoundExpr) -> bool {
     })
 }
 
+/// PG `contain_volatile_functions` of an expression with the sub-queries in it.
+pub(crate) fn calls_volatile(e: &BoundExpr) -> bool {
+    let mut queries = Vec::new();
+    collect_sublinks(e, &mut queries);
+    expr_volatile(e) || queries.into_iter().any(contain_volatile)
+}
+
 /// PG `contain_volatile_functions` over the whole query tree.
 fn contain_volatile(q: &BoundQuery) -> bool {
     block_exprs(q).into_iter().any(|e| expr_volatile(e)) || child_queries(q).into_iter().any(contain_volatile)

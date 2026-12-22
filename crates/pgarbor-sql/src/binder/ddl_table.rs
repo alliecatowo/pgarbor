@@ -81,7 +81,7 @@ use super::types;
 use crate::diag;
 use crate::ir::{BoundCreateTableAs, BoundQuery, BoundStatement};
 use crate::names::{fold_ident, QualName};
-use crate::table_layout::{LikeClause, TableElement, TableLayout};
+use crate::table_layout::{Clause, LikeClause, TableElement, TableLayout};
 
 /// heap.c `CheckAttributeType` with `CHKATYPE_IS_VIRTUAL`: 0A000 for a user-defined column type.
 pub(super) fn check_virtual_generated_type(col_name: &str, type_oid: Oid) -> Result<()> {
@@ -627,7 +627,7 @@ fn transform_column(
 /// A constraint of the statement, bound in the phase PostgreSQL processes its kind.
 struct PendingConstraint<'a> {
     pos: Option<u32>,
-    index_options: Vec<String>,
+    clause: Option<&'a Clause>,
     source: ConstraintSource<'a>,
 }
 
@@ -661,16 +661,24 @@ impl PendingConstraint<'_> {
             ConstraintSource::Table(tc) => Some(ddl_constraint::bind_table_constraint(b, tc, tctx)?),
         };
         Ok(spec.map(|mut s| {
-            s.index_options = self.index_options.clone();
+            place_constraint_index(&mut s, self.clause);
             s
         }))
+    }
+}
+
+/// Gives a constraint the `WITH (...)` and `USING INDEX TABLESPACE name` written for its index.
+pub(super) fn place_constraint_index(spec: &mut ConstraintSpec, clause: Option<&Clause>) {
+    if let Some(clause) = clause {
+        spec.index_options.clone_from(&clause.index_options);
+        spec.index_tablespace.clone_from(&clause.index_tablespace);
     }
 }
 
 /// The constraints of the statement in written order (sqlparser keeps column and table constraints apart).
 fn pending_constraints<'a>(
     ct: &'a CreateTable,
-    layout: &TableLayout,
+    layout: &'a TableLayout,
     columns: &[ColumnSpec],
     written: &[usize],
 ) -> Vec<PendingConstraint<'a>> {
@@ -688,7 +696,7 @@ fn pending_constraints<'a>(
             let clause = clauses.and_then(|c| c.get(j));
             out.push(PendingConstraint {
                 pos: clause.map(|c| c.pos),
-                index_options: clause.map(|c| c.index_options.clone()).unwrap_or_default(),
+                clause,
                 source: ConstraintSource::Column { column: column.name.clone(), option },
             });
         }
@@ -697,7 +705,7 @@ fn pending_constraints<'a>(
         let clause = layout.constraint(i).and_then(|e| e.clauses.first());
         out.push(PendingConstraint {
             pos: clause.map(|c| c.pos),
-            index_options: clause.map(|c| c.index_options.clone()).unwrap_or_default(),
+            clause,
             source: ConstraintSource::Table(tc),
         });
     }
@@ -716,7 +724,7 @@ fn bind_key_constraints(
     let mut out: Vec<ConstraintSpec> = Vec::new();
     for p in pending.iter().filter(|p| p.is_key()) {
         let at = |e: PgError| match e.sqlstate {
-            SqlState::DUPLICATE_COLUMN => diag::with_position(e, p.pos),
+            SqlState::DUPLICATE_COLUMN | SqlState::DATATYPE_MISMATCH => diag::with_position(e, p.pos),
             _ => e,
         };
         let Some(spec) = p.bind(b, tctx).map_err(at)? else { continue };
@@ -750,13 +758,13 @@ fn bind_key_constraints(
 /// `transformIndexConstraints` creates one index for constraints over the same key (`PRIMARY KEY (a),
 /// UNIQUE (a)`): the primary key, else the first one, stays and takes the other's name if it has none.
 fn merge_equal_keys(mut specs: Vec<ConstraintSpec>) -> Vec<ConstraintSpec> {
-    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool)> {
+    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool, bool)> {
         let (columns, include, nulls) = match &c.kind {
             ConstraintSpecKind::PrimaryKey { columns, include } => (columns, include, false),
             ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => (columns, include, *nulls_not_distinct),
             _ => return None,
         };
-        Some((columns, include, nulls, c.deferrable, c.initially_deferred))
+        Some((columns, include, nulls, c.deferrable, c.initially_deferred, c.period))
     }
     specs.sort_by_key(|c| !matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. }));
     let mut out: Vec<ConstraintSpec> = Vec::with_capacity(specs.len());
@@ -1100,26 +1108,27 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
 // ---------------------------------------------------------------------------------------------
 
 /// Rejects CREATE TABLE forms PGArbor does not implement (0A000) and syntax PostgreSQL does not have.
-/// Take the access method marker off the table name (`parser::TABLE_AM_MARKER`), bind the
-/// statement and record the method on the resulting table spec.
+/// Take the markers of `USING method` and `TABLESPACE name` off the table name, bind the statement and record
+/// both on the resulting table spec.
 fn with_access_method(
     b: &mut Binder,
     ct: &CreateTable,
     bind: fn(&mut Binder, &CreateTable) -> Result<BoundStatement>,
 ) -> Result<BoundStatement> {
-    let marked = ct.name.0.first().and_then(|p| p.as_ident());
-    let Some(am) = marked.and_then(|i| i.value.strip_prefix(crate::parser::TABLE_AM_MARKER)) else {
+    let mut marked = ct.clone();
+    let access_method = crate::names::take_marked(&mut marked.name, crate::parser::TABLE_AM_MARKER);
+    let tablespace = crate::names::take_marked(&mut marked.name, crate::parser::TABLESPACE_MARKER);
+    if access_method.is_none() && tablespace.is_none() {
         return bind(b, ct);
-    };
-    let am = am.to_string();
-    let mut ct = ct.clone();
-    ct.name.0.remove(0);
-    let mut statement = bind(b, &ct)?;
-    match &mut statement {
-        BoundStatement::CreateTable(spec) => spec.extra.access_method = Some(am),
-        BoundStatement::CreateTableAs(ctas) => ctas.table.extra.access_method = Some(am),
-        _ => {}
     }
+    let mut statement = bind(b, &marked)?;
+    let extra = match &mut statement {
+        BoundStatement::CreateTable(spec) => &mut spec.extra,
+        BoundStatement::CreateTableAs(ctas) => &mut ctas.table.extra,
+        _ => return Ok(statement),
+    };
+    extra.access_method = access_method;
+    extra.tablespace = tablespace;
     Ok(statement)
 }
 

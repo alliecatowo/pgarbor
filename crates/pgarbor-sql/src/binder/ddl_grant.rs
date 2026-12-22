@@ -98,6 +98,7 @@ impl ObjType {
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
             ObjType::Language => acl_mode::ALL_LANGUAGE,
             ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
+            ObjType::Tablespace => acl_mode::CREATE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
             ObjType::Tablespace => AclObject::Tablespace.all_privileges(),
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
@@ -799,10 +800,9 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("tablespace") => {
             for name in names {
                 let name = single_name(b, name)?;
-                let space = pgarbor_catalog::builtin::TABLESPACES.iter().find(|t| t.name == name).ok_or_else(|| {
-                    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))
-                })?;
-                let target = GrantTarget::Object(ObjectAddress::new(ObjClass::Tablespace, space.oid));
+                let space = env.snapshot().tablespace_by_name(&name).map(|t| t.oid);
+                let space = space.ok_or_else(|| cat_errors::tablespace_does_not_exist(&name))?;
+                let target = GrantTarget::Object(ObjectAddress::new(ObjClass::Tablespace, space));
                 out.push(Resolved { target, name, is_sequence: false, relation: None });
             }
             ObjType::Tablespace

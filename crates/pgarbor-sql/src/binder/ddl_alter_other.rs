@@ -25,8 +25,10 @@
 //! Name resolution of the altered object uses `env.lookup_class` / `lookup_type` / schema lookup with
 //! the exact PG error texts (`relation "s" does not exist` 42P01, `type "t" does not exist` 42704,
 //! `schema "s" does not exist` 3F000, `sequence "s" does not exist`? -> 42P01 `relation`).
-use crate::extra_stmt::{LargeObjectAction, RoutineSetting};
-use crate::ir::LargeObjectChange;
+use crate::extra_stmt::{AlterTablespaceAction, ExtraStatement, LargeObjectAction, RoutineSetting};
+use crate::ir::{BoundCreateTablespace, LargeObjectChange, MoveAllInTablespace};
+use pgarbor_catalog::ddl::tablespace::MovedKind;
+use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
@@ -579,6 +581,70 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
     }
 }
 
+/// `CREATE`, `DROP` and `ALTER TABLESPACE`. Names are looked up when the statement runs, after the check that it is
+/// not in a transaction block.
+pub fn bind_tablespace(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
+    match stmt {
+        ExtraStatement::CreateTablespace { name, owner, location, options } => {
+            let owner = match owner {
+                Some(id) if id.quote_style.is_none() => match id.value.to_ascii_lowercase().as_str() {
+                    "current_user" | "current_role" => b.env.snapshot().role_name(b.env.current_user()).map(str::to_string),
+                    "session_user" => b.env.snapshot().role_name(b.env.session_user()).map(str::to_string),
+                    _ => Some(b.ident(id)),
+                },
+                Some(id) => Some(b.ident(id)),
+                None => None,
+            };
+            Ok(BoundStatement::CreateTablespace(Box::new(BoundCreateTablespace {
+                name: b.ident(name),
+                owner,
+                location: location.clone(),
+                options: options.clone(),
+            })))
+        }
+        ExtraStatement::DropTablespace { name, if_exists } => {
+            Ok(BoundStatement::DropTablespace { name: b.ident(name), if_exists: *if_exists })
+        }
+        ExtraStatement::AlterTablespace { name, action } => {
+            let name = b.ident(name);
+            Ok(alter(match action {
+                AlterTablespaceAction::RenameTo(id) => AlterAction::RenameTablespace { name, new_name: b.ident(id) },
+                AlterTablespaceAction::OwnerTo(id) => {
+                    let new_owner = ident_role(b, id)?;
+                    let space = b.env.snapshot().tablespace_by_name(&name).map(|t| t.oid);
+                    let space = space.ok_or_else(|| errors::tablespace_does_not_exist(&name))?;
+                    AlterAction::Owner { addr: ObjectAddress::new(ObjClass::Tablespace, space), new_owner }
+                }
+                AlterTablespaceAction::SetOptions(set) => {
+                    AlterAction::TablespaceOptions { name, set: set.clone(), reset: Vec::new() }
+                }
+                AlterTablespaceAction::ResetOptions(names) => {
+                    if names.iter().any(|n| n.contains('=')) {
+                        let e = "RESET must not include values for parameters";
+                        return Err(PgError::new(SqlState::SYNTAX_ERROR, e));
+                    }
+                    AlterAction::TablespaceOptions { name, set: Vec::new(), reset: names.clone() }
+                }
+            }))
+        }
+        _ => Err(PgError::internal("bind_tablespace: not a tablespace statement")),
+    }
+}
+
+/// `ALTER {TABLE | INDEX | MATERIALIZED VIEW} ALL IN TABLESPACE`.
+pub fn bind_alter_all_in_tablespace(
+    b: &mut Binder,
+    kind: MovedKind,
+    from: &Ident,
+    owners: &[Ident],
+    to: &Ident,
+    nowait: bool,
+) -> Result<BoundStatement> {
+    let owners = owners.iter().map(|id| ident_role(b, id)).collect::<Result<Vec<_>>>()?;
+    let (from, to) = (b.ident(from), b.ident(to));
+    Ok(alter(AlterAction::MoveAllInTablespace(MoveAllInTablespace { kind, from, owners, to, nowait })))
+}
+
 /// `ExtraStatement::AlterMaterializedView`.
 pub fn bind_alter_matview(
     b: &mut Binder,
@@ -640,8 +706,12 @@ pub fn bind_alter_matview_cmds(
     if cmds.iter().filter(|c| matches!(c, MatViewCmd::AccessMethod(_))).count() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET ACCESS METHOD subcommands"));
     }
+    if cmds.iter().filter(|c| matches!(c, MatViewCmd::Tablespace(_))).count() > 1 {
+        return Err(super::ddl_alter::multiple_set_tablespace());
+    }
     for cmd in cmds {
         match cmd {
+            MatViewCmd::Tablespace(name) => commands.push(AlterTableCmd::SetTablespace(b.ident(name))),
             MatViewCmd::AccessMethod(method) => {
                 commands.push(AlterTableCmd::SetAccessMethod(method.as_ref().map(|m| b.ident(m))));
             }
@@ -651,8 +721,8 @@ pub fn bind_alter_matview_cmds(
             MatViewCmd::Options(RelOptionAction::ResetOptions(names)) => {
                 commands.push(AlterTableCmd::SetOptions { set: Vec::new(), reset: names.clone() });
             }
-            MatViewCmd::Options(RelOptionAction::SetTablespace(_)) => {
-                return Err(unsupported("ALTER MATERIALIZED VIEW ... SET TABLESPACE"));
+            MatViewCmd::Options(RelOptionAction::SetTablespace(name)) => {
+                commands.push(AlterTableCmd::SetTablespace(b.ident(name)));
             }
             MatViewCmd::ClusterOn(index) => {
                 let target = match index {

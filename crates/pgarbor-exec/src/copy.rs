@@ -459,6 +459,10 @@ impl Reader {
                         };
                         (parsed, ..) = again.ok_or_else(|| PgError::internal("converted COPY line is incomplete"))?;
                     }
+                    // An empty line is one empty field, but the row of a table without columns.
+                    if ncols == 0 && text.is_empty() {
+                        parsed = Parsed::Row(Vec::new());
+                    }
                     self.record = Some(text.into_owned());
                 }
                 self.pos += used;
@@ -1331,6 +1335,9 @@ impl Place {
 
 /// `HEADER MATCH`: the header fields must be the names of the copied columns.
 fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField]) -> Result<()> {
+    if attnums.is_empty() && !fields.is_empty() {
+        return Err(bad_format("extra data after last expected column"));
+    }
     if fields.len() != attnums.len() {
         return Err(bad_format(format!(
             "wrong number of fields in header line: got {}, expected {}",
@@ -1490,7 +1497,8 @@ impl CopyFrom<'_> {
                 Ok(None | Some(Parsed::Eod)) if header && self.fmt.opts.header_match => {
                     // An empty input has an empty header line.
                     place.record.get_or_insert_with(String::new);
-                    check_header(self.td, self.attnums, self.fmt, &[csv_field(Vec::new(), true, self.fmt)]).map(|()| true)
+                    let empty = [csv_field(Vec::new(), true, self.fmt)];
+                    check_header(self.td, self.attnums, self.fmt, &empty[..self.attnums.len().min(1)]).map(|()| true)
                 }
                 Ok(None | Some(Parsed::Eod)) => Ok(true),
                 Ok(Some(Parsed::Row(fields))) if header => {
@@ -1629,6 +1637,17 @@ mod tests {
 
     fn s(v: &str) -> Option<Vec<u8>> {
         Some(v.as_bytes().to_vec())
+    }
+
+    /// PostgreSQL 18.6: every empty line is a row of a table without columns.
+    #[test]
+    fn a_table_without_columns_takes_empty_lines() {
+        for format in [CopyFormat::Text, CopyFormat::Csv] {
+            let o = opts(format);
+            assert_eq!(read_all(b"\n\n", 1, &o, 0).expect("rows"), vec![Vec::new(), Vec::new()]);
+            assert_eq!(read_all(b"\n", 1, &o, 1).expect("rows").first().map(Vec::len), Some(1));
+            assert_eq!(read_all(b"a\n", 1, &o, 0).expect("rows").first().map(Vec::len), Some(1));
+        }
     }
 
     #[test]

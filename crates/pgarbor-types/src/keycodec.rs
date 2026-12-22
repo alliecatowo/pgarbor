@@ -148,6 +148,10 @@ fn encode_typed_value(
         (Some(types), Datum::Record(fields)) if types.len() == fields.len() => {
             put_anonymous_record(env, &types, fields, out)
         }
+        (Some(types), Datum::Array(a)) if a.elem == oids::RECORD => put_items(a, out, |item, out| match item {
+            Datum::Record(fields) if types.len() == fields.len() => put_anonymous_record(env, &types, fields, out),
+            _ => encode_body(env, a.elem, item, declared_elems, out),
+        }),
         _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };
     if let Err(e) = body {
@@ -680,13 +684,18 @@ fn encode_body(
 }
 
 fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
+    put_items(a, out, |item, out| encode_body(env, elem, item, declared_elems, out))
+}
+
+/// The items of an array, each written by `put`, then its dimensions.
+fn put_items(a: &Array, out: &mut Vec<u8>, mut put: impl FnMut(&Datum, &mut Vec<u8>) -> Result<()>) -> Result<()> {
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, elem, item, declared_elems, out)?;
+            put(item, out)?;
         }
     }
     out.push(0x01);

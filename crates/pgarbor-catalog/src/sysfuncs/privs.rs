@@ -673,16 +673,12 @@ fn resolve_language(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
 }
 
 fn resolve_tablespace(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
+    let snap = env.snapshot();
     let space = match r {
-        Ref::Name(s) => Some(builtin::TABLESPACES.iter().find(|t| t.name == s).ok_or_else(|| {
-            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{s}\" does not exist"))
-        })?),
-        Ref::Id(o) => builtin::TABLESPACES.iter().find(|t| t.oid == o),
+        Ref::Name(s) => Some(snap.tablespace_by_name(s).ok_or_else(|| crate::errors::tablespace_does_not_exist(s))?),
+        Ref::Id(o) => snap.tablespace(o),
     };
-    Ok(space.map(|t| {
-        let acl = env.snapshot().builtin_object_acl(t.oid).cloned();
-        Owned { owner: t.owner, acl, kind: AclObject::Tablespace, catalog_table: false }
-    }))
+    Ok(space.map(|t| Owned { owner: t.owner, acl: t.acl.clone(), kind: AclObject::Tablespace, catalog_table: false }))
 }
 
 fn resolve_type(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {

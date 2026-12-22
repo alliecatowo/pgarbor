@@ -159,8 +159,7 @@ pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Re
     cx.txn.delete_fresh(&position_key(relid, version.slot))
 }
 
-/// Forget the places of all rows of `relid`, whose storage is replaced. `latest`: also what other
-/// transactions committed since the statement's snapshot.
+/// Forget the places of all rows of `relid`, whose storage is replaced.
 pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<()> {
     delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)
 }
@@ -170,11 +169,7 @@ pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, uppe
     loop {
         cx.txn.check_interrupts()?;
         let (from, to) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));
-        let batch = if latest {
-            cx.txn.latest_scan_vec(from, to, SCAN_BATCH)?
-        } else {
-            kv_scan_vec(&*cx.txn, from, to, SCAN_BATCH)?
-        };
+        let batch = kv_scan_vec(&*cx.txn, from, to, SCAN_BATCH)?;
         for (key, _) in &batch {
             // As of the latest commit means that nobody else can write to the relation.
             if latest { cx.txn.delete_fresh(key)? } else { cx.txn.delete(key).map(|_| ())? }

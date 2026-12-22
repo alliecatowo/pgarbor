@@ -1,7 +1,8 @@
 //! Batch application and bottom-up bulk build. Lease STO-10.
 #[allow(unused_imports)]
+use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    encode_node, max_inline_value, max_key_len, node_capacity, InternalEntry, InternalNode, LeafEntry,
+    encode_node, max_inline_value, node_capacity, InternalEntry, InternalNode, LeafEntry,
     LeafNode, LeafValue, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
 };
 #[allow(unused_imports)]
@@ -65,7 +66,7 @@ pub fn build_from_sorted(
     items: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>,
 ) -> Result<PageId> {
     let page_size = sink.page_size();
-    let max_key = max_key_len(page_size);
+    let max_key = max_stored_key_len(page_size);
     let max_inline = max_inline_value(page_size);
     let mut builder = Builder::new(page_size);
     let mut last_key: Option<Vec<u8>> = None;
@@ -569,7 +570,7 @@ mod tests {
     #[test]
     fn build_rejects_long_key() {
         let mut sink = MemSink::new(8192);
-        let long = vec![b'x'; max_key_len(8192) + 1];
+        let long = vec![b'x'; max_stored_key_len(8192) + 1];
         let err = build(&mut sink, &[(long, b"v".to_vec())]).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
     }

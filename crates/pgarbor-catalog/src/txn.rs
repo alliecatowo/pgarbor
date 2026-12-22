@@ -108,6 +108,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) created_for_acl: Vec<(ObjKind, Oid)>,
     /// OIDs this statement removed.
     pub(crate) removed: std::collections::BTreeSet<Oid>,
+    /// Where relations go that name no tablespace.
+    pub(crate) tablespaces: crate::ddl::tablespace::TablespaceSettings,
     /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
     version: Option<RowVersion>,
 }
@@ -130,6 +132,7 @@ impl<'a> CatalogTxn<'a> {
             changed: false,
             changed_shared: false,
             outcome: DdlOutcome::default(),
+            tablespaces: Default::default(),
             version: None,
         })
     }

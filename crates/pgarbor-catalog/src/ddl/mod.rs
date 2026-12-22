@@ -77,6 +77,7 @@ pub mod sequence;
 pub mod spec;
 pub mod statistics;
 pub mod table;
+pub mod tablespace;
 pub mod text_search;
 pub mod trigger;
 pub mod typedef;

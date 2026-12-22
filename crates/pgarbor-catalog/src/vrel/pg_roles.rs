@@ -23,8 +23,7 @@
 //! - **pg_database**: `snapshot.indexes().databases` (template1 1, template0 4, postgres 5):
 //!   `oid, datname, datdba, encoding, datlocprovider` (`Char`), `datistemplate, datallowconn,
 //!   dathasloginevt` (false), `datconnlimit, datfrozenxid` (`Oid(3)` for persisted rows; builtin
-//!   `frozen_xid`), `datminmxid` (1 / builtin `min_mxid`), `dattablespace` 1663 (builtin
-//!   `tablespace`), `datcollate, datctype, datlocale, daticurules` NULL, `datcollversion` NULL,
+//!   `frozen_xid`), `datminmxid` (1 / builtin `min_mxid`), `dattablespace`, `datcollate, datctype, datlocale, daticurules` NULL, `datcollversion` NULL,
 //!   `datacl`.
 //! - **pg_db_role_setting**: one row per non-empty `Database::config` (`setdatabase` = db OID,
 //!   `setrole` 0) and per non-empty `Role::config` (`setdatabase` 0, `setrole` = role OID);
@@ -239,7 +238,6 @@ impl VirtualRelation for PgDatabase {
                 Some(b) if !persisted => (b.frozen_xid, b.min_mxid),
                 _ => (PERSISTED_FROZEN_XID, PERSISTED_MIN_MXID),
             };
-            let tablespace = builtin_row.map(|b| b.tablespace).unwrap_or(builtin::DEFAULT_TABLESPACE);
             let coll_version = db.coll_version.as_deref().or(builtin_row.and_then(|b| b.coll_version));
 
             let mut b = RowBuilder::new(schema);
@@ -254,7 +252,7 @@ impl VirtualRelation for PgDatabase {
                 .set("datconnlimit", d::int4(db.conn_limit))
                 .set("datfrozenxid", d::oid(frozen_xid))
                 .set("datminmxid", d::oid(min_mxid))
-                .set("dattablespace", d::oid(tablespace))
+                .set("dattablespace", d::oid(db.tablespace))
                 .set("datcollate", d::text(&db.collate))
                 .set("datctype", d::text(&db.ctype))
                 .set("datlocale", d::opt_text(db.locale.as_deref()))
@@ -316,14 +314,16 @@ impl VirtualRelation for PgTablespace {
     #[allow(unused_variables)]
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
-        let mut rows = Vec::with_capacity(builtin::TABLESPACES.len());
-        for t in builtin::TABLESPACES {
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for t in snap.tablespaces() {
+            let spcoptions = if t.options.is_empty() { Datum::Null } else { d::text_array(&t.options) };
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(t.oid))
-                .set("spcname", d::name(t.name))
+                .set("spcname", d::name(&t.name))
                 .set("spcowner", d::oid(t.owner))
-                .set("spcacl", d::acl_array(ctx.env.snapshot().builtin_object_acl(t.oid)))
-                .set("spcoptions", Datum::Null);
+                .set("spcacl", d::acl_array(t.acl.as_ref()))
+                .set("spcoptions", spcoptions);
             rows.push(b.finish()?);
         }
         Ok(rows)

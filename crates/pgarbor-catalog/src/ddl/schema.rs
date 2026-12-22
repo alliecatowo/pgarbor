@@ -18,8 +18,10 @@
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
 use crate::builtin;
+use crate::data::CatalogData;
 use crate::ddl::locale;
 use crate::ddl::spec::{ExprRewriter, NameChange};
+use crate::ddl::tablespace::holds_relations_in;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -29,7 +31,7 @@ use pgarbor_types::text::encoding::is_supported_server_encoding;
 use pgarbor_types::text::icu_rules::{self, RuleCheck};
 
 /// PG `IsReservedName`: names with the `pg_` prefix belong to the system.
-fn is_reserved_name(name: &str) -> bool {
+pub(crate) fn is_reserved_name(name: &str) -> bool {
     name.starts_with("pg_")
 }
 
@@ -459,9 +461,13 @@ impl<'a> CatalogTxn<'a> {
 
     /// CREATE DATABASE: privilege, template and option checks in PG `createdb` order, then the
     /// `pg_database` row. Returns the new OID and the template's OID, `None` when the template is
-    /// one of the compiled-in pristine databases.
+    /// one of the compiled-in pristine databases. `template_data` is the catalog of a template that has one.
     // CONTRACT
-    pub fn create_database(&mut self, new: &NewDatabase<'_>) -> Result<(Oid, Option<Oid>)> {
+    pub fn create_database(
+        &mut self,
+        new: &NewDatabase<'_>,
+        template_data: Option<&CatalogData>,
+    ) -> Result<(Oid, Option<Oid>)> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;
@@ -517,12 +523,16 @@ impl<'a> CatalogTxn<'a> {
         }
         let version = new.collation_version.map(str::to_string).or_else(|| template.coll_version.clone());
         let coll_version = version.or_else(|| settings.actual_version());
-        if let Some(t) = new.tablespace.filter(|t| *t != "pg_default") {
-            if t == "pg_global" {
-                let e = "pg_global cannot be used as default tablespace";
-                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
-            }
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{t}\" does not exist")));
+        let tablespace = match new.tablespace {
+            Some(t) => self.database_tablespace(&graph, t)?,
+            None => template.tablespace,
+        };
+        if tablespace != template.tablespace && template_data.is_some_and(|d| holds_relations_in(d, tablespace)) {
+            let shown = new.tablespace.unwrap_or_default();
+            let e = format!("cannot assign new default tablespace \"{shown}\"");
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e).with_detail(format!(
+                "There is a conflict because database \"{template_name}\" already has some tables in this tablespace."
+            )));
         }
         if snap.database_by_name(new.name).is_some() {
             return Err(PgError::new(
@@ -560,6 +570,7 @@ impl<'a> CatalogTxn<'a> {
             superuser_config: Vec::new(),
             icu_rules: settings.icu_rules,
             coll_version,
+            tablespace,
         }))?;
         Ok((oid, (!pristine).then_some(template_oid)))
     }
@@ -769,8 +780,9 @@ impl<'a> CatalogTxn<'a> {
 
     /// `ALTER DATABASE db SET TABLESPACE t` in PG `movedb` order: the database (3D000), its
     /// ownership, not the open one (55006), the tablespace (42704), CREATE on it (42501) and not
-    /// `pg_global` (22023). Every database is in `pg_default`, so what remains changes nothing.
-    pub fn alter_database_tablespace(&mut self, name: &str, tablespace: &str) -> Result<()> {
+    /// `pg_global` (22023). Returns the database when it has to move; the caller then checks that nobody
+    /// uses it and calls [`CatalogTxn::move_database`].
+    pub fn check_move_database(&mut self, name: &str, tablespace: &str) -> Result<Option<(Oid, Oid)>> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;
@@ -780,17 +792,32 @@ impl<'a> CatalogTxn<'a> {
         if db.oid == session_db {
             return Err(PgError::new(SqlState::OBJECT_IN_USE, "cannot change the tablespace of the currently open database"));
         }
-        let target = crate::builtin::TABLESPACES.iter().find(|t| t.name == tablespace).ok_or_else(|| {
-            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{tablespace}\" does not exist"))
-        })?;
-        // GRANT on a tablespace is unsupported, so only its owner and superusers have CREATE.
-        if !graph.is_superuser(current) && !graph.has_privs_of_role(current, target.owner)? {
-            return Err(crate::errors::permission_denied_for("tablespace", tablespace));
+        let target = self.database_tablespace(&graph, tablespace)?;
+        if target == db.tablespace {
+            return Ok(None);
         }
-        if target.name == "pg_global" {
-            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "pg_global cannot be used as default tablespace"));
+        if !self.data.databases.contains_key(&db.oid) {
+            let what = "ALTER DATABASE SET TABLESPACE on a builtin template database";
+            return Err(PgError::unimplemented("CAT-09", what));
         }
-        Ok(())
+        Ok(Some((db.oid, target)))
+    }
+
+    /// Make `tablespace` the default tablespace of `database`, whose catalog is `data`. Relations in the old
+    /// default move along, since they name none.
+    pub fn move_database(&mut self, database: Oid, tablespace: Oid, data: Option<&CatalogData>) -> Result<()> {
+        if data.is_some_and(|d| holds_relations_in(d, tablespace)) {
+            let snap = self.snapshot()?;
+            let database = snap.database(database).map_or("", |d| &d.name);
+            let tablespace = snap.tablespace(tablespace).map_or("", |t| &t.name);
+            let e = format!("some relations of database \"{database}\" are already in tablespace \"{tablespace}\"");
+            return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, e)
+                .with_hint("You must move them back to the database's default tablespace before using this command."));
+        }
+        self.update_database(database, |d| {
+            d.tablespace = tablespace;
+            Ok(())
+        })
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.

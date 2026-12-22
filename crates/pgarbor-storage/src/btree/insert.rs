@@ -1,6 +1,7 @@
 //! Copy-on-write insert/replace with splits (STORE-07). Lease STO-08 (sonnet).
+use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    decode_node, max_inline_value, max_key_len, node_capacity, write_node, InternalEntry,
+    decode_node, max_inline_value, node_capacity, write_node, InternalEntry,
     InternalNode, LeafEntry, LeafNode, LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
 };
 use crate::btree::overflow::{release_overflow, write_overflow};
@@ -22,7 +23,7 @@ pub struct PutResult {
 // CONTRACT
 /// Insert or replace `key → value` in the tree at `root`, returning the new root.
 ///
-/// Errors: `key.len() > max_key_len(ps)` → `error::key_too_large(len, max)` (54000);
+/// Errors: `key.len() > max_key_len(ps)` → `error::key_too_large(len, max)` (54000), max = [`max_stored_key_len`];
 /// `value.len() > MAX_VALUE_LEN` → `error::value_too_large`; empty keys ARE allowed;
 /// structural corruption found while descending → XX001 (same checks as `read::get`).
 ///
@@ -63,7 +64,7 @@ pub struct PutResult {
 /// and `get(b"a") == b"2"`; the first root is still readable with value "1" if it was committed.
 pub fn put(sink: &mut dyn PageSink, root: PageId, key: &[u8], value: &[u8]) -> Result<PutResult> {
     let ps = sink.page_size();
-    let max_key = max_key_len(ps);
+    let max_key = max_stored_key_len(ps);
     if key.len() > max_key {
         return Err(error::key_too_large(key.len(), max_key));
     }
@@ -250,7 +251,7 @@ fn choose_split(lens: &[usize], header: usize, cap: usize, middle: bool) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::btree::read::{get, RangeIter};
     use crate::format::consts::PageKind;
@@ -261,7 +262,7 @@ mod tests {
     use std::ops::Bound;
     use std::sync::Arc;
 
-    struct MemSink {
+    pub(crate) struct MemSink {
         ps: u32,
         pages: HashMap<PageId, PageRef>,
         private: HashSet<PageId>,
@@ -269,7 +270,7 @@ mod tests {
     }
 
     impl MemSink {
-        fn new(ps: u32) -> Self {
+        pub(crate) fn new(ps: u32) -> Self {
             MemSink { ps, pages: HashMap::new(), private: HashSet::new(), next: 1 }
         }
         /// Mark everything written so far as committed (shared).
@@ -393,7 +394,7 @@ mod tests {
     #[test]
     fn key_size_limits() {
         let mut sink = MemSink::new(4096);
-        let max = max_key_len(4096);
+        let max = max_stored_key_len(4096);
         let ok = put(&mut sink, PageId::NONE, &vec![1u8; max], b"v").unwrap();
         let err = put(&mut sink, ok.root, &vec![1u8; max + 1], b"v").unwrap_err();
         assert_eq!(err.sqlstate.code(), "54000");

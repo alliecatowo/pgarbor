@@ -83,6 +83,8 @@ pub struct Clause {
     pub pos: u32,
     /// `WITH (name = value, ...)` of a PRIMARY KEY or UNIQUE constraint, as `name=value`.
     pub index_options: Vec<String>,
+    /// `USING INDEX TABLESPACE name` of a constraint with an index.
+    pub index_tablespace: Option<String>,
 }
 
 /// One column definition or table constraint.
@@ -271,8 +273,9 @@ fn definition_list(c: &Cur, open: usize) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The `WITH (...)` that can follow the key of the PRIMARY KEY / UNIQUE constraint starting at `k`.
-fn constraint_with(c: &mut Cur, mut k: usize, end: usize) -> Result<Vec<String>> {
+/// The `WITH (...)` and `USING INDEX TABLESPACE name` that can follow the key of the PRIMARY KEY / UNIQUE
+/// constraint starting at `k`.
+fn constraint_with(c: &mut Cur, mut k: usize, end: usize) -> Result<(Vec<String>, Option<String>)> {
     k += if c.is(k, "PRIMARY") { 2 } else { 1 };
     while matches!(c.word(k).as_deref(), Some("NULLS" | "NOT" | "DISTINCT")) {
         k += 1;
@@ -290,33 +293,21 @@ fn constraint_with(c: &mut Cur, mut k: usize, end: usize) -> Result<Vec<String>>
         c.drop_range(k, after);
         k = after;
     }
-    index_tablespace(c, k, end)?;
-    Ok(options)
+    Ok((options, index_tablespace(c, k, end)?))
 }
 
-/// `USING INDEX TABLESPACE name` at `k`: only `pg_default` can hold the constraint's index, so the
-/// clause is checked and removed.
-fn index_tablespace(c: &mut Cur, k: usize, end: usize) -> Result<()> {
+/// `USING INDEX TABLESPACE name` at `k`: the name. The clause is taken out of the statement.
+fn index_tablespace(c: &mut Cur, k: usize, end: usize) -> Result<Option<String>> {
     if !(k + 3 < end && c.is(k, "USING") && c.is(k + 1, "INDEX") && c.is(k + 2, "TABLESPACE")) {
-        return Ok(());
+        return Ok(None);
     }
     let name = match c.tok(k + 3) {
         Some(Token::Word(w)) if w.quote_style.is_some() => w.value.clone(),
         Some(Token::Word(w)) => w.value.to_ascii_lowercase(),
         _ => return Err(c.syntax_error(k + 3)),
     };
-    match name.as_str() {
-        "pg_default" => {}
-        "pg_global" => {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "only shared relations can be placed in pg_global tablespace",
-            ));
-        }
-        _ => return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))),
-    }
     c.drop_range(k, k + 4);
-    Ok(())
+    Ok(Some(name))
 }
 
 fn starts_constraint(c: &Cur, k: usize) -> bool {
@@ -332,8 +323,8 @@ fn starts_constraint(c: &Cur, k: usize) -> bool {
 fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElement> {
     let pos = c.pos(start);
     let body = if c.is(start, "CONSTRAINT") { start + 2 } else { start };
-    let index_options =
-        if c.is(body, "PRIMARY") || c.is(body, "UNIQUE") { constraint_with(c, body, end)? } else { Vec::new() };
+    let (index_options, mut tablespace) =
+        if c.is(body, "PRIMARY") || c.is(body, "UNIQUE") { constraint_with(c, body, end)? } else { (Vec::new(), None) };
     if c.is(body, "EXCLUDE") {
         // The clause follows the element list and its `WITH (..)`; the `WHERE (..)` comes after it.
         let mut k = body + 1;
@@ -342,11 +333,11 @@ fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElem
                 k = c.after_group(k);
                 continue;
             }
-            index_tablespace(c, k, end)?;
+            tablespace = tablespace.or(index_tablespace(c, k, end)?);
             k += 1;
         }
     }
-    Ok(TableElement { is_column: false, pos, clauses: vec![Clause { pos, index_options }], ..TableElement::default() })
+    Ok(TableElement { is_column: false, pos, clauses: vec![Clause { pos, index_options, index_tablespace: tablespace }], ..TableElement::default() })
 }
 
 /// The column definition in `[start, end)`; `typed` when the column has a type name (not for the
@@ -387,7 +378,7 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
                 continue;
             }
             Some("CONSTRAINT") => {
-                e.clauses.push(Clause { pos: c.pos(k), index_options: Vec::new() });
+                e.clauses.push(Clause { pos: c.pos(k), ..Clause::default() });
                 named = true;
                 k += 2;
                 continue;
@@ -402,13 +393,14 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
         };
         if begins {
             if !named {
-                e.clauses.push(Clause { pos: c.pos(k), index_options: Vec::new() });
+                e.clauses.push(Clause { pos: c.pos(k), ..Clause::default() });
             }
             named = false;
             if matches!(word.as_deref(), Some("PRIMARY" | "UNIQUE")) {
-                let options = constraint_with(c, k, end)?;
+                let (options, tablespace) = constraint_with(c, k, end)?;
                 if let Some(last) = e.clauses.last_mut() {
                     last.index_options = options;
+                    last.index_tablespace = tablespace;
                 }
             }
         }
@@ -721,14 +713,12 @@ mod tests {
     use sqlparser::tokenizer::Tokenizer;
 
     #[test]
-    fn index_tablespace_clause_is_checked_and_removed() {
-        let (text, _) = run("CREATE TABLE t (a int PRIMARY KEY USING INDEX TABLESPACE pg_default, \
-                             UNIQUE (a) USING INDEX TABLESPACE pg_default)");
+    fn index_tablespace_clause_is_taken_out_of_the_statement() {
+        let (text, layout) = run("CREATE TABLE t (a int PRIMARY KEY USING INDEX TABLESPACE One, \
+                                  UNIQUE (a) WITH (fillfactor = 70) USING INDEX TABLESPACE \"Two\")");
         assert!(!text.to_ascii_uppercase().contains("TABLESPACE"), "{text}");
-        let sql = "CREATE TABLE t (a int UNIQUE USING INDEX TABLESPACE nope)";
-        let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
-        let err = extract(toks, &SourceMap::new(sql)).expect_err("unknown tablespace");
-        assert_eq!(err.message, "tablespace \"nope\" does not exist");
+        let named: Vec<_> = layout.elements.iter().flat_map(|e| &e.clauses).map(|c| c.index_tablespace.as_deref()).collect();
+        assert_eq!(named, [Some("one"), Some("Two")]);
     }
 
     fn run(sql: &str) -> (String, TableLayout) {

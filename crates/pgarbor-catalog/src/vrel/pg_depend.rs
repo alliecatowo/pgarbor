@@ -26,7 +26,8 @@
 //! OID (5), `classid` = class of the dependent object, `objid`, `objsubid` (column ACLs: attnum, else
 //! 0), `refclassid` 1260 (pg_authid), `refobjid` = role OID, `deptype` 'o' (owner) or 'a' (ACL).
 //! Owner rows for pinned/builtin roles of builtin objects are omitted. Ordered by
-//! (classid, objid, objsubid, refobjid).
+//! (classid, objid, objsubid, refobjid). Partitioned tables and indexes with a tablespace of their own have a
+//! 't' row for it.
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
@@ -95,9 +96,9 @@ fn keep(req: &ScanRequest, idx: usize, value: Oid) -> bool {
     req.oid_eq_on(idx).map_or(true, |want| want == value)
 }
 
-/// `pg_shdescription` classes: roles and databases.
+/// `pg_shdescription` classes: roles, databases and tablespaces.
 fn is_shared_class(classoid: Oid) -> bool {
-    classoid == class_oid::PG_AUTHID || classoid == class_oid::PG_DATABASE
+    [class_oid::PG_AUTHID, class_oid::PG_DATABASE, class_oid::PG_TABLESPACE].contains(&classoid)
 }
 
 /// Persisted descriptions plus the builtin ones not overridden by a persisted key, sorted by
@@ -197,8 +198,8 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
     let mut roles: BTreeSet<Oid> = snapshot.data().roles.keys().copied().collect();
     roles.extend(builtin::ROLES.iter().map(|r| r.oid));
 
-    // (classid, objid, objsubid, refobjid, deptype)
-    let mut found: Vec<(Oid, Oid, i32, Oid, u8)> = Vec::new();
+    // (classid, objid, objsubid, refclassid, refobjid, deptype)
+    let mut found: Vec<(Oid, Oid, i32, Oid, Oid, u8)> = Vec::new();
     for role in roles {
         // PostgreSQL records no dependency on the pinned roles that initdb creates.
         if role < FIRST_NORMAL_OID {
@@ -209,13 +210,19 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
                 SharedDepKind::Owner => (0, b'o'),
                 SharedDepKind::Acl => (dep.object.sub_id, b'a'),
             };
-            found.push((dep.object.class.classid(), dep.object.oid, objsubid, role, deptype));
+            found.push((dep.object.class.classid(), dep.object.oid, objsubid, class_oid::PG_AUTHID, role, deptype));
+        }
+    }
+    // A partitioned relation has no file that would keep its tablespace from being dropped.
+    for space in snapshot.data().tablespaces.keys().filter(|oid| **oid >= FIRST_NORMAL_OID) {
+        for relation in crate::ddl::tablespace::partitioned_relations_in(snapshot.data(), *space) {
+            found.push((class_oid::PG_CLASS, relation.oid, 0, class_oid::PG_TABLESPACE, *space, b't'));
         }
     }
     found.sort();
 
     let mut rows = Vec::with_capacity(found.len());
-    for (classid, objid, objsubid, refobjid, deptype) in found {
+    for (classid, objid, objsubid, refclassid, refobjid, deptype) in found {
         let mut b = RowBuilder::new(schema);
         // Objects of the shared catalogs belong to no database.
         let shared = pgarbor_common::shared_keys::SHARED_CLASSES.contains(&classid);
@@ -223,7 +230,7 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
             .set("classid", d::oid(classid))
             .set("objid", d::oid(objid))
             .set("objsubid", d::int4(objsubid))
-            .set("refclassid", d::oid(class_oid::PG_AUTHID))
+            .set("refclassid", d::oid(refclassid))
             .set("refobjid", d::oid(refobjid))
             .set("deptype", d::char_(deptype));
         rows.push(b.finish()?);

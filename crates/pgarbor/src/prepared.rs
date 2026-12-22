@@ -49,7 +49,7 @@ use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
 use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
-use pgarbor_sql::{Lexing, RawStatement, SourceMap};
+use pgarbor_sql::{BindOutput, Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::run_stmt::{statement_needs_snapshot, statement_reads_in_passing, ParamValues};
@@ -476,28 +476,8 @@ impl Session {
             let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
             match ps.raw.as_ref() {
                 Some(raw) if path_changed || role_changed || version_changed && needs_rebind(ps, snap) => {
-                    let mut out = {
-                        let ctx = self.bind_context(&env, ps.declared.clone())?;
-                        pgarbor_sql::bind(raw, &ctx)?
-                    };
-                    // SQL PREPARE keeps the whole `PREPARE ... AS` text as `raw`: unwrap the inner statement.
-                    if ps.from_sql {
-                        if let BoundStatement::Prepare(p) = out.statement {
-                            out.param_types = p.param_types;
-                            out.statement = *p.statement;
-                        }
-                    }
-                    let columns = self.describe_columns(&env, &out.statement)?;
-                    // PG: both PREPARE and protocol Parse create plan sources with fixed_result = true.
-                    if row_type_changed(
-                        ps.columns.as_deref().unwrap_or(&[]),
-                        columns.as_deref().unwrap_or(&[]),
-                    ) {
-                        return Err(PgError::new(
-                            SqlState::FEATURE_NOT_SUPPORTED,
-                            "cached plan must not change result type",
-                        ));
-                    }
+                    let (out, columns) =
+                        self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);
                     Some(Rebound { bound: out.statement, param_types: out.param_types, columns, role })
                 }
@@ -520,6 +500,34 @@ impl Session {
         let current = ps.clone();
         self.prepared.invalidated = false;
         Ok(current)
+    }
+
+    /// Bind `raw`, a prepared statement's text, against `env`. The result must keep its row type
+    /// (`columns`). `from_sql`: `raw` is the whole `PREPARE ... AS`, whose inner statement is returned.
+    pub(crate) fn rebind(
+        &self,
+        env: &CatalogEnv,
+        raw: &RawStatement,
+        declared: Vec<TypeId>,
+        from_sql: bool,
+        columns: Option<&[ColumnInfo]>,
+    ) -> Result<(BindOutput, Option<Vec<ColumnInfo>>)> {
+        let mut out = {
+            let ctx = self.bind_context(env, declared)?;
+            pgarbor_sql::bind(raw, &ctx)?
+        };
+        if from_sql {
+            if let BoundStatement::Prepare(p) = out.statement {
+                out.param_types = p.param_types;
+                out.statement = *p.statement;
+            }
+        }
+        let now = self.describe_columns(env, &out.statement)?;
+        // PG: both PREPARE and protocol Parse create plan sources with fixed_result = true.
+        if row_type_changed(columns.unwrap_or(&[]), now.as_deref().unwrap_or(&[])) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cached plan must not change result type"));
+        }
+        Ok((out, now))
     }
 
     /// The plan to run `ps` with `values` (custom vs generic, module docs); `None` for statements that
@@ -583,7 +591,7 @@ impl Session {
     }
 
     /// Plan one bound statement against the current env (`None` values = generic plan).
-    fn build_plan(
+    pub(crate) fn build_plan(
         &mut self,
         stmt: &BoundStatement,
         param_types: Vec<TypeId>,

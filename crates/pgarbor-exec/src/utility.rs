@@ -321,6 +321,7 @@ pub fn exec_maintenance(
     cx: &mut ExecContext,
     kind: MaintenanceKind,
     targets: &[Oid],
+    tablespace: Option<&str>,
 ) -> Result<ExecResult> {
     require_maintenance_rights(cx, kind, targets)?;
     match kind {
@@ -334,10 +335,20 @@ pub fn exec_maintenance(
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex => reindex(cx, targets, false, false),
-        MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
-        MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
-        MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
+        // Every relation such a command names is one of the system, and those stay where they are.
+        MaintenanceKind::ReindexMultiple("REINDEX SYSTEM") if tablespace.is_some() => {
+            reindex_tablespace(cx, targets, tablespace)?;
+            let e = PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "cannot move system relations, skipping all");
+            cx.notice(e.with_severity(Severity::Warning));
+            Ok(ExecResult::command("REINDEX"))
+        }
+        MaintenanceKind::Reindex => reindex(cx, targets, false, false, tablespace),
+        MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true, tablespace),
+        MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple, tablespace),
+        MaintenanceKind::ReindexEmptySchema { .. } => {
+            reindex_tablespace(cx, targets, tablespace)?;
+            Ok(ExecResult::command("REINDEX"))
+        }
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
             let snap = cx.se.env.snapshot();
             let (what, name) = match schema {
@@ -453,6 +464,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     };
     for table in tables {
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
+        cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
         rewritten(cx, table)?;
@@ -926,7 +938,14 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
-fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
+fn reindex(
+    cx: &mut ExecContext,
+    targets: &[Oid],
+    concurrently: bool,
+    multiple: bool,
+    tablespace: Option<&str>,
+) -> Result<ExecResult> {
+    let space = reindex_tablespace(cx, targets, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
@@ -935,7 +954,7 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: 
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
         if concurrently && !temporary {
-            if !reindex_concurrently(cx, item, targets)? && named_table == Some(item.table) {
+            if !reindex_concurrently(cx, item, targets, space)? && named_table == Some(item.table) {
                 nothing_to_reindex(cx, item, "that can be reindexed concurrently")?;
             }
             continue;
@@ -951,11 +970,31 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: 
         let built = build_indexes(cx, item.table, &item.indexes)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
         new_filenodes(cx, item.indexes.clone())?;
+        move_indexes(cx, &item.indexes, space)?;
         if built.is_empty() && named_table == Some(item.table) {
             nothing_to_reindex(cx, item, "to reindex")?;
         }
     }
     Ok(ExecResult::command("REINDEX"))
+}
+
+/// The tablespace of `REINDEX (TABLESPACE name)`. A system index the command names cannot move.
+fn reindex_tablespace(cx: &mut ExecContext, targets: &[Oid], name: Option<&str>) -> Result<Option<Oid>> {
+    let Some(name) = name else { return Ok(None) };
+    let (space, _) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.target_tablespace(name))?;
+    for &target in targets {
+        let first = pgarbor_catalog::builtin::first_index_of(target);
+        if let Some(system) = first {
+            move_indexes(cx, &[system], Some(space))?;
+        }
+    }
+    Ok(Some(space))
+}
+
+fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Result<()> {
+    let Some(space) = space else { return Ok(()) };
+    crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().try_for_each(|index| ddl.set_relation_tablespace(*index, space)))
+        .map(|_| ())
 }
 
 /// Record that the storage of each of `objects` was replaced.
@@ -990,7 +1029,7 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     for index in &item.indexes {
         cx.txn.lock_more(*index, CoreLockMode::AccessExclusive)?;
     }
-    Ok(())
+    cx.txn.ensure_rewrite_snapshot(&[item.table])
 }
 
 /// Fill `indexes` of `table` from its rows, in place of what they hold.
@@ -1050,7 +1089,7 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid],
 }
 
 /// REINDEX CONCURRENTLY of one table: see `concurrent_index`. Returns whether there was an index to rebuild.
-fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<bool> {
+fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid], space: Option<Oid>) -> Result<bool> {
     // The table before this one is done with.
     let later = cx.stmt.ended_transaction;
     if later {
@@ -1068,7 +1107,7 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
     if indexes.is_empty() {
         return Ok(false);
     }
-    concurrent_index::rebuild(cx, item.table, &indexes)?;
+    concurrent_index::rebuild(cx, item.table, &indexes, space)?;
     Ok(true)
 }
 
@@ -1130,8 +1169,8 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster { verbose: false }, &[]).unwrap().tag(), "CLUSTER");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster { verbose: false }, &[], None).unwrap().tag(), "CLUSTER");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[], None).unwrap().tag(), "CHECKPOINT");
     }
 
     #[test]
@@ -1143,7 +1182,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[]).unwrap().tag(), "REINDEX");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[], None).unwrap().tag(), "REINDEX");
     }
 
     #[test]
@@ -1155,7 +1194,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999]).is_err());
+        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999], None).is_err());
     }
 
     #[test]

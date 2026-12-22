@@ -510,6 +510,55 @@ fn dump_import_restores_routines_and_triggers() {
     assert_eq!(rows("SELECT a, g FROM u"),json!([[42,84]]));
 }
 
+/// Extended statistics, text search objects and column settings survive a round trip, and the
+/// second dump equals the first one.
+#[test]
+fn dump_import_restores_statistics_text_search_and_column_settings() {
+    let c=Cli::new(); c.init();
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TEXT SEARCH DICTIONARY simp (TEMPLATE = simple, stopwords = english, accept = false)",
+        "CREATE TEXT SEARCH DICTIONARY s2.\"Syn\" (TEMPLATE = pg_catalog.simple)",
+        "CREATE TEXT SEARCH CONFIGURATION cfg (COPY = english)",
+        "ALTER TEXT SEARCH CONFIGURATION cfg ALTER MAPPING FOR asciiword WITH simp, s2.\"Syn\", english_stem",
+        "CREATE TABLE t(a int, b int, c text, d tsvector GENERATED ALWAYS AS (to_tsvector('cfg', c)) STORED)",
+        "CREATE INDEX ON t USING gin(to_tsvector('cfg', c))",
+        "CREATE STATISTICS st (ndistinct) ON a, b FROM t",
+        "ALTER STATISTICS st SET STATISTICS 77",
+        "CREATE STATISTICS s2.\"St2\" ON (a + 1), b FROM t",
+        "ALTER TABLE t ALTER c SET STORAGE EXTERNAL, ALTER c SET COMPRESSION pglz, ALTER a SET STATISTICS 55, ALTER a SET (n_distinct = 5)",
+        "INSERT INTO t VALUES (1, 2, 'the Foxes')",
+    ] { json_ok(c.sql("main",sql)); }
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT stxname::text, stxstattarget::text, stxkind::text FROM pg_statistic_ext ORDER BY 1"),json!([["St2",null,"{d,f,m,e}"],["st","77","{d}"]]));
+    assert_eq!(rows("SELECT mapdict::regdictionary::text FROM pg_ts_config_map WHERE mapcfg='cfg'::regconfig AND maptokentype=1 ORDER BY mapseqno"),json!([["simp"],["s2.\"Syn\""],["english_stem"]]));
+    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, attoptions::text FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
+        json!([["a","55","p","","{n_distinct=5}"],["c",null,"e","p",null]]));
+    let again=c.dir.path().join("again.sql");
+    ok(c.run(&["dump",path(&dest),"--output",path(&again)]));
+    assert_eq!(std::fs::read_to_string(&again).expect("second dump"),std::fs::read_to_string(&dump).expect("first dump"));
+}
+
+/// The frame of a PostgreSQL 18 `pg_dump` file, with a table without columns.
+#[test]
+fn import_reads_the_backslash_commands_of_a_pg_dump_file() {
+    let c=Cli::new(); c.init();
+    let script="--\n-- PostgreSQL database dump\n--\n\n\\restrict Ayhj\n\n-- Dumped by pg_dump version 18.6\n\nSET statement_timeout = 0;\n\
+        CREATE TABLE public.a (x integer);\nCREATE TABLE public.z (\n);\n\n--\n-- Data\n--\n\nCOPY public.a (x) FROM stdin;\n1\n2\n\\.\n\n\n\
+        COPY public.z  FROM stdin;\n\n\n\\.\n\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict Ayhj\n\n";
+    let report=json_ok(c.input(&["--json","import","-","--db",path(&c.db)],script));
+    assert_eq!(report["copy_rows"],4);
+    assert_eq!(c.rows("main","SELECT (SELECT count(*) FROM a)::int, (SELECT count(*) FROM z)::int"),json!([[2,2]]));
+    let refused=c.input(&["import","-","--db",path(&c.db)],"\\restrict k\n\\echo x\nCREATE TABLE late();\n");
+    code(&refused,1);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("backslash commands are restricted; only \\unrestrict is allowed"));
+    sqlstate(c.sql("main","SELECT FROM late"),"42P01");
+}
+
 #[test]
 fn dump_copy_blocks_import_the_same_rows() {
     let c=Cli::new(); c.init();
