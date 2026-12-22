@@ -16,8 +16,9 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     let words: Vec<String> = sig.iter().map(|t| unquoted_word(&t.token)).collect();
     // Matched once for all the checks: a scan per clause is quadratic in nested queries.
     let partners = bracket_partners(&sig);
+    let from_items = from_list_items(&sig, &words);
     let stops = [
-        keyword_call_arity(&sig, &words, &partners),
+        keyword_call_arity(&sig, &words, &partners, &from_items),
         empty_distinct(&sig, &words, &partners),
         chained_comparison(&sig, &words),
         mixed_array_levels(&sig, &words, &partners),
@@ -43,7 +44,12 @@ fn opens_keyword_call(sig: &[&TokenWithSpan], i: usize) -> bool {
 
 /// `COALESCE`, `GREATEST` and `LEAST` take a non-empty `expr_list`; `NULLIF` takes exactly two arguments.
 /// One pass over the statement, so that nested calls stay linear; the stop is the first one bison meets.
-fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>]) -> Option<usize> {
+fn keyword_call_arity(
+    sig: &[&TokenWithSpan],
+    words: &[String],
+    partners: &[Option<usize>],
+    from_items: &[bool],
+) -> Option<usize> {
     // For each open bracket: the `NULLIF` call it opens and the commas of its argument list so far.
     let mut levels: Vec<Option<(usize, usize)>> = Vec::new();
     for (i, t) in sig.iter().enumerate() {
@@ -69,7 +75,7 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String], partners: &[Opti
             _ => None,
         };
         if let Some((open, stop)) = wrong {
-            if !names_statement(sig, words, open) && !names_relation(sig, words, partners, open) {
+            if !names_statement(sig, words, open) && !names_relation(sig, words, partners, from_items, open) {
                 return Some(stop);
             }
         }
@@ -107,7 +113,13 @@ fn names_statement(sig: &[&TokenWithSpan], words: &[String], open: usize) -> boo
 
 /// Is the word before the `(` at `open` the name of a CTE, table or alias that has a column list,
 /// rather than a keyword call? These names are `ColId`s, which these keywords are.
-fn names_relation(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>], open: usize) -> bool {
+fn names_relation(
+    sig: &[&TokenWithSpan],
+    words: &[String],
+    partners: &[Option<usize>],
+    from_items: &[bool],
+    open: usize,
+) -> bool {
     // `WITH name (columns) AS [[NOT] MATERIALIZED] (`
     if let Some(close) = partners[open] {
         let body = |i: usize| matches!(sig.get(i).map(|t| &t.token), Some(Token::LParen))
@@ -143,40 +155,43 @@ fn names_relation(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<u
     }
     before.checked_sub(1).is_some_and(|i| {
         if starred {
-            return in_from_list(sig, words, partners, i);
+            return from_items[i];
         }
         matches!(words[i].as_str(), "from" | "join" | "only" | "using" | "update") || matches!(sig[i].token, Token::Comma)
     })
 }
 
-/// Does the word or `,` at `i` introduce an item of a query's FROM (or DELETE/MERGE USING) list?
-/// Before `name *` this is what tells an inheritance marker from a multiplication.
-fn in_from_list(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>], i: usize) -> bool {
-    if words[i] == "join" {
-        return true;
+/// For each word or `,` of `sig`: does it introduce an item of a query's FROM (or DELETE/MERGE USING)
+/// list? Before `name *` this is what tells an inheritance marker from a multiplication.
+/// One forward pass: looking back from every alias is quadratic in a long list.
+fn from_list_items(sig: &[&TokenWithSpan], words: &[String]) -> Vec<bool> {
+    // What the clause read so far says at each parenthesis level: `from` is the answer for a `FROM`
+    // or `USING` still to come, `here` the answer for a `,` at this point.
+    #[derive(Clone, Copy, Default)]
+    struct Clause {
+        here: bool,
+        from: bool,
     }
-    if !matches!(words[i].as_str(), "from" | "using") && !matches!(sig[i].token, Token::Comma) {
-        return false;
-    }
-    let mut list = false;
-    let mut at = i + 1;
-    while at > 0 {
-        at -= 1;
-        match (&sig[at].token, words[at].as_str()) {
-            (Token::RParen, _) => match partners[at] {
-                Some(open) => at = open,
-                None => return false,
-            },
+    let mut clause = Clause::default();
+    let mut outer = Vec::new();
+    let mut items = Vec::with_capacity(sig.len());
+    for (i, t) in sig.iter().enumerate() {
+        match (&t.token, words[i].as_str()) {
             // A function's own FROM, as in `trim(x FROM y)`, has no query before it.
-            (Token::LParen | Token::SemiColon, _) => return false,
-            (_, "from") if at > 0 && words[at - 1] == "distinct" => {}
-            (_, "from" | "using") => list = true,
-            (_, "select" | "delete" | "update" | "merge") if list => return true,
-            (_, "select" | "where" | "by" | "having" | "returning" | "set" | "values") if !list => return false,
+            (Token::LParen, _) => outer.push(std::mem::take(&mut clause)),
+            // A bracketed group does not change the clause it is in.
+            (Token::RParen, _) => clause = outer.pop().unwrap_or_default(),
+            (Token::SemiColon, _) => clause = Clause::default(),
+            (_, "from") if i > 0 && words[i - 1] == "distinct" => {}
+            (_, "from" | "using") => clause.here = clause.from,
+            (_, "select") => clause = Clause { here: false, from: true },
+            (_, "delete" | "update" | "merge") => clause.from = true,
+            (_, "where" | "by" | "having" | "returning" | "set" | "values") => clause.here = false,
             _ => {}
         }
+        items.push(words[i] == "join" || (clause.here && (matches!(words[i].as_str(), "from" | "using") || matches!(t.token, Token::Comma))));
     }
-    false
+    items
 }
 
 /// `SELECT DISTINCT [ON (..)]` needs a target list (unlike a plain `SELECT`, whose list may be empty).
@@ -411,6 +426,18 @@ mod tests {
         // A scan for the closing bracket at every level takes minutes at this depth.
         let depth = 100_000;
         let sql = format!("{}1{}", "SELECT DISTINCT ON ((".repeat(depth), ")) 1".repeat(depth));
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql)
+            .tokenize_with_location().expect("tokenize");
+        let started = std::time::Instant::now();
+        assert!(super::check(&toks, &crate::source::SourceMap::new(&sql)).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn long_from_list_precheck_classifies_aliases_in_one_pass() {
+        use sqlparser::{dialect::PostgreSqlDialect, tokenizer::Tokenizer};
+        // A scan back to the SELECT for every alias takes minutes at this length.
+        let sql = format!("SELECT * FROM {}t * nullif(a)", "t * nullif(a), ".repeat(100_000));
         let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql)
             .tokenize_with_location().expect("tokenize");
         let started = std::time::Instant::now();
