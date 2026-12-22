@@ -64,6 +64,11 @@ pub trait GucAccess {
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
         Err(PgError::internal("the role can only be set in a session"))
     }
+    /// The session's transaction ended mid-statement (procedure `COMMIT` / `ROLLBACK`): unwind the
+    /// transaction's settings, open the next level and return the default characteristics.
+    fn transaction_boundary(&self, _committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
+        Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    }
     /// Open a nesting level for settings changed by a maintenance operation (guc.c
     /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
     fn push_nest(&self) -> Result<()> {
@@ -80,6 +85,9 @@ pub trait GucAccess {
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
+    /// Validation of removing a stored `ALTER ... RESET` entry: unknown name 42704, a parameter the
+    /// current user may not set 42501 / 55P02. Nothing is assigned.
+    fn check_reset(&self, name: &str) -> Result<()>;
     /// Defines a custom placeholder parameter (`a.b`) with an empty value when it is not defined yet:
     /// PG's `ALTER DATABASE ... SET` validation creates it in the issuing session. Existing values are
     /// kept. Non-placeholder names are ignored.
@@ -120,6 +128,9 @@ impl GucAccess for NoGuc {
             format!("unrecognized configuration parameter \"{name}\""),
         ))
     }
+    fn check_reset(&self, name: &str) -> Result<()> {
+        self.check_setting(name, "")
+    }
     fn check_setting(&self, name: &str, _value: &str) -> Result<()> {
         Err(PgError::new(
             pgarbor_common::SqlState::UNDEFINED_OBJECT,
@@ -136,6 +147,9 @@ impl GucAccess for NoGuc {
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
+    /// A transaction ended mid-statement: apply or discard what the session held for it
+    /// (notifications, large object descriptors).
+    fn transaction_ended(&self, _committed: bool) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
@@ -371,9 +385,21 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// Running PL/pgSQL exception blocks (subtransactions): no transaction control inside.
+    pub subxact_depth: u32,
+    /// Running PL/pgSQL query loops whose query writes: no transaction control inside.
+    pub writable_loops: u32,
+    /// Catalog as of the last transaction start of a non-atomic `CALL` / `DO`; `ROLLBACK` returns
+    /// to it.
+    pub boundary_env: Option<CatalogEnv>,
+    /// Procedural code committed or rolled back: the statement must not be run again.
+    pub ended_transaction: bool,
     /// Read view of the statement being executed: query scans read through it, so they do not see
     /// the statement's own writes. `None` = read the latest writes.
     pub view: Option<pgarbor_core::overlay::ReadView>,
+    /// The read view of the statement whose AFTER triggers are firing: STABLE and IMMUTABLE trigger
+    /// functions read through it.
+    pub trigger_view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The execution context (module docs).

@@ -1024,6 +1024,9 @@ pub struct BoundCall {
     /// The argument supplied for each OUT / INOUT parameter, in declared order, before coercion.
     /// PL/pgSQL assigns the results only to variables, so these are what it checks and targets.
     pub outputs: Vec<BoundExpr>,
+    /// The row the call returns (one column per OUT / INOUT parameter, polymorphic types resolved);
+    /// empty when the procedure has none.
+    pub columns: Vec<OutputColumn>,
 }
 
 /// Maintenance commands PGArbor accepts without doing physical work.
@@ -1302,7 +1305,7 @@ impl BoundStatement {
                 }
                 ExplainFormat::Xml | ExplainFormat::Yaml => text_col("QUERY PLAN"),
             }]),
-            BoundStatement::Call(_) => None,
+            BoundStatement::Call(c) => (!c.columns.is_empty()).then(|| c.columns.clone()),
             _ => None,
         }
     }

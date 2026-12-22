@@ -195,6 +195,7 @@ impl Session {
 
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
+        self.mid_statement_commit = false;
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
@@ -203,10 +204,18 @@ impl Session {
             self.pending_notices.truncate(queued);
             match self.run_attempt(raw, params, &mut notices) {
                 Ok(result) => break result,
-                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
+                Err(e)
+                    if attempt < MAX_CATALOG_ATTEMPTS
+                        && is_catalog_retry(&e)
+                        && self.read_committed()
+                        && !self.mid_statement_commit => continue,
                 Err(e) => {
                     // Notices raised before the failure stay queued for the caller (sent before the error).
                     self.pending_notices.append(&mut notices);
+                    // The cached catalog may predate what a procedure committed before failing.
+                    if self.mid_statement_commit {
+                        self.env = None;
+                    }
                     return Err(e);
                 }
             }
@@ -421,9 +430,6 @@ impl Session {
         let inner = prepared.bound.clone().ok_or_else(|| {
             PgError::internal(format!("prepared statement \"{}\" has no statement to explain", exe.name))
         })?;
-        if matches!(inner, BoundStatement::Rewritten(_)) {
-            return Err(PgError::unimplemented("SQL-28", "EXPLAIN of a statement that rules rewrite"));
-        }
         let coerced = {
             let env = self
                 .env

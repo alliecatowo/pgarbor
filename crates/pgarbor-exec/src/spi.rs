@@ -282,6 +282,11 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
+        S::SetRole { role, local } => {
+            set_setting(cx, "role", role.as_deref().unwrap_or("none"), *local)?;
+            let tag = stmt.tag().into();
+            Ok(Some(SpiResult { tag, ..SpiResult::default() }))
+        }
         S::Show(Some(name)) => {
             let value = cx.se.guc.get(name).ok_or_else(|| {
                 PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{name}\""))
@@ -306,10 +311,6 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
-        }
-        S::SetRole { role, local } => {
-            set_setting(cx, "role", role.as_deref().unwrap_or("none"), *local)?;
-            Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
         S::SetSessionAuthorization { .. } => {
             reject_restricted_identity_change(cx, "session_authorization")?;

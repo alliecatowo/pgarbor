@@ -157,7 +157,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
         // The MERGE input is a join: a concurrently changed target row is a serialization failure.
-        ModifyOp::Merge => EpqPolicy { quals: None },
+        ModifyOp::Merge => EpqPolicy { quals: None, merge: true },
     };
     Ok(Box::new(ModifyTableOp {
         op: n.op,
@@ -302,6 +302,10 @@ impl ModifyTableOp {
                         dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
                     {
                         p.count += 1;
+                        if inserted.old.is_some() {
+                            // Another part of the statement must not write the updated row again.
+                            ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
+                        }
                         if want_returning {
                             let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
@@ -607,35 +611,35 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
             }
             NodeKind::SeqScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = Vec::new();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::BitmapHeapScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.recheck.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::IndexScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.index_cond.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
-            _ => return Ok(EpqPolicy { quals: None }),
+            _ => return Ok(EpqPolicy { quals: None, merge: false }),
         }
     }
 }

@@ -48,6 +48,7 @@
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::rule_walk::walk_select;
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
@@ -107,7 +108,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_rowid = rowid_range_indexes(sel, q);
     let mut plan = build_from_clause(st, sel, &with_rowid)?;
-    add_table_identity(&mut plan, sel, false)?;
+    let refs = row_identity_refs(sel)?;
+    add_table_identity(&mut plan, sel, &refs, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -135,52 +137,51 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     project_targets(st, plan, sel)
 }
 
-/// Every expression slot of `sel` that `resolve_tableoid` rewrites.
-fn select_exprs(sel: &BoundSelect) -> Vec<&BoundExpr> {
-    fn from_quals<'a>(item: &'a FromItem, out: &mut Vec<&'a BoundExpr>) {
-        if let FromItem::Join(j) = item {
-            if let Some(on) = &j.quals {
-                out.push(on);
+/// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
+/// `(rt_index, attnum, from a sub-query)`. Sublinks and LATERAL items see the same rows as the
+/// level itself, so their outer references count too.
+fn row_identity_refs(sel: &BoundSelect) -> Result<Vec<(u32, i16, bool)>> {
+    let mut refs = Vec::new();
+    if sel.from.is_empty() {
+        return Ok(refs);
+    }
+    walk_select(&mut sel.clone(), 0, &mut |e, depth| {
+        if let ExprKind::Column(c) = &e.kind {
+            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
+                refs.push((c.rt_index, c.attnum, depth > 0));
             }
-            from_quals(&j.left, out);
-            from_quals(&j.right, out);
         }
-    }
-    let mut out: Vec<&BoundExpr> = sel.target_list.iter().map(|t| &t.expr).collect();
-    out.extend(sel.where_.iter());
-    out.extend(sel.having.iter());
-    for w in &sel.windows {
-        out.extend(w.partition_by.iter());
-        out.extend(w.order_by.iter().map(|k| &k.expr));
-    }
-    for item in &sel.from {
-        from_quals(item, &mut out);
-    }
-    out
+        Ok(false)
+    })?;
+    Ok(refs)
 }
 
 /// Carry table identity through joins as a real slot, so outer joins null-extend it too.
 /// Whole-row references use the same slot to distinguish an absent tuple from an all-NULL tuple.
 /// Other row sources have no identity: where an outer join can null-extend one (`nullable`), a
 /// constant projected beside its columns stands in for it.
-fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect, nullable: bool) -> Result<()> {
+fn add_table_identity(
+    plan: &mut LogicalPlan,
+    sel: &BoundSelect,
+    refs: &[(u32, i16, bool)],
+    nullable: bool,
+) -> Result<()> {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
-                let whole_row = |n: &BoundExpr| {
-                    matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == 0)
-                };
-                if nullable && rt != 0 && select_exprs(sel).into_iter().any(|e| e.any(&mut |n| whole_row(n))) {
+                if nullable && rt != 0 && refs.iter().any(|&(r, attnum, _)| r == rt && attnum == 0) {
                     add_presence_marker(plan, rt);
                 }
                 return Ok(());
             }
-            let needed = select_exprs(sel).into_iter().any(|e| e.any(&mut |n| {
-                matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && matches!(c.attnum, 0 | -6))
-            }));
-            if needed {
+            if refs.iter().any(|&(r, ..)| r == rt) {
                 if scan.with_rowid {
+                    // Sub-queries can build the row from its columns; only a direct reference needs
+                    // the identity slot.
+                    if refs.iter().all(|&(r, _, nested)| r != rt || nested) {
+                        return Ok(());
+                    }
                     return Err(PgError::unimplemented("PLN-01", "whole-row/tableoid references with row locking"));
                 }
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
@@ -190,8 +191,8 @@ fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect, nullable: bool)
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, left_nullable)?;
-            add_table_identity(&mut j.right, sel, right_nullable)?;
+            add_table_identity(&mut j.left, sel, refs, left_nullable)?;
+            add_table_identity(&mut j.right, sel, refs, right_nullable)?;
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }

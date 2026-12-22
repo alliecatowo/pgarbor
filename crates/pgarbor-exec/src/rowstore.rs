@@ -175,6 +175,22 @@ pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Resul
     }
 }
 
+/// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
+/// after the query took its read view. Callers rule out the query's own writes first. A query without
+/// a view has nothing that could nest a write (`build::nested_writes_possible`).
+pub(crate) fn written_since_query_start(ex: &Executor, relid: Oid, rowid: u64) -> bool {
+    ex.cx.stmt.view.as_ref().is_some_and(|view| view.written(&row_key(relid, rowid)))
+}
+
+/// Refuse to write a row a nested command wrote (PG `TM_SelfModified` with a later command id): the
+/// change would be lost.
+pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, change: &str) -> Result<()> {
+    if written_since_query_start(ex, relid, rowid) {
+        return Err(crate::error::tuple_already_modified(change));
+    }
+    Ok(())
+}
+
 /// Overwrite an existing row's value in place (UPDATE keeps the rowid). Plain `put` (takes the key
 /// lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {

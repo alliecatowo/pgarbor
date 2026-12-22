@@ -1345,6 +1345,14 @@ impl CopyFrom<'_> {
                 return Ok(false);
             }
         }
+        if self.td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
+            // Only the partition's triggers fire: the table's own were cloned to it.
+            let root = crate::tabledesc::table_desc(&*ex.cx, self.td.oid)?;
+            let (leaf, row) = crate::partition::route(ex, root, row)?;
+            let Some(row) = dml_insert::before_routed_insert(ex, &leaf, row)? else { return Ok(false) };
+            dml_insert::insert_row(ex, &leaf, row)?;
+            return Ok(true);
+        }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
         let Some(row) = crate::triggers::before_row(ex.cx, self.td, event, None, row, &[])? else { return Ok(false) };
         dml_insert::insert_row(ex, self.td, row)?;

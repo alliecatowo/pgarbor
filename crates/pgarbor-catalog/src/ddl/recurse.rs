@@ -302,6 +302,39 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// The NOT NULL constraints a primary key gives a partitioned table, which its partitions
+    /// inherit (PG `ATPrepAddPrimaryKey`). With ONLY the partitions must have theirs already.
+    fn primary_key_not_null(&mut self, rel: &Relation, columns: &[String], only: bool) -> Result<()> {
+        if only {
+            for child in self.rec_children(rel.oid)? {
+                let crel = self.rec_rel(child)?;
+                for column in columns {
+                    let Some(attnum) = crel.column_by_name(column).map(|c| c.attnum) else { continue };
+                    match self.rec_not_null(child, attnum)? {
+                        None => {
+                            return Err(PgError::internal(format!(
+                                "column \"{column}\" of table \"{}\" is not marked NOT NULL",
+                                crel.name
+                            )))
+                        }
+                        Some(con) if con.no_inherit => return Err(self.no_inherit_conflict(&con)?),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        // A second primary key is refused when the constraint itself is added.
+        let has_key =
+            self.data().constraints.values().any(|c| c.table == rel.oid && c.kind == ConstraintKind::PrimaryKey);
+        for column in columns.iter().filter(|_| !has_key) {
+            let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
+            if self.rec_not_null(rel.oid, attnum)?.is_none() {
+                self.alter_set_not_null(rel.oid, column, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// DROP CONSTRAINT with recursion for CHECK and NOT NULL constraints.
     pub fn alter_drop_constraint(
         &mut self,
@@ -432,8 +465,18 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             }
-            ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } if only && partitioned => {
-                self.add_index_constraint_only(table, spec).map(|_| ())
+            ConstraintSpecKind::PrimaryKey { .. }
+            | ConstraintSpecKind::Unique { .. }
+            | ConstraintSpecKind::Exclusion { .. }
+                if partitioned =>
+            {
+                if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind {
+                    self.primary_key_not_null(&rel, columns, only)?;
+                }
+                if only {
+                    return self.add_index_constraint_only(table, spec);
+                }
+                self.add_constraint(table, spec).map(|_| ())
             }
             _ => self.add_constraint(table, spec).map(|_| ()),
         }

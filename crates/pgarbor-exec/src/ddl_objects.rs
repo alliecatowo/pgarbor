@@ -385,7 +385,6 @@ mod tests {
 pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
     if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
         || f.language != crate::plfunc::LANG_PLPGSQL || f.retset || !f.args.is_empty()
-        || f.security_definer || !f.config.is_empty()
     {
         return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
     }
@@ -408,9 +407,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
         TriggerCommand::Create(spec) => {
             let t = &spec.trigger;
             // Accepted by the catalog, but the executor cannot fire these yet.
-            if t.timing == TriggerTiming::InsteadOf {
-                return Err(unsupported_trigger("INSTEAD OF triggers"));
-            }
             if t.old_table.is_some() || t.new_table.is_some() {
                 return Err(unsupported_trigger("trigger transition tables"));
             }
@@ -418,13 +414,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
             ddl_command(cx, tag, |ddl| {
                 if let Some(f) = ddl.env()?.snapshot().function(t.function) {
                     validate_trigger_function(f)?;
-                    // They must see the pre-statement snapshot and may not write, which plpgsql does
-                    // not enforce yet.
-                    if f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile
-                        && !(t.row && t.timing == TriggerTiming::Before)
-                    {
-                        return Err(unsupported_trigger("non-volatile trigger functions"));
-                    }
                 } else if t.function != crate::triggers::SUPPRESS_REDUNDANT_UPDATES_TRIGGER
                     && crate::tsvector_trigger::ConfigSource::of(t.function).is_none()
                 {

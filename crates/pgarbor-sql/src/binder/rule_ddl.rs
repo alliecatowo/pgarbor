@@ -14,6 +14,7 @@ use sqlparser::ast::{Ident, ObjectName, SelectItem, SetExpr, Statement};
 use super::context::{BindContext, Binder, ExprCtx};
 use super::expr::bind_boolean;
 use super::from::relation_range_entry;
+use super::rule_rewrite::{bind_levels, Levels};
 use super::rule_walk;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use super::select::bind_subselect;
@@ -131,28 +132,31 @@ pub fn bind_qual(ctx: &BindContext, rel: &Relation, event: Option<RuleEvent>, te
 }
 
 /// Bind the padded text of one action of a rule on `rel`: its references to OLD and NEW point one level
-/// above the statement.
-pub fn bind_action(ctx: &BindContext, rel: &Relation, text: &str) -> Result<BoundPart<BoundStatement>> {
+/// above the statement. `storing`: the action is bound to be stored as text, so it keeps naming the views it
+/// names; their own rules, quals and check options apply when it runs.
+pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing: bool) -> Result<BoundPart<Levels>> {
     let raw = parser::parse_one(text)?;
     let mut b = Binder::new(ctx, &raw.source);
     b.identity_groups = raw.identity_groups.iter().cloned().collect();
     b.overriding = raw.overriding;
     b.check_as = Some(rel.owner);
+    b.storing_definition = storing;
     let ast = match &raw.parsed {
         Parsed::Ast(ast) => ast,
         Parsed::Extra(_) => return Err(PgError::unimplemented("SQL-28", "this rule action")),
     };
-    push_old_new(&mut b, rel, None)?;
-    let bound = super::dispatch::bind_inner_statement(&mut b, ast, false);
-    let scope = b.scopes.pop().ok_or_else(|| PgError::internal("rule action scope missing"))?;
-    let bound = bound?;
-    if b.also_view.is_some() {
-        return Err(PgError::unimplemented("SQL-28", "a rule action on a view that has DO ALSO rules"));
-    }
+    let mut rows = Vec::new();
+    let bound = bind_levels(&mut b, |b| {
+        push_old_new(b, rel, None)?;
+        let bound = super::dispatch::bind_inner_statement(b, ast, false);
+        let scope = b.scopes.pop().ok_or_else(|| PgError::internal("rule action scope missing"))?;
+        rows = scope.range_table;
+        bound
+    })?;
     if b.params.max_referenced > 0 {
         return Err(crate::diag::no_such_parameter(b.params.max_referenced, None));
     }
-    match &bound {
+    match &bound.stmt {
         BoundStatement::Query(_)
         | BoundStatement::Insert(_)
         | BoundStatement::Update(_)
@@ -160,7 +164,7 @@ pub fn bind_action(ctx: &BindContext, rel: &Relation, text: &str) -> Result<Boun
         | BoundStatement::Notify { .. } => {}
         _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
     }
-    Ok(BoundPart { bound, rows: scope.range_table, notices: b.notices })
+    Ok(BoundPart { bound, rows, notices: b.notices })
 }
 
 fn returning(stmt: &BoundStatement) -> &[TargetEntry] {
@@ -396,14 +400,14 @@ fn bind_create(
     let mut rows: Vec<RangeEntry> = Vec::new();
     let mut bound_actions = Vec::with_capacity(actions.len());
     for text in actions {
-        let mut part = bind_action(b.ctx, &rel, text)?;
+        let mut part = bind_action(b.ctx, &rel, text, true)?;
         b.notices.append(&mut part.notices);
-        rule_walk::walk_stmt(&mut part.bound, 0, &mut |e, depth| {
+        rule_walk::walk_stmt(&mut part.bound.stmt, 0, &mut |e, depth| {
             use_of.note(e, depth, 1);
             Ok(false)
         })?;
         rows = part.rows;
-        bound_actions.push(part.bound);
+        bound_actions.push(part.bound.stmt);
     }
     let bound_qual = match qual {
         Some(text) => {

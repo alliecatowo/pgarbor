@@ -1,11 +1,20 @@
-//! PRIMARY KEY / UNIQUE of partitioned tables are enforced by an index on every partition.
+//! PRIMARY KEY / UNIQUE / EXCLUDE of partitioned tables are enforced by an index on every partition.
 mod support;
-use pgarbor::{Database, Session};
+use pgarbor::{Database, Datum, Session};
 use support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
     let err = s.simple_query(sql).expect_err(sql);
     assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
+}
+
+/// The rows of a query whose columns are all text.
+fn texts(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    let text = |d: Datum| match d {
+        Datum::Text(v) => v.to_string(),
+        other => panic!("expected text from {sql}: {other:?}"),
+    };
+    rows(s, sql).into_iter().map(|r| r.into_iter().map(text).collect()).collect()
 }
 
 #[test]
@@ -32,4 +41,165 @@ fn keys_of_partitioned_tables_reach_old_and_new_partitions() {
     execute(s, "ALTER TABLE p DROP CONSTRAINT p_pkey");
     execute(s, "INSERT INTO p VALUES (1, 'again'), (11, 'again')");
     fails(s, "CREATE UNIQUE INDEX ON p (id)", "23505", "could not create unique index \"p1_id_idx\"");
+}
+
+#[test]
+fn exclusion_constraints_reach_partitions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p(id int, d date, t text) PARTITION BY RANGE (id)");
+    execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    fails(
+        s,
+        "ALTER TABLE p ADD EXCLUDE USING btree (d WITH =)",
+        "0A000",
+        "unique constraint on partitioned table must include all partitioning columns",
+    );
+    execute(s, "ALTER TABLE p1 ADD CONSTRAINT mine EXCLUDE USING btree (id WITH =, d WITH =) DEFERRABLE");
+    execute(s, "ALTER TABLE p ADD CONSTRAINT px EXCLUDE USING btree (id WITH =, d WITH =)");
+    execute(s, "ALTER TABLE p ADD EXCLUDE USING btree (id WITH =) WHERE (t <> 'x')");
+    execute(s, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    // `mine` is adopted although it is deferrable, and stays non-inheritable.
+    assert_eq!(
+        texts(
+            s,
+            "SELECT conrelid::regclass::text, conname::text, coninhcount::text, conislocal::text, connoinherit::text, \
+             pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'x' ORDER BY 1, 2",
+        ),
+        [
+            ["p", "p_id_excl", "0", "true", "true", "EXCLUDE USING btree (id WITH =) WHERE ((t <> 'x'::text))"],
+            ["p", "px", "0", "true", "true", "EXCLUDE USING btree (id WITH =, d WITH =)"],
+            ["p1", "mine", "1", "false", "true", "EXCLUDE USING btree (id WITH =, d WITH =) DEFERRABLE"],
+            ["p1", "p1_id_excl", "1", "false", "false", "EXCLUDE USING btree (id WITH =) WHERE ((t <> 'x'::text))"],
+            ["p2", "p2_id_d_excl", "1", "false", "false", "EXCLUDE USING btree (id WITH =, d WITH =)"],
+            ["p2", "p2_id_excl", "1", "false", "false", "EXCLUDE USING btree (id WITH =) WHERE ((t <> 'x'::text))"],
+        ]
+    );
+    execute(s, "INSERT INTO p VALUES (1, '2020-01-01', 'a'), (11, '2020-01-01', 'a')");
+    let conflict = "conflicting key value violates exclusion constraint";
+    fails(s, "INSERT INTO p VALUES (1, '2020-01-02', 'b')", "23P01", &format!("{conflict} \"p1_id_excl\""));
+    fails(s, "INSERT INTO p VALUES (11, '2020-01-01', 'x')", "23P01", &format!("{conflict} \"p2_id_d_excl\""));
+    execute(s, "INSERT INTO p VALUES (11, '2020-01-02', 'b') ON CONFLICT ON CONSTRAINT p_id_excl DO NOTHING");
+    assert_eq!(rows(s, "SELECT id FROM p").len(), 2);
+    fails(
+        s,
+        "ALTER TABLE p1 DROP CONSTRAINT p1_id_excl",
+        "42P16",
+        "cannot drop inherited constraint \"p1_id_excl\" of relation \"p1\"",
+    );
+    execute(s, "ALTER TABLE p DROP CONSTRAINT p_id_excl");
+    execute(s, "INSERT INTO p VALUES (1, '2020-01-02', 'b'), (11, '2020-01-02', 'b')");
+    fails(
+        s,
+        "ALTER TABLE p ADD EXCLUDE USING btree (id WITH =)",
+        "23P01",
+        "could not create exclusion constraint \"p1_id_excl\"",
+    );
+}
+
+#[test]
+fn keys_compare_the_partition_key_under_its_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE u(t text COLLATE \"C\") PARTITION BY LIST (t)");
+    fails(
+        s,
+        "CREATE UNIQUE INDEX ON u (t COLLATE \"POSIX\")",
+        "0A000",
+        "unique constraint on partitioned table must include all partitioning columns",
+    );
+    execute(s, "CREATE UNIQUE INDEX ON u (t text_pattern_ops)");
+    execute(s, "CREATE TABLE r(r int4range) PARTITION BY LIST (r)");
+    fails(
+        s,
+        "ALTER TABLE r ADD EXCLUDE USING gist (r WITH &&)",
+        "0A000",
+        "cannot match partition key to index on column \"r\" using non-equal operator \"&&\"",
+    );
+}
+
+/// PostgreSQL ignores sort direction, storage parameters and index column names when it looks for
+/// an index to adopt, but not operator families.
+#[test]
+fn partitions_adopt_equivalent_indexes() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE c(a int, b text) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE INDEX c1_desc ON c1 (a DESC) WITH (fillfactor = 50)");
+    execute(s, "CREATE INDEX c1_pattern ON c1 (b text_pattern_ops)");
+    execute(s, "CREATE INDEX c_a ON c (a)");
+    execute(s, "CREATE INDEX c_b ON c (b)");
+    assert_eq!(
+        texts(s, "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent IN ('c_a'::regclass, 'c_b'::regclass) ORDER BY 1"),
+        [["c1_b_idx"], ["c1_desc"]]
+    );
+    // An index of a partitioned partition is adopted with the partitions it already has.
+    execute(s, "CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c21 PARTITION OF c2 FOR VALUES FROM (10) TO (20)");
+    execute(s, "CREATE INDEX c2_ab ON c2 (a, b)");
+    execute(s, "CREATE INDEX c_ab ON c (a, b)");
+    assert_eq!(rows(s, "SELECT 1 FROM pg_index WHERE indrelid = 'c21'::regclass AND indnatts = 2").len(), 1);
+}
+
+#[test]
+fn a_new_partition_gets_the_parents_indexes_before_its_own() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE g(a int PRIMARY KEY, b int, UNIQUE (a, b)) PARTITION BY RANGE (a)");
+    fails(
+        s,
+        "CREATE TABLE g1 PARTITION OF g (PRIMARY KEY (a)) FOR VALUES FROM (0) TO (10)",
+        "42P16",
+        "multiple primary keys for table \"g1\" are not allowed",
+    );
+    execute(s, "CREATE TABLE g2 PARTITION OF g (UNIQUE (a, b)) FOR VALUES FROM (10) TO (20)");
+    assert_eq!(
+        texts(
+            s,
+            "SELECT conname::text, coninhcount::text FROM pg_constraint \
+             WHERE conrelid = 'g2'::regclass AND contype IN ('p', 'u') ORDER BY 1",
+        ),
+        [["g2_a_b_key", "1"], ["g2_a_b_key1", "0"], ["g2_pkey", "1"]]
+        );
+}
+
+#[test]
+fn only_adds_an_invalid_constraint_to_the_parent() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE o(a int, b int) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE o1 PARTITION OF o FOR VALUES FROM (0) TO (10)");
+    fails(
+        s,
+        "ALTER TABLE ONLY o ADD PRIMARY KEY (a)",
+        "XX000",
+        "column \"a\" of table \"o1\" is not marked NOT NULL",
+    );
+    execute(s, "ALTER TABLE o1 ALTER a SET NOT NULL");
+    execute(s, "ALTER TABLE ONLY o ADD PRIMARY KEY (a)");
+    execute(s, "ALTER TABLE ONLY o ADD CONSTRAINT ou UNIQUE (a, b)");
+    assert_eq!(rows(s, "SELECT 1 FROM pg_index WHERE indrelid = 'o'::regclass AND NOT indisvalid").len(), 2);
+    assert!(rows(s, "SELECT 1 FROM pg_index WHERE indrelid = 'o1'::regclass").is_empty());
+    assert_eq!(
+        texts(s, "SELECT coninhcount::text FROM pg_constraint WHERE conrelid = 'o1'::regclass AND contype = 'n'"),
+        [["1"]]
+    );
+    fails(s, "CREATE TABLE f(a int REFERENCES o)", "42704", "there is no primary key for referenced table \"o\"");
+    fails(
+        s,
+        "INSERT INTO o VALUES (1, 1) ON CONFLICT (a) DO NOTHING",
+        "42P10",
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+    );
+    // Partitions created later get the index all the same.
+    execute(s, "CREATE TABLE o2 PARTITION OF o FOR VALUES FROM (10) TO (20)");
+    execute(s, "INSERT INTO o VALUES (11, 1)");
+    fails(s, "INSERT INTO o VALUES (11, 2)", "23505", "duplicate key value violates unique constraint \"o2_pkey\"");
+    execute(s, "ALTER TABLE ONLY o DROP CONSTRAINT ou");
 }

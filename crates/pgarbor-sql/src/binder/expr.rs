@@ -454,6 +454,17 @@ pub fn bind_cast(
             }
         }
     }
+    // `ARRAY[..]::T[]` over composite `T`: the elements take `T` directly, so `ROW(..)` can become `T`.
+    if let Expr::Array(arr) = operand {
+        if arr.named && !arr.elem.is_empty() {
+            let type_pos = type_pos_after(b.src, operand).or(pos);
+            let target = types::resolve_data_type(b, data_type, type_pos)?.id;
+            let element = pgarbor_types::registry::element_type_of(b.env as &dyn pgarbor_types::TypeEnv, target.oid);
+            if let Some(element) = element.filter(|t| pgarbor_types::TypeEnv::composite_fields(b.env, *t).is_some()) {
+                return expr_misc::bind_array_as(b, &arr.elem, target, pgarbor_types::TypeId::of(element), pos, ec);
+            }
+        }
+    }
     let operand_expr = bind_expr(b, operand, ec)?;
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
     let separator = cast_separator_after(b.src, operand);

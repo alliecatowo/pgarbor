@@ -319,7 +319,9 @@ fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid
         if e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"") {
             e.message = format!("type {} does not exist", type_name_text(dt));
         }
-        e.position = pos;
+        // The relation and column of a `%TYPE` reference are looked up without a source position.
+        let percent_type = matches!(e.sqlstate, SqlState::UNDEFINED_TABLE | SqlState::UNDEFINED_COLUMN);
+        e.position = if percent_type { None } else { pos };
         e
     })
 }
@@ -680,7 +682,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
                 format!("function \"{}\" already exists with same argument types", qn.name),
             ));
         }
-        check_replace(env, old, &function)?;
+        let new_kind = if attrs.window { FuncKind::Window } else { function.kind };
+        check_replace(env, old, &Function { kind: new_kind, ..function.clone() })?;
     }
     if attrs.window {
         // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a

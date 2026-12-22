@@ -117,13 +117,8 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
-        // Callers route first (`insert_routed`); a partitioned table stores no rows itself.
-        let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
-        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row.to_vec())?;
-        return match before_routed_insert(ex, &leaf, leaf_row)? {
-            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row),
-            None => Err(crate::ddl_objects::unsupported_trigger("skipping a routed row in COPY or CREATE TABLE AS")),
-        };
+        // Callers route first: the partition's triggers may skip the row.
+        return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
     constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
     crate::partition::check_direct_insert(ex, td, row)?;
@@ -193,6 +188,16 @@ pub fn insert_input_row(
                 Ok(Some(InsertedRow { table: leaf.oid, rowid, old: None, row: back(&leaf_row) }))
             }
         };
+    }
+    // A view stores nothing: its INSTEAD OF triggers do the work, and the row they return is what
+    // RETURNING sees.
+    if td.kind == pgarbor_catalog::model::RelKind::View {
+        if spec.on_conflict.is_some() {
+            return Err(PgError::unimplemented("SQL-04", "ON CONFLICT on a view with INSTEAD OF triggers"));
+        }
+        let Some(row) = crate::triggers::instead_of_insert(ex.cx, td, row)? else { return Ok(None) };
+        ex.cx.stmt.rows_modified += 1;
+        return Ok(Some(InsertedRow { table: td.oid, rowid: 0, old: None, row }));
     }
     let Some(row) =
         crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])?

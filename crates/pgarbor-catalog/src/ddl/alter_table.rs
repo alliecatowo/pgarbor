@@ -519,6 +519,9 @@ impl<'a> CatalogTxn<'a> {
                 return Err(errors::column_of_relation_does_not_exist(column, &rel.name));
             }
         };
+        if in_partition_key(&rel, attnum) {
+            return Err(errors::column_in_partition_key("drop", column, &rel.name));
+        }
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
         if rel.kind == RelKind::CompositeType {
             self.queue_composite_conform(&rel)?;
@@ -745,6 +748,9 @@ impl<'a> CatalogTxn<'a> {
                 return Err(errors::column_of_relation_does_not_exist(column, &rel.name));
             }
         };
+        if in_partition_key(&rel, attnum) {
+            return Err(errors::column_in_partition_key("alter", column, &rel.name));
+        }
         let old_col = rel.columns[(attnum - 1) as usize].clone();
         let addr = ObjectAddress::column(table, attnum);
         let snap = self.snapshot()?;
@@ -979,6 +985,14 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a column is a partition key column of `rel`, directly or inside a key expression.
+fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
+    let addr = ObjectAddress::column(rel.oid, attnum);
+    rel.partition_key
+        .as_ref()
+        .is_some_and(|pk| pk.columns.contains(&attnum) || pk.exprs.iter().any(|e| e.depends_on.contains(&addr)))
 }
 
 #[cfg(test)]

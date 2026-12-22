@@ -100,12 +100,13 @@ fn run_trigger(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
     }
     if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
-        return crate::tsvector_trigger::run(cx, config, trigger, td, event, new);
+        return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
     crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
 }
@@ -141,6 +142,7 @@ fn suppress_redundant_updates(
     if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
         return Ok(None);
     }
+    // Like every trigger result, the row has the live columns only.
     Ok(Some(new_live))
 }
 
@@ -186,7 +188,7 @@ pub(crate) fn before_row(
         if !condition_holds(cx, trigger, td.ncols(), old, new)? {
             continue;
         }
-        match run_trigger(cx, trigger, td, event, old, new)? {
+        match run_trigger(cx, trigger, td, event, old, new, updated)? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let live_slots =
@@ -206,6 +208,24 @@ pub(crate) fn before_row(
     Ok(Some(row))
 }
 
+/// Fire the INSTEAD OF INSERT triggers of a view, each receiving the row the previous one returned.
+/// `None`: a trigger returned NULL, so the row does not count.
+pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    let event = TriggerEvent::Insert;
+    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
+    for trigger in &triggers {
+        match run_trigger(cx, trigger, td, event, None, Some(&row), &[])? {
+            None => return Ok(None),
+            Some(values) => {
+                for (slot, value) in row.iter_mut().zip(values) {
+                    *slot = value;
+                }
+            }
+        }
+    }
+    Ok(Some(row))
+}
+
 /// Fire the BEFORE STATEMENT triggers of one event.
 pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
     let triggers = select(cx, relation, TriggerTiming::Before, false, event, updated);
@@ -217,7 +237,7 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None)? {
             continue;
         }
-        if run_trigger(cx, trigger, &td, event, None, None)?.is_some() {
+        if run_trigger(cx, trigger, &td, event, None, None, &[])?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
@@ -284,6 +304,6 @@ pub(crate) fn fire_after(
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
-    run_trigger(cx, &trigger, &td, event, old, new)?;
+    run_trigger(cx, &trigger, &td, event, old, new, &[])?;
     Ok(())
 }

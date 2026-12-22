@@ -523,6 +523,11 @@ impl pgarbor_exec::GucAccess for GucTable {
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
     }
+    fn transaction_boundary(&self, committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
+        self.at_txn_end(committed)?;
+        self.at_txn_start()?;
+        crate::guc_derive::txn_defaults(self)
+    }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
     }
@@ -564,9 +569,20 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
+        check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(format!("{}={text}", def.name))
+    }
+
+    fn check_reset(&self, name: &str) -> Result<()> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            return check_custom_name(name);
+        }
+        let idx = lookup(inner, name)?;
+        check_settable(inner, inner.slots[idx].def, false)
     }
 
     fn define_placeholder(&self, name: &str) -> Result<()> {
@@ -587,9 +603,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
-        if def.context == GucContext::Superuser {
-            check_superuser_context(def, inner.superuser)?;
-        }
+        check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())
@@ -1480,6 +1494,19 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "42501");
         assert_eq!(e.message, "permission denied to set parameter \"log_statement\"");
         assert!(GucTable::new(true).check_setting("log_statement", "all").is_ok());
+    }
+
+    #[test]
+    fn stored_settings_reject_parameters_fixed_at_connection_start() {
+        use pgarbor_exec::GucAccess;
+        let table = GucTable::new(true);
+        for name in ["max_connections", "server_version", "ignore_system_indexes"] {
+            let e = table.check_setting(name, "1").expect_err(name);
+            assert_eq!(e.sqlstate.code(), "55P02");
+            assert_eq!(table.check_reset(name).expect_err(name).sqlstate.code(), "55P02");
+        }
+        assert_eq!(GucTable::new(false).check_reset("log_statement").expect_err("permission").sqlstate.code(), "42501");
+        assert_eq!(table.check_reset("no_such").expect_err("unknown").sqlstate.code(), "42704");
     }
 
     #[test]
