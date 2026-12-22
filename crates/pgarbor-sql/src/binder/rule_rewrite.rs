@@ -162,6 +162,22 @@ pub fn rewrite_also(b: &mut Binder, viewed: BoundStatement, updated: BoundStatem
     Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag, requires })))
 }
 
+/// [`rewrite_also`] for the view `check_auto_update` remembered, after binding the statement again with
+/// the view as written: the rules see its rows, not the base table's.
+pub(super) fn rewrite_retargeted<'a>(
+    b: &mut Binder<'a>,
+    view: Oid,
+    updated: BoundStatement,
+    bind: impl FnOnce(&mut Binder<'a>) -> Result<BoundStatement>,
+) -> Result<BoundStatement> {
+    let notices = b.notices.len();
+    b.plain_view = Some(view);
+    let viewed = bind(b)?;
+    b.plain_view = None;
+    b.notices.truncate(notices);
+    rewrite_also(b, viewed, updated)
+}
+
 /// PG refuses a MERGE action whose kind a rule applies to.
 pub(super) fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(merge.target.oid) else { return Ok(()) };
@@ -185,11 +201,20 @@ type Queries = (Vec<BoundStatement>, Option<usize>);
 
 /// Rewrite the DML of `COPY (query) TO`. COPY runs exactly one query (PG `BeginCopyTo`), so rules that
 /// leave none, add to it or depend on a condition are rejected.
-pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
+pub(super) fn rewrite_copy_query<'a>(
+    b: &mut Binder<'a>,
+    stmt: BoundStatement,
+    bind: impl FnOnce(&mut Binder<'a>) -> Result<BoundStatement>,
+) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
+    let also_view = b.also_view.take().filter(|_| is_dml(&stmt));
     let rules = target_of(&stmt)
-        .and_then(|(target, kind)| b.env.snapshot().relation(target.oid).map(|rel| firing(rel, kind)))
+        .and_then(|(target, kind)| b.env.snapshot().relation(also_view.unwrap_or(target.oid)).map(|rel| firing(rel, kind)))
         .unwrap_or_default();
-    let BoundStatement::Rewritten(rewritten) = rewrite(b, stmt.clone())? else { return Ok((stmt, Vec::new())) };
+    let rewritten = match also_view {
+        Some(view) => rewrite_retargeted(b, view, stmt.clone(), bind)?,
+        None => rewrite(b, stmt.clone())?,
+    };
+    let BoundStatement::Rewritten(rewritten) = rewritten else { return Ok((stmt, Vec::new())) };
     let mut queries = rewritten.queries;
     match (queries.pop(), queries.is_empty()) {
         (Some(query), true) => Ok((query, rewritten.requires)),

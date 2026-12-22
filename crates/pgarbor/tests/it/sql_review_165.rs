@@ -1,4 +1,5 @@
 use pgarbor::Database;
+use pgarbor_types::Datum;
 use crate::support::{execute, rows, session};
 
 #[test]
@@ -58,4 +59,30 @@ fn inheritance_marker_precedes_an_alias_spelled_nullif() {
     }
     let err = s.simple_query("SELECT 1, x * nullif(x) FROM t").expect_err("one argument");
     assert_eq!(err.sqlstate.code(), "42601");
+}
+
+#[test]
+fn copy_of_a_view_statement_counts_the_views_also_rules() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE b (id int)");
+    execute(&mut s, "CREATE TABLE audit (x int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM b");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO v DO ALSO INSERT INTO audit VALUES (new.id)");
+    for sql in [
+        "COPY (INSERT INTO v VALUES (1) RETURNING id) TO STDOUT",
+        "COPY (INSERT INTO v OVERRIDING USER VALUE VALUES (1) RETURNING id) TO STDOUT",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "0A000", "{sql}");
+        assert_eq!(error.message, "DO ALSO rules are not supported for COPY", "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT * FROM b"), Vec::<Vec<Datum>>::new());
+    // A rule that adds nothing leaves COPY its one query.
+    execute(&mut s, "CREATE OR REPLACE RULE r AS ON INSERT TO v DO ALSO NOTHING");
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    s.set_copy_channel(Some(Box::new(Output(written.clone()))));
+    execute(&mut s, "COPY (INSERT INTO v VALUES (2) RETURNING id) TO STDOUT");
+    assert_eq!(written.lock().expect("output").as_slice(), b"2\n");
+    assert_eq!(rows(&mut s, "SELECT * FROM b"), vec![vec![Datum::Int4(2)]]);
 }
