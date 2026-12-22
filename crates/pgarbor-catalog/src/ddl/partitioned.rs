@@ -334,12 +334,20 @@ impl<'a> CatalogTxn<'a> {
             }
             below.sort_unstable();
             let n = below.iter().position(|t| *t == child).map_or(1, |i| i + 1);
-            let keys: Vec<(Oid, Oid, String)> = snap
-                .foreign_keys_referencing(table)
-                .into_iter()
-                .filter(|c| c.kind == ConstraintKind::ForeignKey && c.enforced && c.parent == 0 && c.table != child)
-                .map(|c| (c.table, c.oid, format!("{}_{n}", c.name)))
-                .collect();
+            let mut keys: Vec<(Oid, Oid, String)> = Vec::new();
+            for key in snap.foreign_keys_referencing(table) {
+                if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
+                    continue;
+                }
+                let name = format!("{}_{n}", key.name);
+                // The departing partition takes its derived copy of an ancestor's key with it, so
+                // its rows have to be checked apart from the rows that stay.
+                let derived = snap.constraints_of(child).into_iter().find(|c| c.parent == key.oid);
+                if let Some(derived) = derived {
+                    keys.push((child, derived.oid, name.clone()));
+                }
+                keys.push((key.table, key.oid, name));
+            }
             for (table, constraint, name) in keys {
                 let partition = child_name.to_string();
                 self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, partition, name });
