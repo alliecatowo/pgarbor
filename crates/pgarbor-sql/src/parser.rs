@@ -1437,17 +1437,15 @@ fn bare_word(t: &Token) -> Option<String> {
 /// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
 /// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
 /// negative length becomes 0, which the type rejects with the same error. A schema-qualified name before
-/// `(-1)` may also call a function, so those are rewritten only when `qualified` is set.
-fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<TokenWithSpan> {
+/// `(-1)` may also call a function, so it is rewritten only where [`names_a_type`] says it is a type.
+fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
     for (i, t) in toks.iter().enumerate() {
         if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
             continue;
         }
-        let before = toks[..i].iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_)));
-        if !qualified && before.is_some_and(|t| t.token == Token::Period) {
-            continue;
-        }
+        let before = toks[..i].iter().rposition(|t| !matches!(t.token, Token::Whitespace(_)));
+        let qualifier = before.filter(|&j| toks[j].token == Token::Period);
         let mut previous = i;
         let is_bit = loop {
             if bare_word(&toks[i].token).as_deref() != Some("VARYING") {
@@ -1470,12 +1468,48 @@ fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<Toke
         else {
             continue;
         };
-        if next_significant(toks, number + 1).is_some_and(|j| toks[j].token == Token::RParen) {
+        let close = next_significant(toks, number + 1).filter(|&j| toks[j].token == Token::RParen);
+        if close.is_some_and(|close| qualifier.is_none_or(|period| names_a_type(toks, period, close))) {
             out[minus].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
             out[number].token = Token::Number("0".to_string(), false);
         }
     }
     out
+}
+
+/// Is the qualified name whose last `.` is at `period`, with modifiers closing at `close`, written as a
+/// type: after `::`, `AS`, `TYPE`, `RETURNS` or `SETOF`, after the name of a column or parameter, or
+/// before the string of a typed literal?
+fn names_a_type(toks: &[TokenWithSpan], period: usize, close: usize) -> bool {
+    if next_significant(toks, close + 1).is_some_and(|j| matches!(toks[j].token, Token::SingleQuotedString(_))) {
+        return true;
+    }
+    let mut before = toks[..period].iter().rev().filter(|t| !matches!(t.token, Token::Whitespace(_))).map(|t| &t.token);
+    // Step back over `schema` and any further `database.` qualifiers.
+    let mut previous = loop {
+        before.next();
+        match before.next() {
+            Some(Token::Period) => continue,
+            other => break other,
+        }
+    };
+    if previous == Some(&Token::DoubleColon) {
+        return true;
+    }
+    let Some(Token::Word(name)) = previous.take() else { return false };
+    if name.quote_style.is_none() {
+        if matches!(name.value.to_ascii_uppercase().as_str(), "AS" | "TYPE" | "RETURNS" | "SETOF") {
+            return true;
+        }
+        if crate::strict_check::is_reserved(&name.value.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    match before.next() {
+        Some(Token::LParen | Token::Comma) => true,
+        Some(t) => matches!(bare_word(t).as_deref(), Some("ADD" | "COLUMN" | "EXISTS")),
+        None => false,
+    }
 }
 
 /// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
@@ -5844,18 +5878,13 @@ fn is_alias_prone_type(name: &str) -> bool {
 }
 
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
-/// fails as written is retried with signed lengths of qualified `bit` types marked
-/// ([`mark_negative_bit_length`]), then with its typed literals rewritten ([`typed_literal_as_cast`]); a retry is
-/// used only when it parses, otherwise the original error is returned.
+/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
+/// only when it parses, otherwise the original error is returned.
 fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let err = match parse_ast_tokens(toks, src) {
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
-    let toks = &mark_negative_bit_length(toks, true);
-    if let Ok(stmt) = parse_ast_tokens(toks, src) {
-        return Ok(stmt);
-    }
     let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
@@ -6104,7 +6133,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
-    let toks = mark_negative_bit_length(&toks, false);
+    let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
