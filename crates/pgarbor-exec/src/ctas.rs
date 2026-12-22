@@ -20,7 +20,8 @@
 //! never by the caller's search_path (`pgarbor_catalog::stored_names`), then planned
 //! (`pgarbor_plan::plan` with `PlanOptions::default()`) and run with search_path restricted to
 //! `pg_catalog, pg_temp` (PG `RestrictSearchPath`). The matview's existing rows and index entries
-//! are deleted (`rowstore::delete_relation_data` for the relation and each index), the plan's rows are
+//! are deleted as of the latest commit (`rowstore::delete_relation_data_latest` for the relation and each
+//! index, so rows committed while a refresh waited for its lock go too), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
@@ -181,9 +182,9 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         {
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
-            rowstore::delete_relation_data(&mut ex, relation)?;
+            rowstore::delete_relation_data_latest(&mut ex, relation)?;
             for idx in &td.indexes {
-                rowstore::delete_relation_data(&mut ex, idx.oid)?;
+                rowstore::delete_relation_data_latest(&mut ex, idx.oid)?;
             }
         }
 
