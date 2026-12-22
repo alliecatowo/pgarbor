@@ -13,9 +13,9 @@ use pgarbor_branches::{
     SpaceKind, POSTGRES_DATABASE_OID,
 };
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
-use pgarbor_catalog::{CatalogSnapshot, model::{ObjClass, RelKind, Persistence}};
+use pgarbor_catalog::{CatalogSnapshot, snapshot::UserTypeRef, model::{ObjClass, RelKind, Persistence, TypeDef}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
-use pgarbor_common::{BranchId, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_types::keycodec::{self, KeyColumn};
 
@@ -559,6 +559,48 @@ fn on_table(change: &SchemaChange, oid: u32, base: &CatalogSnapshot, parent: &Ca
     }
 }
 
+/// Whether the text of a value of the type, as written at the fork, still denotes the same value on
+/// the parent. Replay goes through text, so a renamed enum label could otherwise name another value,
+/// and changed attributes of a composite type would shift its fields. A column keeps its type OID
+/// when only the type itself changes, so the table's own definition does not show this.
+fn keeps_meaning(base: &CatalogSnapshot, parent: &CatalogSnapshot, type_oid: Oid) -> bool {
+    match base.user_type(type_oid) {
+        // Built-in types cannot be altered.
+        None => true,
+        Some(UserTypeRef::TypeArray(element)) => keeps_meaning(base, parent, element),
+        Some(UserTypeRef::Type(oid)) => match (base.type_obj(oid), parent.type_obj(oid)) {
+            (Some(before), Some(after)) => match (&before.def, &after.def) {
+                // Values added on the parent leave the existing ones as they were.
+                (TypeDef::Enum { labels: before }, TypeDef::Enum { labels: after }) => {
+                    before.iter().all(|b| after.iter().any(|a| a.oid == b.oid && a.label == b.label))
+                }
+                (TypeDef::Domain { base: before, .. }, TypeDef::Domain { base: after, .. }) => {
+                    before == after && keeps_meaning(base, parent, before.oid)
+                }
+                (TypeDef::Range(before), TypeDef::Range(after)) => {
+                    before.subtype == after.subtype && keeps_meaning(base, parent, before.subtype)
+                }
+                (TypeDef::Multirange { range: before, .. }, TypeDef::Multirange { range: after, .. }) => {
+                    before == after && keeps_meaning(base, parent, *before)
+                }
+                (before, after) => before == after,
+            },
+            _ => false,
+        },
+        Some(UserTypeRef::RowType(relation) | UserTypeRef::RowTypeArray(relation)) => {
+            let attributes = |snapshot: &CatalogSnapshot| {
+                snapshot.relation(relation).map(|r| {
+                    r.columns.iter().filter(|c| !c.dropped).map(|c| (c.attnum, c.type_id)).collect::<Vec<_>>()
+                })
+            };
+            let before = attributes(base);
+            before.is_some()
+                && before == attributes(parent)
+                && before.into_iter().flatten().all(|(_, t)| keeps_meaning(base, parent, t.oid))
+        }
+    }
+}
+
 fn schema_conflicts(
     ours: &[SchemaChange],
     theirs: &[SchemaChange],
@@ -573,6 +615,14 @@ fn schema_conflicts(
         conflicts.push(format!("{} {} {what}", change.object_type, change.name));
     }
     for t in changed {
+        for column in base.relation(t.table.oid).into_iter().flat_map(|r| &r.columns).filter(|c| !c.dropped) {
+            if !keeps_meaning(base, parent, column.type_id.oid) {
+                conflicts.push(format!(
+                    "type of column {} of table {} changed on the parent while the branch changed its rows",
+                    column.name, t.table.name
+                ));
+            }
+        }
         for change in theirs.iter().filter(|c| on_table(c, t.table.oid, base, parent)) {
             conflicts.push(format!(
                 "{} {} changed on the parent while the branch changed rows of table {}",
@@ -1064,5 +1114,34 @@ mod tests {
         let report = db.apply_branch("feat", false).expect("apply");
         assert!(report.applied, "{:?}", report.conflicts);
         assert_eq!(report.inserted, 6);
+    }
+
+    #[test]
+    fn refuses_rows_whose_types_changed_their_meaning_on_the_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("types.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TYPE e AS ENUM ('a', 'b'); CREATE DOMAIN d AS e[]; CREATE TYPE c AS (x d, y int); \
+            CREATE TABLE plain (id int PRIMARY KEY, v e); CREATE TABLE nested (id int PRIMARY KEY, v c[])");
+        db.create_branch("added", "main").expect("branch");
+        db.create_branch("swapped", "main").expect("branch");
+        for branch in ["added", "swapped"] {
+            run(branch, "INSERT INTO plain VALUES (1, 'a'); INSERT INTO nested VALUES (1, ARRAY[ROW('{a}', 1)::c])");
+        }
+        // A new value leaves the old ones alone.
+        run("main", "ALTER TYPE e ADD VALUE 'z'");
+        let report = db.apply_branch("added", true).expect("dry run");
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+
+        run("main", "ALTER TYPE e RENAME VALUE 'a' TO 't'; ALTER TYPE e RENAME VALUE 'b' TO 'a'; \
+            ALTER TYPE e RENAME VALUE 't' TO 'b'");
+        let report = db.apply_branch("swapped", false).expect("apply");
+        assert!(!report.applied);
+        for table in ["public.plain", "public.nested"] {
+            let expected = format!("type of column v of table {table} changed on the parent");
+            assert!(report.conflicts.iter().any(|c| c.starts_with(&expected)), "{:?}", report.conflicts);
+        }
     }
 }
