@@ -938,7 +938,7 @@ impl<'a> CatalogTxn<'a> {
         let rowtype = self.new_oid()?;
         let array_type = self.new_oid()?;
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
-        let rel = Relation {
+        let rel = Relation { filenode: 0,
     had_subclass: false, had_index: false,
             oid,
             name: spec.name.clone(),

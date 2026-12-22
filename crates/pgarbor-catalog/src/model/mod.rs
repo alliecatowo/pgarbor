@@ -51,3 +51,8 @@ pub use stats::{
     ColumnStats, DependencyItem, ExtendedStats, IndexStats, McvItem, NDistinctItem, RelationStats, StatSlot, StatisticExt,
 };
 pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};
+
+/// Whether a `filenode` field still stands for the object's own OID.
+pub(crate) fn no_filenode(filenode: &pgarbor_common::Oid) -> bool {
+    *filenode == 0
+}

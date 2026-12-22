@@ -894,7 +894,7 @@ mod derive_tests {
     const CHK: Oid = 16406;
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
-        Relation {
+        Relation { filenode: 0,
             had_subclass: false, had_index: false,
             oid,
             name: name.into(),
@@ -1007,7 +1007,7 @@ mod derive_tests {
         data.constraints.insert(CHK, chk);
         data.indexes.insert(
             IDX,
-            Index {
+            Index { filenode: 0,
                 oid: IDX,
                 name: "t_pkey".into(),
                 namespace: NS,

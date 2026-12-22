@@ -406,7 +406,7 @@ impl Relation {
             nulls_first: false,
             stat_target: None,
         };
-        let index = Index {
+        let index = Index { filenode: 0,
             oid: toast.index,
             name: format!("pg_toast_{}_index", self.oid),
             namespace: PG_TOAST_NAMESPACE,
@@ -430,7 +430,7 @@ impl Relation {
             persistence: self.persistence,
             parent: 0,
         };
-        let table = Relation {
+        let table = Relation { filenode: 0,
             oid: toast.table,
             name: format!("pg_toast_{}", self.oid),
             namespace: PG_TOAST_NAMESPACE,
@@ -482,6 +482,10 @@ pub struct Relation {
     pub on_commit: crate::ddl::spec::OnCommitAction,
     /// Columns in attnum order (see `Column` invariants). `relnatts` = `columns.len()` (dropped included).
     pub columns: Vec<Column>,
+    /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
+    /// first one, which is the OID, remains.
+    #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
+    pub filenode: Oid,
     /// `reltype`: the composite rowtype's pg_type OID (kinds with `has_rowtype()`), else 0.
     pub rowtype: Oid,
     /// The rowtype's array type OID (`_<name>`), else 0.

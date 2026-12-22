@@ -161,6 +161,10 @@ pub struct Index {
     /// The index of the partitioned table this one is a partition of (`pg_inherits`); 0 none.
     #[serde(default)]
     pub parent: Oid,
+    /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
+    /// first one, which is the OID, remains.
+    #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
+    pub filenode: Oid,
 }
 
 fn default_true() -> bool {

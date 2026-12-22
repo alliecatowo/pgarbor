@@ -293,6 +293,7 @@ pub fn exec_maintenance(
     kind: MaintenanceKind,
     targets: &[Oid],
 ) -> Result<ExecResult> {
+    require_maintenance_rights(cx, kind, targets)?;
     match kind {
         MaintenanceKind::Cluster { verbose } => {
             for &oid in targets {
@@ -312,6 +313,48 @@ pub fn exec_maintenance(
             let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
             Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
         }
+    }
+}
+
+/// The rights CLUSTER and REINDEX ask for before they lock anything (PG
+/// `RangeVarCallbackMaintainsTable`, `RangeVarCallbackForReindexIndex`, `ReindexMultipleTables`):
+/// MAINTAIN on the named table or on the table of the named index, or, for a whole database,
+/// ownership of it or the privileges of `pg_maintain`. REINDEX SCHEMA is checked by the binder.
+fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<()> {
+    let multiple = match kind {
+        MaintenanceKind::Cluster { .. } | MaintenanceKind::Reindex => false,
+        MaintenanceKind::ReindexConcurrently { multiple } => multiple,
+        MaintenanceKind::ReindexMultiple(_) => true,
+        _ => return Ok(()),
+    };
+    let snap = cx.se.env.snapshot();
+    if multiple {
+        // A schema comes with its tables; a database or the system catalogs with none.
+        if !targets.is_empty() {
+            return Ok(());
+        }
+        let user = cx.se.env.current_user();
+        let graph = pgarbor_catalog::acl::RoleGraph::build(snap, cx.se.env.database())?;
+        let name = cx.se.services.database_name();
+        let owner = snap.database_by_name(&name).map(|d| d.owner);
+        let allowed = graph.is_superuser(user)
+            || graph.has_privs_of_role(user, PG_MAINTAIN_ROLE)?
+            || match owner {
+                Some(owner) => graph.has_privs_of_role(user, owner)?,
+                None => false,
+            };
+        return if allowed { Ok(()) } else { Err(pgarbor_catalog::errors::must_be_owner("database", &name)) };
+    }
+    let Some(&target) = targets.first() else { return Ok(()) };
+    match snap.index(target) {
+        Some(index) => perm::require_relation_privilege(&cx.se, index.table, acl_mode::MAINTAIN, &[]).map_err(|e| {
+            if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                pgarbor_catalog::errors::permission_denied_for("index", &index.name)
+            } else {
+                e
+            }
+        }),
+        None => perm::require_relation_privilege(&cx.se, target, acl_mode::MAINTAIN, &[]),
     }
 }
 
@@ -363,13 +406,18 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     let snap = cx.se.env.snapshot().clone();
     // PG `cluster_rel` of each partition; a partitioned table has no storage of its own.
     let tables = match targets.first() {
-        Some(&table) => storage_members(&snap, table),
+        Some(&table) => {
+            // Each partition asks for MAINTAIN of its own.
+            let members = storage_members(&snap, table);
+            maintainable(cx, &snap, members, table)?
+        }
         None => clustered_tables(cx, &snap)?,
     };
     for table in tables {
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
+        rewritten(cx, table)?;
     }
     Ok(ExecResult::command("CLUSTER"))
 }
@@ -573,6 +621,28 @@ fn storage_members(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
     members.into_iter().filter(stores).collect()
 }
 
+/// The `members` of `named` that CLUSTER may rewrite; a partition the role may not MAINTAIN is skipped
+/// with a WARNING (PG `cluster_is_permitted_for_relation`).
+fn maintainable(cx: &mut ExecContext, snap: &CatalogSnapshot, members: Vec<Oid>, named: Oid) -> Result<Vec<Oid>> {
+    let mut out = Vec::with_capacity(members.len());
+    for member in members {
+        if member == named {
+            out.push(member);
+            continue;
+        }
+        match perm::require_relation_privilege(&cx.se, member, acl_mode::MAINTAIN, &[]) {
+            Ok(()) => out.push(member),
+            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
+                let name = snap.relation(member).map(|r| r.name.clone()).unwrap_or_default();
+                let message = format!("permission denied to cluster \"{name}\", skipping it");
+                cx.notice(PgError::new(SqlState::WARNING, message).with_severity(Severity::Warning));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// PG `get_tables_to_cluster`: tables with a clustered index that the role may MAINTAIN; the others are
 /// skipped with a WARNING.
 fn clustered_tables(cx: &mut ExecContext, snap: &CatalogSnapshot) -> Result<Vec<Oid>> {
@@ -603,6 +673,9 @@ const INDEX_BATCH: usize = 1024;
 
 /// `pg_checkpoint` predefined role (builtin oid 4544, catalog `builtin::objects`).
 const PG_CHECKPOINT_ROLE: Oid = 4544;
+
+/// `pg_maintain` predefined role (builtin oid 6337).
+const PG_MAINTAIN_ROLE: Oid = 6337;
 
 /// utility.c `CHECKPOINT`: only superusers and roles with the privileges of `pg_checkpoint` may run it.
 fn require_checkpoint_privilege(cx: &ExecContext) -> Result<()> {
@@ -859,11 +932,27 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: 
         }
         let built = build_indexes(cx, item.table, &item.indexes)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
+        new_filenodes(cx, item.indexes.clone())?;
         if built.is_empty() && named_table == Some(item.table) {
             nothing_to_reindex(cx, item, "to reindex")?;
         }
     }
     Ok(ExecResult::command("REINDEX"))
+}
+
+/// Record that the storage of each of `objects` was replaced.
+fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
+    if objects.is_empty() {
+        return Ok(());
+    }
+    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+}
+
+/// The new file nodes of a rewritten `table` and its indexes (CLUSTER, VACUUM FULL).
+pub(crate) fn rewritten(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let mut objects = vec![table];
+    objects.extend(cx.se.env.snapshot().indexes_of(table).iter().map(|i| i.oid));
+    new_filenodes(cx, objects)
 }
 
 /// The NOTICE of PG `ReindexTable`. A TOAST table has an index, so a table with one is never without.
