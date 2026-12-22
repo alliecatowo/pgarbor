@@ -16,7 +16,9 @@ use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};
 use pgarbor_catalog::StoredExpr;
-use super::stored::bind_stored_expr;
+use super::rule_walk;
+use super::scope::shift_levels;
+use super::stored::{bind_stored_expr, virtual_generation_exprs};
 use crate::diag::ExprClause;
 use crate::ir::{
     AccessNeeded, BoolExpr, BoolOp, BoundExpr, BoundQuery, BoundSelect, ColumnOrigin, DistinctSpec, ExprKind,
@@ -109,9 +111,21 @@ fn policy_ctx() -> ExprCtx {
     }
 }
 
-/// Bind a stored policy expression over the table (`Column{0, 1, attnum}`).
+/// Bind a stored policy expression over the table (`Column{0, 1, attnum}`). A VIRTUAL generated column is its expression.
 fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Result<BoundExpr> {
-    let e = bind_stored_expr(b, stored, rel.oid, policy_ctx())?;
+    let mut e = bind_stored_expr(b, stored, rel.oid, policy_ctx())?;
+    let generated = virtual_generation_exprs(b, rel.oid, 1)?;
+    if !generated.is_empty() {
+        rule_walk::walk_expr(&mut e, 0, &mut |x, depth| {
+            let ExprKind::Column(c) = &x.kind else { return Ok(false) };
+            if c.levels_up != depth || c.rt_index != 1 {
+                return Ok(false);
+            }
+            let Some((_, value)) = generated.iter().find(|(slot, _)| *slot + 1 == c.attnum as usize) else { return Ok(false) };
+            *x = shift_levels(value.clone(), depth)?;
+            Ok(true)
+        })?;
+    }
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)
     } else {
@@ -299,6 +313,8 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
     // The columns the statement references are recorded on the wrapper as they are bound; the
     // planner hands them to this scan. Columns only the policies read need no privilege.
     inner.access.select_cols = Vec::new();
+    // The wrapper is not a table to the statement, so VIRTUAL columns get their values in here.
+    let generated = virtual_generation_exprs(b, rel.oid, 1)?;
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(rel.columns.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(rel.columns.len());
     for (i, c) in rel.columns.iter().enumerate() {
@@ -306,7 +322,9 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         let ty = if c.dropped { TypeId::of(0) } else { c.type_id };
         let name = entry.columns.get(i).map(|rc| rc.name.clone()).unwrap_or_else(|| c.name.clone());
         let origin = if c.dropped { None } else { Some(ColumnOrigin { table: rel.oid, attnum }) };
-        target_list.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
+        let value = generated.iter().find(|(slot, _)| *slot == i).map(|(_, value)| value.clone());
+        let expr = value.unwrap_or_else(|| BoundExpr::column(0, 1, attnum, ty));
+        target_list.push(TargetEntry { expr, name: name.clone(), junk: false, origin });
         output.push(OutputColumn { name, ty, origin });
     }
     let where_ = by_level(quals);

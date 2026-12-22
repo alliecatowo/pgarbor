@@ -232,6 +232,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
     let td = tabledesc::table_desc(&*cx, relation)?;
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
         .with_committed(cx.se.env.committed().cloned())
+        .with_row_security(cx.se.env.row_security())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {

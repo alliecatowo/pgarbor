@@ -168,3 +168,29 @@ fn an_index_takes_its_name_from_the_expression() {
     let names = "SELECT string_agg(indexname, ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 't'";
     assert_eq!(text(&mut s, names), "t_b_idx t_lower_a_expr_idx");
 }
+
+#[test]
+fn a_materialized_view_is_filled_under_policies_it_does_not_store() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE reader",
+        "CREATE TABLE t (a int, twice int GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON t USING (current_user = 'reader' AND twice > 2)",
+        "GRANT SELECT ON t TO reader",
+        "GRANT CREATE ON SCHEMA public TO reader",
+        "SET ROLE reader",
+        "CREATE MATERIALIZED VIEW m AS SELECT a FROM t",
+    ] {
+        execute(&mut s, sql);
+    }
+    let kept = "SELECT string_agg(a::text, ',' ORDER BY a) FROM m";
+    check(&mut s, &[("SELECT pg_get_viewdef('m'::regclass)", " SELECT a\n   FROM t;"), (kept, "2,3"), ("SELECT string_agg(twice::text, ',' ORDER BY a) FROM t", "4,6")]);
+    // The policies of the time it is filled again count.
+    for sql in ["RESET ROLE", "DROP POLICY p ON t", "CREATE POLICY p ON t USING (a < 3)", "REFRESH MATERIALIZED VIEW m"] {
+        execute(&mut s, sql);
+    }
+    check(&mut s, &[(kept, "1,2")]);
+}
