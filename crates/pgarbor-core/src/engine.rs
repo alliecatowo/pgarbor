@@ -49,7 +49,7 @@ use pgarbor_branches::{
     directory, ops, BranchManager, BranchRecord, BranchRef, CreateOptions, CreateSource, DeleteOptions, OpCtx,
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
-use pgarbor_common::{BranchId, KvWrite, Oid, Result, TxnId};
+use pgarbor_common::{BranchId, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -269,7 +269,15 @@ impl Engine {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
         let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
-        Ok(SessionHandle { engine: Arc::clone(self), shared })
+        let handle = SessionHandle { engine: Arc::clone(self), shared };
+        // Registration waits out a drop of the database: look again (PG `InitPostgres`). Dropping
+        // the handle unregisters the session.
+        if self.branches.get(&BranchRef::Id(rec.id))?.database_root(req.database_oid).is_none() {
+            return Err(PgError::new(SqlState::INVALID_CATALOG_NAME, format!("database \"{}\" does not exist", req.database_name))
+                .with_detail("It seems to have just been dropped or renamed.")
+                .with_severity(Severity::Fatal));
+        }
+        Ok(handle)
     }
 
     /// Start a transaction in `session`.
@@ -561,6 +569,45 @@ mod tests {
         let err = store::nextval(&mut stale, 16384, &params).unwrap_err();
         assert_eq!(err.sqlstate.code(), "55000");
         assert_eq!(head(&e), before);
+    }
+
+    #[test]
+    fn a_drop_admits_no_new_session_until_it_ends() {
+        use crate::sequence::{state::SequenceParams, store};
+        const DROPPED: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
+        // The sequence only gives each commit something to write.
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(DROPPED, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        store::create(&mut txn, 16384, &params).unwrap();
+        txn.commit().unwrap();
+
+        for (relid, commit) in [(16385, false), (16386, true)] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.drop_database(DROPPED, "doomed", false).unwrap();
+            store::create(&mut txn, relid, &params).unwrap();
+            let (sent, attached) = std::sync::mpsc::channel();
+            let engine = Arc::clone(&e);
+            let thread = std::thread::spawn(move || {
+                let mut req = SessionRequest::embedded("main");
+                req.database_oid = DROPPED;
+                req.database_name = "doomed".into();
+                sent.send(engine.attach_session(&req).map(drop)).unwrap();
+            });
+            assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the drop");
+            if commit {
+                txn.commit().unwrap();
+                let err = attached.recv().unwrap().unwrap_err();
+                assert_eq!(err.sqlstate.code(), "3D000");
+                assert_eq!(err.message, "database \"doomed\" does not exist");
+            } else {
+                txn.rollback().unwrap();
+                attached.recv().unwrap().unwrap();
+            }
+            thread.join().unwrap();
+        }
     }
 
     #[test]

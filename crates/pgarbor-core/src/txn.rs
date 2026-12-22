@@ -355,9 +355,11 @@ impl Txn {
     /// the other sessions connected to it.
     // CONTRACT
     pub fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
-        let others = self.other_database_sessions(oid);
+        // Closed before looking, so that nobody connects between this check and the commit.
+        let others = self.close_database(oid);
         if !others.is_empty() {
             if !force {
+                self.engine.sessions().reopen(self.id);
                 return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
             }
             self.engine.terminate_sessions(&others);
@@ -367,9 +369,14 @@ impl Txn {
     }
 
     /// Roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    /// Closes the database to new sessions until this transaction ends, so the list stays complete.
     // CONTRACT
     pub fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
-        self.other_database_sessions(oid).iter().map(|s| s.user.clone()).collect()
+        self.close_database(oid).iter().map(|s| s.user.clone()).collect()
+    }
+
+    fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
+        self.engine.sessions().close_database(self.id, self.branch, oid, self.session.id)
     }
 
     fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
@@ -797,6 +804,7 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         let res = self.engine.locks().release_txn(self.session.id, self.id);
+        self.engine.sessions().reopen(self.id);
         self.finished = true;
         res
     }
