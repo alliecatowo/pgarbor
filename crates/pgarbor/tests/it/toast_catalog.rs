@@ -148,3 +148,21 @@ fn vacuum_and_reindex_accept_a_toast_table() {
     }
     assert_eq!(text(&mut s, "SELECT sum(length(body))::text FROM big"), ["50000"]);
 }
+
+#[test]
+fn vacuum_full_of_the_toast_table_alone_leaves_the_rows_where_they_are() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE big (id int4, body text)");
+    execute(&mut s, "ALTER TABLE big ALTER body SET STORAGE external");
+    let size = "SELECT (pg_relation_size(reltoastrelid) / 8192)::text FROM pg_class WHERE oid = 'big'::regclass";
+    for vacuum in ["VACUUM (FULL, PROCESS_MAIN FALSE) big".to_string(), "VACUUM FULL {toast}".to_string()] {
+        execute(&mut s, "TRUNCATE big");
+        execute(&mut s, "INSERT INTO big SELECT g, repeat('x', 10000) FROM generate_series(1, 40) g");
+        execute(&mut s, "DELETE FROM big WHERE id <= 39");
+        let vacuum = vacuum.replace("{toast}", &toast_name(&mut s));
+        execute(&mut s, &vacuum);
+        assert_eq!(text(&mut s, "SELECT ctid::text FROM big"), ["(0,40)"], "{vacuum}");
+        assert_eq!(text(&mut s, size), ["2"], "{vacuum}");
+    }
+}

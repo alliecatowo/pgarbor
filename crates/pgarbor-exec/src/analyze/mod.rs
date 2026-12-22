@@ -625,7 +625,8 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         }
     }
     let started = std::time::Instant::now();
-    if v.vacuum && v.full && !partitioned {
+    // PROCESS_MAIN FALSE, and naming the TOAST table, leave the table itself where it is.
+    if v.vacuum && v.full && v.process_main && !partitioned {
         rewrite(cx, oid)?;
     }
     // PG `do_analyze_rel` / `vacuum_rel`: index expressions, predicates and statistics expressions run as
@@ -736,9 +737,9 @@ fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
     Cleanup {
         main: v.process_main,
         toast: v.process_toast,
+        rewrite_toast: v.full && !v.process_main,
         truncate: truncate("vacuum_truncate"),
-        // VACUUM FULL without PROCESS_MAIN rewrites the TOAST table alone.
-        truncate_toast: v.full || truncate("toast.vacuum_truncate"),
+        truncate_toast: truncate("toast.vacuum_truncate"),
         indexes: v.index_cleanup.unwrap_or_else(|| match option("vacuum_index_cleanup").and_then(flag) {
             Some(true) => IndexCleanup::On,
             Some(false) => IndexCleanup::Off,

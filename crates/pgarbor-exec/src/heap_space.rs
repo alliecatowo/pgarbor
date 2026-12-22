@@ -668,6 +668,8 @@ pub(crate) struct Cleanup {
     /// Clean the table itself, its TOAST table.
     pub main: bool,
     pub toast: bool,
+    /// VACUUM FULL of the TOAST table alone: it is left as small as its live chunks need.
+    pub rewrite_toast: bool,
     /// Return empty pages at the end of either.
     pub truncate: bool,
     pub truncate_toast: bool,
@@ -725,7 +727,10 @@ impl HeapSpace {
         }
         let old = self.map.clone().unwrap_or_default();
         let mut toast_pages = self.toast.heap;
-        let toast = if what.toast {
+        let toast = if what.toast && what.rewrite_toast {
+            toast_pages = self.compact_toast.heap;
+            ToastSpace::default()
+        } else if what.toast {
             let heap = if what.truncate_toast && worth_truncating(self.toast.heap, self.toast.used) {
                 self.toast.used
             } else {
