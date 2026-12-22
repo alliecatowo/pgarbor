@@ -382,7 +382,12 @@ struct Parser {
     nopen: usize,
     defined: Vec<bool>,
     first_pref: Option<bool>,
+    /// Groups the parser is inside of.
+    depth: usize,
 }
+
+/// PG 18.6 stops at this many nested groups, when its regex compiler has used `max_stack_depth`.
+const MAX_GROUPS: usize = 6530;
 
 impl Parser {
     fn peek(&self) -> Option<char> {
@@ -497,7 +502,12 @@ impl Parser {
         } else {
             0
         };
+        self.depth += 1;
+        if self.depth > MAX_GROUPS || pgarbor_common::stack::check().is_err() {
+            return Err(E_TOOBIG);
+        }
         let inner = self.parse_alt(true, look)?;
+        self.depth -= 1;
         if self.flavor == Flavor::Bre {
             if self.peek() == Some('\\') && self.peek_at(1) == Some(')') {
                 self.i += 2;
@@ -1411,7 +1421,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
             }
         }
     }
-    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], first_pref: None };
+    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], first_pref: None, depth: 0 };
     let node = p.parse_alt(false, false)?;
     if !p.eof() {
         // Only reachable through an unmatched close in BRE/ARE contexts already reported above.

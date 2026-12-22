@@ -175,13 +175,12 @@ pub fn extract_equi_keys(st: &PlannerState, quals: &[BoundExpr], left_rels: &[u3
 
 /// Physical plan of a logical join (module docs step 1-5).
 pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
-    let mut lowered = j.clone();
-    lowered.quals = crate::subplan::process_sublinks_in(st, lowered.quals)?;
-    let j = &lowered;
+    // Only the quals are copied: `j` holds the whole join tree below, once per level.
+    let quals = crate::subplan::process_sublinks_in(st, j.quals.clone())?;
     if j.lateral {
-        return plan_lateral_join(st, j);
+        return plan_lateral_join(st, j, quals);
     }
-    let (keys, residual) = extract_equi_keys(st, &j.quals, &j.left.rels, &j.right.rels)?;
+    let (keys, residual) = extract_equi_keys(st, &quals, &j.left.rels, &j.right.rels)?;
     if keys.is_empty() {
         if j.join_type == JoinType::Full {
             return Err(full_join_error());
@@ -698,7 +697,7 @@ fn mark_column(x: BoundExpr) -> BoundExpr {
 }
 
 /// LATERAL join: nested loop whose inner side is parameterized by the outer columns it references.
-fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
+fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExpr>) -> Result<PlanNode> {
     if matches!(j.join_type, JoinType::Right | JoinType::Full) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -713,8 +712,8 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
         .iter()
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
         .collect();
-    let nother = j.quals.len();
-    let qual = simplify::make_and(j.quals.clone());
+    let nother = quals.len();
+    let qual = simplify::make_and(quals);
     let inner = if param_exprs.is_empty() { maybe_materialize(st, right)? } else { right };
     let node = build_nested_loop(st, j.join_type, left, inner, qual, param_exprs, 0, nother)?;
     Ok(node)

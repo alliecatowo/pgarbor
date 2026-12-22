@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion, ResolvedSearchPath};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
 use pgarbor_exec::ExecResult;
@@ -574,6 +574,10 @@ impl Session {
 
     /// Embedded convenience: `PREPARE` over the extended path, returning the description.
     pub fn prepare(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
+        stack::deep(|| self.prepare_deep(name, sql, param_types))
+    }
+
+    fn prepare_deep(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
         let declared: Vec<TypeId> = param_types.iter().map(|oid| TypeId::of(*oid)).collect();
         self.run_in_implicit_txn(|s| {
             s.prepare_statement(name, sql, &declared, false)?;
@@ -587,8 +591,10 @@ impl Session {
 
     /// Embedded convenience: execute a prepared statement with typed values.
     pub fn execute_prepared(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
-        let values = params.to_vec();
-        self.run_in_implicit_txn(|s| s.run_prepared(name, ParamValues { types: Vec::new(), values }))
+        stack::deep(|| {
+            let values = params.to_vec();
+            self.run_in_implicit_txn(|s| s.run_prepared(name, ParamValues { types: Vec::new(), values }))
+        })
     }
 }
 

@@ -50,6 +50,7 @@ use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::{reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
+use crate::nesting;
 use crate::parser::parse_expr_text;
 
 /// Bind catalog expression text in the scope of an existing relation (`rel_oid`): opens a
@@ -209,7 +210,7 @@ pub(crate) fn store_expr_as(
     namer: &dyn ColumnNamer,
 ) -> Result<StoredExpr> {
     let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default() };
-    let sql = deparse_expr(&ctx, bound)?;
+    let sql = nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();
     bound.walk(&mut |e: &BoundExpr| {
@@ -461,7 +462,7 @@ pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<Stri
         }
     }
     let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
-    deparse_expr(&ctx, bound)
+    nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
 }
 
 /// Renders `Column{levels_up 0, rt 1, attnum}` as the quoted name the caller provides. Anything else

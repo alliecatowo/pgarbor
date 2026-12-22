@@ -97,7 +97,7 @@ pub fn extract(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Vec<TokenWith
         let eof_loc = toks[sig[end]].span.start;
         inner.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
         let dialect = PostgreSqlDialect {};
-        let mut p = Parser::new(&dialect).with_tokens_with_locations(inner.clone());
+        let mut p = crate::nesting::parser(&dialect, inner.clone())?;
         match parse_group(&mut p) {
             Ok(g) => groups.push(g),
             Err(e) => return Err(syntax_error::translate_parser_error(&e, src, &inner)?),

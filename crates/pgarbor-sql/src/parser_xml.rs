@@ -5,7 +5,7 @@
 //! `x IS [NOT] DOCUMENT` becomes `x IS NULL IN ("\0isdocument <not>")`, `XMLSERIALIZE` a cast of the
 //! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
 //! function.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use pgarbor_common::{PgError, Result};
@@ -40,7 +40,6 @@ pub(crate) fn decode_spec(mut spec: &str) -> Option<Vec<&str>> {
     Some(fields)
 }
 
-const MAX_NESTING: u32 = 64;
 const NAMES: [&str; 9] =
     ["XMLTABLE", "XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT", "XMLSERIALIZE"];
 
@@ -56,7 +55,7 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src, rewritten: RefCell::default() }.expand(&sig, 0).map(Some)
+    Rewriter { src, rewritten: RefCell::default(), searches: Cell::new(0) }.expand(&sig, 0).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -318,6 +317,10 @@ struct Rewriter<'a> {
     /// Finding where an operand ends expands it before its clause does, so without this the work
     /// would double at every level of nesting. Every expanded slice borrows from those tokens.
     rewritten: RefCell<HashMap<*const TokenWithSpan, Result<Vec<TokenWithSpan>>>>,
+    /// Constructs being rewritten that look for the end of an operand by trying prefixes
+    /// ([`Self::complete_expr`]). Only what is inside one is rewritten again, so only that is kept:
+    /// every level of a nest holds a copy of the levels below it.
+    searches: Cell<u32>,
 }
 
 /// A rewritten construct: the spec fields and the argument expressions.
@@ -336,10 +339,9 @@ impl Rewriter<'_> {
     }
 
     fn expand(&self, toks: &[TokenWithSpan], depth: u32) -> Result<Vec<TokenWithSpan>> {
-        if depth > MAX_NESTING {
-            return Err(PgError::syntax("XML expression is nested too deeply".to_string(), None));
-        }
-        let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        pgarbor_common::stack::check()?;
+        // Not sized for all of `toks`: every level of a nest would reserve room for the levels below.
+        let mut out: Vec<TokenWithSpan> = Vec::new();
         let mut i = 0;
         while let Some(t) = toks.get(i) {
             let w = word(t);
@@ -370,8 +372,13 @@ impl Rewriter<'_> {
                     let done = self.rewritten.borrow().get(&key).cloned();
                     let rewritten = done.unwrap_or_else(|| {
                         let mut call = Vec::new();
+                        let search = u32::from(matches!(name.as_str(), "XMLTABLE" | "XMLEXISTS"));
+                        self.searches.set(self.searches.get() + search);
                         let result = self.construct(&name, t, &toks[close], body, depth, &mut call).map(|()| call);
-                        self.rewritten.borrow_mut().insert(key, result.clone());
+                        self.searches.set(self.searches.get() - search);
+                        if self.searches.get() > 0 {
+                            self.rewritten.borrow_mut().insert(key, result.clone());
+                        }
                         result
                     });
                     out.extend(rewritten?);
@@ -547,10 +554,10 @@ impl Rewriter<'_> {
 
     /// Does this prefix form one complete expression, ending before the next XMLTABLE option?
     fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> bool {
-        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
         let Ok(mut expanded) = self.expr(toks, close, depth) else { return false };
         expanded.push(synth(Token::EOF, close));
-        let mut parser = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(expanded);
+        let dialect = sqlparser::dialect::PostgreSqlDialect {};
+        let Ok(mut parser) = crate::nesting::parser(&dialect, expanded) else { return false };
         parser.parse_expr().is_ok() && parser.peek_token().token == Token::EOF
     }
 

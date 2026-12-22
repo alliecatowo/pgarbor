@@ -24,6 +24,8 @@
 //! ScalarArrayOpExpr, BoolExpr, SubLink, CaseExpr, ArrayExpr, RowExpr, RowCompareExpr, CoalesceExpr,
 //! MinMaxExpr, SQLValueFunction, NullTest, BooleanTest, CoerceToDomain, Aggref, WindowFunc,
 //! GroupingFunc, SetToDefault).
+use std::sync::Arc;
+
 use pgarbor_common::Oid;
 use pgarbor_types::catalog_data::{AggKind, Volatility};
 use pgarbor_types::cast::CastPlan;
@@ -605,7 +607,8 @@ pub struct SubLink {
     /// Per-column `=` operators of an ordering comparison of rows (`(a, b) < ANY (select)`), which PG
     /// decides at the first unequal column. Empty otherwise: `=` tests all columns, `<>` any column.
     pub eq_ops: Vec<OpRef>,
-    pub subquery: Box<BoundQuery>,
+    /// Shared: the planner keeps output expressions in several places at every nesting level.
+    pub subquery: Arc<BoundQuery>,
 }
 
 /// Plan-time form of a subquery expression (module docs rule 3).

@@ -30,6 +30,7 @@ pub mod fk_set_opts;
 pub mod identity_opts;
 pub mod ir;
 mod locking;
+mod nesting;
 pub mod names;
 pub mod parser;
 pub mod parser_extra;

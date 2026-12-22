@@ -76,6 +76,7 @@ fn internal(message: impl Into<String>) -> PgError {
 
 /// Build the logical plan of a complete query (module docs).
 pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
+    pgarbor_common::stack::check()?;
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();

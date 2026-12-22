@@ -27,7 +27,7 @@ use pgarbor_branches::{
 };
 use pgarbor_catalog::diff::diff_schemas;
 use pgarbor_catalog::persist;
-use pgarbor_common::{BranchId, PgError, Result, SqlState};
+use pgarbor_common::{stack, BranchId, PgError, Result, SqlState};
 use pgarbor_core::BranchAdminOptions;
 use pgarbor_storage::CompactOptions;
 
@@ -196,26 +196,34 @@ impl Database {
 
     /// Compare the logical content of branches `a` and `b` (key-level differences per space).
     pub fn compare_branches(&self, a: &str, b: &str) -> Result<CompareReport> {
-        self.inner.engine.branches().compare(
-            &BranchRef::name(a),
-            &BranchRef::name(b),
-            &CompareOptions::default(),
-        )
+        stack::deep(|| {
+            self.inner.engine.branches().compare(
+                &BranchRef::name(a),
+                &BranchRef::name(b),
+                &CompareOptions::default(),
+            )
+        })
     }
 
     /// What `a` and `b` each changed since one was forked from the other (55000 when neither was,
     /// or the fork point is missing or released).
     pub fn compare_branches_since_fork(&self, a: &str, b: &str) -> Result<SinceForkReport> {
-        self.inner.engine.branches().compare_since_fork(
-            &BranchRef::name(a),
-            &BranchRef::name(b),
-            &CompareOptions::default(),
-        )
+        stack::deep(|| {
+            self.inner.engine.branches().compare_since_fork(
+                &BranchRef::name(a),
+                &BranchRef::name(b),
+                &CompareOptions::default(),
+            )
+        })
     }
 
     /// Schema changes leading from `base` to the head of branch `name`, in the "postgres" database.
     /// Table rows and the object kinds `pgarbor_catalog::diff` does not cover are not compared.
     pub fn diff_branch(&self, name: &str, base: &DiffBase) -> Result<BranchDiff> {
+        stack::deep(|| self.diff_branch_deep(name, base))
+    }
+
+    fn diff_branch_deep(&self, name: &str, base: &DiffBase) -> Result<BranchDiff> {
         let roots = self.inner.engine.branches().diff_roots(&BranchRef::name(name), base)?;
         let load = |root| {
             let tree = roots.snapshot.tree(root)?;
@@ -242,12 +250,16 @@ impl Database {
 
     /// Write branch `name` as a standalone `.pga` file at `dest` (copy export, fresh database uuid).
     pub fn export_branch(&self, name: &str, dest: &std::path::Path, opts: &DetachOptions) -> Result<DetachReport> {
-        self.inner.engine.export_branch(&BranchRef::name(name), dest, opts)
+        stack::deep(|| {
+            self.inner.engine.export_branch(&BranchRef::name(name), dest, opts)
+        })
     }
 
     /// Detach branch `name` into a standalone `.pga` file at `dest` (reflink or copy, see `opts`).
     pub fn detach_branch(&self, name: &str, dest: &std::path::Path, opts: &DetachOptions) -> Result<DetachReport> {
-        self.inner.engine.detach_branch(&BranchRef::name(name), dest, opts)
+        stack::deep(|| {
+            self.inner.engine.detach_branch(&BranchRef::name(name), dest, opts)
+        })
     }
 
     /// Rewrite the file without unreachable pages (keeps every live branch and snapshot).

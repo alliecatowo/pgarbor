@@ -35,7 +35,7 @@ use crate::extra_stmt::{
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
-use crate::parser::RECURSION_LIMIT;
+use crate::nesting;
 use crate::source::SourceMap;
 use crate::syntax_error::location_from_message;
 
@@ -85,7 +85,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     if is_trigger || ext::is_ext_statement(&tokens) {
         let dialect = PostgreSqlDialect {};
         let mut cx = Cx {
-            p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+            p: nesting::parser(&dialect, tokens.clone())?,
             tokens,
             src,
         };
@@ -103,7 +103,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     let maintenance = maintenance_kind(&tokens);
     let dialect = PostgreSqlDialect {};
     let mut cx = Cx {
-        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        p: nesting::parser(&dialect, tokens.clone())?,
         tokens,
         src,
     };
@@ -601,7 +601,9 @@ impl<'a> Cx<'a> {
 
     fn expr(&mut self) -> Result<Expr> {
         let r = self.p.parse_expr();
-        self.lift(r)
+        let mut e = self.lift(r)?;
+        nesting::limit(&mut e)?;
+        Ok(e)
     }
 
     fn data_type(&mut self) -> Result<DataType> {

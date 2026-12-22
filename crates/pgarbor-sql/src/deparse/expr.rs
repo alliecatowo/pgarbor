@@ -326,6 +326,7 @@ pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut Strin
 }
 
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    pgarbor_common::stack::check()?;
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
         ExprKind::SqlJson(j) => super::json::sql_json(ctx, j, e.ty, out),

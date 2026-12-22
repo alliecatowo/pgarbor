@@ -222,6 +222,7 @@ impl Interp {
     }
 
     pub fn exec_stmts(&mut self, cx: &mut ExecContext, stmts: &[PlStmt]) -> Result<Flow> {
+        pgarbor_common::stack::check()?;
         for s in stmts {
             let f = self.exec_stmt(cx, s)?;
             if f != Flow::Normal {

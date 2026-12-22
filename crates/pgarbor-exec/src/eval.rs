@@ -313,6 +313,7 @@ fn eval_grouping(_ex: &mut Executor, g: &GroupingExpr, row: &[Datum]) -> Result<
 
 /// A sub-plan reference is only meaningful inside a plan whose runtime holds the sub-plan.
 fn eval_sub_plan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result<Datum> {
+    pgarbor_common::stack::check()?;
     if sp.plan_id as usize >= ex.rt.subplans.len() {
         return Err(PgError::internal(format!("sub-plan {} is not available in this expression", sp.plan_id)));
     }

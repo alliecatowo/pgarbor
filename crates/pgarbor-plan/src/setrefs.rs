@@ -815,6 +815,7 @@ fn ensure_out(node: &mut PlanNode) -> Result<()> {
 /// Translate every expression of `node` (against its children's `vars`), then recurse into the
 /// children, drop identity projections among them and clear the planner scratch fields.
 fn fix_node(node: &mut PlanNode) -> Result<()> {
+    pgarbor_common::stack::check()?;
     ensure_out(node)?;
     let own_vars: Vec<BoundExpr> = std::mem::take(&mut node.vars);
     let own_mode = match &node.kind {

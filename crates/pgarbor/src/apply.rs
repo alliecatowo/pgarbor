@@ -15,7 +15,7 @@ use pgarbor_branches::{
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
 use pgarbor_catalog::{CatalogSnapshot, snapshot::UserTypeRef, model::{ObjClass, RelKind, Persistence, TypeDef}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
-use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_types::{Datum, IoCtx, TypeId};
 use pgarbor_types::keycodec::{self, KeyColumn};
 
@@ -136,6 +136,10 @@ impl Database {
     /// Apply what branch `name` changed since its fork point to the branch it was forked from.
     /// With `dry_run` the changes are checked against the parent and rolled back.
     pub fn apply_branch(&self, name: &str, dry_run: bool) -> Result<ApplyReport> {
+        stack::deep(|| self.apply_branch_deep(name, dry_run))
+    }
+
+    fn apply_branch_deep(&self, name: &str, dry_run: bool) -> Result<ApplyReport> {
         let branches = self.inner.engine.branches();
         let record = branches.get(&BranchRef::name(name))?;
         let source = match record.fork_status() {

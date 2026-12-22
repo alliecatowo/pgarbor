@@ -69,6 +69,7 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
 
 /// Dispatch on the node kind (module docs).
 pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+    pgarbor_common::stack::check()?;
     match &node.kind {
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),

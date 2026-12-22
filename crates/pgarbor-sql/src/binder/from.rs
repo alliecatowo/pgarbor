@@ -512,7 +512,9 @@ fn expand_view(
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
+    let depth = std::mem::take(&mut b.depth);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    b.depth = depth;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation
