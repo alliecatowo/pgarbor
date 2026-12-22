@@ -139,7 +139,7 @@ fn resolve_listen_branch(db: &Database, req: &Request) -> Result<BoundBranch, Cl
     let branches = db.list_branches(false)?;
     let hint = req.branch_hint.as_deref().or(id).unwrap_or_default();
     let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
-    crate::paths::find_active(&branches, &branch).map_err(crate::cmd::branch::hints::explain(db))
+    crate::paths::find_active(&branches, &branch).map_err(|e| crate::cmd::branch::hints::explain_branch_error(e, db, false))
 }
 
 /// The running listeners, primary first, each with its branch's current name.

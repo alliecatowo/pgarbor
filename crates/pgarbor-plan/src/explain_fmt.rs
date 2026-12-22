@@ -105,6 +105,21 @@ pub struct NodeActual {
     /// Tuples removed by the node's own `Filter` over all loops (`Rows Removed by Filter`). `None`
     /// when the operator does not count them, so no line is shown.
     pub removed_by_filter: Option<f64>,
+    pub scan: ScanCounters,
+}
+
+/// Work of a scan over all loops. `None` where the node does not do such work, so no line is shown.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScanCounters {
+    /// Descents of a btree, or searches of another index (`Index Searches`).
+    pub index_searches: Option<u64>,
+    /// Rows the recheck of an index condition removed (`Rows Removed by Index Recheck`).
+    pub removed_by_recheck: Option<u64>,
+    /// Heap pages a bitmap scan visits (`Heap Blocks: exact`), by PostgreSQL's page layout.
+    pub heap_blocks: Option<u64>,
+    /// Row ids a bitmap producer found; its output rows are ranges of them.
+    pub bitmap_rows: Option<u64>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
@@ -599,7 +614,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.recheck.iter());
             v.extend(n.filter.iter());
         }
-        NodeKind::BitmapIndexScan(n) => v.extend(n.probes.iter().filter_map(|p| p.test.value())),
+        NodeKind::BitmapIndexScan(n) => {
+            v.extend(n.probes.iter().filter_map(|p| p.test.value()));
+            v.extend(n.bounds.iter().flat_map(|b| b.values()));
+        }
         NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
@@ -771,7 +789,9 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
-/// no extra line, and the text format also omits it when no row was removed.
+/// no extra line, and the text format also omits it when no row was removed. The other counters of a
+/// scan ([`ScanCounters`]) follow PostgreSQL's order: the recheck count after its condition, heap blocks
+/// and index searches last, as totals.
 fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool) -> Vec<Prop> {
     let mut out = props.to_vec();
     let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops))).filter(|(n, _)| !text || *n > 0.0);
@@ -781,6 +801,25 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool
             pos + 1,
             Prop { key: "Rows Removed by Filter".to_string(), value: PropValue::Int(per_loop.round_ties_even() as i64) },
         );
+    }
+    let Some(actual) = actual else { return out };
+    let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+    if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0) {
+        if let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
+            let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
+            out.insert(pos + 1, int("Rows Removed by Index Recheck", per_loop));
+        }
+    }
+    if let Some(n) = actual.scan.heap_blocks {
+        if !text {
+            out.push(int("Exact Heap Blocks", n));
+            out.push(int("Lossy Heap Blocks", 0));
+        } else if n > 0 {
+            out.push(Prop { key: "Heap Blocks".to_string(), value: PropValue::Text(format!("exact={n}")) });
+        }
+    }
+    if let Some(n) = actual.scan.index_searches {
+        out.push(int("Index Searches", n));
     }
     out
 }
@@ -1166,10 +1205,10 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default() });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
@@ -1177,7 +1216,7 @@ mod tests {
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
             serialization: None,
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None }],
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,
         };
@@ -1247,7 +1286,7 @@ mod tests {
     #[test]
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
-        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0) };
+        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default() };
         let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");
@@ -1258,6 +1297,12 @@ mod tests {
         let zero = NodeActual { removed_by_filter: Some(0.0), ..actual };
         assert_eq!(with_removed_by_filter(&props, Some(zero), true).len(), 1);
         assert_eq!(with_removed_by_filter(&props, Some(zero), false).len(), 2);
+        let scan = ScanCounters { index_searches: Some(1), heap_blocks: Some(2), ..ScanCounters::default() };
+        let keys = |text| -> Vec<String> {
+            with_removed_by_filter(&props, Some(NodeActual { scan, ..none }), text).into_iter().map(|p| p.key).collect()
+        };
+        assert_eq!(keys(true), ["Filter", "Heap Blocks", "Index Searches"]);
+        assert_eq!(keys(false), ["Filter", "Exact Heap Blocks", "Lossy Heap Blocks", "Index Searches"]);
         // A count without a Filter property has nowhere to go: no line.
         assert_eq!(with_removed_by_filter(&[], Some(actual), true).len(), 0);
     }

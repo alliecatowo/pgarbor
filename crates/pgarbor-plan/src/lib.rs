@@ -37,6 +37,8 @@ pub mod logical;
 pub mod plan;
 pub mod planner;
 mod predicate;
+mod relstats;
+mod scan_cost;
 pub mod pushdown;
 pub mod setop;
 pub mod setrefs;
