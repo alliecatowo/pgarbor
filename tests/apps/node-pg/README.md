@@ -17,3 +17,8 @@ Extension pgcrypto; enums `user_role`, `order_status`; tables users (serial, var
 Schema introspection via information_schema/pg_catalog (columns, types, identity, enum labels, FKs and delete rules, indexes, check defs, comments); insert/returning; joins/filter/order/limit/offset; json/jsonb operators and array operators; update returning; count/sum/avg/group by; transactions commit/rollback/savepoints; SQLSTATE error handling (unique, fk, check, not null, enum, uuid, undefined table, identity override); upsert; named prepared statements and concurrent pool use; multi-statement simple queries; int8 -> bigint, numeric -> string, timestamptz -> Date type parsing; ON DELETE CASCADE; LISTEN/NOTIFY.
 
 There is no schema pull tool for this stack, so introspection round-trip is verified by catalog queries.
+
+## Against PGArbor
+
+`bash scripts/app-fixtures.sh node-pg` (from the repository root) starts `pgarbor serve` on a fresh file, runs this
+fixture against its `postgres` database, and prints the `FIXTURE_RESULT` line.
