@@ -210,6 +210,8 @@ pub enum AlterDomainAction {
     SetDefault(sqlparser::ast::Expr),
     DropDefault,
     SetNotNull,
+    /// `ADD [CONSTRAINT name] NOT NULL`.
+    AddNotNull { name: Option<Ident> },
     DropNotNull,
     /// `ADD [CONSTRAINT n] CHECK (expr) [NOT VALID]`.
     AddCheck { name: Option<Ident>, expr: sqlparser::ast::Expr, not_valid: bool },
@@ -376,10 +378,21 @@ pub enum ExtraStatement {
     /// `ALTER INDEX [IF EXISTS] name ALTER COLUMN column SET (..)` (`set`) or `RESET (..)`: PG refuses
     /// these for every index (`AT_SetOptions` / `AT_ResetOptions`, SQLSTATE 42809).
     AlterIndexColumnOptions { if_exists: bool, name: ObjectName, set: bool },
+    /// `ALTER INDEX [IF EXISTS] i ALTER [COLUMN] c SET STATISTICS n`; -1 is `DEFAULT`.
+    AlterIndexColumnStatistics {
+        if_exists: bool,
+        name: ObjectName,
+        column: pgarbor_catalog::ddl::spec::IndexColumnSpec,
+        target: i32,
+    },
     /// `ALTER INDEX ALL IN TABLESPACE from SET TABLESPACE to [NOWAIT]`.
     AlterIndexAllInTablespace { from: Ident, to: Ident },
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (the form without `IF EXISTS` stays with sqlparser).
     AlterIndexRename { if_exists: bool, name: ObjectName, new_name: Ident },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name ATTACH PARTITION partition {FOR VALUES ... | DEFAULT}`.
+    AttachPartition { if_exists: bool, name: ObjectName, partition: ObjectName, for_values: Box<sqlparser::ast::ForValues> },
+    /// `ALTER INDEX name ATTACH PARTITION partition`.
+    AttachIndexPartition { name: ObjectName, partition: ObjectName },
     /// `ALTER VIEW [IF EXISTS] name action [, action ...]` with `SET (..)` / `RESET (..)`.
     AlterView { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
     /// `ALTER VIEW [IF EXISTS] name ALTER [COLUMN] c SET DEFAULT e | DROP DEFAULT` (PG `AT_ColumnDefault`
@@ -402,6 +415,10 @@ pub enum ExtraStatement {
     AlterTableOptions { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name CLUSTER ON index` / `SET WITHOUT CLUSTER` (`index` is `None`).
     AlterTableCluster { if_exists: bool, name: ObjectName, index: Option<Ident> },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent`.
+    AlterTableInherit { if_exists: bool, name: ObjectName, parent: ObjectName, inherit: bool },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name DETACH PARTITION partition`.
+    DetachPartition { if_exists: bool, name: ObjectName, partition: ObjectName },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA new`.
     AlterTableSetSchema { if_exists: bool, name: ObjectName, schema: Ident },
     /// `ALTER TYPE name OWNER TO role` (role may be a `CURRENT_USER`/`SESSION_USER`/`CURRENT_ROLE` ident).

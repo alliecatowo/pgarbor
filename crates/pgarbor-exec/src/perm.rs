@@ -7,9 +7,9 @@
 //! a sequence's `Sequence::acl` (`AclObject::Sequence`), column ACLs `Column::acl`.
 //!
 //! ## Where it is called (the callers' docs state it too)
-//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = attnums whose
-//!   `needed` flag is set; if the table-level privilege is missing PG falls back to requiring `SELECT` on
-//!   EVERY referenced column);
+//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = the attnums the
+//!   query references; if the table-level privilege is missing PG falls back to requiring `SELECT` on
+//!   EVERY referenced column, or on ANY column when it references none);
 //! * `modify::build_modify_table`: `INSERT` (columns = supplied attnums), `UPDATE` (columns = assigned
 //!   attnums), `DELETE`; additionally `SELECT` on columns read by WHERE/RETURNING is checked by the SCAN
 //!   nodes below it;
@@ -21,9 +21,8 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (security-definer semantics of plain views) - v1 checks the view itself
-//! only because the binder expands views inline (known gap).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
+//! `check_as` = the view owner, unless the view is `security_invoker`.
 use pgarbor_catalog::acl::{
     catalog_initial_select, catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -33,8 +32,7 @@ use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
 use crate::context::SessionEnv;
-
-const PG_READ_ALL_DATA: Oid = 6181;
+use pgarbor_plan::plan::TableRef;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -94,11 +92,10 @@ pub(crate) fn require_relation_privilege_as(
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
-
-    // pg_read_all_data grants SELECT on every relation independently of its ACL.
-    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
+    if graph.predefined_data_privileges(user) & mode != 0 {
         return Ok(());
     }
+
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
     if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
         return Ok(());
@@ -125,6 +122,23 @@ pub(crate) fn require_relation_privilege_as(
     Err(permission_denied_for(relation_word(r.kind), &r.name))
 }
 
+/// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
+/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
+/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
+    let Some(rel) = table.select_acl else { return Ok(()) };
+    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, table.check_as);
+    if !table.select_cols.is_empty() || rel < FIRST_NORMAL_OID {
+        return check(&table.select_cols);
+    }
+    let Err(denied) = check(&[]) else { return Ok(()) };
+    let columns = se.env.snapshot().relation(rel).map(|r| r.columns.iter().filter(|c| !c.dropped));
+    match columns.into_iter().flatten().any(|c| check(&[c.attnum]).is_ok()) {
+        true => Ok(()),
+        false => Err(denied),
+    }
+}
+
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
 /// do); readable by everyone unless restricted.
 pub(crate) fn require_catalog_select(
@@ -141,10 +155,7 @@ pub(crate) fn require_catalog_select(
     let Some(r) = snap.relation(rel) else { return Ok(()) };
     let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
-    if graph.is_superuser(user)
-        || graph.has_privs_of_role(user, PG_READ_ALL_DATA)?
-        || catalog_initial_select(&graph, user, name, None)?
-    {
+    if graph.is_superuser(user) || catalog_initial_select(&graph, user, name, None)? {
         return Ok(());
     }
     // An explicit GRANT on the catalog is stored in its ACL.
@@ -202,7 +213,7 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
         return Ok(());
     }
     let s = snap.sequence(seq).ok_or_else(|| missing_relation(seq))?;
-    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
+    if graph.predefined_data_privileges(user) & mode != 0 {
         return Ok(());
     }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;

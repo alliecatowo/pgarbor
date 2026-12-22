@@ -157,8 +157,14 @@ pub fn bind_alter_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
 pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     match stmt {
         Statement::AlterRole { name, operation } => {
+            // ALL is only a target of SET / RESET.
+            let settings = matches!(operation, AlterRoleOperation::Set { .. } | AlterRoleOperation::Reset { .. });
             // A RoleSpec: unquoted CURRENT_USER / CURRENT_ROLE / SESSION_USER name the session roles.
-            let role = super::ddl_drop::owned_role_oid(b, name)?;
+            let role = if settings && name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") {
+                0
+            } else {
+                super::ddl_drop::owned_role_oid(b, name)?
+            };
             match operation {
                 AlterRoleOperation::RenameRole { role_name: new_id } => {
                     let new_name = b.ident(new_id);
@@ -170,31 +176,32 @@ pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
                 // The option-list form is parsed by `parser_extra` (`ExtraStatement::AlterRole`).
                 AlterRoleOperation::WithOptions { .. } => Err(unsupported("ALTER ROLE ... WITH options")),
                 AlterRoleOperation::Set { config_name, config_value, in_database } => {
-                    if in_database.is_some() {
-                        return Err(unsupported("ALTER ROLE ... IN DATABASE"));
-                    }
-                    let guc = object_name_text(b, config_name)?;
-                    let value = match config_value {
-                        SetConfigValue::Default => None,
-                        SetConfigValue::FromCurrent => return Err(unsupported("ALTER ROLE ... SET ... FROM CURRENT")),
-                        SetConfigValue::Value(e) => Some(
-                            value_text(b, e)
-                                .ok_or_else(|| unsupported("ALTER ROLE ... SET with this value expression"))?,
+                    let database = match in_database {
+                        Some(n) => Some(object_name_text(b, n)?),
+                        None => None,
+                    };
+                    let guc = Some(object_name_text(b, config_name)?);
+                    let (value, from_current) = match config_value {
+                        SetConfigValue::Default => (None, false),
+                        SetConfigValue::FromCurrent => (None, true),
+                        SetConfigValue::Value(e) => (
+                            Some(value_text(b, e)
+                                .ok_or_else(|| unsupported("ALTER ROLE ... SET with this value expression"))?),
+                            false,
                         ),
                     };
-                    Ok(alter(AlterAction::RoleConfig { role, guc, value }))
+                    Ok(alter(AlterAction::RoleConfig { role, database, guc, value, from_current }))
                 }
                 AlterRoleOperation::Reset { config_name, in_database } => {
-                    if in_database.is_some() {
-                        return Err(unsupported("ALTER ROLE ... IN DATABASE"));
-                    }
-                    match config_name {
-                        ResetConfig::ALL => Err(unsupported("ALTER ROLE ... RESET ALL")),
-                        ResetConfig::ConfigName(n) => {
-                            let guc = object_name_text(b, n)?;
-                            Ok(alter(AlterAction::RoleConfig { role, guc, value: None }))
-                        }
-                    }
+                    let database = match in_database {
+                        Some(n) => Some(object_name_text(b, n)?),
+                        None => None,
+                    };
+                    let guc = match config_name {
+                        ResetConfig::ALL => None,
+                        ResetConfig::ConfigName(n) => Some(object_name_text(b, n)?),
+                    };
+                    Ok(alter(AlterAction::RoleConfig { role, database, guc, value: None, from_current: false }))
                 }
             }
         }
@@ -282,8 +289,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
             Ok(alter(AlterAction::DomainDefault { domain: ty, default: Some(stored_default) }))
         }
         AlterDomainAction::DropDefault => Ok(alter(AlterAction::DomainDefault { domain: ty, default: None })),
-        AlterDomainAction::SetNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true })),
-        AlterDomainAction::DropNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: false })),
+        AlterDomainAction::SetNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true, name: None })),
+        AlterDomainAction::AddNotNull { name } => {
+            let name = name.as_ref().map(|n| b.ident(n));
+            Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true, name }))
+        }
+        AlterDomainAction::DropNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: false, name: None })),
         AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let check_name = cname.as_ref().map(|id| b.ident(id));
             // Like CREATE DOMAIN, ADD CHECK is cooked without source text: no error position.

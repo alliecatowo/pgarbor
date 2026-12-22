@@ -191,7 +191,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
-                return bind_derived(b, subquery, true, alias.as_ref());
+                let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
+                let result = bind_derived(b, subquery, true, alias.as_ref());
+                b.scope_mut()?.in_from_subquery = outer;
+                return result;
             }
             let (base, saved) = hide_earlier_items(b)?;
             let hint_base = b.lateral_hint_items.len();
@@ -201,7 +204,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     (!only || ok).then_some((level, base + offset))
                 }));
             }
+            let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
             let result = bind_derived(b, subquery, false, alias.as_ref());
+            b.scope_mut()?.in_from_subquery = outer;
             b.lateral_hint_items.truncate(hint_base);
             for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
                 item.lateral_only = only;
@@ -210,12 +215,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
-            if alias.is_some() {
-                return Err(diag::unsupported_construct("alias on a parenthesized join", None));
-            }
+            let base = b.scope()?.namespace.len();
             let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
             for j in &table_with_joins.joins {
                 item = join::bind_join(b, item, j)?;
+            }
+            if let Some(alias) = alias {
+                join::apply_join_alias(b, base, alias)?;
             }
             Ok(item)
         }
@@ -372,6 +378,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                     cte_index: cr.cte_index,
                     levels_up: cr.levels_up,
                     recursive_self: cr.recursive_self,
+                    collations: cr.collations,
                 },
                 alias: alias_name.clone().unwrap_or_else(|| qn.name.clone()),
                 columns: range_columns(&cr.columns),
@@ -429,6 +436,16 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 apply_column_aliases(b, &mut entry, a)?;
             }
             return register_entry(b, entry);
+        }
+    }
+    // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
+    // was checked when it was defined.
+    if let Some(schema) = qn.schema.as_deref() {
+        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema") {
+            match env.namespace_for_use(schema) {
+                Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
+                _ => {}
+            }
         }
     }
     let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
@@ -516,9 +533,17 @@ fn expand_view(
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
+    // The view's own relations are checked against its owner, unless it is `security_invoker`.
+    let invoker = rel.options.iter().any(|o| {
+        o.strip_prefix("security_invoker=")
+            .is_some_and(|v| !["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"].contains(&v.to_ascii_lowercase().as_str()))
+    });
+    let check_as = (!invoker).then_some(rel.owner);
+    let outer = std::mem::replace(&mut b.check_as, check_as);
     let depth = std::mem::take(&mut b.depth);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
     b.depth = depth;
+    b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation
@@ -564,7 +589,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
             if let Some(a) = alias {
                 apply_column_aliases(b, &mut entry, a)?;
             }
-            return register_entry(b, entry);
+            return register_derived(b, entry, alias.is_some());
         }
     }
     let bq = select::bind_subselect(b, subquery, &[])?;
@@ -584,7 +609,22 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
-    register_entry(b, entry)
+    register_derived(b, entry, alias.is_some())
+}
+
+/// Register a sub-select or VALUES item. Without an alias it has no name to refer to or to clash
+/// with (PG `addRangeTableEntryForSubquery`).
+fn register_derived(b: &mut Binder, entry: RangeEntry, named: bool) -> Result<FromItem> {
+    if named {
+        return register_entry(b, entry);
+    }
+    let rt = scope::add_range_entry(b, entry)?;
+    scope::add_namespace_for_range(b, rt, false, true)?;
+    if let Some(ns) = b.scope_mut()?.namespace.last_mut() {
+        ns.lateral_ok = true;
+        ns.lateral_only = false;
+    }
+    Ok(FromItem::Range(rt))
 }
 
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument
@@ -647,6 +687,8 @@ fn bind_function_factor(
     let outs = function_out_columns(b, func_oid, &call);
     let is_record = ret.oid == oids::RECORD;
     let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
+    // Errors about a column definition list that must not be there point at its first column.
+    let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
 
     let mut names_from_defs = false;
     let mut fn_columns: Vec<RangeColumn> = if let Some(columns) = branch_columns {
@@ -656,7 +698,7 @@ fn bind_function_factor(
         columns
     } else if !outs.is_empty() {
         if any_typed {
-            return Err(only_record_error(pos));
+            return Err(unwanted_defs_error(is_record, composite, defs_pos));
         }
         outs.iter()
             .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
@@ -681,7 +723,7 @@ fn bind_function_factor(
         cols
     } else if composite {
         if any_typed {
-            return Err(only_record_error(pos));
+            return Err(unwanted_defs_error(is_record, composite, defs_pos));
         }
         let fields = b
             .env
@@ -693,10 +735,13 @@ fn bind_function_factor(
             .collect()
     } else {
         if any_typed {
-            return Err(only_record_error(pos));
+            return Err(unwanted_defs_error(is_record, composite, defs_pos));
         }
-        // Single scalar result: named after the table alias, else the function name.
-        let col_name = table_alias.clone().unwrap_or_else(|| qn.name.clone());
+        // Single scalar result: named after the only OUT parameter, else the table alias, else the
+        // function name (PG `chooseScalarFunctionAlias`).
+        let col_name = single_out_name(b, func_oid)
+            .or_else(|| table_alias.clone())
+            .unwrap_or_else(|| qn.name.clone());
         vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
     };
 
@@ -1057,11 +1102,26 @@ fn bind_rows_from(
         return Err(only_record_error(pos));
     }
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
-    let nfuncs = args.len();
     let mut first_name: Option<String> = None;
-    let mut parts: Vec<(BoundExpr, Vec<RangeColumn>)> = Vec::with_capacity(nfuncs);
+    let mut parts: Vec<(BoundExpr, Vec<RangeColumn>)> = Vec::with_capacity(args.len());
+    let mut members = Vec::with_capacity(args.len());
     for arg in args {
         let (func, defs) = rows_from_member(arg)?;
+        let split = match (&func.args, defs.is_empty()) {
+            (FunctionArguments::List(list), true) => multi_array_unnest_members(&func.name, &list.args),
+            _ => None,
+        };
+        match split {
+            Some(split) => {
+                for arg in split {
+                    members.push(rows_from_member(arg)?);
+                }
+            }
+            None => members.push((func, defs)),
+        }
+    }
+    let nfuncs = members.len();
+    for (func, defs) in members {
         let qn = b.qual(&func.name)?;
         check_database(b, &qn)?;
         if first_name.is_none() {
@@ -1076,9 +1136,10 @@ fn bind_rows_from(
         let outs = function_out_columns(b, func_oid, &call);
         let is_record = ret.oid == oids::RECORD;
         let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
+        let defs_pos = defs.first().and_then(|(name, _)| b.pos_span(name.span));
         let columns: Vec<RangeColumn> = if !outs.is_empty() {
             if !defs.is_empty() {
-                return Err(only_record_error(pos));
+                return Err(unwanted_defs_error(is_record, composite, defs_pos));
             }
             outs.iter()
                 .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
@@ -1097,7 +1158,7 @@ fn bind_rows_from(
             cols
         } else if composite {
             if !defs.is_empty() {
-                return Err(only_record_error(pos));
+                return Err(unwanted_defs_error(is_record, composite, defs_pos));
             }
             let fields = b
                 .env
@@ -1109,12 +1170,12 @@ fn bind_rows_from(
                 .collect()
         } else {
             if !defs.is_empty() {
-                return Err(only_record_error(pos));
+                return Err(unwanted_defs_error(is_record, composite, defs_pos));
             }
-            let col_name = match (&table_alias, nfuncs) {
+            let col_name = single_out_name(b, func_oid).unwrap_or_else(|| match (&table_alias, nfuncs) {
                 (Some(a), 1) => a.clone(),
                 _ => qn.name.clone(),
-            };
+            });
             vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
         };
         parts.push((call, columns));
@@ -1187,6 +1248,18 @@ pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &Bou
         .collect()
 }
 
+/// The name of a user function's only OUT parameter, when it has one and it is named
+/// (PG `get_func_result_name`).
+fn single_out_name(b: &Binder, func_oid: Option<Oid>) -> Option<String> {
+    use pgarbor_catalog::model::ArgMode;
+    let f = b.env.snapshot().function(func_oid.filter(|&oid| oid >= 16384)?)?;
+    let mut outs = f.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
+    match (outs.next(), outs.next()) {
+        (Some(a), None) if !a.name.is_empty() => Some(a.name.clone()),
+        _ => None,
+    }
+}
+
 /// `pgarbor_table_at`: the columns of the table on that branch. The call is rewritten to carry them,
 /// so that execution can refuse a table that changed after planning.
 fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<RangeColumn>>> {
@@ -1238,6 +1311,21 @@ fn only_record_error(pos: Option<u32>) -> PgError {
         SqlState::SYNTAX_ERROR,
         "a column definition list is only allowed for functions returning \"record\"",
     );
+    e.position = pos;
+    e
+}
+
+/// PG `addRangeTableEntryForFunction`: why a function that does not return a bare `record` cannot take
+/// a column definition list.
+fn unwanted_defs_error(is_record: bool, composite: bool, pos: Option<u32>) -> PgError {
+    let what = if composite {
+        "redundant for a function returning a named composite type"
+    } else if is_record {
+        "redundant for a function with OUT parameters"
+    } else {
+        return only_record_error(pos);
+    };
+    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("a column definition list is {what}"));
     e.position = pos;
     e
 }

@@ -235,7 +235,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
-            ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_) => continue,
+            ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
+            | ExtObject::RoleSetting(_) => continue,
+            // `drop_role` words these lines itself.
+            ExtObject::DefaultAcl(_) => continue,
         };
         note(ObjectAddress::new(class, oid), Some(owner), acl);
     }
@@ -305,7 +308,17 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
     }
 
     if let Some(v) = &r.view {
-        push_expr_normal(out, me, &v.query);
+        // PG records no dependency for the type of a column reference: a view selecting a column of
+        // type `t` reaches `t` through that column, which is what DROP TYPE CASCADE reports.
+        let through_column = |ty: Oid| {
+            v.query.depends_on.iter().filter(|d| d.class == ObjClass::Relation && d.sub_id != 0).any(|d| {
+                let column = snapshot.relation(d.oid).and_then(|t| t.columns.iter().find(|c| i32::from(c.attnum) == d.sub_id));
+                column.is_some_and(|c| c.type_id.oid == ty)
+            })
+        };
+        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid))) {
+            push(out, me, *d, DepType::Normal);
+        }
     }
 
     // A user rule goes with its relation; everything else its condition and actions name blocks DROP.
@@ -328,6 +341,10 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         if !r.inherits.contains(&p) {
             push(out, me, ObjectAddress::relation(p), DepType::Auto);
         }
+    }
+    if r.access_method != 0 {
+        let am = ObjectAddress::new(ObjClass::AccessMethod, r.access_method);
+        push(out, ObjectAddress::relation(r.oid), am, DepType::Normal);
     }
     if let Some(t) = r.of_type {
         push(out, me, ObjectAddress::new(ObjClass::Type, t), DepType::Normal);
@@ -573,6 +590,8 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
     let proc = ObjectAddress::proc;
     let opr = |o: Oid| ObjectAddress::new(ObjClass::Operator, o);
     match e {
+        // Entries of a dropped schema are removed when the statement finishes.
+        ExtObject::DefaultAcl(_) => {}
         ExtObject::Operator(o) => {
             let me = opr(o.oid);
             push(out, me, ObjectAddress::namespace(o.namespace), DepType::Normal);
@@ -651,6 +670,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
             push(out, me, proc(t.func), DepType::Normal);
         }
+        ExtObject::RoleSetting(_) => {}
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
             push(out, me, proc(a.handler), DepType::Normal);
@@ -791,6 +811,7 @@ mod derive_tests {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: vec![],
         }
     }
@@ -892,6 +913,7 @@ mod derive_tests {
                     opclass: 1978,
                     descending: false,
                     nulls_first: false,
+                    stat_target: None,
                 }],
                 n_key_columns: 1,
                 unique: true,

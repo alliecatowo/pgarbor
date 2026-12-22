@@ -223,9 +223,37 @@ fn merge_collation(a: CollState, b: CollState) -> CollState {
     }
 }
 
-/// Collation of an expression of a SELECT block. Column references take the catalog collation of
-/// the table column (or of the subquery's output column); `COLLATE` is explicit. Other shapes
-/// contribute nothing, which can only hide a conflict, never invent one.
+/// Collation a column of a range entry hands to its references. A sub-query's or CTE's column is
+/// implicit even where the expression behind it used `COLLATE`.
+fn column_collation(b: &Binder, kind: &RangeKind, col: usize) -> CollState {
+    let implicit = |c: Oid| if c == 0 { CollState::Nothing } else { CollState::Implicit(c) };
+    match kind {
+        RangeKind::Relation { oid, .. } => match b.env.snapshot().relation(*oid).and_then(|r| r.columns.get(col)) {
+            Some(c) => implicit(c.collation),
+            None => CollState::Unsure,
+        },
+        RangeKind::Subquery { query } => match query_column_collation(b, query, col) {
+            CollState::Explicit(c) => CollState::Implicit(c),
+            state => state,
+        },
+        RangeKind::Cte { collations, .. } => implicit(collations.get(col).copied().unwrap_or(0)),
+        _ => CollState::Nothing,
+    }
+}
+
+/// The collation of each output column of a CTE body, 0 where nothing decides one.
+pub(super) fn output_collations(b: &Binder, q: &BoundQuery) -> Vec<Oid> {
+    (0..q.output.len())
+        .map(|i| match query_column_collation(b, q, i) {
+            CollState::Explicit(c) | CollState::Implicit(c) => c,
+            CollState::Conflict => oids::INDETERMINATE_COLLATION,
+            CollState::Nothing | CollState::Unsure => 0,
+        })
+        .collect()
+}
+
+/// Collation of an expression of a SELECT block. Column references take the collation of the column
+/// they name; `COLLATE` is explicit; other collatable expressions merge their inputs.
 fn expr_collation(b: &Binder, sel: &BoundSelect, e: &BoundExpr) -> CollState {
     match &e.kind {
         ExprKind::Collate(c) => CollState::Explicit(c.collation),
@@ -233,18 +261,14 @@ fn expr_collation(b: &Binder, sel: &BoundSelect, e: &BoundExpr) -> CollState {
             let Some(entry) = (cr.rt_index as usize).checked_sub(1).and_then(|k| sel.range_table.get(k)) else {
                 return CollState::Unsure;
             };
-            let col = (cr.attnum as usize) - 1;
-            match &entry.kind {
-                RangeKind::Relation { oid, .. } => match b.env.snapshot().relation(*oid).and_then(|r| r.columns.get(col)) {
-                    Some(c) if c.collation == 0 => CollState::Nothing,
-                    Some(c) => CollState::Implicit(c.collation),
-                    None => CollState::Unsure,
-                },
-                RangeKind::Subquery { query } => query_column_collation(b, query, col),
-                _ => CollState::Nothing,
-            }
+            column_collation(b, &entry.kind, (cr.attnum as usize) - 1)
         }
-        _ => CollState::Nothing,
+        _ if TypeEnv::type_info(b.env, e.ty.oid).map_or(0, |t| t.collation) == 0 => CollState::Nothing,
+        _ => {
+            let mut state = CollState::Nothing;
+            e.for_each_child(&mut |child| state = merge_collation(state, expr_collation(b, sel, child)));
+            state
+        }
     }
 }
 
@@ -304,17 +328,10 @@ fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
             .zip((cr.rt_index as usize).checked_sub(1))
             .and_then(|(scope, k)| scope.range_table.get(k));
         let column = usize::try_from(cr.attnum - 1).ok();
-        let declared = match (entry.map(|e| &e.kind), column) {
-            (Some(RangeKind::Relation { oid, .. }), Some(col)) => {
-                b.env.snapshot().relation(*oid).and_then(|r| r.columns.get(col)).map(|c| c.collation)
-            }
-            (Some(RangeKind::Subquery { query }), Some(col)) => match query_column_collation(b, query, col) {
-                CollState::Nothing | CollState::Unsure => None,
-                state => return state,
-            },
-            _ => None,
+        return match entry.zip(column).map(|(entry, col)| column_collation(b, &entry.kind, col)) {
+            None | Some(CollState::Nothing | CollState::Unsure) => CollState::Implicit(type_collation),
+            Some(state) => state,
         };
-        return CollState::Implicit(declared.filter(|c| *c != 0).unwrap_or(type_collation));
     }
     let mut state = CollState::Nothing;
     // Only the inputs that reach the result count, so not a CASE condition or an array subscript.

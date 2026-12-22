@@ -421,6 +421,35 @@ fn lock_security_invoker_view_checks_source_privileges() {
 }
 
 #[test]
+fn drop_type_cascade_rewrites_stored_composites() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE inner_e AS ENUM ('x')");
+    execute(&mut s, "CREATE TYPE pair AS (a int, e inner_e, b int)");
+    execute(&mut s, "CREATE TABLE t(p pair, ps pair[])");
+    execute(&mut s, "INSERT INTO t VALUES (ROW(1, 'x', 2), ARRAY[ROW(3, 'x', 4)::pair])");
+    execute(&mut s, "DROP TYPE inner_e CASCADE");
+    let got = rows(&mut s, "SELECT p::text, ps::text, (p).b FROM t");
+    let want = vec![Datum::Text("(1,2)".into()), Datum::Text("{\"(3,4)\"}".into()), Datum::Int4(2)];
+    assert_eq!(got, vec![want]);
+}
+
+#[test]
+fn input_collation_passes_through_ctes_and_computed_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ct(x text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO ct VALUES ('É')");
+    for sql in [
+        "WITH c AS (SELECT x FROM ct) SELECT lower(x) FROM c",
+        "SELECT lower(y) FROM (SELECT x || '' AS y FROM ct) s",
+        "WITH c AS (SELECT x || '' AS y FROM ct) SELECT lower(y) FROM c",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Text("É".into())]], "{sql}");
+    }
+}
+
+#[test]
 fn a_rule_keeps_its_returning_row_alias() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
@@ -490,4 +519,60 @@ fn sql_drop_fires_only_for_the_command_that_dropped() {
         rows(&mut s, "SELECT tag, schema_name FROM ev ORDER BY tag"),
         vec![vec![text("DROP TABLE"), text("public")], vec![text("DROP TRIGGER"), text("public")]]
     );
+}
+
+#[test]
+fn column_grants_cover_counting_but_not_whole_rows() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 2)");
+    execute(&mut s, "CREATE ROLE col_reader");
+    execute(&mut s, "GRANT SELECT (a) ON t TO col_reader");
+    execute(&mut s, "SET ROLE col_reader");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(1)]]);
+    for sql in ["SELECT t FROM t", "SELECT count(t.*) FROM t", "SELECT b FROM t"] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "42501", "{sql}");
+    }
+}
+
+#[test]
+fn a_column_grant_lets_the_role_read_that_column_only() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE cg(a int, b int)");
+    execute(&mut s, "INSERT INTO cg VALUES (1, 2)");
+    execute(&mut s, "CREATE ROLE cgr");
+    execute(&mut s, "GRANT SELECT (a) ON cg TO cgr");
+    execute(&mut s, "SET ROLE cgr");
+    assert_eq!(rows(&mut s, "SELECT a FROM cg"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM cg"), vec![vec![Datum::Int8(1)]]);
+    for sql in [
+        "SELECT b FROM cg",
+        "SELECT * FROM cg",
+        "SELECT a FROM cg WHERE b = 2",
+        "SELECT cg FROM cg",
+        "SELECT x.a FROM cg x JOIN cg y ON x.b = y.b",
+        "COPY cg TO STDOUT",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn role_settings_forms_are_stored_per_database() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    execute(&mut s, "SET work_mem = '2MB'");
+    execute(&mut s, "ALTER ROLE r SET work_mem FROM CURRENT");
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres SET work_mem = '3MB'");
+    let count = "SELECT count(*) FROM pg_db_role_setting WHERE setrole = 'r'::regrole";
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(2)]]);
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(1)]]);
+    execute(&mut s, "ALTER ROLE r RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(0)]]);
 }

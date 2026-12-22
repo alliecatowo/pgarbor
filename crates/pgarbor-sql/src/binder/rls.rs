@@ -195,6 +195,40 @@ fn with_check_options(
     Ok(())
 }
 
+/// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that
+/// requires ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects,
+/// where each table with row security sits in the wrapper built by [`wrap_select`].
+pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
+    let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
+    if let [inner] = sel.range_table.as_slice() {
+        if let RangeKind::Relation { oid, .. } = &inner.kind {
+            let env = b.env;
+            let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
+            if !rls_active(b, rel)? {
+                return Ok(());
+            }
+            let mut quals = Vec::new();
+            security_quals(b, rel, RlsCmd::Update, &mut quals)?;
+            quals.extend(sel.where_.take());
+            sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
+            sel.where_ = match quals.len() {
+                0 => None,
+                1 => quals.pop(),
+                _ => Some(BoundExpr::new(
+                    ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })),
+                    TypeId::BOOL,
+                )),
+            };
+            return Ok(());
+        }
+    }
+    for inner in &mut sel.range_table {
+        add_locking_quals(b, inner)?;
+    }
+    Ok(())
+}
+
 /// Security quals for a DML target (UPDATE/DELETE; module docs): the command's USING quals, then the
 /// SELECT ones when `reads` (the statement references the table's columns). Over rt 1.
 pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> Result<Vec<BoundExpr>> {
@@ -250,6 +284,8 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
     inner.alias = rel.name.clone();
     inner.visible = true;
     inner.lateral = false;
+    // The wrapper hides which columns the statement references, so the scan requires all of them.
+    inner.access.select_cols = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.attnum).collect();
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(rel.columns.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(rel.columns.len());
     for (i, c) in rel.columns.iter().enumerate() {

@@ -345,6 +345,10 @@ impl CatalogSnapshot {
     pub fn function(&self, oid: Oid) -> Option<&Function> {
         self.inner.data.functions.get(&oid)
     }
+    /// Whether any user function is STABLE or IMMUTABLE, so reads with its caller's snapshot.
+    pub fn has_non_volatile_functions(&self) -> bool {
+        self.inner.data.functions.values().any(|f| f.volatility != crate::model::FuncVolatility::Volatile)
+    }
     /// User functions named `name` in `namespace`.
     pub fn functions_in_namespace(&self, namespace: Oid, name: &str) -> Vec<&Function> {
         self.inner

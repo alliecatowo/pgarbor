@@ -424,6 +424,10 @@ pub struct BoundTruncate {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableCmd {
+    /// ATTACH PARTITION: `child` becomes the partition of the altered table described by `of`.
+    AttachPartition { child: Oid, of: Box<pgarbor_catalog::ddl::spec::PartitionOfSpec> },
+    /// ALTER INDEX ... ATTACH PARTITION: `index` becomes a partition of the altered index.
+    AttachIndexPartition { index: Oid },
     /// `add_column(table, &spec, if_not_exists)`.
     AddColumn { spec: ColumnSpec, if_not_exists: bool },
     /// `drop_column(table, name, behavior, missing_ok)`.
@@ -481,6 +485,10 @@ pub enum AlterTableCmd {
     SetLogged(bool),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
+    /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
+    Inherit { parent: Oid, inherit: bool },
+    /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
+    DetachPartition { partition: Oid },
     /// `set_row_security(table, enable, force)`.
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.
@@ -549,6 +557,8 @@ pub enum AlterAction {
     RelationOwner { rel: Oid, new_owner: Oid, keyword: AlterRelKeyword },
     /// `alter_index_options(index, set, reset)`.
     IndexOptions { index: Oid, set: Vec<String>, reset: Vec<String> },
+    /// `ALTER INDEX ... ALTER COLUMN ... SET STATISTICS`.
+    IndexStatistics { index: Oid, column: pgarbor_catalog::ddl::spec::IndexColumnSpec, target: i32 },
     /// `set_view_options(view, set, reset)`.
     ViewOptions { view: Oid, set: Vec<String>, reset: Vec<String> },
     /// `alter_sequence(seq, &options, owned_by)`.
@@ -573,7 +583,7 @@ pub enum AlterAction {
     /// `alter_domain_default(domain, default)`.
     DomainDefault { domain: Oid, default: Option<StoredExpr> },
     /// `alter_domain_not_null(domain, set)`; the executor validates the returned columns.
-    DomainNotNull { domain: Oid, set: bool },
+    DomainNotNull { domain: Oid, set: bool, name: Option<String> },
     /// `add_domain_constraint(domain, &spec)`.
     AddDomainConstraint { domain: Oid, spec: DomainConstraintSpec },
     /// `drop_domain_constraint(domain, name, missing_ok, behavior)`.
@@ -597,8 +607,9 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `set_role_config(role, guc, value)` (`None` = RESET).
-    RoleConfig { role: Oid, guc: String, value: Option<String> },
+    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
+    /// `from_current` stores the session's current value.
+    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.
@@ -638,7 +649,7 @@ impl AlterAction {
             AlterAction::RenameRelation { keyword, .. }
             | AlterAction::SetRelationSchema { keyword, .. }
             | AlterAction::RelationOwner { keyword, .. } => kw(keyword),
-            AlterAction::IndexOptions { .. } => "ALTER INDEX",
+            AlterAction::IndexOptions { .. } | AlterAction::IndexStatistics { .. } => "ALTER INDEX",
             AlterAction::ViewOptions { .. } => "ALTER VIEW",
             AlterAction::Sequence { .. } => "ALTER SEQUENCE",
             AlterAction::RenameSchema { .. } | AlterAction::SchemaOwner { .. } => "ALTER SCHEMA",
@@ -759,6 +770,8 @@ pub enum TransactionStmt {
     RollbackToSavepoint(String),
     /// `SET TRANSACTION ...` (current transaction).
     SetTransaction(TxnModes),
+    /// `SET TRANSACTION SNAPSHOT 'id'`.
+    ImportSnapshot(String),
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
     SetSessionCharacteristics(TxnModes),
 }
@@ -953,6 +966,8 @@ pub struct BoundPrepare {
     pub statement: Box<BoundStatement>,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
+    /// The whole submitted string, which `pg_prepared_statements.statement` shows.
+    pub query_string: String,
 }
 
 /// EXECUTE name (args). Arguments are bound in an empty scope; the SESSION coerces them to the
@@ -1041,6 +1056,9 @@ pub enum MaintenanceKind {
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
     ReindexConcurrently,
+    /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
+    /// block under the given command name.
+    ReindexMultiple(&'static str),
     Cluster,
     Checkpoint,
 }
@@ -1135,6 +1153,7 @@ pub enum BoundStatement {
     Grant { specs: Vec<GrantSpec>, revoke: bool },
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
+    AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
     /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
     RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
@@ -1237,13 +1256,16 @@ impl BoundStatement {
             BoundStatement::Ext(e) => e.tag().into(),
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
+            BoundStatement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
             BoundStatement::RevokeRole { .. } => "REVOKE ROLE".into(),
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
             BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
+                MaintenanceKind::Reindex
+                | MaintenanceKind::ReindexConcurrently
+                | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
             }
@@ -1255,7 +1277,9 @@ impl BoundStatement {
                 TransactionStmt::Savepoint(_) => "SAVEPOINT".into(),
                 TransactionStmt::ReleaseSavepoint(_) => "RELEASE".into(),
                 TransactionStmt::RollbackToSavepoint(_) => "ROLLBACK".into(),
-                TransactionStmt::SetTransaction(_) | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
+                TransactionStmt::SetTransaction(_)
+                | TransactionStmt::ImportSnapshot(_)
+                | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
             },
             BoundStatement::Set(_) | BoundStatement::SetRole { .. } | BoundStatement::SetSessionAuthorization { .. } => {
                 "SET".into()

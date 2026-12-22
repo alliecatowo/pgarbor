@@ -28,7 +28,7 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
-    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, GrantSpec, IndexSpec,
+    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, IndexSpec,
     MembershipSpec,
 };
 use pgarbor_catalog::model::FuncKind;
@@ -39,7 +39,8 @@ use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCr
 use pgarbor_sql::RawStatement;
 
 use crate::context::ExecContext;
-use crate::ddl_driver::run_ddl;
+use crate::ddl_driver::{run_ddl, LatestCatalog};
+use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
 use crate::spi;
@@ -73,6 +74,24 @@ pub(crate) fn unsupported_trigger(feature: &'static str) -> pgarbor_common::PgEr
     pgarbor_common::PgError::unimplemented("EXE-35", feature)
 }
 
+/// `CREATE SCHEMA` lost the catalog lock to a transaction that committed after this statement's
+/// snapshot (`retry` is that catalog_retry error, raised before any write). PG checked the name
+/// against its snapshot before waiting, so when the name is now committed the clash is the
+/// `pg_namespace` unique index (23505). Otherwise the session re-runs the statement as usual.
+fn schema_lost_wait(cx: &ExecContext, name: &str, retry: PgError) -> PgError {
+    if cx.se.env.snapshot().namespace_by_name(name).is_some() {
+        return retry;
+    }
+    let latest = LatestCatalog { txn: &*cx.txn };
+    match pgarbor_catalog::persist::load_data(&latest) {
+        Ok(data) if data.namespaces.values().any(|ns| ns.name == name) => {
+            pgarbor_catalog::errors::schema_name_committed_while_waiting(name)
+        }
+        Ok(_) => retry,
+        Err(e) => e,
+    }
+}
+
 pub fn exec_create_schema(
     cx: &mut ExecContext,
     name: &str,
@@ -80,7 +99,11 @@ pub fn exec_create_schema(
     if_not_exists: bool,
     elements: &[RawStatement],
 ) -> Result<ExecResult> {
-    let created = ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists))?;
+    let created = match ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists)) {
+        Ok(done) => done,
+        Err(e) if is_catalog_retry(&e) => return Err(schema_lost_wait(cx, name, e)),
+        Err(e) => return Err(e),
+    };
     if !elements.is_empty() {
         let saved = cx.se.env.clone();
         let done = run_schema_elements(cx, name, owner, elements);
@@ -221,6 +244,10 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
         }
         Ok(())
     })
+}
+
+pub fn exec_alter_default_privileges(cx: &mut ExecContext, spec: &DefaultPrivilegesSpec) -> Result<ExecResult> {
+    ddl_command(cx, "ALTER DEFAULT PRIVILEGES", |ddl| ddl.alter_default_privileges(spec))
 }
 
 pub fn exec_grant_role(cx: &mut ExecContext, specs: &[MembershipSpec]) -> Result<ExecResult> {

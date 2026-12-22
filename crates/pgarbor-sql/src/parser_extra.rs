@@ -15,7 +15,7 @@
 //! function; the code is written from the grammar, not copied from it.
 use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -29,6 +29,7 @@ mod trigger;
 pub mod routine;
 
 use crate::diag;
+use pgarbor_catalog::ddl::spec::IndexColumnSpec;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
     ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
@@ -148,6 +149,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableSetSchema => parse_alter_table_set_schema(&mut cx),
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
+            Known::AlterTableInherit => parse_alter_table_inherit(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
@@ -201,6 +203,7 @@ enum Known {
     AlterTableSetSchema,
     /// `ALTER TABLE [IF EXISTS] [ONLY] name CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
     AlterTableCluster,
+    AlterTableInherit,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -463,6 +466,8 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
         ("TABLE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTableSetSchema),
         ("TABLE", Some("RESET")) if lparen => Some(Known::AlterTableOptions),
+        ("TABLE", Some("INHERIT")) => Some(Known::AlterTableInherit),
+        ("TABLE", Some("NO")) if is(i + 1, "INHERIT") => Some(Known::AlterTableInherit),
         ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") => Some(Known::AlterTableCluster),
         ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") => Some(Known::AlterTableCluster),
         ("TYPE", Some("OWNER")) if is(i + 1, "TO") => Some(Known::AlterTypeOwner),
@@ -1952,6 +1957,18 @@ fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     } else if cx.word("ADD") {
         let cname = if cx.word("CONSTRAINT") { Some(cx.ident()?) } else { None };
+        if cx.word("NOT") {
+            cx.expect_word("NULL")?;
+            let not = cx.peek();
+            if cx.word("NOT") {
+                cx.expect_word("VALID")?;
+                let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "NOT NULL constraints cannot be marked NOT VALID");
+                e.position = cx.src.pos_of_span(not.span.clone());
+                return Err(e);
+            }
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterDomain { name, action: AlterDomainAction::AddNotNull { name: cname } });
+        }
         if !cx.word("CHECK") {
             // Other domain constraint forms exist in the grammar; PGArbor implements CHECK only.
             if cname.is_some() {
@@ -2385,6 +2402,20 @@ fn parse_alter_table_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AlterTableCluster { if_exists, name, index })
 }
 
+/// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent` (PG `AT_AddInherit`, `AT_DropInherit`).
+fn parse_alter_table_inherit(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("TABLE")?;
+    let if_exists = parse_if_exists(cx)?;
+    cx.word("ONLY");
+    let name = cx.object_name()?;
+    let inherit = !cx.word("NO");
+    cx.expect_word("INHERIT")?;
+    let parent = cx.object_name()?;
+    cx.finish()?;
+    Ok(ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit })
+}
+
 /// `CREATE EXTENSION [IF NOT EXISTS] name [WITH] {SCHEMA s | VERSION v | FROM v | CASCADE} ...`
 /// (PG `CreateExtensionStmt`), for the forms without `WITH` that sqlparser rejects. Parsed for its
 /// syntax; extensions are not installable yet, so the statement is 0A000.
@@ -2600,10 +2631,21 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.word("COLUMN");
     // The grammar takes a bare column number only for SET STATISTICS.
     let numbered = matches!(cx.peek().token, Token::Number(..));
-    if numbered {
-        cx.numeric()?;
+    let column = if numbered {
+        let token = cx.peek();
+        let text = cx.numeric()?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(cx.fail_at(&token));
+        }
+        match text.parse::<i16>() {
+            Ok(n) if n > 0 => IndexColumnSpec::Number(n),
+            _ => {
+                let e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, "column number must be in range from 1 to 32767");
+                return Err(diag::with_position(e, cx.src.pos_of_span(token.span.clone())));
+            }
+        }
     } else {
-        cx.ident()?;
+        let column = cx.ident()?;
         if cx.word("RESET") {
             cx.expect_token(&Token::LParen)?;
             cx.comma_list(|c| dotted_name(c))?;
@@ -2611,7 +2653,8 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             cx.finish()?;
             return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: false });
         }
-    }
+        IndexColumnSpec::Name(if column.quote_style.is_some() { column.value } else { column.value.to_ascii_lowercase() })
+    };
     cx.expect_word("SET")?;
     if !numbered && matches!(cx.peek().token, Token::LParen) {
         cx.expect_token(&Token::LParen)?;
@@ -2621,9 +2664,9 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: true });
     }
     cx.expect_word("STATISTICS")?;
-    cx.signed_int()?;
+    let target = if cx.word("DEFAULT") { -1 } else { cx.signed_int()? };
     cx.finish()?;
-    Ok(unsupported("ALTER INDEX ... ALTER COLUMN SET STATISTICS"))
+    Ok(ExtraStatement::AlterIndexColumnStatistics { if_exists, name, column, target })
 }
 
 /// `ALTER INDEX IF EXISTS name RENAME TO new` (PG `RenameStmt`, `OBJECT_INDEX`, `missing_ok`).
@@ -2640,37 +2683,68 @@ fn parse_alter_index_rename(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name {ATTACH PARTITION p {FOR VALUES ..|DEFAULT} | DETACH PARTITION p
-/// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX [IF EXISTS] name ATTACH PARTITION p` (PG `partition_cmd`,
-/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). Declarative partitioning is
-/// not implemented, so the statement is 0A000 once its head parses; the bound expressions are not parsed.
+/// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX name ATTACH PARTITION p` (PG `partition_cmd`,
+/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH CONCURRENTLY / FINALIZE are 0A000.
 fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     let is_index = cx.word("INDEX");
     if !is_index {
         cx.expect_word("TABLE")?;
     }
-    parse_if_exists(cx)?;
+    let if_exists = parse_if_exists(cx)?;
+    // PG: `ALTER INDEX IF EXISTS` has no partition command.
+    if is_index && if_exists {
+        while !is_word(&cx.peek(), "ATTACH") && !is_eof(&cx.peek()) {
+            cx.p.next_token();
+        }
+        return Err(cx.fail_here());
+    }
     if !is_index {
         cx.word("ONLY");
     }
-    cx.object_name()?;
+    let name = cx.object_name()?;
     let attach = cx.word("ATTACH");
     if !attach {
         cx.expect_word("DETACH")?;
     }
     cx.expect_word("PARTITION")?;
-    cx.object_name()?;
-    if attach && !is_index && !(cx.word("DEFAULT") || cx.word("FOR")) {
+    let partition = cx.object_name()?;
+    if !attach {
+        if !is_index && is_eof(&cx.peek()) {
+            return Ok(ExtraStatement::DetachPartition { if_exists, name, partition });
+        }
+        while !is_eof(&cx.peek()) {
+            cx.p.next_token();
+        }
+        return Ok(unsupported("ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE"));
+    }
+    if is_index {
+        return Ok(ExtraStatement::AttachIndexPartition { name, partition });
+    }
+    let for_values = Box::new(partition_for_values(cx)?);
+    Ok(ExtraStatement::AttachPartition { if_exists, name, partition, for_values })
+}
+
+/// The bound of ATTACH PARTITION. sqlparser only parses it as part of `CREATE TABLE ... PARTITION OF`,
+/// so the remaining tokens (with their source spans) are parsed behind such a head.
+fn partition_for_values(cx: &mut Cx<'_>) -> Result<sqlparser::ast::ForValues> {
+    if !(is_word(&cx.peek(), "FOR") || is_word(&cx.peek(), "DEFAULT")) {
         return Err(cx.fail_here());
     }
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let head = sqlparser::tokenizer::Tokenizer::new(&dialect, "CREATE TABLE c PARTITION OF p ")
+        .tokenize_with_location();
+    let mut tokens = head.map_err(|_| cx.fail_here())?;
     while !is_eof(&cx.peek()) {
-        cx.p.next_token();
+        tokens.push(cx.p.next_token());
     }
-    Ok(unsupported(match (is_index, attach) {
-        (true, _) => "ALTER INDEX ... ATTACH PARTITION",
-        (false, true) => "ALTER TABLE ... ATTACH PARTITION",
-        (false, false) => "ALTER TABLE ... DETACH PARTITION",
-    }))
+    let mut parser = nesting::parser(&dialect, tokens)?;
+    let parsed = parser.parse_statement();
+    let complete = parser.peek_token().token == Token::EOF;
+    match parsed {
+        Ok(sqlparser::ast::Statement::CreateTable(ct)) if complete => ct.for_values.ok_or_else(|| cx.fail_here()),
+        _ => Err(cx.fail_here()),
+    }
 }
 
 /// One subcommand of ALTER INDEX / ALTER VIEW: `RESET (name, ...)`, `SET (name [= value], ...)`, or
@@ -2850,13 +2924,14 @@ mod tests {
                 action: AlterMatViewAction::SetSchema(ident("s")),
             }
         );
+        assert!(matches!(ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"), ExtraStatement::AttachPartition { .. }));
         assert_eq!(
-            ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"),
-            ExtraStatement::Unsupported { feature: "ALTER TABLE ... ATTACH PARTITION".into() }
+            ok("ALTER TABLE p DETACH PARTITION c CONCURRENTLY"),
+            ExtraStatement::Unsupported { feature: "ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE".into() }
         );
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... ATTACH PARTITION".into() }
+            ExtraStatement::AttachIndexPartition { name: name(&["p"]), partition: name(&["c"]) }
         );
     }
 
@@ -3032,10 +3107,11 @@ mod tests {
         assert!(is_extra("ALTER TYPE compfoo ALTER ATTRIBUTE f1 TYPE text, ADD ATTRIBUTE f4 int, DROP ATTRIBUTE f2"));
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c SET (x = 1)").sqlstate, SqlState::SYNTAX_ERROR);
         assert!(!is_extra("ALTER TYPE t ADD VALUE 'x'"));
-        assert_eq!(
-            ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... ALTER COLUMN SET STATISTICS".into() }
-        );
+        assert!(matches!(
+            ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS DEFAULT"),
+            ExtraStatement::AlterIndexColumnStatistics { column: IndexColumnSpec::Number(3), target: -1, .. }
+        ));
+        assert_eq!(err("ALTER INDEX i ALTER COLUMN 0 SET STATISTICS 1").sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         assert!(matches!(
             ok("ALTER TYPE compfoo ALTER ATTRIBUTE f4 SET DATA TYPE bigint"),
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::AlterTypeAttributes { .. })

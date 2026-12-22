@@ -141,7 +141,8 @@ fn finish(
     if c.proc == 0 {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
-            format!("operator is only a shell: {}", op_signature(env, name, left, right)),
+            // `make_op` names the operator's declared argument types, not the actual ones.
+            format!("operator is only a shell: {}", op_signature(env, name, left.map(|_| c.left), c.right)),
         ));
     }
     let poly = is_polymorphic(c.left) || is_polymorphic(c.right) || is_polymorphic(c.result);

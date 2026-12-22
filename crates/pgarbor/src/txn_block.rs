@@ -504,6 +504,29 @@ impl Session {
         Ok(command("SET"))
     }
 
+    /// `SET TRANSACTION SNAPSHOT` (PG `ImportSnapshot`). `pg_export_snapshot()` is not implemented, so
+    /// no identifier names a snapshot.
+    fn import_snapshot(&mut self, id: &str) -> Result<StatementResult> {
+        self.warn_no_transaction_block("SET TRANSACTION");
+        let txn = self.current_txn_mut()?;
+        if txn.snapshot().is_some() {
+            return Err(PgError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                "SET TRANSACTION SNAPSHOT must be called before any query",
+            ));
+        }
+        if !matches!(txn.isolation(), IsolationLevel::RepeatableRead | IsolationLevel::Serializable) {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ",
+            ));
+        }
+        if !id.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F' | '-')) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\"")));
+        }
+        Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("snapshot \"{id}\" does not exist")))
+    }
+
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION modes` (module docs).
     fn set_session_characteristics(&mut self, modes: &TxnModes) -> Result<StatementResult> {
         if let Some(level) = modes.isolation {
@@ -601,6 +624,7 @@ impl Session {
             TransactionStmt::ReleaseSavepoint(name) => self.release_statement(name),
             TransactionStmt::RollbackToSavepoint(name) => self.rollback_to_statement(name),
             TransactionStmt::SetTransaction(modes) => self.set_transaction_statement(modes),
+            TransactionStmt::ImportSnapshot(id) => self.import_snapshot(id),
             TransactionStmt::SetSessionCharacteristics(modes) => self.set_session_characteristics(modes),
         }
     }

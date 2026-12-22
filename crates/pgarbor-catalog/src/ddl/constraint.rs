@@ -310,11 +310,14 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         match &spec.kind {
+            ConstraintSpecKind::UsingIndex { index, primary } => {
+                self.con_add_using_index(table, spec, index, *primary, creating)
+            }
             ConstraintSpecKind::PrimaryKey { columns, include } => {
-                self.con_add_index_constraint(table, spec, columns, include, true, false, creating)
+                self.con_add_index_constraint(table, spec, columns, include, true, false, None, creating)
             }
             ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => {
-                self.con_add_index_constraint(table, spec, columns, include, false, *nulls_not_distinct, creating)
+                self.con_add_index_constraint(table, spec, columns, include, false, *nulls_not_distinct, None, creating)
             }
             ConstraintSpecKind::Check { expr, columns, no_inherit } => {
                 if spec.deferrable {
@@ -367,6 +370,80 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// Turn an existing unique index into the backing index of a PRIMARY KEY or UNIQUE constraint
+    /// (PG `transformIndexConstraint`).
+    fn con_add_using_index(
+        &mut self,
+        table: Oid,
+        spec: &ConstraintSpec,
+        index_name: &str,
+        primary: bool,
+        creating: bool,
+    ) -> Result<Vec<Oid>> {
+        let rel = self.con_rel(table)?;
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
+        }
+        let snap = self.snapshot()?;
+        let Some(idx) = self.data.indexes.values().find(|i| i.namespace == rel.namespace && i.name == index_name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{index_name}\" does not exist")));
+        };
+        let state_error = |message: String| PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message);
+        let unusable = |message: String| {
+            PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
+                .with_detail("Cannot create a primary key or unique constraint using such an index.")
+        };
+        if idx.table != table {
+            return Err(state_error(format!("index \"{index_name}\" does not belong to table \"{}\"", rel.name)));
+        }
+        if !idx.valid {
+            return Err(state_error(format!("index \"{index_name}\" is not valid")));
+        }
+        if idx.constraint.is_some() {
+            return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
+        }
+        if !idx.unique {
+            return Err(unusable(format!("\"{index_name}\" is not a unique index")));
+        }
+        if idx.keys.iter().any(|k| k.expr.is_some()) {
+            return Err(unusable(format!("index \"{index_name}\" contains expressions")));
+        }
+        if idx.predicate.is_some() {
+            return Err(unusable(format!("\"{index_name}\" is a partial index")));
+        }
+        if !idx.immediate && !spec.deferrable {
+            return Err(unusable(format!("\"{index_name}\" is a deferrable index")));
+        }
+        if idx.method != IndexMethod::Btree {
+            return Err(unusable(format!("index \"{index_name}\" is not a btree")));
+        }
+        let n_key = usize::from(idx.n_key_columns);
+        let mut columns = Vec::with_capacity(n_key);
+        let mut include = Vec::new();
+        for (at, key) in idx.keys.iter().enumerate() {
+            let column = key
+                .column
+                .and_then(|a| rel.columns.iter().find(|c| c.attnum == a))
+                .ok_or_else(|| PgError::internal("index key without a column"))?;
+            if at >= n_key {
+                include.push(column.name.clone());
+                continue;
+            }
+            if key.descending || key.nulls_first {
+                return Err(unusable(format!(
+                    "index \"{index_name}\" column number {} does not have default sorting behavior",
+                    at + 1
+                )));
+            }
+            columns.push(column.name.clone());
+        }
+        let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
+        self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
+    }
+
     /// PRIMARY KEY / UNIQUE: NOT NULL constraints (PK), the backing index and the constraint row.
     #[allow(clippy::too_many_arguments)]
     fn con_add_index_constraint(
@@ -377,6 +454,7 @@ impl<'a> CatalogTxn<'a> {
         include: &[String],
         primary: bool,
         nulls_not_distinct: bool,
+        existing: Option<Oid>,
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
@@ -409,9 +487,10 @@ impl<'a> CatalogTxn<'a> {
 
         // Name: the constraint and its index share it.
         let snap = self.snapshot()?;
-        let name = match &spec.name {
+        let current = existing.and_then(|i| snap.index(i)).map(|i| i.name.clone());
+        let name = match spec.name.as_ref().or(current.as_ref()) {
             Some(n) => {
-                if snap.class_in_namespace(rel.namespace, n).is_some() {
+                if current.as_ref() != Some(n) && snap.class_in_namespace(rel.namespace, n).is_some() {
                     return Err(errors::relation_already_exists(n));
                 }
                 if self.con_find(table, n).is_some() {
@@ -466,8 +545,27 @@ impl<'a> CatalogTxn<'a> {
             options: spec.index_options.clone(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         };
-        let index = self.create_index_internal(&ispec, Some(coid), primary, !spec.deferrable)?;
+        let index = match existing {
+            None => self.create_index_internal(&ispec, Some(coid), primary, !spec.deferrable)?,
+            Some(index) => {
+                if let Some(old) = current.filter(|old| *old != name) {
+                    self.notice(PgError::notice(format!(
+                        "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{old}\" to \"{name}\""
+                    )));
+                    self.rename_index(index, &name)?;
+                }
+                let immediate = !spec.deferrable;
+                self.update_index(index, move |ix| {
+                    ix.constraint = Some(coid);
+                    ix.primary = primary;
+                    ix.immediate = immediate;
+                    Ok(())
+                })?;
+                index
+            }
+        };
 
         let con = Constraint {
             oid: coid,
@@ -492,10 +590,12 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
         };
         self.put(CatalogObject::Constraint(con))?;
-        self.con_record_index_created(index);
+        if existing.is_none() {
+            self.con_record_index_created(index);
+        }
         self.record_created(ObjectAddress::constraint(coid));
         // An index of a partitioned table has no storage; `add_constraint` spreads it to the partitions.
-        if !creating && rel.kind != RelKind::PartitionedTable {
+        if !creating && existing.is_none() && rel.kind != RelKind::PartitionedTable {
             self.follow_up(FollowUp::BuildIndex { index, table });
         }
         created.push(coid);
@@ -558,6 +658,7 @@ impl<'a> CatalogTxn<'a> {
             options: spec.index_options.clone(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         };
         let index = self.create_index_internal(&ispec, Some(coid), false, !spec.deferrable)?;
         let mut idx = self
@@ -971,6 +1072,9 @@ impl<'a> CatalogTxn<'a> {
         let mut exclusions: Vec<&ConstraintSpec> = Vec::new();
         for s in specs {
             match &s.kind {
+                ConstraintSpecKind::UsingIndex { .. } => {
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"));
+                }
                 ConstraintSpecKind::Exclusion { .. } => exclusions.push(s),
                 ConstraintSpecKind::Check { .. } => checks.push(s),
                 ConstraintSpecKind::NotNull { column } => {
@@ -981,6 +1085,7 @@ impl<'a> CatalogTxn<'a> {
                     not_nulls.push((attnum, s));
                 }
                 ConstraintSpecKind::PrimaryKey { .. } => primaries.push(s),
+                ConstraintSpecKind::UsingIndex { .. } => uniques.push(s),
                 ConstraintSpecKind::Unique { .. } => uniques.push(s),
                 ConstraintSpecKind::ForeignKey { .. } => fks.push(s),
             }
@@ -1670,6 +1775,7 @@ mod tests {
             opclass: 1978,
             descending: false,
             nulls_first: false,
+            stat_target: None,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index {
             oid,

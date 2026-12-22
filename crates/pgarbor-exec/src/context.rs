@@ -408,6 +408,9 @@ pub(crate) struct StatementTriggers {
 /// Per-statement bookkeeping.
 #[derive(Default)]
 pub struct StmtState {
+    /// The column definition list of the `record` function in FROM that is being called, for the
+    /// function to shape its result by. Taken by the function when it starts.
+    pub record_desc: Option<Vec<pgarbor_types::TypeId>>,
     pub(crate) statement_triggers: StatementTriggers,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).

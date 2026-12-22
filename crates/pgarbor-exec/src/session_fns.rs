@@ -28,6 +28,7 @@ use std::time::{Duration};
 use pgarbor_common::time::{Instant};
 
 use pgarbor_catalog::model::common::acl_mode;
+use pgarbor_catalog::model::relation::Persistence;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope};
@@ -271,6 +272,16 @@ fn sleep_for(ex: &Executor, total: Duration) -> Result<()> {
     }
 }
 
+/// Run a sequence write. PostgreSQL lets a read-only transaction advance a temporary sequence, and only
+/// that one, even from a statement that is writing a temporary table.
+fn with_sequence_writes<T>(ex: &mut Executor, relid: Oid, write: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+    let temp = ex.se().env.snapshot().sequence(relid).is_some_and(|s| s.persistence == Persistence::Temp);
+    let previous = ex.txn().set_temp_writes(temp);
+    let written = write(ex);
+    ex.txn().set_temp_writes(previous);
+    written
+}
+
 /// Scalar dispatch by `pg_proc.proname` (module docs).
 fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     if index_method::functions::NAMES.contains(&name) {
@@ -282,7 +293,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             let relid = oid_arg(args, 0)?;
             let params = sequence_params(ex, relid)?;
             perm::require_sequence_privilege(ex.se(), relid, acl_mode::USAGE | acl_mode::UPDATE)?;
-            let v = ex.txn().seq_nextval(relid, &params)?;
+            let v = with_sequence_writes(ex, relid, |ex| ex.txn().seq_nextval(relid, &params))?;
             Ok(Datum::Int8(v))
         }
         "currval" => {
@@ -302,7 +313,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             let is_called = bool_or(args, 2, true);
             let params = sequence_params(ex, relid)?;
             perm::require_sequence_privilege(ex.se(), relid, acl_mode::UPDATE)?;
-            let v = ex.txn().seq_setval(relid, &params, value, is_called)?;
+            let v = with_sequence_writes(ex, relid, |ex| ex.txn().seq_setval(relid, &params, value, is_called))?;
             Ok(Datum::Int8(v))
         }
         "set_config" => {

@@ -3,3 +3,4 @@
 
 mod cli_10;
 mod cli_28;
+mod completions_man;

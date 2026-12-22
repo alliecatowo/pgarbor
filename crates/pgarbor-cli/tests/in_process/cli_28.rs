@@ -178,3 +178,15 @@ fn import_missing_file_returns_not_found() {
     let err_json: Value = serde_json::from_str(&err).expect("JSON error on stderr");
     assert_eq!(err_json["error"]["exit_code"], 5, "{err_json}");
 }
+
+#[test]
+fn prefix_operator_applies_over_signs_and_parentheses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("prefix.pga");
+    let dbs = db.to_string_lossy().into_owned();
+    let (exit, out, err) = run(&["pgarbor", "init", &dbs]);
+    assert_eq!(exit, Exit::OK, "stdout={out}\nstderr={err}");
+    query_rows(&dbs, "CREATE FUNCTION dbl(int8) RETURNS int8 LANGUAGE sql AS 'SELECT $1 * 2'");
+    query_rows(&dbs, "CREATE OPERATOR @# (rightarg = int8, procedure = dbl)");
+    assert_eq!(query_rows(&dbs, "SELECT @# -5, @# (24), @# (- -3), - @# 2"), json!([[-10, 48, 6, -4]]));
+}

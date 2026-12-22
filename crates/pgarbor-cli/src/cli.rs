@@ -185,6 +185,40 @@ pub enum Command {
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand)]
     Branch(BranchCommand),
+    /// Print a shell completion script for pgarbor on stdout.
+    Completions(CompletionsArgs),
+    /// Print the top-level man page, or write one page per command into a directory.
+    Man(ManArgs),
+}
+
+// CONTRACT (amendment: contracts/amendments/cli-completions-man.md)
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    /// Shell the script is for.
+    #[arg(value_enum)]
+    pub shell: ShellName,
+}
+
+// CONTRACT (amendment: contracts/amendments/cli-completions-man.md)
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellName {
+    /// Bourne Again shell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly interactive shell.
+    Fish,
+    /// PowerShell.
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+// CONTRACT (amendment: contracts/amendments/cli-completions-man.md)
+#[derive(Args, Debug)]
+pub struct ManArgs {
+    /// Write one page per command (pgarbor.1, pgarbor-branch.1, ...) into DIR instead of printing.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
 }
 
 // CONTRACT

@@ -185,7 +185,14 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
     let (keys, residual) = extract_equi_keys(st, &quals, &j.left.rels, &j.right.rels)?;
     if keys.is_empty() {
         if j.join_type == JoinType::Full {
-            return Err(full_join_error());
+            // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE`
+            // or `ON FALSE` is a join without keys: a hash join with one bucket does it.
+            if !residual.iter().all(|q| matches!(q.kind, ExprKind::Const(_))) {
+                return Err(full_join_error());
+            }
+            let left_node = planner::plan_logical(st, &j.left)?;
+            let right_node = planner::plan_logical(st, &j.right)?;
+            return plan_hash_join(st, j, left_node, right_node, &[], residual);
         }
         if let Some(node) = try_bitmap_nested_loop(st, j, &residual)? {
             return Ok(node);
@@ -1057,6 +1064,7 @@ mod tests {
         let table = TableRef {
             check_as: None,
             select_cols: Vec::new(),
+            select_acl: None,
             oid,
             schema: "public".to_string(),
             name: format!("t{rt}"),

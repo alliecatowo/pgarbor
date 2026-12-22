@@ -44,6 +44,7 @@ pub mod base_type;
 pub mod comment;
 pub mod common;
 pub mod constraint;
+mod default_acl;
 pub mod drop_stmt;
 pub mod event_trigger;
 pub mod ext;

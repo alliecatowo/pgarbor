@@ -128,6 +128,7 @@ fn dispatch(
         S::Ext(e) => crate::ddl_ext::exec_ext(cx, e),
         S::Grant { specs, revoke } => ddl_objects::exec_grant(cx, specs, *revoke),
         S::GrantRole(specs) => ddl_objects::exec_grant_role(cx, specs),
+        S::AlterDefaultPrivileges(spec) => ddl_objects::exec_alter_default_privileges(cx, spec),
         S::RevokeRole { specs, admin_option_only, cascade } => {
             ddl_objects::exec_revoke_role(cx, specs, *admin_option_only, *cascade)
         }

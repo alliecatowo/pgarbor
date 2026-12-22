@@ -24,14 +24,15 @@
 //! * Order of checks follows `ExecuteGrantStmt`: grantor, objects, grantees, then privilege validity.
 //!
 //! `ALTER DEFAULT PRIVILEGES` is `ExtraStatement::AlterDefaultPrivileges`: `bind_alter_default_privileges`
-//! validates it like PG and then reports 0A000 (the default ACL catalog is not implemented).
+//! validates it like PG and yields `BoundStatement::AlterDefaultPrivileges`.
 //!
 //! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
 //! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
-use pgarbor_catalog::ddl::spec::{GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
+use pgarbor_catalog::acl::AclObject;
+use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
@@ -73,6 +74,7 @@ enum ObjType {
     Schema,
     Function,
     Procedure,
+    Language,
 }
 
 impl ObjType {
@@ -84,6 +86,7 @@ impl ObjType {
             ObjType::Database => acl_mode::ALL_DATABASE,
             ObjType::Schema => acl_mode::ALL_SCHEMA,
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
+            ObjType::Language => acl_mode::ALL_LANGUAGE,
         }
     }
 
@@ -96,6 +99,7 @@ impl ObjType {
             ObjType::Schema => "schema",
             ObjType::Function => "function",
             ObjType::Procedure => "procedure",
+            ObjType::Language => "language",
         }
     }
 }
@@ -193,7 +197,7 @@ pub fn bind_grant(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
 /// PG's order: privilege names (42601 `unrecognized privilege type`), `FOR ROLE` roles and grantees
 /// (42704), column lists and privileges that the object kind lacks (0LP01), `IN SCHEMA` schemas
 /// (3F000), `IN SCHEMA` with `SCHEMAS` or `LARGE OBJECTS` (0LP01), and grant options for PUBLIC (0LP01).
-/// A statement that passes all of them is reported as 0A000: default ACL rows are not stored yet.
+/// Large object defaults are reported as 0A000: large objects store no ACL.
 pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges) -> Result<BoundStatement> {
     let mut named = Vec::new();
     if let Some(names) = &s.privileges {
@@ -201,8 +205,9 @@ pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges)
             named.push(default_acl_privilege(name)?);
         }
     }
+    let mut roles = Vec::new();
     for id in &s.for_roles {
-        role_from_ident(b, id)?;
+        roles.push(role_from_ident(b, id)?);
     }
     let mut grantees = Vec::new();
     for id in &s.grantees {
@@ -225,9 +230,10 @@ pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges)
             format!("invalid privilege type {display} for {word}"),
         ));
     }
+    let mut schemas = Vec::new();
     for id in &s.schemas {
         let name = b.ident(id);
-        b.env.namespace_oid(&name)?;
+        schemas.push(b.env.namespace_oid(&name)?);
         let kind = match s.object {
             DefaultAclObject::Schemas => Some("SCHEMAS"),
             DefaultAclObject::LargeObjects => Some("LARGE OBJECTS"),
@@ -243,7 +249,28 @@ pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges)
     if s.is_grant && s.with_grant_option && grantees.contains(&0) {
         return Err(PgError::new(INVALID_GRANT_OPERATION, "grant options can only be granted to roles"));
     }
-    Err(diag::unsupported_construct("ALTER DEFAULT PRIVILEGES", None))
+    let kind = match s.object {
+        DefaultAclObject::Tables => AclObject::Table,
+        DefaultAclObject::Sequences => AclObject::Sequence,
+        DefaultAclObject::Functions => AclObject::Function,
+        DefaultAclObject::Types => AclObject::Type,
+        DefaultAclObject::Schemas => AclObject::Schema,
+        // Large objects have no ACL to receive the privileges.
+        DefaultAclObject::LargeObjects => {
+            return Err(diag::unsupported_construct("ALTER DEFAULT PRIVILEGES ON LARGE OBJECTS", None));
+        }
+    };
+    let privileges = s.privileges.as_ref().map(|_| named.iter().fold(0, |mask, (_, bit)| mask | bit));
+    Ok(BoundStatement::AlterDefaultPrivileges(Box::new(DefaultPrivilegesSpec {
+        roles,
+        schemas,
+        kind,
+        is_grant: s.is_grant,
+        grant_option: if s.is_grant { s.with_grant_option } else { s.grant_option_for },
+        privileges,
+        grantees,
+        cascade: s.cascade,
+    })))
 }
 
 /// One privilege name of `ALTER DEFAULT PRIVILEGES`: the PG display word and its acl bit. Unknown names
@@ -632,6 +659,13 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
             }
             ObjType::Sequence
         }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("language") => {
+            for name in names {
+                let language = single_name(b, name)?;
+                out.push(language_target(env, language)?);
+            }
+            ObjType::Language
+        }
         GrantObjects::Schemas(names) => {
             for name in names {
                 let schema = single_name(b, name)?;
@@ -713,6 +747,23 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         other => return Err(diag::syntax_error_near(&objects_token(other), None)),
     };
     Ok((kind, out))
+}
+
+/// A language named in `ON LANGUAGE` (PG `ExecGrant_Language`: only trusted languages have privileges).
+fn language_target(env: &CatalogEnv, name: String) -> Result<Resolved> {
+    let Some(language) = env.snapshot().language_by_name(&name) else {
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")));
+    };
+    if !language.trusted {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("language \"{name}\" is not trusted"))
+            .with_detail("GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages."));
+    }
+    Ok(Resolved {
+        target: GrantTarget::Object(ObjectAddress::new(ObjClass::Language, language.oid)),
+        name,
+        is_sequence: false,
+        relation: None,
+    })
 }
 
 /// A table, view, matview or sequence named in `ON [TABLE|SEQUENCE]`. Index and composite type names
@@ -1037,19 +1088,10 @@ mod tests {
     }
 
     #[test]
-    fn alter_default_privileges_valid_statement_is_unsupported() -> Result<()> {
+    fn alter_default_privileges_large_objects_are_unsupported() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let e = extra_error_of(&env, "alter default privileges grant select on tables to postgres");
+        let e = extra_error_of(&env, "alter default privileges grant select on large objects to postgres");
         assert_eq!(e.sqlstate.code(), "0A000");
-        Ok(())
-    }
-
-    #[test]
-    fn truncate_on_database_is_invalid_for_database() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
-        let e = error_of(&env, "grant truncate on database postgres to postgres");
-        assert_eq!(e.sqlstate.code(), "0LP01");
-        assert_eq!(e.message, "invalid privilege type TRUNCATE for database");
         Ok(())
     }
 

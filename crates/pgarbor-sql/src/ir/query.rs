@@ -133,7 +133,13 @@ pub enum RangeKind {
     /// Reference to a CTE of this or an enclosing query: `ctes[cte_index]` of the query
     /// `levels_up` levels out. A reference from inside the CTE's own recursive term sets
     /// `recursive_self`.
-    Cte { cte_index: u32, levels_up: u32, recursive_self: bool },
+    Cte {
+        cte_index: u32,
+        levels_up: u32,
+        recursive_self: bool,
+        /// Collation of each column (0: none known).
+        collations: Vec<pgarbor_common::Oid>,
+    },
 }
 
 /// Special relations that are not tables.

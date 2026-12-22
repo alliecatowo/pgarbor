@@ -139,6 +139,10 @@ const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
 /// clauses, key constraints, the relation itself (`DefineRelation`), then defaults, partitioning, CHECKs
 /// and foreign keys.
 pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    with_access_method(b, ct, bind_create_table_plain)
+}
+
+fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
     if ct.global == Some(true) {
         let pos = b.pos(&ct.name);
         let warning = PgError::new(SqlState::WARNING, "GLOBAL is deprecated in temporary table creation")
@@ -896,6 +900,10 @@ pub(super) fn identity_option_list(
 /// `CREATE TABLE name [(cols)] AS query [WITH [NO] DATA]` (called by `bind_create_table` when
 /// `ct.query` is set).
 pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    with_access_method(b, ct, bind_create_table_as_plain)
+}
+
+fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
     let Some(query) = ct.query.as_deref() else {
         return Err(PgError::internal("CREATE TABLE AS bound without a query"));
     };
@@ -1058,6 +1066,29 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
 // ---------------------------------------------------------------------------------------------
 
 /// Rejects CREATE TABLE forms PGArbor does not implement (0A000) and syntax PostgreSQL does not have.
+/// Take the access method marker off the table name (`parser::TABLE_AM_MARKER`), bind the
+/// statement and record the method on the resulting table spec.
+fn with_access_method(
+    b: &mut Binder,
+    ct: &CreateTable,
+    bind: fn(&mut Binder, &CreateTable) -> Result<BoundStatement>,
+) -> Result<BoundStatement> {
+    let marked = ct.name.0.first().and_then(|p| p.as_ident());
+    let Some(am) = marked.and_then(|i| i.value.strip_prefix(crate::parser::TABLE_AM_MARKER)) else {
+        return bind(b, ct);
+    };
+    let am = am.to_string();
+    let mut ct = ct.clone();
+    ct.name.0.remove(0);
+    let mut statement = bind(b, &ct)?;
+    match &mut statement {
+        BoundStatement::CreateTable(spec) => spec.extra.access_method = Some(am),
+        BoundStatement::CreateTableAs(ctas) => ctas.table.extra.access_method = Some(am),
+        _ => {}
+    }
+    Ok(statement)
+}
+
 fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
     if ct.or_replace {
         return Err(diag::syntax_error_near("TABLE", pos));
@@ -1173,7 +1204,11 @@ fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
 /// at execution time, without a position.
 fn creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
     let target = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence);
-    let (ns, persistence) = target.map_err(|e| diag::with_position(e, qn.pos))?;
+    // The system-catalog refusal comes from `heap_create` in PG, after the callback is gone.
+    let (ns, persistence) = target.map_err(|e| match e.sqlstate {
+        SqlState::INSUFFICIENT_PRIVILEGE => e,
+        _ => diag::with_position(e, qn.pos),
+    })?;
     b.env.check_schema_create(ns).map_err(|e| diag::with_position(e, qn.pos))?;
     Ok((ns, persistence))
 }
