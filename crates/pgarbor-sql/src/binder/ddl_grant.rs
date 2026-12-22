@@ -675,9 +675,7 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
             for name in names {
                 let text = single_name(b, name)?;
-                let oid: Oid = text.parse().map_err(|_| {
-                    PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, format!("value \"{text}\" is out of range for type oid"))
-                })?;
+                let oid: Oid = super::ddl_alter_other::parse_oid(&text)?;
                 out.push(Resolved {
                     target: GrantTarget::LargeObject(oid),
                     name: format!("large object {oid}"),

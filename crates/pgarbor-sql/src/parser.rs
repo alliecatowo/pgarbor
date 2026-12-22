@@ -5889,7 +5889,7 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
 /// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
-/// and each OID quoted as a name, or `None` for other statements.
+/// and each OID (PG `NumericOnly`, so possibly signed) quoted as a name, or `None` for other statements.
 fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -5897,22 +5897,34 @@ fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenW
         return None;
     }
     let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
-    let is_number = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::Number(..)));
-    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || !is_number(on + 3) {
+    // The signed text of the number that starts at `k`, and where its digits are. A `+` says nothing.
+    let number = |k: usize| {
+        let (sign, at) = match toks[*sig.get(k)?].token {
+            Token::Plus => ("", k + 1),
+            Token::Minus => ("-", k + 1),
+            _ => ("", k),
+        };
+        match &toks[*sig.get(at)?].token {
+            Token::Number(digits, _) => Some((format!("{sign}{digits}"), at)),
+            _ => None,
+        }
+    };
+    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || number(on + 3).is_none() {
         return None;
     }
     let mut out = toks.to_vec();
     out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
     out[sig[on + 2]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
     let mut k = on + 3;
-    while is_number(k) {
-        if let Token::Number(text, _) = &toks[sig[k]].token {
-            out[sig[k]].token = Token::make_word(text, Some('"'));
+    while let Some((text, at)) = number(k) {
+        if at > k {
+            out[sig[k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
         }
-        if !sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
+        out[sig[at]].token = Token::make_word(&text, Some('"'));
+        if !sig.get(at + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
             break;
         }
-        k += 2;
+        k = at + 2;
     }
     Some(out)
 }
