@@ -502,6 +502,9 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<St
 fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<String>> {
     let env = ctx.env;
     let snap = env.snapshot();
+    if let Some(system) = crate::system_objects::SYSTEM_RULES.iter().find(|r| r.oid == rule) {
+        return Ok(Some(system.definition(pretty)));
+    }
     let Some(r) = snap.relation(rule) else {
         let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
         return match user {

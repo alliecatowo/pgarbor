@@ -134,6 +134,47 @@ pub fn has_index(table: Oid) -> bool {
     INDEXES.iter().any(|i| i.table == table)
 }
 
+/// One rewrite rule that initdb creates besides the `_RETURN` rules of the system views.
+#[derive(Debug)]
+pub struct SystemRule {
+    pub oid: Oid,
+    pub name: &'static str,
+    pub relation: Oid,
+    pub instead: bool,
+    /// The condition and actions, as the pretty and the plain definition print them.
+    pretty_body: &'static str,
+    plain_body: &'static str,
+}
+
+impl SystemRule {
+    /// `pg_get_ruledef`.
+    pub fn definition(&self, pretty: bool) -> String {
+        let (target, body) =
+            if pretty { ("pg_settings", self.pretty_body) } else { ("pg_catalog.pg_settings", self.plain_body) };
+        format!("CREATE RULE {} AS\n    ON UPDATE TO {target}{body};", self.name)
+    }
+}
+
+/// The two rules that make `UPDATE pg_settings` work (`ev_type` UPDATE).
+pub static SYSTEM_RULES: &[SystemRule] = &[
+    SystemRule {
+        oid: 12108,
+        name: "pg_settings_u",
+        relation: 12104,
+        instead: false,
+        pretty_body: "\n   WHERE new.name = old.name DO  SELECT set_config(old.name, new.setting, false) AS set_config",
+        plain_body: "\n   WHERE (new.name = old.name) DO  SELECT set_config(old.name, new.setting, false) AS set_config",
+    },
+    SystemRule {
+        oid: 12109,
+        name: "pg_settings_n",
+        relation: 12104,
+        instead: true,
+        pretty_body: " DO INSTEAD NOTHING",
+        plain_body: " DO INSTEAD NOTHING",
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

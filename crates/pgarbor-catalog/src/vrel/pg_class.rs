@@ -644,6 +644,12 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
             rules.push((r.oid, r.name.clone(), rel.oid, r.event, r.enabled, r.instead, qual, r.actions.join("; ")));
         }
     }
+    for r in crate::system_objects::SYSTEM_RULES {
+        // The stored trees are not reproduced; `pg_get_ruledef` has the definitions.
+        let qual = if r.instead { "<>" } else { "(new.name = old.name)" };
+        let action = if r.instead { "" } else { "SELECT set_config(old.name, new.setting, false)" };
+        rules.push((r.oid, r.name.to_string(), r.relation, b'2', b'O', r.instead, qual.to_string(), action.to_string()));
+    }
     rules.sort_by_key(|r| r.0);
     let mut rows = Vec::new();
     for (oid, name, class, event, enabled, instead, qual, action) in rules {
