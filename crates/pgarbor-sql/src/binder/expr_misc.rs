@@ -650,6 +650,16 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
     if base == oids::RECORD {
+        // A builtin with OUT parameters describes its record (PG `get_expr_result_type`).
+        if let ExprKind::FuncCall(call) = &arg.kind {
+            let outs = pgarbor_types::catalog_data::builtin_proc(call.func).map(|p| p.out_columns()).unwrap_or_default();
+            if outs.len() > 1 {
+                return Ok(outs
+                    .into_iter()
+                    .map(|(name, oid)| CompositeAttr { name: name.to_string(), ty: TypeId::of(oid), dropped: false })
+                    .collect());
+            }
+        }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);

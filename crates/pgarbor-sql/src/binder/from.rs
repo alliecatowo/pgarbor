@@ -156,6 +156,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     bind_function_factor(b, name, fa.args.clone(), *with_ordinality, alias.as_ref())
                 }
                 None => {
+                    // Reserved SQL value functions are function calls even without parentheses.
+                    if is_sql_value_function(name) {
+                        return bind_function_factor(b, name, Vec::new(), *with_ordinality, alias.as_ref());
+                    }
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));
                     }
@@ -581,6 +585,18 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument
 /// list). Function calls here are implicitly LATERAL. Column naming follows PG
 /// `addRangeTableEntryForFunction` / `chooseScalarFunctionAlias`.
+fn is_sql_value_function(name: &ObjectName) -> bool {
+    let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
+        return false;
+    };
+    id.quote_style.is_none()
+        && matches!(
+            id.value.to_ascii_lowercase().as_str(),
+            "current_catalog" | "current_date" | "current_role" | "current_schema" | "current_time"
+                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "user"
+        )
+}
+
 fn bind_function_factor(
     b: &mut Binder,
     name: &ObjectName,
