@@ -127,7 +127,7 @@ pub fn open_target_table(
             // statement.
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
-            if !super::rule_rewrite::has_instead_rule(rel, kind) {
+            if !super::rule_rewrite::takes_view_as_written(b, rel, kind) {
                 if super::rule_rewrite::has_conditional_instead_rule(rel, kind) {
                     return Err(super::view_dml::conditional_rule_error(kind, &rel.name));
                 }
