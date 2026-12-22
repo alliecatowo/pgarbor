@@ -25,7 +25,8 @@ use super::stored::{
     collect_dependencies, store_expr_as, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW,
 };
 use super::types::check_database;
-use crate::deparse::ColumnNamer;
+use crate::deparse::expr::deparse_expr;
+use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::diag::ExprClause;
 use crate::ir::{BoundExpr, BoundStatement, ColumnRef, ExprKind, OuterRef, RowExpr, TriggerCommand};
 use crate::parser::parse_expr_text;
@@ -437,22 +438,33 @@ fn store_condition(b: &Binder, rel: &Relation, bound: &BoundExpr, names: &[Strin
     Ok(StoredExpr { depends_on, ..store_expr_as(b, bound, None, &ConditionNamer { names })? })
 }
 
-/// Bind stored WHEN text and print it again with the catalog's current names. `renamed` is the old name
-/// of a column the text still uses.
-pub(crate) fn reprint_condition(b: &mut Binder, sql: &str, rel: &Relation, renamed: Option<(i16, &str)>) -> Result<String> {
+/// Bind stored WHEN text and print it again with the catalog's current names, as `env` sees them.
+/// `renamed` is the old name of a column the text still uses.
+pub(crate) fn reprint_condition(
+    b: &mut Binder,
+    env: &CatalogEnv,
+    sql: &str,
+    rel: &Relation,
+    renamed: Option<(i16, &str)>,
+) -> Result<String> {
     let ast = parse_expr_text(sql)?;
     let bound = with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context()))?;
-    Ok(store_expr_as(b, &bound, None, &ConditionNamer { names: &column_names(rel) })?.sql)
+    let names = column_names(rel);
+    let namer = ConditionNamer { names: &names };
+    deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() }, &bound)
 }
 
 /// Bind stored WHEN text for evaluation. The result reads one input row: the columns of the old row,
 /// then those of the new row, both in attnum order.
 pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     let env = b.env;
-    let _casts = env.enter_stored_casts(&stored.casts);
     let rel = relation(env, rel_oid)?;
     let ast = parse_expr_text(&stored.sql)?;
-    let bound = with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?;
+    let bound = {
+        let _names = env.enter_stored(&stored.sql, &stored.depends_on);
+        let _casts = env.enter_stored_casts(&stored.casts);
+        with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?
+    };
     let width = rel.columns.len();
     // Triggers get no value for a VIRTUAL column, so a condition computes it from the row.
     let generated = virtual_generation_exprs(b, rel_oid, OLD_ROW)?;

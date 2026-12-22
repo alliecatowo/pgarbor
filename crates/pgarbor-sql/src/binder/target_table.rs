@@ -196,8 +196,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         }
         match (c.generated, c.default.as_ref()) {
             (Some(kind), Some(def)) => {
-                let bound = bind_stored_expr(b, &def.expr, rel.oid, ExprCtx::generated())?;
-                let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+                let coerced = bind_stored_default(b, &def.expr, rel.oid, ExprCtx::generated(), &c.name, c.type_id)?;
                 tc.generated = Some((kind, coerced));
             }
             (Some(_), None) => {

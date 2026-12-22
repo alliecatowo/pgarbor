@@ -70,7 +70,8 @@
 //! `IS [NOT] TRUE|FALSE|UNKNOWN` -> `BooleanTest` with the argument coerced to boolean.
 //! ## `AT TIME ZONE` -> function `timezone(zone, value)` (arguments swapped!): resolve via
 //! `expr_func::call_function_by_name("timezone", ..)`.
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_catalog::index_am::row_equality_operator;
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
 use pgarbor_types::resolve::coerce::{select_common_type, verify_common_type};
@@ -415,6 +416,16 @@ pub fn resolve_named_op(
     resolve_full(b, name, Some(left.oid), right.oid, pos).map(|(_, op)| op)
 }
 
+/// The `=` a row comparison by the ordering operator `op` tests its leading columns with. For a user
+/// operator it comes from the btree family of `op`, not from the name `=`, which can mean another one.
+pub(super) fn row_equality_op(b: &mut Binder, op: &OpRef, left: TypeId, right: TypeId, pos: Option<u32>) -> Result<OpRef> {
+    if op.op < FIRST_NORMAL_OID {
+        return resolve_named_op(b, "=", left, right, pos);
+    }
+    let eq = row_equality_operator(b.env, op.op).ok_or_else(|| diag::row_operator_uninterpretable(&op.name, pos))?;
+    op_ref(b, eq)
+}
+
 /// `BinaryOp` (arithmetic, comparison, string, JSON, AND/OR, ...). See "Operator spelling".
 pub fn bind_binary_op(
     b: &mut Binder,
@@ -615,7 +626,7 @@ fn row_comparison(
         let (Some(ll), Some(rr), None) = (it.next(), it.next(), it.next()) else {
             return Err(PgError::internal("binder: row comparison operand missing"));
         };
-        node.eq_ops.push(resolve_named_op(b, "=", ll.ty, rr.ty, pos)?);
+        node.eq_ops.push(row_equality_op(b, &op, ll.ty, rr.ty, pos)?);
         node.ops.push(op);
         node.left.push(ll);
         node.right.push(rr);
