@@ -317,26 +317,10 @@ fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Op
             .with_constraint(&idx.name));
         }
         if !idx.exclusion.is_empty() {
-            while let Some(c) = crate::exclusion::find(ex, td, idx, None, row, false)? {
-                // The search reads the latest rows. Locking the one found raises 40001 when a
-                // transaction snapshot cannot see it, as for a unique conflict (PG
-                // `ExecCheckTIDVisible`). The weakest row lock waits for the fewest holders.
-                match rowstore::lock_row(ex, td, c.rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
-                    RowLock::Current(img) => {
-                        return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: img, changed: false }));
-                    }
-                    RowLock::Changed(img) => {
-                        return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: img, changed: true }));
-                    }
-                    // Deleted while waiting for it: search again.
-                    RowLock::Gone => {}
-                    RowLock::NotAvailable => {
-                        return Err(PgError::internal(format!(
-                            "row lock for rowid {} not available under a blocking wait",
-                            c.rowid
-                        )));
-                    }
-                }
+            if let Some(c) = crate::exclusion::find(ex, td, idx, None, row, false)? {
+                // Only DO NOTHING arbitrates on an exclusion constraint, so the row is left alone.
+                crate::exclusion::check_visible(ex, td, &c)?;
+                return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false }));
             }
             continue;
         }
