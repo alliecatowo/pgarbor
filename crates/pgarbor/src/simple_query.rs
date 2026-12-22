@@ -135,8 +135,10 @@ impl Session {
     /// Check each result before commit and emit the completed statement only afterwards. The emit
     /// callback is for delivery (transport failure can stop the query string after a commit).
     pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
-    where C: FnMut(&Session, &StatementOutput) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
-        stack::deep(|| self.run_simple_string(sql, &mut check, &mut emit))
+    where C: FnMut(&Session, &StatementResult) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        stack::deep(|| {
+            self.run_simple_string(sql, &mut |session, output| check(session, &output.result), &mut emit)
+        })
     }
 
     fn run_simple_string(
