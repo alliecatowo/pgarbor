@@ -3,12 +3,11 @@
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
 //! ## `insert_or_resolve(ex, td, root, conflict, full_row, generated, state)`
-//! 1. Loop (at most 8 attempts; a concurrent inserter can win the race between probe and write):
-//!    `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
-//!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
-//! 2. No conflict: `dml_insert::insert_row`; if it fails with 23505 (lost a race against a concurrent
-//!    inserter) retry the loop (the probe now finds the winner); success -> `Inserted`. Record the new
-//!    rowid in `state.touched`.
+//! 1. `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
+//!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`. It locks the arbiter probe keys.
+//! 2. No conflict: `dml_insert::insert_row`; a 23505 from it propagates (no retry: the partial write of
+//!    a failed attempt would stay in the heap); success -> `Inserted`. Record the new rowid in
+//!    `state.touched`.
 //! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row).
 //! 4. Conflict + `DoUpdate{assignments, where_}`:
 //!    * the conflicting row was already inserted/updated by THIS statement (`rowid` in
@@ -22,7 +21,7 @@
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
@@ -36,9 +35,6 @@ use crate::eval;
 use crate::index_maint::{self, ConflictRow};
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
-
-/// Attempts before giving up when concurrent inserters keep winning the probe/insert race (module docs).
-const MAX_ATTEMPTS: usize = 8;
 
 /// Statement-level conflict bookkeeping.
 // CONTRACT
@@ -69,22 +65,17 @@ pub fn insert_or_resolve(
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
-    let mut last_violation: Option<PgError> = None;
-    for _ in 0..MAX_ATTEMPTS {
-        if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
-        }
-        match dml_insert::insert_row(ex, td, full_row.clone()) {
-            Ok(rowid) => {
-                state.touched.insert((td.oid, rowid));
-                return Ok(ConflictOutcome::Inserted { rowid, row: full_row });
-            }
-            // A concurrent inserter won the race after our probe: probe again, it now finds the winner.
-            Err(e) if e.sqlstate == SqlState::UNIQUE_VIOLATION => last_violation = Some(e),
-            Err(e) => return Err(e),
-        }
+    // One probe, then one insert. The probe locks each arbiter key (`index_maint::find_conflict`), so a
+    // concurrent inserter cannot claim it between probe and write. Any 23505 raised by the insert comes
+    // from a non-arbiter index, or from a row that was not visible to the probe. It is a real violation,
+    // so it propagates and the statement aborts. Retrying would find the entries this attempt already
+    // wrote to the heap and to the other indexes, and would turn them into phantom rows.
+    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
+        return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
     }
-    Err(last_violation.unwrap_or_else(|| PgError::internal("ON CONFLICT: no insertion attempt was made")))
+    let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
+    state.touched.insert((td.oid, rowid));
+    Ok(ConflictOutcome::Inserted { rowid, row: full_row })
 }
 
 /// Resolve a conflict with a live row: DO NOTHING skips, DO UPDATE applies the assignments (module
