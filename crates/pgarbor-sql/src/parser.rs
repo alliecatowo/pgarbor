@@ -4906,6 +4906,64 @@ fn procedure_set_clause(toks: &[TokenWithSpan]) -> Option<usize> {
     None
 }
 
+/// `FROM f(..) AS (a int, b text)`: PG's `func_alias_clause` allows a column definition list without
+/// an alias name, and the range entry is then called after the function. sqlparser needs the name, so
+/// the function's own is written in.
+fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word_at = |n: usize| match &toks[sig[n]].token {
+        Token::Word(w) => Some(w),
+        _ => None,
+    };
+    let mut names: Vec<(usize, TokenWithSpan)> = Vec::new();
+    // Matching `(` of every `)`, by significant-token number.
+    let mut open = Vec::new();
+    let mut opener = std::collections::HashMap::new();
+    for n in 0..sig.len() {
+        match toks[sig[n]].token {
+            Token::LParen => open.push(n),
+            Token::RParen => {
+                if let Some(o) = open.pop() {
+                    opener.insert(n, o);
+                }
+            }
+            _ => {}
+        }
+    }
+    for n in 1..sig.len().saturating_sub(3) {
+        if !word_at(n).is_some_and(|w| w.keyword == Keyword::AS) || toks[sig[n + 1]].token != Token::LParen {
+            continue;
+        }
+        // A column definition starts with a name and a type; a query does not.
+        let defines_columns = word_at(n + 2).is_some_and(|w| {
+            !matches!(
+                w.keyword,
+                Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE | Keyword::INSERT
+                    | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE
+            )
+        }) && word_at(n + 3).is_some();
+        let Some(&paren) = opener.get(&(n - 1)) else { continue };
+        if !defines_columns || paren == 0 || word_at(paren - 1).is_none() {
+            continue;
+        }
+        let mut first = paren - 1;
+        while first >= 2 && toks[sig[first - 1]].token == Token::Period {
+            first -= 2;
+        }
+        let in_from = first > 0
+            && (toks[sig[first - 1]].token == Token::Comma
+                || word_at(first - 1).is_some_and(|w| matches!(w.keyword, Keyword::FROM | Keyword::JOIN | Keyword::LATERAL)));
+        if in_from {
+            names.push((sig[n] + 1, toks[sig[paren - 1]].clone()));
+        }
+    }
+    for (at, name) in names.into_iter().rev() {
+        let space = TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), name.span);
+        toks.splice(at..at, [space.clone(), name, space]);
+    }
+    toks
+}
+
 /// `GRANT` or `REVOKE` of a privilege on a configuration parameter (`ON PARAMETER name TO|FROM role`,
 /// PG 15+). sqlparser has no such object kind, and PGArbor keeps no `pg_parameter_acl` yet (lease
 /// SQL-39). A table named `parameter` (`ON parameter TO role`) does not match: the word after the name
@@ -5737,6 +5795,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     }
     let toks = create_procedure_as_function(&toks);
     let toks = quoted_language_as_identifier(&toks);
+    let toks = unnamed_column_definition_alias(toks);
     if parameter_privilege_statement(&toks) {
         return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a configuration parameter"));
     }
@@ -6748,5 +6807,16 @@ mod tablesample_tests {
             assert!(!toks.is_empty());
             assert_eq!(follows_relation(&toks), relation, "{prefix}");
         }
+    }
+}
+
+#[cfg(test)]
+mod unnamed_column_definition_alias_tests {
+    use super::parse_one;
+
+    #[test]
+    fn column_definitions_need_no_alias_name() {
+        assert!(parse_one("SELECT * FROM public.f(111) AS (f1 int, f2 text)").is_ok());
+        assert!(parse_one("WITH a(x) AS (SELECT 1), b(y) AS (VALUES (2)) SELECT * FROM a, b").is_ok());
     }
 }
