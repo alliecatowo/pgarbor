@@ -47,3 +47,14 @@ fn failing_domain_check_still_consumes_the_serial_value() {
     execute(&mut s, "INSERT INTO t(x) VALUES (5)");
     assert_eq!(rows(&mut s, "SELECT id FROM t"), vec![vec![Datum::Int4(5)]]);
 }
+
+#[test]
+fn volatile_function_scan_is_replayed_on_rescan() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE s");
+    let got = rows(&mut s, "SELECT n FROM (VALUES (1), (2)) v(x) LEFT JOIN nextval('s') n ON true");
+    assert_eq!(got, vec![vec![Datum::Int8(1)], vec![Datum::Int8(1)]]);
+    let got = rows(&mut s, "SELECT n FROM (VALUES (1), (2)) v(x), LATERAL nextval('s') n WHERE v.x > 0");
+    assert_eq!(got.len(), 2);
+}
