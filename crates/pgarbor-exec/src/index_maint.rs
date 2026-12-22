@@ -312,7 +312,7 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
-        crate::exclusion::lock_all(ex, td, row)?;
+        crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
         let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {

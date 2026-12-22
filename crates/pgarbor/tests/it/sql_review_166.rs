@@ -517,6 +517,33 @@ fn exclusion_on_conflict_do_nothing_does_not_wait_for_a_locked_row() {
 }
 
 #[test]
+fn exclusion_on_conflict_skips_a_row_before_evaluating_later_constraints() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int PRIMARY KEY, y int UNIQUE, x int, EXCLUDE USING btree (x WITH =) WHERE (12 / x > 0))");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1, 3)");
+    for action in ["(id) DO NOTHING", "DO NOTHING", "(y) DO NOTHING"] {
+        assert!(rows(&mut s, &format!("INSERT INTO t VALUES (1, 1, 0) ON CONFLICT {action} RETURNING 1")).is_empty(), "{action}");
+    }
+    execute(&mut s, "INSERT INTO t VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET x = 3");
+    for (row, state) in [("(2, 2, 0)", "22012"), ("(2, 1, 0)", "23505")] {
+        let error = s.simple_query(&format!("INSERT INTO t VALUES {row} ON CONFLICT (id) DO NOTHING")).expect_err(row);
+        assert_eq!(error.sqlstate.code(), state, "{row}");
+    }
+}
+
+#[test]
+fn exclusion_on_conflict_insert_of_a_row_outside_the_constraint_keeps_no_lock() {
+    let (db, mut a) = setup();
+    execute(&mut a, "CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "INSERT INTO t VALUES (NULL) ON CONFLICT DO NOTHING");
+    let mut b = session(&db, "main");
+    execute(&mut b, "SET lock_timeout = '100ms'");
+    execute(&mut b, "INSERT INTO t VALUES ('[5,8)')");
+    execute(&mut a, "COMMIT");
+}
+
+#[test]
 fn exclusion_check_stops_waiting_when_the_conflicting_version_is_rolled_back() {
     let changed = "UPDATE t SET k = 2 WHERE k = 1";
     for (begin, write, end) in [

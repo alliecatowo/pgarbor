@@ -98,7 +98,13 @@ pub(crate) fn look(
     row: &[Datum],
     announce: bool,
 ) -> Result<Look> {
-    let Some(new_values) = values_of(ex, idx, row)? else { return Ok(Look::Clear) };
+    let Some(new_values) = values_of(ex, idx, row)? else {
+        // A stored row outside the constraint: nothing is left to protect with a probe's lock.
+        if own.is_some() {
+            release(ex, idx)?;
+        }
+        return Ok(Look::Clear);
+    };
     let constraint_key = index_key::index_prefix(idx.oid);
     let mut ticks = 0u32;
     loop {
@@ -151,13 +157,13 @@ fn find(
     }
 }
 
-/// Lock the constraints of `td` that will check `row`, in index order.
-pub(crate) fn lock_all(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+/// Lock every constraint of `td` that is checked at once, in index order. No row is evaluated here:
+/// an ON CONFLICT insert that an earlier arbiter skips must not run the other constraints'
+/// expressions or predicates.
+pub(crate) fn lock_all(ex: &mut Executor, td: &TableDesc) -> Result<()> {
     for idx in td.indexes.iter().filter(|i| !i.exclusion.is_empty() && !i.deferrable) {
-        if values_of(ex, idx, row)?.is_some() {
-            let key = index_key::index_prefix(idx.oid);
-            ex.txn().lock_and_read_latest(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
-        }
+        let key = index_key::index_prefix(idx.oid);
+        ex.txn().lock_and_read_latest(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
     }
     Ok(())
 }
