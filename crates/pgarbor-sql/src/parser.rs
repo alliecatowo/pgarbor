@@ -215,10 +215,16 @@ fn stage_statement(
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
 
-    // Chunk tokens plus a terminating EOF located at the end of the last token.
+    // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
+    // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
+    // broke the statement, so an error found at the EOF is reported at the `;` (syntax_error::parser_problem).
     let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
     let eof_loc = last.span.end;
-    toks.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
+    let eof_span = match tokens[end..].iter().find(|t| !matches!(t.token, Token::Whitespace(_))) {
+        Some(t) if matches!(t.token, Token::SemiColon) => t.span,
+        _ => Span::new(eof_loc, eof_loc),
+    };
+    toks.push(TokenWithSpan::new(Token::EOF, eof_span));
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escaped_identifiers(toks, src)?;
     let toks = merge_operator_names(toks, src)?;
