@@ -6050,7 +6050,10 @@ pub fn parse_one(sql: &str) -> Result<RawStatement> {
 pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
-    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
+    // Operators are spelled as in a statement, so a stored `a !<! b` reads back as one operator.
+    let src = SourceMap::new(sql);
+    let tokens = tokenize_batch(sql, &src).map_err(|_| fail())?;
+    let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_operator(&tokens);
     let tokens = mark_json_unique_keys(&tokens);
