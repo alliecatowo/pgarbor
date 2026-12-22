@@ -90,6 +90,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
     EXEC_OWNED.contains(&proc.name)
         || crate::large_object::handles(proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
+        || crate::event_trigger::LISTING_FNS.contains(&proc.name)
 }
 
 /// Evaluate an exec-owned scalar function (module docs).
@@ -451,6 +452,9 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         "pg_listening_channels" => Err(PgError::internal(
             "set-returning function pg_listening_channels called in a scalar position",
         )),
+        "pg_event_trigger_dropped_objects" | "pg_event_trigger_ddl_commands" => Err(PgError::internal(format!(
+            "set-returning function {name} called in a scalar position"
+        ))),
         "pg_cancel_backend" => {
             let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;
             let signalled = ex.se().services.cancel_backend(pid, false)?;
@@ -489,6 +493,7 @@ fn set_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Vec<Datum>
     let _ = args;
     match name {
         "pg_listening_channels" => Ok(ex.se().services.listening_channels().into_iter().map(Datum::Text).collect()),
+        "pg_event_trigger_dropped_objects" | "pg_event_trigger_ddl_commands" => crate::event_trigger::listing_rows(name),
         other => Err(PgError::internal(format!("function {other} is not an executor-owned set function"))),
     }
 }
