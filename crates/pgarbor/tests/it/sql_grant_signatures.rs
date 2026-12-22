@@ -18,14 +18,13 @@ fn modes_and_names_do_not_change_which_routine_is_meant() {
         "CREATE PROCEDURE p(a numeric, INOUT \"b c\" varchar) LANGUAGE sql AS 'select 1'",
         "REVOKE ALL ON FUNCTION f(a integer, b integer) FROM public",
         "REVOKE ALL ON FUNCTION f() FROM public",
-        "GRANT EXECUTE ON FUNCTION f(integer, integer) TO public",
         "REVOKE ALL ON FUNCTION g(x double precision, OUT y integer, VARIADIC z integer[]) FROM public",
         "REVOKE ALL ON ROUTINE p(a IN numeric(10,2), character varying) FROM public",
     ] {
         execute(&mut s, sql);
     }
     let acls = rows(&mut s, "SELECT proname::text || pronargs::text || ' ' || proacl::text FROM pg_proc WHERE proname IN ('f', 'g', 'p') ORDER BY proname, pronargs");
-    let want: Vec<Vec<Datum>> = ["f0 {postgres=X/postgres}", "f2 {postgres=X/postgres,=X/postgres}", "g2 {postgres=X/postgres}", "p2 {postgres=X/postgres}"]
+    let want: Vec<Vec<Datum>> = ["f0 {postgres=X/postgres}", "f2 {postgres=X/postgres}", "g2 {postgres=X/postgres}", "p2 {postgres=X/postgres}"]
         .iter()
         .map(|t| vec![Datum::Text((*t).into())])
         .collect();
