@@ -68,7 +68,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             if oc.conflict_target.is_none() {
                 return Err(PgError::syntax(
                     "ON CONFLICT DO UPDATE requires inference specification or constraint name",
-                    None,
+                    on_conflict_position(b),
                 )
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
@@ -140,7 +140,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             continue;
         }
         let name = b.ident(id);
-        let pos = b.pos_span(id.span);
+        let pos = conflict_target_paren(b, b.pos_span(id.span));
         let attnum = match target.live_columns().find(|c| c.name == name) {
             Some(c) => c.attnum,
             None => return Err(diag::undefined_column(None, &name, pos)),
@@ -285,6 +285,50 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// The element text was parsed on its own, so the positions inside it count from 1 at its start. Move
 /// them to the query: `start` is the element's position in the query (an error without a position is
 /// reported at the element).
+/// Position of the `ON` of `ON CONFLICT DO ...` (PG's clause location). sqlparser keeps no span for the
+/// clause, so the source is searched for the last `on conflict` (word-bounded) followed by `do`.
+fn on_conflict_position(b: &Binder) -> Option<u32> {
+    let lower = b.src.text().to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let is_word = |i: usize| i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let word_at = |i: usize, w: &str| lower[i..].starts_with(w) && !is_word(i + w.len());
+    let mut found = None;
+    let mut from = 0usize;
+    while let Some(i) = lower[from..].find("on") {
+        let start = from + i;
+        from = start + 2;
+        if (start > 0 && is_word(start - 1)) || !word_at(start, "on") {
+            continue;
+        }
+        let conflict = skip_ws(start + 2);
+        if conflict == start + 2 || !word_at(conflict, "conflict") {
+            continue;
+        }
+        let after = skip_ws(conflict + "conflict".len());
+        if after > conflict + "conflict".len() && word_at(after, "do") {
+            found = Some(start);
+        }
+    }
+    found.map(|start| b.src.pos_of_byte(start))
+}
+
+/// Position of the `(` that opens a conflict target. PG reports an unknown column at the target's
+/// location, not at the column: the nearest `(` before the identifier at char position `ident_pos`.
+fn conflict_target_paren(b: &Binder, ident_pos: Option<u32>) -> Option<u32> {
+    let text = b.src.text();
+    let end = match ident_pos {
+        Some(p) => text.char_indices().nth((p as usize).saturating_sub(1)).map_or(text.len(), |(i, _)| i),
+        None => return None,
+    };
+    text[..end].rfind('(').map(|i| b.src.pos_of_byte(i))
+}
+
 fn rebase_position(e: PgError, start: Option<u32>) -> PgError {
     match (start, e.position) {
         (Some(s), Some(p)) => e.with_position(s.saturating_add(p.saturating_sub(1))),
