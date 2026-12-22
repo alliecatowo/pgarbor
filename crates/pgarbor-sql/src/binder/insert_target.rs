@@ -122,7 +122,7 @@ pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName)
     bind_path(b, target, root, chain.into_iter(), pos)
 }
 
-fn bind_path(
+pub(super) fn bind_path(
     b: &mut Binder,
     target: &TargetTable,
     root: Ident,
@@ -232,7 +232,7 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
 /// Each step's old part is read back with `FieldSelect` / `SubscriptExpr` only when more steps follow.
-fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
+pub(super) fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
     let Some((step, rest)) = path.split_first() else { return value };
     let container_ty = container.ty;
     match step {

@@ -6,12 +6,13 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, Subscript,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Subscript,
 };
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
+use super::insert_target;
 use super::update_delete::{check_default_only, claim, is_default_keyword, resolve_set_column, SetCol};
 use crate::diag;
 use crate::ir::{Assignment, BoundExpr, CoercionForm, ExprKind, SubscriptAssignExpr, SubscriptExpr, TargetTable};
@@ -111,6 +112,57 @@ pub(super) fn bind(
     };
     let node = SubscriptAssignExpr { container, subscripts, is_slice, value };
     let value = BoundExpr::new(ExprKind::SubscriptAssign(Box::new(node)), TypeId::of(base));
+    match previous.and_then(|at| out.get_mut(at)) {
+        Some(assignment) => assignment.value = value,
+        None => {
+            subscripted.push((col.attnum, out.len()));
+            out.push(Assignment { targets: vec![col.assign_target()], value });
+        }
+    }
+    Ok(())
+}
+
+/// `SET col.field = value` (PG `transformAssignmentIndirection`, the field case): a field store over
+/// the old row, or over the store a previous assignment to the same column made.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_field(
+    b: &mut Binder,
+    idents: &[Ident],
+    value: &Expr,
+    pos: Option<u32>,
+    target: &TargetTable,
+    target_rt: u32,
+    seen: &mut Vec<i16>,
+    subscripted: &mut Vec<(i16, usize)>,
+    out: &mut Vec<Assignment>,
+) -> Result<()> {
+    let Some((root, fields)) = idents.split_first() else {
+        return Err(PgError::internal("field assignment without a column"));
+    };
+    let column = ObjectName(vec![ObjectNamePart::Identifier(root.clone())]);
+    let col = resolve_set_column(b, target, target_rt, &column)?;
+    let chain = fields.iter().map(|id| AccessExpr::Dot(Expr::Identifier(id.clone())));
+    let entry = insert_target::bind_path(b, target, root.clone(), chain, pos)?;
+    if is_default_keyword(value) {
+        return Err(insert_target::default_error(&entry));
+    }
+    let arg = bind_arg(b, value, ExprCtx::update_set())?;
+    let required = entry.value_ty(col.ty);
+    let value = match entry.indirect() {
+        Some(kind) => insert_target::coerce_indirect(b, &arg, &col.name, required, &kind)?,
+        None => return Err(PgError::internal("field assignment without a field")),
+    };
+    let base = registry::base_type(b.env, col.ty.oid);
+    let previous = subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
+    let container = match previous.and_then(|at| out.get(at)) {
+        Some(assignment) => assignment.value.clone(),
+        None => {
+            claim(seen, &col)?;
+            check_default_only(&col, false)?;
+            container_column(b, &col, base, target_rt, pos)?
+        }
+    };
+    let value = insert_target::compose(container, &entry.path, value);
     match previous.and_then(|at| out.get_mut(at)) {
         Some(assignment) => assignment.value = value,
         None => {
