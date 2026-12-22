@@ -39,6 +39,10 @@ fn sess(id: i32) -> Arc<SessionShared> {
     })
 }
 
+fn key(k: &[u8]) -> LockTag {
+    LockTag::Key { branch: BranchId([1; 16]), database: 5, key: k.to_vec() }
+}
+
 fn rel(n: u32) -> LockTag {
     LockTag::Relation { branch: BranchId([1; 16]), database: 5, relid: n }
 }
@@ -144,6 +148,42 @@ fn fifo_third_request_queues_behind_waiting_exclusive() {
     assert!(rx3.recv_timeout(Duration::from_millis(100)).is_err());
     m.release_txn(SessionId(2), TxnId(2)).unwrap();
     assert!(rx3.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+}
+
+/// PostgreSQL 18.6: FOR SHARE NOWAIT succeeds while an UPDATE waits for another FOR SHARE.
+#[test]
+fn a_row_lock_does_not_queue_behind_a_waiter_it_only_conflicts_with() {
+    let m = Arc::new(LockManager::new());
+    let (s1, s2, s3) = (sess(1), sess(2), sess(3));
+    let t = key(b"row");
+    acq(&m, &s1, tx(1, 0), &t, LockMode::ForShare, &patient()).unwrap();
+    let writer = spawn_acquire(&m, &s2, tx(2, 0), t.clone(), LockMode::ForNoKeyUpdate, patient());
+    wait_until_waiting(&m, SessionId(2));
+    let shared = m.acquire(&s3, tx(3, 0), &t, LockMode::ForShare, WaitPolicy::NoWait, &patient()).unwrap();
+    assert_eq!(shared, AcquireResult::Acquired { newly: true });
+    m.release_txn(SessionId(1), TxnId(1)).unwrap();
+    assert!(writer.recv_timeout(Duration::from_millis(100)).is_err());
+    m.release_txn(SessionId(3), TxnId(3)).unwrap();
+    assert!(writer.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+}
+
+/// A holder that asks for more goes before the waiter it blocks: no deadlock.
+#[test]
+fn a_holder_queues_ahead_of_the_waiter_it_blocks() {
+    let m = Arc::new(LockManager::new());
+    let (s1, s2, s3) = (sess(1), sess(2), sess(3));
+    let t = key(b"row");
+    acq(&m, &s1, tx(1, 0), &t, LockMode::ForShare, &patient()).unwrap();
+    acq(&m, &s3, tx(3, 0), &t, LockMode::ForShare, &patient()).unwrap();
+    let other = spawn_acquire(&m, &s2, tx(2, 0), t.clone(), LockMode::ForUpdate, patient());
+    wait_until_waiting(&m, SessionId(2));
+    let holder = spawn_acquire(&m, &s1, tx(1, 0), t.clone(), LockMode::ForUpdate, patient());
+    wait_until_waiting(&m, SessionId(1));
+    m.release_txn(SessionId(3), TxnId(3)).unwrap();
+    assert!(holder.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    assert!(other.recv_timeout(Duration::from_millis(100)).is_err());
+    m.release_txn(SessionId(1), TxnId(1)).unwrap();
+    assert!(other.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
 }
 
 #[test]

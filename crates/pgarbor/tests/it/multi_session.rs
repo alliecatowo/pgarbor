@@ -169,3 +169,23 @@ fn a_row_lock_calls_a_concurrent_deletion_an_update() {
         (1, "DELETE FROM t WHERE id = 1", "40001 could not serialize access due to concurrent delete"),
     ]);
 }
+
+#[test]
+fn a_share_lock_does_not_wait_for_a_waiting_writer() {
+    let share = "SELECT v FROM t WHERE id = 1 FOR SHARE";
+    run(T, &[
+        (1, "BEGIN", ""),
+        (3, "BEGIN", ""),
+        (1, share, "1"),
+        (2, "UPDATE t SET v = 2 WHERE id = 1", WAITS),
+        (3, "SELECT v FROM t WHERE id = 1 FOR SHARE NOWAIT", "1"),
+        (3, share, "1"),
+        // The holder that asks for more goes before the waiting writer.
+        (1, "UPDATE t SET v = 3 WHERE id = 1", WAITS),
+        (3, "COMMIT", ""),
+        (1, "", ""),
+        (1, "COMMIT", ""),
+        (2, "", ""),
+        (2, "SELECT v FROM t WHERE id = 1", "2"),
+    ]);
+}

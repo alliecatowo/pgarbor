@@ -51,10 +51,7 @@ use crate::txn::ExecTxn;
 use crate::tabledesc;
 
 pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
-    // lockcmds.c `LockTableCommand`: modes above ROW EXCLUSIVE are writes.
-    if lock_level(l.mode) > 3 {
-        cx.txn.check_writable("LOCK TABLE")?;
-    }
+    // Every mode is allowed in a read-only transaction (utility.c `ClassifyUtilityCommandAsReadOnly`).
     let core_mode = core_lock_mode(l.mode);
     let mask = lock_acl_mask(l.mode);
     let policy = if l.nowait { WaitPolicy::NoWait } else { WaitPolicy::Block };
