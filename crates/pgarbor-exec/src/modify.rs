@@ -36,7 +36,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{acl_mode, TriggerEvent};
+use pgarbor_catalog::model::{acl_mode, Persistence, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -151,7 +151,11 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
             }
         }
     }
-    b.cx.txn.check_writable(command)?;
+    // PG `ExecCheckXactReadOnly`: a read-only transaction may still write its temporary tables.
+    let temporary = b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.persistence == Persistence::Temp);
+    if !temporary {
+        b.cx.txn.check_writable(command)?;
+    }
     let input = b.child(&n.input)?;
     let policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),

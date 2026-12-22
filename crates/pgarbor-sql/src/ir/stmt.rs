@@ -746,6 +746,8 @@ pub enum TransactionStmt {
     RollbackToSavepoint(String),
     /// `SET TRANSACTION ...` (current transaction).
     SetTransaction(TxnModes),
+    /// `SET TRANSACTION SNAPSHOT 'id'`.
+    ImportSnapshot(String),
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
     SetSessionCharacteristics(TxnModes),
 }
@@ -1226,7 +1228,9 @@ impl BoundStatement {
                 TransactionStmt::Savepoint(_) => "SAVEPOINT".into(),
                 TransactionStmt::ReleaseSavepoint(_) => "RELEASE".into(),
                 TransactionStmt::RollbackToSavepoint(_) => "ROLLBACK".into(),
-                TransactionStmt::SetTransaction(_) | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
+                TransactionStmt::SetTransaction(_)
+                | TransactionStmt::ImportSnapshot(_)
+                | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
             },
             BoundStatement::Set(_) | BoundStatement::SetRole { .. } | BoundStatement::SetSessionAuthorization { .. } => {
                 "SET".into()
