@@ -149,6 +149,15 @@ impl Session {
         outcome
     }
 
+    /// The settings a client's query string is lexed under.
+    pub(crate) fn lexing(&self) -> pgarbor_sql::Lexing {
+        let on = |name| self.guc.show(name).map_or(true, |value| value != "off");
+        pgarbor_sql::Lexing {
+            standard_conforming_strings: on("standard_conforming_strings"),
+            escape_string_warning: on("escape_string_warning"),
+        }
+    }
+
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
         let min = self.guc.show("client_min_messages").unwrap_or_default();

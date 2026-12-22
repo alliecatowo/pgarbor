@@ -28,8 +28,13 @@ enum StagedSimple {
 }
 
 pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
+    parse_simple_client(sql, Lexing::default(), &mut Vec::new())
+}
+
+/// [`parse_simple`] under the session's lexing settings; lexer warnings are appended to `warnings`.
+pub fn parse_simple_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Vec<SimpleStatement>> {
     let src = Arc::new(SourceMap::new(sql));
-    let tokens = tokenize_batch(sql, &src)?;
+    let tokens = tokenize_client(sql, &src, lexing, warnings)?;
     let mut staged = Vec::new();
     for (start, end) in split_statements(&tokens) {
         let cmd = bare_word(&tokens[start].token);

@@ -139,3 +139,13 @@ fn copy_evaluates_defaults_of_rows_it_skips() {
     }
     assert_eq!(rows(&mut s, "SELECT id FROM c ORDER BY id"), [[Datum::Int4(2)], [Datum::Int4(4)]]);
 }
+
+#[test]
+fn legacy_strings_decode_backslashes_in_plain_literals() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    execute(&mut s, "SET escape_string_warning = off");
+    let got = rows(&mut s, r"SELECT 'a\nb' = E'a\nb', 'it\'s', $$a\n$$, '\\'");
+    assert_eq!(got, [[Datum::Bool(true), Datum::text("it's"), Datum::text(r"a\n"), Datum::text(r"\")]]);
+}
