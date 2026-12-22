@@ -162,6 +162,8 @@ struct ToastSpace {
     /// Pages up to the last one with a live chunk.
     used: u32,
     index: u32,
+    /// Pages up to the last one with a dead line pointer that VACUUM left for the TOAST index.
+    dead: u32,
 }
 
 /// Where VACUUM left the rows of a table.
@@ -178,7 +180,7 @@ struct SpaceMap {
 impl SpaceMap {
     fn encode(&self) -> Vec<u8> {
         let t = &self.toast;
-        let head = [u64::from(self.pages), self.horizon, t.heap.into(), t.used.into(), t.index.into(), self.runs.len() as u64];
+        let head = [u64::from(self.pages), self.horizon, t.heap.into(), t.used.into(), t.index.into(), t.dead.into(), self.runs.len() as u64];
         let mut before = 0;
         let runs = self.runs.iter().flat_map(|&(rowid, page)| {
             let step = rowid.wrapping_sub(before);
@@ -191,7 +193,7 @@ impl SpaceMap {
     fn decode(value: &[u8]) -> Result<SpaceMap> {
         let mut n = Numbers(value);
         let (pages, horizon) = (n.next_u32()?, n.next()?);
-        let toast = ToastSpace { heap: n.next_u32()?, used: n.next_u32()?, index: n.next_u32()? };
+        let toast = ToastSpace { heap: n.next_u32()?, used: n.next_u32()?, index: n.next_u32()?, dead: n.next_u32()? };
         let count = n.next()?;
         let mut runs = Vec::new();
         let mut rowid = 0u64;
@@ -435,6 +437,8 @@ struct Found {
     chunks: u64,
     /// Chunks up to and including the last live one.
     live_chunks_end: u64,
+    /// Chunks up to and including the last dead one.
+    dead_chunks_end: u64,
 }
 
 impl Survey {
@@ -531,6 +535,9 @@ impl Survey {
         self.found.dead_rows += dead.versions + dead.stubs;
         self.found.dead_entries += dead.entries;
         self.found.chunks += dead.chunks;
+        if dead.chunks > 0 {
+            self.found.dead_chunks_end = self.found.chunks;
+        }
         self.last_rowid = self.last_rowid.max(rowid);
         if dead.versions + dead.stubs + dead.hole == 0 {
             return None;
@@ -594,11 +601,13 @@ impl Survey {
                 heap: old.heap.max(toast_heap(found.chunks)),
                 used: if found.live_chunks == 0 { 0 } else { old.used.max(live_end) },
                 index: old.index.max(btree_pages(found.chunks, 8)),
+                dead: old.dead,
             },
             compact_toast: ToastSpace {
                 heap: toast_heap(found.live_chunks),
                 used: toast_heap(found.live_chunks),
                 index: btree_pages(found.live_chunks, 8),
+                dead: 0,
             },
             found,
             map: self.map,
@@ -630,8 +639,17 @@ impl HeapSpace {
         (self.toast.heap, self.toast.index)
     }
 
-    pub(crate) fn has_dead_chunks(&self) -> bool {
-        self.found.chunks > self.found.live_chunks
+    /// Whether this VACUUM leaves the dead line pointers of the TOAST table, and its index entries.
+    fn keeps_dead_chunks(&self, cleanup: IndexCleanup) -> bool {
+        let dead = self.found.chunks - self.found.live_chunks;
+        match cleanup {
+            IndexCleanup::On => false,
+            IndexCleanup::Off => true,
+            // How many pages hold the pointers an earlier VACUUM left is not recorded: they go.
+            IndexCleanup::Auto => {
+                self.toast.dead == 0 && (dead.div_ceil(4) as f64) < f64::from(self.toast.heap) * BYPASS_FRACTION
+            }
+        }
     }
 
     /// TOAST chunks of the live rows.
@@ -674,6 +692,7 @@ pub(crate) struct Cleanup {
     pub truncate: bool,
     pub truncate_toast: bool,
     pub indexes: IndexCleanup,
+    pub toast_indexes: IndexCleanup,
 }
 
 /// `BYPASS_THRESHOLD_PAGES`: with dead line pointers on fewer pages than this share, their removal waits.
@@ -695,6 +714,8 @@ pub(crate) struct Vacuumed {
     pub dead_rows: u64,
     /// Pages of the TOAST table afterwards.
     pub toast_pages: u32,
+    /// Entries of dead chunks were removed from the TOAST index.
+    pub removed_chunks: bool,
     /// Entries were removed from the indexes; those without any were looked at.
     pub removed_entries: bool,
     pub scanned_indexes: bool,
@@ -727,17 +748,25 @@ impl HeapSpace {
         }
         let old = self.map.clone().unwrap_or_default();
         let mut toast_pages = self.toast.heap;
-        let toast = if what.toast && what.rewrite_toast {
+        let dead_chunks = self.found.chunks > self.found.live_chunks || self.toast.dead > 0;
+        // A rewrite drops the dead chunks whatever INDEX_CLEANUP says.
+        let rewrite = what.toast && what.rewrite_toast;
+        let keep_chunks = dead_chunks && what.toast && !rewrite && self.keeps_dead_chunks(what.toast_indexes);
+        let toast = if rewrite {
             toast_pages = self.compact_toast.heap;
             ToastSpace::default()
         } else if what.toast {
-            let heap = if what.truncate_toast && worth_truncating(self.toast.heap, self.toast.used) {
-                self.toast.used
+            let dead_end = u32::try_from(self.found.dead_chunks_end.div_ceil(4)).unwrap_or(u32::MAX);
+            let dead = if keep_chunks { self.toast.dead.max(dead_end) } else { 0 };
+            // A page with a dead line pointer is not empty.
+            let used = self.toast.used.max(dead);
+            let heap = if what.truncate_toast && worth_truncating(self.toast.heap, used) {
+                used
             } else {
                 self.toast.heap
             };
             toast_pages = heap;
-            let after = ToastSpace { heap, ..self.toast };
+            let after = ToastSpace { heap, dead, ..self.toast };
             // The default stands for what the live chunks need.
             if after == self.compact_toast { ToastSpace::default() } else { after }
         } else {
@@ -757,6 +786,7 @@ impl HeapSpace {
             all_visible: pages.saturating_sub(Pages::page(dead_pages)),
             dead_rows: if keep_entries { self.found.dead_entries } else { 0 },
             toast_pages,
+            removed_chunks: dead_chunks && what.toast && !keep_chunks,
             removed_entries: referenced > 0 && !keep_entries,
             scanned_indexes: what.indexes != IndexCleanup::Off,
             main: what.main,
