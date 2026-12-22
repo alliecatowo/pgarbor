@@ -1699,6 +1699,8 @@ struct DepCollector<'a> {
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
+    /// Name lists of the XML constructs met, for [`query_xml_names`].
+    xml: Vec<Vec<String>>,
     /// The relation of the expression a sub-select sits in ([`sublink_dependencies`]).
     outer_table: Option<Oid>,
     /// The references are recorded for a stored object, which cannot name a transition table.
@@ -1768,6 +1770,7 @@ pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundSta
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        xml: Vec::new(),
         stored: false,
     };
     let written = match stmt {
@@ -1798,10 +1801,47 @@ pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<
     Ok(out)
 }
 
+/// The XML name lists a stored query must record (`StoredExpr::xml_names`).
+pub fn query_xml_names(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<Vec<String>>> {
+    xml_name_record(&collect_references(env, q, &[])?.xml)
+}
+
+/// The names of an `XMLFOREST` or `XMLATTRIBUTES` list.
+pub(crate) fn xml_name_list(e: &ExprKind) -> Option<&[String]> {
+    let ExprKind::Xml(x) = e else { return None };
+    match &x.op {
+        XmlOp::Forest { names } => Some(names),
+        XmlOp::Element { attributes, .. } => Some(attributes),
+        _ => None,
+    }
+}
+
+/// Of the XML name lists of one stored tree, those that `AS` labels would not give back. Lists that
+/// print alike but name different elements cannot be told apart on re-reading.
+pub(crate) fn xml_name_record(lists: &[Vec<String>]) -> Result<Vec<Vec<String>>> {
+    use pgarbor_types::xml::{map_name, unmap_name};
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for list in lists {
+        let printed: Vec<String> = list.iter().map(|n| unmap_name(n)).collect();
+        if lists.iter().any(|other| other != list && other.iter().map(|n| unmap_name(n)).eq(printed.iter().cloned())) {
+            return Err(PgError::unimplemented(
+                "p7-01",
+                "one stored expression with both inferred and explicit forms of the same XML names",
+            ));
+        }
+        if printed.iter().zip(list).any(|(p, n)| map_name(p, false, false) != *n) && !out.contains(list) {
+            out.push(list.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// The object a `reg*` constant names (PG `find_expr_references_walker`).
 pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oid: Oid, value: Oid) -> Option<ObjAddr> {
     use pgarbor_types::oids;
-    if value < FIRST_NORMAL_OBJECT_ID {
+    // `public` has a built-in OID but is not pinned: it can be dropped, so it is depended on.
+    let public = type_oid == oids::REGNAMESPACE && value == oids::PUBLIC_NAMESPACE;
+    if value < FIRST_NORMAL_OBJECT_ID && !public {
         return None;
     }
     let class = match type_oid {
@@ -1812,6 +1852,7 @@ pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oi
         oids::REGCOLLATION if env.collation_info(value).is_some() => ObjClass::Collation,
         oids::REGCONFIG if env.ts_config_by_oid(value).is_some() => ObjClass::TsConfig,
         oids::REGDICTIONARY if env.ts_dict_by_oid(value).is_some() => ObjClass::TsDictionary,
+        oids::REGNAMESPACE if env.snapshot().namespace(value).is_some() => ObjClass::Namespace,
         _ => return None,
     };
     Some(ObjAddr::new(class, value))
@@ -1825,6 +1866,7 @@ pub(crate) fn sublink_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQ
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        xml: Vec::new(),
         outer_table: table,
         views: Vec::new(),
         stored: true,
@@ -1846,6 +1888,7 @@ fn collect_references<'a>(
         seen: HashSet::new(),
         casts: Vec::new(),
         stored: true,
+        xml: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
@@ -2086,8 +2129,17 @@ fn collect_expr<'q>(
             // `nextval('s')` and other `regclass` literals reference the relation (PG
             // `find_expr_references_walker`: a REGCLASS Const records its relation).
             ExprKind::Const(pgarbor_types::Datum::Oid(o)) => {
+                if node.ty.oid == pgarbor_types::oids::REGROLE {
+                    failure = Some(crate::binder::stored::regrole_constant_error());
+                    return false;
+                }
                 if let Some(dep) = reg_constant_dependency(d.env, node.ty.oid, *o) {
                     d.add(dep);
+                }
+            }
+            ExprKind::Xml(_) => {
+                if let Some(names) = xml_name_list(&node.kind) {
+                    d.xml.push(names.to_vec());
                 }
             }
             _ => {}

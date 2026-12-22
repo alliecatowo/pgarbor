@@ -340,6 +340,7 @@ pub(super) fn type_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
             bound: None,
             depends_on: Vec::new(),
             casts: Default::default(),
+            xml_names: Default::default(),
             null_const: false,
         }),
         _ => None,

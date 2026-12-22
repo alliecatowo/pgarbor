@@ -57,6 +57,7 @@ use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{
+    bind_column_default_text,
     bind_stored_text, columns_to_input_refs, leaf_partitions, move_referenced_side, table_desc, FkDesc, IndexDesc, TableDesc,
 };
 
@@ -297,7 +298,7 @@ fn fire_action_on(
         FkAction::Restrict => {
             let fk_types = col_types(fk_td, &fk.cols)?;
             let ref_types = referenced_types(ex, fk)?;
-            let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
+            let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
             if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
                 Ok(())
             } else {
@@ -439,12 +440,31 @@ fn mixed_nulls_error(fk: &FkDesc) -> PgError {
     .with_constraint(fk.name.as_str())
 }
 
+/// The referenced key `old_key` in the referencing columns' types, or None when those types cannot
+/// hold it, so that no row references it. PG compares through cross-type operators; an `int4` key
+/// behind an `int2` column is found by its value, and one out of `int2` range matches nothing.
+fn referencing_key(ex: &mut Executor, old_key: &[Datum], ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<Option<Vec<Datum>>> {
+    let key = match cast_all(ex, old_key, ref_types, fk_types) {
+        Ok(key) => key,
+        Err(e) if e.sqlstate == SqlState::NUMERIC_VALUE_OUT_OF_RANGE => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // A conversion that rounds or truncates the value would find rows that reference another key.
+    let back = cast_all(ex, &key, fk_types, ref_types)?;
+    for ((b, old), ty) in back.iter().zip(old_key).zip(ref_types) {
+        if !old.is_null() && sql_eq(&ex.cx.se.env, *ty, b, old)? != Some(true) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(key))
+}
+
 /// Cast one value between two types (no-op when the type OIDs are equal).
 fn cast_value(ex: &mut Executor, v: &Datum, from: TypeId, to: TypeId) -> Result<Datum> {
     if from.oid == to.oid || v.is_null() {
         return Ok(v.clone());
     }
-    crate::eval_cast::cast_value(ex.cx, v.clone(), from, to, CastContext::Implicit)
+    crate::eval_cast::cast_value(ex.cx, v.clone(), from, to, CastContext::Assignment)
 }
 
 fn cast_all(ex: &mut Executor, values: &[Datum], from: &[TypeId], to: &[TypeId]) -> Result<Vec<Datum>> {
@@ -644,7 +664,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     }
     ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
-    let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
+    let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
         return Ok(());
     }
@@ -761,23 +781,21 @@ fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, at
     let missing = || PgError::internal("referential action column is missing from the table");
     let name = &fk_td.cols.iter().find(|c| c.attnum == attnum).ok_or_else(missing)?.name;
     let attnum = declared.cols.iter().find(|c| c.name == *name).ok_or_else(missing)?.attnum;
-    let default: Option<StoredExpr> = ex
+    let default: Option<(StoredExpr, String)> = ex
         .cx
         .se
         .env
         .snapshot()
         .relation(declared.oid)
         .and_then(|rel| rel.columns.iter().find(|c| c.attnum == attnum))
-        .and_then(|c| c.default.as_ref())
-        .map(|d| d.expr.clone());
-    let Some(stored) = default else {
+        .and_then(|c| c.default.as_ref().map(|d| (d.expr.clone(), c.name.clone())));
+    let Some((stored, name)) = default else {
         return Ok(Datum::Null);
     };
-    let bound = bind_stored_text(&ex.cx.se, &stored, declared.oid)?;
+    // Bound as an INSERT binds it: assignment-coerced to the column (or domain) type.
+    let bound = bind_column_default_text(&ex.cx.se, &stored, declared.oid, &name, col_type(declared, attnum)?)?;
     let expr = columns_to_input_refs(bound)?;
-    let value = eval(ex, &expr, &[])?;
-    let col_ty = col_type(declared, attnum)?;
-    cast_value(ex, &value, expr.ty, col_ty)
+    eval(ex, &expr, &[])
 }
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
@@ -817,7 +835,7 @@ fn change_referencing_rows(
 ) -> Result<()> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let ref_types = referenced_types(ex, fk)?;
-    let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
+    let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let new_fk_vals: Option<Vec<Datum>> = match new_key {
         Some(nk) => Some(cast_all(ex, nk, &ref_types, &fk_types)?),
         None => None,

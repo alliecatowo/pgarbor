@@ -955,6 +955,9 @@ impl TypeEnv for CatalogEnv {
     fn reg_as_oid(&self) -> bool {
         self.reg_as_oid
     }
+    fn knows_roles(&self) -> bool {
+        true
+    }
     fn reads_role_oids(&self) -> bool {
         self.reads_role_oids
     }

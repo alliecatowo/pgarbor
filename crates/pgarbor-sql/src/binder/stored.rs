@@ -48,7 +48,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies};
+use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies, xml_name_list, xml_name_record};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind, RowExpr};
 use crate::parser::parse_expr_text;
@@ -59,7 +59,7 @@ use crate::parser::parse_expr_text;
 /// (`coerce::coerce_assignment`).
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = b.env.enter_stored_casts(&stored.casts);
+    let _casts = b.env.enter_stored_casts(&stored);
     with_relation_scope(b, rel_oid, |b| {
         let mut bound = bind_text_in_scope(b, &stored.sql, ec)?;
         super::collation::assign_in_scope(b, &mut bound)?;
@@ -79,7 +79,7 @@ pub fn bind_stored_default(
     col_type: TypeId,
 ) -> Result<BoundExpr> {
     let bound = bind_stored_expr(b, stored, rel_oid, ec)?;
-    let _casts = b.env.enter_stored_casts(&stored.casts);
+    let _casts = b.env.enter_stored_casts(&stored);
     coerce_assignment(b, &BoundArg::new(bound, None), col_name, col_type)
 }
 
@@ -230,7 +230,7 @@ pub fn spell_out_row<'c>(
                     })
                     .collect();
                 let names = columns.clone().map(|(name, ..)| name.to_string()).collect();
-                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty))
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), x.ty))
             }
             _ => Ok(x),
         }
@@ -261,13 +261,15 @@ pub(crate) fn store_expr_as(
     let sql = deparse_expr(&ctx, bound)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();
+    let mut xml = Vec::new();
     bound.walk(&mut |e: &BoundExpr| {
+        xml.extend(xml_name_list(&e.kind).map(<[String]>::to_vec));
         if let ExprKind::Cast(c) = &e.kind {
             record_casts(b.env, &c.plan, &mut casts);
         }
         true
     });
-    Ok(StoredExpr { sql, bound: None, depends_on, casts, null_const: false })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a
@@ -320,12 +322,13 @@ pub fn reject_regrole_constants(e: &BoundExpr) -> Result<()> {
         !found
     });
     if found {
-        return Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "constant of the type regrole cannot be used here",
-        ));
+        return Err(regrole_constant_error());
     }
     Ok(())
+}
+
+pub(crate) fn regrole_constant_error() -> PgError {
+    PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constant of the type regrole cannot be used here")
 }
 
 /// Dependency list of a bound expression (module docs).
@@ -592,6 +595,9 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
                     }
                 }
             }
+        }
+        ExprKind::Const(Datum::Oid(_)) if e.ty.oid == pgarbor_types::oids::REGROLE => {
+            return Err(regrole_constant_error())
         }
         // The table being created names itself: the catalog fills in its OID.
         ExprKind::Const(Datum::Oid(o))

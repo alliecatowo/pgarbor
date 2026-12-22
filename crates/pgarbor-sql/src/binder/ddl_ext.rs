@@ -447,7 +447,7 @@ fn statistics_expression(b: &mut Binder, relation: Oid, e: &Expr) -> Result<Stat
 /// relation as it is now (PG `ATPostAlterTypeCleanup` recreates the object from its definition).
 pub fn rebind_statistics_expression(b: &mut Binder, relation: Oid, stored: &pgarbor_catalog::StoredExpr) -> Result<StatisticsKey> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = b.env.enter_stored_casts(&stored.casts);
+    let _casts = b.env.enter_stored_casts(stored);
     let ast = crate::parser::parse_expr_text(&stored.sql)?;
     statistics_expression(b, relation, &ast).map_err(|mut e| {
         e.position = None;
