@@ -314,12 +314,11 @@ fn format_type_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         Datum::Oid(v) => *v,
         other => return Err(type_mismatch("oid", other)),
     };
-    let typmod = match args.get(1) {
-        None | Some(Datum::Null) => -1,
-        Some(Datum::Int4(t)) => *t,
+    Ok(Datum::Text(match args.get(1) {
+        None | Some(Datum::Null) => names::display_name(ctx.env, oid),
+        Some(Datum::Int4(t)) => names::format_type(ctx.env, oid, *t)?,
         Some(other) => return Err(type_mismatch("int4", other)),
-    };
-    Ok(Datum::Text(names::format_type(ctx.env, oid, typmod)?))
+    }))
 }
 
 /// `oidvectortypes(oidvector)`: comma-separated `format_type` names with no typmod.

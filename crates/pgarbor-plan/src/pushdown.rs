@@ -691,6 +691,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         push_down_quals(&mut st, plan, quals)
@@ -704,6 +705,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         derive_constant_quals(&mut st, quals)

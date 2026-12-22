@@ -387,6 +387,8 @@ impl Session {
         let env = self.refresh_env()?;
         let pc = self.plan_context(&env, param_types, param_values, false)?;
         let plan = pgarbor_plan::plan(stmt, &pc)?;
+        let notices = pc.notices.take();
+        self.pending_notices.extend(notices);
         Ok(Rc::new(plan))
     }
 

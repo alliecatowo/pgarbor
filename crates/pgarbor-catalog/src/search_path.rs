@@ -311,6 +311,12 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_empty_name_is_one_item() {
+        assert_eq!(items("\"\""), vec![name("")]);
+        assert_eq!(items("a, \"\""), vec![name("a"), name("")]);
+    }
+
+    #[test]
     fn empty_and_blank_values_are_empty_lists() {
         assert!(items("").is_empty());
         assert!(items("   \t ").is_empty());

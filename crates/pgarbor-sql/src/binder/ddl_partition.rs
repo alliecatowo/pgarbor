@@ -8,12 +8,16 @@
 //! overlap checks and constraint inheritance are the catalog's job (`ddl::inherit`,
 //! `ddl::partitioned`). Child expressions are bound over `local columns ++ inherited-only columns`
 //! (partitions: the parent's visible columns), see `pgarbor_catalog::ddl::inherit`.
+use pgarbor_catalog::model::index::IndexMethod;
+use pgarbor_catalog::ddl::common::is_system_column_name;
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
 };
 use pgarbor_catalog::model::{RelKind, Relation};
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValue};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{io, Datum, IoCtx, TypeEnv, TypeId};
 use sqlparser::ast::{
@@ -23,9 +27,12 @@ use sqlparser::ast::{
 
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
+use super::ddl_index::resolve_builtin_opclass;
 use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::ir::ExprKind;
+use crate::names::QualName;
+use crate::table_layout::TableLayout;
 
 /// Parents of the table being created.
 pub(super) struct Hierarchy<'r> {
@@ -38,6 +45,10 @@ pub(super) struct Hierarchy<'r> {
 impl<'r> Hierarchy<'r> {
     pub fn parent_oids(&self) -> Vec<Oid> {
         self.inherits.iter().map(|r| r.oid).collect()
+    }
+
+    pub fn has_parents(&self) -> bool {
+        !self.inherits.is_empty() || self.partition_parent.is_some()
     }
 
     /// Column scope for binding the child's expressions (module docs).
@@ -63,8 +74,15 @@ impl<'r> Hierarchy<'r> {
     }
 }
 
-pub(super) fn at(e: PgError, pos: Option<u32>) -> PgError {
+fn at(e: PgError, pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
+}
+
+fn open_parent<'r>(env: &'r CatalogEnv, qn: &QualName) -> Result<&'r Relation> {
+    if env.lookup_class(qn.schema_str(), &qn.name)?.is_none() {
+        return Err(env.missing_relation(qn.schema_str(), &qn.name));
+    }
+    env.resolve_relation(qn.schema_str(), &qn.name)
 }
 
 /// Resolve `INHERITS` parents and the `PARTITION OF` parent.
@@ -74,21 +92,22 @@ pub(super) fn bind_hierarchy<'r>(b: &mut Binder<'r>, ct: &CreateTable) -> Result
     if let Some(names) = &ct.inherits {
         for name in names {
             let qn = b.qual(name)?;
-            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, qn.pos))?;
-            inherits.push(rel);
+            inherits.push(open_parent(env, &qn)?);
         }
     }
     let partition_parent = match &ct.partition_of {
         Some(name) => {
             let qn = b.qual(name)?;
-            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, qn.pos))?;
+            let rel = open_parent(env, &qn)?;
             if rel.kind != RelKind::PartitionedTable {
-                let e = if rel.kind == RelKind::Table {
-                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not partitioned", rel.name))
+                return Err(if matches!(rel.kind, RelKind::Table | RelKind::ForeignTable) {
+                    PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("\"{}\" is not partitioned", rel.name))
                 } else {
-                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", rel.name))
-                };
-                return Err(e);
+                    PgError::new(
+                        SqlState::WRONG_OBJECT_TYPE,
+                        format!("inherited relation \"{}\" is not a table or foreign table", rel.name),
+                    )
+                });
             }
             Some(rel)
         }
@@ -145,8 +164,15 @@ fn partition_bound_ctx() -> ExprCtx {
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (item, ...)`, bound inside the table expression scope (`scope`
-/// gives column names by binder position).
-pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, TypeId)]) -> Result<PartitionKeySpec> {
+/// gives column names by binder position, `columns` the table's own columns). Errors about a key column
+/// point at its item; errors inside a key expression have no position (`ComputePartitionAttrs`).
+pub(super) fn bind_partition_by(
+    b: &mut Binder,
+    expr: &Expr,
+    scope: &[(String, TypeId)],
+    columns: &[ColumnSpec],
+    layout: &TableLayout,
+) -> Result<PartitionKeySpec> {
     let Expr::Function(f) = expr else {
         return Err(diag::syntax_error_near(&expr.to_string(), None));
     };
@@ -156,9 +182,12 @@ pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, T
         "list" => b'l',
         "hash" => b'h',
         other => {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("unrecognized partitioning strategy \"{other}\""),
+            return Err(at(
+                PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("unrecognized partitioning strategy \"{other}\""),
+                ),
+                layout.strategy_pos,
             ))
         }
     };
@@ -181,32 +210,91 @@ pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, T
             "cannot use \"list\" partition strategy with more than one column",
         ));
     }
-    let names = |attnum: i16| -> Option<String> { scope.get((attnum - 1) as usize).map(|(n, _)| n.clone()) };
+    let method = if strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
+    let invalid = |msg: String| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
     let mut items = Vec::with_capacity(args.len());
-    for a in args {
+    for (i, a) in args.into_iter().enumerate() {
+        let written = layout.partition_items.get(i);
+        let pos = written.map(|w| w.pos);
         // A plain column name (possibly parenthesized) is a column key.
         let mut inner = a;
         while let Expr::Nested(e) = inner {
             inner = e;
         }
-        if let Expr::Identifier(id) = inner {
-            items.push(PartitionKeyItemSpec { column: Some(b.ident(id)), expr: None, expr_type: None });
-            continue;
-        }
-        let mut refs: Vec<i16> = Vec::new();
-        let (bound, stored_expr) = stored::bind_ddl_expr_with_source(b, a, partition_expr_ctx(), None, None, &mut refs, &names)?;
-        if let ExprKind::Column(c) = &bound.kind {
-            if let Some((n, _)) = scope.get((c.attnum - 1) as usize) {
-                items.push(PartitionKeyItemSpec { column: Some(n.clone()), expr: None, expr_type: None });
-                continue;
+        let item = if let Expr::Identifier(id) = inner {
+            let name = b.ident(id);
+            if is_system_column_name(&name) {
+                if !std::ptr::eq(inner, a) {
+                    return Err(invalid("partition key expressions cannot contain system column references".into()));
+                }
+                return Err(at(invalid(format!("cannot use system column \"{name}\" in partition key")), pos));
+            }
+            if !std::ptr::eq(inner, a) && !scope.iter().any(|(n, _)| n == &name) {
+                return Err(diag::undefined_column(None, &name, None));
+            }
+            if !scope.iter().any(|(n, _)| n == &name) {
+                return Err(at(
+                    PgError::new(
+                        SqlState::UNDEFINED_COLUMN,
+                        format!("column \"{name}\" named in partition key does not exist"),
+                    ),
+                    pos,
+                ));
+            }
+            if columns.iter().any(|c| c.name == name && c.generated.is_some()) {
+                return Err(at(
+                    invalid("cannot use generated column in partition key".into())
+                        .with_detail(format!("Column \"{name}\" is a generated column.")),
+                    pos,
+                ));
+            }
+            PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None }
+        } else {
+            bind_partition_expr(b, a, scope).map_err(|mut e| {
+                e.position = None;
+                e
+            })?
+        };
+        if let Some(name) = written.and_then(|w| w.opclass.as_ref()) {
+            let ty = item.expr_type.or_else(|| {
+                item.column.as_ref().and_then(|c| scope.iter().find(|(n, _)| n == c)).map(|(_, t)| *t)
+            });
+            let (_, default) = resolve_builtin_opclass(b, name, ty.map(|t| t.oid), method)?;
+            if !default {
+                return Err(at(PgError::unimplemented("SQL-30", "a partition key with a non-default operator class"), pos));
             }
         }
-        if matches!(bound.kind, ExprKind::Const(_)) {
-            return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "cannot use constant expression as partition key"));
-        }
-        items.push(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty) });
+        items.push(item);
     }
     Ok(PartitionKeySpec { strategy, items })
+}
+
+/// A partition key expression over the columns `scope`.
+fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> Result<PartitionKeyItemSpec> {
+    let invalid = |msg: &str| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
+    let names = |attnum: i16| -> Option<String> {
+        usize::try_from(attnum).ok()?.checked_sub(1).and_then(|i| scope.get(i)).map(|(n, _)| n.clone())
+    };
+    // Checked before the expression is stored: stored text only names user columns.
+    let bound = super::expr::bind_expr(b, e, partition_expr_ctx())?;
+    if bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < 0)) {
+        return Err(invalid("partition key expressions cannot contain system column references"));
+    }
+    let mut refs: Vec<i16> = Vec::new();
+    let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
+    let (bound, stored_expr) = stored::bind_ddl_expr(b, e, partition_expr_ctx(), None, table, &mut refs, &names)?;
+    if let ExprKind::Column(c) = &bound.kind {
+        if let Some(name) = names(c.attnum) {
+            return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
+        }
+    }
+    if bound.volatility() != Volatility::Immutable {
+        return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
+    }
+    if matches!(bound.kind, ExprKind::Const(_)) {
+        return Err(invalid("cannot use constant expression as partition key"));
+    }
+    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty) })
 }
 
 /// Text of a datum in the bound's canonical (ISO, DateStyle-independent) form.
@@ -457,7 +545,9 @@ fn bound_positions(src: &crate::source::SourceMap, start: usize) -> BoundPositio
     let pos = |byte: usize| Some(src.pos_of_byte(byte));
     let mut out = BoundPositions::default();
     let Some(k) = toks.iter().position(|t| t.0 == "FOR" || t.0 == "DEFAULT") else { return out };
-    out.spec = pos(toks[k].1);
+    // PartitionBoundSpec.location: the word after `FOR VALUES`, or `DEFAULT`.
+    let spec = if toks[k].0 == "FOR" { toks.get(k + 2).unwrap_or(&toks[k]) } else { &toks[k] };
+    out.spec = pos(spec.1);
     if toks[k].0 == "FOR" && toks.get(k + 1).is_some_and(|t| t.0 == "VALUES") {
         out.bound_keyword = toks.get(k + 2).and_then(|t| pos(t.1));
     }

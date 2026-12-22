@@ -27,7 +27,6 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
-use pgarbor_types::resolve::func::signature_string;
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
@@ -869,6 +868,8 @@ impl RoutineStmt {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
             overriding: self.overriding,
             byte_start: self.byte_start,
             byte_end: self.byte_start + self.text.len(),

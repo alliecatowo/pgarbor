@@ -167,8 +167,11 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
                 param_values: None,
                 options: PlanOptions::default(),
                 table_rows: HashMap::new(),
+                notices: Default::default()
             };
-            pgarbor_plan::plan(&bound.statement, &pctx)?
+            let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
+            pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+            plan
         };
 
         // Remove the old contents: heap rows, then the entries of every index of the matview.
@@ -352,6 +355,7 @@ mod tests {
                 param_values: None,
                 options: PlanOptions::default(),
                 table_rows: HashMap::new(),
+                notices: Default::default()
             };
             // Utility statements have no plan; `execute` takes `None` for them.
             pgarbor_plan::plan(&bound.statement, &pctx).ok()

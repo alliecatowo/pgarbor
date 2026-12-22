@@ -265,6 +265,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
             let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            if let Datum::TsQuery(q) = &datum {
+                if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
+                    b.notice(n);
+                }
+            }
             let literal = BoundExpr::constant(datum, input_ty);
             // `io::input` cannot evaluate constraints: a literal of an array or composite type with a
             // domain inside carries a node that makes the executor check its parts.

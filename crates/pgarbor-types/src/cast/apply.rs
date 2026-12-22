@@ -90,7 +90,13 @@ fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> 
         CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
         CastStep::ViaIo { from, to } => {
             let text = io::output(&ctx.io_ctx(), *from, &value)?;
-            io::input(&ctx.io_ctx(), *to, &text)
+            let out = io::input(&ctx.io_ctx(), *to, &text)?;
+            if let Datum::TsQuery(q) = &out {
+                if let Some(n) = crate::tsearch::input_notice(q, &text) {
+                    ctx.session.notice(n);
+                }
+            }
+            Ok(out)
         }
         CastStep::ArrayCoerce { elem_plan } => apply_array(elem_plan, value, ctx),
         CastStep::RecordCoerce { to } => apply_record(plan, *to, value, ctx),

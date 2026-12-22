@@ -225,6 +225,10 @@ pub struct Binder<'a> {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of the top-level INSERT (`parser::extract_insert_overriding`), taken by
     /// `insert::bind_insert_in_scope`.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry (`table_layout`).
+    pub table_layout: Option<crate::table_layout::TableLayout>,
+    /// Schema elements of a `CREATE SCHEMA` (`schema_elements`), taken by `ddl_objects::bind_create_schema`.
+    pub schema_elements: Vec<crate::parser::RawStatement>,
 }
 
 /// Maximum recursion depth of expression/query binding before 54001 `stack depth limit exceeded`.
@@ -252,6 +256,8 @@ impl<'a> Binder<'a> {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
         }
     }
 
