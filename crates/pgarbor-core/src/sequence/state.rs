@@ -262,6 +262,8 @@ pub struct SessionSequences {
     pub lastval: Option<(Oid, RelId)>,
     /// (database oid, seq relid) → reserved CACHE values not yet handed out (front = next).
     pub cached: HashMap<(Oid, RelId), std::collections::VecDeque<i64>>,
+    /// (database oid, seq relid) → the sequence's revocation count when `cached` was reserved.
+    pub cached_at: HashMap<(Oid, RelId), u64>,
 }
 
 #[cfg(test)]

@@ -117,6 +117,11 @@ impl Txn {
             },
             None => 0,
         };
+        // Parent sessions may still hold values the branch has used. Revoked before the commit is
+        // durable: should it fail, the only cost is a gap.
+        for merge in merges {
+            engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
+        }
         // 3. Nothing to write: no storage access at all.
         if self.overlay.is_empty() {
             crate::ssi::finish_txn(&self, true);

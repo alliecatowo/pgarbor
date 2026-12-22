@@ -214,3 +214,22 @@ fn replayed_deletes_leave_sequences_to_the_merge() {
     assert_eq!(rows(&mut main, state), vec![vec![Datum::Int8(100), Datum::Bool(true)]]);
     assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int8(100)]]);
 }
+
+#[test]
+fn apply_drops_values_reserved_by_parent_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE SEQUENCE seq CACHE 10; CREATE TABLE t(id bigint PRIMARY KEY DEFAULT nextval('seq'), v int)");
+    db.create_branch("feat", "main").unwrap();
+    // Both sides hand out values from 1: the parent keeps 2..10 reserved in its session.
+    assert_eq!(rows(&mut main, "SELECT nextval('seq')"), vec![vec![Datum::Int8(1)]]);
+    execute(&mut session(&db, "feat"), "INSERT INTO t(v) VALUES(1),(2)");
+    assert!(!db.apply_branch("feat", true).unwrap().applied);
+    // A dry run keeps the reservation.
+    assert_eq!(rows(&mut main, "SELECT nextval('seq')"), vec![vec![Datum::Int8(2)]]);
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    execute(&mut main, "INSERT INTO t(v) VALUES(3)");
+    assert_eq!(rows(&mut main, "SELECT id FROM t ORDER BY id"), vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)], vec![Datum::Int8(11)]]);
+}

@@ -62,7 +62,7 @@ use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, Oid, PageId, PgError,
 use pgarbor_storage::format::superblock::now_unix_ms;
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// A branch's sequence state change, to reconcile under the sequence cache lock at row commit.
 #[derive(Clone, Debug)]
@@ -142,6 +142,8 @@ pub struct SeqEntry {
 #[derive(Debug, Default)]
 pub struct SequenceStore {
     pub(crate) entries: Mutex<SeqEntries>,
+    /// How often the reserved session CACHE values of a sequence were revoked. A leaf lock.
+    revocations: RwLock<HashMap<SeqCacheKey, u64>>,
 }
 
 impl SequenceStore {
@@ -175,6 +177,16 @@ impl SequenceStore {
         };
         w.set_directory_root(new_dir);
         Ok(())
+    }
+
+    /// Make every session discard the values it has reserved from `key`: a branch merge may have
+    /// brought in rows that already use them. Call with the `entries` guard held.
+    pub(crate) fn revoke_reservations(&self, key: SeqCacheKey) {
+        *self.revocations.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_default() += 1;
+    }
+
+    fn revocation(&self, key: &SeqCacheKey) -> u64 {
+        self.revocations.read().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0)
     }
 
     /// Drop the cached entries of a branch (the guard is the caller's).
@@ -346,10 +358,11 @@ fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -
 }
 
 /// Record the result of a nextval in the session memory (currval / lastval / CACHE range).
-fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance) {
+fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance, revocation: u64) {
     let mut guard = lock_session(txn);
     let s = &mut *guard;
     if !adv.cached.is_empty() {
+        s.cached_at.insert(skey, revocation);
         s.cached.entry(skey).or_default().extend(adv.cached.iter().copied());
     }
     s.last.insert(skey, adv.value);
@@ -380,10 +393,14 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
         return Ok(adv.value);
     }
 
-    // Session CACHE range first: no shared state involved.
+    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
+    // Session CACHE range first: no shared sequence state involved.
     {
         let mut guard = lock_session(txn);
         let s = &mut *guard;
+        if s.cached_at.get(&skey).is_some_and(|at| *at != txn.engine.sequences().revocation(&ckey)) {
+            s.cached.remove(&skey);
+        }
         let popped = s.cached.get_mut(&skey).and_then(|q| q.pop_front());
         if let Some(v) = popped {
             s.last.insert(skey, v);
@@ -396,13 +413,12 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
     if let Some(cur) = overlay_state(txn, relid)? {
         let adv = state::advance(&cur, params, false)?;
         txn.overlay.put_unlogged(&seq_key(relid), &adv.state.encode()?)?;
-        record_advance(txn, skey, &adv);
+        record_advance(txn, skey, &adv, txn.engine.sequences().revocation(&ckey));
         return Ok(adv.value);
     }
 
     let engine = Arc::clone(&txn.engine);
-    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
-    let adv = {
+    let (adv, revocation) = {
         let mut entries = engine.sequences().lock_entries();
         let (cur, force_log) = match entries.get(&ckey) {
             Some(e) => (e.state, false),
@@ -414,9 +430,10 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
             mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, p)])?;
         }
         entries.insert(ckey, SeqEntry { state: adv.state });
-        adv
+        // Read under `entries`, so a merge cannot fall between the reservation and this count.
+        (adv, engine.sequences().revocation(&ckey))
     };
-    record_advance(txn, skey, &adv);
+    record_advance(txn, skey, &adv, revocation);
     Ok(adv.value)
 }
 
