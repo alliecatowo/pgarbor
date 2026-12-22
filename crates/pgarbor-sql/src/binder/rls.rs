@@ -224,7 +224,12 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
             }
             let mut quals = Vec::new();
             security_quals(b, rel, RlsCmd::Update, &mut quals)?;
-            quals.extend(sel.where_.take().map(security_levels).unwrap_or_default());
+            // PostgreSQL adds a condition that is already there only once (`list_append_unique`).
+            for qual in sel.where_.take().map(security_levels).unwrap_or_default() {
+                if !quals.contains(&qual) {
+                    quals.push(qual);
+                }
+            }
             sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
             sel.where_ = by_level(quals);
             return Ok(());

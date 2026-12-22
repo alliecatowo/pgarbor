@@ -709,6 +709,7 @@ impl IndexScanSource {
                     }
                 }
                 self.cur_done = true;
+                ascending_postings(self.buf.make_contiguous());
             } else {
                 let batch = self.fetch_batch(ex)?;
                 self.cur_done = batch.len() < SCAN_BATCH;
@@ -718,6 +719,17 @@ impl IndexScanSource {
                 self.buf.extend(batch);
             }
         }
+    }
+}
+
+/// The entries of an interval are read from the end. Those of one posting list still come in row order.
+fn ascending_postings(entries: &mut [Entry]) {
+    let same = |a: &Entry, b: &Entry| {
+        let list = index_key::posting(&a.0, &a.1);
+        list.is_some() && list == index_key::posting(&b.0, &b.1)
+    };
+    for run in entries.chunk_by_mut(same) {
+        run.reverse();
     }
 }
 

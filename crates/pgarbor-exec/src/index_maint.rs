@@ -626,12 +626,16 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
     let mut written: u64 = 0;
     let mut ticks: u32 = 0;
     let mut width = sizes::KeyWidth::default();
+    let deduplicates = index_key::deduplicates(&ex.cx.se.env, idx);
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        let e = match index_key::make_entry(ex, idx, rowid, &row)? {
+        let mut e = match index_key::make_entry(ex, idx, rowid, &row)? {
             Some(e) => e,
             None => continue,
         };
+        if deduplicates {
+            index_key::mark_built(&mut e.value);
+        }
         if !width.full() {
             let includes = idx.include.iter().map(|k| k.column.and_then(|a| row.get(usize::try_from(a - 1).ok()?)));
             width.add(ex, idx, e.values.iter().chain(includes.map(|v| v.unwrap_or(&Datum::Null))))?;

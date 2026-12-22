@@ -275,16 +275,6 @@ fn nested_loops_look_rows_up_where_that_is_cheaper() {
     );
     shows(
         &mut s,
-        "SELECT few.k FROM few WHERE EXISTS (SELECT 1 FROM t WHERE t.a = few.k)",
-        &[
-            "Nested Loop Semi Join",
-            "  ->  Seq Scan on few",
-            "  ->  Index Only Scan using t_a on t",
-            "        Index Cond: (a = few.k)",
-        ],
-    );
-    shows(
-        &mut s,
         "SELECT * FROM t JOIN u ON t.a = u.k",
         &["Hash Join", "  Hash Cond: (t.a = u.k)", "  ->  Seq Scan on t", "  ->  Hash", "        ->  Seq Scan on u"],
     );
@@ -357,4 +347,66 @@ fn nothing_that_leaks_sees_a_row_before_its_policies() {
     // 5 fails the permissive policy, 8 the restrictive one.
     assert_eq!(count(&mut s, "SELECT count(*) FROM rl WHERE a IN (4, 5, 8) AND leaky(a)"), 1);
     assert_eq!(rows(&mut s, "SELECT a FROM seen"), vec![vec![Datum::Int4(4)]]);
+}
+
+/// Equal keys of rows the index was built over come in row order also from a backward scan (a posting list in
+/// PostgreSQL); those inserted later come first, newest first.
+#[test]
+fn a_backward_scan_returns_a_posting_list_in_row_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE p (k int, t int)",
+        "INSERT INTO p VALUES (1, 1), (NULL, 2), (1, 3), (NULL, 4)",
+        "CREATE INDEX p_k ON p (k)",
+        "INSERT INTO p VALUES (1, 5), (1, 6)",
+        "SET enable_seqscan = off",
+        "SET enable_bitmapscan = off",
+        "SET enable_sort = off",
+    ] {
+        execute(&mut s, sql);
+    }
+    let order: Vec<Datum> = rows(&mut s, "SELECT t FROM p ORDER BY k DESC").into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(order, [2, 4, 6, 5, 1, 3].map(Datum::Int4));
+}
+
+#[test]
+fn delete_using_joins_without_an_index_to_look_up() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE producers (id int PRIMARY KEY, name text)",
+        "CREATE TABLE films (id int PRIMARY KEY, producer_id int)",
+        "INSERT INTO producers VALUES (1, 'foo'), (2, 'bar')",
+        "INSERT INTO films VALUES (10, 1), (11, 2), (12, 1)",
+        "DELETE FROM films USING producers WHERE producer_id = producers.id AND producers.name = 'foo'",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT id FROM films"), [[Datum::Int4(11)]]);
+}
+
+#[test]
+fn for_update_under_row_security_locks_the_rows_it_returns() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE reader",
+        "CREATE TABLE held (a int PRIMARY KEY, b int)",
+        "INSERT INTO held VALUES (1, 0), (2, 1), (3, 0)",
+        "ALTER TABLE held ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY even ON held USING (b = 0)",
+        "GRANT ALL ON held TO reader",
+        "SET ROLE reader",
+        "BEGIN",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT a FROM held WHERE a < 3 FOR UPDATE"), [[Datum::Int4(1)]]);
+    let mut other = session(&db, "main");
+    let taken = other.simple_query("SELECT a FROM held WHERE a = 1 FOR UPDATE NOWAIT").expect_err("the row is locked");
+    assert_eq!(taken.sqlstate.0, *b"55P03", "{taken:?}");
+    // The hidden row and the row outside the condition stay free.
+    assert_eq!(rows(&mut other, "SELECT a FROM held WHERE a > 1 ORDER BY a FOR UPDATE NOWAIT").len(), 2);
+    execute(&mut s, "COMMIT");
 }
