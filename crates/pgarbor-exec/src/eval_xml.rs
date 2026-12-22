@@ -73,6 +73,11 @@ pub(crate) fn table_rows(ex: &mut Executor, e: &XmlExpr, row: &[Datum]) -> Resul
                 }
                 None => Datum::Null,
             };
+            // PG `domain_in` checks what it reads. A missing value is not read, so only a DEFAULT
+            // (coerced by the binder) or NOT NULL applies to it.
+            if !datum.is_null() {
+                crate::eval_cast::check_domain_input(ex, column.ty, &datum)?;
+            }
             if datum.is_null() {
                 if let Some(default) = default {
                     datum = eval(ex, default, row)?;
