@@ -67,3 +67,13 @@ fn create_function_does_not_analyze_the_utility_statements_of_its_body() {
     execute(&mut s, "CREATE TABLE nosuch(c int)");
     assert_eq!(error(&mut s, "SELECT f(1)"), "0A000 cannot use column reference in DEFAULT expression");
 }
+
+#[test]
+fn a_utility_statement_fails_when_it_runs_not_during_inlining() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", Default::default()).expect("session");
+    s.simple_query("CREATE FUNCTION g(q int) RETURNS void LANGUAGE sql AS 'create view m as select $1'").expect("not analyzed");
+    let e = s.simple_query("SELECT g(1)").expect_err("the view has no parameter");
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P02", "there is no parameter $1"));
+    assert_eq!(e.context.as_deref(), Some("SQL function \"g\" statement 1"));
+}

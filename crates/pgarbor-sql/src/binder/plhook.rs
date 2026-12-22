@@ -105,7 +105,7 @@ pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVar
 /// Whether parse analysis transforms the expressions of `stmt` (PG `transformStmt`). Those of the other
 /// utility statements (a CHECK, a default, a view's query, ...) are transformed when the statement runs,
 /// where neither the variables nor the `$n` of the routine are known.
-pub(super) fn is_analyzed(stmt: &Parsed) -> bool {
+pub fn is_analyzed(stmt: &Parsed) -> bool {
     match stmt {
         Parsed::Ast(ast) => match &**ast {
             Statement::Query(_)
