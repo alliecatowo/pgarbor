@@ -24,3 +24,11 @@ fn lax_existence_and_wildcard_search_drop_the_errors_postgres_drops() {
         ]]
     );
 }
+
+#[test]
+fn xmltext_escapes_quotes() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let got = rows(&mut s, "select xmltext(E'a\"b''c<>&\\r')::text");
+    assert_eq!(got, vec![vec![Datum::Text("a&quot;b'c&lt;&gt;&amp;&#13;".into())]]);
+}
