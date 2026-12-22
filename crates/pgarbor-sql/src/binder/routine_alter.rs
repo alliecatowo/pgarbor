@@ -1,0 +1,231 @@
+//! ALTER FUNCTION / PROCEDURE / ROUTINE (functioncmds.c `AlterFunction`, alter.c) and the lookup of an
+//! existing routine by name and argument types that every command on routines shares (parse_func.c
+//! `LookupFuncWithArgs`).
+use pgarbor_catalog::ddl::function::FunctionChanges;
+use pgarbor_catalog::errors;
+use pgarbor_catalog::model::FuncKind;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::catalog_data::ProcKind;
+use pgarbor_types::TypeId;
+
+use super::context::Binder;
+use super::ddl_alter_other::ident_role;
+use super::routine::{require_leakproof_right, Attributes};
+use super::types::resolve_data_type;
+use crate::extra_stmt::{AlterRoutine, AlterRoutineAction, RoutineKind, RoutineOption, RoutineParam, RoutineParamMode};
+use crate::ir::{AlterAction, BoundStatement};
+use crate::names::QualName;
+
+/// The keyword of a command on `kind`, in lower case.
+pub(super) fn kind_word(kind: RoutineKind) -> &'static str {
+    match kind {
+        RoutineKind::Function => "function",
+        RoutineKind::Procedure => "procedure",
+        RoutineKind::Routine => "routine",
+    }
+}
+
+/// Why no single routine matched.
+enum Lookup {
+    Found(Oid),
+    NotFound,
+    Ambiguous,
+}
+
+/// Argument types of a routine as `proallargtypes` lists them (outputs included).
+fn all_arg_types(b: &Binder<'_>, oid: Oid) -> Vec<Oid> {
+    if let Some(f) = b.env.snapshot().function(oid) {
+        return f.args.iter().map(|a| a.type_oid).collect();
+    }
+    match pgarbor_types::catalog_data::builtin_proc(oid) {
+        Some(p) if !p.all_arg_types.is_empty() => p.all_arg_types.to_vec(),
+        Some(p) => p.arg_types.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// PG `LookupFuncNameInternal`: candidates of the wrong kind are skipped.
+fn lookup_name(
+    b: &Binder<'_>,
+    kind: RoutineKind,
+    name: &QualName,
+    args: Option<&[Oid]>,
+    with_outputs: bool,
+) -> Result<Lookup> {
+    let mut found = Lookup::NotFound;
+    for c in b.env.function_candidates(name.schema.as_deref(), &name.name)? {
+        let is_procedure = matches!(c.kind, ProcKind::Procedure);
+        let kind_ok = match kind {
+            RoutineKind::Function => !is_procedure,
+            RoutineKind::Procedure => is_procedure,
+            RoutineKind::Routine => true,
+        };
+        let args_ok = match args {
+            None => true,
+            Some(want) if with_outputs => all_arg_types(b, c.oid) == want,
+            Some(want) => c.arg_types == want,
+        };
+        if kind_ok && args_ok {
+            match found {
+                Lookup::NotFound => found = Lookup::Found(c.oid),
+                Lookup::Found(_) | Lookup::Ambiguous => return Ok(Lookup::Ambiguous),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A routine named by a command: its OID and the signature to show in messages.
+pub(super) struct NamedRoutine {
+    pub oid: Oid,
+    pub signature: String,
+}
+
+/// PG `LookupFuncWithArgs`. `args` is `None` when no argument list was written.
+///
+/// An argument list finds a routine of any kind by its input types, so that a routine of the wrong kind is
+/// reported as such. For PROCEDURE and ROUTINE a list without mode words may also name every argument,
+/// outputs included (the SQL standard's reading).
+pub(super) fn lookup_routine(
+    b: &mut Binder<'_>,
+    kind: RoutineKind,
+    name: &QualName,
+    args: Option<&[RoutineParam]>,
+) -> Result<NamedRoutine> {
+    let word = kind_word(kind);
+    let mut types: Vec<Oid> = Vec::new();
+    for a in args.unwrap_or(&[]).iter().filter(|a| a.mode != RoutineParamMode::Out) {
+        let ty = resolve_data_type(b, &a.data_type, None).map_err(|mut e| {
+            e.position = None;
+            e
+        })?;
+        types.push(ty.id.oid);
+    }
+    let mut found = match args {
+        None => lookup_name(b, kind, name, None, false)?,
+        Some(_) => lookup_name(b, RoutineKind::Routine, name, Some(&types), false)?,
+    };
+    let unmarked = args.is_some_and(|a| !a.is_empty() && a.iter().all(|a| a.mode == RoutineParamMode::Default));
+    if kind != RoutineKind::Function && unmarked && !matches!(found, Lookup::Ambiguous) {
+        found = match (found, lookup_name(b, kind, name, Some(&types), true)?) {
+            (Lookup::Found(a), Lookup::Found(p)) if a != p => Lookup::Ambiguous,
+            (first, Lookup::NotFound) => first,
+            (_, second) => second,
+        };
+    }
+    let shown: Vec<String> = types.iter().map(|t| b.type_name(TypeId::of(*t))).collect();
+    let signature = format!("{}({})", name.display(), shown.join(", "));
+    let oid = match found {
+        Lookup::Found(oid) => oid,
+        Lookup::Ambiguous => {
+            let e = PgError::new(
+                SqlState::AMBIGUOUS_FUNCTION,
+                format!("{word} name \"{}\" is not unique", name.display()),
+            );
+            return Err(if args.is_none() {
+                e.with_hint(format!("Specify the argument list to select the {word} unambiguously."))
+            } else {
+                e
+            });
+        }
+        // PG has no separate wording for ROUTINE here.
+        Lookup::NotFound => {
+            let word = if kind == RoutineKind::Procedure { "procedure" } else { "function" };
+            return Err(match args {
+                None => errors::no_function_named(word, &name.display()),
+                Some(_) => {
+                    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("{word} {signature} does not exist"))
+                }
+            });
+        }
+    };
+    let is_procedure = match b.env.snapshot().function(oid) {
+        Some(f) => f.kind == FuncKind::Procedure,
+        None => pgarbor_types::catalog_data::builtin_proc(oid).is_some_and(|p| matches!(p.kind, ProcKind::Procedure)),
+    };
+    match kind {
+        RoutineKind::Function if is_procedure => Err(errors::wrong_routine_kind(&signature, word)),
+        RoutineKind::Procedure if !is_procedure => Err(errors::wrong_routine_kind(&signature, word)),
+        _ => Ok(NamedRoutine { oid, signature }),
+    }
+}
+
+/// Bind `ALTER FUNCTION | PROCEDURE | ROUTINE`. The completion tag follows the written keyword.
+pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<BoundStatement> {
+    let name = b.qual(&ar.name)?;
+    let func = lookup_routine(b, ar.kind, &name, ar.args.as_deref())?.oid;
+    let action = match &ar.action {
+        AlterRoutineAction::Options(options) => attributes(b, func, &name, options)?,
+        AlterRoutineAction::RenameTo(new_name) => {
+            AlterAction::RenameFunction { func: user_routine(b, func)?, new_name: b.ident(new_name) }
+        }
+        AlterRoutineAction::OwnerTo(role) => {
+            let new_owner = ident_role(b, role)?;
+            AlterAction::FunctionOwner { func: user_routine(b, func)?, new_owner }
+        }
+        AlterRoutineAction::SetSchema(schema) => {
+            let schema = b.ident(schema);
+            let new_schema = b.env.namespace_oid(&schema)?;
+            AlterAction::SetFunctionSchema { func: user_routine(b, func)?, new_schema }
+        }
+        AlterRoutineAction::DependsOnExtension { extension, remove } => {
+            let name = b.ident(extension);
+            let extension = b.env.extension_oid(&name).ok_or_else(|| {
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist"))
+            })?;
+            AlterAction::FunctionExtension { func: user_routine(b, func)?, extension, remove: *remove }
+        }
+    };
+    let tag = match ar.kind {
+        RoutineKind::Function => return Ok(BoundStatement::Alter(Box::new(action))),
+        RoutineKind::Procedure => "ALTER PROCEDURE",
+        RoutineKind::Routine => "ALTER ROUTINE",
+    };
+    Ok(BoundStatement::Alter(Box::new(AlterAction::Routine { tag, inner: Box::new(action) })))
+}
+
+/// Built-in routines have no catalog row that could change.
+fn user_routine(b: &Binder<'_>, oid: Oid) -> Result<Oid> {
+    match b.env.snapshot().function(oid) {
+        Some(_) => Ok(oid),
+        None => Err(PgError::unimplemented("SQL-34", "ALTER of a built-in routine")),
+    }
+}
+
+/// `AlterFunction`: the attribute list.
+fn attributes(b: &mut Binder<'_>, func: Oid, name: &QualName, options: &[RoutineOption]) -> Result<AlterAction> {
+    let func = user_routine(b, func)?;
+    let (kind, retset) = match b.env.snapshot().function(func) {
+        Some(f) => (f.kind.clone(), f.retset),
+        None => return Err(errors::cache_lookup_failed("function", func)),
+    };
+    if kind == FuncKind::Aggregate {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("\"{}\" is an aggregate function", name.display()),
+        ));
+    }
+    let attrs = Attributes::collect(options, kind == FuncKind::Procedure)?;
+    if attrs.leakproof == Some(true) {
+        require_leakproof_right(b)?;
+    }
+    let (cost, rows) = attrs.estimates()?;
+    if rows.is_some() && !retset {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "ROWS is not applicable when function does not return a set",
+        ));
+    }
+    attrs.check_support(b)?;
+    let changes = FunctionChanges {
+        volatility: attrs.volatility,
+        strict: attrs.strict,
+        security_definer: attrs.security_definer,
+        leakproof: attrs.leakproof,
+        parallel: attrs.parallel_code(b)?,
+        cost,
+        rows,
+        ..FunctionChanges::default()
+    };
+    Ok(AlterAction::FunctionAttrs { func, changes, config: attrs.config()? })
+}

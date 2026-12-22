@@ -509,6 +509,11 @@ fn push_constructors(out: &mut Vec<DepEntry>, of: ObjectAddress, constructors: &
 fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::proc(f.oid);
     push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
+    for e in &f.extensions {
+        // Not `push`: the built-in `plpgsql` extension has a low OID but is not pinned.
+        let referenced = ObjectAddress::new(ObjClass::Extension, *e);
+        out.push(DepEntry { dependent: me, referenced, deptype: DepType::AutoExtension });
+    }
     for a in &f.args {
         push(out, me, type_addr(snapshot, a.type_oid), DepType::Normal);
         if let Some(d) = &a.default {

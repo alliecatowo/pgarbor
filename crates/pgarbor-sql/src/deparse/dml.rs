@@ -1,0 +1,553 @@
+//! INSERT / UPDATE / DELETE / MERGE printing (ruleutils.c `get_insert_query_def`, `get_update_query_def`,
+//! `get_delete_query_def`, `get_merge_query_def`), SQL-standard routine bodies (`print_function_sqlbody`)
+//! and the dependencies of both. A child module of [`super`](super): it shares its printer.
+//!
+//! ## Routine bodies
+//! [`deparse_routine_body`] prints the stored form of `RETURN expr` and `BEGIN ATOMIC ... END`. A reference
+//! to parameter `n` is written `$n` where PostgreSQL prints the bare parameter name and `$0n` where it
+//! prints `routine.name` (some enclosing query level has a range table). Both read back as parameter `n`,
+//! and `pgarbor_catalog::routine_body::display` puts the names in when the definition is shown, so the
+//! stored text does not change when the routine is renamed.
+use super::*;
+use pgarbor_catalog::model::StoredCast;
+use crate::ir::{
+    ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
+    BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
+    TargetTable,
+};
+
+/// The outermost level of a routine body: parameters only.
+struct RoutineNamer;
+
+impl ColumnNamer for RoutineNamer {
+    fn column(&self, _col: &ColumnRef) -> Option<String> {
+        None
+    }
+    fn input_ref(&self, _index: u32) -> Option<String> {
+        None
+    }
+    fn outer_ref(&self, _outer: &OuterRef) -> Option<String> {
+        None
+    }
+    fn param(&self, n: u32, qualified: bool) -> Option<String> {
+        Some(if qualified { format!("$0{n}") } else { format!("${n}") })
+    }
+}
+
+/// Stored text of a SQL-standard routine body (module docs). `atomic` is false for `RETURN expr`.
+/// `stmts` pairs every statement with whether it was written as `RETURN expr`.
+pub fn deparse_routine_body(
+    env: &pgarbor_catalog::CatalogEnv,
+    atomic: bool,
+    stmts: &[(BoundStatement, bool)],
+) -> Result<String> {
+    let opts = DeparseOptions::default();
+    if !atomic {
+        let [(stmt, _)] = stmts else {
+            return Err(PgError::internal("RETURN body without exactly one statement"));
+        };
+        let mut p = Printer::new(env, opts, false);
+        p.is_return = true;
+        p.statement(stmt, Some(&RoutineNamer), &[])?;
+        return Ok(p.buf);
+    }
+    let mut p = Printer::new(env, opts, true);
+    p.buf.push_str("BEGIN ATOMIC\n");
+    for (stmt, is_return) in stmts {
+        p.level = 1;
+        p.is_return = *is_return;
+        p.statement(stmt, Some(&RoutineNamer), &[])?;
+        p.buf.push_str(";\n");
+    }
+    p.buf.push_str("END");
+    Ok(p.buf)
+}
+
+/// Catalog dependencies (first-occurrence order) and casts used by a query or DML statement.
+pub fn statement_references(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
+    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), outer_table: None };
+    collect_statement(stmt, &mut Vec::new(), &mut d)?;
+    let mut casts = Vec::new();
+    for plan in &d.casts {
+        record_casts(env, plan, &mut casts);
+    }
+    Ok((d.out, casts))
+}
+
+fn not_a_query(stmt: &BoundStatement) -> PgError {
+    PgError::internal(format!("cannot print a {} statement as part of a definition", stmt.tag()))
+}
+
+impl<'e> Printer<'e> {
+    /// `get_query_def` for any query-like statement, starting at the current indent level.
+    pub(super) fn statement(
+        &mut self,
+        stmt: &BoundStatement,
+        outer: Option<&dyn ColumnNamer>,
+        enclosing: &[String],
+    ) -> Result<()> {
+        match stmt {
+            BoundStatement::Query(q) => self.query_def(q, outer, enclosing, true, None, false),
+            BoundStatement::Insert(i) => {
+                self.dml(&i.range_table, &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
+            }
+            BoundStatement::Update(u) => {
+                self.dml(&u.range_table, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
+            }
+            BoundStatement::Delete(d) => {
+                self.dml(&d.range_table, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
+            }
+            BoundStatement::Merge(m) => self
+                .dml(&m.range_table, &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+            other => Err(not_a_query(other)),
+        }
+    }
+
+    /// The common frame of a DML statement: its names, its WITH clause and the indent of its first line.
+    fn dml(
+        &mut self,
+        range_table: &[RangeEntry],
+        ctes: &[BoundCte],
+        outer: Option<&dyn ColumnNamer>,
+        enclosing: &[String],
+        merge_action_rt: u32,
+        body: impl FnOnce(&mut Self, &ScopeNamer<'_>, &[String]) -> Result<()>,
+    ) -> Result<()> {
+        let saved_level = self.level;
+        let scope = ScopeNamer {
+            outer,
+            names: make_names(range_table, enclosing),
+            cols: range_table.iter().map(entry_cols).collect(),
+            qualify: true,
+            transparent: false,
+            has_range_table: true,
+            merge_action_rt,
+        };
+        let mut child_enc: Vec<String> = enclosing.to_vec();
+        child_enc.extend(scope.names.iter().cloned());
+        self.cte_stack.push(ctes.iter().map(|c| c.name.clone()).collect());
+        let saved_enc = std::mem::replace(&mut self.cur_enc, child_enc.clone());
+        let result = self.with_items(ctes, Some(&scope), &child_enc).and_then(|()| {
+            if self.pretty {
+                self.level += PRETTYINDENT_STD;
+                self.buf.push(' ');
+            }
+            body(self, &scope, &child_enc)
+        });
+        self.cur_enc = saved_enc;
+        self.cte_stack.pop();
+        self.level = saved_level;
+        result
+    }
+
+    /// The target relation of a DML statement, with its alias when one is needed (PG `get_rte_alias`).
+    fn dml_target(&mut self, range_table: &[RangeEntry], rt: u32, scope: &ScopeNamer<'_>, as_word: bool) -> Result<()> {
+        let i = (rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("DML target is range table entry 0"))?;
+        let (Some(entry), Some(refname)) = (range_table.get(i), scope.names.get(i)) else {
+            return Err(PgError::internal("DML target is missing from the range table"));
+        };
+        let RangeKind::Relation { oid, name, only, .. } = &entry.kind else {
+            return Err(PgError::internal("DML target is not a relation"));
+        };
+        if *only {
+            self.buf.push_str("ONLY ");
+        }
+        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(name)? };
+        self.buf.push_str(&rel);
+        if refname != name {
+            if as_word {
+                self.buf.push_str(" AS");
+            }
+            self.push_alias(refname)?;
+        }
+        Ok(())
+    }
+
+    fn insert_def(&mut self, ins: &BoundInsert, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
+        self.buf.push_str("INSERT INTO ");
+        self.dml_target(&ins.range_table, 1, scope, true)?;
+        self.buf.push(' ');
+        if !ins.columns.is_empty() {
+            self.push_target_columns(&ins.target, &ins.columns)?;
+            self.buf.push(' ');
+        }
+        self.push_overriding(ins.overriding);
+        match &ins.source {
+            InsertSource::DefaultValues => self.buf.push_str("DEFAULT VALUES"),
+            InsertSource::Values(rows) => match rows.as_slice() {
+                [row] => {
+                    self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+                    self.expr_list(row, scope)?;
+                    self.buf.push(')');
+                }
+                _ => {
+                    let values = BoundValues { rows: rows.clone(), types: ins.columns.iter().map(|_| TypeId::UNKNOWN).collect() };
+                    self.values_rows(&values, scope)?;
+                }
+            },
+            InsertSource::Query(q) => self.query_def(uncoerced_source(q), Some(scope), enc, true, None, false)?,
+        }
+        if let Some(oc) = &ins.on_conflict {
+            self.on_conflict(oc, scope)?;
+        }
+        self.returning(&ins.range_table, &ins.returning, scope)
+    }
+
+    fn update_def(&mut self, u: &BoundUpdate, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
+        self.buf.push_str("UPDATE ");
+        self.dml_target(&u.range_table, u.target_rt, scope, false)?;
+        self.buf.push_str(" SET ");
+        self.assignments(&u.assignments, scope)?;
+        self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
+        self.where_clause(u.where_.as_ref(), scope)?;
+        self.returning(&u.range_table, &u.returning, scope)
+    }
+
+    fn delete_def(&mut self, d: &BoundDelete, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
+        self.buf.push_str("DELETE FROM ");
+        self.dml_target(&d.range_table, d.target_rt, scope, false)?;
+        self.dml_from(" USING ", &d.range_table, &d.using, scope, enc)?;
+        self.where_clause(d.where_.as_ref(), scope)?;
+        self.returning(&d.range_table, &d.returning, scope)
+    }
+
+    fn merge_def(&mut self, m: &BoundMerge, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
+        self.buf.push_str("MERGE INTO ");
+        self.dml_target(&m.range_table, m.target_rt, scope, false)?;
+        self.dml_from(" USING ", &m.range_table, std::slice::from_ref(&m.source), scope, enc)?;
+        self.keyword(" ON ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+        let on = self.expr(scope, &m.join_condition)?;
+        self.buf.push_str(&on);
+        let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
+        for when in &m.whens {
+            self.keyword(" WHEN ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+            self.buf.push_str(match when.match_kind {
+                MergeMatchKind::Matched => "MATCHED",
+                MergeMatchKind::NotMatchedBySource => "NOT MATCHED BY SOURCE",
+                MergeMatchKind::NotMatchedByTarget if by_source => "NOT MATCHED BY TARGET",
+                MergeMatchKind::NotMatchedByTarget => "NOT MATCHED",
+            });
+            if let Some(cond) = &when.condition {
+                self.keyword(" AND ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 3);
+                let t = self.expr(scope, cond)?;
+                self.buf.push_str(&t);
+            }
+            self.keyword(" THEN ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 3);
+            match &when.action {
+                MergeActionKind::Update { assignments } => {
+                    self.buf.push_str("UPDATE SET ");
+                    self.assignments(assignments, scope)?;
+                }
+                MergeActionKind::Delete => self.buf.push_str("DELETE"),
+                MergeActionKind::DoNothing => self.buf.push_str("DO NOTHING"),
+                MergeActionKind::Insert { columns, values, overriding } => {
+                    self.buf.push_str("INSERT");
+                    if !columns.is_empty() {
+                        self.buf.push(' ');
+                        self.push_target_columns(&m.target, columns)?;
+                    }
+                    if overriding.is_some() {
+                        self.buf.push(' ');
+                        self.push_overriding(*overriding);
+                        self.strip_trailing_spaces();
+                    }
+                    if values.is_empty() {
+                        self.buf.push_str(" DEFAULT VALUES");
+                    } else {
+                        self.keyword(" VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 4);
+                        self.expr_list(values, scope)?;
+                        self.buf.push(')');
+                    }
+                }
+            }
+        }
+        self.returning(&m.range_table, &m.returning, scope)
+    }
+
+    fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
+        let names = attnums.iter().map(|a| target_column(target, *a)).collect::<Result<Vec<String>>>()?;
+        self.push_col_list(&names)
+    }
+
+    fn push_overriding(&mut self, overriding: Option<Overriding>) {
+        match overriding {
+            Some(Overriding::System) => self.buf.push_str("OVERRIDING SYSTEM VALUE "),
+            Some(Overriding::User) => self.buf.push_str("OVERRIDING USER VALUE "),
+            None => {}
+        }
+    }
+
+    fn expr_list(&mut self, list: &[BoundExpr], scope: &ScopeNamer<'_>) -> Result<()> {
+        for (i, e) in list.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            let t = self.expr(scope, e)?;
+            self.buf.push_str(&t);
+        }
+        Ok(())
+    }
+
+    fn where_clause(&mut self, qual: Option<&BoundExpr>, scope: &ScopeNamer<'_>) -> Result<()> {
+        if let Some(w) = qual {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            let t = self.expr(scope, w)?;
+            self.buf.push_str(&t);
+        }
+        Ok(())
+    }
+
+    /// `get_from_clause` over a DML range table.
+    fn dml_from(
+        &mut self,
+        prefix: &str,
+        range_table: &[RangeEntry],
+        items: &[FromItem],
+        scope: &ScopeNamer<'_>,
+        enc: &[String],
+    ) -> Result<()> {
+        let sel = BoundSelect { range_table: range_table.to_vec(), from: items.to_vec(), ..BoundSelect::empty() };
+        self.from_clause(prefix, &sel, scope, enc)
+    }
+
+    fn returning(&mut self, range_table: &[RangeEntry], list: &[TargetEntry], scope: &ScopeNamer<'_>) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
+        self.target_list(&sel, scope, None, false)
+    }
+
+    /// `get_update_query_targetlist_def`: `(a, b) = (e1, e2)` prints as separate assignments, a multi-column
+    /// sub-select keeps its column list.
+    fn assignments(&mut self, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
+        let mut first = true;
+        for a in list {
+            let names = a.targets.iter().map(|t| Ok(quote_identifier(&t.name)?)).collect::<Result<Vec<String>>>()?;
+            let single = std::slice::from_ref(&a.value);
+            let values: &[BoundExpr] = match &a.value.kind {
+                ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
+                _ => single,
+            };
+            if names.len() > 1 && values.len() == 1 {
+                if !first {
+                    self.buf.push_str(", ");
+                }
+                first = false;
+                let t = self.expr(scope, &a.value)?;
+                self.buf.push_str(&format!("({}) = {t}", names.join(", ")));
+                continue;
+            }
+            for (name, value) in names.iter().zip(values) {
+                if !first {
+                    self.buf.push_str(", ");
+                }
+                first = false;
+                let t = self.expr(scope, value)?;
+                self.buf.push_str(&format!("{name} = {t}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn on_conflict(&mut self, oc: &BoundOnConflict, scope: &ScopeNamer<'_>) -> Result<()> {
+        self.buf.push_str(" ON CONFLICT");
+        match &oc.arbiter.spec {
+            ArbiterSpec::Any => {}
+            ArbiterSpec::Constraint(name) => {
+                let q = quote_identifier(name)?;
+                self.buf.push_str(&format!(" ON CONSTRAINT {q}"));
+            }
+            ArbiterSpec::Inferred { elements, predicate } => {
+                // The inference elements are always about the target, so PG prints them unqualified.
+                let bare = ScopeNamer {
+                    outer: scope.outer,
+                    names: scope.names.clone(),
+                    cols: scope.cols.clone(),
+                    qualify: false,
+                    transparent: false,
+                    has_range_table: true,
+                    merge_action_rt: 0,
+                };
+                self.buf.push('(');
+                self.expr_list(elements, &bare)?;
+                self.buf.push(')');
+                self.where_clause(predicate.as_ref(), &bare)?;
+            }
+        }
+        match &oc.action {
+            ConflictAction::DoNothing => self.buf.push_str(" DO NOTHING"),
+            ConflictAction::DoUpdate { assignments, where_ } => {
+                self.buf.push_str(" DO UPDATE SET ");
+                self.assignments(assignments, scope)?;
+                self.where_clause(where_.as_ref(), scope)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The query of `INSERT ... query` as written: without the projection that the binder puts around it to
+/// convert its columns (`binder::insert::coercing_projection`).
+fn uncoerced_source(q: &BoundQuery) -> &BoundQuery {
+    if let QueryBody::Select(sel) = &q.body {
+        if let [RangeEntry { kind: RangeKind::Subquery { query }, alias, .. }] = sel.range_table.as_slice() {
+            if alias == crate::ir::COERCED_SOURCE_ALIAS {
+                return query;
+            }
+        }
+    }
+    q
+}
+
+fn target_column(target: &TargetTable, attnum: i16) -> Result<String> {
+    target
+        .columns
+        .iter()
+        .find(|c| c.attnum == attnum)
+        .map(|c| c.name.clone())
+        .ok_or_else(|| PgError::internal("target column is missing"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dependencies
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn collect_statement<'q>(
+    stmt: &'q BoundStatement,
+    stack: &mut Vec<&'q [RangeEntry]>,
+    d: &mut DepCollector,
+) -> Result<()> {
+    let (range_table, ctes): (&'q [RangeEntry], &'q [BoundCte]) = match stmt {
+        BoundStatement::Query(q) => return collect_query(q, stack, d),
+        BoundStatement::Insert(i) => (&i.range_table, &i.ctes),
+        BoundStatement::Update(u) => (&u.range_table, &u.ctes),
+        BoundStatement::Delete(x) => (&x.range_table, &x.ctes),
+        BoundStatement::Merge(m) => (&m.range_table, &m.ctes),
+        other => return Err(not_a_query(other)),
+    };
+    stack.push(range_table);
+    let result = collect_dml(stmt, range_table, ctes, stack, d);
+    stack.pop();
+    result
+}
+
+fn collect_dml<'q>(
+    stmt: &'q BoundStatement,
+    range_table: &'q [RangeEntry],
+    ctes: &'q [BoundCte],
+    stack: &mut Vec<&'q [RangeEntry]>,
+    d: &mut DepCollector,
+) -> Result<()> {
+    for entry in range_table {
+        collect_range_entry(entry, stack, d)?;
+    }
+    for cte in ctes {
+        collect_cte(cte, stack, d)?;
+    }
+    let returning = match stmt {
+        BoundStatement::Insert(i) => {
+            add_target_columns(&i.target, i.columns.iter().copied(), d);
+            match &i.source {
+                InsertSource::Values(rows) => {
+                    for e in rows.iter().flatten() {
+                        collect_expr(e, stack, d)?;
+                    }
+                }
+                InsertSource::Query(q) => collect_query(uncoerced_source(q), stack, d)?,
+                InsertSource::DefaultValues => {}
+            }
+            if let Some(oc) = &i.on_conflict {
+                match &oc.arbiter.spec {
+                    ArbiterSpec::Any | ArbiterSpec::Constraint(_) => {}
+                    ArbiterSpec::Inferred { elements, predicate } => {
+                        for e in elements.iter().chain(predicate) {
+                            collect_expr(e, stack, d)?;
+                        }
+                    }
+                }
+                if let (ArbiterSpec::Constraint(_), [index]) = (&oc.arbiter.spec, oc.arbiter.indexes.as_slice()) {
+                    d.add(ObjAddr::new(ObjClass::Relation, *index));
+                }
+                if let ConflictAction::DoUpdate { assignments, where_ } = &oc.action {
+                    collect_assignments(&i.target, assignments, stack, d)?;
+                    if let Some(w) = where_ {
+                        collect_expr(w, stack, d)?;
+                    }
+                }
+            }
+            &i.returning
+        }
+        BoundStatement::Update(u) => {
+            collect_assignments(&u.target, &u.assignments, stack, d)?;
+            for item in &u.from {
+                collect_from(item, stack, d)?;
+            }
+            if let Some(w) = &u.where_ {
+                collect_expr(w, stack, d)?;
+            }
+            &u.returning
+        }
+        BoundStatement::Delete(x) => {
+            for item in &x.using {
+                collect_from(item, stack, d)?;
+            }
+            if let Some(w) = &x.where_ {
+                collect_expr(w, stack, d)?;
+            }
+            &x.returning
+        }
+        BoundStatement::Merge(m) => {
+            collect_from(&m.source, stack, d)?;
+            collect_expr(&m.join_condition, stack, d)?;
+            for when in &m.whens {
+                if let Some(c) = &when.condition {
+                    collect_expr(c, stack, d)?;
+                }
+                match &when.action {
+                    MergeActionKind::Update { assignments } => collect_assignments(&m.target, assignments, stack, d)?,
+                    MergeActionKind::Insert { columns, values, .. } => {
+                        add_target_columns(&m.target, columns.iter().copied(), d);
+                        for v in values {
+                            collect_expr(v, stack, d)?;
+                        }
+                    }
+                    MergeActionKind::Delete | MergeActionKind::DoNothing => {}
+                }
+            }
+            &m.returning
+        }
+        other => return Err(not_a_query(other)),
+    };
+    for t in returning {
+        collect_expr(&t.expr, stack, d)?;
+    }
+    Ok(())
+}
+
+fn collect_assignments<'q>(
+    target: &TargetTable,
+    list: &'q [Assignment],
+    stack: &mut Vec<&'q [RangeEntry]>,
+    d: &mut DepCollector,
+) -> Result<()> {
+    for a in list {
+        add_target_columns(target, a.targets.iter().map(|t| t.attnum), d);
+        collect_expr(&a.value, stack, d)?;
+    }
+    Ok(())
+}
+
+/// Columns written by a DML statement (PG: `find_expr_references_walker` over the target list of a
+/// non-SELECT query).
+fn add_target_columns(target: &TargetTable, attnums: impl Iterator<Item = i16>, d: &mut DepCollector) {
+    if target.oid >= FIRST_NORMAL_OBJECT_ID {
+        for attnum in attnums {
+            d.add(ObjAddr { class: ObjClass::Relation, oid: target.oid, sub_id: i32::from(attnum) });
+        }
+    }
+}
