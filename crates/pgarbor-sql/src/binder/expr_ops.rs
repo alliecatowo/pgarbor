@@ -81,7 +81,7 @@ use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr::{bind_arg, binary_op_pos, collate_keyword_pos};
+use super::expr::{bind_arg, binary_op_pos, collate_keyword_pos, is_null_literal};
 use super::expr_misc;
 use super::expr_func;
 use super::expr_sublink;
@@ -1089,6 +1089,13 @@ pub fn bind_distinct_from(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
+    // PG `make_nulltest_from_distinct`: against a plain NULL this is a null test, which needs no `=` operator.
+    if is_null_literal(left) || is_null_literal(right) {
+        let other = if is_null_literal(right) { left } else { right };
+        let arg = bind_operand(b, other, ec)?.expr;
+        let test = NullTest { arg, is_null: negated, row_semantics: false };
+        return Ok(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
+    }
     let l = bind_cmp_operand(b, left, ec)?;
     let r = bind_cmp_operand(b, right, ec)?;
     // PG locates the A_Expr at the `IS` token.

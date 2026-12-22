@@ -547,7 +547,17 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::NullTest(n) => {
             own_paren(ctx, '(', out);
             operand(ctx, &n.arg, Parent::Other, true, out)?;
-            out.push_str(if n.is_null { " IS NULL" } else { " IS NOT NULL" });
+            let whole = !n.row_semantics && {
+                let ty = n.arg.ty.oid;
+                ty == oids::RECORD || registry::type_info(ctx.env, ty).is_ok_and(|t| t.is_composite())
+            };
+            out.push_str(match (n.is_null, whole) {
+                (true, false) => " IS NULL",
+                (false, false) => " IS NOT NULL",
+                // Of a row as a whole, whatever its fields are.
+                (true, true) => " IS NOT DISTINCT FROM NULL",
+                (false, true) => " IS DISTINCT FROM NULL",
+            });
             own_paren(ctx, ')', out);
             Ok(())
         }

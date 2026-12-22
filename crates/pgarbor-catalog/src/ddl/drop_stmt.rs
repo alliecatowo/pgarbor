@@ -62,6 +62,7 @@ use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
+use crate::ownership::Written;
 use crate::snapshot::{ClassRef, UserTypeRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
@@ -358,7 +359,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = env.snapshot();
         let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
-        self.require_drop_owner(&addr, None)?;
+        self.require_drop(&addr, Written::as_named(&t.name))?;
         let (namespace, _, _) =
             snap.class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
         if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
@@ -412,16 +413,8 @@ impl<'a> CatalogTxn<'a> {
             }
             _ => ObjectAddress::type_(oid),
         };
-        let shown = display_name(env as &dyn TypeEnv, oid);
-        if addr.is_pinned() {
-            // Built-in types: the pinned check in `plan_drop` reports them (2BP01); they have no
-            // owner row in the snapshot to check against, and belong to a superuser.
-            return match self.is_superuser(self.current_user())? {
-                true => Ok(Some(addr)),
-                false => Err(errors::must_be_owner("type", &shown)),
-            };
-        }
-        self.require_drop_owner(&addr, Some(("type", &shown)))?;
+        let shown = pgarbor_types::names::display_name(env as &dyn pgarbor_types::context::TypeEnv, oid);
+        self.require_drop(&addr, Written { word: Some("type"), name: &shown })?;
         Ok(Some(addr))
     }
 
@@ -533,13 +526,7 @@ impl<'a> CatalogTxn<'a> {
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
         let addr = ObjectAddress::proc(cand.oid);
-        let owned = match kind {
-            DropKind::Aggregate => "aggregate",
-            DropKind::Procedure => "procedure",
-            DropKind::Routine => "routine",
-            _ => "function",
-        };
-        self.require_drop_owner(&addr, Some((owned, &qualified)))?;
+        self.require_drop(&addr, Written { word: Some(routine_word(kind)), name: &qualified })?;
         if cand.oid < FIRST_NORMAL_OID {
             // Built-in routines are pinned: PG's dependency check names the routine (format_procedure) and
             // refuses with 2BP01 before any other drop work.

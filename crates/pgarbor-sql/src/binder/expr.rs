@@ -612,7 +612,7 @@ fn skip_blank(text: &str, mut i: usize) -> usize {
 }
 
 /// A bare `NULL` literal, looking through parentheses.
-fn is_null_literal(e: &Expr) -> bool {
+pub(super) fn is_null_literal(e: &Expr) -> bool {
     let mut inner = e;
     while let Expr::Nested(x) = inner {
         inner = x;

@@ -27,16 +27,15 @@
 //! validates it like PG and yields `BoundStatement::AlterDefaultPrivileges`.
 //!
 //! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
-//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
+//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN | INHERIT | SET OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
 use std::collections::BTreeMap;
 
 use pgarbor_catalog::acl::AclObject;
-use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
-use pgarbor_catalog::model::acl_mode;
-use pgarbor_catalog::model::TypeDef;
+use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
+use pgarbor_catalog::model::{acl_mode, FuncKind, Function, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -85,6 +84,7 @@ enum ObjType {
     LargeObject,
     ForeignDataWrapper,
     ForeignServer,
+    Tablespace,
 }
 
 impl ObjType {
@@ -99,6 +99,7 @@ impl ObjType {
             ObjType::Language => acl_mode::ALL_LANGUAGE,
             ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
+            ObjType::Tablespace => AclObject::Tablespace.all_privileges(),
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
     }
@@ -115,6 +116,7 @@ impl ObjType {
             ObjType::Language => "language",
             ObjType::ForeignDataWrapper => "foreign-data wrapper",
             ObjType::ForeignServer => "foreign server",
+            ObjType::Tablespace => "tablespace",
             ObjType::Type => "type",
             ObjType::Domain => "domain",
             ObjType::LargeObject => "large object",
@@ -429,8 +431,8 @@ pub fn bind_grant_role_extra(
     Ok(BoundStatement::GrantRole(specs))
 }
 
-/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. Only the
-/// `ADMIN OPTION FOR` form is executed; `INHERIT` / `SET OPTION FOR` are 0A000.
+/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. The
+/// `INHERIT` / `SET OPTION FOR` forms clear that option the same way.
 pub fn bind_revoke_role_extra(
     b: &mut Binder,
     option_for: Option<&Ident>,
@@ -439,16 +441,15 @@ pub fn bind_revoke_role_extra(
     grantor: Option<&Ident>,
     cascade: bool,
 ) -> Result<BoundStatement> {
-    let mut admin_option_only = false;
-    if let Some(name) = option_for {
-        match name.value.to_ascii_lowercase().as_str() {
-            "admin" => admin_option_only = true,
-            "inherit" | "set" => {
-                return Err(diag::unsupported_construct("REVOKE INHERIT/SET OPTION FOR role membership", b.pos_span(name.span)))
-            }
+    let option = match option_for {
+        None => None,
+        Some(name) => Some(match name.value.to_ascii_lowercase().as_str() {
+            "admin" => MembershipOption::Admin,
+            "inherit" => MembershipOption::Inherit,
+            "set" => MembershipOption::Set,
             _ => return Err(unrecognized_role_option(b, name)),
-        }
-    }
+        }),
+    };
     let grantor = match grantor {
         Some(id) => role_from_ident(b, id)?,
         None => 0,
@@ -464,7 +465,7 @@ pub fn bind_revoke_role_extra(
             specs.push(MembershipSpec { role, member, grantor, admin_option: None, inherit_option: None, set_option: None });
         }
     }
-    Ok(BoundStatement::RevokeRole { specs, admin_option_only, cascade })
+    Ok(BoundStatement::RevokeRole { specs, option, cascade })
 }
 
 /// A role that GRANT gives or REVOKE takes away. It is always a name: the keywords for the running role are not
@@ -625,6 +626,7 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         ObjType::LargeObject => "LARGE OBJECT",
         ObjType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
         ObjType::ForeignServer => "FOREIGN SERVER",
+        ObjType::Tablespace => "TABLESPACE",
     };
     Ok(BoundStatement::Grant { specs, revoke: input.revoke, objects })
 }
@@ -794,6 +796,17 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
             }
             if wrapper { ObjType::ForeignDataWrapper } else { ObjType::ForeignServer }
         }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("tablespace") => {
+            for name in names {
+                let name = single_name(b, name)?;
+                let space = pgarbor_catalog::builtin::TABLESPACES.iter().find(|t| t.name == name).ok_or_else(|| {
+                    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))
+                })?;
+                let target = GrantTarget::Object(ObjectAddress::new(ObjClass::Tablespace, space.oid));
+                out.push(Resolved { target, name, is_sequence: false, relation: None });
+            }
+            ObjType::Tablespace
+        }
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
             for name in names {
                 let text = single_name(b, name)?;
@@ -886,8 +899,8 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         }
         GrantObjects::AllFunctionsInSchema { schemas } => {
             for schema in schemas {
-                if routine_keyword.as_deref() == Some("all routines") {
-                    all_routines_in_schema(b, env, schema, &mut out)?;
+                if let Some(keyword @ ("all routines" | "all procedures")) = routine_keyword.as_deref() {
+                    all_routines_in_schema(b, env, schema, keyword == "all procedures", &mut out)?;
                     continue;
                 }
                 let (name, oid) = schema_target(b, env, schema)?;
@@ -898,7 +911,7 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                     relation: None,
                 });
             }
-            ObjType::Function
+            if routine_keyword.as_deref() == Some("all procedures") { ObjType::Procedure } else { ObjType::Function }
         }
         other => return Err(diag::syntax_error_near(&objects_token(other), None)),
     };
@@ -1053,12 +1066,19 @@ fn routine_signature(b: &Binder, qn: &QualName, arg_oids: &[Oid]) -> String {
     format!("{}({})", qn.display(), names.join(", "))
 }
 
-/// `ALL ROUTINES IN SCHEMA s` (PG `objectsInSchemaToOids`, OBJECT_ROUTINE): one object target per
-/// function, aggregate and procedure of the schema, in OID order. Listed here because the catalog's
-/// schema-wide targets exclude procedures.
-fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName, out: &mut Vec<Resolved>) -> Result<()> {
+/// `ALL ROUTINES | PROCEDURES IN SCHEMA s` (PG `objectsInSchemaToOids`): one object target per function,
+/// aggregate and procedure of the schema, or only per procedure, in OID order. Listed here because the
+/// catalog's schema-wide targets exclude procedures.
+fn all_routines_in_schema(
+    b: &mut Binder,
+    env: &CatalogEnv,
+    schema: &ObjectName,
+    procedures: bool,
+    out: &mut Vec<Resolved>,
+) -> Result<()> {
     let (_, oid) = schema_target(b, env, schema)?;
-    for p in env.snapshot().builtin_routines(oid) {
+    let builtin = env.snapshot().builtin_routines(oid).into_iter();
+    for p in builtin.filter(|p| !procedures || matches!(p.kind, ProcKind::Procedure)) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(p.oid)),
             name: p.name.to_string(),
@@ -1067,7 +1087,8 @@ fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName,
         });
     }
     let data = env.snapshot().data();
-    for f in data.functions.values().filter(|f| f.namespace == oid) {
+    let routine = |f: &&Function| f.namespace == oid && (!procedures || f.kind == FuncKind::Procedure);
+    for f in data.functions.values().filter(routine) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(f.oid)),
             name: f.name.clone(),

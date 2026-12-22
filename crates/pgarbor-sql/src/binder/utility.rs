@@ -51,7 +51,7 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_catalog::{CatalogEnv, Relation, RelKind};
+use pgarbor_catalog::{ownership, CatalogEnv, ObjClass, ObjectAddress, Relation, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::TypeId;
@@ -59,6 +59,7 @@ use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectN
 
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
+use super::rights::require_maintain;
 use super::ddl_alter::check_tablespace_name;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;

@@ -384,6 +384,16 @@ pub struct BuiltinSchemaAcl {
     pub acl: Acl,
 }
 
+/// `lanacl` or `spcacl` of a built-in language or tablespace that GRANT or REVOKE changed. The rest of its
+/// row stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinObjectAcl {
+    /// `Language` or `Tablespace`.
+    pub class: super::ObjClass,
+    pub oid: Oid,
+    pub acl: Acl,
+}
+
 /// The current name, schema and owner of a built-in operator class or family that ALTER changed,
 /// stored under the built-in's OID. Everything else about it stays the compiled-in row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +445,8 @@ pub enum ExtObject {
     // Appended last (persisted encoding).
     BuiltinRelationAcl(BuiltinRelationAcl),
     BuiltinSchemaAcl(BuiltinSchemaAcl),
+    // Appended after BuiltinSchemaAcl (persisted encoding).
+    BuiltinObjectAcl(BuiltinObjectAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -480,6 +492,7 @@ impl ExtObject {
             ExtObject::BuiltinNamed(b) => b.oid,
             ExtObject::BuiltinRelationAcl(a) => a.oid,
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
+            ExtObject::BuiltinObjectAcl(a) => a.oid,
         }
     }
     /// The object that the value describes; `None` for entries that are not objects of their own.
@@ -492,6 +505,7 @@ impl ExtObject {
             // Keyed by the OID of the built-in routine whose ACL it replaces.
             ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
             ExtObject::BuiltinSchemaAcl(_) => ObjClass::Namespace,
+            ExtObject::BuiltinObjectAcl(a) => a.class,
             ExtObject::TypeAcl(_) => ObjClass::Type,
             ExtObject::OpFamily(_) => ObjClass::OpFamily,
             ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,

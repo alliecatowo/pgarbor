@@ -13,6 +13,7 @@ use crate::errors;
 use crate::model::stats::{STATS_EXT_DEPENDENCIES, STATS_EXT_EXPRESSIONS, STATS_EXT_MCV, STATS_EXT_NDISTINCT};
 use crate::model::*;
 use crate::naming;
+use crate::ownership::Written;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
@@ -320,7 +321,7 @@ impl CatalogTxn<'_> {
             self.notice(PgError::notice(format!("statistics object \"{}\" does not exist, skipping", name.display())));
             return Ok(());
         };
-        self.require_owner(&address(oid))?;
+        self.require_owner_of(&address(oid), Written::as_named(&name.display()))?;
         let Some(ExtObject::Statistic(mut s)) = self.ext_object(oid) else {
             return Err(errors::cache_lookup_failed("statistics object", oid));
         };
@@ -342,7 +343,7 @@ impl CatalogTxn<'_> {
             };
             match found {
                 Some(oid) => {
-                    self.require_drop_owner(&address(oid), Some(("statistics object", &name.display())))?;
+                    self.require_drop(&address(oid), Written::as_named(&name.display()))?;
                     targets.push(address(oid));
                 }
                 None if if_exists => {

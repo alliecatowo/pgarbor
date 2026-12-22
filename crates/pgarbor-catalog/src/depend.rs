@@ -245,6 +245,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 }
                 continue;
             }
+            ExtObject::BuiltinObjectAcl(a) => {
+                note(ObjectAddress::new(a.class, a.oid), None, Some(&a.acl));
+                continue;
+            }
             ExtObject::BuiltinSchemaAcl(a) => {
                 note(ObjectAddress::namespace(a.oid), None, Some(&a.acl));
                 continue;
@@ -754,7 +758,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, proc(t.func), DepType::Normal);
         }
         // A built-in routine depends on nothing that can be dropped.
-        ExtObject::BuiltinSchemaAcl(_) => {}
+        ExtObject::BuiltinSchemaAcl(_) | ExtObject::BuiltinObjectAcl(_) => {}
         ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) | ExtObject::BuiltinNamed(_) => {}
         // Removed with the relation (`CatalogTxn::remove`).
         ExtObject::TypeAcl(_) | ExtObject::BuiltinRelationAcl(_) => {}

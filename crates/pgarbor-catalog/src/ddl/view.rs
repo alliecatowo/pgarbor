@@ -54,6 +54,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming;
+use crate::ownership;
 use crate::snapshot::ClassRef;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -453,7 +454,7 @@ impl<'a> CatalogTxn<'a> {
         let rel = snap.relation(matview).ok_or_else(|| errors::cache_lookup_failed("relation", matview))?;
         matview_kind_check(rel)?;
         let index_oids: Vec<Oid> = snap.indexes_of(matview).iter().map(|ix| ix.oid).collect();
-        self.env()?.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
+        ownership::require_maintain(&self.env()?, matview)?;
 
         self.update_relation(matview, move |r| set_populated(r, with_data))?;
         if with_data {

@@ -229,7 +229,7 @@ fn roles_closure(edges: &[RoleMembership], start: Oid, kind: Recurse, admin_of: 
     (list, admin_role)
 }
 
-pub(super) fn is_admin_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool {
+pub(crate) fn is_admin_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool {
     if is_super(d, member) {
         return true;
     }
@@ -335,6 +335,8 @@ enum RevokeAction {
     Noop,
     DeleteGrant,
     RemoveAdmin,
+    RemoveInherit,
+    RemoveSet,
 }
 
 fn dependent_privileges_exist() -> PgError {
@@ -384,18 +386,24 @@ fn plan_recursive_revoke(
     Ok(())
 }
 
-/// PG `plan_single_revoke`: false if no matching grant.
+/// PG `plan_single_revoke`: false if no matching grant. `option` None revokes the whole membership.
 fn plan_single_revoke(
     mem: &[RoleMembership],
     actions: &mut [RevokeAction],
     member: Oid,
     grantor: Oid,
-    admin_only: bool,
+    option: Option<MembershipOption>,
     cascade: bool,
 ) -> Result<bool> {
     for i in 0..mem.len() {
         if mem[i].member == member && mem[i].grantor == grantor {
-            plan_recursive_revoke(mem, actions, i, admin_only, cascade)?;
+            match option {
+                // Grants made by the member do not depend on these two options: no recursion.
+                Some(MembershipOption::Inherit) => actions[i] = RevokeAction::RemoveInherit,
+                Some(MembershipOption::Set) => actions[i] = RevokeAction::RemoveSet,
+                Some(MembershipOption::Admin) => plan_recursive_revoke(mem, actions, i, true, cascade)?,
+                None => plan_recursive_revoke(mem, actions, i, false, cascade)?,
+            }
             return Ok(true);
         }
     }
@@ -1029,7 +1037,8 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let env = self.env()?;
         let deps = crate::depend::role_dependencies(&snap, role)?;
-        let mut lines: Vec<String> = Vec::with_capacity(deps.len());
+        // Each line with the OID of its object: PG lists them in that order (`shared_dependency_comparator`).
+        let mut lines: Vec<(Oid, String)> = Vec::with_capacity(deps.len());
         let large_objects = self.large_objects_owned_by(&[role])?;
         let granting = self.large_objects_granting(&[role])?;
         for dep in &deps {
@@ -1037,35 +1046,34 @@ impl<'a> CatalogTxn<'a> {
                 Some(d) => d,
                 None => continue,
             };
-            lines.push(match dep.kind {
+            lines.push((dep.object.oid, match dep.kind {
                 crate::depend::SharedDepKind::Owner => format!("owner of {desc}"),
                 crate::depend::SharedDepKind::Acl => format!("privileges for {desc}"),
-            });
+            }));
         }
         // `SHARED_DEPENDENCY_POLICY`: roles named in a policy's TO list.
         for r in snap.user_relations() {
             for p in &r.policies {
                 if p.roles.contains(&role) {
-                    lines.push(format!("target of policy {} on table {}", p.name, r.name));
+                    lines.push((p.oid, format!("target of policy {} on table {}", p.name, r.name)));
                 }
             }
         }
         lines.extend(self.default_acl_role_dependencies(&snap, role));
         for oid in large_objects {
-            lines.push(format!("owner of large object {oid}"));
+            lines.push((oid, format!("owner of large object {oid}")));
         }
         for oid in granting {
-            lines.push(format!("privileges for large object {oid}"));
+            lines.push((oid, format!("privileges for large object {oid}")));
         }
         for m in self.data.memberships.values() {
             if m.grantor == role && m.role != role && m.member != role {
-                lines.push(format!(
-                    "privileges for membership of role {} in role {}",
-                    name_of(&self.data, m.member),
-                    name_of(&self.data, m.role)
-                ));
+                let (member, granted) = (name_of(&self.data, m.member), name_of(&self.data, m.role));
+                lines.push((m.oid, format!("privileges for membership of role {member} in role {granted}")));
             }
         }
+        lines.sort_by_key(|(oid, _)| *oid);
+        let lines: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
         if !lines.is_empty() {
             return Err(errors::role_cannot_be_dropped(&target.name, &lines));
         }
@@ -1117,13 +1125,13 @@ impl<'a> CatalogTxn<'a> {
         add_role_mems(self, cur, spec.role, &[spec.member], grantor, opts)
     }
 
-    /// REVOKE role FROM member [GRANTED BY grantor] (`admin_only` = REVOKE ADMIN OPTION FOR ...,
-    /// which only clears the option). Missing membership -> WARNING 01000 `role "m" has not been
+    /// REVOKE role FROM member [GRANTED BY grantor] (`option` = REVOKE ADMIN | INHERIT | SET OPTION
+    /// FOR ..., which only clears that option). Missing membership -> WARNING 01000 `role "m" has not been
     /// granted membership in role "r" by role "g"` (not an error). CASCADE/RESTRICT dependent
     /// grants (grants made by `member` through its admin option) follow PG `DelRoleMems`
     /// (RESTRICT -> 2BP01 `dependent privileges exist` HINT `Use CASCADE to revoke them too.`).
     // CONTRACT
-    pub fn revoke_role(&mut self, spec: &MembershipSpec, admin_option_only: bool, cascade: bool) -> Result<()> {
+    pub fn revoke_role(&mut self, spec: &MembershipSpec, option: Option<MembershipOption>, cascade: bool) -> Result<()> {
         let cur = self.current_user();
         if attrs(&self.data, spec.role).is_none() {
             return Err(errors::cache_lookup_failed("role", spec.role));
@@ -1134,7 +1142,7 @@ impl<'a> CatalogTxn<'a> {
 
         let mem: Vec<RoleMembership> = memberships(&self.data).into_iter().filter(|e| e.role == spec.role).collect();
         let mut actions = vec![RevokeAction::Noop; mem.len()];
-        let found = plan_single_revoke(&mem, &mut actions, spec.member, grantor, admin_option_only, cascade)?;
+        let found = plan_single_revoke(&mem, &mut actions, spec.member, grantor, option, cascade)?;
         if !found {
             let w = warning_msg(format!(
                 "role \"{}\" has not been granted membership in role \"{}\" by role \"{}\"",
@@ -1156,9 +1164,13 @@ impl<'a> CatalogTxn<'a> {
             match a {
                 RevokeAction::Noop => {}
                 RevokeAction::DeleteGrant => self.remove(ObjKind::RoleMembership, mem[i].oid)?,
-                RevokeAction::RemoveAdmin => {
+                RevokeAction::RemoveAdmin | RevokeAction::RemoveInherit | RevokeAction::RemoveSet => {
                     let mut m = mem[i].clone();
-                    m.admin_option = false;
+                    match a {
+                        RevokeAction::RemoveInherit => m.inherit_option = false,
+                        RevokeAction::RemoveSet => m.set_option = false,
+                        _ => m.admin_option = false,
+                    }
                     self.put(CatalogObject::RoleMembership(m))?;
                 }
             }
@@ -1274,14 +1286,39 @@ mod tests {
             res.outcome.notices[0].message,
             "role \"b\" has already been granted membership in role \"a\" by role \"postgres\""
         );
-        let (res, env) = testing::run(&mut kv, &env, |t| t.revoke_role(&g, false, false))?;
+        let (res, env) = testing::run(&mut kv, &env, |t| t.revoke_role(&g, None, false))?;
         assert!(res.outcome.notices.is_empty());
-        let (res, _env) = testing::run(&mut kv, &env, |t| t.revoke_role(&g, false, false))?;
+        let (res, _env) = testing::run(&mut kv, &env, |t| t.revoke_role(&g, None, false))?;
         assert_eq!(res.outcome.notices.len(), 1);
         assert_eq!(
             res.outcome.notices[0].message,
             "role \"b\" has not been granted membership in role \"a\" by role \"postgres\""
         );
+        Ok(())
+    }
+
+    /// Oracle: after `grant a to b with admin option`, each `revoke .. option for a from b` clears one
+    /// of the three flags of the pg_auth_members row and the row stays.
+    #[test]
+    fn revoke_option_clears_only_that_option() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (a, env) = mk(&mut kv, &env, &CreateRoleSpec::new("a"))?;
+        let (b, mut env) = mk(&mut kv, &env, &CreateRoleSpec::new("b"))?;
+        let mut g = grant_spec(a, b);
+        g.admin_option = Some(true);
+        env = testing::run(&mut kv, &env, |t| t.grant_role(&g))?.1;
+        for (option, flags) in [
+            (MembershipOption::Inherit, (true, false, true)),
+            (MembershipOption::Set, (true, false, false)),
+            (MembershipOption::Admin, (false, false, false)),
+        ] {
+            let (res, next) = testing::run(&mut kv, &env, |t| t.revoke_role(&g, Some(option), false))?;
+            assert!(res.outcome.notices.is_empty());
+            let rows: Vec<_> = res.snapshot.data().memberships.values().cloned().collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].admin_option, rows[0].inherit_option, rows[0].set_option), flags, "{option:?}");
+            env = next;
+        }
         Ok(())
     }
 

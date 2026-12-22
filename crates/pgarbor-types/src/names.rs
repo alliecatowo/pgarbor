@@ -491,6 +491,12 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
     }
     if parts.len() > 2 {
         let full: Vec<&str> = parts.iter().map(|x| x.0.as_str()).collect();
+        if parts.len() > 3 {
+            return Err(PgError::new(
+                SqlState::SYNTAX_ERROR,
+                format!("improper qualified name (too many dotted names): {}", full.join(".")),
+            ));
+        }
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("cross-database references are not implemented: {}", full.join(".")),
@@ -605,7 +611,7 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
 pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
     // PG reports a syntax error in the type string with the string as context.
     let tn = parse_type_name(s).map_err(|e| {
-        if e.sqlstate == SqlState::SYNTAX_ERROR {
+        if e.sqlstate == SqlState::SYNTAX_ERROR && !e.message.starts_with("improper qualified name") {
             e.with_context_line(format!("invalid type name \"{s}\""))
         } else {
             e

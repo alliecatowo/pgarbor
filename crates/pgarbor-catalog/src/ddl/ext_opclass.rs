@@ -10,6 +10,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::ext::{access_method_does_not_exist, opclass_does_not_exist, opfamily_does_not_exist};
 use crate::model::*;
+use crate::ownership::Written;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::display_name;
@@ -819,9 +820,7 @@ impl<'a> CatalogTxn<'a> {
             match found {
                 Some(oid) => {
                     let addr = ObjectAddress::new(if is_family { ObjClass::OpFamily } else { ObjClass::OpClass }, oid);
-                    if !addr.is_pinned() {
-                        self.require_drop_owner(&addr, Some((word, &format!("{method}.{}", n.display()))))?;
-                    }
+                    self.require_drop(&addr, Written::as_named(&format!("{method}.{}", n.display())))?;
                     targets.push(addr);
                 }
                 None => {

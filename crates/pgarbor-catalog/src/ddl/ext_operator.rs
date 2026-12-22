@@ -5,6 +5,7 @@
 //! `OperatorUpd`, `validOperatorName`, `OperatorValidateParams`), `commands/define.c`
 //! (`defGetQualifiedName`, `defGetTypeName`, `defGetBoolean`), `parser/parse_oper.c`
 //! (`LookupOperWithArgs`, `op_signature_string`), `parser/parse_func.c` (`LookupFuncName`).
+use crate::ownership::Written;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -748,7 +749,7 @@ impl<'a> CatalogTxn<'a> {
                     let info = env.operator_info(oid).ok_or_else(|| errors::cache_lookup_failed("operator", oid))?;
                     let addr = ObjectAddress::new(ObjClass::Operator, oid);
                     if !addr.is_pinned() {
-                        self.require_drop_owner(&addr, Some(("operator", &op.name.display())))?;
+                        self.require_drop(&addr, Written::as_named(&op.name.display()))?;
                     }
                     if !targets.contains(&addr) {
                         targets.push(addr);

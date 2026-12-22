@@ -322,7 +322,7 @@ impl VirtualRelation for PgTablespace {
             b.set("oid", d::oid(t.oid))
                 .set("spcname", d::name(t.name))
                 .set("spcowner", d::oid(t.owner))
-                .set("spcacl", Datum::Null)
+                .set("spcacl", d::acl_array(ctx.env.snapshot().builtin_object_acl(t.oid)))
                 .set("spcoptions", Datum::Null);
             rows.push(b.finish()?);
         }

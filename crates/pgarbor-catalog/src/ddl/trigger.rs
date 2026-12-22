@@ -239,6 +239,7 @@ impl<'a> CatalogTxn<'a> {
         recurse: bool,
     ) -> Result<()> {
         let rel = self.trigger_relation(relation)?;
+        self.require_owner(&ObjectAddress::relation(relation))?;
         let snap = self.snapshot()?;
         if *which == TriggerSelector::All {
             // Each partition has its own referential-integrity triggers (PG `EnableDisableTrigger`).

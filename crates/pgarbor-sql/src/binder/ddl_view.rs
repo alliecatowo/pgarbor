@@ -41,6 +41,7 @@ use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, SetExpr, SqlOption, Statement, Value};
 
 use super::context::Binder;
+use super::rights::require_maintain;
 use super::select::bind_subselect;
 use crate::deparse::query::{deparse_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;

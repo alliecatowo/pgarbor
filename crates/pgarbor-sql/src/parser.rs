@@ -142,6 +142,11 @@ impl RawStatement {
     }
 
 
+    /// LOCK TABLE, which needs a transaction block before it looks at the tables.
+    pub fn locks_tables(&self) -> bool {
+        matches!(self.as_ast(), Some(Statement::Lock(_)))
+    }
+
     /// Completion tags for syntax distinctions intentionally shared by bound session statements.
     pub fn session_completion_tag(&self) -> Option<&'static str> {
         if let Parsed::Extra(ExtraStatement::TransactionModes { kind: crate::extra_stmt::TxnCommandKind::StartTransaction, .. }) =
@@ -2649,9 +2654,9 @@ fn verb_object_text(text: &str, verb: &str, object: &str) -> bool {
     matches!(words.as_slice(), [a, b] if a == verb && b == object)
 }
 
-/// `ROUTINE` and `ROUTINES` object-kind keywords of GRANT/REVOKE, as (token index, keyword). sqlparser
-/// 0.63 has neither: `ON ROUTINE name` (any routine kind) and `ALL ROUTINES IN SCHEMA s` (functions and
-/// procedures). `ROUTINE` counts only right after `ON` and before a name, so `ON routine TO r` and
+/// `ROUTINE`, `ROUTINES` and `PROCEDURES` object-kind keywords of GRANT/REVOKE, as (token index, keyword).
+/// sqlparser 0.63 has none of them: `ON ROUTINE name` (any routine kind), `ALL ROUTINES IN SCHEMA s` (functions
+/// and procedures) and `ALL PROCEDURES IN SCHEMA s`. `ROUTINE` counts only right after `ON` and before a name, so `ON routine TO r` and
 /// `ON routine.t` still name a table (PG keeps ROUTINE unreserved).
 fn routine_object_keywords(toks: &[TokenWithSpan]) -> Vec<(usize, &'static str)> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
@@ -2674,6 +2679,9 @@ fn routine_object_keywords(toks: &[TokenWithSpan]) -> Vec<(usize, &'static str)>
             Some("ROUTINES") if prev.as_deref() == Some("ALL") && next_word.as_deref() == Some("IN") => {
                 out.push((i, "ROUTINES"));
             }
+            Some("PROCEDURES") if prev.as_deref() == Some("ALL") && next_word.as_deref() == Some("IN") => {
+                out.push((i, "PROCEDURES"));
+            }
             _ => {}
         }
     }
@@ -2681,7 +2689,7 @@ fn routine_object_keywords(toks: &[TokenWithSpan]) -> Vec<(usize, &'static str)>
 }
 
 /// Rewrite the keywords of [`routine_object_keywords`] into the sqlparser forms: `ROUTINE` becomes
-/// `FUNCTION` and `ROUTINES` becomes `FUNCTIONS`. The binder reads the original keyword back from the
+/// `FUNCTION`, the others become `FUNCTIONS`. The binder reads the original keyword back from the
 /// statement text ([`grant_routine_text`], `dispatch::GRANT_ROUTINE_KEY`).
 fn routine_grant_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
@@ -2693,7 +2701,7 @@ fn routine_grant_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 }
 
 /// The routine object keyword of a GRANT/REVOKE statement text: `"routine"` for `ON ROUTINE`,
-/// `"all routines"` for `ALL ROUTINES IN SCHEMA`, `None` for every other statement.
+/// `"all routines"` or `"all procedures"` for `ALL ROUTINES | PROCEDURES IN SCHEMA`, `None` for every other statement.
 pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, text).tokenize_with_location().ok()?;
@@ -2706,10 +2714,42 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     if large_object_privilege_statement(&toks).is_some() {
         return Some("large object");
     }
-    if let Some((_, kind)) = foreign_privilege_statement(&toks) {
+    if let Some((_, kind)) = schema_like_privilege_statement(&toks) {
         return Some(kind);
     }
-    routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
+    routine_object_keywords(&toks).first().map(|(_, keyword)| match *keyword {
+        "ROUTINE" => "routine",
+        "ROUTINES" => "all routines",
+        _ => "all procedures",
+    })
+}
+
+/// `GRANT | REVOKE [GRANT OPTION FOR] ALL [PRIVILEGES] (a, b) ON ..`: sqlparser knows no column list after ALL, so
+/// it becomes the four privileges a column has, each with the list. PostgreSQL treats both alike (`ExecGrant_Attribute`).
+fn all_column_privileges(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    let word = |k: usize| token(k).and_then(bare_word);
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return toks.to_vec();
+    }
+    let all = if word(1).as_deref() == Some("GRANT") && word(3).as_deref() == Some("FOR") { 4 } else { 1 };
+    let open = if word(all + 1).as_deref() == Some("PRIVILEGES") { all + 2 } else { all + 1 };
+    if word(all).as_deref() != Some("ALL") || token(open) != Some(&Token::LParen) {
+        return toks.to_vec();
+    }
+    let Some(close) = (open..sig.len()).find(|&k| token(k) == Some(&Token::RParen)) else { return toks.to_vec() };
+    let mut out = toks[..sig[all]].to_vec();
+    let span = toks[sig[all]].span;
+    for (n, privilege) in ["SELECT", "INSERT", "UPDATE", "REFERENCES"].into_iter().enumerate() {
+        if n > 0 {
+            out.push(TokenWithSpan::new(Token::Comma, span));
+        }
+        out.push(TokenWithSpan::new(Token::make_keyword(privilege), span));
+        out.extend_from_slice(&toks[sig[open]..=sig[close]]);
+    }
+    out.extend_from_slice(&toks[sig[close] + 1..]);
+    out
 }
 
 /// `GRANT|REVOKE .. ON FUNCTION|PROCEDURE|ROUTINE f(..), g(..) ..`: the token ranges of the routines after the
@@ -2954,32 +2994,6 @@ pub const MAINTAIN_PRIVILEGE_MARKER: &str = "\0pgarbor maintain";
 pub const SET_PRIVILEGE_MARKER: &str = "\0pgarbor set";
 pub const ALTER_SYSTEM_PRIVILEGE_MARKER: &str = "\0pgarbor alter system";
 
-/// `ALL [PRIVILEGES] (columns)`, which sqlparser does not know, as the list of every column privilege. `sig`: the
-/// significant tokens before `ON`; `ALL` is the whole privilege list, after the verb or `GRANT OPTION FOR`.
-fn all_column_privileges(toks: &[TokenWithSpan], sig: &[usize]) -> Option<Vec<TokenWithSpan>> {
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let all = if word(1).as_deref() == Some("GRANT") && word(3).as_deref() == Some("FOR") { 4 } else { 1 };
-    if word(all).as_deref() != Some("ALL") {
-        return None;
-    }
-    let open = if word(all + 1).as_deref() == Some("PRIVILEGES") { all + 2 } else { all + 1 };
-    let (&at, &first, &last) = (sig.get(all)?, sig.get(open)?, sig.last()?);
-    if toks[first].token != Token::LParen || toks[last].token != Token::RParen {
-        return None;
-    }
-    let span = toks[at].span;
-    let mut out = toks[..at].to_vec();
-    for (n, privilege) in ["SELECT", "INSERT", "UPDATE", "REFERENCES"].into_iter().enumerate() {
-        if n > 0 {
-            out.push(TokenWithSpan::new(Token::Comma, span));
-        }
-        out.push(TokenWithSpan::new(Token::make_keyword(privilege), span));
-        out.extend_from_slice(&toks[first..=last]);
-    }
-    out.extend_from_slice(&toks[last + 1..]);
-    Some(out)
-}
-
 /// Rewrite the unquoted `MAINTAIN`, `SET` and `ALTER SYSTEM` privileges of a GRANT/REVOKE privilege list (a word at depth zero before
 /// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<marker>"`.
 /// Statements without a top-level `ON` (role membership grants) are unchanged, so a role named `maintain`
@@ -3003,9 +3017,6 @@ fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     let Some(on_at) = on_at else { return toks.to_vec() };
-    if let Some(expanded) = all_column_privileges(toks, sig.get(..on_at).unwrap_or_default()) {
-        return expanded;
-    }
     let mut out = toks.to_vec();
     let mut depth = 0usize;
     let mut found = Vec::new();
@@ -6435,21 +6446,23 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
-/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
-/// spelled `SCHEMA`, and the kind.
-fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
+/// `GRANT` or `REVOKE ... ON {FOREIGN DATA WRAPPER | FOREIGN SERVER | TABLESPACE} name [, ...]`: the statement
+/// with the object kind spelled `SCHEMA`, and the kind.
+fn schema_like_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
         return None;
     }
     let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
-    if word(on + 1).as_deref() != Some("FOREIGN") {
-        return None;
-    }
-    let (rest, kind) = match (word(on + 2).as_deref(), word(on + 3).as_deref()) {
-        (Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
-        (Some("SERVER"), _) => (1, "foreign server"),
+    let (rest, kind) = match (word(on + 1).as_deref(), word(on + 2).as_deref(), word(on + 3).as_deref()) {
+        (Some("FOREIGN"), Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
+        (Some("FOREIGN"), Some("SERVER"), _) => (1, "foreign server"),
+        // `GRANT .. ON tablespace TO r` names a table: the word is not reserved.
+        (Some("TABLESPACE"), next, _) if !matches!(next, Some("TO" | "FROM")) => {
+            sig.get(on + 2).filter(|&&i| matches!(toks[i].token, Token::Word(_)))?;
+            (0, "tablespace")
+        }
         _ => return None,
     };
     let mut out = toks.to_vec();
@@ -7598,6 +7611,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = alter_procedure_as_function(&toks);
     let toks = drop_routine_as_function(&toks);
     let toks = routine_grant_as_function(&toks);
+    let toks = all_column_privileges(&toks);
     let toks = maintain_privilege_marker(&toks);
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
@@ -7641,7 +7655,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         toks.drain(range);
     }
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
-    let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
+    let toks = schema_like_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
     // kind back from the statement text ([`grant_routine_text`]).
     let toks = match type_privilege_statement(&toks) {
@@ -7793,6 +7807,7 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
+    let tokens = cast_collate_as_nested(&tokens).unwrap_or(tokens);
     let mut parser = nesting::parser(&dialect, tokens)?;
     let mut expr = parser.parse_expr().map_err(|e| match e {
         sqlparser::parser::ParserError::RecursionLimitExceeded => pgarbor_common::stack::depth_error(),
@@ -7951,6 +7966,7 @@ mod tests {
         assert!(parse_one("SELECT array_sort('{b,a}'::text[] COLLATE \"C\")").is_ok());
         assert!(parse_one("SELECT lower(x)::varchar(5) COLLATE \"C\", (y)::text COLLATE \"C\" FROM t").is_ok());
         assert!(parse_one("SELECT 1::int::text COLLATE \"C\"").is_ok());
+        assert!(parse_expr_text("(x = ('z'::text COLLATE \"C\"))").is_ok());
         let lex = |sql: &str| {
             Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("test SQL tokenizes")
         };
@@ -8605,6 +8621,7 @@ mod tests {
     fn grant_routine_keyword_is_read_from_text() {
         assert_eq!(grant_routine_text("GRANT EXECUTE ON ROUTINE f TO r"), Some("routine"));
         assert_eq!(grant_routine_text("REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA s FROM PUBLIC"), Some("all routines"));
+        assert_eq!(grant_routine_text("GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA s TO r"), Some("all procedures"));
         assert_eq!(grant_routine_text("GRANT SELECT ON routine TO r"), None);
         assert_eq!(grant_routine_text("GRANT EXECUTE ON FUNCTION f TO r"), None);
     }

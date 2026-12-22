@@ -12,6 +12,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming;
+use crate::ownership;
 use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
@@ -131,118 +132,6 @@ fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()
     }
 }
 
-/// Word used in `must be owner of <word> <name>` for a pg_class kind.
-fn relkind_word(kind: RelKind) -> &'static str {
-    match kind {
-        // PG `get_relkind_objtype` has no word of its own for a composite type.
-        RelKind::Table | RelKind::PartitionedTable | RelKind::CompositeType => "table",
-        RelKind::Index | RelKind::PartitionedIndex => "index",
-        RelKind::Sequence => "sequence",
-        RelKind::View => "view",
-        RelKind::MatView => "materialized view",
-        RelKind::ForeignTable => "foreign table",
-        RelKind::Toast => "TOAST table",
-    }
-}
-
-/// Word for a non-relation, non-type object class (ownership error text).
-fn class_word(class: ObjClass) -> &'static str {
-    match class {
-        ObjClass::Relation | ObjClass::Rewrite => "table",
-        ObjClass::Type => "type",
-        ObjClass::Namespace => "schema",
-        ObjClass::Constraint => "constraint",
-        ObjClass::AttrDefault => "default value",
-        ObjClass::Proc => "function",
-        ObjClass::Role => "role",
-        ObjClass::Database => "database",
-        ObjClass::Collation => "collation",
-        ObjClass::Operator => "operator",
-        ObjClass::Cast => "cast",
-        ObjClass::Language => "language",
-        ObjClass::AccessMethod => "access method",
-        ObjClass::ForeignDataWrapper => "foreign-data wrapper",
-        ObjClass::ForeignServer => "foreign server",
-        ObjClass::UserMapping => "user mapping",
-        ObjClass::Extension => "extension",
-        ObjClass::Trigger => "trigger",
-        ObjClass::Policy => "policy",
-        ObjClass::Tablespace => "tablespace",
-        ObjClass::OpClass => "operator class",
-        ObjClass::OpFamily => "operator family",
-        ObjClass::AmOp => "operator of access method",
-        ObjClass::AmProc => "function of access method",
-        ObjClass::Conversion => "conversion",
-        ObjClass::TsConfig => "text search configuration",
-        ObjClass::EventTrigger => "event trigger",
-        ObjClass::Statistic => "statistics object",
-        ObjClass::TsDictionary => "text search dictionary",
-        ObjClass::Transform => "transform",
-        ObjClass::ParameterAcl => "parameter ACL",
-        ObjClass::DefaultAcl => "default acl",
-    }
-}
-
-/// Owner of a builtin object that is missing from the working data (compiled-in objects belong to
-/// the bootstrap superuser); any other missing OID is XX000 `cache lookup failed`.
-fn builtin_or_missing_owner(oid: Oid, what: &str) -> Result<Oid> {
-    if oid < FIRST_NORMAL_OID {
-        Ok(BOOTSTRAP_SUPERUSER)
-    } else {
-        Err(errors::cache_lookup_failed(what, oid))
-    }
-}
-
-/// Owner of a pg_class OID (table, view, index, sequence, system relation).
-fn relation_owner(snap: &CatalogSnapshot, oid: Oid) -> Result<Oid> {
-    match snap.class(oid) {
-        Some(ClassRef::Relation(o)) => {
-            snap.relation(o).map(|r| r.owner).ok_or_else(|| errors::cache_lookup_failed("relation", oid))
-        }
-        Some(ClassRef::Index(o)) => {
-            snap.index(o).map(|i| i.owner).ok_or_else(|| errors::cache_lookup_failed("index", oid))
-        }
-        Some(ClassRef::Sequence(o)) => {
-            snap.sequence(o).map(|s| s.owner).ok_or_else(|| errors::cache_lookup_failed("sequence", oid))
-        }
-        Some(ClassRef::SystemIndex(_)) => Ok(BOOTSTRAP_SUPERUSER),
-        None => builtin_or_missing_owner(oid, "relation"),
-    }
-}
-
-/// Owner of a pg_type OID: enum/domain types, relation rowtypes and the implicit array types.
-fn type_owner(snap: &CatalogSnapshot, oid: Oid) -> Result<Oid> {
-    if let Some(t) = snap.type_obj(oid) {
-        return Ok(t.owner);
-    }
-    match snap.user_type(oid) {
-        Some(UserTypeRef::Type(t)) => {
-            snap.type_obj(t).map(|t| t.owner).ok_or_else(|| errors::cache_lookup_failed("type", oid))
-        }
-        Some(UserTypeRef::TypeArray(elem)) => {
-            snap.type_obj(elem).map(|t| t.owner).ok_or_else(|| errors::cache_lookup_failed("type", oid))
-        }
-        Some(UserTypeRef::RowType(rel) | UserTypeRef::RowTypeArray(rel)) => relation_owner(snap, rel),
-        None => builtin_or_missing_owner(oid, "type"),
-    }
-}
-
-/// Name of a relation for messages (bare name; the OID itself when unknown).
-fn relation_name(snap: &CatalogSnapshot, oid: Oid) -> String {
-    match snap.class_identity(oid) {
-        Some((_, name, _)) => name.to_string(),
-        None => oid.to_string(),
-    }
-}
-
-/// Name or the OID when the object is unknown (builtin objects outside the working data).
-fn name_or_oid(name: Option<&str>, oid: Oid) -> String {
-    match name {
-        Some(n) => n.to_string(),
-        None => oid.to_string(),
-    }
-}
-
 impl<'a> CatalogTxn<'a> {
     /// True if `role` is a superuser (role attribute `rolsuper`; the bootstrap superuser always is).
     // CONTRACT
@@ -262,76 +151,18 @@ impl<'a> CatalogTxn<'a> {
     /// attrdefs) check their table.
     // CONTRACT
     pub fn require_owner(&mut self, addr: &ObjectAddress) -> Result<()> {
-        if addr.class == ObjClass::Role {
-            return super::role::check_role_ownership(self.data(), self.current_user(), addr.oid);
-        }
-        let owner = self.owner_of(addr)?;
-        let cur = self.current_user();
-        if self.is_superuser(cur)? {
-            return Ok(());
-        }
-        // PG `check_object_ownership`: access methods are treated as owned by superusers.
-        if addr.class == ObjClass::AccessMethod {
-            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
-        }
-        let snap = self.snapshot()?;
-        if addr.class == ObjClass::Role {
-            return self.require_role_admin(&snap, addr.oid);
-        }
-        let graph = RoleGraph::build(&snap, self.env.database())?;
-        if graph.has_privs_of_role(cur, owner)? {
-            return Ok(());
-        }
-        let (word, name) = self.object_word_and_name(&snap, addr)?;
-        Err(errors::must_be_owner(word, &name))
+        ownership::require(&self.env()?, addr, None)
     }
 
-    /// PG `check_object_ownership`: a role belongs to those with CREATEROLE and its ADMIN option, a superuser
-    /// to superusers.
-    fn require_role_admin(&mut self, snap: &CatalogSnapshot, role: Oid) -> Result<()> {
-        let missing = if self.is_superuser(role)? {
-            "SUPERUSER attribute".to_string()
-        } else if !has_createrole(&self.data, self.current_user()) {
-            "CREATEROLE attribute".to_string()
-        } else if !is_admin_of_role(&self.data, self.current_user(), role) {
-            format!("ADMIN option on role \"{}\"", name_or_oid(snap.role_name(role), role))
-        } else {
-            return Ok(());
-        };
-        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied")
-            .with_detail(format!("The current user must have the {missing}.")))
+    /// [`Self::require_owner`], naming the object as `written` in the error.
+    pub(crate) fn require_owner_of(&mut self, addr: &ObjectAddress, written: ownership::Written) -> Result<()> {
+        ownership::require(&self.env()?, addr, Some(written))
     }
 
-    /// Ownership for DROP: the owner of the schema an object is in may drop it like the object's own
-    /// owner (PG `RemoveObjects`, `RangeVarCallbackForDropRelation`). The error of an object that is not a
-    /// relation names it by its kind and as the statement does (`shown`).
-    pub(crate) fn require_drop_owner(&mut self, addr: &ObjectAddress, shown: Option<(&str, &str)>) -> Result<()> {
-        if let Some(ns) = self.namespace_of(addr)? {
-            let schema_owner = self.owner_of(&ObjectAddress::namespace(ns))?;
-            let snap = self.snapshot()?;
-            if RoleGraph::build(&snap, self.env.database())?.has_privs_of_role(self.current_user(), schema_owner)? {
-                return Ok(());
-            }
-        }
-        self.require_owner(addr).map_err(|e| match shown {
-            Some((word, name)) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => errors::must_be_owner(word, name),
-            _ => e,
-        })
-    }
-
-    /// The schema of an object that is in one (PG `get_object_namespace`).
-    fn namespace_of(&mut self, addr: &ObjectAddress) -> Result<Option<Oid>> {
-        let snap = self.snapshot()?;
-        Ok(match addr.class {
-            ObjClass::Relation => snap.class_identity(addr.oid).map(|(ns, _, _)| ns),
-            ObjClass::Type => snap.type_obj(addr.oid).map(|t| t.namespace),
-            ObjClass::Proc => snap.function(addr.oid).map(|f| f.namespace),
-            ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Collation | ObjClass::Conversion
-            | ObjClass::Statistic | ObjClass::TsConfig | ObjClass::TsDictionary => {
-                self.ext_ns_owner(addr).ok().map(|(ns, _)| ns)
-            }
-            _ => None,
-        })
+    /// The right to drop an object: that of its owner, or of the owner of its schema (PG `RemoveObjects`,
+    /// `RangeVarCallbackForDropRelation`).
+    pub(crate) fn require_drop(&mut self, addr: &ObjectAddress, written: ownership::Written) -> Result<()> {
+        ownership::require_drop(&self.env()?, addr, written)
     }
 
     /// CREATE privilege on schema `ns` for the current user (owner of the schema or superuser or an
@@ -477,144 +308,7 @@ impl<'a> CatalogTxn<'a> {
     /// `cache lookup failed`.
     // CONTRACT
     pub fn owner_of(&mut self, addr: &ObjectAddress) -> Result<Oid> {
-        let snap = self.snapshot()?;
-        let oid = addr.oid;
-        match addr.class {
-            ObjClass::Relation => relation_owner(&snap, oid),
-            // A view's `_RETURN` rule has the view's OID; a user rule belongs to its relation.
-            ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
-                Some(r) => Ok(r.owner),
-                None => relation_owner(&snap, oid),
-            },
-            ObjClass::Type => type_owner(&snap, oid),
-            ObjClass::Namespace => match snap.namespace(oid) {
-                Some(n) => Ok(n.owner),
-                None => builtin_or_missing_owner(oid, "schema"),
-            },
-            ObjClass::Constraint => match snap.constraint(oid) {
-                Some(c) if c.table != 0 => relation_owner(&snap, c.table),
-                Some(c) => type_owner(&snap, c.domain),
-                None => Err(errors::cache_lookup_failed("constraint", oid)),
-            },
-            ObjClass::AttrDefault => match snap.indexes().attrdef_owner.get(&oid) {
-                Some((rel, _)) => relation_owner(&snap, *rel),
-                None => Err(errors::cache_lookup_failed("attrdef", oid)),
-            },
-            ObjClass::Proc => match snap.function(oid) {
-                Some(f) => Ok(f.owner),
-                None => builtin_or_missing_owner(oid, "function"),
-            },
-            ObjClass::Role => match snap.role(oid) {
-                // Roles have no owner: the role itself stands in (PG checks CREATEROLE instead).
-                Some(_) => Ok(oid),
-                None => Err(errors::cache_lookup_failed("role", oid)),
-            },
-            ObjClass::Database => match snap.database(oid) {
-                Some(d) => Ok(d.owner),
-                None => builtin_or_missing_owner(oid, "database"),
-            },
-            ObjClass::Trigger => match snap.trigger(oid) {
-                Some(t) => relation_owner(&snap, t.relation),
-                None => Err(errors::cache_lookup_failed("trigger", oid)),
-            },
-            ObjClass::Policy => match crate::describe::user_policy(&snap, oid) {
-                Some((r, _)) => Ok(r.owner),
-                None => Err(errors::cache_lookup_failed("policy", oid)),
-            },
-            ObjClass::Operator
-            | ObjClass::OpClass
-            | ObjClass::OpFamily
-            | ObjClass::Conversion
-            | ObjClass::Collation
-            | ObjClass::Extension
-            | ObjClass::Statistic
-            | ObjClass::Language
-            | ObjClass::EventTrigger
-            | ObjClass::ForeignDataWrapper
-            | ObjClass::ForeignServer
-            | ObjClass::TsConfig
-            | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
-                Some((owner, _, _)) => Ok(owner),
-                None => builtin_or_missing_owner(oid, class_word(addr.class)),
-            },
-            ObjClass::AccessMethod if self.env()?.access_method_display_name(oid).is_some() => Ok(BOOTSTRAP_SUPERUSER),
-            other => builtin_or_missing_owner(oid, class_word(other)),
-        }
-    }
-
-    /// `(kind word, bare name)` of an object address for ownership errors.
-    fn object_word_and_name(&mut self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<(&'static str, String)> {
-        let oid = addr.oid;
-        let word_and_name = match addr.class {
-            ObjClass::Relation => match snap.class_identity(oid) {
-                // A column address (COMMENT ON COLUMN) reports `OBJECT_COLUMN`, which aclcheck_error words
-                // as plain "relation".
-                Some((_, name, _)) if addr.is_column() => ("relation", name.to_string()),
-                Some((_, name, kind)) => (relkind_word(kind), name.to_string()),
-                None => return Err(errors::cache_lookup_failed("relation", oid)),
-            },
-            ObjClass::Policy => match crate::describe::user_policy(snap, oid) {
-                Some((r, _)) => ("relation", r.name.clone()),
-                None => return Err(errors::cache_lookup_failed("policy", oid)),
-            },
-            ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
-                Some(r) => ("relation", r.name.clone()),
-                None => ("view", relation_name(snap, oid)),
-            },
-            ObjClass::Type => {
-                let env = self.env()?;
-                let shown = match snap.user_type(oid) {
-                    Some(UserTypeRef::TypeArray(elem)) => elem,
-                    _ => oid,
-                };
-                ("type", display_name(&env as &dyn TypeEnv, shown))
-            }
-            ObjClass::Namespace => ("schema", name_or_oid(snap.namespace(oid).map(|n| n.name.as_str()), oid)),
-            ObjClass::Constraint => match snap.constraint(oid) {
-                Some(c) if c.table != 0 => ("relation", relation_name(snap, c.table)),
-                Some(c) => {
-                    let env = self.env()?;
-                    ("type", display_name(&env as &dyn TypeEnv, c.domain))
-                }
-                None => return Err(errors::cache_lookup_failed("constraint", oid)),
-            },
-            ObjClass::AttrDefault => match snap.indexes().attrdef_owner.get(&oid) {
-                Some((rel, _)) => ("table", relation_name(snap, *rel)),
-                None => return Err(errors::cache_lookup_failed("attrdef", oid)),
-            },
-            ObjClass::Proc => match snap.function(oid) {
-                Some(f) => {
-                    // PG reports every pg_proc row as OBJECT_FUNCTION unless the statement names its kind.
-                    ("function", f.name.clone())
-                }
-                None => ("function", oid.to_string()),
-            },
-            // aclcheck_error words an object without an owner of its own by its relation.
-            ObjClass::Trigger => match snap.trigger(oid) {
-                Some(t) => ("relation", relation_name(snap, t.relation)),
-                None => return Err(errors::cache_lookup_failed("trigger", oid)),
-            },
-            ObjClass::Role => ("role", name_or_oid(snap.role(oid).map(|r| r.name.as_str()), oid)),
-            ObjClass::Database => ("database", name_or_oid(snap.database(oid).map(|d| d.name.as_str()), oid)),
-            ObjClass::Operator
-            | ObjClass::OpClass
-            | ObjClass::OpFamily
-            | ObjClass::Conversion
-            | ObjClass::Collation
-            | ObjClass::Extension
-            | ObjClass::Statistic
-            | ObjClass::Language
-            | ObjClass::EventTrigger
-            | ObjClass::ForeignDataWrapper
-            | ObjClass::ForeignServer
-            | ObjClass::TsConfig
-            | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
-                Some((_, word, name)) => (word, name),
-                None => (class_word(addr.class), oid.to_string()),
-            },
-            other => (class_word(other), oid.to_string()),
-        };
-        Ok(word_and_name)
+        ownership::owner_of(&self.env()?, addr)
     }
 
     /// Rewrite the self placeholder (`SELF_REL`, 0) inside a `StoredExpr`'s dependency list to

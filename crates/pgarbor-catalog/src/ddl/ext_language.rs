@@ -82,6 +82,27 @@ impl TransformFunction {
     }
 }
 
+/// 42501 `permission denied for language x` when `role` may not write code in the language: a trusted one
+/// needs USAGE, an untrusted one superuser (PG `CreateFunction`, `ExecuteDoStmt`).
+pub fn require_code_in_language(graph: &RoleGraph, role: Oid, lang: &Language) -> Result<()> {
+    if lang.trusted {
+        require_usage(graph, role, lang)
+    } else if graph.is_superuser(role) {
+        Ok(())
+    } else {
+        Err(errors::permission_denied_for("language", &lang.name))
+    }
+}
+
+fn require_usage(graph: &RoleGraph, role: Oid, lang: &Language) -> Result<()> {
+    let eff = acl::effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
+    if acl::has_privilege(graph, role, lang.owner, &eff, acl_mode::USAGE)? {
+        Ok(())
+    } else {
+        Err(errors::permission_denied_for("language", &lang.name))
+    }
+}
+
 impl<'a> CatalogTxn<'a> {
     /// CREATE [OR REPLACE] [TRUSTED] LANGUAGE name HANDLER h [INLINE i] [VALIDATOR v].
     pub fn create_language(
@@ -204,13 +225,7 @@ impl<'a> CatalogTxn<'a> {
     /// 42501 `permission denied for language x` without USAGE for `role`.
     pub fn require_language_usage(&mut self, role: Oid, lang: &Language) -> Result<()> {
         let snap = self.snapshot()?;
-        let eff = acl::effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
-        let graph = RoleGraph::build(&snap, self.env()?.database())?;
-        if acl::has_privilege(&graph, role, lang.owner, &eff, acl_mode::USAGE)? {
-            Ok(())
-        } else {
-            Err(errors::permission_denied_for("language", &lang.name))
-        }
+        require_usage(&RoleGraph::build(&snap, self.env()?.database())?, role, lang)
     }
 
     // ---------------------------------------------------------------- transforms

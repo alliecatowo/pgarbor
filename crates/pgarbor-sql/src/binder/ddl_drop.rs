@@ -40,6 +40,7 @@
 //! on missing -> `Noop` with NOTICE `relation "x" does not exist, skipping`.
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
+use pgarbor_catalog::ownership::Written;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{builtin, errors, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -52,6 +53,8 @@ use sqlparser::ast::{
 
 use super::context::Binder;
 use super::dispatch::{DROP_DOMAIN_KEY, DROP_ROUTINE_KEY};
+use super::rights::require_owner;
+use super::routine_alter::kind_word;
 use super::types::{data_type_to_type_name, resolve_data_type};
 use crate::diag;
 use crate::ext_stmt::ObjectRef;
@@ -681,8 +684,17 @@ fn bind_comment_inner(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement
         CommentObject::Schema => comment_schema(b, object_name, if_exists)?,
         CommentObject::Type => comment_type(b, object_name, false, if_exists)?,
         CommentObject::Domain => comment_type(b, object_name, true, if_exists)?,
-        CommentObject::Function => comment_routine(b, object_name, None, RoutineKind::Function, if_exists)?,
-        CommentObject::Procedure => comment_routine(b, object_name, None, RoutineKind::Procedure, if_exists)?,
+        CommentObject::Function | CommentObject::Procedure => {
+            let kind = match object_type {
+                CommentObject::Procedure => RoutineKind::Procedure,
+                _ => RoutineKind::Function,
+            };
+            let resolved = comment_routine(b, object_name, None, kind, if_exists)?;
+            if let Resolved::Addr(addr) = &resolved {
+                require_routine_owner(b, addr, kind, object_name)?;
+            }
+            resolved
+        }
         CommentObject::Role | CommentObject::User => comment_role(b, object_name, if_exists)?,
         CommentObject::Database => comment_database(b, object_name, if_exists)?,
         CommentObject::Collation | CommentObject::Extension => {
@@ -731,6 +743,12 @@ pub(super) fn extension_member_address(b: &mut Binder, object: &ObjectRef) -> Re
     }
 }
 
+/// The owner check of COMMENT ON a routine, whose error repeats the statement's keyword and name.
+fn require_routine_owner(b: &mut Binder, addr: &ObjectAddress, kind: RoutineKind, name: &ObjectName) -> Result<()> {
+    let written = name_of(b, name)?.display();
+    require_owner(b, addr, Some(Written { word: Some(kind_word(kind)), name: &written }))
+}
+
 /// `ExtraStatement::CommentRoutine`: COMMENT ON FUNCTION / PROCEDURE / ROUTINE with an optional argument list.
 pub fn bind_comment_routine(
     b: &mut Binder,
@@ -745,6 +763,9 @@ pub fn bind_comment_routine(
         _ => None,
     };
     let resolved = comment_routine(b, name, args, kind, false).map_err(drop_comment_position)?;
+    if let Resolved::Addr(addr) = &resolved {
+        require_routine_owner(b, addr, kind, name)?;
+    }
     Ok(match resolved {
         Resolved::Addr(addr) => BoundStatement::Comment { addr, text },
         Resolved::Skip(n) => BoundStatement::Noop { tag: "COMMENT".to_string(), notices: vec![n] },
