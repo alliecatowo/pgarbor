@@ -257,6 +257,22 @@ impl Text<'_> {
         Some((if groups == 2 { FLOAT } else { UINT }, end))
     }
 
+    /// Whether the text at `i` turns ignoring on (`<script`, `<style`) or off (their end tags).
+    /// As in PostgreSQL the name alone decides, followed by `>` or a space, even if the tag is
+    /// never closed.
+    fn script_or_style(&self, i: usize) -> Option<bool> {
+        let rest = self.0.get(i..)?.strip_prefix('<')?;
+        let (on, rest) = match rest.strip_prefix('/') {
+            Some(rest) => (false, rest),
+            None => (true, rest),
+        };
+        ["script", "style"].iter().find_map(|name| {
+            let (head, tail) = rest.as_bytes().split_at_checked(name.len())?;
+            let ends = tail.first().is_some_and(|&c| c == b'>' || c.is_ascii_whitespace());
+            (ends && head.eq_ignore_ascii_case(name.as_bytes())).then_some(on)
+        })
+    }
+
     fn tag(&self, i: usize) -> Option<usize> {
         let rest = self.0.get(i..)?;
         if rest.starts_with("<!--") {
@@ -332,10 +348,29 @@ pub fn parse(input: &str) -> Vec<Token<'_>> {
     let t = Text(input);
     let mut out = Vec::new();
     let mut i = 0;
+    let mut ignore = false;
     while i < input.len() {
-        i = token(&t, input, i, &mut out);
+        if let Some(on) = t.script_or_style(i) {
+            ignore = on;
+        }
+        i = match ignore {
+            true => ignored(&t, input, i, &mut out),
+            false => token(&t, input, i, &mut out),
+        };
     }
     out
+}
+
+/// Append the token at `i` inside a script or style element, where only tags and comments are
+/// recognized and everything else up to the next `<` is blank.
+fn ignored<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -> usize {
+    let tag = if t.at(i) == b'<' { t.tag(i) } else { None };
+    let (kind, end) = match tag {
+        Some(end) => (TAG, end),
+        None => (BLANK, input[i..].char_indices().skip(1).find(|&(_, c)| c == '<').map_or(input.len(), |(n, _)| i + n)),
+    };
+    out.push(Token { kind, text: &input[i..end] });
+    end
 }
 
 /// Append the token (or compound of tokens) at `i` and return the position after it.

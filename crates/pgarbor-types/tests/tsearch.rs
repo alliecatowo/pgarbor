@@ -16,6 +16,22 @@ fn parser_path_and_number_boundaries() {
 }
 
 #[test]
+fn parser_does_not_index_script_and_style_bodies() {
+    assert_eq!(
+        tokens("<script>a &amp; -1 http://x.com/y <1 b<i>c"),
+        "13:[<script>] 12:[a &amp; -1 http://x.com/y ] 12:[<1 b] 13:[<i>] 12:[c]"
+    );
+    assert_eq!(tokens("<STYLE type='x'>a</Style>b"), "13:[<STYLE type='x'>] 12:[a] 13:[</Style>] 1:[b]");
+    // The name decides even when the tag is never closed.
+    assert_eq!(tokens("<script x <b> y"), "12:[<script x ] 13:[<b>] 12:[ y]");
+    assert_eq!(tokens("<script> a </script x"), "13:[<script>] 12:[ a ] 12:[<] 19:[/script] 12:[ ] 1:[x]");
+    // A self-closed form neither starts nor ends an ignored element.
+    assert_eq!(tokens("<script/>a"), "13:[<script/>] 1:[a]");
+    assert_eq!(tokens("<script></script/>a"), "13:[<script>] 13:[</script/>] 12:[a]");
+    assert_eq!(tokens("<scripts>a"), "13:[<scripts>] 1:[a]");
+}
+
+#[test]
 fn tsquery_parentheses_do_not_consume_tree_nodes() {
     use pgarbor_types::tsearch::TsQuery;
     let text = format!("{}(a)", "(a)&".repeat(1499));
