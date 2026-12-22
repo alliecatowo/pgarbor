@@ -140,7 +140,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
-            Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
@@ -193,8 +192,6 @@ enum Known {
     AlterTableCluster,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
-    /// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (always 0A000 after parsing).
-    AlterDependsOnExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
     AlterIndexColumn,
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (sqlparser's `ALTER INDEX .. RENAME` has no `IF EXISTS`).
@@ -452,9 +449,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("INDEX", Some("SET")) if lparen || is(i + 1, "TABLESPACE") => Some(Known::AlterIndex),
         ("INDEX", Some("RESET")) if lparen => Some(Known::AlterIndex),
         ("INDEX", Some("ALTER")) => Some(Known::AlterIndexColumn),
-        ("INDEX", Some("DEPENDS")) | ("INDEX", Some("NO")) if !has_if_exists && (is(i + 1, "ON") || is(i + 1, "DEPENDS")) => {
-            Some(Known::AlterDependsOnExtension)
-        }
         ("INDEX", Some("RENAME")) if has_if_exists && is(i + 1, "TO") => Some(Known::AlterIndexRename),
         ("INDEX", Some("ATTACH")) | ("TABLE", Some("ATTACH" | "DETACH")) if is(i + 1, "PARTITION") => {
             Some(Known::AlterPartitionCmd)
@@ -2261,21 +2255,6 @@ fn parse_alter_table_options(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AlterTableOptions { if_exists, name, actions })
 }
 
-/// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (gram.y `AlterObjectDependsStmt`; no `IF EXISTS`).
-/// The pg_depend extension marker is not recorded yet, so the statement is 0A000 after parsing.
-fn parse_alter_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("INDEX")?;
-    cx.object_name()?;
-    cx.word("NO");
-    cx.expect_word("DEPENDS")?;
-    cx.expect_word("ON")?;
-    cx.expect_word("EXTENSION")?;
-    cx.ident()?;
-    cx.finish()?;
-    Ok(unsupported("ALTER INDEX ... DEPENDS ON EXTENSION"))
-}
-
 /// `ALTER VIEW [IF EXISTS] name OWNER TO role` (PG `AlterTableStmt` with `OBJECT_VIEW`, `AT_ChangeOwner`).
 fn parse_alter_view_owner(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
@@ -2686,10 +2665,9 @@ mod tests {
             ok("ALTER TABLE IF EXISTS t RESET (fillfactor)"),
             ExtraStatement::AlterTableOptions { if_exists: true, .. }
         ));
-        assert_eq!(
-            ok("ALTER INDEX i NO DEPENDS ON EXTENSION plpgsql"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... DEPENDS ON EXTENSION".to_string() }
-        );
+        // Parsed by `parser_ext`, which runs it.
+        let parsed = crate::parser::parse("ALTER INDEX i NO DEPENDS ON EXTENSION plpgsql").expect("parses");
+        assert!(format!("{parsed:?}").contains("DependsOnExtension"), "{parsed:?}");
         assert!(is_extra("ALTER PROCEDURAL LANGUAGE plpgsql RENAME TO x"));
     }
 
