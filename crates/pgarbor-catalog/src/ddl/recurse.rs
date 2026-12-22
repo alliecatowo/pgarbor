@@ -66,6 +66,9 @@ impl<'a> CatalogTxn<'a> {
                 return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot add column to a partition"));
             }
         }
+        if (spec.serial.is_some() || spec.identity.is_some()) && !(if_not_exists && rel.column_by_name(&spec.name).is_some()) {
+            self.require_create_for_sequence(&rel)?;
+        }
         let Some(attnum) = self.add_column(table, spec, if_not_exists)? else { return Ok(Vec::new()) };
         let mut added = vec![(table, attnum)];
         let children = self.rec_children(table)?;
@@ -436,6 +439,12 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// A new sequence for a column of `rel` goes to the schema of the table.
+    fn require_create_for_sequence(&mut self, rel: &Relation) -> Result<()> {
+        self.require_owner(&ObjectAddress::relation(rel.oid))?;
+        self.require_schema_create(rel.namespace)
+    }
+
     /// ADD CONSTRAINT with recursion: CHECK and NOT NULL are inherited, and a primary key on a
     /// plain inheritance parent makes its columns NOT NULL in the children.
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
@@ -443,6 +452,10 @@ impl<'a> CatalogTxn<'a> {
         let partitioned = rel.kind == RelKind::PartitionedTable;
         if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
             self.not_null_for_only_primary_key(&rel, columns)?;
+        }
+        if matches!(&spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } | ConstraintSpecKind::Exclusion { .. }) {
+            self.require_owner(&ObjectAddress::relation(table))?;
+            self.require_create_for_indexes(&rel, only)?;
         }
         match &spec.kind {
             ConstraintSpecKind::NotNull { column, .. } => self.not_null_recursing(table, column, only, false, |ddl| {
@@ -802,6 +815,10 @@ impl<'a> CatalogTxn<'a> {
         self.identity_needs_partitions(table, only, "cannot add identity to a column of only the partitioned table", |r| {
             r.column_by_name(column).is_some_and(integer)
         })?;
+        let rel = self.rec_rel(table)?;
+        if rel.column_by_name(column).is_some() {
+            self.require_create_for_sequence(&rel)?;
+        }
         self.add_identity(table, column, identity)?;
         for child in self.identity_partitions(table)? {
             let rel = self.rec_rel(child)?;

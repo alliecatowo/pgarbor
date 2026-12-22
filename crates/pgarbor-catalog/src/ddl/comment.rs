@@ -527,9 +527,10 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         if let Some(new) = new_owner {
-            if !graph.is_member_of_role(cur, new)? {
+            if !graph.has_privs_of_role(cur, new)? {
                 let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be member of role \"{name}\"")));
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects to it.")));
             }
         }
         Ok(())

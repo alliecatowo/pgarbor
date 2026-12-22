@@ -593,6 +593,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn rename_function(&mut self, func: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let old = self.function_or_err(func)?;
         self.require_owner(&ObjectAddress::proc(func))?;
+        self.require_schema_create(old.namespace)?;
         let in_types = old.in_arg_types();
         let snap = self.snapshot()?;
         let clash = snap
@@ -676,10 +677,11 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn alter_function_owner(&mut self, func: Oid, new_owner: Oid) -> Result<()> {
         let old = self.function_or_err(func)?;
-        self.require_owner(&ObjectAddress::proc(func))?;
+        // Nothing changes, so nothing is checked.
         if old.owner == new_owner {
             return Ok(());
         }
+        self.require_owner(&ObjectAddress::proc(func))?;
         let snap = self.snapshot()?;
         let new_owner_name = snap
             .role(new_owner)
@@ -696,6 +698,7 @@ impl<'a> CatalogTxn<'a> {
                     format!("must be able to SET ROLE \"{new_owner_name}\""),
                 ));
             }
+            self.require_schema_create_for(new_owner, old.namespace)?;
         }
         let mut owned = old.clone();
         owned.owner = new_owner;
