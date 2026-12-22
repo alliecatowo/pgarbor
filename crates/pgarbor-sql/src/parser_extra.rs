@@ -2289,21 +2289,39 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
-/// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
+/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`),
+/// and `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] column {SET | RESET} (opts)` (PG `AT_SetOptions`,
+/// `AT_ResetOptions`). The statistics target is not stored yet, so that form is 0A000; the option forms
+/// are refused for every index by the binder.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("INDEX")?;
-    parse_if_exists(cx)?;
-    cx.object_name()?;
+    let if_exists = parse_if_exists(cx)?;
+    let name = cx.object_name()?;
     cx.expect_word("ALTER")?;
     cx.word("COLUMN");
-    if matches!(cx.peek().token, Token::Number(..)) {
+    // The grammar takes a bare column number only for SET STATISTICS.
+    let numbered = matches!(cx.peek().token, Token::Number(..));
+    if numbered {
         cx.numeric()?;
     } else {
         cx.ident()?;
+        if cx.word("RESET") {
+            cx.expect_token(&Token::LParen)?;
+            cx.comma_list(|c| dotted_name(c))?;
+            cx.expect_token(&Token::RParen)?;
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: false });
+        }
     }
     cx.expect_word("SET")?;
+    if !numbered && matches!(cx.peek().token, Token::LParen) {
+        cx.expect_token(&Token::LParen)?;
+        cx.comma_list(|c| reloption_def(c))?;
+        cx.expect_token(&Token::RParen)?;
+        cx.finish()?;
+        return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: true });
+    }
     cx.expect_word("STATISTICS")?;
     cx.signed_int()?;
     cx.finish()?;
