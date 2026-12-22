@@ -117,7 +117,8 @@ fn context_item(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     // An unknown literal stays text, so that malformed input is reported when the query runs.
     let arg = BoundArg::new(coerce::resolve_unknown_output(b, &arg)?, arg.pos);
     let ty = if ty.oid == oids::UNKNOWN { arg.ty() } else { ty };
-    if ty.oid != oids::JSONB && ty.oid != oids::JSON && !is_string(b.env, ty.oid) {
+    let base = base_type_and_typmod(b.env, ty.oid, -1).0;
+    if base != oids::JSONB && base != oids::JSON && !is_string(b.env, ty.oid) {
         return Err(at(diag::cannot_cast(&b.type_name(ty), "jsonb", None), arg.pos));
     }
     coerce::coerce_strict(b, &arg, TypeId::of(oids::JSONB), CastContext::Explicit, CoercionForm::Implicit)
