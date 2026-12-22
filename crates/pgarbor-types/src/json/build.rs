@@ -991,12 +991,15 @@ enum PathOp {
     Delete,
     InsertBefore,
     InsertAfter,
+    /// Subscript assignment: creates missing containers, pads arrays with nulls and refuses to
+    /// walk into a scalar.
+    Assign,
 }
 
 impl PathOp {
     /// PG `JB_PATH_CREATE_OR_INSERT`.
     fn creates(self) -> bool {
-        matches!(self, PathOp::Create | PathOp::InsertBefore | PathOp::InsertAfter)
+        matches!(self, PathOp::Create | PathOp::InsertBefore | PathOp::InsertAfter | PathOp::Assign)
     }
 }
 
@@ -1065,7 +1068,7 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                 Ok(i) => {
                     if last {
                         match op {
-                            PathOp::Create | PathOp::Replace => pairs[i].1 = newval.clone(),
+                            PathOp::Create | PathOp::Replace | PathOp::Assign => pairs[i].1 = newval.clone(),
                             PathOp::Delete => {
                                 pairs.remove(i);
                             }
@@ -1085,6 +1088,8 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                 Err(i) => {
                     if last && op.creates() {
                         pairs.insert(i, (elem.to_string(), newval.clone()));
+                    } else if op == PathOp::Assign {
+                        pairs.insert(i, (elem.to_string(), build_path(path, level + 1, newval)?));
                     }
                 }
             }
@@ -1096,18 +1101,24 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
             let mut front = false;
             if idx < 0 {
                 if -idx > nelems {
+                    if op == PathOp::Assign {
+                        return Err(PgError::new(
+                            SqlState::INVALID_PARAMETER_VALUE,
+                            format!("path element at position {} is out of range: {}", level + 1, idx),
+                        ));
+                    }
                     // PG INT_MIN sentinel: out-of-range negative index inserts at the front.
                     front = true;
                 } else {
                     idx += nelems;
                 }
             }
-            if !front && idx > nelems {
+            if !front && idx > nelems && op != PathOp::Assign {
                 idx = nelems;
             }
             let mut out: Vec<Jsonb> = Vec::with_capacity(items.len() + 1);
             let mut done = false;
-            if (front || nelems == 0) && last && op.creates() {
+            if (front || nelems == 0) && last && op.creates() && op != PathOp::Assign {
                 out.push(newval.clone());
                 done = true;
             }
@@ -1116,7 +1127,7 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                     done = true;
                     if last {
                         match op {
-                            PathOp::Create | PathOp::Replace => out.push(newval.clone()),
+                            PathOp::Create | PathOp::Replace | PathOp::Assign => out.push(newval.clone()),
                             PathOp::InsertBefore => {
                                 out.push(newval.clone());
                                 out.push(item);
@@ -1134,13 +1145,65 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                     out.push(item);
                 }
             }
-            if op.creates() && !done && last {
+            if op == PathOp::Assign && !done {
+                pad_nulls(&mut out, idx)?;
+                out.push(build_path(path, level + 1, newval)?);
+            } else if op.creates() && !done && last {
                 out.push(newval.clone());
             }
             Ok(Jsonb::Array(out))
         }
+        _ if op == PathOp::Assign => Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "cannot replace existing key")
+            .with_detail("The path assumes key is a composite object, but it is a scalar value.")),
         scalar => Ok(scalar),
     }
+}
+
+/// PG `JSONB_MAX_ELEMS`.
+const MAX_ELEMS: i64 = 0x3FFF_FFFF / 32;
+
+/// Appends JSON nulls until `items` has `len` elements.
+fn pad_nulls(items: &mut Vec<Jsonb>, len: i64) -> Result<()> {
+    if len >= MAX_ELEMS {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("number of jsonb array elements exceeds the maximum allowed ({MAX_ELEMS})"),
+        ));
+    }
+    let len = usize::try_from(len).unwrap_or(0);
+    if len > items.len() {
+        items.resize(len, Jsonb::Null);
+    }
+    Ok(())
+}
+
+/// PG `push_path`: the containers below a missing element, one per remaining path element (an array
+/// for an integer, else an object), with `newval` at the bottom.
+fn build_path(path: &[Option<&str>], level: usize, newval: &Jsonb) -> Result<Jsonb> {
+    let Some(elem) = path.get(level) else { return Ok(newval.clone()) };
+    let elem = elem.ok_or_else(|| null_path_error(level))?;
+    let child = build_path(path, level + 1, newval)?;
+    match parse_path_index(elem, level) {
+        Ok(index) => {
+            let mut items = Vec::new();
+            pad_nulls(&mut items, index)?;
+            items.push(child);
+            Ok(Jsonb::Array(items))
+        }
+        Err(_) => Ok(Jsonb::Object(vec![(elem.to_string(), child)])),
+    }
+}
+
+/// `container[k1][k2].. = newval` (PG `jsonb_set_element`). A SQL NULL container starts as an empty
+/// array when the first subscript is an integer, else as an empty object.
+pub fn jsonb_set_element(container: Option<&Jsonb>, path: &[String], first_is_integer: bool, newval: &Jsonb) -> Result<Jsonb> {
+    let start = match container {
+        Some(j) => j.clone(),
+        None if first_is_integer => Jsonb::Array(Vec::new()),
+        None => Jsonb::Object(Vec::new()),
+    };
+    let elems: Vec<Option<&str>> = path.iter().map(|s| Some(s.as_str())).collect();
+    set_path(start, &elems, 0, newval, PathOp::Assign)
 }
 
 fn jsonb_set_core(target: &Jsonb, path: &Array, newval: &Jsonb, create: bool) -> Result<Jsonb> {
@@ -1464,6 +1527,19 @@ mod tests {
         let tys = [TypeId::TEXT];
         let err = with_ctx(&tys, |ctx| json_build_object_fn(&args, ctx)).err().expect("error");
         assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    }
+
+    #[test]
+    fn jsonb_set_element_builds_and_pads_containers() {
+        let one = Jsonb::String("x".into());
+        let empty_object = Jsonb::Object(Vec::new());
+        let got = jsonb_set_element(None, &["2".into()], true, &one).unwrap();
+        assert_eq!(got, Jsonb::Array(vec![Jsonb::Null, Jsonb::Null, one.clone()]));
+        let got = jsonb_set_element(Some(&empty_object), &["a".into(), "1".into()], false, &one).unwrap();
+        let inner = Jsonb::Array(vec![Jsonb::Null, one.clone()]);
+        assert_eq!(got, Jsonb::Object(vec![("a".to_string(), inner)]));
+        let err = jsonb_set_element(Some(&one), &["a".into()], false, &one).unwrap_err();
+        assert_eq!(err.message, "cannot replace existing key");
     }
 
     #[test]
