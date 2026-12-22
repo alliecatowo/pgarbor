@@ -291,12 +291,6 @@ pub(super) fn bind_partition_by(
         if let Some(name) = collate {
             item.collation = Some(bind_key_collation(b, name, key_type)?);
         }
-        let own = || item.column.as_ref().and_then(|c| hierarchy.column_collation(columns, c));
-        let collation = item.collation.or(Some(item.expr_collation).filter(|c| *c != 0)).or_else(own);
-        let collatable = key_type.and_then(|t| TypeEnv::type_info(b.env, t.oid)).is_some_and(|t| t.collation == oids::DEFAULT_COLLATION);
-        if collatable && matches!(collation, None | Some(oids::DEFAULT_COLLATION)) && TypeEnv::database_text(b.env).icu {
-            return Err(PgError::unimplemented("SQL-14", "partition keys in the order of an ICU default collation"));
-        }
         if let Some(name) = written.and_then(|w| w.opclass.as_ref()) {
             let ty = key_type.map_or(0, |t| t.oid);
             let unsupported = || PgError::unimplemented("SQL-30", "a partition key with this operator class");
@@ -331,9 +325,9 @@ fn bind_key_collation(b: &mut Binder, name: &ObjectName, ty: Option<TypeId>) -> 
             ));
         }
     }
-    // Bounds are compared in code-point order, which is not the order of these collations.
-    if b.env.collation_info(oid).is_some_and(|c| !c.builtin && (!c.deterministic || c.provider == b'i')) {
-        return Err(PgError::unimplemented("SQL-14", "ICU and nondeterministic collations in partition keys"));
+    // Rows are hashed by their bytes, which keeps equal strings apart under these collations.
+    if b.env.collation_info(oid).is_some_and(|c| !c.builtin && !c.deterministic) {
+        return Err(PgError::unimplemented("SQL-14", "nondeterministic collations in partition keys"));
     }
     Ok(oid)
 }
