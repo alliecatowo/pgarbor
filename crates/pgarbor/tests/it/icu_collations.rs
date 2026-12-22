@@ -384,7 +384,7 @@ fn btree_indexes_on_nondeterministic_citext_are_refused() {
 }
 
 #[test]
-fn a_hash_class_with_an_equality_of_its_own_is_refused() {
+fn a_hash_class_with_an_equality_of_its_own_hashes_with_its_function() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(
@@ -400,8 +400,11 @@ fn a_hash_class_with_an_equality_of_its_own_is_refused() {
          CREATE OPERATOR CLASS as_citext FOR TYPE citext USING hash
              AS OPERATOR 1 =, FUNCTION 1 citext_hash(citext)",
     );
-    let refused = s.simple_query("CREATE INDEX ON c USING hash (k by_length)");
-    assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"));
+    execute(&mut s, "INSERT INTO c VALUES ('ab'), ('CD'), ('xyz')");
+    execute(&mut s, "CREATE INDEX c_length ON c USING hash (k by_length)");
+    execute(&mut s, "SET enable_seqscan = off");
+    let found = rows(&mut s, "SELECT k::text FROM c WHERE k === 'zz' ORDER BY 1");
+    assert_eq!(found, [[Datum::text("CD")], [Datum::text("ab")]]);
     execute(&mut s, "CREATE INDEX ON c USING hash (k as_citext)");
 }
 
