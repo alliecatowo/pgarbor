@@ -63,9 +63,30 @@ use crate::plan::{
 };
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
-/// `ColumnRef::attnum` of the system column `ctid`; also the bind-time name of a scan's
-/// trailing row identity slot, so user references and DML read the same value.
+/// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
+
+/// Bind-time name of a scan's row identity slot, by which UPDATE, DELETE and row locks find the stored
+/// row. No column of PostgreSQL has this number: a query cannot name it. It is not the row's `ctid`,
+/// which changes with every update.
+pub(crate) const ROWID_ATTNUM: i16 = -7;
+
+/// The row identity slot of range entry `rt`.
+pub(crate) fn rowid_slot(rt: u32) -> (BoundExpr, OutCol) {
+    (BoundExpr::column(0, rt, ROWID_ATTNUM, TypeId::TID), OutCol { name: "ctid".to_string(), ty: TypeId::TID })
+}
+
+/// Name and type of the system column `attnum`.
+pub(crate) fn system_column(attnum: i16) -> (&'static str, TypeId) {
+    match attnum {
+        CTID_ATTNUM => ("ctid", TypeId::TID),
+        -2 => ("xmin", TypeId::of(pgarbor_types::oids::XID)),
+        -3 => ("cmin", TypeId::of(pgarbor_types::oids::CID)),
+        -4 => ("xmax", TypeId::of(pgarbor_types::oids::XID)),
+        -5 => ("cmax", TypeId::of(pgarbor_types::oids::CID)),
+        _ => ("tableoid", TypeId::OID),
+    }
+}
 
 /// Plan one statement (module docs).
 pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> {
@@ -321,6 +342,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 source: source.clone(),
                 quals,
                 with_rowid: scan.with_rowid,
+                system: scan.system.clone(),
             };
             let never = is_const_false(&scan_with_quals.quals);
             let wanted = st
@@ -332,26 +354,32 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
-            let width = lp.vars.len() - usize::from(identity);
+            // Physical layout: the table's columns, the identity slot, the system columns.
+            let shown = lp.vars.len() - usize::from(identity);
+            let width = shown.saturating_sub(scan.system.len());
             node.vars = lp.vars[..width].to_vec();
             node.out = lp.out[..width].to_vec();
+            if scan.with_rowid {
+                let (var, col) = rowid_slot(scan.rt_index);
+                node.vars.push(var);
+                node.out.push(col);
+            }
+            node.vars.extend_from_slice(&lp.vars[width..shown]);
+            node.out.extend_from_slice(&lp.out[width..shown]);
             // A relation that is provably empty is never scanned. Row-identity scans (DML, row locks)
             // keep their scan: the nodes above locate the table through it.
             if never && !scan.with_rowid {
                 node = dummy_result(st, node);
             }
             if identity {
-                let mut exprs = node.vars.clone();
+                let mut exprs = lp.vars[..shown].to_vec();
                 exprs.push(BoundExpr::constant(pgarbor_types::Datum::Oid(table.oid), TypeId::OID));
                 let mut vars = lp.vars.clone();
                 let mut out = lp.out.clone();
                 if scan.with_rowid {
-                    let ctid = BoundExpr::column(0, scan.rt_index, CTID_ATTNUM, TypeId::TID);
-                    let col = OutCol { name: "ctid".to_string(), ty: TypeId::TID };
-                    node.vars.push(ctid.clone());
-                    node.out.push(col.clone());
-                    exprs.push(ctid.clone());
-                    vars.push(ctid);
+                    let (var, col) = rowid_slot(scan.rt_index);
+                    exprs.push(var.clone());
+                    vars.push(var);
                     out.push(col);
                 }
                 let est = node.est;
@@ -359,10 +387,6 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 projected.vars = vars;
                 projected.est = est;
                 node = projected;
-            }
-            if scan.with_rowid && !identity {
-                node.vars.push(BoundExpr::column(0, scan.rt_index, CTID_ATTNUM, TypeId::TID));
-                node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
             }
             Ok(node)
         }
@@ -498,7 +522,7 @@ fn is_const_false(quals: &[BoundExpr]) -> bool {
 }
 
 fn has_row_identity(node: &PlanNode) -> bool {
-    node.vars.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == CTID_ATTNUM))
+    node.vars.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == ROWID_ATTNUM))
 }
 
 /// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
@@ -520,7 +544,10 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     let mut targets = Vec::with_capacity(l.tables.len());
     for (table_oid, rt_index) in &l.tables {
         match find_rowid_slot(&child, *rt_index) {
-            Some(rowid_slot) => targets.push(LockTarget { table_oid: *table_oid, rowid_slot }),
+            Some(rowid_slot) => {
+                let system = crate::build_dml::target_system(&child.vars, 0, *rt_index);
+                targets.push(LockTarget { table_oid: *table_oid, rowid_slot, system });
+            }
             None => {
                 return Err(PgError::internal(format!(
                     "row identity of range entry {rt_index} is not available for row locking"
@@ -611,21 +638,21 @@ fn map_ordering(keys: &[SortKeySpec], exprs: &[BoundExpr], outs: &[BoundExpr]) -
 }
 
 /// The rowid slot of range entry `rt` in the output row of `node`, if `node` exposes it.
-/// Scans with rowids put it last; joins concatenate outer ++ inner (only the outer side survives
+/// Scans with rowids put it after the table's columns; joins concatenate outer ++ inner (only the outer side survives
 /// Semi/Anti joins); row-preserving nodes pass it through.
 fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
-    let is_rowid_scan = match &node.kind {
-        NodeKind::SeqScan(s) => s.with_rowid,
-        NodeKind::IndexScan(s) => s.with_rowid,
-        NodeKind::BitmapHeapScan(s) => s.with_rowid,
-        _ => false,
+    let rowid_scan = match &node.kind {
+        NodeKind::SeqScan(s) => s.with_rowid.then_some(s.system.len()),
+        NodeKind::IndexScan(s) => s.with_rowid.then_some(s.system.len()),
+        NodeKind::BitmapHeapScan(s) => s.with_rowid.then_some(s.system.len()),
+        _ => None,
     };
-    if is_rowid_scan {
+    if let Some(after) = rowid_scan {
         let of_rt = matches!(node.vars.first().map(|v| &v.kind), Some(ExprKind::Column(c)) if c.levels_up == 0 && c.rt_index == rt);
         if !of_rt {
             return None;
         }
-        return node.width().checked_sub(1).map(|w| w as u32);
+        return node.width().checked_sub(1 + after).map(|w| w as u32);
     }
     match &node.kind {
         NodeKind::Filter(_)

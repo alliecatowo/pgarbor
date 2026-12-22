@@ -43,8 +43,10 @@
 //! row (same width, `InputRef(0..n)`). The executor therefore never sees "subquery scan" nodes.
 //!
 //! ## Row identity
-//! Scans with `with_rowid = true` append one trailing slot: the row's `ctid` (`tid::from_rowid` of the storage key's
-//! rowid; amendment plan-ctid-slot). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
+//! Scans with `with_rowid = true` append one trailing slot: the row's identity (`tid::from_rowid` of the storage
+//! key's rowid; amendment plan-ctid-slot). UPDATE/DELETE/SELECT FOR UPDATE rely on it. The columns listed in
+//! `system` follow it: `ctid`, `xmin`, `cmin`, `xmax`, `cmax` of the row's version (amendment
+//! pgarbor-common-row-versions).
 //! Dropped columns appear as `Null` in the table-row part (slot = attnum - 1). `needed[i] == false`
 //! tells the scan it may leave slot `i` as `Null` without decoding.
 use pgarbor_catalog::invalidation::PlanDeps;
@@ -387,6 +389,8 @@ pub struct SeqScan {
     pub table: TableRef,
     pub filter: Option<BoundExpr>,
     pub with_rowid: bool,
+    /// System columns appended after that slot, by `attnum` (module docs).
+    pub system: Vec<i16>,
     /// Per attnum-1: the column is read by some ancestor expression (others may stay Null).
     /// v1: the planner always sets every entry to `true` (column pruning is a later optimization; the
     /// executor must still honor `false` entries by leaving the slot Null if it wants to).
@@ -483,6 +487,8 @@ pub struct IndexScan {
     pub filter: Option<BoundExpr>,
     pub direction: ScanDirection,
     pub with_rowid: bool,
+    /// System columns appended after that slot, by `attnum` (module docs).
+    pub system: Vec<i16>,
     pub needed: Vec<bool>,
 }
 
@@ -516,6 +522,8 @@ pub struct BitmapHeapScan {
     /// Remaining quals (`Filter`), AND semantics.
     pub filter: Option<BoundExpr>,
     pub with_rowid: bool,
+    /// System columns appended after that slot, by `attnum` (module docs).
+    pub system: Vec<i16>,
     pub needed: Vec<bool>,
 }
 
@@ -933,6 +941,8 @@ pub struct LockTarget {
     pub table_oid: Oid,
     /// Input slot holding that table's rowid.
     pub rowid_slot: u32,
+    /// Input slots holding system columns of the row, with their `attnum`.
+    pub system: Vec<(u32, i16)>,
 }
 
 /// `FOR UPDATE ...`: for each input row take a key lock (`KvWrite` row lock via the txn's lock hook) on
@@ -993,6 +1003,8 @@ pub struct ConflictSpec {
     /// indexes of the table).
     pub arbiter_indexes: Vec<Oid>,
     pub any_unique: bool,
+    /// System columns of the existing row that `action` reads; they follow both rows of its input.
+    pub system: Vec<i16>,
     pub action: ConflictPlanAction,
 }
 
@@ -1058,9 +1070,15 @@ pub struct ModifyTableNode {
     pub update: Option<UpdateSpec>,
     pub returning: Vec<BoundExpr>,
     pub returning_extra_from: Option<u32>,
+    /// Slots of the input row that hold system columns of the target, with their `attnum`.
+    pub target_system: Vec<(u32, i16)>,
+    /// System columns (`attnum` -1..-5) that follow every `tableoid` of the RETURNING input row: those of
+    /// the row version the change wrote, for a deleted row of the one it ended.
+    pub returning_system: Vec<i16>,
     /// The RETURNING input row of INSERT, UPDATE and DELETE ends with the rows before and after the change:
     /// `.. ++ tableoid ++ old (ncols) ++ old tableoid ++ new (ncols) ++ new tableoid`, all NULL for a row
-    /// that does not exist (amendment pgarbor-sql-returning-old-new).
+    /// that does not exist (amendment pgarbor-sql-returning-old-new). For MERGE the input row ends with
+    /// `returning_system` of the changed row, of the old and of the new one.
     pub returning_versions: bool,
     /// `ModifyOp::Merge` only (amendment pgarbor-plan-merge-wco).
     pub merge: Option<MergeSpec>,

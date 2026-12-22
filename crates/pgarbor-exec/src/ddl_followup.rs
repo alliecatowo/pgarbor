@@ -278,6 +278,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
+    ex.txn().new_storage(table);
     while let Some((rowid, old)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut counter)?;
         let mut new_row: Vec<Datum> = old.clone();
@@ -311,7 +312,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 return Err(error::check_violated_by_existing(&td.schema, &td.name, &check.name));
             }
         }
-        rowstore::write_row(ex, &td, rowid, &new_row)?;
+        rowstore::rewrite_row(ex, &td, rowid, &new_row)?;
     }
 
     for idx in &td.indexes {
@@ -407,13 +408,13 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
     let mut changed = false;
-    while let Some((rowid, mut row)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, version, mut row)) = cursor.next_version(ex, &td, None)? {
         ex.tick(&mut counter)?;
         let Some(value) = row.get_mut(slot) else {
             return Err(PgError::internal("row is shorter than its table"));
         };
         shape.walk(&ex.se().env, value, column_type)?;
-        rowstore::write_row(ex, &td, rowid, &row)?;
+        rowstore::store_version(ex, &td, rowid, &version, &row)?;
         changed = true;
     }
     if changed {

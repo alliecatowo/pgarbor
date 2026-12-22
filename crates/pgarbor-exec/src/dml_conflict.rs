@@ -27,6 +27,7 @@ use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
 use std::collections::HashSet;
 
+use pgarbor_core::locks::LockMode;
 use crate::dml_insert;
 use crate::partition;
 use crate::dml_update;
@@ -110,7 +111,13 @@ fn resolve_conflict(
     // The action's expressions number the columns of the INSERT target (`root`), whose layout a routed
     // partition (`td`) need not share: evaluate in that layout and convert the result back.
     let target = partition::convert_row(td, root, &existing);
-    let eval_row = build_eval_row(&target, &partition::convert_row(td, root, full_row));
+    // PG `ExecOnConflictLockRow`: the row is locked whether or not WHERE lets the update happen.
+    crate::rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+    let mut eval_row = build_eval_row(&target, &partition::convert_row(td, root, full_row));
+    let first = eval_row.len() as u32;
+    let system: Vec<(u32, i16)> = (first..).zip(conflict.system.iter().copied()).collect();
+    eval_row.resize(eval_row.len() + system.len(), Datum::Null);
+    ex.refresh_system_columns(&mut eval_row, td.oid, rowid, &system)?;
     if let Some(w) = where_ {
         if !eval::eval_qual(ex, w, &eval_row)? {
             return Ok(ConflictOutcome::Skipped);

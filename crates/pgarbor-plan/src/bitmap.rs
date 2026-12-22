@@ -123,6 +123,7 @@ pub(crate) fn bitmap_scan(
         recheck,
         filter: make_and(rest),
         with_rowid: scan.with_rowid,
+        system: scan.system.clone(),
         needed: vec![true; out.len()],
     };
     let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out.to_vec());

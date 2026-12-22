@@ -114,7 +114,9 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::CurrentOf(args) => {
             let at = crate::cursors::current_row(ex, args)?;
             let here = args.get(2).map(|a| eval(ex, a, row)).transpose()?;
-            Ok(Datum::Bool(matches!((at, here), (Some(at), Some(Datum::Int8(id))) if at == id as u64)))
+            // The row identity slot of the scan.
+            let here = here.filter(|d| !matches!(d, Datum::Null)).map(|d| pgarbor_types::tid::to_rowid(&d)).transpose()?;
+            Ok(Datum::Bool(at.is_some() && at == here))
         }
         ExprKind::JsonTable(_) => Err(PgError::internal("JSON_TABLE outside a FROM item")),
     }

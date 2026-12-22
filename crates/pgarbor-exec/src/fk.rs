@@ -548,6 +548,9 @@ fn referenced_row_exists(
             RowLock::Gone => false,
             RowLock::NotAvailable => return Err(row_lock_not_available(&ref_td.name)),
             RowLock::Current(img) | RowLock::Changed(img) => {
+                // PG runs `SELECT ... FOR KEY SHARE` for every row it checks.
+                ex.txn().next_command()?;
+                rowstore::mark_locked(ex, ref_td.oid, rowid, LockMode::ForKeyShare)?;
                 key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref)?
             }
         },
@@ -741,6 +744,7 @@ fn change_referencing(
     old_key: &[Datum],
     new_key: Option<&[Datum]>,
 ) -> Result<()> {
+    ex.rt.versions.next_command();
     let snapshot = ex.cx.se.env.snapshot();
     // Its BEFORE triggers may write the rows it is about to change.
     let has_triggers = snapshot

@@ -430,7 +430,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
         // its range entries) and the rest, keeping each side's physical order.
         let in_left = |v: &BoundExpr| {
             j.left.vars.contains(v)
-                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == -1 && j.left.rels.contains(&c.rt_index))
+                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::planner::ROWID_ATTNUM && j.left.rels.contains(&c.rt_index))
         };
         let (mut lv, mut lo, mut rv, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (v, o) in node.vars.iter().zip(node.out.iter()) {
@@ -684,10 +684,16 @@ fn try_index_nested_loop(
     qual_parts.extend(residual.iter().cloned());
     let nother = residual.len();
     let qual = simplify::make_and(qual_parts);
-    // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
+    // Keep the trailing slots `planner` gives a plain scan. A MERGE target can be the inner side.
     if scan.with_rowid {
-        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::TID));
-        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+        let (var, col) = crate::planner::rowid_slot(scan.rt_index);
+        inner.vars.push(var);
+        inner.out.push(col);
+    }
+    for attnum in &scan.system {
+        let (name, ty) = crate::planner::system_column(*attnum);
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, *attnum, ty));
+        inner.out.push(OutCol { name: name.to_string(), ty });
     }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
@@ -1055,7 +1061,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false,
+                with_rowid: false, system: Vec::new(),
             })),
             vars: Vec::new(),
             out: Vec::new(),
@@ -1081,7 +1087,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Table { table, is_virtual: false },
                 quals: Vec::new(),
-                with_rowid: false,
+                with_rowid: false, system: Vec::new(),
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
             out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),

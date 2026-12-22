@@ -519,7 +519,7 @@ mod tests {
             ncols: 1,
             col_types: vec![TypeId::INT4],
         };
-        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false }
+        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new() }
     }
 
     #[test]

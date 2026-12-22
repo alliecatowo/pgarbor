@@ -437,7 +437,10 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
 pub(super) const TABLEOID_ATTNUM: i16 = -6;
-pub(super) const CTID_ATTNUM: i16 = -1;
+const CTID_ATTNUM: i16 = -1;
+/// The row identity slot of an UPDATE or DELETE target, which `CURRENT OF` compares. It is not a system
+/// column of PostgreSQL, whose `ctid` changes with every update of the row.
+pub(super) const ROWID_ATTNUM: i16 = -7;
 
 /// Attach a position when one is known.
 fn at(e: PgError, pos: Option<u32>) -> PgError {
@@ -531,6 +534,21 @@ pub(super) fn system_attnum(name: &str) -> Option<i16> {
     }
 }
 
+/// The type of a system column (PG `SystemAttributeDefinition`).
+fn system_type(attnum: i16) -> TypeId {
+    match system_name(attnum) {
+        Some("ctid") => TypeId::TID,
+        Some("xmin" | "xmax") => TypeId::of(pgarbor_types::oids::XID),
+        Some("cmin" | "cmax") => TypeId::of(pgarbor_types::oids::CID),
+        _ => TypeId::OID,
+    }
+}
+
+/// The name of a system column of `attnum`.
+pub(super) fn system_name(attnum: i16) -> Option<&'static str> {
+    ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"].into_iter().find(|n| system_attnum(n) == Some(attnum))
+}
+
 /// Column references (level 0) inside an expression.
 fn collect_refs(expr: &BoundExpr) -> Vec<ColumnRef> {
     let mut out = Vec::new();
@@ -613,13 +631,7 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
         let is_relation = entry_at(scope, rt).map(|e| matches!(e.kind, RangeKind::Relation { .. })).unwrap_or(false);
         if is_relation {
-            if attnum != TABLEOID_ATTNUM && attnum != CTID_ATTNUM {
-                return Err(at(
-                    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("system column \"{name}\" is not supported by PGArbor yet")),
-                    pos,
-                ));
-            }
-            let ty = if attnum == CTID_ATTNUM { TypeId::TID } else { TypeId::OID };
+            let ty = system_type(attnum);
             let expr = BoundExpr::column(0, rt, attnum, ty);
             let refs = collect_refs(&expr);
             return Ok(Some(Found { level, expr, refs, display: (alias, name.to_string()) }));
