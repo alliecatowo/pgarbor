@@ -942,7 +942,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
 
     match (&f.sql_body, f.language == builtin::LANG_SQL) {
-        (Some(b), true) => buf.push_str(&b.sql),
+        (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
         _ => {
             buf.push_str("AS ");
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
@@ -957,6 +957,68 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
     buf.push('\n');
     Ok(Some(buf))
+}
+
+/// A stored SQL-standard routine body with parameter names put back: the body keeps parameter `n` as `$n`
+/// where PostgreSQL prints the bare name and `$0n` where it prints `routine.name`, so renaming the routine
+/// does not touch it. A parameter without a name stays `$n`.
+pub fn routine_body_display(f: &Function, sql: &str) -> Result<String> {
+    let params: Vec<&str> = f
+        .args
+        .iter()
+        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+        .map(|a| a.name.as_str())
+        .collect();
+    restore_param_names(&f.name, &params, sql)
+}
+
+fn restore_param_names(routine: &str, params: &[&str], sql: &str) -> Result<String> {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    // Inside a literal or quoted identifier: the quote, and whether backslash escapes (E'...').
+    let mut quoted: Option<(char, bool)> = None;
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        if let Some((quote, escapes)) = quoted {
+            out.push(c);
+            if escapes && c == '\\' {
+                out.extend(chars.next());
+            } else if c == quote {
+                // A doubled quote reopens the string at once.
+                quoted = None;
+                if chars.peek() == Some(&quote) {
+                    out.extend(chars.next());
+                    quoted = Some((quote, escapes));
+                }
+            }
+        } else if c == '\'' || c == '"' {
+            quoted = Some((c, c == '\'' && previous == 'E'));
+            out.push(c);
+        } else if c == '$' && !(previous.is_alphanumeric() || previous == '_') {
+            let mut digits = String::new();
+            while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                digits.push(d);
+            }
+            let name = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| params.get(i));
+            match name {
+                Some(name) if !name.is_empty() => {
+                    if digits.starts_with('0') {
+                        out.push_str(&quote_identifier(routine)?);
+                        out.push('.');
+                    }
+                    out.push_str(&quote_identifier(name)?);
+                }
+                _ => {
+                    out.push('$');
+                    out.push_str(digits.trim_start_matches('0'));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+        previous = c;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- misc
@@ -1018,6 +1080,13 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_body_parameter_names() -> Result<()> {
+        let shown = restore_param_names("fn", &["a", ""], "SELECT $1, $01, $2, '$1''$1', E'\\'$1', \"$1\"")?;
+        assert_eq!(shown, "SELECT a, fn.a, $2, '$1''$1', E'\\'$1', \"$1\"");
+        Ok(())
+    }
 
     #[test]
     fn function_detection() {
@@ -1097,6 +1166,7 @@ mod tests {
             rows: 0.0,
             body: "select a".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
@@ -1120,6 +1190,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
@@ -1214,6 +1285,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            extensions: Vec::new(),
         }
     }
 }

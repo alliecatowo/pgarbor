@@ -71,11 +71,10 @@ pub fn build_from_sorted(
     let mut last_key: Option<Vec<u8>> = None;
     for item in items {
         let (key, value) = item?;
-        if let Some(prev) = &last_key {
-            if key.as_slice() <= prev.as_slice() {
+        if let Some(prev) = &last_key
+            && key.as_slice() <= prev.as_slice() {
                 return Err(PgError::internal("bulk build input keys are not strictly ascending"));
             }
-        }
         if key.len() > max_key {
             return Err(error::key_too_large(key.len(), max_key));
         }

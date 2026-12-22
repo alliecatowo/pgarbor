@@ -220,12 +220,12 @@ fn second_open_is_locked() {
     let path = db_path(&dir);
     let c = Container::create(&path, &fast_create()).unwrap();
 
-    let e = Container::open(&path, &fast_open()).err().expect("second open must fail");
+    let e = Container::open(&path, &fast_open()).expect_err("second open must fail");
     assert_eq!(e.sqlstate, SqlState::OBJECT_IN_USE);
     assert_eq!(e.sqlstate.code(), "55006");
 
     let ro = OpenOptions { read_only: true, ..fast_open() };
-    let e = Container::open(&path, &ro).err().expect("read-only open of a locked file must fail");
+    let e = Container::open(&path, &ro).expect_err("read-only open of a locked file must fail");
     assert_eq!(e.sqlstate.code(), "55006");
 
     // The original handle is unaffected and releasing it frees the lock.
@@ -240,7 +240,7 @@ fn second_open_is_locked() {
     // A read-only handle (shared lock) excludes a writable one.
     let ro_handle = Container::open(&path, &ro).unwrap();
     assert!(ro_handle.is_read_only());
-    let e = Container::open(&path, &fast_open()).err().expect("writable open must fail");
+    let e = Container::open(&path, &fast_open()).expect_err("writable open must fail");
     assert_eq!(e.sqlstate.code(), "55006");
 }
 
@@ -458,14 +458,14 @@ fn bad_files_fail_closed() {
         })
         .collect();
     std::fs::write(&p, &junk).unwrap();
-    let e = Container::open(&p, &fast_open()).err().expect("random file must not open");
+    let e = Container::open(&p, &fast_open()).expect_err("random file must not open");
     assert_eq!(e.sqlstate, SqlState::DATA_CORRUPTED);
     assert!(e.message.contains("is not a PGArbor database"), "message: {}", e.message);
 
     // An empty file is not a database either.
     let p0 = dir.path().join("empty.pga");
     std::fs::write(&p0, b"").unwrap();
-    let e = Container::open(&p0, &fast_open()).err().expect("empty file must not open");
+    let e = Container::open(&p0, &fast_open()).expect_err("empty file must not open");
     assert_eq!(e.sqlstate.code(), "XX001");
 
     // (b) format_version 2 with a valid checksum
@@ -476,7 +476,7 @@ fn bad_files_fail_closed() {
     let crc = crc32c::crc32c(&bytes[0..88]);
     bytes[88..92].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(&good, &bytes).unwrap();
-    let e = Container::open(&good, &fast_open()).err().expect("future version must not open");
+    let e = Container::open(&good, &fast_open()).expect_err("future version must not open");
     assert_eq!(e.sqlstate, SqlState::DATA_CORRUPTED);
     assert!(e.message.contains("unsupported format version 2"), "message: {}", e.message);
 
@@ -492,7 +492,7 @@ fn bad_files_fail_closed() {
     bytes[50] ^= 0xFF; // slot 0, inside commit_seq
     bytes[4096 + 50] ^= 0xFF; // slot 1
     std::fs::write(&both, &bytes).unwrap();
-    let e = Container::open(&both, &fast_open()).err().expect("corrupt slots must not open");
+    let e = Container::open(&both, &fast_open()).expect_err("corrupt slots must not open");
     assert_eq!(e.sqlstate, SqlState::DATA_CORRUPTED);
 
     // A truncated committed region is refused as well.
@@ -507,7 +507,7 @@ fn bad_files_fail_closed() {
     let f = std::fs::OpenOptions::new().write(true).open(&trunc).unwrap();
     f.set_len(len - 8192).unwrap();
     drop(f);
-    let e = Container::open(&trunc, &fast_open()).err().expect("truncated file must not open");
+    let e = Container::open(&trunc, &fast_open()).expect_err("truncated file must not open");
     assert_eq!(e.sqlstate, SqlState::DATA_CORRUPTED);
     assert!(e.message.contains("is truncated"), "message: {}", e.message);
 }

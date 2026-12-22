@@ -215,6 +215,7 @@ fn sublink_clause_name(clause: ExprClause) -> &'static str {
         ExprClause::ColumnDefault => "DEFAULT expression",
         ExprClause::IndexExpression => "index expression",
         ExprClause::IndexPredicate => "index predicate",
+        ExprClause::StatisticsExpression => "statistics expression",
         ExprClause::ExecuteParameter => "EXECUTE parameter",
         ExprClause::CallArgument => "CALL argument",
         ExprClause::CopyWhere => "COPY FROM WHERE condition",

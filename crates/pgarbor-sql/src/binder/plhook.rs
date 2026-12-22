@@ -39,6 +39,14 @@ pub trait PlVarHook {
     fn resolve(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>>;
     /// Conflict rule (module docs).
     fn conflict(&self) -> PlConflict;
+    /// Number of `$n` parameters; a higher number is 42P02 `there is no parameter $n`. `None`: no limit.
+    fn param_count(&self) -> Option<u32> {
+        None
+    }
+    /// The statement is bound to be stored as text (see `Binder::storing_definition`).
+    fn storing_definition(&self) -> bool {
+        false
+    }
 }
 
 struct Active {
@@ -122,6 +130,16 @@ pub fn resolve_with_hook(
         (Some(c), _) => Ok(Some(c)),
         (None, v) => Ok(v),
     }
+}
+
+/// `$n` limit of the routine whose statement has source `src` ([`PlVarHook::param_count`]).
+pub fn param_limit(src: &SourceMap) -> Option<u32> {
+    with_hook(src, |h| Ok(h.param_count())).ok().flatten()
+}
+
+/// Whether the statement with source `src` is bound to be stored ([`PlVarHook::storing_definition`]).
+pub fn is_storing(src: &SourceMap) -> bool {
+    matches!(with_hook(src, |h| Ok(Some(h.storing_definition()))), Ok(Some(true)))
 }
 
 /// True when a hook is active for the statement with source `src`.

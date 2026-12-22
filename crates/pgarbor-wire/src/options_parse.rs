@@ -22,7 +22,7 @@
 //!    `_pq_.` (protocol options). Everything else (e.g. `client_encoding`, `DateStyle`, `TimeZone`,
 //!    `search_path`, `extra_float_digits`) is forwarded and validated by the session;
 //! 3. the `-c`/`--` settings of `options`, in order.
-//! Later duplicates simply come later in the list (the session applies them in order).
+//!    Later duplicates simply come later in the list (the session applies them in order).
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
 /// Split an `options` string into tokens (module docs, escaping rules).

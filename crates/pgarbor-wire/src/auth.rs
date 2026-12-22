@@ -88,7 +88,7 @@ pub fn choose_method(
         AuthPolicy::ScramSha256 => AuthMethod::Scram,
         AuthPolicy::Auto => match (peer.is_local(), verifier) {
             (true, None) => AuthMethod::Trust,
-            (true, Some(v)) if v.is_empty() => AuthMethod::Trust,
+            (true, Some("")) => AuthMethod::Trust,
             (true, Some(_)) if scram => AuthMethod::Scram,
             (true, Some(_)) if md5 => AuthMethod::Md5,
             (true, Some(_)) => AuthMethod::Trust,
