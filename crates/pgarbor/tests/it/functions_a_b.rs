@@ -53,3 +53,15 @@ fn a_posix_zone_in_date_time_input_is_not_an_unknown_zone() {
         assert_eq!(error.sqlstate.code(), "22007", "{sql}");
     }
 }
+
+#[test]
+fn format_width_stops_at_the_string_buffer_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    let error = s.simple_query("SELECT format('abc%2000000000s', 'x')").expect_err("too long");
+    assert_eq!(error.sqlstate.code(), "54000");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("Cannot enlarge string buffer containing 3 bytes by 1999999999 more bytes.")
+    );
+}
