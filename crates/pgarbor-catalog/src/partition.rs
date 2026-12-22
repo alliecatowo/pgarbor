@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn range_constraint_terms_match_oracle() {
         let (_kv, env) = crate::testing::bootstrapped().expect("env");
-        let key = |name: &str| KeyText { ty: TypeId::INT4, name: name.into(), operand: name.into() };
+        let key = |name: &str| KeyText { ty: TypeId::INT4, collation: 0, opclass: 1978, name: name.into(), operand: name.into() };
         let v = |s: &str| RangeValue::Value(s.into());
         let terms = range_terms(&env, &[key("a"), key("b")], &[v("1"), v("2")], &[v("1"), v("5")]).expect("terms");
         assert_eq!(terms, ["(a = 1)", "(b >= 2)", "(b < 5)"]);

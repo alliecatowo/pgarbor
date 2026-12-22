@@ -883,7 +883,7 @@ mod tests {
         assert!(matches!(cell(sq_schema, &sq[0], "seqmax"), Datum::Int8(m) if *m == i64::MAX));
         assert!(matches!(cell(sq_schema, &sq[0], "seqcycle"), Datum::Bool(false)));
 
-        // pg_inherits is empty in v1.
+        // No table here has a parent.
         assert!(scan_rows(&env, &PgInherits, &ScanRequest::all())?.is_empty());
         Ok(())
     }

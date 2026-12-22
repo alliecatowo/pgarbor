@@ -204,3 +204,29 @@ fn unique_index_must_use_the_partition_key_collation() {
     assert_eq!(error.message, "unique constraint on partitioned table must include all partitioning columns");
     execute(&mut s, "CREATE UNIQUE INDEX ON x(a COLLATE \"C\")");
 }
+
+#[test]
+fn partitioned_index_and_foreign_key_flags() {
+    let (_db, mut s) = setup(&[
+        "CREATE TABLE pk(a int PRIMARY KEY)",
+        "CREATE TABLE f(a int REFERENCES pk, b int) PARTITION BY LIST (b)",
+        "CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1)",
+        "CREATE TABLE plain(a int REFERENCES pk)",
+        "CREATE INDEX f_only ON ONLY f(a)",
+    ]);
+    assert_eq!(
+        lines(
+            &mut s,
+            "SELECT concat_ws('|', indisvalid, indisready, indislive) FROM pg_index WHERE indexrelid = 'f_only'::regclass"
+        ),
+        ["f|t|t"]
+    );
+    assert_eq!(
+        lines(
+            &mut s,
+            "SELECT concat_ws('|', conname, connoinherit) FROM pg_constraint
+             WHERE contype = 'f' AND conparentid = 0 AND conrelid IN ('f'::regclass, 'plain'::regclass) ORDER BY conname"
+        ),
+        ["f_a_fkey|f", "plain_a_fkey|t"]
+    );
+}
