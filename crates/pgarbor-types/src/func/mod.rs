@@ -51,6 +51,7 @@ use crate::typmod;
 use crate::uuid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
+mod helpers;
 mod io_procs;
 pub mod series;
 
@@ -312,7 +313,8 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| EVENT_TRIGGER_REWRITE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
-            .or_else(|| io_procs::lookup(p)),
+            .or_else(|| io_procs::lookup(p))
+            .or_else(|| helpers::lookup(p)),
     }
 }
 
