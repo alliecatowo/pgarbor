@@ -573,6 +573,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::EventTrigger
                 | ObjClass::Statistic
                 | ObjClass::TsDictionary
                 | ObjClass::OpClass
@@ -585,6 +586,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
+                    self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;
+                    self.forget_extension_member(a)?;
                     let holders: Vec<Extension> =
                         self.snapshot()?.user_extensions().filter(|e| e.auto_dependents.contains(&a)).cloned().collect();
                     for mut e in holders {
@@ -1000,6 +1003,8 @@ mod tests {
                 pf_eq_ops: vec![96],
                 pp_eq_ops: vec![96],
                 ff_eq_ops: vec![96],
+                check_triggers: TriggerEnabled::Origin,
+                action_triggers: TriggerEnabled::Origin,
             });
             t.put(CatalogObject::Relation(parent))?;
             t.put(CatalogObject::Relation(rel(T2, "child", RelKind::Table, 1)))?;

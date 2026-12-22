@@ -392,14 +392,71 @@ fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result
     Ok(out)
 }
 
+/// The type name of a column of an anonymous record, which carries no descriptor: the usual type of the
+/// value's representation (`text` stands for every string type).
+fn anonymous_column_type(value: &Datum) -> &'static str {
+    match value {
+        Datum::Null => "unknown",
+        Datum::Bool(_) => "boolean",
+        Datum::Int2(_) => "smallint",
+        Datum::Int4(_) => "integer",
+        Datum::Int8(_) => "bigint",
+        Datum::Float4(_) => "real",
+        Datum::Float8(_) => "double precision",
+        Datum::Numeric(_) => "numeric",
+        Datum::Text(_) => "text",
+        Datum::Bytea(_) => "bytea",
+        Datum::Bits(_) => "bit",
+        Datum::Uuid(_) => "uuid",
+        Datum::Date(_) => "date",
+        Datum::Time(_) => "time without time zone",
+        Datum::TimeTz(..) => "time with time zone",
+        Datum::Timestamp(_) => "timestamp without time zone",
+        Datum::TimestampTz(_) => "timestamp with time zone",
+        Datum::Interval(_) => "interval",
+        Datum::Json(_) => "json",
+        Datum::Jsonb(_) => "jsonb",
+        Datum::Array(_) => "anyarray",
+        Datum::Oid(_) => "oid",
+        Datum::Char(_) => "\"char\"",
+        Datum::Record(_) => "record",
+        Datum::Range(_) => "anyrange",
+        Datum::Multirange(_) => "anymultirange",
+        Datum::Geo(_) => "point",
+        Datum::TsVector(_) => "tsvector",
+        Datum::TsQuery(_) => "tsquery",
+        Datum::Inet(_) => "inet",
+        Datum::MacAddr(_) => "macaddr",
+        Datum::MacAddr8(_) => "macaddr8",
+    }
+}
+
+/// PG `record_cmp` / `record_eq`: the two values of a column must have the same type.
+fn check_similar_columns(a: &Datum, b: &Datum, column: usize) -> Result<()> {
+    if a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {}",
+            anonymous_column_type(a),
+            anonymous_column_type(b),
+            column + 1
+        ),
+    ))
+}
+
 fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
-        for ((toid, a), (_, b)) in px.iter().zip(py.iter()) {
+        for (column, ((toid, a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
             if a.is_null() && b.is_null() {
                 continue;
             }
+            // The other side can be an anonymous row kept as it is, with its own column types.
+            check_similar_columns(a, b, column)?;
             let k = classify(env, *toid)?;
             let o = cmp_nullable(env, &k, a, b, eq)?;
             if o != Ordering::Equal {
@@ -414,10 +471,11 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             "cannot compare record types with different numbers of columns",
         ));
     }
-    for (a, b) in x.iter().zip(y.iter()) {
+    for (column, (a, b)) in x.iter().zip(y.iter()).enumerate() {
         if a.is_null() && b.is_null() {
             continue;
         }
+        check_similar_columns(a, b, column)?;
         let k = infer_kind(env, if a.is_null() { b } else { a })?;
         let o = cmp_nullable(env, &k, a, b, eq)?;
         if o != Ordering::Equal {

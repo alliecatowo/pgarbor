@@ -5,6 +5,16 @@ use super::*;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
 
+/// A trigger (`pg_trigger` row). Every field after `events` was added after the first on-disk version
+/// and defaults to the only shape that version could store: an enabled BEFORE ROW trigger.
+///
+/// Invariants:
+/// - `events` is in `TriggerEvent` order without duplicates and never empty.
+/// - `columns` (`tgattr`) is only non-empty when `Update` is one of the events.
+/// - `constraint != 0` marks a constraint trigger; it is always `After` and `row`.
+/// - `when.sql` names columns as `old.x` / `new.x`; its dependencies point at `relation`'s columns.
+/// - `parent != 0` marks the clone of a partitioned table's row trigger.
+// CONTRACT
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Trigger {
     pub oid: Oid,
@@ -12,13 +22,144 @@ pub struct Trigger {
     pub function: Oid,
     pub name: String,
     pub events: Vec<TriggerEvent>,
+    #[serde(default)]
+    pub timing: TriggerTiming,
+    /// FOR EACH ROW (false: FOR EACH STATEMENT).
+    #[serde(default = "row_level")]
+    pub row: bool,
+    /// `UPDATE OF` columns in the order they were written.
+    #[serde(default)]
+    pub columns: Vec<i16>,
+    /// `TG_ARGV`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub when: Option<StoredExpr>,
+    /// `REFERENCING OLD TABLE AS`.
+    #[serde(default)]
+    pub old_table: Option<String>,
+    /// `REFERENCING NEW TABLE AS`.
+    #[serde(default)]
+    pub new_table: Option<String>,
+    /// `tgconstraint`: the pg_constraint row of a constraint trigger.
+    #[serde(default)]
+    pub constraint: Oid,
+    /// `tgconstrrelid`: the table named by `FROM`.
+    #[serde(default)]
+    pub constraint_relation: Oid,
+    #[serde(default)]
+    pub deferrable: bool,
+    #[serde(default)]
+    pub initially_deferred: bool,
+    #[serde(default)]
+    pub enabled: TriggerEnabled,
+    /// `tgparentid`.
+    #[serde(default)]
+    pub parent: Oid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn row_level() -> bool {
+    true
+}
+
+impl Trigger {
+    /// `pg_trigger.tgtype` (`pg_trigger.h` TRIGGER_TYPE_* bits).
+    pub fn type_bits(&self) -> i16 {
+        let mut bits = i16::from(self.row);
+        bits |= match self.timing {
+            TriggerTiming::Before => 2,
+            TriggerTiming::After => 0,
+            TriggerTiming::InsteadOf => 64,
+        };
+        self.events.iter().fold(bits, |b, e| b | e.type_bit())
+    }
+
+    /// Whether the trigger fires under `session_replication_role` (`replica` or not).
+    pub fn fires_for_role(&self, replica: bool) -> bool {
+        self.enabled.fires(replica)
+    }
+}
+
+/// Events in the order `pg_get_triggerdef` prints them.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TriggerEvent {
     Insert,
-    Update,
     Delete,
+    Update,
+    Truncate,
+}
+
+impl TriggerEvent {
+    pub fn type_bit(self) -> i16 {
+        match self {
+            TriggerEvent::Insert => 4,
+            TriggerEvent::Delete => 8,
+            TriggerEvent::Update => 16,
+            TriggerEvent::Truncate => 32,
+        }
+    }
+    /// `TG_OP` and the keyword of the event.
+    pub fn sql(self) -> &'static str {
+        match self {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Delete => "DELETE",
+            TriggerEvent::Update => "UPDATE",
+            TriggerEvent::Truncate => "TRUNCATE",
+        }
+    }
+}
+
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TriggerTiming {
+    #[default]
+    Before,
+    After,
+    InsteadOf,
+}
+
+impl TriggerTiming {
+    /// `TG_WHEN` and the keywords of the timing.
+    pub fn sql(self) -> &'static str {
+        match self {
+            TriggerTiming::Before => "BEFORE",
+            TriggerTiming::After => "AFTER",
+            TriggerTiming::InsteadOf => "INSTEAD OF",
+        }
+    }
+}
+
+/// `tgenabled` / `evtenabled`.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TriggerEnabled {
+    #[default]
+    Origin,
+    Disabled,
+    Replica,
+    Always,
+}
+
+impl TriggerEnabled {
+    pub fn as_char(self) -> u8 {
+        match self {
+            TriggerEnabled::Origin => b'O',
+            TriggerEnabled::Disabled => b'D',
+            TriggerEnabled::Replica => b'R',
+            TriggerEnabled::Always => b'A',
+        }
+    }
+
+    /// Whether it fires when `session_replication_role` is `replica` (or `origin` / `local`).
+    pub fn fires(self, replica: bool) -> bool {
+        match self {
+            TriggerEnabled::Always => true,
+            TriggerEnabled::Disabled => false,
+            TriggerEnabled::Origin => !replica,
+            TriggerEnabled::Replica => replica,
+        }
+    }
 }
 
 /// Persisted object kind = the kind byte of its key (`persist::keys`).

@@ -84,7 +84,7 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     }
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Insert));
+        let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Insert));
         if !by_rule {
             super::view_dml::rewrite_insert(b, &mut bound)?;
         }

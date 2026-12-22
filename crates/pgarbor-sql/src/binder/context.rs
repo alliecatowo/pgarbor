@@ -215,6 +215,12 @@ pub struct Binder<'a> {
     pub storing_definition: bool,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
+    /// Set when a view statement was retargeted at its base table and the view's `DO ALSO` rules
+    /// still have to fire (`rule_rewrite`).
+    pub also_view: Option<Oid>,
+    /// A view that DML statements take as written, without automatic updating: the second binding
+    /// that gives `DO ALSO` rules their OLD and NEW rows.
+    pub plain_view: Option<Oid>,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
@@ -259,6 +265,8 @@ impl<'a> Binder<'a> {
             expanding_views: Vec::new(),
             storing_definition: false,
             views: Vec::new(),
+            also_view: None,
+            plain_view: None,
             deps: Vec::new(),
             scratch: HashMap::new(),
             identity_groups: VecDeque::new(),

@@ -390,6 +390,11 @@ impl Txn {
         crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
     }
 
+    /// Whether this transaction already holds a row lock at least as strong as `mode` on `key`.
+    pub(crate) fn holds_row_lock(&self, key: &[u8], mode: LockMode) -> bool {
+        self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode))
+    }
+
     /// Lock a data-tree key (module docs).
     pub fn lock_key(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LockOutcome> {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));
@@ -424,11 +429,6 @@ impl Txn {
         } else {
             Ok(LockOutcome::Changed(latest))
         }
-    }
-
-    /// Whether this transaction holds exactly `mode` on the data-tree `key`.
-    pub(crate) fn holds_key(&self, key: &[u8], mode: LockMode) -> bool {
-        self.held_keys.get(key).is_some_and(|h| h.mode == mode)
     }
 
     /// Lock for UPDATE/DELETE with isolation-dependent conflict handling (module docs).

@@ -1,0 +1,259 @@
+//! Token-level checks of PostgreSQL 18's expression and select-list grammar (`gram.y`) that `sqlparser`
+//! does not make: argument counts of the function-like keywords, non-associative comparison operators,
+//! an empty `DISTINCT` list, and array constructors that mix nested lists with plain elements.
+//!
+//! Every check reports the token at which bison stops and only rejects input PostgreSQL rejects.
+use pgarbor_common::Result;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
+
+use crate::source::SourceMap;
+use crate::strict_check::is_reserved;
+use crate::syntax_error::token_problem;
+
+/// Run the checks for one query or DML statement (`toks` ends with `Token::EOF`).
+pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let words: Vec<String> = sig.iter().map(|t| unquoted_word(&t.token)).collect();
+    let stops = [
+        keyword_call_arity(&sig, &words),
+        empty_distinct(&sig, &words),
+        chained_comparison(&sig, &words),
+        mixed_array_levels(&sig, &words),
+    ];
+    // Bison stops at the first offending token of the statement.
+    match stops.into_iter().flatten().min() {
+        Some(i) => Err(token_problem(sig[i], src)),
+        None => Ok(()),
+    }
+}
+
+fn unquoted_word(t: &Token) -> String {
+    match t {
+        Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Is `sig[i]` the start of a call of the keyword at `i - 1` (`COALESCE (`, not `s.coalesce (`)?
+fn opens_keyword_call(sig: &[&TokenWithSpan], i: usize) -> bool {
+    matches!(sig[i].token, Token::LParen) && !(i >= 2 && matches!(sig[i - 2].token, Token::Period))
+}
+
+/// `COALESCE`, `GREATEST` and `LEAST` take a non-empty `expr_list`; `NULLIF` takes exactly two arguments.
+fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    for open in 1..sig.len() {
+        let name = words[open - 1].as_str();
+        if !opens_keyword_call(sig, open) || !matches!(name, "coalesce" | "greatest" | "least" | "nullif") {
+            continue;
+        }
+        if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
+            return Some(open + 1);
+        }
+        if name != "nullif" {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut commas = 0usize;
+        for (i, t) in sig.iter().enumerate().skip(open) {
+            match t.token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if commas == 0 {
+                            return Some(i);
+                        }
+                        break;
+                    }
+                }
+                Token::Comma if depth == 1 => {
+                    commas += 1;
+                    if commas == 2 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// `SELECT DISTINCT [ON (..)]` needs a target list (unlike a plain `SELECT`, whose list may be empty).
+fn empty_distinct(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    for i in 1..sig.len() {
+        if words[i] != "distinct" || words[i - 1] != "select" {
+            continue;
+        }
+        let mut next = i + 1;
+        if words.get(next).is_some_and(|w| w == "on") && matches!(sig.get(next + 1).map(|t| &t.token), Some(Token::LParen)) {
+            next = closing(sig, next + 1)? + 1;
+        }
+        let ends_list = match sig.get(next).map(|t| &t.token) {
+            Some(Token::EOF | Token::RParen) => true,
+            Some(Token::Word(_)) => matches!(
+                words[next].as_str(),
+                "from" | "where" | "group" | "having" | "window" | "union" | "intersect" | "except" | "order" | "limit"
+                    | "offset" | "fetch" | "for" | "into"
+            ),
+            _ => false,
+        };
+        if ends_list {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// Index of the bracket that closes the one at `open`.
+fn closing(sig: &[&TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in sig.iter().enumerate().skip(open) {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Comparison state of one parenthesis level.
+#[derive(Default)]
+struct Level {
+    /// A comparison operator is still open: the expression to its right has not ended.
+    compared: bool,
+    /// Inside a `SET` list, before the `=` that assigns (not compares).
+    assigning: bool,
+    /// Inside a `SET` list.
+    set_list: bool,
+}
+
+/// `%nonassoc '<' '>' '=' LESS_EQUALS GREATER_EQUALS NOT_EQUALS`: `a < b < c` stops at the second one.
+fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    let mut levels = vec![Level::default()];
+    for (i, t) in sig.iter().enumerate() {
+        match t.token {
+            Token::LParen | Token::LBracket => levels.push(Level::default()),
+            Token::RParen | Token::RBracket => {
+                levels.pop();
+                if levels.is_empty() {
+                    return None;
+                }
+            }
+            _ => {
+                let level = levels.last_mut()?;
+                match t.token {
+                    Token::Comma => {
+                        level.compared = false;
+                        level.assigning = level.set_list;
+                    }
+                    Token::Eq if level.assigning => level.assigning = false,
+                    Token::Eq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::Neq => {
+                        if level.compared {
+                            return Some(i);
+                        }
+                        level.compared = true;
+                    }
+                    // Any other reserved word ends the operand or binds looser than a comparison.
+                    Token::Word(_) if is_reserved(&words[i]) || words[i] == "set" || words[i] == "is" => {
+                        let set = words[i] == "set";
+                        *level = Level { compared: false, assigning: set, set_list: set };
+                    }
+                    Token::SemiColon => *level = Level::default(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `array_expr: '[' expr_list ']' | '[' array_expr_list ']'`: the elements of one bracket level of an
+/// `ARRAY[..]` constructor are either all nested lists or all expressions.
+fn mixed_array_levels(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+    (1..sig.len())
+        .filter(|&i| words[i - 1] == "array" && matches!(sig[i].token, Token::LBracket))
+        .find_map(|open| mixed_array_level(sig, open))
+}
+
+fn mixed_array_level(sig: &[&TokenWithSpan], open: usize) -> Option<usize> {
+    let is_list = |i: usize| matches!(sig.get(i).map(|t| &t.token), Some(Token::LBracket));
+    let nested = is_list(open + 1);
+    let end = closing(sig, open)?;
+    let mut i = open + 1;
+    while i < end {
+        // `i` is at the start of an element.
+        if is_list(i) != nested {
+            return Some(i);
+        }
+        if nested {
+            if let Some(stop) = mixed_array_level(sig, i) {
+                return Some(stop);
+            }
+        }
+        while i < end && !matches!(sig[i].token, Token::Comma) {
+            i = if matches!(sig[i].token, Token::LParen | Token::LBracket) { closing(sig, i)? + 1 } else { i + 1 };
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::parse;
+
+    fn stops_at(sql: &str, token: &str, pos: u32) {
+        let e = parse(sql).expect_err(sql);
+        assert_eq!(e.message, format!("syntax error at or near \"{token}\""), "{sql}");
+        assert_eq!(e.position, Some(pos), "{sql}");
+    }
+
+    fn accepts(sql: &str) {
+        if let Err(e) = parse(sql) {
+            panic!("{sql}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn keyword_calls_check_their_argument_count() {
+        stops_at("SELECT COALESCE() AS x", ")", 17);
+        stops_at("SELECT least ( )", ")", 16);
+        stops_at("SELECT NULLIF(1)", ")", 16);
+        stops_at("SELECT NULLIF(f(1, 2), ARRAY[1, 2], 3)", ",", 35);
+        accepts("SELECT NULLIF(f(1, 2), 3), coalesce(1), s.least()");
+    }
+
+    #[test]
+    fn comparisons_do_not_associate() {
+        stops_at("SELECT 1 < 2 < 3", "<", 14);
+        stops_at("SELECT * FROM t WHERE a = b + 1 <> c", "<>", 33);
+        stops_at("UPDATE t SET a = b = c = d", "=", 24);
+        accepts("SELECT (1 < 2) < true, a = b, c = d, 1 < 2 IS TRUE = b");
+        accepts("SELECT 1 BETWEEN 0 AND 2 < true, a = ANY (x) = true, a = b OR c = d AND e = f");
+        accepts("UPDATE t SET a = b = c, d = e = f WHERE a = b RETURNING a = b");
+        accepts("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a = 1 DO UPDATE SET a = 1 = 1, b = 2 WHERE t.a = 3");
+        accepts("SELECT CASE WHEN a = b THEN c = d ELSE e = f END FROM t JOIN u ON a = b JOIN v ON c = d");
+    }
+
+    #[test]
+    fn distinct_needs_a_target_list() {
+        stops_at("SELECT DISTINCT FROM t", "FROM", 17);
+        stops_at("SELECT DISTINCT ON (a) FROM t", "FROM", 24);
+        accepts("SELECT DISTINCT ON (a) * FROM t");
+        accepts("SELECT FROM t");
+    }
+
+    #[test]
+    fn array_levels_do_not_mix() {
+        stops_at("SELECT ARRAY[[1,2],3]", "3", 20);
+        stops_at("SELECT ARRAY[1,[2]]", "[", 16);
+        accepts("SELECT ARRAY[[1,2],[a[1],f(x[2], 3)]], ARRAY[]::int[], ARRAY[a[1], ARRAY[2]]");
+    }
+}

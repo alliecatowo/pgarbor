@@ -3,6 +3,7 @@
 //!
 //! Plain data, frozen (v1). Enforcement is pgarbor-exec's job; the catalog describes.
 use super::common::StoredExpr;
+use super::object::TriggerEnabled;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +150,12 @@ pub struct ForeignKey {
     pub pp_eq_ops: Vec<Oid>,
     #[serde(default)]
     pub ff_eq_ops: Vec<Oid>,
+    /// `tgenabled` of the internal triggers that check the referencing table.
+    #[serde(default)]
+    pub check_triggers: TriggerEnabled,
+    /// `tgenabled` of the internal triggers that act on changes of the referenced table.
+    #[serde(default)]
+    pub action_triggers: TriggerEnabled,
 }
 
 /// A constraint.

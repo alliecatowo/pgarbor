@@ -712,7 +712,7 @@ fn analyze_recursive_union(
 
     check_recursive_clauses(&cte.query, def_pos)?;
     check_rt_context(&rt, name, self_pos)?;
-    let bq = setop::bind_recursive_union(b, name, nr, rt, all)?;
+    let bq = setop::bind_recursive_union(b, name, nr, rt, right, all)?;
     finish_query(b, i, name, bq, true, materialized)
 }
 

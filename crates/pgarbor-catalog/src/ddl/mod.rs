@@ -18,6 +18,7 @@
 //! | [`view`] | CREATE [OR REPLACE] [MATERIALIZED] VIEW |
 //! | [`typedef`] | CREATE/ALTER TYPE (enum, composite), CREATE/ALTER DOMAIN |
 //! | [`function`] | CREATE [OR REPLACE] FUNCTION/PROCEDURE, ALTER FUNCTION |
+//! | [`trigger`] | CREATE/ALTER/DROP TRIGGER, ENABLE/DISABLE TRIGGER, partition clones |
 //! | [`comment`] | COMMENT ON, generic ALTER ... OWNER TO, REASSIGN/DROP OWNED |
 //! | [`grant`] | GRANT/REVOKE privileges |
 //! | [`ext`], [`ext_operator`], [`ext_aggregate`], [`ext_run`], [`ext_spec`] | extensibility objects (amendment catalog-09): operators, aggregates, operator classes/families, casts, conversions, collations, extensions |
@@ -64,6 +65,7 @@ pub mod inherit;
 pub mod partitioned;
 pub mod policy;
 pub mod range_type;
+mod recurse;
 pub mod role;
 pub mod rule;
 pub mod schema;
@@ -72,5 +74,6 @@ pub mod spec;
 pub mod statistics;
 pub mod table;
 pub mod text_search;
+pub mod trigger;
 pub mod typedef;
 pub mod view;

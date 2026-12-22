@@ -681,6 +681,15 @@ pub trait ExprRewriter {
         change: &NameChange,
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// [`ExprRewriter::rewrite`] for a trigger's WHEN condition, whose columns are written `old.x` and
+    /// `new.x`.
+    fn rewrite_trigger_condition(
+        &self,
+        expr: &StoredExpr,
+        change: &NameChange,
+        env: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
 }
 
 /// Returns every expression unchanged (tests, and statements that provably affect no expression).
@@ -689,6 +698,15 @@ pub struct NoRewrite;
 
 impl ExprRewriter for NoRewrite {
     fn rewrite(
+        &self,
+        expr: &StoredExpr,
+        _change: &NameChange,
+        _env: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(expr.clone())
+    }
+
+    fn rewrite_trigger_condition(
         &self,
         expr: &StoredExpr,
         _change: &NameChange,

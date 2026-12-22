@@ -59,7 +59,7 @@
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
-    Distinct, Ident, LimitClause, LockClause, LockType, NonBlock, ObjectName, ObjectNamePart, OrderByExpr, OrderByKind, Query,
+    Distinct, Ident, LimitClause, LockClause, NonBlock, ObjectName, ObjectNamePart, OrderByExpr, OrderByKind, Query,
     Select, SelectFlavor, SetExpr, Spanned, Table, TableFactor, TableWithJoins,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -69,8 +69,9 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::scope::{QueryScope, ScopeKind};
 use super::{coerce, cte, ddl_table, expr, from, group, order, scope, setop, target, values, window};
 use crate::diag;
+use crate::locking;
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, LockStrength, LockWait, LockingClause, OutputColumn,
+    BoundExpr, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, LockWait, LockingClause, OutputColumn,
     QueryBody, RangeEntry, RangeKind, SortKey, TargetEntry,
 };
 
@@ -710,22 +711,8 @@ enum LockSite<'a> {
 fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Result<Vec<LockingClause>> {
     let mut out: Vec<LockingClause> = Vec::with_capacity(locks.len());
     for lock in locks {
-        // `parser::key_locking_strengths` marks FOR NO KEY UPDATE / FOR KEY SHARE on the OF name.
-        let mut name_parts = lock.of.as_ref().map_or_else(Vec::new, |name| name.0.clone());
-        let keyed = matches!(
-            name_parts.first(),
-            Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::KEY_LOCK_MARK
-        );
-        if keyed {
-            name_parts.remove(0);
-        }
-        let of_name = (!name_parts.is_empty()).then_some(ObjectName(name_parts));
-        let (strength, clause) = match (&lock.lock_type, keyed) {
-            (LockType::Update, false) => (LockStrength::Update, "FOR UPDATE"),
-            (LockType::Update, true) => (LockStrength::NoKeyUpdate, "FOR NO KEY UPDATE"),
-            (LockType::Share, false) => (LockStrength::Share, "FOR SHARE"),
-            (LockType::Share, true) => (LockStrength::KeyShare, "FOR KEY SHARE"),
-        };
+        let (strength, names) = locking::decode(lock)?;
+        let clause = locking::clause_name(strength);
         match &site {
             LockSite::Values => {
                 return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to VALUES")));
@@ -738,16 +725,16 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             Some(NonBlock::Nowait) => LockWait::NoWait,
             Some(NonBlock::SkipLocked) => LockWait::SkipLocked,
         };
-        let of = match (&site, of_name.as_ref()) {
-            (LockSite::Select(s), Some(name)) => {
-                let qn = b.qual(name)?;
-                match s.range_table.iter().position(|entry| entry.alias == qn.name) {
-                    Some(idx) => vec![idx as u32 + 1],
-                    None => return Err(diag::locking_relation_missing(&qn.name, clause, qn.pos)),
+        let mut of: Vec<u32> = Vec::with_capacity(names.len());
+        if let LockSite::Select(s) = &site {
+            for id in names {
+                let name = b.ident(id);
+                match s.range_table.iter().position(|entry| entry.alias == name) {
+                    Some(idx) => of.push(idx as u32 + 1),
+                    None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),
                 }
             }
-            _ => Vec::new(),
-        };
+        }
         if let LockSite::Select(s) = &site {
             check_lockable_relations(&s.range_table, &of)?;
         }

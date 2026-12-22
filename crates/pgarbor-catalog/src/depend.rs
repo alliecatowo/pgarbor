@@ -101,8 +101,7 @@ impl DepGraph {
         }
         for t in data.triggers.values() {
             let addr = ObjectAddress::new(ObjClass::Trigger, t.oid);
-            push(&mut out, addr, ObjectAddress::new(ObjClass::Relation, t.relation), DepType::Auto);
-            push(&mut out, addr, ObjectAddress::new(ObjClass::Proc, t.function), DepType::Normal);
+            derive_trigger(t, addr, &mut out);
         }
         for e in data.ext.values() {
             derive_ext(snapshot, e, &mut out);
@@ -399,6 +398,30 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     }
     if !has_column_ref {
         push(out, me, ObjectAddress::relation(i.table), DepType::Auto);
+    }
+}
+
+/// PG `CreateTriggerFiringOn`: function (normal), table and FROM table (auto), the constraint row of a
+/// constraint trigger (internal, constraint on trigger), partition links, UPDATE OF and WHEN columns.
+fn derive_trigger(t: &Trigger, me: ObjectAddress, out: &mut Vec<DepEntry>) {
+    let table = ObjectAddress::relation(t.relation);
+    push(out, me, ObjectAddress::proc(t.function), DepType::Normal);
+    push(out, me, table, DepType::Auto);
+    if t.constraint_relation != 0 {
+        push(out, me, ObjectAddress::relation(t.constraint_relation), DepType::Auto);
+    }
+    if t.constraint != 0 {
+        push(out, ObjectAddress::constraint(t.constraint), me, DepType::Internal);
+    }
+    if t.parent != 0 {
+        push(out, me, ObjectAddress::new(ObjClass::Trigger, t.parent), DepType::PartitionPri);
+        push(out, me, table, DepType::PartitionSec);
+    }
+    for c in &t.columns {
+        push(out, me, ObjectAddress::column(t.relation, *c), DepType::Normal);
+    }
+    if let Some(w) = &t.when {
+        push_expr_normal(out, me, w);
     }
 }
 
