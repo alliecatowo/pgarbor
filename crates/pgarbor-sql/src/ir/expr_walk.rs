@@ -11,8 +11,10 @@
 //! (its `test` expression is). Planner code that needs correlation analysis walks the subquery
 //! explicitly and adjusts `levels_up` itself.
 use super::expr::*;
-use pgarbor_common::Result;
-use pgarbor_types::catalog_data::Volatility;
+use pgarbor_common::{Oid, Result};
+use pgarbor_types::cast::{CastPlan, CastStep};
+use pgarbor_types::catalog_data::{builtin_cast, builtin_proc, builtin_type, procs_named, CastMethod, Volatility};
+use pgarbor_types::TypeId;
 
 impl BoundExpr {
     /// Call `f` on every direct child expression.
@@ -507,14 +509,19 @@ impl BoundExpr {
         self.any(&mut |e| matches!(e.kind, ExprKind::Param(_)))
     }
     /// Worst volatility of any function/operator in the tree (`Immutable` for pure trees).
-    /// SQL value functions are STABLE; sub-links are treated as VOLATILE (sub-queries are opaque).
+    /// SQL value functions are STABLE; sub-links are treated as VOLATILE (sub-queries are opaque); a cast
+    /// is as volatile as the cast, input and output functions it calls.
     pub fn volatility(&self) -> Volatility {
         let mut worst = Volatility::Immutable;
         self.walk(&mut |e| {
             let v = match &e.kind {
-                ExprKind::FuncCall(f) => f.volatility,
-                ExprKind::Op(o) => o.op.volatility,
-                ExprKind::Cast(c) => c.plan.user_volatility(),
+                ExprKind::FuncCall(f) => {
+                    text_conversion_volatility(f.func, f.args.iter()).unwrap_or(f.volatility)
+                }
+                ExprKind::Op(o) => {
+                    text_conversion_volatility(o.op.proc, o.args.iter()).unwrap_or(o.op.volatility)
+                }
+                ExprKind::Cast(c) => cast_volatility(&c.plan),
                 ExprKind::DistinctFrom(d) => d.eq.volatility,
                 ExprKind::NullIf(n) => n.eq.volatility,
                 ExprKind::ScalarArrayOp(s) => s.op.volatility,
@@ -540,6 +547,55 @@ impl BoundExpr {
             true
         });
     }
+}
+
+/// Volatility of the built-in SQL-language functions whose body only converts an argument to `text` and
+/// passes it to an immutable function (`text || anynonarray`, `quote_literal(anyelement)`, ...). They are
+/// declared STABLE, but PG inlines the body first, so what counts is the output function of each
+/// argument's type: `1 || 'x'` is immutable, `now() || 'x'` is not. `None` for every other function.
+fn text_conversion_volatility<'e>(proc: Oid, args: impl Iterator<Item = &'e BoundExpr>) -> Option<Volatility> {
+    const QUOTE_LITERAL: Oid = 1285;
+    const QUOTE_NULLABLE: Oid = 1290;
+    const TEXTANYCAT: Oid = 2003;
+    const ANYTEXTCAT: Oid = 2004;
+    if !matches!(proc, QUOTE_LITERAL | QUOTE_NULLABLE | TEXTANYCAT | ANYTEXTCAT) {
+        return None;
+    }
+    Some(args.map(|a| to_text_volatility(a.ty.oid)).max().unwrap_or(Volatility::Immutable))
+}
+
+/// Volatility of `x::text` for a value of type `ty`.
+fn to_text_volatility(ty: Oid) -> Volatility {
+    match builtin_cast(ty, TypeId::TEXT.oid) {
+        Some(c) if c.method == CastMethod::Binary => Volatility::Immutable,
+        Some(c) if c.method == CastMethod::Function => builtin_proc(c.func).map_or(Volatility::Stable, |p| p.volatility),
+        _ if ty == TypeId::TEXT.oid => Volatility::Immutable,
+        _ => io_volatility(ty, false),
+    }
+}
+
+/// Worst volatility of the functions a cast calls.
+fn cast_volatility(plan: &CastPlan) -> Volatility {
+    plan.steps
+        .iter()
+        .map(|step| match step {
+            CastStep::Func { proc, volatility, .. } => builtin_proc(*proc).map_or(*volatility, |p| p.volatility),
+            CastStep::ViaIo { from, to } => io_volatility(from.oid, false).max(io_volatility(to.oid, true)),
+            CastStep::ArrayCoerce { elem_plan } => cast_volatility(elem_plan),
+            CastStep::Relabel | CastStep::RecordCoerce { .. } | CastStep::Typmod { .. } | CastStep::DomainCheck { .. } => {
+                Volatility::Immutable
+            }
+        })
+        .max()
+        .unwrap_or(Volatility::Immutable)
+}
+
+/// Volatility of a type's input or output function. Types made by users (enums, domains, ranges,
+/// composites and their arrays) all convert through STABLE functions.
+fn io_volatility(ty: Oid, input: bool) -> Volatility {
+    let Some(t) = builtin_type(ty) else { return Volatility::Stable };
+    let name = if input { t.input } else { t.output };
+    procs_named(name).map(|p| p.volatility).max().unwrap_or(Volatility::Stable)
 }
 
 /// Child visitors of the SQL/JSON nodes; `$($m:tt)?` selects shared or mutable access.
@@ -630,7 +686,7 @@ fn map_vec(v: Vec<BoundExpr>, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgarbor_types::{Datum, TypeId};
+    use pgarbor_types::Datum;
 
     fn int(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)

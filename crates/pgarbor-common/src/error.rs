@@ -58,6 +58,7 @@ impl SqlState {
     pub const INVALID_CATALOG_NAME: SqlState = SqlState(*b"3D000");
     pub const INVALID_CURSOR_NAME: SqlState = SqlState(*b"34000");
     pub const INVALID_SCHEMA_NAME: SqlState = SqlState(*b"3F000");
+    pub const INVALID_SCHEMA_DEFINITION: SqlState = SqlState(*b"42P15");
     pub const TRANSACTION_ROLLBACK: SqlState = SqlState(*b"40000");
     pub const SERIALIZATION_FAILURE: SqlState = SqlState(*b"40001");
     pub const DEADLOCK_DETECTED: SqlState = SqlState(*b"40P01");

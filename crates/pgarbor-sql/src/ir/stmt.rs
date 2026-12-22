@@ -1002,7 +1002,9 @@ pub enum BoundStatement {
     Truncate(BoundTruncate),
 
     // --- DDL ---
-    CreateSchema { name: String, owner: Oid, if_not_exists: bool },
+    /// `elements`: the schema elements in written order, bound by the executor one after another once the
+    /// schema exists (`schema_elements::arrange`).
+    CreateSchema { name: String, owner: Oid, if_not_exists: bool, elements: Vec<crate::parser::RawStatement> },
     CreateTable(Box<CreateTableSpec>),
     CreateIndex(Box<IndexSpec>),
     CreateView(Box<BoundCreateView>),
