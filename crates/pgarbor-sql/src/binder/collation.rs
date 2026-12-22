@@ -440,8 +440,9 @@ impl Assign<'_, '_> {
                     let q = Arc::make_mut(q);
                     // The columns of a recursive query are those of its first arm.
                     if let (true, QueryBody::SetOp(s)) = (cte.recursive, &mut q.body) {
-                        let ctes = &mut q.ctes;
-                        let first = self.with(ctes, |a| a.arm(&mut s.left))?;
+                        // A copy: the walk replaces `pg_collation_for` calls, and the whole query is walked next.
+                        let mut seed = s.left.clone();
+                        let first = self.with(&mut q.ctes, |a| a.arm(&mut seed))?;
                         self.set_cte(i, first);
                     }
                     self.arm(q)?

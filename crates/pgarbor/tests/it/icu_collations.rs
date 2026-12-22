@@ -598,3 +598,14 @@ fn a_hypothetical_set_aggregate_leaves_its_operands_as_they_evaluate() {
         assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(rank)]], "{sql}");
     }
 }
+
+#[test]
+fn a_recursive_seed_keeps_the_collation_of_pg_collation_for() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE r(v text COLLATE ci); INSERT INTO r VALUES ('a')");
+    let sql = "WITH RECURSIVE t(v) AS (SELECT v FROM r WHERE pg_collation_for(v) = 'CI' UNION ALL SELECT v FROM t WHERE false)
+               SELECT v FROM t";
+    assert_eq!(lines(&mut s, sql), ["a"]);
+}
