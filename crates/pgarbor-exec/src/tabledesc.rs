@@ -538,7 +538,8 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
     let mut exclusion = Vec::new();
-    for oid in i.constraint.and_then(|co| snap.constraint(co)).map(|c| c.exclusion_ops.as_slice()).unwrap_or_default() {
+    let ops = i.constraint.and_then(|co| snap.constraint(co)).map(|c| c.exclusion_ops.as_slice()).unwrap_or_default();
+    for (oid, key) in ops.iter().zip(i.key_columns()) {
         let op = se.env.operator_info(*oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for operator {oid}")))?;
         exclusion.push(OpRef {
             op: op.oid,
@@ -546,7 +547,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
             name: op.name,
             volatility: Volatility::Immutable,
             strict: true,
-            collation: 0,
+            collation: key.entry_collation,
         });
     }
     Ok(IndexDesc {
