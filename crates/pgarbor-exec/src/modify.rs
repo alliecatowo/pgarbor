@@ -161,7 +161,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     } else if b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::View) {
     let read = &n.target.table.select_cols;
     if !read.is_empty() {
-        let whole = read.iter().any(|a| *a <= 0);
+        let whole = read.contains(&0);
         perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::SELECT, if whole { &[] } else { read }, as_user)?;
         }
     }

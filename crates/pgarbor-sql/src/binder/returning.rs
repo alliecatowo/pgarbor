@@ -149,7 +149,7 @@ fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<AccessNeeded>
             if let ExprKind::Column(c) = &e.kind {
                 if c.levels_up == depth && c.rt_index != 0 && rts.contains(&c.rt_index) {
                     read.select = true;
-                    if c.attnum > 0 {
+                    if c.attnum != 0 {
                         read.select_cols.push(c.attnum);
                     }
                 }

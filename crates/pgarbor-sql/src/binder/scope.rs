@@ -419,7 +419,7 @@ pub fn mark_access(access: &mut AccessNeeded, kind: AccessKind, attnum: i16) {
         AccessKind::Update => (&mut access.update, &mut access.update_cols),
     };
     *flag = true;
-    if attnum > 0 && !list.contains(&attnum) {
+    if attnum != 0 && !list.contains(&attnum) {
         list.push(attnum);
         list.sort_unstable();
     }
@@ -641,8 +641,10 @@ fn item_column(b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name
         // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
         // A view has no system columns: `old` of its rules, or the view as the target of a statement.
         let is_relation = entry_at(scope, rt).is_some_and(|e| {
-            matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
-                if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
+            // A table with row security is one too, whatever stands in for it.
+            e.access.rls_wrapper
+                || matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
+                    if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
         });
         if is_relation {
             let ty = system_type(attnum);

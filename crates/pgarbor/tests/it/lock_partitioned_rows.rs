@@ -58,7 +58,7 @@ fn every_member_row_is_locked() {
     assert_eq!(refused(&mut b, "SELECT * FROM p WHERE id > 10 FOR SHARE NOWAIT"), not_available("p2"));
     assert_eq!(text(&mut b, "SELECT id::text FROM p FOR UPDATE SKIP LOCKED"), "");
     execute(&mut a, "ROLLBACK; BEGIN; SELECT * FROM p2 WHERE id = 11 FOR UPDATE");
-    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED"), "1 2 12");
+    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY p.id LIMIT 3 FOR UPDATE SKIP LOCKED"), "1 2 12");
     execute(&mut a, "ROLLBACK; BEGIN");
     assert_eq!(text(&mut a, "SELECT (par, tableoid::regclass)::text FROM par ORDER BY id FOR UPDATE"), r#"("(1,par)",par) ("(2,kid)",kid)"#);
     assert_eq!(refused(&mut b, "SELECT * FROM kid FOR UPDATE NOWAIT"), not_available("kid"));
@@ -74,11 +74,11 @@ fn a_join_locks_the_rows_it_returns() {
     execute(&mut a, "BEGIN");
     let join = "SELECT (p.id, j.id)::text FROM p JOIN j USING (k) WHERE p.id = 11 ORDER BY 1";
     assert_eq!(text(&mut a, &format!("{join} FOR UPDATE")), "(11,1) (11,11) (11,2)");
-    assert_eq!(text(&mut b, "SELECT id::text FROM j ORDER BY id FOR UPDATE SKIP LOCKED"), "12");
-    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY id FOR UPDATE SKIP LOCKED"), "1 2 12");
+    assert_eq!(text(&mut b, "SELECT id::text FROM j ORDER BY j.id FOR UPDATE SKIP LOCKED"), "12");
+    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY p.id FOR UPDATE SKIP LOCKED"), "1 2 12");
     execute(&mut a, &format!("ROLLBACK; BEGIN; {join} FOR UPDATE OF p"));
-    assert_eq!(text(&mut b, "SELECT id::text FROM j ORDER BY id FOR UPDATE SKIP LOCKED"), "1 2 11 12");
-    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY id FOR UPDATE SKIP LOCKED"), "1 2 12");
+    assert_eq!(text(&mut b, "SELECT id::text FROM j ORDER BY j.id FOR UPDATE SKIP LOCKED"), "1 2 11 12");
+    assert_eq!(text(&mut b, "SELECT id::text FROM p ORDER BY p.id FOR UPDATE SKIP LOCKED"), "1 2 12");
     assert_eq!(
         text(&mut b, "SELECT p.id || j.w FROM p JOIN j USING (id) ORDER BY p.id FOR UPDATE SKIP LOCKED"),
         "1j1 2j2 12j12"
@@ -156,5 +156,5 @@ fn a_cursor_knows_the_partition_of_its_row() {
     execute(&mut a, "UPDATE p SET v = 'here' WHERE CURRENT OF c");
     assert_eq!(text(&mut a, "SELECT p::text FROM p WHERE v = 'here'"), "(11,here,1)");
     execute(&mut a, "MOVE 1 IN c; DELETE FROM p2 WHERE CURRENT OF c");
-    assert_eq!(text(&mut a, "SELECT id::text FROM p ORDER BY id"), "1 2 11");
+    assert_eq!(text(&mut a, "SELECT id::text FROM p ORDER BY p.id"), "1 2 11");
 }

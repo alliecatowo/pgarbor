@@ -105,6 +105,10 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
+            // System columns have no ACL of their own: the privilege has to be on the table.
+            if attnum < 0 {
+                return Err(permission_denied_for(relation_word(r.kind), &r.name));
+            }
             let col = r.columns.iter().find(|c| c.attnum == attnum).ok_or_else(|| {
                 PgError::new(
                     SqlState::UNDEFINED_COLUMN,
@@ -133,7 +137,16 @@ pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<(
 /// `SELECT` on the columns a statement references. A query that reads rows but no column
 /// (`count(*)`) needs `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
 pub(crate) fn require_select(se: &SessionEnv, rel: Oid, referenced: &[i16], check_as: Option<Oid>) -> Result<()> {
-    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, check_as);
+    require_on_columns(se, rel, acl_mode::SELECT, referenced, check_as)
+}
+
+/// `UPDATE` on a table whose rows a query locks, or on any one of its columns.
+pub(crate) fn require_row_locks(se: &SessionEnv, rel: Oid, check_as: Option<Oid>) -> Result<()> {
+    require_on_columns(se, rel, acl_mode::UPDATE, &[], check_as)
+}
+
+fn require_on_columns(se: &SessionEnv, rel: Oid, mode: u32, referenced: &[i16], check_as: Option<Oid>) -> Result<()> {
+    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, mode, columns, check_as);
     if !referenced.is_empty() || rel < FIRST_NORMAL_OID {
         return check(referenced);
     }

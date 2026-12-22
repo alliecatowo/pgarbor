@@ -69,7 +69,7 @@ use sqlparser::ast::{
 use super::context::{Binder, ExprCtx};
 use super::{coerce, cte, expr, expr_func, join, scope, select, types, values};
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
+use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
 use crate::names::QualName;
 use crate::parser;
 
@@ -970,6 +970,17 @@ fn sample_args(f: &Function) -> Result<Vec<&Expr>> {
     }
 }
 
+/// The table of a range entry, which row security may have put into a sub-select. The planner takes it out again
+/// (`secured_table`), so what is stored there belongs to the level of `entry` itself.
+fn sampled_table(entry: &mut RangeEntry) -> Option<&mut RangeKind> {
+    if !entry.access.rls_wrapper {
+        return Some(&mut entry.kind);
+    }
+    let RangeKind::Subquery { query } = &mut entry.kind else { return None };
+    let QueryBody::Select(sel) = &mut query.body else { return None };
+    sel.range_table.first_mut().map(|table| &mut table.kind)
+}
+
 /// PG `transformRangeTableSample`: check the relation kind, the method and the argument count, then
 /// bind the arguments, which see no other item of this FROM level.
 fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, clause: SampleClause<'_>) -> Result<()> {
@@ -984,7 +995,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     };
     let FromItem::Range(rt) = item else { return Err(wrong_object()) };
     let index = (*rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("invalid range table index"))?;
-    let oid = match b.scope_mut()?.range_table.get(index).map(|e| &e.kind) {
+    let oid = match b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
         Some(RangeKind::Relation {
             oid, rel_kind: RelKind::Table | RelKind::MatView | RelKind::PartitionedTable, ..
         }) => *oid,
@@ -1049,7 +1060,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
         item.lateral_ok = ok;
     }
     let bound = bound?;
-    if let Some(RangeKind::Relation { sample, .. }) = b.scope_mut()?.range_table.get_mut(index).map(|e| &mut e.kind) {
+    if let Some(RangeKind::Relation { sample, .. }) = b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
         *sample = Some(Box::new(bound));
     }
     Ok(())
