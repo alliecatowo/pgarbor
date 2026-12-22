@@ -127,3 +127,17 @@ fn both_sides_of_a_temporal_reference_use_period() {
         fails(&mut s, &format!("CREATE TABLE bad(i int4range, v daterange, t tsrange, FOREIGN KEY {key})"), code, message);
     }
 }
+
+#[test]
+fn no_index_reads_a_virtual_generated_column() {
+    let (_db, mut s) = session();
+    let refused = |what: &str| format!("{what} on virtual generated columns are not supported");
+    let column = "i int4range, a int, r int4range GENERATED ALWAYS AS (int4range(a, a + 1)) VIRTUAL, n int GENERATED ALWAYS AS (a + 1) VIRTUAL";
+    fails(&mut s, &format!("CREATE TABLE v({column}, PRIMARY KEY (i, r WITHOUT OVERLAPS))"), "0A000", &refused("primary keys"));
+    fails(&mut s, &format!("CREATE TABLE v({column}, UNIQUE (n))"), "0A000", &refused("unique constraints"));
+    run(&mut s, &format!("CREATE TABLE v({column})"));
+    fails(&mut s, "ALTER TABLE v ADD PRIMARY KEY (n)", "0A000", &refused("primary keys"));
+    for index in ["v(n)", "v((n + 1))", "v(a) WHERE n > 1", "v(a) INCLUDE (n)"] {
+        fails(&mut s, &format!("CREATE INDEX ON {index}"), "0A000", &refused("indexes"));
+    }
+}

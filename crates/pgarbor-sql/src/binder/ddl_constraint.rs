@@ -334,7 +334,11 @@ fn key_columns(b: &mut Binder, cols: &[IndexColumn]) -> Result<(Vec<String>, boo
 /// The column of `WITHOUT OVERLAPS` is a range or multirange, and not the only one. A column that does
 /// not exist is reported by the caller.
 fn check_period_key(b: &Binder, columns: &[String], period: bool, tctx: &ConstraintTableCtx) -> Result<()> {
-    let type_of = |name: &String| tctx.columns.iter().find(|(n, _)| n == name).map(|(_, ty)| ty.oid);
+    // A system column is found too, and none is a range.
+    let type_of = |name: &String| match tctx.columns.iter().find(|(n, _)| n == name) {
+        Some((_, ty)) => Some(ty.oid),
+        None => pgarbor_catalog::ddl::common::is_system_column_name(name).then_some(0),
+    };
     let types: Option<Vec<Oid>> = columns.iter().map(type_of).collect();
     let Some(last) = types.filter(|_| period).and_then(|types| types.last().copied()) else { return Ok(()) };
     let base = b.env.type_info(base_type(b.env, last));
