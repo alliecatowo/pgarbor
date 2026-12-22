@@ -65,6 +65,8 @@ pub enum KeyRule {
     GinJsonb,
     /// One entry per path from the root to a scalar of a jsonb document; always rechecked.
     GinJsonbPath,
+    /// One entry per distinct lexeme of a tsvector; always rechecked (`@@` only).
+    GinTsVector,
 }
 
 impl KeyRule {
@@ -78,6 +80,7 @@ impl KeyRule {
             // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
             KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
             KeyRule::GinJsonbPath => strategy == 7,
+            KeyRule::GinTsVector => strategy == 1,
         }
     }
     /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
@@ -180,6 +183,7 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
             "array_ops" => Some(KeyRule::GinArray),
             "jsonb_ops" => Some(KeyRule::GinJsonb),
             "jsonb_path_ops" => Some(KeyRule::GinJsonbPath),
+            "tsvector_ops" => Some(KeyRule::GinTsVector),
             _ => None,
         },
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
@@ -209,6 +213,12 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
             env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
         }
         KeyRule::Ordered | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
+        // The key is the tsvector itself; a text column has no default class here, and an explicit
+        // class on any other type is refused.
+        KeyRule::GinTsVector => {
+            let base = pgarbor_types::registry::base_type(env, ty.oid);
+            return if base == pgarbor_types::oids::TSVECTOR { Ok(rule) } else { Err(missing()) };
+        }
     };
     match stored {
         Some(oid) if keycodec::can_encode(env, oid) => Ok(rule),

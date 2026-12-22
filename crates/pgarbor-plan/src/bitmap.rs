@@ -333,6 +333,8 @@ fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr
         }
         // The operators of these classes take fixed types (jsonb, text, text[]).
         KeyRule::GinJsonb | KeyRule::GinJsonbPath => Some(value.clone()),
+        // `@@` takes a tsquery on the right; any other type is left to the filter.
+        KeyRule::GinTsVector => (registry::base_type(env, value.ty.oid) == oids::TSQUERY).then(|| value.clone()),
     }
 }
 
