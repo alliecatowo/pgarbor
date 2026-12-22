@@ -13,6 +13,7 @@ pub mod ltree;
 pub mod pg_trgm;
 pub mod xml2;
 
+use crate::text::locale::Ctype;
 use crate::array::Array;
 use crate::context::{IoConfig, TypeEnv};
 use crate::datum::Datum;
@@ -137,9 +138,9 @@ impl Order {
         })
     }
 
-    pub fn compare(self, a: &str, b: &str) -> Result<Ordering> {
+    pub fn compare(self, ctype: Ctype, a: &str, b: &str) -> Result<Ordering> {
         Ok(match self {
-            Order::Citext => citext::fold(a).cmp(&citext::fold(b)),
+            Order::Citext => citext::fold(ctype, a).cmp(&citext::fold(ctype, b)),
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
             Order::Ltree => ltree::compare(a, b),
@@ -153,9 +154,9 @@ impl Order {
     }
 
     /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]).
-    pub fn key(self, value: &str) -> Result<Vec<u8>> {
+    pub fn key(self, ctype: Ctype, value: &str) -> Result<Vec<u8>> {
         Ok(match self {
-            Order::Citext => citext::fold(value).into_bytes(),
+            Order::Citext => citext::fold(ctype, value).into_bytes(),
             Order::Cube => cube::Cube::parse(value)?.equality_key(),
             Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
             Order::Ltree => ltree::sort_key(value),
@@ -181,7 +182,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         return Ok(out);
     }
     let found = match symbol.split_once('_') {
-        Some(("hstore", _)) => hstore::call(symbol, args)?,
+        Some(("hstore", _)) => hstore::call(session.env.database_text().encoding, symbol, args)?,
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
         Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,
@@ -189,7 +190,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     };
     let found = match found {
         Some(out) => Some(out),
-        None => match ltree::call(symbol, args)? {
+        None => match ltree::call(session.env.database_text().encoding, symbol, args)? {
             Some(out) => Some(out),
             None => match pg_trgm::call(session, symbol, args)? {
                 Some(out) => Some(out),

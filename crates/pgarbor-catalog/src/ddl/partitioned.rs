@@ -173,7 +173,7 @@ impl<'a> CatalogTxn<'a> {
             }
             existing.push((n, b.resolve(&env, &types)?));
         }
-        partition::check_new_partition_bound(&env, &types, name, &new_bound, &existing, positions)?;
+        partition::check_new_partition_bound(&env, &partition::key_orders(&env, &prel), name, &new_bound, &existing, positions)?;
         if let (Some(def), false) = (default_part, bound.is_default()) {
             self.follow_up(FollowUp::ValidatePartitionRows { table: def, default_update: true });
         }

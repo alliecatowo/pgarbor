@@ -26,7 +26,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::stats::index_pages;
 use pgarbor_catalog::model::IndexMethod;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
@@ -252,13 +252,34 @@ fn has_entries(td: &TableDesc) -> bool {
     td.indexes.iter().any(|i| i.method != IndexMethod::Brin)
 }
 
+/// What an UPDATE makes of a row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Update {
+    /// The indexes need an entry for the new version wherever it is.
+    entry: bool,
+    /// Bytes of the new version.
+    size: usize,
+    changed: bool,
+}
+
+impl Update {
+    pub(crate) fn of(ex: &Executor, td: &TableDesc, old: &[Datum], new: &[Datum]) -> Result<Update> {
+        // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
+        let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
+        let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
+        let (size, _) = stored_row(&ex.cx.se.env, &stored_columns(td), new)?;
+        Ok(Update { entry, size, changed: changed.contains(&true) })
+    }
+
+    pub(crate) fn placement(&self) -> crate::rowstore::Placement {
+        let per_page = CAPACITY / (max_align(self.size) + LINE_POINTER);
+        crate::rowstore::Placement { per_page: per_page as u64, heap_only: !self.entry }
+    }
+}
+
 /// The row was updated in place of `old`, whose version stays on its page.
-pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum], new: &[Datum]) -> Result<()> {
-    // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
-    let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
-    let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
-    let (size, _) = stored_row(&ex.se().env, &stored_columns(td), new)?;
-    add_version(ex, td, rowid, old, entry, size, changed.contains(&true))
+pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum], update: &Update) -> Result<()> {
+    add_version(ex, td, rowid, old, update.entry, update.size, update.changed)
 }
 
 /// Whether the index uses one of these columns: as key, in INCLUDE, in an expression or its predicate.
@@ -621,17 +642,17 @@ fn flag(pages: &mut Vec<bool>, page: u32) {
     pages[page] = true;
 }
 
-/// Survey the rows of `td`, handing each to `each`.
-pub(crate) fn survey(ex: &mut Executor, td: &TableDesc, mut each: impl FnMut(Vec<Datum>)) -> Result<HeapSpace> {
+/// Survey the rows of `td`, handing each with its version to `each`.
+pub(crate) fn survey(ex: &mut Executor, td: &TableDesc, mut each: impl FnMut(&RowHeader, Vec<Datum>)) -> Result<HeapSpace> {
     let columns = stored_columns(td);
     let mut survey = Survey::open(ex.cx, td)?;
-    let mut cursor = HeapCursor::new(td.oid);
+    let mut cursor = HeapCursor::by_rowid(td.oid);
     let mut ticks = 0u32;
-    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+    while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
         let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
         survey.row(ex.cx, rowid, size, chunks)?;
-        each(row);
+        each(&version, row);
     }
     survey.finish(ex.cx)
 }
@@ -643,7 +664,7 @@ pub(crate) struct Visibility(Option<HeapSpace>);
 impl Visibility {
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc) -> Result<Visibility> {
         let vacuumed = ex.se().env.snapshot().relation_stats(td.oid).is_some_and(|s| s.visible_below > 0);
-        Ok(Visibility(if vacuumed { Some(survey(ex, td, drop)?) } else { None }))
+        Ok(Visibility(if vacuumed { Some(survey(ex, td, |_, _| {})?) } else { None }))
     }
 
     /// Whether row `rowid` is on an all-visible page.
@@ -828,6 +849,11 @@ impl HeapSpace {
 }
 
 impl Vacuumed {
+    /// The line pointers of dead rows stay.
+    pub(crate) fn keeps_dead(&self) -> bool {
+        self.keep_entries
+    }
+
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.
     pub(crate) fn apply(self, cx: &mut ExecContext, indexes: &[(Oid, u32, u32)]) -> Result<()> {
         if self.records {
@@ -875,19 +901,7 @@ impl Vacuumed {
 pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Result<()> {
     cx.txn.note_new_storage(relation, false);
     let (start, end) = record_range(relation);
-    let mut lower = Bound::Included(start);
-    loop {
-        cx.txn.check_interrupts()?;
-        let (from, to) = (lower.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
-        let batch = if latest { cx.txn.latest_scan_vec(from, to, BATCH)? } else { kv_scan_vec(&*cx.txn, from, to, BATCH)? };
-        for (key, _) in &batch {
-            cx.txn.delete(key)?;
-        }
-        match batch.into_iter().last() {
-            Some((key, _)) => lower = Bound::Excluded(key),
-            None => return Ok(()),
-        }
-    }
+    crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
 }
 
 /// `index` was just built from the live rows of `table`: it has no entries of rows that are dead now.

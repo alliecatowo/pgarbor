@@ -155,7 +155,7 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid) -> Result<()> 
         }
         let own = {
             let mut rt = Runtime::default();
-            own_rows(&mut Executor::new(&mut rt, cx), &td, Scope::Rebuilt.want(&td))?
+            own_rows(&mut Executor::new(&mut rt, cx), &td, Scope::Rebuilt.want(&td), None)?
         };
         let mut indexes = index_stats(cx, &td, &own, None, Scope::Rebuilt)?.0;
         as_rebuilt(&td, own.pages, &mut indexes);

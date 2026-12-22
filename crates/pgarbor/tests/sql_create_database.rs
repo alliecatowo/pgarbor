@@ -60,3 +60,28 @@ fn create_copy_branch_and_drop() {
     let mut parent = connect(&db, "main", "appdb");
     assert_eq!(rows(&mut parent, "SELECT id FROM t").len(), 1);
 }
+
+#[test]
+fn connecting_warns_about_a_changed_collation_version() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE old TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C.UTF-8' COLLATION_VERSION '1'");
+    let mut old = connect(&db, "main", "old");
+    let notices = old.take_notices();
+    let messages: Vec<&str> = notices.iter().map(|n| n.message.as_str()).collect();
+    assert_eq!(messages, ["database \"old\" has a collation version mismatch"]);
+    assert_eq!(notices[0].sqlstate, pgarbor_common::SqlState::WARNING);
+}
+
+#[test]
+fn partition_bounds_follow_an_icu_default_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE DATABASE icu TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C.UTF-8'");
+    let mut s = connect(&db, "main", "icu");
+    execute(&mut s, "CREATE TABLE p (a text) PARTITION BY RANGE (a)");
+    execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('a') TO ('b')");
+    // 'A' sorts between 'a' and 'b' under ICU, and before both by code point.
+    execute(&mut s, "INSERT INTO p VALUES ('A')");
+    assert_eq!(rows(&mut s, "SELECT tableoid::regclass::text FROM p"), vec![vec![Datum::Text("p1".into())]]);
+}
