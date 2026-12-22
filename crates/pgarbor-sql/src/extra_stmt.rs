@@ -13,7 +13,7 @@
 //! commands PGArbor deliberately does not implement (`CREATE RULE`, `CREATE CAST`, `ALTER DEFAULT
 //! PRIVILEGES`, `SECURITY LABEL`, `CREATE TABLESPACE`, `ALTER SYSTEM`, `CREATE EVENT TRIGGER`,
 //! `CREATE FOREIGN TABLE`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `CREATE STATISTICS`,
-//! `CREATE ACCESS METHOD`, `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
+//! `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
 //! `CREATE USER MAPPING`, `CREATE AGGREGATE`, `CREATE CONVERSION`, `ALTER DEFAULT PRIVILEGES`,
 //! `SECURITY LABEL`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `LOAD`,
 //! `START`-less `DECLARE`...) become [`ExtraStatement::Unsupported`] so the binder reports 0A000
@@ -201,6 +201,10 @@ pub enum AlterDatabaseAction {
     Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
     /// `SET guc { TO | = } value | FROM CURRENT` (`value` None) or `RESET guc` (`reset = true`).
     Set { name: String, value: Option<Vec<String>>, reset: bool },
+    /// `RESET ALL`: drops every database-level setting of the database.
+    ResetAll,
+    /// `SET TABLESPACE name`: moves the database; parsed so its syntax and transaction checks run first.
+    SetTablespace(Ident),
 }
 
 /// The action of a large-object statement.
@@ -223,8 +227,9 @@ pub enum ExtraStatement {
     Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
-    /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`.
-    Reindex { kind: ReindexKind, name: Option<ObjectName>, concurrently: bool },
+    /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`. `options` is the
+    /// parenthesized list as written (names upper-cased); the binder checks and interprets it.
+    Reindex { kind: ReindexKind, options: Vec<MaintenanceOption>, name: Option<ObjectName>, concurrently: bool },
     /// `CLUSTER [VERBOSE] [table [USING index]]`.
     Cluster { table: Option<ObjectName>, index: Option<Ident> },
     /// `CHECKPOINT`.

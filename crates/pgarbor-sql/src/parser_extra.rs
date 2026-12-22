@@ -270,7 +270,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "SERVER"], "CREATE SERVER"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
-    (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
@@ -295,7 +294,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SERVER"], "DROP SERVER"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
-    (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
@@ -798,13 +796,14 @@ fn parse_refresh(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::RefreshMaterializedView { name, concurrently, with_data })
 }
 
-/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`.
-/// Option lists (`(VERBOSE, ...)`) are not representable in the AST, so they are reported as
-/// unsupported rather than silently ignored.
+/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`. The option list
+/// is parsed like the VACUUM / ANALYZE one (`utility_option_elem`); its meaning is checked by the binder.
 fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("REINDEX")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("REINDEX with options"));
+    let mut options = Vec::new();
+    if cx.token(&Token::LParen) {
+        options = cx.comma_list(maintenance_option)?;
+        cx.expect_token(&Token::RParen)?;
     }
     let kind = if cx.word("INDEX") {
         ReindexKind::Index
@@ -837,16 +836,36 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     };
     cx.finish()?;
-    Ok(ExtraStatement::Reindex { kind, name, concurrently })
+    Ok(ExtraStatement::Reindex { kind, options, name, concurrently })
 }
 
 /// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
-/// option form. VERBOSE and options change the output, which the AST cannot carry, so they are
-/// reported as unsupported.
+/// option form. Option names are checked as PG's grammar and `cluster.c` do (unknown names are
+/// 42601 at the name). VERBOSE changes the output (INFO progress lines), which the AST cannot
+/// carry, so it is reported as unsupported.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("CLUSTER with options"));
+    if cx.token(&Token::LParen) {
+        loop {
+            let t = cx.peek();
+            let Token::Word(w) = &t.token else {
+                return Err(cx.fail_at(&t));
+            };
+            let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+            if name != "verbose" {
+                let e = PgError::syntax(format!("unrecognized CLUSTER option \"{name}\""), None);
+                return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
+            }
+            cx.p.next_token();
+            if !matches!(cx.peek().token, Token::Comma | Token::RParen) {
+                cx.bool_value("VERBOSE")?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        cx.expect_token(&Token::RParen)?;
+        return Ok(unsupported("CLUSTER VERBOSE"));
     }
     if cx.word("VERBOSE") {
         return Ok(unsupported("CLUSTER VERBOSE"));
@@ -1867,9 +1886,11 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         if let Some(feature) = database_session_word(cx) {
             return Ok(unsupported(feature));
         }
-        let guc = if cx.word("ALL") {
-            "all".to_string()
-        } else if cx.word("TIME") {
+        if cx.word("ALL") {
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterDatabase { name, action: AlterDatabaseAction::ResetAll });
+        }
+        let guc = if cx.word("TIME") {
             cx.expect_word("ZONE")?;
             "timezone".to_string()
         } else {
@@ -1892,7 +1913,7 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 /// `name FROM CURRENT`.
 fn alterdb_set(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     if cx.word("TABLESPACE") {
-        return Ok(Parsed::Unsupported("ALTER DATABASE SET TABLESPACE"));
+        return Ok(Parsed::Value(AlterDatabaseAction::SetTablespace(cx.ident()?)));
     }
     if let Some(feature) = database_session_word(cx) {
         return Ok(Parsed::Unsupported(feature));
@@ -1920,14 +1941,13 @@ fn alterdb_set(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     Ok(Parsed::Value(AlterDatabaseAction::Set { name: guc, value: Some(values), reset: false }))
 }
 
-/// `[WITH] alterdb_opt_item+`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
-/// most once, in any order.
+/// `[WITH] alterdb_opt_item*`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
+/// most once, in any order. An empty list is accepted (PG `createdb_opt_list`).
 fn alterdb_options(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     cx.word("WITH");
     let mut allow_connections: Option<bool> = None;
     let mut connection_limit: Option<i32> = None;
     let mut is_template: Option<bool> = None;
-    let mut count = 0usize;
     loop {
         let t = cx.peek();
         if cx.word("CONNECTION") {
@@ -1955,10 +1975,6 @@ fn alterdb_options(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
         } else {
             break;
         }
-        count += 1;
-    }
-    if count == 0 {
-        return Err(cx.fail_here());
     }
     Ok(Parsed::Value(AlterDatabaseAction::Options { allow_connections, connection_limit, is_template }))
 }
@@ -2575,6 +2591,22 @@ mod tests {
     }
 
     #[test]
+    fn alter_database_forms_parse_to_their_actions() {
+        let db = |action| ExtraStatement::AlterDatabase { name: "d".into(), action };
+        assert_eq!(
+            ok("ALTER DATABASE d"),
+            db(AlterDatabaseAction::Options { allow_connections: None, connection_limit: None, is_template: None })
+        );
+        assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::ResetAll));
+        assert_eq!(
+            ok("ALTER DATABASE d SET TABLESPACE pg_default"),
+            db(AlterDatabaseAction::SetTablespace("pg_default".into()))
+        );
+        assert!(run("ALTER DATABASE d SET TABLESPACE").is_err());
+        assert!(run("ALTER DATABASE d SET enable_indexscan").is_err());
+    }
+
+    #[test]
     fn create_transform_element_list_follows_gram_y() {
         let _ = ok("CREATE TRANSFORM FOR t LANGUAGE sql (FROM SQL WITH FUNCTION f(internal), TO SQL WITH FUNCTION g(internal))");
         let _ = ok("CREATE OR REPLACE TRANSFORM FOR t LANGUAGE sql (TO SQL WITH FUNCTION g(internal))");
@@ -2924,22 +2956,37 @@ mod tests {
     }
 
     #[test]
+    fn reindex_option_list() {
+        let ExtraStatement::Reindex { kind, options, name: target, concurrently } =
+            ok("REINDEX (VERBOSE, tablespace pg_default) TABLE t")
+        else {
+            panic!("expected REINDEX");
+        };
+        assert_eq!(kind, ReindexKind::Table);
+        assert_eq!(target, Some(name(&["t"])));
+        assert!(!concurrently);
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["VERBOSE", "TABLESPACE"]);
+        assert_eq!(options[1].value.as_deref(), Some("pg_default"));
+    }
+
+    #[test]
     fn reindex_forms() {
         assert_eq!(
             ok("REINDEX DATABASE CONCURRENTLY"),
-            ExtraStatement::Reindex { kind: ReindexKind::Database, name: None, concurrently: true }
+            ExtraStatement::Reindex { kind: ReindexKind::Database, options: Vec::new(), name: None, concurrently: true }
         );
         assert_eq!(
             ok("REINDEX TABLE s.t"),
-            ExtraStatement::Reindex { kind: ReindexKind::Table, name: Some(name(&["s", "t"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Table, options: Vec::new(), name: Some(name(&["s", "t"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SCHEMA x"),
-            ExtraStatement::Reindex { kind: ReindexKind::Schema, name: Some(name(&["x"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Schema, options: Vec::new(), name: Some(name(&["x"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SYSTEM"),
-            ExtraStatement::Reindex { kind: ReindexKind::System, name: None, concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::System, options: Vec::new(), name: None, concurrently: false }
         );
         let e = err("REINDEX SCHEMA");
         assert_eq!(e.message, "syntax error at end of input");
@@ -2958,6 +3005,11 @@ mod tests {
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
         assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        let e = err("CLUSTER (Bogus) t");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
+        assert_eq!(e.position, Some(10));
     }
 
     #[test]
@@ -3229,8 +3281,8 @@ mod tests {
             ok("ALTER DATABASE d RENAME TO e"),
             ExtraStatement::AlterDatabase { name: ident("d"), action: AlterDatabaseAction::RenameTo(ident("e")) }
         );
-        let e = err("ALTER DATABASE d WITH");
-        assert_eq!(e.message, "syntax error at end of input");
+        // PG's option list may be empty.
+        assert_eq!(ok("ALTER DATABASE d WITH"), ok("ALTER DATABASE d"));
     }
 
     #[test]

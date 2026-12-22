@@ -121,6 +121,27 @@ fn flatten_reloptions(opts: &[String]) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
+/// How an index expression key is printed by `pg_get_indexdef` (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
+pub fn index_expr_key_text(sql: &str) -> String {
+    if looks_like_function(sql) {
+        sql.to_string()
+    } else {
+        format!("({sql})")
+    }
+}
+
+/// An index expression key as the `Key (...)=(...)` error detail prints it. PG deparses it in pretty
+/// mode, without the parentheses the stored text of an operator expression already has, and then wraps
+/// it: text that one pair already encloses is therefore not wrapped again.
+pub fn index_expr_detail_text(sql: &str) -> String {
+    // `f(...)` looks like a function exactly when one pair of parentheses encloses all of `(...)`.
+    if sql.starts_with('(') && looks_like_function(&format!("f{sql}")) {
+        sql.to_string()
+    } else {
+        index_expr_key_text(sql)
+    }
+}
+
 /// Text-level `looks_like_function`: `name(...)` where the first `(` is closed by the final `)`.
 fn looks_like_function(s: &str) -> bool {
     let b = s.as_bytes();
@@ -399,13 +420,7 @@ fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> 
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    if looks_like_function(&e.sql) {
-                        buf.push_str(&e.sql);
-                    } else {
-                        buf.push('(');
-                        buf.push_str(&e.sql);
-                        buf.push(')');
-                    }
+                    buf.push_str(&index_expr_key_text(&e.sql));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
@@ -1116,6 +1131,16 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_expr_key_text_wraps_non_function_expressions() {
+        assert_eq!(index_expr_key_text("lower(name)"), "lower(name)");
+        assert_eq!(index_expr_key_text("1"), "(1)");
+        assert_eq!(index_expr_key_text("f1 || f2"), "(f1 || f2)");
+        assert_eq!(index_expr_key_text("now()::text"), "(now()::text)");
+        assert_eq!(index_expr_detail_text("(f1 || f2)"), "(f1 || f2)");
+        assert_eq!(index_expr_detail_text("(a) || (b)"), "((a) || (b))");
+    }
 
     #[test]
     fn routine_body_parameter_names() -> Result<()> {

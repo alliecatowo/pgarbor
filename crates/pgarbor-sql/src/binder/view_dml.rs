@@ -396,7 +396,7 @@ pub fn conditional_rule_error(kind: DmlKind, view: &str) -> PgError {
 }
 
 /// PG `error_view_not_updatable`.
-fn view_error(kind: DmlKind, merge: bool, view: &str, detail: &str) -> PgError {
+pub(super) fn view_error(kind: DmlKind, merge: bool, view: &str, detail: &str) -> PgError {
     let (msg, hint) = match (kind, merge) {
         (DmlKind::Insert | DmlKind::Copy, false) => (
             format!("cannot insert into view \"{view}\""),
@@ -549,6 +549,7 @@ fn map_defaults(info: &ViewInfo, e: BoundExpr) -> Result<BoundExpr> {
 /// INSERT into a view (module docs).
 pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     let view = view_relation(b, ins.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Insert)?;
     let info = analyze_view(b, &view)?;
     // Columns the statement writes: supplied ones and omitted ones that have a view default.
     let mut modified: Vec<i16> = ins.columns.clone();
@@ -601,6 +602,7 @@ fn map_assignments(info: &ViewInfo, assignments: &mut [Assignment]) -> Result<()
 /// UPDATE of a view (module docs).
 pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     let view = view_relation(b, upd.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Update)?;
     let info = analyze_view(b, &view)?;
     let modified: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
@@ -617,6 +619,7 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
 /// DELETE from a view (module docs).
 pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let view = view_relation(b, del.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Delete)?;
     let info = analyze_view(b, &view)?;
     check_updatable(&info, &[DmlKind::Delete], false, &[])?;
     let tt = base_target(b, &info, &del.target, false)?;

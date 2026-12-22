@@ -95,6 +95,12 @@ impl CatalogEnv {
         }
     }
 
+    /// pg_class object `name` in the namespace with oid `ns`, without the search path (`None` when
+    /// absent). For commands that resolve a name in the namespace of another object (cluster.c).
+    pub fn lookup_class_in_namespace(&self, ns: Oid, name: &str) -> Option<ClassRef> {
+        self.class_in_ns(ns, name)
+    }
+
     /// Like `lookup_class` but 42P01 `relation "x" does not exist` when not found.
     // CONTRACT
     pub fn resolve_class(&self, schema: Option<&str>, name: &str) -> Result<ClassRef> {

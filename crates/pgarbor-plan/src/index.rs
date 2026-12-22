@@ -1028,6 +1028,7 @@ mod tests {
             rt_index: 1,
             source: ScanSource::Table {
                 table: TableRef {
+                    check_as: None,
                     oid: tbl,
                     schema: "public".to_string(),
                     name: "t".to_string(),

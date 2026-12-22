@@ -1,6 +1,6 @@
 # PGArbor
 
-[![Rust workspace tests](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml)
+[![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver)](https://github.com/alliecatowo/pgarbor/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange)
@@ -18,6 +18,8 @@ it checks that compatibility by running the same tests against a pinned, real Po
 > rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
 
 **Documentation and browser demo:** <https://alliecatowo.github.io/pgarbor/>
+
+**What comes next:** [roadmap](docs/ROADMAP.md) and [PostgreSQL parity tracker](docs/PARITY.md)
 
 ![PGArbor CLI creating a single-file database, running SQL, and isolating writes on a branch](docs/media/hero.webp)
 

@@ -25,6 +25,7 @@
 //! argument unchanged (NULL in -> NULL out).
 pub mod info;
 pub mod introspect;
+pub mod mcv;
 pub mod privs;
 pub mod session_fns;
 pub mod text_search;
@@ -52,6 +53,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || privs::NAMES.contains(&proc.name)
         || session_fns::NAMES.contains(&proc.name)
         || text_search::NAMES.contains(&proc.name)
+        || mcv::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -88,6 +90,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         session_fns::call_set(ctx, proc, args)
     } else if text_search::SET_NAMES.contains(&proc.name) {
         text_search::call_set(ctx, proc, args)
+    } else if mcv::SET_NAMES.contains(&proc.name) {
+        mcv::call_set(ctx, proc, args)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog set-returning function", proc.name)))
     }
