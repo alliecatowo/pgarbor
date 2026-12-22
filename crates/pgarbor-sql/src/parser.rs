@@ -3307,7 +3307,17 @@ fn tablesample_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, usize)> {
     if bare_word(&toks[i].token).as_deref() != Some("TABLESAMPLE") {
         return None;
     }
+    if is_column_label(toks, i) {
+        return None;
+    }
     let mut k = next_significant(toks, i + 1)?;
+    // A reserved word after it starts the next clause, so `tablesample` was a column label:
+    // `SELECT 1 tablesample FROM (...)`.
+    if bare_word(&toks[k].token).is_some_and(|w| {
+        matches!(w.as_str(), "EXCEPT" | "FROM" | "INTERSECT" | "RETURNING" | "UNION" | "WHERE" | "WINDOW")
+    }) {
+        return None;
+    }
     loop {
         if !matches!(toks[k].token, Token::Word(_)) {
             return None;
@@ -3326,12 +3336,18 @@ fn tablesample_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, usize)> {
 
 /// The `)` of `TABLESAMPLE name ()`: the grammar requires at least one argument.
 fn empty_tablesample_at(toks: &[TokenWithSpan], i: usize) -> Option<usize> {
-    if bare_word(&toks[i].token).as_deref() != Some("TABLESAMPLE") {
+    if bare_word(&toks[i].token).as_deref() != Some("TABLESAMPLE") || is_column_label(toks, i) {
         return None;
     }
     let name = next_significant(toks, i + 1).filter(|&j| matches!(toks[j].token, Token::Word(_)))?;
     let open = next_significant(toks, name + 1).filter(|&j| matches!(toks[j].token, Token::LParen))?;
     next_significant(toks, open + 1).filter(|&j| matches!(toks[j].token, Token::RParen))
+}
+
+/// Whether the word at `i` follows `AS` or `.`, where any keyword is a name.
+fn is_column_label(toks: &[TokenWithSpan], i: usize) -> bool {
+    let previous = toks[..i].iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_)));
+    previous.is_some_and(|t| matches!(t.token, Token::Period) || bare_word(&t.token).as_deref() == Some("AS"))
 }
 
 fn bare_word_as_written(token: &Token) -> &str {
@@ -6482,6 +6498,14 @@ mod tests {
 
 
     #[test]
+    fn a_cte_may_be_named_like_a_json_function() {
+        for name in ["json_value", "json_query", "json_table", "json", "json_object"] {
+            let sql = format!("WITH {name}(a) AS (SELECT 1) SELECT a FROM {name}");
+            assert!(parse(&sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
     fn returning_with_old_new_alias_parses() {
         assert!(parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a").is_ok());
         let r = parse("DELETE FROM t RETURNING WITH (OLD o) o.a");
@@ -6688,9 +6712,24 @@ mod tests {
 
 #[cfg(test)]
 mod tablesample_tests {
-    use super::follows_relation;
+    use super::{follows_relation, mark_tablesample};
+    use crate::source::SourceMap;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::tokenizer::Tokenizer;
+
+    #[test]
+    fn tablesample_as_a_column_label_is_left_alone() {
+        for sql in [
+            "SELECT 1 AS tablesample FROM (VALUES (1)) AS v(x)",
+            "SELECT 1 tablesample FROM (VALUES (1)) AS v(x)",
+            "SELECT v.tablesample FROM (SELECT 1) v",
+        ] {
+            let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().unwrap_or_default();
+            assert!(!toks.is_empty());
+            let marked = mark_tablesample(toks.clone(), &SourceMap::new(sql));
+            assert!(marked.is_ok_and(|out| out == toks), "{sql}");
+        }
+    }
 
     #[test]
     fn tablesample_follows_relations_only() {
