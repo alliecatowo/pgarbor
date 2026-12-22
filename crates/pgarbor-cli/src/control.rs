@@ -104,6 +104,9 @@ fn named(mut response: serde_json::Value, branch: &str) -> serde_json::Value {
 /// The active branch a `listen` request asks for, chosen as an owning command would choose it.
 #[cfg(unix)]
 fn resolve_listen_branch(db: &Database, name: Option<&str>, id: Option<&str>) -> Result<String, CliError> {
+    if name == Some("") {
+        return Err(CliError::not_found("branch \"\" does not exist"));
+    }
     let branches = db.list_branches(false)?;
     let hint = name.or(id).unwrap_or_default();
     let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
@@ -436,7 +439,7 @@ fn serve_connection(
                     return;
                 }
             };
-            let requested = req.branch.as_deref().filter(|b| !b.is_empty());
+            let requested = req.branch.as_deref();
             let branch = match resolve_listen_branch(&state.db, requested, req.branch_id.as_deref()) {
                 Ok(branch) => branch,
                 Err(e) => {
@@ -545,6 +548,15 @@ mod tests {
         assert_eq!(parse_request(r#"{"op":"listen","branch":"feature"}"#).and_then(|r| r.branch), Some("feature".into()));
         assert!(parse_request("not json").is_none());
         assert!(parse_request(r#"{"op":"ping","extra":true}"#).is_none());
+    }
+
+    #[test]
+    fn explicit_empty_branch_is_not_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("test.pga"), pgarbor::OpenOptions::default())
+            .expect("create database");
+        assert_eq!(resolve_listen_branch(&db, None, None).expect("default"), "main");
+        assert!(resolve_listen_branch(&db, Some(""), None).is_err());
     }
 
     #[test]

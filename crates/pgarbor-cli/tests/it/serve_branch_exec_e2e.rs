@@ -331,7 +331,7 @@ fn served_branch_exec_follows_the_handle_identity_not_its_name() {
         command
             .args(["branch", "exec"])
             .args(selector)
-            .args(["--db", path(&c.db), "--", path(&exe), "--exact", "helper_verify_database_url_probe", "--nocapture"])
+            .args(["--db", path(&c.db), "--", path(&exe), "--exact", "serve_branch_exec_e2e::helper_verify_database_url_probe", "--nocapture"])
             .output()
             .expect("run branch exec")
     };

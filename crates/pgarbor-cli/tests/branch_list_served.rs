@@ -1,5 +1,7 @@
 //! `branch list` while `pgarbor serve` holds the database: answered by the control socket, with the
 //! SERVED column set from the serve listeners; back to the file-based listing after the server stops.
+#![cfg(unix)]
+
 #[path = "process_support/mod.rs"]
 mod support;
 use std::process::{Child, Stdio};
