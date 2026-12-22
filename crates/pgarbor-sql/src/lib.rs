@@ -43,6 +43,7 @@ pub mod parser_sqljson;
 pub mod parser_xml;
 pub mod plpgsql;
 pub mod predicate;
+pub mod printer;
 pub mod rewrite;
 pub mod rule_syntax;
 pub mod schema_elements;

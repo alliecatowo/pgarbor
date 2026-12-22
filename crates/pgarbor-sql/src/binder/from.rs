@@ -96,13 +96,25 @@ pub fn bind_from_clause(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<F
 fn bind_from_items(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<FromItem>> {
     let mut out = Vec::with_capacity(from.len());
     for twj in from {
-        let mut item = bind_table_factor(b, &twj.relation, true)?;
-        for j in &twj.joins {
-            item = join::bind_join(b, item, j)?;
-        }
-        out.push(item);
+        out.push(bind_joined(b, twj, true)?);
     }
     Ok(out)
+}
+
+/// Stack PG's `transformFromClauseItem` uses for a join, in bytes.
+const JOIN_FRAME: u32 = 336;
+
+/// A factor followed by its joins. PG binds the outermost join first and its left side below it, so the factor is as deep
+/// as there are joins; 54001 when that is too deep for it.
+fn bind_joined(b: &mut Binder, twj: &TableWithJoins, lateral_ok: bool) -> Result<FromItem> {
+    let frames = u32::try_from(twj.joins.len()).unwrap_or(u32::MAX).saturating_mul(JOIN_FRAME);
+    b.enter(frames)?;
+    let mut item = bind_table_factor(b, &twj.relation, lateral_ok)?;
+    for j in &twj.joins {
+        item = join::bind_join(b, item, j)?;
+        b.leave(JOIN_FRAME);
+    }
+    Ok(item)
 }
 
 /// Bind one table factor (without joins); registers range entry + namespace item in the innermost
@@ -211,10 +223,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
             let base = b.scope()?.namespace.len();
-            let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
-            for j in &table_with_joins.joins {
-                item = join::bind_join(b, item, j)?;
-            }
+            let item = bind_joined(b, table_with_joins, lateral_ok)?;
             if let Some(alias) = alias {
                 join::apply_join_alias(b, base, alias)?;
             }
@@ -476,7 +485,10 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
-    if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
+    // Text that is only stored (a view's query, `keep_virtual_columns`) names the views it reads: they are expanded when
+    // it is read, so making a view costs the same whatever is below it.
+    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    if rel.kind == RelKind::View && !rel.is_virtual() && !stored_only {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {
@@ -493,9 +505,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    // Text that is only stored (a view's query, `keep_virtual_columns`) takes no policy: they apply
-    // when it is read.
-    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    // Stored text takes no policy: they apply when it is read.
     let entry = if stored_only { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }

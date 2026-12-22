@@ -105,7 +105,10 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
         QueryBody::SetOp(body) => build_setop_block(st, body, q),
     };
     if has_with {
-        cte::unregister_ctes(st);
+        let binds = cte::unregister_ctes(st);
+        if !binds.is_empty() {
+            return Ok(crate::sort_limit::wrap_bind_ctes(result?, binds));
+        }
     }
     result
 }

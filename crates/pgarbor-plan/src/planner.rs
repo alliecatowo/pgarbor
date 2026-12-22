@@ -191,10 +191,11 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         if let Some(slot) = child.vars.iter().position(|v| v == e) {
             simplified.push(BoundExpr::input_ref(slot as u32, e.ty));
         } else {
-            simplified.push(simplify::simplify_expr(st, e.clone())?);
+            let e = simplify::simplify_expr(st, e.clone())?;
+            simplified.push(subplan::process_sublinks_over(st, &child.vars, e)?);
         }
     }
-    let exprs = subplan::process_sublinks_in(st, simplified)?;
+    let exprs = simplified;
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
@@ -288,7 +289,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
     let passes_on = match &lp.node {
         LogicalNode::Project(p) => !p.has_srf,
         LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
-        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if passes_on {
@@ -346,6 +347,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::LockRows(l) => plan_lock_rows(st, l),
+        LogicalNode::BindCtes(b) => crate::cte::plan_bind_ctes(st, b),
     }
 }
 
@@ -519,7 +521,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // The filter carries the sub-query's level, so its outer references count from there.
-    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
+    let below = st.levels_below(child_lp.level, lp.level);
     let mut quals = subplan::process_sublinks_in(st, scan_quals)?;
     for q in &mut quals {
         *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {
@@ -595,7 +597,10 @@ fn push_below_locks(
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
+    let mut quals = Vec::with_capacity(f.quals.len());
+    for q in &f.quals {
+        quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
+    }
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),
@@ -836,6 +841,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::Limit(_)
         | NodeKind::Distinct(_)
         | NodeKind::LockRows(_)
+        | NodeKind::BindCtes(_)
         | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {

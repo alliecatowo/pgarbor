@@ -476,7 +476,7 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not partitioned", parent.name)));
     };
     let types = partition::key_types(parent);
-    let names = partition::key_names(parent);
+    let names = partition::key_names(b.env, parent);
     let strategy = key.strategy;
     let bound = match fv {
         ForValues::Default => {

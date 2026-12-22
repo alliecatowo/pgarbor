@@ -1,0 +1,110 @@
+//! [`SqlPrinter`]: stored definitions bound again and printed with the names the asking session needs
+//! (`pgarbor_catalog::printer`, amendment pgarbor-catalog-definition-printer).
+use pgarbor_catalog::model::{Relation, Rule, TypeDef};
+use pgarbor_catalog::printer::{DefinitionPrinter, PrintStyle, TextOwner};
+use pgarbor_catalog::{CatalogEnv, SearchPath, StoredExpr};
+use pgarbor_common::{Oid, PgError, Result};
+
+use crate::binder::context::{Binder, ExprCtx};
+use crate::binder::ddl_policy::policy_ctx;
+use crate::binder::ddl_trigger::reprint_condition;
+use crate::binder::expr::bind_expr;
+use crate::binder::routine::reprint_body;
+use crate::binder::rule_ddl::reprint_rule;
+use crate::binder::stored::{
+    bind_relation_expr, deparse_domain_check, print_relation_expr, table_expr_scope,
+};
+use crate::deparse::DeparseOptions;
+use crate::parser::parse_expr_text;
+use crate::rewrite::{bind_view_with, with_binder};
+
+/// Installed in every session environment (`CatalogEnv::with_printer`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SqlPrinter;
+
+impl DefinitionPrinter for SqlPrinter {
+    fn print(&self, env: &CatalogEnv, owner: TextOwner<'_>, stored: &StoredExpr, style: PrintStyle) -> Result<String> {
+        // Printing a definition takes no privilege on what it names.
+        let reader = env.with_full_privileges();
+        let recorded = print_as(&reader.for_stored_text(&stored.sql, &stored.depends_on), env, owner, stored, style);
+        let printed = match recorded {
+            // Text of older versions has no dependencies on record; only the path can say what it names.
+            Err(_) if stored.depends_on.is_empty() => print_as(&reader, env, owner, stored, style),
+            printed => printed,
+        };
+        printed.map_err(unplaced)
+    }
+
+    fn restyle(&self, env: &CatalogEnv, rel: Oid, text: &str, style: PrintStyle) -> Result<String> {
+        let owner = if rel == 0 { TextOwner::Constant } else { TextOwner::Relation(rel) };
+        let stored = StoredExpr { sql: text.to_string(), ..StoredExpr::default() };
+        print_as(&env.with_full_privileges(), env, owner, &stored, style).map_err(unplaced)
+    }
+
+    fn print_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule, style: PrintStyle) -> Result<Rule> {
+        // The executable texts are written for an empty search_path.
+        let reader = env.with_full_privileges();
+        let reader = reader.with_current_user(reader.current_user(), &SearchPath { items: Vec::new() })?;
+        reprint_rule(&reader, env, table, rule, options(style)).map_err(unplaced)
+    }
+}
+
+/// A position in stored text says nothing about the statement that asked.
+fn unplaced(mut e: PgError) -> PgError {
+    e.position = None;
+    e
+}
+
+fn options(style: PrintStyle) -> DeparseOptions {
+    DeparseOptions { pretty_paren: style.pretty, wrap_column: style.wrap_column, ..DeparseOptions::default() }
+}
+
+fn relation(env: &CatalogEnv, oid: Oid) -> Result<&Relation> {
+    env.snapshot()
+        .relation(oid)
+        .ok_or_else(|| PgError::internal(format!("could not open relation with OID {oid} for its definition")))
+}
+
+/// `stored` bound with the names of `names` and printed for `env`.
+fn print_as(
+    names: &CatalogEnv,
+    env: &CatalogEnv,
+    owner: TextOwner<'_>,
+    stored: &StoredExpr,
+    style: PrintStyle,
+) -> Result<String> {
+    let opts = options(style);
+    let sql = stored.sql.as_str();
+    let _casts = names.enter_stored_casts(stored);
+    if let TextOwner::View(view) = owner {
+        let columns: Vec<Option<String>> =
+            relation(env, view)?.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
+        return bind_view_with(sql, &columns, names, env, opts);
+    }
+    with_binder(names, sql, |b: &mut Binder| {
+        b.storing_definition = true;
+        match owner {
+            TextOwner::Relation(oid) => {
+                let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                print_relation_expr(env, &bound, Some(relation(env, oid)?), opts)
+            }
+            TextOwner::Constant => {
+                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                print_relation_expr(env, &bound, None, opts)
+            }
+            TextOwner::Domain(oid) => {
+                let base = match env.snapshot().type_obj(oid).map(|t| &t.def) {
+                    Some(TypeDef::Domain { base, .. }) => base.clone(),
+                    _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
+                };
+                table_expr_scope(b, "domain", &[("value".to_string(), base)])?;
+                let bound = parse_expr_text(sql).and_then(|ast| bind_expr(b, &ast, ExprCtx::check()));
+                b.scopes.pop();
+                deparse_domain_check(env, &bound?, opts)
+            }
+            TextOwner::Trigger(oid) => reprint_condition(b, env, sql, relation(env, oid)?, None, opts),
+            TextOwner::Routine(f) => reprint_body(b, env, f, stored),
+            TextOwner::View(_) => Err(PgError::internal("a view query is printed by itself")),
+        }
+    })
+}

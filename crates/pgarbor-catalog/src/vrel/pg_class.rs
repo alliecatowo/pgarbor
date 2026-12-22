@@ -59,6 +59,8 @@
 //! `ev_type` '1', `ev_enabled` 'O', `is_instead` true, `ev_qual` "<>", `ev_action` = the stored view
 //! query text (`ViewDef::query.sql`; PG stores a serialized query tree - tools pass it only to
 //! `pg_get_viewdef`/`pg_get_ruledef`, which this crate answers from the text).
+use crate::vrel::rowbuild::expr_list;
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, SYSTEM_RELS};
@@ -136,8 +138,7 @@ impl VirtualRelation for PgPartitionedTable {
                     default = child;
                 }
             }
-            let exprs: Vec<&str> = key.exprs.iter().map(|e| e.sql.as_str()).collect();
-            let exprs = exprs.join(", ");
+            let exprs = expr_list(ctx.env, TextOwner::Relation(rel.oid), &key.exprs);
             let mut b = RowBuilder::new(schema);
             b.set("partrelid", d::oid(rel.oid));
             b.set("partstrat", d::char_(key.strategy));
@@ -146,7 +147,7 @@ impl VirtualRelation for PgPartitionedTable {
             b.set("partattrs", d::int2vector(&key.columns));
             b.set("partclass", d::oidvector(&classes));
             b.set("partcollation", d::oidvector(&collations));
-            b.set("partexprs", d::opt_text(Some(exprs.as_str()).filter(|e| !e.is_empty())));
+            b.set("partexprs", exprs);
             rows.push(b.finish()?);
         }
         Ok(rows)

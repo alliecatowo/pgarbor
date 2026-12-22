@@ -24,6 +24,8 @@
 //! | `pg_identify_object_as_address(oid, oid, int)` | record `(type, object_names text[], object_args text[])` |
 //! | `pg_get_object_address(text, text[], text[])` | `Err(unimplemented)` |
 //! | `obj_description(oid, name)`, `obj_description(oid)`, `col_description(oid, int)`, `shobj_description(oid, name)` | `snapshot.description(DescriptionKey{..})` with classoid from the catalog NAME (`pg_class` 1259, `pg_type` 1247, `pg_proc` 1255, `pg_namespace` 2615, `pg_constraint` 2606, `pg_database` 1262, `pg_authid` 1260); one-arg `obj_description` is deprecated and returns NULL; missing -> NULL |
+use crate::model::FuncArg;
+use crate::printer::{PrintStyle, TextOwner};
 use super::CatalogCallCtx;
 use crate::deparse;
 use crate::describe;
@@ -81,15 +83,12 @@ pub const SET_NAMES: &[&str] = &[
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
-    if proc.name == "pg_get_expr" {
-        // Expression columns hold canonical text already (see `sysfuncs/mod.rs`).
-        return Ok(args.first().cloned().unwrap_or(Datum::Null));
-    }
     // Every function here is strict in PostgreSQL; tolerate callers that did not short-circuit.
     if args.iter().any(Datum::is_null) {
         return Ok(Datum::Null);
     }
     match proc.name {
+        "pg_get_expr" => pg_get_expr(env, args),
         "pg_get_constraintdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(deparse::constraintdef(env, oid, pretty_arg(args, 1))?))
@@ -120,11 +119,11 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_function_sqlbody" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             let body = env.snapshot().function(oid).and_then(|f| f.sql_body.as_ref().map(|b| (f, b)));
-            Ok(opt_text(body.map(|(f, b)| deparse::routine_body_display(f, &b.sql)).transpose()?))
+            Ok(opt_text(body.map(|(f, b)| deparse::routine_body(env, f, b)).transpose()?))
         }
         "pg_get_function_arg_default" => {
             let (Some(oid), Some(nth)) = (arg_oid(args, 0), arg_int(args, 1)) else { return Ok(Datum::Null) };
-            Ok(opt_text(function_arg_default(env, oid, nth)))
+            Ok(opt_text(function_arg_default(env, oid, nth)?))
         }
         "pg_get_serial_sequence" => serial_sequence_call(env, args),
         "pg_get_userbyid" => {
@@ -169,7 +168,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         }
         "pg_get_statisticsobjdef_expressions" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(match crate::ddl::statistics::statistics_expressions(env, oid) {
+            Ok(match crate::ddl::statistics::statistics_expressions(env, oid)? {
                 Some(list) => crate::vrel::rowbuild::d::text_array(&list),
                 None => Datum::Null,
             })
@@ -467,6 +466,35 @@ fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> 
 
 // ------------------------------------------------------------------ view / rule / serial
 
+/// `pg_get_expr(node_tree, relation [, pretty])`. An expression column holds text the scan already printed
+/// for this session (`crate::printer`), so only the pretty form is printed again.
+fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
+    let (Some(text), Some(rel)) = (args.first().and_then(Datum::as_str), arg_oid(args, 1)) else {
+        return Ok(Datum::Null);
+    };
+    let snap = env.snapshot();
+    if rel != 0 && snap.class_identity(rel).is_none() {
+        return Ok(Datum::Null);
+    }
+    // A partition bound holds constants only.
+    if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
+        return Ok(Datum::text(text));
+    }
+    let style = PrintStyle::new(true);
+    if rel == 0 {
+        // The CHECK of a domain is over `VALUE`, whose type only the domain knows.
+        let checks = snap.data().constraints.values().filter(|c| c.is_domain_constraint());
+        let same = checks.filter_map(|c| Some((c, c.check.as_ref()?))).find(|(c, e)| env.list_stored(c.text_owner(), e) == text);
+        if let Some((c, check)) = same {
+            return Ok(Datum::Text(env.print_stored(c.text_owner(), check, style)?.into_owned()));
+        }
+    }
+    // `indexprs`, `partexprs`, `stxexprs` and `proargdefaults` hold a list.
+    let items = split_top_level_commas(text);
+    let printed = items.iter().map(|item| env.restyle_text(rel, item.trim(), style)).collect::<Result<Vec<_>>>()?;
+    Ok(Datum::text(&printed.join(", ")))
+}
+
 fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
     let rel = match args.first() {
@@ -482,18 +510,14 @@ fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         Some(Datum::Bool(true)) => Some(0),
         _ => None,
     };
-    if let (Some(wrap), Some(r)) = (wrap, env.snapshot().relation(rel)) {
-        if r.view.is_some() && matches!(r.kind, RelKind::View | RelKind::MatView) {
-            return Ok(opt_text(ctx.session.pretty_viewdef(env, rel, wrap)?));
-        }
-    }
-    Ok(opt_text(viewdef_checked(env, rel, wrap.is_some())?))
+    let style = PrintStyle { pretty: wrap.is_some(), wrap_column: wrap.unwrap_or(0) };
+    Ok(opt_text(viewdef_checked(env, rel, style)?))
 }
 
 /// PG returns NULL for unknown OIDs and for relations without a `_RETURN` rule.
-fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<String>> {
+fn viewdef_checked(env: &CatalogEnv, rel: Oid, style: PrintStyle) -> Result<Option<String>> {
     match env.snapshot().relation(rel) {
-        Some(r) if matches!(r.kind, RelKind::View | RelKind::MatView) => deparse::viewdef(env, rel, pretty),
+        Some(r) if matches!(r.kind, RelKind::View | RelKind::MatView) => deparse::viewdef(env, rel, style),
         _ => Ok(None),
     }
 }
@@ -505,10 +529,6 @@ fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<Strin
     let Some(r) = snap.relation(rule) else {
         let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
         return match user {
-            Some((rel, x)) if pretty => {
-                let x = ctx.session.pretty_rule(env, rel.oid, x)?;
-                crate::vrel::pg_policy::rule_definition(env, rel, &x, pretty).map(Some)
-            }
             Some((rel, x)) => crate::vrel::pg_policy::rule_definition(env, rel, x, pretty).map(Some),
             None => Ok(None),
         };
@@ -516,7 +536,7 @@ fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<Strin
     if !matches!(r.kind, RelKind::View | RelKind::MatView) {
         return Ok(None);
     }
-    let Some(def) = deparse::viewdef(env, rule, false)? else { return Ok(None) };
+    let Some(def) = deparse::viewdef(env, rule, PrintStyle::new(pretty))? else { return Ok(None) };
     let target = if pretty {
         env.qualified_class_name(rule)?
     } else {
@@ -552,18 +572,21 @@ fn serial_sequence_call(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
 
 // ------------------------------------------------------------------ functions
 
-fn function_arg_default(env: &CatalogEnv, oid: Oid, nth: i32) -> Option<String> {
+fn function_arg_default(env: &CatalogEnv, oid: Oid, nth: i32) -> Result<Option<String>> {
     if nth < 1 {
-        return None;
+        return Ok(None);
     }
     let idx = (nth - 1) as usize;
     if let Some(f) = env.snapshot().function(oid) {
-        let a = f.args.get(idx)?;
-        if !matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic) {
-            return None;
-        }
-        return a.default.as_ref().map(|d| d.sql.clone());
+        let input = |a: &&FuncArg| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic);
+        let default = f.args.get(idx).filter(input).and_then(|a| a.default.as_ref());
+        let shown = default.map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+        return Ok(shown.transpose()?.map(|text| text.into_owned()));
     }
+    Ok(builtin_arg_default(oid, idx))
+}
+
+fn builtin_arg_default(oid: Oid, idx: usize) -> Option<String> {
     let p = catalog_data::builtin_proc(oid)?;
     let numargs = if p.all_arg_types.is_empty() { p.arg_types.len() } else { p.all_arg_types.len() };
     let is_input = |i: usize| match p.arg_modes.get(i) {
@@ -613,29 +636,6 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 // ------------------------------------------------------------------ partitioning / replica identity
 
-/// True for `name(...)` where the call spans the whole text (`looks_like_function` in ruleutils.c).
-fn looks_like_function(expr: &str) -> bool {
-    let Some(open) = expr.find('(') else { return false };
-    let name = &expr[..open];
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !expr.ends_with(')') {
-        return false;
-    }
-    let mut depth = 0i32;
-    for (i, c) in expr.char_indices().skip_while(|(i, _)| *i < open) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 && i + 1 != expr.len() {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
 fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
     let Some(r) = env.snapshot().relation(rel) else { return Ok(None) };
     let Some(pk) = r.partition_key.as_ref() else { return Ok(None) };
@@ -656,11 +656,8 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
             qi(&col.name)?
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("too few entries in partexprs list"))?;
-            if looks_like_function(&e.sql) {
-                e.sql.clone()
-            } else {
-                format!("({})", e.sql)
-            }
+            let text = env.print_stored(TextOwner::Relation(rel), e, PrintStyle::default())?;
+            deparse::index_expr_key_text(&text)
         };
         if item.collation != 0 && item.collation != item.type_collation {
             part.push_str(" COLLATE ");
@@ -1157,7 +1154,7 @@ mod tests {
 
     #[test]
     fn get_expr_returns_first_argument() {
-        let d = run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(1)]).unwrap();
+        let d = run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(1259)]).unwrap();
         assert_eq!(d, Datum::text("(a > 0)"));
         assert_eq!(run("pg_get_expr", &[Datum::Null, Datum::Oid(1)]).unwrap(), Datum::Null);
     }
@@ -1219,20 +1216,15 @@ mod tests {
 
     #[test]
     fn function_shape_detection() {
-        assert!(looks_like_function("lower(b)"));
-        assert!(looks_like_function("f(g(1), 2)"));
-        assert!(!looks_like_function("(a + 1)"));
-        assert!(!looks_like_function("f(1) + g(2)"));
-        assert!(!looks_like_function("a"));
     }
 
     #[test]
     fn arg_default_edge_cases() {
         let (_kv, env) = testing::bootstrapped().unwrap();
         let p = catalog_data::procs_named("pg_get_userbyid").next().unwrap();
-        assert_eq!(function_arg_default(&env, p.oid, 1), None);
-        assert_eq!(function_arg_default(&env, p.oid, 0), None);
-        assert_eq!(function_arg_default(&env, 0xFFFF_FF00, 1), None);
+        assert_eq!(function_arg_default(&env, p.oid, 1).expect("printed"), None);
+        assert_eq!(function_arg_default(&env, p.oid, 0).expect("printed"), None);
+        assert_eq!(function_arg_default(&env, 0xFFFF_FF00, 1).expect("printed"), None);
     }
 
     #[test]

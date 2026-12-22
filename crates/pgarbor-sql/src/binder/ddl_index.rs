@@ -19,7 +19,7 @@
 //!   table scope with `ExprCtx::index_expr()` (functions must be IMMUTABLE: 42P17 `functions in index
 //!   expression must be marked IMMUTABLE`; no aggregates/windows/sub-selects/SRFs), store with
 //!   `stored::store_expr` (canonical text like `lower(name)`), `expr_type` = result type,
-//!   `expr_func_name` = function name for a top-level call (drives the attribute name). `COLLATE`,
+//!   `expr_func_name` = the name the written expression suggests (drives the attribute name). `COLLATE`,
 //!   operator class (`name_ops` — resolved by name among the builtin opclasses of the method:
 //!   `text_pattern_ops`, `int4_ops`, `jsonb_path_ops`...; unknown 42704 `operator class "x" does not
 //!   exist for access method "btree"`), `ASC|DESC`, `NULLS FIRST|LAST` (explicit only).
@@ -366,10 +366,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         }
     }
 
-    let func_name = match &bound.kind {
-        ExprKind::FuncCall(f) if !f.is_cast_call => Some(f.name.clone()),
-        _ => None,
-    };
+    let func_name = super::target::figure_index_colname(b, base)?;
     let expr_type = bound.ty;
     let opclass = match &ic.operator_class {
         Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), am)?),

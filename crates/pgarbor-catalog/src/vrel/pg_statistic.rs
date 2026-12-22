@@ -2,6 +2,8 @@
 //! `pg_stats_ext`, `pg_stats_ext_exprs`, produced from the statistics ANALYZE recorded.
 //!
 //! `pg_mcv_list` has no readable form in PG either; `stxdmcv` holds opaque bytes of our own.
+use crate::vrel::rowbuild::expr_list;
+use crate::printer::TextOwner;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
 use pgarbor_types::{Datum, TypeId};
@@ -222,8 +224,7 @@ fn pg_statistic_ext(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<
             b.set("stxstattarget", d::int2(target));
         }
         if !s.exprs.is_empty() {
-            let text: Vec<&str> = s.exprs.iter().map(|e| e.sql.as_str()).collect();
-            b.set("stxexprs", d::text(&text.join(", ")));
+            b.set("stxexprs", expr_list(ctx.env, TextOwner::Relation(s.relation), &s.exprs));
         }
         out.push(b.finish()?);
     }
@@ -326,7 +327,7 @@ fn pg_stats_ext(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>
             .iter()
             .filter_map(|k| table.columns.iter().find(|c| c.attnum == *k).map(|c| c.name.clone()))
             .collect();
-        let exprs = statistics_expressions(ctx.env, s.oid).unwrap_or_default();
+        let exprs = statistics_expressions(&ctx.env.for_listing(), s.oid)?.unwrap_or_default();
         for data in data_of(snap, s) {
             let mut b = RowBuilder::new(rel.schema()?);
             identify(&mut b, snap, s, table);
@@ -380,7 +381,7 @@ fn pg_stats_ext_exprs(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Ve
     let graph = RoleGraph::build(snap, ctx.env.database())?;
     let mut out = Vec::new();
     for s in sorted_objects(snap) {
-        let Some(exprs) = statistics_expressions(ctx.env, s.oid).filter(|e| !e.is_empty()) else { continue };
+        let Some(exprs) = statistics_expressions(&ctx.env.for_listing(), s.oid)?.filter(|e| !e.is_empty()) else { continue };
         let Some(table) = readable_table(ctx, &graph, s)? else { continue };
         let mut datas: Vec<Option<&ExtendedStats>> = data_of(snap, s).into_iter().map(Some).collect();
         if datas.is_empty() {
