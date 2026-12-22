@@ -45,6 +45,7 @@ mod sql_role_revert;
 mod sql_role_set_config;
 mod sql_review_130;
 mod sql_rules;
+mod sql_schema_usage;
 mod sql_security_definer;
 mod sql_session_contract;
 mod sql_statement_snapshot;

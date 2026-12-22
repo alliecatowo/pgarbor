@@ -153,9 +153,7 @@ impl Session {
         let session_user = self.session_user_oid;
         let database = self.database_oid;
 
-        // Step 3a: keep the current env when nothing it depends on changed. The search_path GUC
-        // lives in the GUC table (not in the env), so the path is re-resolved to detect a SET
-        // search_path; the resolution is a few catalog lookups.
+        // Step 3a: keep the current env when nothing it depends on changed.
         if let Some(old) = &self.env {
             if old.snapshot().ptr_eq(&snap)
                 && old.current_user() == user
@@ -163,14 +161,10 @@ impl Session {
                 && old.database() == database
                 && old.row_security() == row_security
                 && old.check_function_bodies() == check_bodies
+                && old.follows(&sp)
             {
-                let candidate = CatalogEnv::new(snap.clone(), &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?;
-                if candidate.search_path() == old.search_path()
-                    && candidate.creation_namespace().ok() == old.creation_namespace().ok()
-                {
-                    let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                    return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
-                }
+                let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
+                return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
             }
         }
 
