@@ -15,10 +15,11 @@ use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::physical::{btree_pages, rows_of_width, rows_per_page, typical_width};
-use pgarbor_types::Datum;
+use pgarbor_types::{tid, Datum};
 
 use crate::context::PlannerState;
 use crate::cost;
+use crate::planner::CTID_ATTNUM;
 use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
@@ -27,7 +28,7 @@ const DEFAULT_PAGES: f64 = 10.0;
 /// `DEFAULT_NUM_DISTINCT`.
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
-const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
     env: &'a CatalogEnv,
@@ -165,22 +166,30 @@ impl<'a> RelEstimate<'a> {
         let mut sel = self.dependencies(&flat, &mut used);
         let ends: Vec<Option<(i16, bool, f64, bool)>> = flat.iter().map(|q| self.range_end(q)).collect();
         for i in 0..flat.len() {
-            let Some((attnum, lower, low, known)) = ends[i].filter(|_| !used[i]) else { continue };
-            let other = (i + 1..flat.len())
-                .find(|&j| !used[j] && ends[j].is_some_and(|(a, l, ..)| a == attnum && l != lower));
-            let Some((j, (_, _, high, also_known))) = other.and_then(|j| Some((j, ends[j]?))) else { continue };
-            used[i] = true;
-            used[j] = true;
-            sel *= if known && also_known {
-                let nulls = self.column(attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                match low + high - 1.0 + nulls {
-                    s if s > 0.0 => s,
-                    // Contradictory ends select next to nothing; a clearly negative sum is a bad estimate.
-                    s if s < -0.01 => DEFAULT_RANGE_INEQ_SEL,
-                    _ => 1.0e-10,
+            let Some((attnum, ..)) = ends[i].filter(|_| !used[i]) else { continue };
+            // Of several bounds on one side only the most selective counts.
+            let mut sides: [Option<(f64, bool)>; 2] = [None, None];
+            for j in i..flat.len() {
+                let Some((_, lower, share, known)) = ends[j].filter(|(a, ..)| !used[j] && *a == attnum) else { continue };
+                used[j] = true;
+                let side = &mut sides[usize::from(lower)];
+                if side.is_none_or(|(best, _)| share < best) {
+                    *side = Some((share, known));
                 }
-            } else {
-                DEFAULT_RANGE_INEQ_SEL
+            }
+            sel *= match sides {
+                [Some((high, known)), Some((low, also_known))] if known && also_known => {
+                    let nulls = self.column(attnum).map_or(0.0, |c| f64::from(c.null_frac));
+                    match low + high - 1.0 + nulls {
+                        s if s > 0.0 => s,
+                        // Contradictory ends select next to nothing; a clearly negative sum is a bad estimate.
+                        s if s < -0.01 => DEFAULT_RANGE_INEQ_SEL,
+                        _ => 1.0e-10,
+                    }
+                }
+                [Some(_), Some(_)] => DEFAULT_RANGE_INEQ_SEL,
+                [Some((one, _)), None] | [None, Some((one, _))] => one,
+                [None, None] => 1.0,
             };
         }
         for (q, used) in flat.iter().zip(&used) {
@@ -255,8 +264,14 @@ impl<'a> RelEstimate<'a> {
         }
     }
 
+    /// Number of distinct values, unless it would only be the default for a column nobody counted.
+    pub fn known_distinct(&self, attnum: i16) -> Option<f64> {
+        let known = self.is_unique(attnum) || self.column(attnum).is_some_and(|c| c.distinct != 0.0);
+        known.then(|| self.distinct(attnum))
+    }
+
     fn is_unique(&self, attnum: i16) -> bool {
-        self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        attnum == CTID_ATTNUM || self.env.snapshot().indexes_of(self.table).iter().any(|i| {
             i.unique && i.predicate.is_none() && matches!(i.key_columns(), [k] if k.column == Some(attnum))
         })
     }
@@ -286,6 +301,9 @@ impl<'a> RelEstimate<'a> {
 
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.
     fn inequality(&self, t: &ColumnTest) -> Option<f64> {
+        if t.attnum == CTID_ATTNUM {
+            return self.beyond_row(t);
+        }
         let stats = self.column(t.attnum)?;
         let value = self.value(t.value)?;
         if value.is_null() {
@@ -322,6 +340,22 @@ impl<'a> RelEstimate<'a> {
             _ => 0.5,
         };
         Some(matching + rest * share)
+    }
+
+    /// Selectivity of `ctid < value` and the like: rows are spread evenly, over half of the last page.
+    fn beyond_row(&self, t: &ColumnTest) -> Option<f64> {
+        let (block, offset) = tid::block_and_offset(self.value(t.value).filter(|v| !v.is_null())?).ok()?;
+        if self.pages <= 1.0 {
+            return Some(1.0);
+        }
+        let (greater, or_equal) = (t.op.starts_with('>'), t.op.ends_with('='));
+        let block = f64::from(block);
+        let density = self.tuples / (self.pages - 0.5) * if block >= self.pages - 1.0 { 0.5 } else { 1.0 };
+        let within = if density > 0.0 { (f64::from(offset) / density).min(1.0) } else { 0.0 };
+        let before = (block + within) / (self.pages - 0.5);
+        let one = 1.0 / self.tuples.max(1.0);
+        let before = if or_equal == greater && before >= one { before - one } else { before };
+        Some((if greater { 1.0 - before } else { before }).clamp(0.0, 1.0))
     }
 
     /// One end of a range on a column: `(column, is lower end, selectivity, from statistics)`.

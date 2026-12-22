@@ -1,4 +1,5 @@
 //! `jsonb_path_*` functions, the `@?` / `@@` operator functions and binary I/O of `jsonpath`.
+use crate::text::encoding::TextCodec;
 use super::datetime::Zone;
 use super::exec::{execute, execute_exists, Found, Item, Vars};
 use super::parse;
@@ -11,23 +12,20 @@ use pgarbor_common::{PgError, Result, SqlState};
 use std::borrow::Cow;
 
 /// `jsonpath_recv`: a version byte (1) followed by the text form.
-pub fn recv(buf: &[u8]) -> Result<Datum> {
+pub fn recv(codec: TextCodec, buf: &[u8]) -> Result<Datum> {
     let Some((&version, text)) = buf.split_first() else {
         return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message"));
     };
     if version != 1 {
         return Err(PgError::internal(format!("unsupported jsonpath version number: {version}")));
     }
-    let text = std::str::from_utf8(text).map_err(|_| {
-        PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\"")
-    })?;
-    super::canonicalize(text).map(Datum::Text)
+    super::canonicalize(&codec.decode(text)?).map(Datum::Text)
 }
 
-pub fn send(d: &Datum) -> Result<Vec<u8>> {
+pub fn send(codec: TextCodec, d: &Datum) -> Result<Vec<u8>> {
     let Datum::Text(path) = d else { return Err(type_mismatch("jsonpath", d)) };
     let mut out = vec![1];
-    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(&codec.encode(path)?);
     Ok(out)
 }
 

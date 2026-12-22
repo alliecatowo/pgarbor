@@ -19,6 +19,7 @@ use std::rc::Rc;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::inline::{body_error, inlinable_value, Purpose};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, ExprKind, QueryBody};
 use pgarbor_types::resolve::coerce::can_coerce_type;
@@ -479,33 +480,10 @@ pub fn signature(cx: &ExecContext, f: &Function) -> String {
     cx.se.services.compiled_signature(version.finish(), current)
 }
 
-/// PG `inline_function` analyzes a single-SELECT body before it looks at what the query does (a FROM clause,
-/// volatility), so an analysis error is reported from there even when the body is not inlined afterwards.
+/// PG `inline_function` analyzes the body of a function with one statement before it looks at what that does, so an
+/// analysis error is reported from there even when the body is not inlined afterwards.
 fn analyzed_by_inlining(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
-    !f.retset
-        && f.ret != oids::RECORD
-        && !f.security_definer
-        && f.config.is_empty()
-        && stmts.len() == 1
-        && stmts[0].text.trim_start().to_ascii_lowercase().starts_with("select")
-}
-
-/// True when the body is a single expression-only SELECT that PG inlines (no CONTEXT line).
-fn inlinable(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
-    if !analyzed_by_inlining(f, stmts) {
-        return false;
-    }
-    let text = stmts[0].text.trim_start().to_ascii_lowercase();
-    !text.contains(" from ") && !text.contains(" where ") && !text.contains("(select")
-}
-
-/// CONTEXT for an analysis error of an inlinable body: PG reports it as `during inlining`.
-fn inlining_context(mut e: PgError, f: &Function) -> PgError {
-    if let Some(p) = e.position.take() {
-        e.internal_position = Some(p);
-        e.internal_query = Some(f.body.clone());
-    }
-    e.with_context_line(format!("SQL function \"{}\" during inlining", f.name))
+    !f.retset && f.ret != oids::RECORD && !f.security_definer && f.config.is_empty() && stmts.len() == 1
 }
 
 /// Run a SQL-language function (module docs).
@@ -529,16 +507,17 @@ pub fn call_sql_function(
     // errors carry the `statement N` CONTEXT; any other call is inlined, where constant arguments are
     // folded into the body and only that folding fails `during inlining`.
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
-    let inline = !folded && inlinable(f, &stmts);
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
     let n = stmts.len();
+    let mut inline = false;
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
-        // Analysis and folding errors (bind, checks, plan) of an inlinable body are raised while PG inlines
-        // it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
-        let analysis = |e: PgError| if early_analysis { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
+        // Analysis errors of a single statement, and folding errors of an inlinable body, are raised while PG
+        // inlines it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
+        let in_statement = |e: PgError| sql_fn_context(e, f, i + 1, Some(&raw.text));
+        let analysis = |e: PgError| if early_analysis { body_error(e, f, Purpose::Inline) } else { in_statement(e) };
         let step = (|| -> Result<spi::SpiResult> {
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
@@ -551,9 +530,11 @@ pub fn call_sql_function(
             };
             spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(analysis)?;
+            inline = early_analysis && inlinable_value(f, &bound.statement).is_some();
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let folded_args = (inline && const_args).then_some(args);
-            let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args).map_err(analysis)?;
+            let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args)
+                .map_err(|e| if inline { analysis(e) } else { in_statement(e) })?;
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
                 if inline {
                     e

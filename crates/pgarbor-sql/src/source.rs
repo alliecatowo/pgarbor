@@ -6,6 +6,7 @@
 //! One `SourceMap` is built per submitted query string (which may contain several statements):
 //! PG reports positions relative to the full string, so a statement in the middle of a script
 //! carries a position that includes everything before it.
+use pgarbor_types::text::encoding::UTF8;
 use sqlparser::tokenizer::{Location, Span};
 
 /// Line index of a query string.
@@ -15,6 +16,7 @@ pub struct SourceMap {
     text: String,
     /// For each line: (character index of its first char, byte index of its first char).
     lines: Vec<(usize, usize)>,
+    encoding: i32,
 }
 
 impl SourceMap {
@@ -27,7 +29,16 @@ impl SourceMap {
                 lines.push((chars, byte + ch.len_utf8()));
             }
         }
-        SourceMap { text: text.to_string(), lines }
+        SourceMap { text: text.to_string(), lines, encoding: UTF8 }
+    }
+
+    /// The text belongs to a database with the encoding `encoding` (`pg_enc` number).
+    pub fn with_encoding(self, encoding: i32) -> SourceMap {
+        SourceMap { encoding, ..self }
+    }
+
+    pub fn encoding(&self) -> i32 {
+        self.encoding
     }
 
     /// The full query text.

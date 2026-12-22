@@ -13,7 +13,7 @@ use crate::model::*;
 use crate::naming;
 use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::display_name;
 use pgarbor_types::registry;
@@ -266,6 +266,10 @@ impl<'a> CatalogTxn<'a> {
         if self.is_superuser(cur)? {
             return Ok(());
         }
+        // PG `check_object_ownership`: access methods are treated as owned by superusers.
+        if addr.class == ObjClass::AccessMethod {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
+        }
         let snap = self.snapshot()?;
         let graph = RoleGraph::build(&snap, self.env.database())?;
         if graph.has_privs_of_role(cur, owner)? {
@@ -466,6 +470,7 @@ impl<'a> CatalogTxn<'a> {
                 Some((owner, _, _)) => Ok(owner),
                 None => builtin_or_missing_owner(oid, class_word(addr.class)),
             },
+            ObjClass::AccessMethod if self.env()?.access_method_display_name(oid).is_some() => Ok(BOOTSTRAP_SUPERUSER),
             other => builtin_or_missing_owner(oid, class_word(other)),
         }
     }

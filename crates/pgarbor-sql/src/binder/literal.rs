@@ -34,7 +34,9 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::io as type_io;
 use pgarbor_types::numeric::io::parse_numeric;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::text::encoding::{server_bytes, server_text, unicode_to_server};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
+use std::borrow::Cow;
 use sqlparser::ast::{DataType, Value, ValueWithSpan};
 use sqlparser::tokenizer::Span;
 
@@ -130,8 +132,8 @@ pub fn is_hex_integer(src: &SourceMap, v: &ValueWithSpan) -> bool {
 /// messages from `scan.l`: `invalid Unicode escape`, `invalid Unicode surrogate pair`,
 /// `invalid hexadecimal digit`? (see `addunicode`, `check_escape_warning`), all 22P05 /
 /// 22025 / 42601 as in the grammar; position = start of the string token.
-pub fn decode_escape_string(body: &str, pos: Option<u32>) -> Result<String> {
-    decode_e_body(body).map_err(|e| diag::with_position(e, pos))
+pub fn decode_escape_string(body: &str, encoding: i32, pos: Option<u32>) -> Result<String> {
+    decode_e_body(body, encoding).map_err(|e| diag::with_position(e, pos))
 }
 
 /// The `unknown`-typed constant for a string value (shared constructor, fully implemented).
@@ -169,7 +171,8 @@ fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option
 fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
     let start = src.byte_offset(span.start.clone())?;
     let end = src.byte_offset(span.end.clone())?;
-    src.text().get(start..end.checked_add(1)?)
+    // The last token of the text has nothing after it.
+    src.text().get(start..end.checked_add(1)?).or_else(|| src.text().get(start..end))
 }
 
 /// Body of a `U&'..'` token between its quotes (the parser decodes `UESCAPE` forms itself).
@@ -208,17 +211,18 @@ pub(crate) fn quoted_segments(raw: &str, prefix_len: usize, backslashes: bool) -
 /// text so that backslashes are processed exactly once; sqlparser's already-decoded value is only
 /// used when the raw token is not available.
 fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
+    let encoding = TypeEnv::database_text(b.env).encoding;
     let pos = b.pos_span(v.span.clone());
     match &v.value {
         Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) => Ok(s.clone()),
         Value::DollarQuotedString(d) => Ok(d.value.clone()),
         // scan.l processes escapes segment by segment.
         Value::EscapedStringLiteral(decoded) => match raw_token(b.src, &v.span).and_then(|r| quoted_segments(r, 1, true)) {
-            Some(parts) => parts.into_iter().map(|body| decode_escape_string(body, pos)).collect(),
+            Some(parts) => parts.into_iter().map(|body| decode_escape_string(body, encoding, pos)).collect(),
             None => Ok(decoded.clone()),
         },
         Value::UnicodeStringLiteral(decoded) => match unicode_string_body(b.src, &v.span) {
-            Some(body) => decode_uescape_string(&body, pos),
+            Some(body) => decode_uescape_string(&body, encoding, pos),
             None => Ok(decoded.clone()),
         },
         other => Err(diag::syntax_error_near(&other.to_string(), pos)),
@@ -403,15 +407,14 @@ fn surrogate_error_near(near: &str) -> PgError {
 
 /// Append one code point of an `E'..'` string (`addunicode`): validity first, then the UTF-16
 /// surrogate pairing rules.
-fn push_e_codepoint(c: u32, out: &mut Vec<u8>, pending: &mut Option<u32>, near: &str) -> Result<()> {
+fn push_e_codepoint(c: u32, encoding: i32, out: &mut Vec<u8>, pending: &mut Option<u32>, near: &str) -> Result<()> {
     if c == 0 || c > 0x10FFFF {
         return Err(PgError::syntax(format!("invalid Unicode escape value at or near \"{near}\""), None));
     }
     if let Some(high) = pending.take() {
         if is_low_surrogate(c) {
             let ch = char_of(combine_surrogates(high, c))?;
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            push_character(unicode_to_server(encoding, ch)?, encoding, out);
             return Ok(());
         }
         return Err(surrogate_error_near(near));
@@ -424,14 +427,18 @@ fn push_e_codepoint(c: u32, out: &mut Vec<u8>, pending: &mut Option<u32>, near: 
         return Err(surrogate_error_near(near));
     }
     let ch = char_of(c)?;
-    let mut buf = [0u8; 4];
-    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    push_character(unicode_to_server(encoding, ch)?, encoding, out);
     Ok(())
 }
 
-fn decode_e_body(body: &str) -> Result<String> {
+/// Append `ch` as the database stores it.
+fn push_character(ch: char, encoding: i32, out: &mut Vec<u8>) {
+    out.extend_from_slice(&server_bytes(encoding, ch.encode_utf8(&mut [0; 4])));
+}
+
+fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
     let bytes = body.as_bytes();
-    // Raw bytes: `\x` and octal escapes may produce bytes that only form valid UTF-8 together.
+    // Bytes of the database encoding: `\x` and octal escapes may only form valid text together.
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut pending: Option<u32> = None;
     let mut i = 0usize;
@@ -511,7 +518,7 @@ fn decode_e_body(body: &str) -> Result<String> {
                         None => return Err(invalid_unicode_escape()),
                     };
                     i += 2 + ndig;
-                    push_e_codepoint(val, &mut out, &mut pending, near)?;
+                    push_e_codepoint(val, encoding, &mut out, &mut pending, near)?;
                 }
                 _ => {
                     // Any other character stands for itself (`\\`, `\'`, `\"`, unknown escapes).
@@ -519,8 +526,7 @@ fn decode_e_body(body: &str) -> Result<String> {
                         Some(ch) => ch,
                         None => return Err(PgError::syntax("unterminated quoted string", None)),
                     };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    push_character(ch, encoding, &mut out);
                     i += 1 + ch.len_utf8();
                 }
             }
@@ -534,30 +540,15 @@ fn decode_e_body(body: &str) -> Result<String> {
             if pending.is_some() {
                 return Err(surrogate_error_near(&body[i..]));
             }
-            out.push(c);
-            i += 1;
+            let ch = body.get(i..).and_then(|s| s.chars().next()).unwrap_or(char::from(c));
+            push_character(ch, encoding, &mut out);
+            i += ch.len_utf8();
         }
     }
     if pending.is_some() {
         return Err(PgError::syntax("invalid Unicode surrogate pair at end of input", None));
     }
-    if out.contains(&0) {
-        return Err(PgError::new(
-            SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-            "invalid byte sequence for encoding \"UTF8\": 0x00",
-        ));
-    }
-    match String::from_utf8(out) {
-        Ok(s) => Ok(s),
-        Err(e) => {
-            let idx = e.utf8_error().valid_up_to();
-            let byte = e.as_bytes().get(idx).copied().unwrap_or(0);
-            Err(PgError::new(
-                SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-                format!("invalid byte sequence for encoding \"UTF8\": 0x{byte:02x}"),
-            ))
-        }
-    }
+    server_text(encoding, &out).map(Cow::into_owned)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -567,7 +558,7 @@ fn decode_e_body(body: &str) -> Result<String> {
 
 /// Decode a `U&'..'` body. Forms: `\XXXX`, `\+XXXXXX`, the escape character doubled for itself, and
 /// `''` (one quote). `escape` is `\` unless the literal names another one with `UESCAPE`.
-pub(crate) fn decode_u_body(body: &str, escape: char) -> Result<String> {
+fn decode_u_body(body: &str, escape: char, encoding: i32) -> Result<String> {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::with_capacity(body.len());
     let mut pending: Option<u32> = None;
@@ -597,13 +588,13 @@ pub(crate) fn decode_u_body(body: &str, escape: char) -> Result<String> {
                 if !is_low_surrogate(cp) {
                     return Err(surrogate_pair_error());
                 }
-                out.push(char_of(combine_surrogates(high, cp))?);
+                out.push(unicode_to_server(encoding, char_of(combine_surrogates(high, cp))?)?);
             } else if is_high_surrogate(cp) {
                 pending = Some(cp);
             } else if is_low_surrogate(cp) {
                 return Err(surrogate_pair_error());
             } else {
-                out.push(char_of(cp)?);
+                out.push(unicode_to_server(encoding, char_of(cp)?)?);
             }
         } else if c == '\'' && chars.get(i + 1) == Some(&'\'') {
             if pending.is_some() {
@@ -640,14 +631,15 @@ fn surrogate_pair_error() -> PgError {
 }
 
 /// Decode a `U&'..'` body with position.
-fn decode_uescape_string(body: &str, pos: Option<u32>) -> Result<String> {
-    decode_u_body(body, '\\').map_err(|e| diag::with_position(e, pos))
+fn decode_uescape_string(body: &str, encoding: i32, pos: Option<u32>) -> Result<String> {
+    decode_u_body(body, '\\', encoding).map_err(|e| diag::with_position(e, pos))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pgarbor_types::oids;
+    use pgarbor_types::text::encoding::UTF8;
 
     fn number(text: &str, negate: bool) -> (Datum, TypeId) {
         number_to_const(text, negate).expect("numeric literal must classify")
@@ -717,44 +709,44 @@ mod tests {
 
     #[test]
     fn escape_string_decodes_control_and_octal_hex() {
-        assert_eq!(decode_escape_string(r"a\nb", None).expect("decode"), "a\nb");
-        assert_eq!(decode_escape_string(r"\t\r\b\f", None).expect("decode"), "\t\r\u{8}\u{c}");
-        assert_eq!(decode_escape_string(r"\101", None).expect("decode"), "A");
-        assert_eq!(decode_escape_string(r"\x41", None).expect("decode"), "A");
-        assert_eq!(decode_escape_string(r"\xg", None).expect("decode"), "xg");
-        assert_eq!(decode_escape_string(r"\q", None).expect("decode"), "q");
-        assert_eq!(decode_escape_string(r"\\\'", None).expect("decode"), "\\'");
-        assert_eq!(decode_escape_string("''", None).expect("decode"), "'");
+        assert_eq!(decode_escape_string(r"a\nb", UTF8, None).expect("decode"), "a\nb");
+        assert_eq!(decode_escape_string(r"\t\r\b\f", UTF8, None).expect("decode"), "\t\r\u{8}\u{c}");
+        assert_eq!(decode_escape_string(r"\101", UTF8, None).expect("decode"), "A");
+        assert_eq!(decode_escape_string(r"\x41", UTF8, None).expect("decode"), "A");
+        assert_eq!(decode_escape_string(r"\xg", UTF8, None).expect("decode"), "xg");
+        assert_eq!(decode_escape_string(r"\q", UTF8, None).expect("decode"), "q");
+        assert_eq!(decode_escape_string(r"\\\'", UTF8, None).expect("decode"), "\\'");
+        assert_eq!(decode_escape_string("''", UTF8, None).expect("decode"), "'");
     }
 
     #[test]
     fn escape_string_unicode_and_surrogates() {
-        assert_eq!(decode_escape_string(r"é", None).expect("decode"), "\u{e9}");
-        assert_eq!(decode_escape_string(r"\U0001F600", None).expect("decode"), "\u{1F600}");
-        assert_eq!(decode_escape_string(r"😀", None).expect("decode"), "\u{1F600}");
-        assert!(decode_escape_string(r"\uD83D", None).is_err());
-        assert!(decode_escape_string(r"\uDE00", None).is_err());
-        assert!(decode_escape_string(r"\u0000", None).is_err());
-        assert!(decode_escape_string(r"\U00110000", None).is_err());
-        assert!(decode_escape_string(r"\u12", None).is_err());
+        assert_eq!(decode_escape_string(r"é", UTF8, None).expect("decode"), "\u{e9}");
+        assert_eq!(decode_escape_string(r"\U0001F600", UTF8, None).expect("decode"), "\u{1F600}");
+        assert_eq!(decode_escape_string(r"😀", UTF8, None).expect("decode"), "\u{1F600}");
+        assert!(decode_escape_string(r"\uD83D", UTF8, None).is_err());
+        assert!(decode_escape_string(r"\uDE00", UTF8, None).is_err());
+        assert!(decode_escape_string(r"\u0000", UTF8, None).is_err());
+        assert!(decode_escape_string(r"\U00110000", UTF8, None).is_err());
+        assert!(decode_escape_string(r"\u12", UTF8, None).is_err());
     }
 
     #[test]
     fn escape_string_invalid_bytes_and_nul() {
-        assert!(decode_escape_string(r"\xff", None).is_err());
-        assert!(decode_escape_string(r"\000", None).is_err());
-        assert_eq!(decode_escape_string(r"\xc3\xa9", None).expect("decode"), "\u{e9}");
+        assert!(decode_escape_string(r"\xff", UTF8, None).is_err());
+        assert!(decode_escape_string(r"\000", UTF8, None).is_err());
+        assert_eq!(decode_escape_string(r"\xc3\xa9", UTF8, None).expect("decode"), "\u{e9}");
     }
 
     #[test]
     fn unicode_string_escapes() {
-        assert_eq!(decode_u_body(r"\0041", '\\').expect("decode"), "A");
-        assert_eq!(decode_u_body(r"\+01F600", '\\').expect("decode"), "\u{1F600}");
-        assert_eq!(decode_u_body(r"\\", '\\').expect("decode"), "\\");
-        assert_eq!(decode_u_body(r"\d83d\de00", '\\').expect("decode"), "\u{1F600}");
-        assert!(decode_u_body(r"\d83d", '\\').is_err());
-        assert!(decode_u_body(r"\zz", '\\').is_err());
-        assert_eq!(decode_u_body("a!!b", '!').expect("decode"), "a!b");
-        assert_eq!(decode_u_body(r"\0041", '!').expect("decode"), "\\0041");
+        assert_eq!(decode_u_body(r"\0041", '\\', UTF8).expect("decode"), "A");
+        assert_eq!(decode_u_body(r"\+01F600", '\\', UTF8).expect("decode"), "\u{1F600}");
+        assert_eq!(decode_u_body(r"\\", '\\', UTF8).expect("decode"), "\\");
+        assert_eq!(decode_u_body(r"\d83d\de00", '\\', UTF8).expect("decode"), "\u{1F600}");
+        assert!(decode_u_body(r"\d83d", '\\', UTF8).is_err());
+        assert!(decode_u_body(r"\zz", '\\', UTF8).is_err());
+        assert_eq!(decode_u_body("a!!b", '!', UTF8).expect("decode"), "a!b");
+        assert_eq!(decode_u_body(r"\0041", '!', UTF8).expect("decode"), "\\0041");
     }
 }

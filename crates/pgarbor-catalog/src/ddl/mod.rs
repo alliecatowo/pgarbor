@@ -65,6 +65,7 @@ pub mod grant;
 pub mod index;
 mod partition_index;
 pub mod inherit;
+pub(crate) mod locale;
 pub mod partitioned;
 pub mod policy;
 pub mod range_type;

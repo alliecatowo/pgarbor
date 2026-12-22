@@ -264,6 +264,9 @@ pub fn route(ex: &mut Executor, td: Rc<TableDesc>, row: Vec<Datum>) -> Result<(R
         row = convert_row(&td, &ctd, &row);
         td = ctd;
     }
+    if let Some(stats) = &mut ex.cx.stmt.trigger_stats {
+        stats.routed_to(td.oid);
+    }
     Ok((td, row))
 }
 

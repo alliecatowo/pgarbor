@@ -67,16 +67,15 @@ pub struct RoleMembership {
     pub set_option: bool,
 }
 
-/// A database (`pg_database`). v1: one SQL database (`postgres`, OID 5) per branch; `template1`
-/// (1) and `template0` (4) are compiled in for catalog fidelity. `CREATE DATABASE` is CAT-19 later
-/// work (0A000 until then).
+/// A database (`pg_database`). `template1` (1) and `template0` (4) are compiled in; `postgres` (5) and
+/// the databases made by `CREATE DATABASE` are stored rows.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Database {
     pub oid: Oid,
     pub name: String,
     pub owner: Oid,
-    /// 6 = UTF8.
+    /// `pg_enc` number (`pgarbor_types::text::encoding`): 6 = UTF8.
     pub encoding: i32,
     /// b'b' builtin (pinned oracle: `--locale-provider=builtin --locale=C.UTF-8`).
     pub locale_provider: u8,
@@ -97,4 +96,11 @@ pub struct Database {
     /// Older persisted rows have no provenance and cannot grant elevated settings at startup.
     #[serde(default)]
     pub superuser_config: Vec<String>,
+    /// Tailoring rules of an ICU default collation.
+    #[serde(default)]
+    pub icu_rules: Option<String>,
+    /// Version of the default collation when the database was created. Rows written before it was kept
+    /// have none.
+    #[serde(default)]
+    pub coll_version: Option<String>,
 }

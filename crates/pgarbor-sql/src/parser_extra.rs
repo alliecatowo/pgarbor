@@ -32,7 +32,7 @@ use crate::diag;
 use pgarbor_catalog::ddl::spec::IndexColumnSpec;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
-    ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
+    ColumnAttrAction, DatabaseOption, DatabaseOptionValue, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
     ParameterGrant,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
@@ -2216,44 +2216,52 @@ fn stored_setting(cx: &mut Cx<'_>) -> Result<Parsed<RoutineSetting>> {
     Ok(Parsed::Value(routine::set_clause(cx)?))
 }
 
+/// The value of a CREATE DATABASE option: gram.y `NumericOnly` or `opt_boolean_or_string`.
+fn database_option_value(cx: &mut Cx<'_>) -> Result<DatabaseOptionValue> {
+    let first = cx.peek();
+    if let Token::Word(w) = &first.token {
+        let text = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+        cx.p.next_token();
+        return Ok(DatabaseOptionValue::Text(text));
+    }
+    if let Some(s) = cx.string_const() {
+        return Ok(DatabaseOptionValue::Text(s));
+    }
+    let negative = cx.token(&Token::Minus);
+    if !negative {
+        cx.token(&Token::Plus);
+    }
+    let number = cx.peek();
+    let Token::Number(digits, _) = &number.token else {
+        return Err(cx.fail_at(&number));
+    };
+    cx.p.next_token();
+    let text = if negative { format!("-{digits}") } else { digits.clone() };
+    Ok(match text.parse::<i32>() {
+        Ok(n) => DatabaseOptionValue::Integer(n.into()),
+        Err(_) => DatabaseOptionValue::Text(text),
+    })
+}
+
 /// PG `CreatedbStmt`: any identifier is an option name (the binder rejects unknown ones).
 fn parse_create_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CREATE")?;
     cx.expect_word("DATABASE")?;
     let name = cx.ident()?;
     cx.word("WITH");
-    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    let mut options = Vec::new();
     while !is_eof(&cx.peek()) {
-        let t = cx.peek();
-        let option = if cx.word("CONNECTION") {
+        let pos = cx.src.pos_of_span(cx.peek().span);
+        let name = if cx.word("CONNECTION") {
             cx.expect_word("LIMIT")?;
             "connection_limit".to_string()
         } else {
             let id = cx.ident()?;
             if id.quote_style.is_some() { id.value } else { id.value.to_ascii_lowercase() }
         };
-        if options.iter().any(|(o, _)| *o == option) {
-            return Err(conflicting(cx, &t));
-        }
         cx.token(&Token::Eq);
-        let value = if cx.word("DEFAULT") {
-            None
-        } else {
-            let v = cx.peek();
-            match &v.token {
-                Token::Word(w) => {
-                    let text = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
-                    cx.p.next_token();
-                    Some(text)
-                }
-                Token::Number(..) | Token::Minus | Token::Plus => Some(cx.signed_int()?.to_string()),
-                _ => match cx.string_const() {
-                    Some(s) => Some(s),
-                    None => return Err(cx.fail_at(&v)),
-                },
-            }
-        };
-        options.push((option, value));
+        let value = if cx.word("DEFAULT") { DatabaseOptionValue::Default } else { database_option_value(cx)? };
+        options.push(DatabaseOption { name, value, pos });
     }
     Ok(ExtraStatement::CreateDatabase { name, options })
 }

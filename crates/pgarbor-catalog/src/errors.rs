@@ -512,9 +512,10 @@ pub fn access_method_does_not_exist(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{name}\" does not exist"))
 }
 
-/// 42704 `collation "x" for encoding "UTF8" does not exist`.
-pub fn collation_does_not_exist(name: &str) -> PgError {
-    PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation \"{name}\" for encoding \"UTF8\" does not exist"))
+/// 42704 `collation "x" for encoding "UTF8" does not exist`; `encoding` is the database's `pg_enc` number.
+pub fn collation_does_not_exist(name: &str, encoding: i32) -> PgError {
+    let encoding = pgarbor_types::text::encoding::name_of(encoding);
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation \"{name}\" for encoding \"{encoding}\" does not exist"))
 }
 
 /// 22023 `invalid value for parameter "search_path": "<value>"` + DETAIL `List syntax is invalid.`

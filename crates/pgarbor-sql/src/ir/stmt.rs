@@ -737,15 +737,27 @@ pub struct BoundCreateDatabase {
     /// `OWNER` role name; `None` is the current user.
     pub owner: Option<String>,
     pub template: Option<String>,
-    pub encoding: Option<String>,
-    /// `LOCALE`; `lc_collate` and `lc_ctype` override it.
-    pub locale: Option<String>,
+    /// `pg_enc` number of a server encoding.
+    pub encoding: Option<i32>,
+    /// `LC_COLLATE`, or `LOCALE`.
     pub lc_collate: Option<String>,
+    /// `LC_CTYPE`, or `LOCALE`.
     pub lc_ctype: Option<String>,
+    /// `BUILTIN_LOCALE` or `ICU_LOCALE`, or `LOCALE`.
+    pub locale: Option<String>,
+    /// `BUILTIN_LOCALE` was given.
+    pub is_builtin_locale: bool,
+    /// `ICU_LOCALE` was given.
+    pub is_icu_locale: bool,
+    pub icu_rules: Option<String>,
+    /// `pg_database.datlocprovider`.
+    pub locale_provider: Option<u8>,
+    pub collation_version: Option<String>,
     pub connection_limit: i32,
     pub is_template: bool,
     pub allow_connections: bool,
     pub tablespace: Option<String>,
+    pub strategy: Option<String>,
     pub oid: Option<Oid>,
 }
 

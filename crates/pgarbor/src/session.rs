@@ -23,11 +23,14 @@
 //! ## Lifecycle
 //! `Database::session` / `Database::connect` -> `Session` -> statements -> drop (or [`Session::close`]):
 //! rolls back any open transaction, releases session-level locks, unregisters from the engine.
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::{SessionHandle, Txn};
+use pgarbor_types::text::encoding::{TextCodec, UTF8};
+use pgarbor_types::Datum;
 
 use crate::database::Database;
 use crate::guc::GucTable;
@@ -107,6 +110,41 @@ impl Session {
     /// A cancel handle usable from other threads.
     pub fn cancel_token(&self) -> CancelToken {
         CancelToken { shared: self.handle.shared().clone() }
+    }
+
+    /// How text goes between the client (`client_encoding`) and the database.
+    pub fn text_codec(&self) -> Result<TextCodec> {
+        self.guc.text_codec()
+    }
+
+    /// SQL text or a name the caller passed, as the database keeps it.
+    pub(crate) fn database_text<'t>(&self, text: &'t str) -> Result<Cow<'t, str>> {
+        let server = self.guc.text_codec()?.server;
+        if self.opts.converts_text || server == UTF8 {
+            return Ok(Cow::Borrowed(text));
+        }
+        TextCodec { client: UTF8, server }.decode(text.as_bytes())
+    }
+
+    /// Parameter values the caller passed, with the text in them as the database keeps it.
+    pub(crate) fn database_values(&self, params: &[Datum]) -> Result<Vec<Datum>> {
+        if self.opts.converts_text || self.guc.text_codec()?.server == UTF8 {
+            return Ok(params.to_vec());
+        }
+        let own = |value: &Datum| match value {
+            Datum::Text(s) => Ok(Datum::Text(self.database_text(s)?.into_owned())),
+            Datum::Json(s) => Ok(Datum::Json(self.database_text(s)?.into_owned())),
+            Datum::Jsonb(_) | Datum::Array(_) | Datum::Record(_) | Datum::Range(_) | Datum::TsVector(_) => {
+                Err(PgError::unimplemented("BS-6", "composite parameter values in a database whose encoding is not UTF8"))
+            }
+            other => Ok(other.clone()),
+        };
+        params.iter().map(own).collect()
+    }
+
+    /// Fail the current transaction for a message the caller could not decode, and return its error.
+    pub fn reject_message(&mut self, error: PgError) -> PgError {
+        self.message(|_| Err::<(), _>(error.clone())).err().unwrap_or(error)
     }
 
     /// Status byte for ReadyForQuery.

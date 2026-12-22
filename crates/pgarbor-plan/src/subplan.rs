@@ -174,10 +174,10 @@ fn correlate_body(root: &mut PlanNode, below: &dyn Fn(u32) -> u32) -> Result<Cor
     let mut keys: Vec<(u32, u32, i16)> = Vec::new();
     let mut args: Vec<BoundExpr> = Vec::new();
     let mut volatility = Volatility::Immutable;
-    visit_node_exprs_mut(root, &mut |x: &mut BoundExpr, level: u32| -> Result<()> {
+    visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
         let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, &mut keys, &mut args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, &mut keys, &mut args) })?;
         let v = rewritten.volatility();
         if v > volatility {
             volatility = v;
@@ -189,8 +189,15 @@ fn correlate_body(root: &mut PlanNode, below: &dyn Fn(u32) -> u32) -> Result<Cor
 }
 
 /// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
-/// are returned as is). The expression sits `below` levels under the sub-query's own.
-fn correlate_column(n: BoundExpr, below: u32, keys: &mut Vec<(u32, u32, i16)>, args: &mut Vec<BoundExpr>) -> Result<BoundExpr> {
+/// are returned as is). The expression sits `below` levels under the sub-query's own and on the inner
+/// side of `loops` nested loops, each of which puts its own parameters before the sub-plan's.
+fn correlate_column(
+    n: BoundExpr,
+    below: u32,
+    loops: u32,
+    keys: &mut Vec<(u32, u32, i16)>,
+    args: &mut Vec<BoundExpr>,
+) -> Result<BoundExpr> {
     let col = match &n.kind {
         ExprKind::Column(c) if c.levels_up > below => Some(*c),
         _ => None,
@@ -209,7 +216,7 @@ fn correlate_column(n: BoundExpr, below: u32, keys: &mut Vec<(u32, u32, i16)>, a
         }
     };
     let ty = n.ty;
-    Ok(BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: index as u32 }), ty))
+    Ok(BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,17 +225,22 @@ fn correlate_column(n: BoundExpr, below: u32, keys: &mut Vec<(u32, u32, i16)>, a
 // ---------------------------------------------------------------------------------------------
 
 /// Apply `f` to every expression stored in `node` (and its descendants): node fields, planner scratch
-/// `vars` and `ordering`. `f` also gets the query level of the node.
-fn visit_node_exprs_mut(node: &mut PlanNode, f: &mut dyn FnMut(&mut BoundExpr, u32) -> Result<()>) -> Result<()> {
+/// `vars` and `ordering`. `f` also gets the query level of the node and the number of nested loops whose
+/// inner side holds it (`loops` for `node` itself).
+fn visit_node_exprs_mut(
+    node: &mut PlanNode,
+    loops: u32,
+    f: &mut dyn FnMut(&mut BoundExpr, u32, u32) -> Result<()>,
+) -> Result<()> {
     let level = node.level;
-    let own = &mut |e: &mut BoundExpr| f(e, level);
+    let own = &mut |e: &mut BoundExpr| f(e, level, loops);
     visit_kind_exprs_mut(&mut node.kind, own)?;
     visit_vec(&mut node.vars, own)?;
     for k in node.ordering.iter_mut() {
         own(&mut k.expr)?;
     }
-    for child in node.children_mut() {
-        visit_node_exprs_mut(child, f)?;
+    for (child, loops) in node.children_mut_in_loops(loops) {
+        visit_node_exprs_mut(child, loops, f)?;
     }
     Ok(())
 }
@@ -272,6 +284,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 f(e)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    f(v)?;
+                }
+                visit_vec(&mut tid.conds, f)?;
+            }
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -301,7 +319,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             }
             visit_vec(&mut n.index_cond, f)?;
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e)?;
@@ -487,6 +505,30 @@ mod tests {
     }
 
     #[test]
+    fn references_under_a_nested_loop_skip_its_parameters() -> PgResult<()> {
+        let nested_loop = |outer: PlanNode, inner: PlanNode| {
+            let kind = NodeKind::NestedLoop(Box::new(crate::plan::NestedLoopNode {
+                join_type: crate::plan::JoinType::Inner,
+                outer,
+                inner,
+                qual: None,
+                inner_params: Vec::new(),
+            }));
+            PlanNode::new(kind, Vec::new())
+        };
+        let scan = |attnum| result_node(vec![col(1, 1, attnum)]);
+        let mut root = nested_loop(scan(1), nested_loop(scan(2), scan(1)));
+        let corr = correlate_body(&mut root, &|_| 0)?;
+        assert_eq!(corr.args, vec![col(0, 1, 1), col(0, 1, 2)]);
+        let NodeKind::NestedLoop(top) = &root.kind else { return Err(PgError::internal("not a nested loop")) };
+        let NodeKind::NestedLoop(low) = &top.inner.kind else { return Err(PgError::internal("not a nested loop")) };
+        let seen: Vec<_> = [&top.outer, &low.outer, &low.inner].iter().map(|n| result_exprs(n)[0].kind.clone()).collect();
+        let outer_ref = |levels_up, index| ExprKind::OuterRef(OuterRef { levels_up, index });
+        assert_eq!(seen, vec![outer_ref(0, 0), outer_ref(1, 1), outer_ref(2, 0)]);
+        Ok(())
+    }
+
+    #[test]
     fn nested_sub_plan_args_are_resolved() -> PgResult<()> {
         // A nested sub-plan inside the body whose argument refers to the owner's owner (levels_up 2
         // from the body): after this walk it refers to the owner (levels_up 1 -> parameter).
@@ -585,7 +627,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         }
     }
 

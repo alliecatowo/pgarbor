@@ -645,7 +645,7 @@ fn hash_str(s: &str, state: &mut dyn Hasher) {
 fn hash_collated(env: &dyn TypeEnv, s: &str, state: &mut dyn Hasher) -> Result<()> {
     match env.text_order() {
         TextOrder::Icu(c) if !c.deterministic => state.write(&c.sort_key(s)),
-        TextOrder::Icu(_) | TextOrder::CodePoint => hash_str(s, state),
+        TextOrder::Icu(_) | TextOrder::CodePoint | TextOrder::Bytes(_) => hash_str(s, state),
         TextOrder::Indeterminate => return Err(indeterminate("hashing")),
     }
     Ok(())

@@ -443,12 +443,9 @@ pub fn text_output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    let s = std::str::from_utf8(buf).map_err(|_| {
-        PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\"")
-    })?;
-    input(ctx, ty, s)
+    input(ctx, ty, &ctx.codec().decode(buf)?)
 }
 
-pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
-    Ok(output(value_of(d)?).into_bytes())
+pub fn send(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+    Ok(ctx.codec().encode(&output(value_of(d)?))?.into_owned())
 }

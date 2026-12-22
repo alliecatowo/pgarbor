@@ -35,6 +35,7 @@ use pgarbor_catalog::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::context::{PlanContext, PlanOptions};
 use pgarbor_plan::explain_fmt::NodeActual;
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
@@ -256,7 +257,8 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
                 param_values: None,
                 options: PlanOptions::default(),
                 rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
-                notices: Default::default()
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
             let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
             pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
@@ -321,6 +323,7 @@ pub(crate) fn with_restricted_search_path<T>(
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
         .with_check_function_bodies(caller.check_function_bodies())
+        .with_icu_validation_level(caller.icu_validation_level())
         .with_committed(caller.committed().cloned())
         .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.
@@ -510,7 +513,8 @@ mod tests {
                 param_values: None,
                 options: PlanOptions::default(),
                 rows_written: None,
-                notices: Default::default()
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
             // Utility statements have no plan; `execute` takes `None` for them.
             pgarbor_plan::plan(&bound.statement, &pctx).ok()

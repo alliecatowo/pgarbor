@@ -77,6 +77,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
         NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
         NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
+        NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),
         NodeKind::BitmapOr(inputs) => node_bitmap::build_bitmap_or(inputs, b),
         NodeKind::VirtualScan(n) => node_scan::build_virtual_scan(node, n, b),
         NodeKind::ValuesScan(n) => node_scan::build_values_scan(node, n, b),

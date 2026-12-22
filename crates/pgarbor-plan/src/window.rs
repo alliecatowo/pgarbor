@@ -24,7 +24,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ExprKind, FrameBound, FrameExclusion, FrameUnits, SortExpr, WindowDef, WindowFunc};
 
 use crate::context::PlannerState;
-use crate::logical::{LogicalNode, LogicalPlan, LogicalWindow};
+use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
 use crate::{planner, sort_limit};
 
@@ -79,6 +79,28 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.end == b.end
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
+        && a.between == b.between
+}
+
+/// `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist` and `ntile`: the frame makes no difference to
+/// them.
+fn ignores_frame(f: &BoundExpr) -> bool {
+    matches!(&f.kind, ExprKind::WindowFunc(w) if matches!(w.func, 3100..=3105))
+}
+
+/// The definition with the cheapest frame that gives `funcs` the same results (PG
+/// `optimize_window_clauses`), if it is another one.
+fn with_cheapest_frame(def: &WindowDef, funcs: &[BoundExpr]) -> Option<WindowDef> {
+    let cheapest = WindowDef {
+        units: FrameUnits::Rows,
+        start: FrameBound::UnboundedPreceding,
+        end: FrameBound::CurrentRow,
+        exclusion: FrameExclusion::NoOthers,
+        frame_is_default: false,
+        between: false,
+        ..def.clone()
+    };
+    (funcs.iter().all(ignores_frame) && cheapest != *def).then_some(cheapest)
 }
 
 /// Frame of a window definition. A frame that was not written gets the PG default explicitly:
@@ -137,8 +159,8 @@ fn collect_window_calls<'a>(e: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
 }
 
 /// A window clause that is referenced by at least one window function.
-struct Active<'a> {
-    def: &'a WindowDef,
+struct Active {
+    def: WindowDef,
     /// Explicit name (WINDOW clause name), if any.
     name: Option<String>,
     /// Distinct window function expressions using this clause.
@@ -149,9 +171,6 @@ struct Active<'a> {
 
 /// Stack windows over `input` (module docs).
 pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
-    // Naming and ordering depend only on the select block, not on planner state.
-    let _ = st;
-
     // 1. Window function calls of the target list, grouped by the window definition they use.
     let mut calls: Vec<&BoundExpr> = Vec::new();
     for te in &sel.target_list {
@@ -177,7 +196,13 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
         if funcs.is_empty() {
             continue;
         }
-        let pos = active.iter().position(|a: &Active| same_window(a.def, def));
+        let cheaper = with_cheapest_frame(def, &funcs);
+        // Windows that only now have the same frame become one whatever their names are.
+        let pos = active.iter().position(|a: &Active| match &cheaper {
+            Some(d) => same_window(&a.def, &WindowDef { name: a.def.name.clone(), ..d.clone() }),
+            None => same_window(&a.def, def),
+        });
+        let def = cheaper.unwrap_or_else(|| def.clone());
         match pos {
             Some(i) => {
                 let a = &mut active[i];
@@ -191,8 +216,8 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
                 }
             }
             None => {
-                let req = required_keys(&def.partition_by, &order_keys(def));
-                active.push(Active { def, name: def.name.clone(), funcs, req });
+                let req = required_keys(&def.partition_by, &order_keys(&def));
+                active.push(Active { name: def.name.clone(), def, funcs, req });
             }
         }
     }
@@ -233,7 +258,7 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
     }
 
     // 5. Stack the LogicalWindow nodes over the input, innermost first.
-    let mut plan = input;
+    let mut plan = if st.ctx.options.verbose && !ordered.is_empty() { window_input(input, sel) } else { input };
     for (a, name) in ordered.into_iter().zip(names) {
         let mut out = plan.out.clone();
         let mut vars = plan.vars.clone();
@@ -242,23 +267,54 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
             out.push(OutCol { name: wf.name.clone(), ty: f.ty });
             vars.push(f.clone());
         }
-        let (units, start, end, exclusion) = frame_of(a.def);
+        let (units, start, end, exclusion) = frame_of(&a.def);
         let rels = plan.rels.clone();
         let level = plan.level;
         let lw = LogicalWindow {
             input: plan,
             name,
             partition_by: a.def.partition_by.clone(),
-            order_by: order_keys(a.def),
+            order_by: order_keys(&a.def),
             units,
             start,
             end,
             exclusion,
+            frame_is_default: a.def.frame_is_default,
+            between: a.def.between,
             funcs: a.funcs,
         };
         plan = LogicalPlan { node: LogicalNode::Window(Box::new(lw)), vars, out, rels, level };
     }
     Ok(plan)
+}
+
+/// `input` with its columns in the order of PG `make_window_input_target`, which `EXPLAIN VERBOSE` shows: the
+/// `PARTITION BY` and `ORDER BY` columns as the target list has them, then the other columns the targets read.
+fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
+    let keys: Vec<&BoundExpr> = sel
+        .windows
+        .iter()
+        .flat_map(|def| def.partition_by.iter().chain(def.order_by.iter().map(|s| &s.expr)))
+        .collect();
+    let targets = || sel.target_list.iter().map(|t| &t.expr);
+    let mut wanted: Vec<BoundExpr> = targets().filter(|t| keys.contains(t)).cloned().collect();
+    wanted.extend(keys.iter().map(|k| (*k).clone()));
+    for target in targets() {
+        target.walk(&mut |e| {
+            wanted.push(e.clone());
+            true
+        });
+    }
+    let mut order: Vec<usize> = (0..input.vars.len()).collect();
+    order.sort_by_key(|&i| input.vars.get(i).and_then(|v| wanted.iter().position(|w| w == v)).unwrap_or(usize::MAX));
+    if order.iter().enumerate().all(|(at, &i)| at == i) || input.out.len() != input.vars.len() {
+        return input;
+    }
+    let exprs: Vec<BoundExpr> = order.iter().filter_map(|&i| input.vars.get(i).cloned()).collect();
+    let out = order.iter().filter_map(|&i| input.out.get(i).cloned()).collect();
+    let (rels, level) = (input.rels.clone(), input.level);
+    let project = LogicalProject { n_visible: exprs.len(), has_srf: false, exprs: exprs.clone(), input };
+    LogicalPlan { node: LogicalNode::Project(Box::new(project)), vars: exprs, out, rels, level }
 }
 
 /// Physical plan of a `LogicalWindow`.
@@ -299,7 +355,14 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
         input,
         partition_by: w.partition_by.clone(),
         order_by: w.order_by.clone(),
-        frame: FrameSpec { units: w.units, start: w.start.clone(), end: w.end.clone(), exclusion: w.exclusion },
+        frame: FrameSpec {
+            units: w.units,
+            start: w.start.clone(),
+            end: w.end.clone(),
+            exclusion: w.exclusion,
+            is_default: w.frame_is_default,
+            between: w.between,
+        },
         window_name: w.name.clone(),
         funcs: calls,
     };
@@ -359,6 +422,7 @@ mod tests {
             end: FrameBound::CurrentRow,
             exclusion: FrameExclusion::NoOthers,
             frame_is_default: true,
+            between: false,
         }
     }
 
@@ -454,7 +518,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);
@@ -468,7 +533,8 @@ mod tests {
         assert_eq!(w.name, "w1");
         assert_eq!(w.partition_by, vec![col(2)]);
         assert_eq!(w.order_by.len(), 1);
-        assert_eq!(w.units, FrameUnits::Range);
+        // The frame makes no difference to row_number(), so it gets the cheapest one.
+        assert_eq!((w.units, w.frame_is_default, w.between), (FrameUnits::Rows, false, false));
         assert_eq!(lp.width(), 3);
         assert_eq!(lp.out[2].name, "row_number");
         assert_eq!(lp.vars[2], row_number(0));
@@ -485,7 +551,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(
@@ -512,7 +579,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         // Window 0: PARTITION BY b. Window 1: PARTITION BY b ORDER BY a (more keys, goes first).
@@ -545,7 +613,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], Vec::new());
@@ -564,7 +633,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let mut bad = row_number(0);
@@ -592,7 +662,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);

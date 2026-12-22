@@ -185,6 +185,8 @@ impl CatalogSnapshot {
                     acl,
                     config: Vec::new(),
                     superuser_config: Vec::new(),
+                    icu_rules: d.icu_rules.map(str::to_string),
+                    coll_version: d.coll_version.map(str::to_string),
                 },
             );
         }

@@ -4,6 +4,8 @@
 //! every failure is `08P01` (`PROTOCOL_VIOLATION`). [`MsgWriter`] builds one framed message
 //! (`tag` + Int32 length that counts itself but not the tag).
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::text::encoding::TextCodec;
+use std::borrow::Cow;
 
 fn pv(msg: &str) -> PgError {
     PgError::new(SqlState::PROTOCOL_VIOLATION, msg)
@@ -49,15 +51,19 @@ impl<'a> MsgReader<'a> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
-    /// NUL-terminated string. Errors: no terminator -> `invalid string in message`; not UTF-8 ->
-    /// `invalid byte sequence for encoding "UTF8"` is the PG text for bad client strings, but we use
-    /// `invalid string in message` for both (client_encoding conversion is a non-goal).
+    /// NUL-terminated string of the protocol itself. No terminator or not UTF-8 -> `invalid string in message`.
     pub fn read_cstr(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.read_string()?).map_err(|_| pv("invalid string in message"))
+    }
+    /// NUL-terminated string from a client, converted as `codec` says (22021 for bytes that are not text).
+    pub fn read_text(&mut self, codec: TextCodec) -> Result<String> {
+        codec.decode(self.read_string()?).map(Cow::into_owned)
+    }
+    fn read_string(&mut self) -> Result<&'a [u8]> {
         let rest = &self.data[self.pos..];
         let nul = rest.iter().position(|b| *b == 0).ok_or_else(|| pv("invalid string in message"))?;
-        let s = std::str::from_utf8(&rest[..nul]).map_err(|_| pv("invalid string in message"))?;
         self.pos += nul + 1;
-        Ok(s)
+        Ok(&rest[..nul])
     }
     /// Everything left (consumes it).
     pub fn read_rest(&mut self) -> &'a [u8] {
@@ -108,7 +114,23 @@ impl<'a> MsgWriter<'a> {
     }
     /// String followed by NUL. Interior NULs are replaced by `?` (a NUL would corrupt framing).
     pub fn put_cstr(&mut self, s: &str) {
-        for b in s.bytes() {
+        self.put_string(s.as_bytes());
+    }
+    /// Text of the database followed by NUL, in the encoding of the client.
+    pub fn put_text(&mut self, codec: TextCodec, s: &str) -> Result<()> {
+        self.put_string(&codec.encode(s)?);
+        Ok(())
+    }
+    /// [`MsgWriter::put_text`] of an error or a notice, which has to arrive: text that the client's encoding
+    /// lacks goes out as ASCII with `?` (PG `pq_send_ascii_string`).
+    pub fn put_message_text(&mut self, codec: TextCodec, s: &str) {
+        match codec.encode(s) {
+            Ok(bytes) => self.put_string(&bytes),
+            Err(_) => self.put_string(s.replace(|c: char| !c.is_ascii(), "?").as_bytes()),
+        }
+    }
+    fn put_string(&mut self, bytes: &[u8]) {
+        for &b in bytes {
             self.out.push(if b == 0 { b'?' } else { b });
         }
         self.out.push(0);

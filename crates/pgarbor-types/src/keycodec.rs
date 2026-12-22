@@ -65,6 +65,7 @@ use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
 use crate::text::collate::{indeterminate, with_collation, TextOrder};
+use crate::text::encoding::{server_bytes, server_text};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::HashSet;
 
@@ -259,7 +260,11 @@ pub fn decode_value(env: &dyn TypeEnv, col: &KeyColumn, key: &mut &[u8]) -> Resu
             Datum::Char(byte)
         }
         oids::TEXT | oids::VARCHAR | oids::NAME => {
-            Datum::Text(String::from_utf8(take_bytes(key, flip)?).map_err(|_| invalid_key())?)
+            let bytes = take_bytes(key, flip)?;
+            Datum::Text(match env.text_order() {
+                TextOrder::Bytes(encoding) => server_text(encoding, &bytes).map_err(|_| invalid_key())?.into_owned(),
+                _ => String::from_utf8(bytes).map_err(|_| invalid_key())?,
+            })
         }
         oids::BYTEA => Datum::Bytea(take_bytes(key, flip)?),
         oids::UUID => Datum::Uuid(take(key, flip)?),
@@ -356,6 +361,7 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 fn put_text(env: &dyn TypeEnv, out: &mut Vec<u8>, s: &str) -> Result<()> {
     match env.text_order() {
         TextOrder::CodePoint => put_bytes(out, s.as_bytes()),
+        TextOrder::Bytes(encoding) => put_bytes(out, &server_bytes(encoding, s)),
         TextOrder::Icu(c) => {
             put_bytes(out, &c.sort_key(s));
             if c.deterministic {

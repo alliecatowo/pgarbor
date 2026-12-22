@@ -891,9 +891,8 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     let mut ex = Executor::new(&mut rt, cx);
     for &index in indexes {
         let env = &ex.cx.se.env;
-        let icu = |c| env.collation_info(c).is_some_and(|c| c.provider == b'i');
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && icu(k.collation)) {
+        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }
     }

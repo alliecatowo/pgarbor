@@ -43,9 +43,8 @@
 //!   `ISO, MDY`; error `invalid value for parameter "DateStyle": "foo"` DETAIL `Unrecognized key
 //!   word: "foo".`; conflicting -> DETAIL `Conflicting "datestyle" specifications.`), `TimeZone`
 //!   (`pgarbor_types::datetime::tz::parse_timezone_setting`; failure: `invalid value for parameter
-//!   "TimeZone": "Nowhere/Bad"`; `LOCAL`/`DEFAULT` -> `UTC`), `IntervalStyle`, `client_encoding` (only
-//!   UTF8/UNICODE aliases, stored `UTF8`; others 22023 `invalid value for parameter "client_encoding":
-//!   "x"`), `standard_conforming_strings` (bool), `bytea_output`, `extra_float_digits` (range), `search_path`
+//!   "TimeZone": "Nowhere/Bad"`; `LOCAL`/`DEFAULT` -> `UTC`), `IntervalStyle`, `client_encoding` (any
+//!   encoding that converts to the database's, stored under its canonical name), `standard_conforming_strings` (bool), `bytea_output`, `extra_float_digits` (range), `search_path`
 //!   (any string; stored as given), `transaction_isolation` / `default_transaction_isolation`
 //!   (`core::IsolationLevel::parse`), `statement_timeout` / `lock_timeout` /
 //!   `idle_in_transaction_session_timeout` (ms >= 0), `application_name` (non-printable ASCII replaced by
@@ -65,6 +64,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::IsolationLevel;
 use pgarbor_exec::context::ParameterRights;
 use pgarbor_types::datetime::tz::{parse_timezone_setting, setting_display};
+use pgarbor_types::text::encoding::{self, TextCodec};
 
 use crate::guc_def::{find_def, GucContext, GucDef, GucType, HIDDEN_DEFS, STARTUP_REPORT_ORDER};
 use crate::guc_value;
@@ -298,7 +298,7 @@ impl GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
-        let value = validate_value(def, &inner.slots[idx].value, &text)?;
+        let value = validate_value(&inner, idx, &text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
     }
@@ -319,7 +319,7 @@ impl GucTable {
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
-        let value = validate_value(def, &inner.slots[idx].value, text)?;
+        let value = validate_value(&inner, idx, text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
@@ -528,6 +528,15 @@ impl GucTable {
         Ok(())
     }
 
+    /// How text goes between the client and the database.
+    pub fn text_codec(&self) -> Result<TextCodec> {
+        let inner = self.inner.borrow();
+        Ok(TextCodec {
+            client: encoding_setting(&inner, "client_encoding")?,
+            server: encoding_setting(&inner, "server_encoding")?,
+        })
+    }
+
     /// The ParameterStatus set for a new connection, in `STARTUP_REPORT_ORDER`.
     pub fn startup_report(&self) -> Result<Vec<(String, String)>> {
         let inner = self.inner.borrow();
@@ -625,7 +634,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
-        validate_value(def, &inner.slots[idx].value, &text)?;
+        validate_value(&inner, idx, &text)?;
         Ok(format!("{}={text}", def.name))
     }
 
@@ -675,7 +684,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
-        validate_value(def, &inner.slots[idx].value, &text)?;
+        validate_value(&inner, idx, &text)?;
         Ok(())
     }
 
@@ -819,7 +828,7 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
     let idx = lookup(inner, name)?;
     let def = inner.slots[idx].def;
     check_settable_as(def, true, rights)?;
-    let text = validate_value(def, &inner.slots[idx].value, value)?;
+    let text = validate_value(&inner, idx, value)?;
     let slot = &mut inner.slots[idx];
     slot.value = text.clone();
     slot.reset_val = text;
@@ -884,7 +893,8 @@ fn text_search_config_value(text: &str) -> Result<String> {
 
 /// Validate and canonicalize a value for `def` (hooks by name, else `guc_value::normalize`).
 /// `current` is the present SHOW-form value (`DateStyle` keeps the parts not mentioned).
-fn validate_value(def: &GucDef, current: &str, text: &str) -> Result<String> {
+fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
+    let (def, current) = (inner.slots[idx].def, inner.slots[idx].value.as_str());
     let name = def.name;
     if name.eq_ignore_ascii_case("DateStyle") {
         return parse_datestyle(text, current);
@@ -893,7 +903,7 @@ fn validate_value(def: &GucDef, current: &str, text: &str) -> Result<String> {
         return timezone_value(text);
     }
     if name.eq_ignore_ascii_case("client_encoding") {
-        return client_encoding_value(text);
+        return client_encoding_value(text, encoding_setting(inner, "server_encoding")?);
     }
     if name.eq_ignore_ascii_case("default_text_search_config") {
         return text_search_config_value(text);
@@ -918,33 +928,30 @@ fn timezone_value(text: &str) -> Result<String> {
     Ok(setting_display(&setting))
 }
 
-/// Non-UTF8 client encodings PG accepts (normalized key -> canonical name).
-const CLIENT_ENCODINGS: &[(&str, &str)] = &[
-    ("latin1", "LATIN1"),
-    ("iso88591", "LATIN1"),
-    ("latin2", "LATIN2"),
-    ("iso88592", "LATIN2"),
-    ("latin9", "LATIN9"),
-    ("iso885915", "LATIN9"),
-    ("win1252", "WIN1252"),
-    ("windows1252", "WIN1252"),
-    ("sqlascii", "SQL_ASCII"),
-];
-
-/// `client_encoding` hook: UTF8 aliases are accepted (`UTF-8`, `utf_8`, `unicode`...).
-fn client_encoding_value(text: &str) -> Result<String> {
-    let key: String = text.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase()).collect();
-    if key == "utf8" || key == "unicode" {
-        Ok("UTF8".to_string())
-    } else if let Some((_, canonical)) = CLIENT_ENCODINGS.iter().find(|(k, _)| *k == key) {
-        // Accepted so SET/SHOW round-trip; output is not transcoded (ASCII data is identical).
-        Ok((*canonical).to_string())
-    } else {
-        Err(PgError::new(
+/// `client_encoding` hook (PG `check_client_encoding`): the canonical name of an encoding that the server can
+/// convert to and from the database's.
+fn client_encoding_value(text: &str, server: i32) -> Result<String> {
+    let invalid = || {
+        PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("invalid value for parameter \"client_encoding\": \"{text}\""),
-        ))
-    }
+        )
+    };
+    let client = encoding::encoding_id(text).ok_or_else(invalid)?;
+    let (from, to) = (encoding::name_of(client), encoding::name_of(server));
+    encoding::check_client_encoding(client, server)
+        .map_err(|_| {
+            let mut e = invalid().with_detail(format!("Conversion between {from} and {to} is not supported."));
+            e.sqlstate = SqlState::FEATURE_NOT_SUPPORTED;
+            e
+        })?;
+    Ok(from.to_string())
+}
+
+/// `pg_enc` number of the encoding that the setting `name` holds.
+fn encoding_setting(inner: &GucInner, name: &str) -> Result<i32> {
+    let value = &inner.slots[lookup(inner, name)?].value;
+    encoding::encoding_id(value).ok_or_else(|| PgError::internal(format!("unknown encoding \"{value}\"")))
 }
 
 /// `transaction_isolation` / `default_transaction_isolation` hook (`core::IsolationLevel::parse`
@@ -1423,10 +1430,10 @@ mod tests {
 
     #[test]
     fn client_encoding_aliases() {
-        assert_eq!(client_encoding_value("UTF-8").expect("alias"), "UTF8");
-        assert_eq!(client_encoding_value("unicode").expect("alias"), "UTF8");
-        assert_eq!(client_encoding_value("latin1").expect("latin1"), "LATIN1");
-        let e = expect_err_sqlstate(client_encoding_value("NO_SUCH_ENCODING").map(|_| String::new()), "22023");
+        assert_eq!(client_encoding_value("UTF-8", encoding::UTF8).expect("alias"), "UTF8");
+        assert_eq!(client_encoding_value("unicode", encoding::UTF8).expect("alias"), "UTF8");
+        assert_eq!(client_encoding_value("latin1", encoding::UTF8).expect("latin1"), "LATIN1");
+        let e = expect_err_sqlstate(client_encoding_value("NO_SUCH_ENCODING", encoding::UTF8).map(|_| String::new()), "22023");
         assert_eq!(e.message, "invalid value for parameter \"client_encoding\": \"NO_SUCH_ENCODING\"");
     }
 

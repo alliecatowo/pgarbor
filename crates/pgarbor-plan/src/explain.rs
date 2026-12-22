@@ -121,7 +121,7 @@ use pgarbor_types::TypeId;
 use crate::context::PlannerState;
 use crate::plan::{
     AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
-    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection,
+    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, SortKeySpec, TableRef, WindowAggNode,
 };
 
@@ -204,11 +204,21 @@ fn entry_columns(vars: &[BoundExpr], columns: &[i16]) -> Vec<BoundExpr> {
     columns.iter().filter_map(|a| vars.get(usize::try_from(a - 1).ok()?).cloned()).collect()
 }
 
+/// The name of a scan that reads the table itself.
+pub(crate) fn seq_scan_name(s: &SeqScan) -> &'static str {
+    match &s.tid {
+        Some(tid) if tid.is_range() => "Tid Range Scan",
+        Some(_) => "Tid Scan",
+        None if s.sample.is_some() => "Sample Scan",
+        None => "Seq Scan",
+    }
+}
+
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Result(_) => "Result".to_string(),
         NodeKind::SeqScan(s) => {
-            let kind = if s.sample.is_some() { "Sample Scan" } else { "Seq Scan" };
+            let kind = seq_scan_name(s);
             format!("{kind} on {}", rel_display(&s.table, verbose)?)
         }
         NodeKind::IndexScan(s) => {
@@ -222,6 +232,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapHeapScan(s) => format!("Bitmap Heap Scan on {}", rel_display(&s.table, verbose)?),
         NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
+        NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
         NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
@@ -330,7 +341,7 @@ impl ColumnNamer for PropNamer {
             crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
-        Some(format!("{alias}.{system}"))
+        Some(if self.base.qualify { format!("{alias}.{system}") } else { system.to_string() })
     }
     fn input_ref(&self, index: u32) -> Option<String> {
         self.base.input_ref(index)
@@ -448,8 +459,7 @@ fn frame_bound_text(st: &PlannerState<'_>, b: &FrameBound, sc: Scope<'_>) -> Res
     })
 }
 
-/// Non-default frame clause (PG `get_window_frame_options`). The short form is used when the end is
-/// CURRENT ROW; FrameSpec does not record an explicit BETWEEN, so `BETWEEN` is printed otherwise.
+/// Frame clause as it was written (PG `get_window_frame_options`).
 fn frame_text(st: &PlannerState<'_>, f: &FrameSpec, sc: Scope<'_>) -> Result<String> {
     let units = match f.units {
         FrameUnits::Rows => "ROWS",
@@ -457,10 +467,10 @@ fn frame_text(st: &PlannerState<'_>, f: &FrameSpec, sc: Scope<'_>) -> Result<Str
         FrameUnits::Groups => "GROUPS",
     };
     let start = frame_bound_text(st, &f.start, sc)?;
-    let mut text = if matches!(f.end, FrameBound::CurrentRow) {
-        format!("{units} {start}")
-    } else {
+    let mut text = if f.between {
         format!("{units} BETWEEN {start} AND {}", frame_bound_text(st, &f.end, sc)?)
+    } else {
+        format!("{units} {start}")
     };
     match f.exclusion {
         FrameExclusion::NoOthers => {}
@@ -486,13 +496,8 @@ fn window_text(st: &PlannerState<'_>, w: &WindowAggNode, sc: Scope<'_>) -> Resul
         }
         parts.push(format!("ORDER BY {}", items.join(", ")));
     }
-    let f = &w.frame;
-    let default_frame = matches!(f.units, FrameUnits::Range)
-        && matches!(f.start, FrameBound::UnboundedPreceding)
-        && matches!(f.end, FrameBound::CurrentRow)
-        && matches!(f.exclusion, FrameExclusion::NoOthers);
-    if !default_frame {
-        parts.push(frame_text(st, f, sc)?);
+    if !w.frame.is_default {
+        parts.push(frame_text(st, &w.frame, sc)?);
     }
     Ok(format!("{} AS ({})", quote_identifier(&w.window_name)?, parts.join(" ")))
 }
@@ -624,6 +629,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 exprs.push(&sample.percent);
                 exprs.extend(sample.repeatable.iter());
             }
+            exprs.extend(s.tid.iter().flat_map(|t| &t.conds));
             exprs.extend(s.filter.iter());
         }
         NodeKind::IndexScan(s) => {
@@ -635,7 +641,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(s.filter.iter());
         }
         NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -1000,6 +1006,9 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
                 }
                 props.push(prop_text("Sampling", text));
             }
+            if let Some(tid) = &s.tid {
+                props.push(prop_text("TID Cond", render_one(st, &tid.cond(), sc_scan)?));
+            }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::IndexScan(s) => {
@@ -1010,8 +1019,10 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::BitmapHeapScan(s) => {
-            let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
-            props.push(prop_text("Recheck Cond", text));
+            if !s.recheck.is_empty() {
+                let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
+                props.push(prop_text("Recheck Cond", text));
+            }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
         }
         NodeKind::BitmapIndexScan(s) => {
@@ -1166,7 +1177,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, tid: None };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 
@@ -1184,6 +1195,7 @@ mod tests {
             index,
             bounds: IndexBounds::default(),
             index_cond: Vec::new(),
+            tested: Vec::new(),
             recheck_index_cond: false,
             filter: None,
             direction,
@@ -1291,7 +1303,7 @@ mod tests {
 
     #[test]
     fn cte_scan_label_is_unimplemented_without_the_name() {
-        let scan = CteScan { cte_id: 0, filter: None };
+        let scan = CteScan { cte_id: 0, alias: String::new(), filter: None };
         let node = PlanNode::new(NodeKind::CteScan(scan), Vec::new());
         assert!(node_label(&node, false).is_err());
     }
@@ -1300,7 +1312,7 @@ mod tests {
     fn annotate_constant_scan_filter() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let options = PlanOptions { for_explain: true, ..PlanOptions::default() };
-        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default() };
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default(), functions: Default::default() };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(vec![("t".to_string(), vec!["a".to_string()])]);
         let mut node = seq("t", "t");

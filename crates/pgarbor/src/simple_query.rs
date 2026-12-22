@@ -141,7 +141,8 @@ impl Session {
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
         emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
     ) -> SimpleQueryOutput {
-        let started = self.set_activity(BackendState::Active, Some(sql));
+        let text = self.database_text(sql);
+        let started = self.set_activity(BackendState::Active, Some(text.as_deref().unwrap_or(sql)));
         let mut out = SimpleQueryOutput {
             statements: Vec::new(),
             error: None,
@@ -152,7 +153,10 @@ impl Session {
 
         // The whole string is lexed under the settings in force when it arrives.
         let mut lexed = Vec::new();
-        let parsed = parse_simple_client(sql, self.lexing(), &mut lexed);
+        let parsed = match &text {
+            Ok(sql) => parse_simple_client(sql, self.lexing(), &mut lexed),
+            Err(error) => Err(error.clone()),
+        };
         self.filter_client_notices(&mut lexed);
         if parsed.as_ref().map_or(true, Vec::is_empty) {
             // Lexer warnings precede a syntax error, or the empty query's response.

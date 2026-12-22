@@ -137,6 +137,30 @@ pub(crate) fn bitmap_scan(
     Ok(Some(n))
 }
 
+/// A search of an index of another method than btree.
+pub(crate) struct Searched {
+    pub node: PlanNode,
+    /// The conditions it answers.
+    pub matched: Vec<BoundExpr>,
+    /// The same, then the parts of a partial index predicate they do not imply.
+    pub recheck: Vec<BoundExpr>,
+}
+
+/// The best search for rows that pass `quals`, if an index of another method than btree answers one of them.
+pub(crate) fn search_for(
+    st: &mut PlannerState,
+    table: &TableRef,
+    rt: u32,
+    quals: &[BoundExpr],
+    vars: &[BoundExpr],
+) -> Result<Option<Searched>> {
+    let candidates = candidates(st, table, rt, quals)?;
+    let Some(m) = best_match(st.ctx.env, &candidates, quals, rt) else { return Ok(None) };
+    let matched = m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect();
+    let recheck = m.recheck.clone();
+    Ok(Some(Searched { node: index_node(st, &candidates, m, table, vars), matched, recheck }))
+}
+
 /// Whether a search reads little more than the entries of matching rows. The other methods read an entry of
 /// every row (or range of rows), too much to repeat for each outer row of a join.
 fn reads_matches_only(rule: KeyRule) -> bool {
@@ -193,6 +217,7 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
         probes: m.probes,
         bounds: None,
         index_cond: m.conds,
+        tested: Vec::new(),
     };
     let mut n = st.new_node(NodeKind::BitmapIndexScan(node), bitmap_out());
     n.vars = vars.to_vec();
@@ -437,7 +462,7 @@ fn same_encoding(env: &dyn TypeEnv, a: Oid, b: Oid) -> bool {
 }
 
 /// The operator with its operands swapped, for operators that have one.
-fn commuted(env: &CatalogEnv, op: &OpRef) -> Option<OpRef> {
+pub(crate) fn commuted(env: &CatalogEnv, op: &OpRef) -> Option<OpRef> {
     let c = env.operator_info(env.operator_info(op.op)?.commutator)?;
     Some(OpRef { op: c.oid, proc: c.proc, name: c.name, volatility: op.volatility, strict: op.strict, collation: op.collation })
 }

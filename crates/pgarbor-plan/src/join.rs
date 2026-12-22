@@ -807,7 +807,7 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
     let left = planner::plan_logical(st, &j.left)?;
     let mut right = planner::plan_logical(st, &j.right)?;
     let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
-    rewrite_lateral_tree(st, &mut right, j.right.level, &j.left.rels, &mut params)?;
+    rewrite_lateral_tree(st, &mut right, 0, j.right.level, &j.left.rels, &mut params)?;
     let param_exprs: Vec<BoundExpr> = params
         .iter()
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
@@ -820,15 +820,23 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
 }
 
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
-/// Only references to the owning FROM level are parameters of this nested loop.
-fn rewrite_lateral_tree(st: &PlannerState, node: &mut PlanNode, owner: u32, rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> Result<()> {
+/// Only references to the owning FROM level are parameters of this nested loop. `loops` counts the
+/// nested loops inside the right side whose inner side holds `node`: their parameters come first.
+fn rewrite_lateral_tree(
+    st: &PlannerState,
+    node: &mut PlanNode,
+    loops: u32,
+    owner: u32,
+    rels: &[u32],
+    params: &mut Vec<(ColumnRef, TypeId)>,
+) -> Result<()> {
     let level = node.level;
     {
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
             match &x.kind {
                 ExprKind::Column(c) if st.level_above(level, c.levels_up) == Some(owner) && rels.contains(&c.rt_index) => {
                     let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
-                    Ok(lateral_rewrite(local, rels, params))
+                    Ok(lateral_rewrite(local, loops, rels, params))
                 }
                 _ => Ok(x),
             }
@@ -836,13 +844,15 @@ fn rewrite_lateral_tree(st: &PlannerState, node: &mut PlanNode, owner: u32, rels
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
-    for c in node.children_mut() { rewrite_lateral_tree(st, c, owner, rels, params)?; }
+    for (c, loops) in node.children_mut_in_loops(loops) {
+        rewrite_lateral_tree(st, c, loops, owner, rels, params)?;
+    }
     Ok(())
 }
 
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
 /// parameter (deduplicated by column).
-fn lateral_rewrite(x: BoundExpr, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
+fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
     let ty = x.ty;
     let found: Option<ColumnRef> = if let ExprKind::Column(c) = &x.kind {
         if c.levels_up == 0 && left_rels.contains(&c.rt_index) {
@@ -864,7 +874,7 @@ fn lateral_rewrite(x: BoundExpr, left_rels: &[u32], params: &mut Vec<(ColumnRef,
             params.len() - 1
         }
     };
-    BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: index as u32 }), ty)
+    BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -928,6 +938,12 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
                 map_in_place(e, f)?;
             }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    map_in_place(v, f)?;
+                }
+                map_list(&mut tid.conds, f)?;
+            }
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -953,7 +969,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             }
             map_list(&mut n.index_cond, f)?;
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;
@@ -1104,7 +1120,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let left = vec![1u32];
@@ -1134,7 +1151,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let quals = vec![binop("=", INT4_EQ, col(1, 1), BoundExpr::param(1, TypeId::INT4))];
@@ -1153,7 +1171,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1179,9 +1198,9 @@ mod tests {
     fn lateral_rewrite_deduplicates_outer_columns() {
         let left_rels = [1u32];
         let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
-        let a = lateral_rewrite(col(1, 1), &left_rels, &mut params);
-        let b = lateral_rewrite(col(1, 1), &left_rels, &mut params);
-        let c = lateral_rewrite(col(2, 1), &left_rels, &mut params);
+        let a = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
+        let b = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
+        let c = lateral_rewrite(col(2, 1), 0, &left_rels, &mut params);
         assert_eq!(params.len(), 1);
         assert_eq!(a.kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
         assert_eq!(b.kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
@@ -1204,7 +1223,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: Some(Box::new(written)),
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1238,7 +1258,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {

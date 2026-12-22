@@ -39,6 +39,7 @@ use crate::numeric::arith;
 use crate::numeric::io as numeric_io;
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::text::encoding::name_of;
 use crate::tuple;
 use bigdecimal::{RoundingMode, ToPrimitive};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -47,7 +48,6 @@ use std::cmp::Ordering;
 const LEASE: &str = "TYP-43";
 
 /// Database encoding id (PG `PG_UTF8`). `getdatabaseencoding()` is always UTF8 in PGArbor.
-const DB_ENCODING_ID: usize = 6;
 
 // Encoding tables generated from PG 18.6 `common/encnames.c`, `common/wchar.c` and `include/mb/pg_wchar.h`.
 /// `pg_enc2name_tbl` (id = enum index in pg_wchar.h): (canonical name, maxmblen).
@@ -389,7 +389,7 @@ fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     // Computed values have the full varlena header. The executor recognizes stored arguments.
     let varlena = |data_len: usize| Ok(Datum::Int4((data_len + 4) as i32));
     match value {
-        Datum::Text(text) => return varlena(text.len()),
+        Datum::Text(text) => return varlena(ctx.server_bytes(text).len()),
         Datum::Bytea(bytes) => return varlena(bytes.len()),
         _ => {}
     }
@@ -413,12 +413,12 @@ fn collation_for_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // Encodings (PG `mbutils.c`, `encnames.c`, `wchar.c`)
 // ---------------------------------------------------------------------------------------------
 
-fn client_encoding_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(ENCODINGS[DB_ENCODING_ID].0.to_string()))
+fn client_encoding_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Text(name_of(ctx.io.client_encoding).to_string()))
 }
 
-fn database_encoding_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(ENCODINGS[DB_ENCODING_ID].0.to_string()))
+fn database_encoding_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Text(name_of(ctx.env.database_text().encoding).to_string()))
 }
 
 /// `PG_encoding_to_char(int4)`: the canonical name, or "" for an invalid id.
@@ -444,7 +444,7 @@ fn char_to_encoding_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 /// Encoding id for a name or alias, normalized as PG `clean_encoding_name` does (ASCII
 /// alphanumerics only, lower-cased).
-pub(crate) fn encoding_id(name: &str) -> Option<i32> {
+pub fn encoding_id(name: &str) -> Option<i32> {
     if name.is_empty() || name.len() >= 64 {
         return None;
     }
@@ -878,7 +878,7 @@ fn char_max_length_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(int4_or_null(char_max_length_of(typid, typmod)))
 }
 
-fn char_octet_length_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn char_octet_length_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (typid, typmod) = (oid_at(args, 0)?, int4_at(args, 1)?);
     if !matches!(typid, 25 | oids::BPCHAR | oids::VARCHAR) {
         return Ok(Datum::Null);
@@ -888,7 +888,7 @@ fn char_octet_length_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
     match char_max_length_of(typid, typmod) {
         None => Ok(Datum::Null),
-        Some(max_chars) => match max_chars.checked_mul(DB_MAX_MBLEN) {
+        Some(max_chars) => match max_chars.checked_mul(database_max_length(ctx)) {
             Some(v) => Ok(Datum::Int4(v)),
             None => Err(PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range")),
         },
@@ -896,7 +896,10 @@ fn char_octet_length_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `pg_encoding_max_length(database encoding)`.
-const DB_MAX_MBLEN: i32 = ENCODINGS[DB_ENCODING_ID].1;
+fn database_max_length(ctx: &FuncCtx) -> i32 {
+    let encoding = usize::try_from(ctx.env.database_text().encoding).ok();
+    encoding.and_then(|e| ENCODINGS.get(e)).map_or(1, |e| e.1)
+}
 
 fn numeric_precision_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let (typid, typmod) = (oid_at(args, 0)?, int4_at(args, 1)?);

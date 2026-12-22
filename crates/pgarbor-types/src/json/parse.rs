@@ -37,6 +37,7 @@
 //!   action (number conversion) runs after the following token is lexed, and the top-level end check is last.
 use super::{Jsonb, jsonb_key_cmp};
 use crate::numeric::io::parse_numeric;
+use crate::text::encoding::{name_of, unicode_to_server, UTF8};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Maximum open containers (PG `check_stack_depth` analogue; see module docs).
@@ -45,14 +46,19 @@ const MAX_DEPTH: usize = 128;
 /// Validate `json` input text (PG `json_in`), subject to the documented nesting limit.
 // CONTRACT
 pub fn validate_json(s: &str) -> Result<()> {
-    run::<ValidateBuilder>(s)
+    run::<ValidateBuilder>(UTF8, s)
 }
 
 /// Parse text into a normalized `Jsonb` (PG `jsonb_in`): duplicate keys → last wins, keys sorted,
 /// numbers parsed with `numeric::io::parse_numeric`, `\u0000` → 22P05 (see module docs).
 // CONTRACT
 pub fn parse_jsonb(s: &str) -> Result<Jsonb> {
-    run::<JsonbBuilder>(s)
+    parse_jsonb_in(UTF8, s)
+}
+
+/// [`parse_jsonb`] in a database with `encoding`, which may lack the character of a `\u` escape.
+pub fn parse_jsonb_in(encoding: i32, s: &str) -> Result<Jsonb> {
+    run::<JsonbBuilder>(encoding, s)
 }
 
 /// Parse `json` text into a NON-normalized tree for json functions (`json_each`, `->` on json):
@@ -72,7 +78,12 @@ pub enum JsonValue {
 /// Parse `json` text preserving order/duplicates/number spelling (see `JsonValue`).
 // CONTRACT
 pub fn parse_json_value(s: &str) -> Result<JsonValue> {
-    run::<ValueBuilder>(s)
+    parse_json_value_in(UTF8, s)
+}
+
+/// [`parse_json_value`] in a database with `encoding`, which may lack the character of a `\u` escape.
+pub fn parse_json_value_in(encoding: i32, s: &str) -> Result<JsonValue> {
+    run::<ValueBuilder>(encoding, s)
 }
 
 /// Whether any object in the value repeats a key.
@@ -236,6 +247,14 @@ fn untranslatable_error() -> PgError {
         .with_detail("\\u0000 cannot be converted to text.")
 }
 
+/// 22P05 for a `\u` escape of a character the database encoding does not have.
+pub(super) fn not_in_encoding(encoding: i32) -> PgError {
+    PgError::new(SqlState::UNTRANSLATABLE_CHARACTER, "unsupported Unicode escape sequence").with_detail(format!(
+        "Unicode escape value could not be translated to the server's encoding {}.",
+        name_of(encoding)
+    ))
+}
+
 fn escape_format_error() -> PgError {
     syntax_error("\"\\u\" must be followed by four hexadecimal digits.".to_string())
 }
@@ -305,6 +324,8 @@ fn hex_value(c: u8) -> Option<u32> {
 }
 
 struct Scanner<'a> {
+    /// Of the database.
+    encoding: i32,
     src: &'a str,
     pos: usize,
     decode: bool,
@@ -312,8 +333,9 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
-    fn new(src: &'a str, decode: bool) -> Result<Scanner<'a>> {
+    fn new(encoding: i32, src: &'a str, decode: bool) -> Result<Scanner<'a>> {
         let mut sc = Scanner {
+            encoding,
             src,
             pos: 0,
             decode,
@@ -575,7 +597,8 @@ impl<'a> Scanner<'a> {
                             return Err(self.context(untranslatable_error(), s + 1, true));
                         }
                         match char::from_u32(ch) {
-                            Some(chr) => out.push(chr),
+                            Some(chr) if unicode_to_server(self.encoding, chr).is_ok() => out.push(chr),
+                            Some(_) => return Err(self.context(not_in_encoding(self.encoding), s + 1, true)),
                             None => return Err(self.context(low_surrogate_error(), s + 1, true)),
                         }
                     }
@@ -636,8 +659,8 @@ enum Frame<V> {
     Object(Vec<(String, V)>, String),
 }
 
-fn run<B: Builder>(src: &str) -> Result<B::Value> {
-    let mut sc = Scanner::new(src, B::DECODE)?;
+fn run<B: Builder>(encoding: i32, src: &str) -> Result<B::Value> {
+    let mut sc = Scanner::new(encoding, src, B::DECODE)?;
     let mut stack: Vec<Frame<B::Value>> = Vec::new();
 
     'value: loop {

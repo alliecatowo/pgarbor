@@ -153,7 +153,7 @@ fn literal(
             mask_pairs(b, quote, body_end, out);
             if closed {
                 let at = Some(src.pos_of_byte(quote + 1 + slash));
-                let value = decode_escape_string(body, at).map_err(|mut e| {
+                let value = decode_escape_string(body, src.encoding(), at).map_err(|mut e| {
                     if e.sqlstate == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
                         e.position = None;
                     }
@@ -205,7 +205,9 @@ pub(crate) fn mask_continued_escapes(sql: &str) -> Option<String> {
                     i += 1;
                 }
                 if b[start..i].eq_ignore_ascii_case(b"e") && b.get(i) == Some(&b'\'') {
+                    let quote = i;
                     i = escape_string_end(b, i);
+                    mask_high_bytes(b, quote + 1, i.saturating_sub(1), &mut out);
                     while let Some(next) = continuation(b, i) {
                         i = escape_string_end(b, next);
                         mask_pairs(b, next, i.saturating_sub(1), &mut out);
@@ -216,6 +218,35 @@ pub(crate) fn mask_continued_escapes(sql: &str) -> Option<String> {
         }
     }
     (out != b).then(|| String::from_utf8(out).ok()).flatten()
+}
+
+/// The tokenizer reads octal and hex escapes as characters and fails on a byte above 127 or zero, which may be part of
+/// one in the database encoding. Such an escape is masked, and the value of its string comes from the source.
+fn mask_high_bytes(b: &[u8], from: usize, to: usize, out: &mut [u8]) {
+    let mut i = from;
+    while i + 1 < to {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let (digits, radix, most) = match b[i + 1] {
+            b'0'..=b'7' => (i + 1, 8, 3),
+            b'x' => (i + 2, 16, 2),
+            _ => {
+                i += 2;
+                continue;
+            }
+        };
+        let values = b.get(digits..to).unwrap_or_default().iter().take(most).map_while(|c| char::from(*c).to_digit(radix));
+        let (len, value) = values.fold((0, 0), |(len, value), digit| (len + 1, value * radix + digit));
+        let end = digits + len;
+        if len > 0 && !(1..=127).contains(&(value & 0xFF)) {
+            if let Some(escape) = out.get_mut(i..end) {
+                escape.fill(b'a');
+            }
+        }
+        i = end.max(i + 2);
+    }
 }
 
 fn warning(escaped: Option<u8>, position: u32) -> PgError {

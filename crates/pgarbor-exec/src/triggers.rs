@@ -2,6 +2,7 @@
 //! (`ExecBR*Triggers`, `ExecBS*Triggers`, `AfterTriggerSaveEvent`, `TriggerEnabled`).
 //! BEFORE triggers run at once; AFTER triggers join the statement's queue in [`crate::after`].
 use std::sync::Arc;
+use pgarbor_common::time::Instant;
 
 use pgarbor_catalog::model::{GeneratedKind, ObjClass, Trigger, TriggerEvent, TriggerTiming};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -15,6 +16,7 @@ use crate::after::AfterEvent;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{table_desc, TableDesc};
+use crate::trigger_stats::Fired;
 
 /// What one query did to one table with one kind of statement (PG `AfterTriggersTableData`): the rows
 /// its triggers' transition tables show, and whether its BEFORE STATEMENT triggers have run. Parts of
@@ -193,8 +195,29 @@ fn condition_holds(
 /// which changes nothing. PG: `commands/trigger.c`.
 pub(crate) const SUPPRESS_REDUNDANT_UPDATES_TRIGGER: Oid = 1291;
 
-/// Fire one trigger. Builtin C trigger functions run natively; every other trigger is plpgsql.
+/// Fire one trigger and count the call.
 fn run_trigger(
+    cx: &mut ExecContext,
+    trigger: &Trigger,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+    updated: &[i16],
+    tables: TransitionTables,
+) -> Result<Option<Vec<Datum>>> {
+    let Some(mut stats) = cx.stmt.trigger_stats.take() else {
+        return call_function(cx, trigger, td, event, old, new, updated, tables);
+    };
+    let started = Instant::now();
+    let done = call_function(cx, trigger, td, event, old, new, updated, tables);
+    stats.count(td.oid, Fired::Trigger(trigger.oid), started.elapsed());
+    cx.stmt.trigger_stats = Some(stats);
+    done
+}
+
+/// Builtin C trigger functions run natively; every other trigger is plpgsql.
+fn call_function(
     cx: &mut ExecContext,
     trigger: &Trigger,
     td: &TableDesc,
