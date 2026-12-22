@@ -427,7 +427,7 @@ fn bind_check_body(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Re
     let mut attnums: Vec<i16> = Vec::new();
     let pos = b.pos(expr);
     let (bound, stored_expr) =
-        stored::bind_ddl_expr(b, expr, ExprCtx::check(), None, tctx.table_oid, &mut attnums, &names)?;
+        stored::bind_ddl_expr(b, expr, ExprCtx::check(), None, Some(tctx.table_oid.unwrap_or(SELF_REL)), &mut attnums, &names)?;
     // A CHECK body must be boolean: 42804 `argument of CHECK must be type boolean, not type X`.
     let _checked = coerce::coerce_to_boolean(b, &BoundArg::new(bound, pos), "CHECK")?;
 
