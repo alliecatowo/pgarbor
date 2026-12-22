@@ -73,7 +73,8 @@ impl RecordShapes {
     fn shape_type(&self, fields: impl IntoIterator<Item = TypeId>, names: Option<Arc<[String]>>) -> Result<TypeId> {
         let fields: Arc<[TypeId]> = fields
             .into_iter()
-            .map(|ty| if ty.oid == oids::RECORD { ty } else { TypeId::of(ty.oid) })
+            // A named shape keeps column typmods, which conversion into its columns applies.
+            .map(|ty| if ty.oid == oids::RECORD || names.is_some() { ty } else { TypeId::of(ty.oid) })
             .collect();
         let poisoned = || PgError::internal("record descriptor registry is poisoned");
         // Most rows repeat a known shape, which needs only the shared lock.
