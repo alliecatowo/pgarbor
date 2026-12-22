@@ -87,6 +87,7 @@ fn require_like_source_privilege(cx: &ExecContext, source: Oid) -> Result<()> {
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
+    crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
     // Renaming changes nothing a pending event refers to.
     let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
     if !alter.commands.iter().all(renames) {

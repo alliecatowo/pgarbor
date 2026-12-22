@@ -251,8 +251,14 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
         self.txn().check_not_failed()?;
         match self.txn_mut().lock_relation(relid, mode, policy)? {
-            pgarbor_core::AcquireResult::Acquired { .. } => {
-                if mode == LockMode::RowExclusive
+            pgarbor_core::AcquireResult::Acquired { newly } => {
+                // A statement that may have waited for DDL must be planned again against the
+                // catalog that DDL committed. Readers only do so where every statement takes a
+                // fresh snapshot; transaction snapshots keep their catalog.
+                let reader = mode == LockMode::AccessShare
+                    && newly
+                    && self.txn().isolation().uses_statement_snapshot();
+                if (mode == LockMode::RowExclusive || reader)
                     && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?
                 {
                     return Err(crate::error::catalog_retry());

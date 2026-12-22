@@ -159,6 +159,17 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
 }
 
 pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
+    // PG: ANALYZE and VACUUM take SHARE UPDATE EXCLUSIVE, CLUSTER ACCESS EXCLUSIVE.
+    let mode = match kind {
+        MaintenanceKind::Vacuum | MaintenanceKind::Analyze => Some(CoreLockMode::ShareUpdateExclusive),
+        MaintenanceKind::Cluster => Some(CoreLockMode::AccessExclusive),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        for &oid in targets {
+            crate::rel_locks::lock_relation(cx, oid, mode)?;
+        }
+    }
     match kind {
         MaintenanceKind::Vacuum => vacuum(cx, targets),
         MaintenanceKind::Analyze => analyze(cx, targets),

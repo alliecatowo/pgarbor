@@ -169,6 +169,13 @@ pub fn exec_revoke_role(cx: &mut ExecContext, specs: &[MembershipSpec], admin_op
 }
 
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
+    // PG `RefreshMatViewByOid`: CONCURRENTLY lets readers continue.
+    let mode = if concurrently {
+        pgarbor_core::locks::LockMode::Exclusive
+    } else {
+        pgarbor_core::locks::LockMode::AccessExclusive
+    };
+    crate::rel_locks::lock_relation(cx, view, mode)?;
     ddl_command(cx, "REFRESH MATERIALIZED VIEW", |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
