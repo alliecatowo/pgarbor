@@ -144,7 +144,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         let sel = &simplified;
         if grouped {
-            plan = expand_grouped_srfs(st, plan, sel)?;
+            plan = compute_group_keys(plan, sel);
             plan = agg::build_aggregate(st, plan, sel, lifted)?;
         }
         if !sel.windows.is_empty() {
@@ -790,32 +790,37 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
 }
 
 /// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
-/// below the aggregate: a `ProjectSet` appends the keys to the input row, and the aggregate then
-/// finds each key there by structural equality.
-fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
-    let mut keys: Vec<BoundExpr> = Vec::new();
-    for &idx in &sel.group_by.exprs {
-        if let Some(entry) = sel.target_list.get(idx) {
-            if entry.expr.contains_srf() {
-                keys.push(entry.expr.clone());
-            }
+/// below the aggregate, and a sub-select in one is evaluated there once per row: a projection appends the
+/// keys to the input row, and the aggregate then finds each key there by structural equality.
+fn compute_group_keys(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
+    let entries = sel.group_by.exprs.iter().filter_map(|&idx| sel.target_list.get(idx));
+    let keys = entries.map(|entry| &entry.expr).filter(|e| e.contains_srf() || e.contains_sublink());
+    append_columns(input, keys.cloned().collect())
+}
+
+/// `input` with the expressions `added` that it does not compute already as further columns.
+pub(crate) fn append_columns(input: LogicalPlan, added: Vec<BoundExpr>) -> LogicalPlan {
+    let mut exprs = input.vars.clone();
+    for e in added {
+        if !exprs.contains(&e) {
+            exprs.push(e);
         }
     }
-    if keys.is_empty() {
-        return Ok(input);
+    if exprs.len() == input.vars.len() {
+        return input;
     }
-    let mut exprs = input.vars.clone();
-    exprs.extend(keys);
-    let rels = input.rels.clone();
-    let level = input.level;
-    let n_visible = exprs.len();
-    Ok(LogicalPlan {
-        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf: true })),
+    let added = exprs.iter().skip(input.vars.len());
+    let has_srf = added.clone().any(BoundExpr::contains_srf);
+    let mut out = input.out.clone();
+    out.extend(added.map(|e| OutCol { name: "?column?".into(), ty: e.ty }));
+    let (rels, level, n_visible) = (input.rels.clone(), input.level, exprs.len());
+    LogicalPlan {
+        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf })),
         vars: exprs,
-        out: Vec::new(),
+        out,
         rels,
         level,
-    })
+    }
 }
 
 /// Step 6: `LogicalProject` over every target entry (junk entries last).

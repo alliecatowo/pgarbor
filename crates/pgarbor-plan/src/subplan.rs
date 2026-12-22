@@ -74,6 +74,40 @@ pub fn process_sublinks_in(st: &mut PlannerState, exprs: Vec<BoundExpr>) -> Resu
     Ok(out)
 }
 
+/// [`process_sublinks_in`] for expressions evaluated over a row whose columns are `vars`: what a lower node
+/// has computed already, sub-links included, is read from the row (`setrefs`) and not planned a second time.
+pub fn process_sublinks_over(st: &mut PlannerState, exprs: Vec<BoundExpr>, vars: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    exprs.into_iter().map(|e| not_computed_below(st, e, vars)).collect()
+}
+
+fn not_computed_below(st: &mut PlannerState, e: BoundExpr, vars: &[BoundExpr]) -> Result<BoundExpr> {
+    if !vars.iter().any(BoundExpr::contains_sublink) {
+        return process_sublinks(st, e);
+    }
+    e.transform_down(&mut |node| {
+        if vars.contains(&node) || !node.contains_sublink() {
+            return Ok((node, false));
+        }
+        let BoundExpr { kind, ty, collation } = node;
+        match kind {
+            ExprKind::SubLink(mut link) => {
+                link.test = link.test.map(|test| not_computed_below(st, *test, vars)).transpose()?.map(Box::new);
+                Ok((make_subplan(st, *link, ty)?, false))
+            }
+            other => Ok((BoundExpr { kind: other, ty, collation }, true)),
+        }
+    })
+}
+
+/// [`process_sublinks`] for an expression inside a plan node under construction.
+pub fn process_sublinks_mut(st: &mut PlannerState, e: &mut BoundExpr) -> Result<()> {
+    if e.contains_sublink() {
+        let taken = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = process_sublinks(st, taken)?;
+    }
+    Ok(())
+}
+
 /// Pull up top-level EXISTS/IN sub-links of `quals` into semi/anti joins on `plan` (module docs).
 /// Returns the new plan and the quals that remain (including converted-away ones removed).
 ///

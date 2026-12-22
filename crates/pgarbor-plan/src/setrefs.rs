@@ -193,7 +193,7 @@ impl<'a> Ctx<'a> {
 
 /// Which row an expression slot of a node is evaluated over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
     /// The node's own output row (scan quals, HAVING).
     Own,
     /// The child row (or `outer ++ inner` for joins).
@@ -410,7 +410,7 @@ fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
 // Expression enumeration (every expression field of every node kind)
 // ---------------------------------------------------------------------------------------------
 
-type ExprFn<'f> = dyn FnMut(&mut BoundExpr, Scope) -> Result<()> + 'f;
+pub(crate) type ExprFn<'f> = dyn FnMut(&mut BoundExpr, Scope) -> Result<()> + 'f;
 
 fn each_opt(e: &mut Option<BoundExpr>, scope: Scope, f: &mut ExprFn<'_>) -> Result<()> {
     match e {
@@ -435,7 +435,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 
 /// Visit every expression field of `kind` (exhaustive over `NodeKind`), tagged with the row it is
 /// evaluated over. Children nodes are not entered.
-fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
+pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;

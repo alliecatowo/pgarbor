@@ -37,3 +37,34 @@ fn window_functions_read_the_rows_of_grouping_sets() {
         assert_eq!(texts(&mut s, query), expected, "{query}");
     }
 }
+
+#[test]
+fn a_sub_select_may_stand_in_an_aggregate_a_grouping_key_or_a_window_call() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    execute(&mut s, "CREATE TABLE u(id int, a int, c text); INSERT INTO u VALUES (1,1,'x'),(2,2,'q'),(3,5,'r')");
+    for (query, expected) in [
+        ("SELECT sum(id) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)) FROM t", "(6)"),
+        ("SELECT sum((SELECT max(a) FROM u WHERE u.id = t.id)) FROM t", "(8)"),
+        ("SELECT array_agg(id ORDER BY (SELECT -t.a), id) FROM t", "(\"{2,3,1,4}\")"),
+        (
+            "SELECT (SELECT t.a % 2) k, count(*) FROM t GROUP BY 1 HAVING count(*) > (SELECT 0) ORDER BY 1",
+            "(0,2) (1,1) (,1)",
+        ),
+        ("SELECT (SELECT t.a % 2) + 1, count(*) FROM t GROUP BY (SELECT t.a % 2) ORDER BY 1", "(1,2) (2,1) (,1)"),
+        (
+            "SELECT (SELECT t.a % 2), count(*), grouping((SELECT t.a % 2)) FROM t GROUP BY ROLLUP (1) ORDER BY 3, 1",
+            "(0,2,0) (1,1,0) (,1,0) (,4,1)",
+        ),
+        ("SELECT lag(a, (SELECT 2)) OVER (ORDER BY id) FROM t", "() () (1) (2)"),
+        ("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM t", "(1) (3) (5) (7)"),
+        (
+            "SELECT id, row_number() OVER (PARTITION BY (SELECT t.a % 2) ORDER BY (SELECT -t.id)) FROM t ORDER BY id",
+            "(1,1) (2,2) (3,1) (4,1)",
+        ),
+        ("SELECT x.a, (SELECT count(*) FROM t GROUP BY (SELECT x.a)) FROM u x ORDER BY 1", "(1,4) (2,4) (5,4)"),
+    ] {
+        assert_eq!(texts(&mut s, query), expected, "{query}");
+    }
+}

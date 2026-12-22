@@ -230,8 +230,8 @@ pub fn build_aggregate(
                         }
                     }
                 }
-                // This level's aggregates read the input rows, not the groups.
-                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth))
+                // This level's aggregates read the input rows, not the groups, and a key is read as a whole.
+                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth) || depth == 0 && group_exprs.contains(n))
             })?;
         }
         if let Some(sets) = &mut grouping_sets {
@@ -313,9 +313,20 @@ pub fn build_aggregate(
 pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<PlanNode> {
     let level = st.cur_level;
     let n = a.group_exprs.len();
-    let aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
+    let mut aggs: Vec<AggCall> = a.aggrefs.iter().map(agg_call).collect::<Result<Vec<AggCall>>>()?;
+    for call in &mut aggs {
+        let sorts = call.order_by.iter_mut().map(|k| &mut k.expr);
+        for e in call.args.iter_mut().chain(&mut call.direct_args).chain(&mut call.filter).chain(sorts) {
+            crate::subplan::process_sublinks_mut(st, e)?;
+        }
+    }
+    let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
+    vars.extend(a.aggrefs.iter().cloned());
+    if a.grouping_sets.is_some() {
+        vars.push(grouping_mask());
+    }
     let wanted = st.wanted.take().unwrap_or_default();
-    let having = crate::subplan::process_sublinks_in(st, a.having.clone())?;
+    let having = crate::subplan::process_sublinks_over(st, a.having.clone(), &vars)?;
     let having = crate::qual_order::filter(st, having);
     let equal = Equal::in_rows_of(&a.input);
     // One of several keys that are always equal tells the groups apart.
@@ -338,11 +349,6 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         return Ok(node);
     }
 
-    let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
-    vars.extend(a.aggrefs.iter().cloned());
-    if a.grouping_sets.is_some() {
-        vars.push(grouping_mask());
-    }
     let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
 
     let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {
