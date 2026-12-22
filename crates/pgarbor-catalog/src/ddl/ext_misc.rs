@@ -83,6 +83,19 @@ fn icu_language_tag(loc: &str) -> String {
     }
 }
 
+/// `get_collation_actual_version`: the version a collation with these names has now. CREATE
+/// COLLATION records it and `pg_collation_actual_version` reports it for user collations.
+pub fn actual_collation_version(provider: u8, collate: Option<&str>, locale: Option<&str>) -> Option<String> {
+    match provider {
+        b'c' => collate.and_then(libc_version),
+        b'b' => match locale {
+            Some("C") | None => None,
+            Some(_) => Some("1".to_string()),
+        },
+        _ => locale.map(icu_version),
+    }
+}
+
 /// ICU collator version of a locale tag: the version PG's own ICU collations carry for that locale
 /// (or its language), else the root version.
 fn icu_version(tag: &str) -> String {
@@ -560,14 +573,7 @@ impl<'a> CatalogTxn<'a> {
             rules = r;
         }
         if version.is_none() {
-            version = match provider {
-                b'c' => collate.as_deref().and_then(libc_version),
-                b'b' => match locale.as_deref() {
-                    Some("C") | None => None,
-                    Some(_) => Some("1".to_string()),
-                },
-                _ => locale.as_deref().map(icu_version),
-            };
+            version = actual_collation_version(provider, collate.as_deref(), locale.as_deref());
         }
         // CollationCreate: name clash (same encoding, then the any-encoding / database-encoding shadow).
         let env = self.env()?;
