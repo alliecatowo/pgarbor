@@ -40,5 +40,99 @@ const BRANCHES: BuiltinProc = BuiltinProc {
     ..CURRENT_BRANCH
 };
 
+/// Branch administration (`BranchOp`); each returns the name of the branch or snapshot.
+const CREATE: BuiltinProc = BuiltinProc {
+    oid: 9902,
+    name: "pgarbor_create_branch",
+    prosrc: "pgarbor_create_branch",
+    volatility: Volatility::Volatile,
+    nargs: 1,
+    arg_types: &[25],
+    arg_names: &["name"],
+    ..CURRENT_BRANCH
+};
+const CREATE_FROM: BuiltinProc = BuiltinProc {
+    oid: 9903,
+    name: "pgarbor_create_branch",
+    prosrc: "pgarbor_create_branch",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "from_branch"],
+    ..CURRENT_BRANCH
+};
+const CREATE_AT: BuiltinProc = BuiltinProc {
+    oid: 9904,
+    name: "pgarbor_create_branch",
+    prosrc: "pgarbor_create_branch",
+    volatility: Volatility::Volatile,
+    nargs: 3,
+    arg_types: &[25, 25, 25],
+    arg_names: &["name", "from_branch", "snapshot"],
+    ..CURRENT_BRANCH
+};
+const RENAME: BuiltinProc = BuiltinProc {
+    oid: 9905,
+    name: "pgarbor_rename_branch",
+    prosrc: "pgarbor_rename_branch",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "new_name"],
+    ..CURRENT_BRANCH
+};
+const DELETE: BuiltinProc = BuiltinProc {
+    oid: 9906,
+    name: "pgarbor_delete_branch",
+    prosrc: "pgarbor_delete_branch",
+    volatility: Volatility::Volatile,
+    nargs: 1,
+    arg_types: &[25],
+    arg_names: &["name"],
+    ..CURRENT_BRANCH
+};
+const RESET: BuiltinProc = BuiltinProc {
+    oid: 9907,
+    name: "pgarbor_reset_branch",
+    prosrc: "pgarbor_reset_branch",
+    volatility: Volatility::Volatile,
+    nargs: 1,
+    arg_types: &[25],
+    arg_names: &["name"],
+    ..CURRENT_BRANCH
+};
+const RESET_FROM: BuiltinProc = BuiltinProc {
+    oid: 9908,
+    name: "pgarbor_reset_branch",
+    prosrc: "pgarbor_reset_branch",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "from_branch"],
+    ..CURRENT_BRANCH
+};
+const RESET_TO: BuiltinProc = BuiltinProc {
+    oid: 9909,
+    name: "pgarbor_reset_branch_to_snapshot",
+    prosrc: "pgarbor_reset_branch_to_snapshot",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "snapshot"],
+    ..CURRENT_BRANCH
+};
+const SNAPSHOT: BuiltinProc = BuiltinProc {
+    oid: 9910,
+    name: "pgarbor_create_snapshot",
+    prosrc: "pgarbor_create_snapshot",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["branch", "snapshot"],
+    ..CURRENT_BRANCH
+};
+
 /// PGArbor's functions in OID order.
-pub const PGARBOR_PROCS: &[BuiltinProc] = &[CURRENT_BRANCH, BRANCHES];
+pub const PGARBOR_PROCS: &[BuiltinProc] = &[
+    CURRENT_BRANCH, BRANCHES, CREATE, CREATE_FROM, CREATE_AT, RENAME, DELETE, RESET, RESET_FROM, RESET_TO, SNAPSHOT,
+];

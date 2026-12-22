@@ -48,7 +48,9 @@ pub mod reflink;
 pub mod resolver;
 pub mod space;
 
-pub use compare::{CompareReport, KeyDiffSample, SpaceDiff, SpaceKind};
+pub use compare::{
+    CompareReport, KeyDiffSample, SinceForkReport, SinceForkSide, SpaceChanges, SpaceDiff, SpaceKind,
+};
 pub use detach::{detach_branch, DetachReport, StrategyUsed};
 pub use export::export_branch;
 pub use history::ResetReport;

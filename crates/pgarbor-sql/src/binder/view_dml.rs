@@ -145,6 +145,9 @@ fn query_detail(q: &BoundQuery) -> Option<&'static str> {
     if sel.from.len() != 1 || !matches!(sel.from[0], FromItem::Range(_)) {
         return Some("Views that do not select from a single table or view are not automatically updatable.");
     }
+    if sel.range_table.iter().any(|e| matches!(e.kind, RangeKind::Relation { sample: Some(_), .. })) {
+        return Some("Views containing TABLESAMPLE are not automatically updatable.");
+    }
     None
 }
 

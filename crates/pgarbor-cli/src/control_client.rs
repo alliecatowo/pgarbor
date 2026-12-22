@@ -78,6 +78,40 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
     }
 }
 
+/// Have the serving process run a branch command.
+pub(crate) fn run_branch(
+    info: &ServeInfo,
+    forwarded: &crate::branch_ops::Forwarded,
+) -> Result<crate::branch_ops::Reply, CliError> {
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let locked = |message: String| CliError::new(Exit::LOCKED, message);
+        let endpoint = info.control.as_ref().ok_or_else(|| locked("pgarbor serve does not accept control connections".into()))?;
+        let mut stream = UnixStream::connect(&endpoint.unix_path)
+            .map_err(|error| locked(format!("could not connect to serve control socket: {error}")))?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(300)))
+            .map_err(|error| CliError::failure(format!("could not set control socket timeout: {error}")))?;
+        let request = serde_json::json!({"op": "branch", "request": forwarded});
+        writeln!(stream, "{request}")
+            .map_err(|error| CliError::failure(format!("could not write serve control request: {error}")))?;
+        let mut line = String::new();
+        BufReader::new(&mut stream).read_line(&mut line).map_err(|error| {
+            CliError::failure(format!("no reply from pgarbor serve: {error}"))
+                .with_hint("the command may still have run; check with `pgarbor branch list`")
+        })?;
+        serde_json::from_str(&line).map_err(|_| invalid_response())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (info, forwarded);
+        Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
+    }
+}
+
 fn invalid_response() -> CliError {
     CliError::new(Exit::FAILURE, "invalid response from serve control socket")
 }

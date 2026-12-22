@@ -419,7 +419,7 @@ impl Engine {
                     flush.push(parent);
                 }
             }
-            ResetTarget::Snapshot(_) => {}
+            ResetTarget::Snapshot(_) | ResetTarget::ForkPoint => {}
         }
         let flush: Vec<&BranchRef> = flush.iter().collect();
         let mut seqs = self.sequences.lock_entries();

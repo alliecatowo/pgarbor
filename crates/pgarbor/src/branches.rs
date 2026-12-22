@@ -22,7 +22,7 @@
 //! ...), unchanged.
 use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
-    CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget,
+    CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
 };
 use pgarbor_common::{BranchId, PgError, Result};
 use pgarbor_core::BranchAdminOptions;
@@ -198,6 +198,23 @@ impl Database {
             &BranchRef::name(b),
             &CompareOptions::default(),
         )
+    }
+
+    /// What `a` and `b` each changed since one was forked from the other (55000 when neither was,
+    /// or the fork point is missing or released).
+    pub fn compare_branches_since_fork(&self, a: &str, b: &str) -> Result<SinceForkReport> {
+        self.inner.engine.branches().compare_since_fork(
+            &BranchRef::name(a),
+            &BranchRef::name(b),
+            &CompareOptions::default(),
+        )
+    }
+
+    /// Give up the retained fork point of branch `name` so that compaction can reclaim its pages.
+    /// Returns false when it was already released. Comparing with and resetting to the fork point
+    /// fail afterwards.
+    pub fn release_branch_fork(&self, name: &str) -> Result<bool> {
+        Ok(self.inner.engine.branches().release_fork(&BranchRef::name(name))?.released)
     }
 
     /// Write branch `name` as a standalone `.pga` file at `dest` (copy export, fresh database uuid).

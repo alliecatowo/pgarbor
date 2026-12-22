@@ -451,10 +451,63 @@ impl<'a> CatalogTxn<'a> {
         }
         self.finish_partitioning(table_oid, spec)?;
 
+        self.finish_like(table_oid, &spec.extra.like)?;
+
         // 7. result
         let indexes: Vec<Oid> =
             self.data().indexes.values().filter(|ix| ix.table == table_oid).map(|ix| ix.oid).collect();
         Ok(Some(CreatedTable { table: table_oid, sequences, indexes, constraints }))
+    }
+
+    /// The indexes and comments `LIKE` copies, which need the new table.
+    fn finish_like(&mut self, table: Oid, like: &LikeExtras) -> Result<()> {
+        for &source in &like.sources {
+            let snap = self.snapshot()?;
+            if let Some(rel) = snap.relation(source).filter(|r| r.kind == RelKind::CompositeType) {
+                self.require_type_usage(rel.rowtype)?;
+            }
+        }
+        for index in &like.indexes {
+            let mut spec = index.spec.clone();
+            spec.table = table;
+            let exprs = spec.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(spec.predicate.as_mut());
+            for expr in exprs {
+                *expr = super::inherit::remap_expr(expr, SELF_REL, table, &Some);
+            }
+            let created = self.create_index(&spec)?;
+            if let (Some(oid), Some(text)) = (created, &index.comment) {
+                self.comment_on(&ObjectAddress::relation(oid), Some(text))?;
+            }
+        }
+        for (target, text) in &like.comments {
+            let snap = self.snapshot()?;
+            let address = match target {
+                LikeCommentTarget::Column(name) => snap
+                    .relation(table)
+                    .and_then(|r| r.column_by_name(name))
+                    .map(|c| ObjectAddress::column(table, c.attnum)),
+                LikeCommentTarget::Constraint(name) => {
+                    snap.constraints_of(table).iter().find(|c| &c.name == name).map(|c| ObjectAddress::constraint(c.oid))
+                }
+                LikeCommentTarget::KeyIndex { primary, columns } => {
+                    let kind = if *primary { ConstraintKind::PrimaryKey } else { ConstraintKind::Unique };
+                    let relation = snap.relation(table);
+                    snap.constraints_of(table)
+                        .iter()
+                        .find(|c| {
+                            c.kind == kind
+                                && c.columns.len() == columns.len()
+                                && c.columns.iter().zip(columns).all(|(attnum, name)| {
+                                    relation.and_then(|r| r.column(*attnum)).is_some_and(|col| &col.name == name)
+                                })
+                        })
+                        .map(|c| ObjectAddress::relation(c.index))
+                }
+            };
+            let address = address.ok_or_else(|| PgError::internal("LIKE comment target is missing"))?;
+            self.comment_on(&address, Some(text))?;
+        }
+        Ok(())
     }
 }
 
