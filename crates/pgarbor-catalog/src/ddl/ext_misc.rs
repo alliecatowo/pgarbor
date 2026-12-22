@@ -594,7 +594,7 @@ impl<'a> CatalogTxn<'a> {
                 format!("collation \"{}\" for encoding \"{enc_name}\" already exists", name.name)
             };
             if if_not_exists {
-                self.notice(PgError::notice(format!("{msg}, skipping")));
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, format!("{msg}, skipping")).with_severity(Severity::Notice));
                 return Ok(None);
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, msg));
