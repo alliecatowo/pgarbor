@@ -250,19 +250,16 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
     let env = b.env;
     let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
     // Below a view the policies are those of the view's owner.
-    let mut quals = b.with_check_as(inner.access.check_as, |b| {
-        let mut quals = Vec::new();
-        security_quals(b, rel, RlsCmd::Update, &mut quals)?;
-        Ok(quals)
+    let all = b.with_check_as(inner.access.check_as, |b| {
+        let mut all = Vec::new();
+        security_quals(b, rel, RlsCmd::Update, &mut all)?;
+        security_quals(b, rel, RlsCmd::Select, &mut all)?;
+        Ok(all)
     })?;
     // PostgreSQL adds a condition that is already there only once (`list_append_unique`), so a volatile
-    // one that both commands share runs once per row.
-    let own = match sel.where_.take() {
-        Some(w) if quals.contains(&w) => Vec::new(),
-        Some(BoundExpr { kind: ExprKind::Bool(all), .. }) if all.op == BoolOp::And => all.args,
-        other => other.into_iter().collect(),
-    };
-    for qual in own {
+    // one that both commands share runs once per row. It compares whole conditions, never their parts.
+    let mut quals: Vec<BoundExpr> = Vec::with_capacity(all.len());
+    for qual in all {
         if !quals.contains(&qual) {
             quals.push(qual);
         }

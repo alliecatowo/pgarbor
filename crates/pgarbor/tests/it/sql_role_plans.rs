@@ -251,3 +251,21 @@ fn a_row_lock_adds_each_policy_once() {
         }
     }
 }
+
+#[test]
+fn a_row_lock_keeps_the_parts_of_a_policy() {
+    let (_db, mut s) = secured();
+    for sql in [
+        "CREATE TABLE s(id int)",
+        "INSERT INTO s VALUES (1)",
+        "CREATE SEQUENCE c",
+        "GRANT ALL ON s, c TO r",
+        "CREATE POLICY a ON s FOR SELECT USING (nextval('c') < 2 AND nextval('c') < 2)",
+        "CREATE POLICY w ON s FOR UPDATE USING (true)",
+        "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    check(&mut s, &[("SELECT * FROM s FOR UPDATE", ""), ("SELECT nextval('c')", "3")]);
+}
