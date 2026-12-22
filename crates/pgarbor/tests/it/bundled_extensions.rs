@@ -173,6 +173,19 @@ fn cube_values_that_are_equal_but_spelled_differently_match() {
 }
 
 #[test]
+fn ltxtquery_reads_back_the_text_it_stores() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    // 1003 terms are stored with 1001 nested parentheses, as PostgreSQL prints them.
+    for terms in [1003, 8000] {
+        let query = format!("(repeat('a|', {}) || 'a')::ltxtquery", terms - 1);
+        assert_eq!(text(&mut s, &format!("SELECT ('a'::ltree @ {query})::text")), "true", "{terms}");
+        assert_eq!(text(&mut s, &format!("SELECT ({query}::text::ltxtquery::text = {query}::text)::text")), "true", "{terms}");
+    }
+}
+
+#[test]
 fn ltree_paths_and_queries() {
     check(
         &[
