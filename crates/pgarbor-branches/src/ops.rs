@@ -86,12 +86,12 @@ pub fn initialize(
 /// - `CreateSource::Snapshot{branch, label}` → `data_root` = that snapshot's root (absent →
 ///   `error::snapshot_not_found(branch name, label)`); `extra_databases` = source's current
 ///   ones (v1 has none); parent = branch id; `copy_snapshots` copies as above.
-/// Record = `BranchRecord::new_active(id, name, Some(parent), root, ctx.commit_seq, ctx.now_unix_ms)`
-/// (`created_at_seq == head_seq == ctx.commit_seq`); `id = opts.id.unwrap_or_else(new_branch_id)`
-/// (an existing `B`+id → 42710 `branch with id <id> already exists`). Writes `B` and `N`.
-/// `fork` = the same roots, so the starting state outlives the branch's first commit. Inherited
-/// snapshots carry no fork point: resetting to one forks from it (`history::reset`).
-/// The default branch is unchanged.
+///   Record = `BranchRecord::new_active(id, name, Some(parent), root, ctx.commit_seq, ctx.now_unix_ms)`
+///   (`created_at_seq == head_seq == ctx.commit_seq`); `id = opts.id.unwrap_or_else(new_branch_id)`
+///   (an existing `B`+id → 42710 `branch with id <id> already exists`). Writes `B` and `N`.
+///   `fork` = the same roots, so the starting state outlives the branch's first commit. Inherited
+///   snapshots carry no fork point: resetting to one forks from it (`history::reset`).
+///   The default branch is unchanged.
 #[allow(unused_variables)]
 pub fn create(
     dir: &mut dyn KvWrite,

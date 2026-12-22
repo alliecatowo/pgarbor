@@ -97,7 +97,7 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
         None => {
             // No location suffix: `Expected: ..., found: EOF` (sqlparser's EOF_TOKEN has no span).
             return if msg.starts_with("Expected: ") && msg.contains(", found: EOF") {
-                diag::syntax_error_eof(src.end_pos())
+                eof_problem(tokens, src)
             } else {
                 diag::syntax("syntax error", None)
             };
@@ -111,10 +111,22 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
     }
 }
 
+/// An error found at the chunk's EOF. When the chunk was closed by `;`, stage_statement gives the EOF
+/// that `;`'s span (zero-width otherwise), so the error is `at or near ";"`; a statement with no `;`
+/// ends at end of input.
+fn eof_problem(tokens: &[TokenWithSpan], src: &SourceMap) -> PgError {
+    match tokens.last() {
+        Some(eof) if matches!(eof.token, Token::EOF) => token_problem(eof, src),
+        _ => diag::syntax_error_eof(src.end_pos()),
+    }
+}
+
 /// The error for an offending token, printed the way PG prints it (source text, not `Display`).
 pub(crate) fn token_problem(t: &TokenWithSpan, src: &SourceMap) -> PgError {
     let pos = src.char_pos(t.span.start);
     match &t.token {
+        // A chunk closed by `;` gives its EOF the `;` span (stage_statement): report that token.
+        Token::EOF if t.span.start != t.span.end => diag::syntax_error_near(token_source(src, t), pos),
         Token::EOF => diag::syntax_error_eof(src.end_pos()),
         Token::Word(w) if w.quote_style == Some('"') && w.value.is_empty() => {
             diag::unterminated("zero-length delimited identifier", token_source(src, t), pos)

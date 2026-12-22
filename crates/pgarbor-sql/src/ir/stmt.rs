@@ -557,7 +557,7 @@ pub enum AlterAction {
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
-    /// `ALTER PROCEDURE` / `ALTER ROUTINE`: runs `inner` (a function action) but reports `tag`.
+    /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
     Routine { tag: &'static str, inner: Box<AlterAction> },
 }
 
@@ -1002,7 +1002,9 @@ pub enum BoundStatement {
     Truncate(BoundTruncate),
 
     // --- DDL ---
-    CreateSchema { name: String, owner: Oid, if_not_exists: bool },
+    /// `elements`: the schema elements in written order, bound by the executor one after another once the
+    /// schema exists (`schema_elements::arrange`).
+    CreateSchema { name: String, owner: Oid, if_not_exists: bool, elements: Vec<crate::parser::RawStatement> },
     CreateTable(Box<CreateTableSpec>),
     CreateIndex(Box<IndexSpec>),
     CreateView(Box<BoundCreateView>),

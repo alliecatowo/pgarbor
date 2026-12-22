@@ -69,6 +69,8 @@ use crate::extra_stmt::ExtraStatement;
 use crate::fk_set_opts::{self, FkSetGroup};
 use crate::identity_opts::{self, IdentityGroup};
 use crate::parser_extra;
+use crate::schema_elements;
+use crate::table_layout::{self, TableLayout};
 use crate::source::SourceMap;
 use crate::strict_check;
 use crate::syntax_error;
@@ -89,7 +91,7 @@ pub enum Parsed {
 
 /// One statement of a submitted query string.
 // CONTRACT
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RawStatement {
     pub parsed: Parsed,
     /// Exact source text of the statement: from its first to its last non-whitespace token, without
@@ -108,6 +110,11 @@ pub struct RawStatement {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry.
+    pub table_layout: Option<TableLayout>,
+    /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
+    /// for every other statement.
+    pub schema_elements: Vec<RawStatement>,
     /// Byte range of `text` inside `source.text()`.
     pub byte_start: usize,
     pub byte_end: usize,
@@ -221,16 +228,26 @@ pub(crate) fn stage_statement(
     start: usize,
     end: usize,
 ) -> Result<Staged> {
+    let elements = schema_elements::split(&tokens[start..end]);
+    if let Some((first_element, _)) = elements.first() {
+        return stage_create_schema(src, tokens, start, end, start + first_element, &elements);
+    }
     let first = &tokens[start];
     let last = &tokens[end - 1];
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
 
-    // Chunk tokens plus a terminating EOF located at the end of the last token.
+    // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
+    // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
+    // broke the statement, so an error found at the EOF is reported at the `;` (syntax_error::parser_problem).
     let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
     let eof_loc = last.span.end;
-    toks.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
+    let eof_span = match tokens[end..].iter().find(|t| !matches!(t.token, Token::Whitespace(_))) {
+        Some(t) if matches!(t.token, Token::SemiColon) => t.span,
+        _ => Span::new(eof_loc, eof_loc),
+    };
+    toks.push(TokenWithSpan::new(Token::EOF, eof_span));
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escaped_identifiers(toks, src)?;
     let toks = merge_operator_names(toks, src)?;
@@ -246,26 +263,7 @@ pub(crate) fn stage_statement(
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
     let mut overriding = None;
-    if let Some(at) = create_schema_element_at(&toks) {
-        // Parsed and located, but not executed: schema elements need the binder to create objects in
-        // the new schema (PG `transformCreateSchemaStmtElements`). Reject the whole statement, so nothing
-        // is created (PG runs the elements in the same statement, atomically).
-        // gram.y: `CREATE SCHEMA IF NOT EXISTS ... <elements>` is 0A000 with its own message, not a gap.
-        let header: Vec<String> = toks[..at].iter().filter_map(|t| bare_word(&t.token)).collect();
-        let if_not_exists = header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS");
-        let err = if if_not_exists {
-            PgError::new(
-                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
-            )
-        } else {
-            PgError::unimplemented("SQL-01", "CREATE SCHEMA with schema elements")
-        };
-        return Err(match src.char_pos(toks[at].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
+    let mut table_layout = None;
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
     } else if parser_extra::routine::is_create_routine(&toks) {
@@ -282,11 +280,12 @@ pub(crate) fn stage_statement(
         if merge_ov.is_some() {
             overriding = merge_ov;
         }
+        let (toks, layout) = table_layout::extract(toks, src)?;
+        table_layout = layout;
         strict_check::check(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
-        let toks = rewrite_like_clauses(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
@@ -320,12 +319,50 @@ pub(crate) fn stage_statement(
         fk_set_groups,
         view_trailer,
         overriding,
+        table_layout,
+        schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
         byte_end,
         pos,
         first_text: src.slice(byte_start, first_end).to_string(),
     })
+}
+
+/// `CREATE SCHEMA ... schema_element ...`: the header (up to token `at`) and every element are staged
+/// as statements of their own; `elements` are token ranges relative to `start`.
+fn stage_create_schema(
+    src: &SourceMap,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    at: usize,
+    elements: &[(usize, usize)],
+) -> Result<Staged> {
+    let (_, header_end) = trim_range(tokens, start, at).ok_or_else(|| PgError::internal("empty CREATE SCHEMA"))?;
+    let header: Vec<String> = tokens[start..header_end].iter().filter_map(|t| bare_word(&t.token)).collect();
+    let mut staged = stage_statement(src, tokens, start, header_end)?;
+    for &(s, e) in elements {
+        let (s, e) = (start + s, start + e);
+        schema_elements::check_element(&tokens[s..e], src)?;
+        let element = stage_statement(src, tokens, s, e)?;
+        schema_elements::reject_table_as(&element.parsed, &tokens[s..e], src)?;
+        staged.schema_elements.push(element);
+    }
+    if header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS") {
+        let err = PgError::new(
+            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+            "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+        );
+        return Err(match src.char_pos(tokens[at].span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        });
+    }
+    let (_, byte_end) = token_bytes(src, &tokens[end - 1].span)?;
+    staged.text = src.slice(staged.byte_start, byte_end).to_string();
+    staged.byte_end = byte_end;
+    Ok(staged)
 }
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
@@ -336,6 +373,8 @@ pub(crate) struct Staged {
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    table_layout: Option<TableLayout>,
+    schema_elements: Vec<Staged>,
     pub(crate) text: String,
     pub(crate) byte_start: usize,
     byte_end: usize,
@@ -352,6 +391,12 @@ impl Staged {
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
             overriding: self.overriding,
+            table_layout: self.table_layout,
+            schema_elements: self
+                .schema_elements
+                .into_iter()
+                .map(|e| e.finish(src, index))
+                .collect::<Result<Vec<_>>>()?,
             text: self.text,
             byte_start: self.byte_start,
             byte_end: self.byte_end,
@@ -416,9 +461,17 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     }
                     let Some(end) = end else { return Ok(toks) };
                     let using = (on + 1..lp).find(|&m| word(m).as_deref() == Some("USING")).and_then(|m| word(m + 1));
-                    let no_opt_am = matches!(using.as_deref(), None | Some("BTREE") | Some("HASH"));
+                    let tsvector_gist = gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS");
+                    // Only the GiST tsvector_ops class has an options support procedure among the
+                    // built-in classes; btree, hash and GIN classes have none, and neither does
+                    // the GiST tsquery_ops class.
+                    let no_opt_am = match using.as_deref() {
+                        None | Some("BTREE") | Some("HASH") | Some("GIN") => true,
+                        Some("GIST") => !tsvector_gist,
+                        _ => false,
+                    };
                     if no_opt_am && end > k + 1 {
-                        // index_opclass_options: btree/hash have no options support procedure.
+                        // index_opclass_options: the access method's opclass has no options support procedure.
                         if let Token::Word(w) = &toks[sig[k - 1]].token {
                             return Err(PgError::new(
                                 pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
@@ -734,109 +787,6 @@ fn strip_frame_exclusion(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         return toks;
     }
     toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect()
-}
-
-/// PG's `TableLikeOption` words, in bit order of the `LIKE` option mask.
-const LIKE_OPTS: [&str; 9] = [
-    "COMMENTS", "COMPRESSION", "CONSTRAINTS", "DEFAULTS", "GENERATED", "IDENTITY", "INDEXES", "STATISTICS",
-    "STORAGE",
-];
-
-/// Column name marking a `LIKE` element rewritten by [`rewrite_like_clauses`]; the option mask follows.
-/// A NUL cannot occur in a PostgreSQL identifier, so no user column can collide with it.
-pub const LIKE_MARKER: &str = "\0pgarbor like ";
-
-/// `CREATE TABLE t (..., LIKE src [{INCLUDING|EXCLUDING} option]..., ...)`. sqlparser 0.63 reads neither
-/// PG's option list nor `LIKE` mixed with column definitions, so every such element becomes the column
-/// entry `"<LIKE_MARKER><mask>" INT REFERENCES src`, which the binder expands in place. A malformed
-/// element is left as written and stays a syntax error.
-fn rewrite_like_clauses(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
-    if word(0).as_deref() != Some("CREATE") {
-        return toks;
-    }
-    let Some(open) = (1..sig.len()).find(|&k| matches!(token(k), Some(Token::LParen))) else {
-        return toks;
-    };
-    // Typed tables and partitions (`OF`) have no LIKE element.
-    if !(1..open).any(|k| word(k).as_deref() == Some("TABLE")) || (1..open).any(|k| word(k).as_deref() == Some("OF")) {
-        return toks;
-    }
-    // (first token of the element, first token of the source name, first token after it, end, mask)
-    let mut clauses: Vec<(usize, usize, usize, usize, u16)> = Vec::new();
-    let mut depth = 0usize;
-    for k in open..sig.len() {
-        match token(k) {
-            Some(Token::LParen) => depth += 1,
-            Some(Token::RParen) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        let starts_element = depth == 1 && matches!(token(k), Some(Token::LParen | Token::Comma));
-        if !starts_element || word(k + 1).as_deref() != Some("LIKE") {
-            continue;
-        }
-        let name = k + 2;
-        if !matches!(token(name), Some(Token::Word(_))) {
-            continue;
-        }
-        let mut j = name + 1;
-        while matches!(token(j), Some(Token::Period)) && matches!(token(j + 1), Some(Token::Word(_))) {
-            j += 2;
-        }
-        let name_end = j;
-        let mut mask = 0u16;
-        while let Some(verb @ ("INCLUDING" | "EXCLUDING")) = word(j).as_deref() {
-            let bits = match word(j + 1).as_deref() {
-                Some("ALL") => (1 << LIKE_OPTS.len()) - 1,
-                Some(o) => match LIKE_OPTS.iter().position(|x| *x == o) {
-                    Some(bit) => 1 << bit,
-                    None => break,
-                },
-                None => break,
-            };
-            if verb == "INCLUDING" {
-                mask |= bits;
-            } else {
-                mask &= !bits;
-            }
-            j += 2;
-        }
-        if matches!(token(j), Some(Token::Comma | Token::RParen)) {
-            clauses.push((k + 1, name, name_end, j, mask));
-        }
-    }
-    if clauses.is_empty() {
-        return toks;
-    }
-    let mut out = Vec::with_capacity(toks.len() + 2 * clauses.len());
-    let mut copied = 0;
-    for (start, name, name_end, end, mask) in clauses {
-        let like = &toks[sig[start]];
-        let synth = |value: String, quote_style| {
-            let mut w = sqlparser::tokenizer::Word { value, quote_style, keyword: sqlparser::keywords::Keyword::NoKeyword };
-            if quote_style.is_none() {
-                if let Token::Word(made) = Token::make_word(&w.value, None) {
-                    w = made;
-                }
-            }
-            TokenWithSpan { token: Token::Word(w), span: like.span }
-        };
-        out.extend_from_slice(&toks[copied..sig[start]]);
-        out.push(synth(format!("{LIKE_MARKER}{mask}"), Some('"')));
-        out.push(synth("INT".into(), None));
-        out.push(synth("REFERENCES".into(), None));
-        out.extend_from_slice(&toks[sig[name]..=sig[name_end - 1]]);
-        copied = sig[end];
-    }
-    out.extend_from_slice(&toks[copied..]);
-    out
 }
 
 fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
@@ -3343,6 +3293,54 @@ type IndirectedTarget = (usize, usize, usize, bool);
 /// `binder::on_conflict` parses and binds. Like the other markers it holds a NUL.
 pub const CONFLICT_EXPR_MARKER: &str = "\0pgarbor conflict expr\0";
 
+/// Marker identifier standing for the missing inference specification of `ON CONFLICT DO UPDATE`
+/// (PG `transformOnConflictArbiter`). Its span is the `ON` keyword, so the binder can position the
+/// 42601 error there. Like the other markers it holds a NUL.
+pub const CONFLICT_NO_TARGET_MARKER: &str = "\0pgarbor conflict no-target\0";
+
+/// Insert a [`CONFLICT_NO_TARGET_MARKER`] inference list into every `ON CONFLICT DO UPDATE` of an INSERT
+/// that has none, so that `ON CONFLICT (marker) DO UPDATE` parses and the binder can report the error at
+/// the `ON` keyword. `ON CONFLICT DO NOTHING` and other statements are unchanged.
+fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    if !is_insert {
+        return toks.to_vec();
+    }
+    // (conflict token index, ON token span) for each bare `ON CONFLICT DO UPDATE`.
+    let mut sites: Vec<(usize, Span)> = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+            continue;
+        }
+        let Some(do_kw) = next_significant(toks, conflict + 1) else { continue };
+        if bare_word(&toks[do_kw].token).as_deref() != Some("DO") {
+            continue;
+        }
+        let Some(update) = next_significant(toks, do_kw + 1) else { continue };
+        if bare_word(&toks[update].token).as_deref() == Some("UPDATE") {
+            sites.push((conflict, toks[on].span));
+        }
+    }
+    if sites.is_empty() {
+        return toks.to_vec();
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 3 * sites.len());
+    let mut at = 0usize;
+    for (conflict, on_span) in sites {
+        out.extend_from_slice(&toks[at..=conflict]);
+        out.push(TokenWithSpan::new(Token::LParen, on_span));
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_NO_TARGET_MARKER, Some('"')), on_span));
+        out.push(TokenWithSpan::new(Token::RParen, on_span));
+        at = conflict + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
 /// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
@@ -3846,31 +3844,6 @@ fn bracket_close(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
                 }
             }
             _ => {}
-        }
-    }
-    None
-}
-
-/// Index (in `toks`) of the first schema element of `CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role]
-/// schema_element...` (PG gram.y `CreateSchemaStmt`), or `None` when the chunk is not a CREATE SCHEMA or has no
-/// elements. A schema element starts with an unquoted `CREATE` or `GRANT` at depth zero after the header; the
-/// header itself cannot contain either word unquoted, so the first such token is the element list.
-fn create_schema_element_at(toks: &[TokenWithSpan]) -> Option<usize> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let first = bare_word(&toks.get(*sig.first()?)?.token)?;
-    let second = bare_word(&toks.get(*sig.get(1)?)?.token)?;
-    if first != "CREATE" || second != "SCHEMA" {
-        return None;
-    }
-    let mut depth = 0usize;
-    for &i in sig.iter().skip(2) {
-        match toks[i].token {
-            Token::LParen | Token::LBracket => depth += 1,
-            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 && matches!(bare_word(&toks[i].token).as_deref(), Some("CREATE") | Some("GRANT")) {
-            return Some(i);
         }
     }
     None
@@ -5157,46 +5130,6 @@ fn reject_alter_constraint(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()
     Ok(())
 }
 
-/// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] TABLE [IF NOT EXISTS] name OF type ...` (gram.y
-/// `CREATE OptTemp TABLE qualified_name OF any_name`): typed tables are not implemented, so the form is 0A000
-/// at `OF` instead of a syntax error.
-fn reject_typed_table(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    if word(0).as_deref() != Some("CREATE") {
-        return Ok(());
-    }
-    let mut k = 1;
-    while matches!(word(k).as_deref(), Some("GLOBAL" | "LOCAL" | "TEMP" | "TEMPORARY" | "UNLOGGED")) {
-        k += 1;
-    }
-    if word(k).as_deref() != Some("TABLE") {
-        return Ok(());
-    }
-    k += 1;
-    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("NOT") && word(k + 2).as_deref() == Some("EXISTS") {
-        k += 3;
-    }
-    // The table name: `word [. word]*`.
-    if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Word(_))) {
-        return Ok(());
-    }
-    k += 1;
-    while matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Period))
-        && matches!(sig.get(k + 1).map(|&i| &toks[i].token), Some(Token::Word(_)))
-    {
-        k += 2;
-    }
-    if word(k).as_deref() == Some("OF") {
-        let err = PgError::unimplemented("SQL-01", "CREATE TABLE OF type (typed tables)");
-        return Err(match src.char_pos(toks[sig[k]].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
-    Ok(())
-}
-
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
 /// without `opt_indirection`), so `ARRAY[1,2][1]` is a syntax error at the `[`. sqlparser reads the subscript
 /// onto any expression, so it is rejected here.
@@ -5216,60 +5149,6 @@ fn reject_array_constructor_subscript(toks: &[TokenWithSpan], src: &SourceMap) -
         }
     }
     Ok(())
-}
-
-/// `UNIQUE [NULLS [NOT] DISTINCT] [(cols)] [INCLUDE (cols)] WITH (storage parameters)` and the same clause
-/// after `PRIMARY KEY` (PG gram.y `ConstraintElem`: `opt_definition` sets the backing index's reloptions).
-/// sqlparser's unique and primary key constraints carry only `USING` and `COMMENT` index options, so the
-/// clause is rejected here as 0A000 at its `WITH` until the constraint AST can carry reloptions.
-/// `CREATE UNIQUE INDEX ... WITH (...)` is not affected: `INDEX` follows `UNIQUE` there.
-fn reject_constraint_storage_params(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let is_lparen = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::LParen));
-    for k in 0..sig.len() {
-        let mut j = match word(k).as_deref() {
-            Some("UNIQUE") => k + 1,
-            Some("PRIMARY") if word(k + 1).as_deref() == Some("KEY") => k + 2,
-            _ => continue,
-        };
-        while matches!(word(j).as_deref(), Some("NULLS" | "NOT" | "DISTINCT")) {
-            j += 1;
-        }
-        if is_lparen(j) {
-            j = after_group(toks, &sig, j);
-        }
-        if word(j).as_deref() == Some("INCLUDE") && is_lparen(j + 1) {
-            j = after_group(toks, &sig, j + 1);
-        }
-        if word(j).as_deref() == Some("WITH") && is_lparen(j + 1) {
-            let err = PgError::unimplemented("SQL-01", "storage parameters on a UNIQUE or PRIMARY KEY constraint");
-            return Err(match src.char_pos(toks[sig[j]].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Significant index just after the `)` that closes the `(` at significant index `open`; `open` itself
-/// when the parentheses never balance.
-fn after_group(toks: &[TokenWithSpan], sig: &[usize], open: usize) -> usize {
-    let mut depth = 0usize;
-    for k in open..sig.len() {
-        match toks[sig[k]].token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return k + 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    open
 }
 
 /// Is this the head of `CREATE [OR REPLACE] FUNCTION|PROCEDURE` (the first significant words)?
@@ -5655,6 +5534,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
+    let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
     let toks = mark_xml_constructs(&toks);
@@ -5722,10 +5602,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_using_alias(&toks, src)?;
     reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
-    reject_typed_table(&toks, src)?;
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
-    reject_constraint_storage_params(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_quantified_multiply(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
@@ -5874,29 +5752,6 @@ mod tests {
     }
 
     #[test]
-    fn like_elements_become_marker_columns() {
-        let rewrite = |sql: &str| -> Vec<String> {
-            let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
-            rewrite_like_clauses(toks)
-                .into_iter()
-                .filter_map(|t| match t.token {
-                    Token::Word(w) => Some(w.value),
-                    _ => None,
-                })
-                .collect()
-        };
-        let words = rewrite("create table d (a int, like x.s including all excluding comments, like t)");
-        let marker = |mask: u16| format!("{LIKE_MARKER}{mask}");
-        // Everything but COMMENTS (bit 0), then no options.
-        assert_eq!(words[5..10], [marker(510), "INT".into(), "REFERENCES".into(), "x".into(), "s".into()]);
-        assert_eq!(words[10..], [marker(0), "INT".into(), "REFERENCES".into(), "t".into()]);
-        // Partitions take no LIKE element, and an unknown option stays for the parser to reject.
-        for sql in ["create table d partition of p (like s)", "create table d (like s including nothing)"] {
-            assert!(!rewrite(sql).contains(&"REFERENCES".to_string()), "{sql}");
-        }
-    }
-
-    #[test]
     fn splits_on_semicolons_with_positions() {
         assert_eq!(
             chunk_texts("select 1; select 2"),
@@ -6030,6 +5885,10 @@ mod tests {
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 'abc'))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv DEFAULT (siglen = 100))").as_deref(), Some("42601"));
         assert!(parse("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").is_ok());
+        // Opclasses without an options support procedure reject any parameter list: GIN classes,
+        // and the GiST tsquery_ops class.
+        assert_eq!(code("CREATE INDEX i ON d USING GIN (tsv tsvector_ops (siglen = 10))").as_deref(), Some("22023"));
+        assert_eq!(code("CREATE INDEX i ON d USING GIST (q tsquery_ops (siglen = 50))").as_deref(), Some("22023"));
     }
 
     /// SQL/JSON parse-analysis errors: WITH WRAPPER + OMIT QUOTES, bad top-level ON ERROR, double ORDINALITY.
@@ -6414,13 +6273,6 @@ mod tests {
     }
 
     #[test]
-    fn constraint_storage_parameters_are_0a000_at_with() {
-        let err = parse("CREATE TABLE t (a int, UNIQUE (a) WITH (fillfactor=70))").err().expect("error");
-        assert_eq!(err.message, "storage parameters on a UNIQUE or PRIMARY KEY constraint is not supported by PGArbor yet");
-        assert!(parse("CREATE UNIQUE INDEX i ON t (a) WITH (fillfactor=70)").is_ok());
-    }
-
-    #[test]
     fn bare_view_option_name_parses_as_true_option() {
         let view = parse("CREATE VIEW sbx WITH (security_barrier, check_option = local) AS SELECT 1").expect("parse");
         assert!(matches!(view[0].as_ast(), Some(Statement::CreateView { .. })));
@@ -6496,9 +6348,9 @@ mod tests {
     }
 
     #[test]
-    fn create_table_of_type_is_leased_unimplemented() {
+    fn create_table_of_type_parses() {
         for sql in ["CREATE TABLE tt OF pt", "CREATE TEMP TABLE IF NOT EXISTS s.tt OF pt (a WITH OPTIONS NOT NULL)"] {
-            assert!(matches!(parse(sql), Err(ref e) if e.is_unimplemented()), "{sql}");
+            assert!(parse(sql).is_ok(), "{sql}");
         }
     }
 
@@ -6585,16 +6437,11 @@ mod tests {
     }
 
     #[test]
-    fn create_schema_elements_are_leased_0a000_at_the_element() {
-        // The element keyword is at character 19; PostgreSQL accepts the statement, PGArbor does not run it yet.
-        let e = parse("CREATE SCHEMA s20 CREATE SEQUENCE seq20").err().expect("unsupported");
-        assert_eq!(e.sqlstate.code(), "0A000");
-        assert_eq!(e.position, Some(19));
-        assert!(parse("CREATE SCHEMA s20").is_ok());
-        // gram.y: IF NOT EXISTS with elements has its own 0A000 message.
+    fn create_schema_if_not_exists_takes_no_elements() {
         let e = parse("CREATE SCHEMA IF NOT EXISTS s20 CREATE SEQUENCE seq20").err().expect("unsupported");
         assert_eq!(e.sqlstate.code(), "0A000");
         assert_eq!(e.message, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
+        assert_eq!(e.position, Some(33));
     }
 
     #[test]

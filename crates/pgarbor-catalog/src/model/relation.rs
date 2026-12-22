@@ -403,6 +403,10 @@ pub struct Relation {
     /// Parents in `pg_inherits` order (later).
     #[serde(default)]
     pub inherits: Vec<Oid>,
+    /// `reloftype`: the composite type of a typed table (`CREATE TABLE ... OF type`), amendment
+    /// pgarbor-catalog-10-like-and-typed-tables.
+    #[serde(default)]
+    pub of_type: Option<Oid>,
     /// Row-level security policies (`pg_policy` rows), in creation order (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub policies: Vec<Policy>,

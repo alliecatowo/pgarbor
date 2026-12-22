@@ -18,9 +18,9 @@
 //!      expiry sends FATAL `25P03` `terminating connection due to idle-in-transaction timeout` or FATAL
 //!      `57P05` `terminating connection due to idle-session timeout` and returns Ok;
 //!    * `Ready(msg)` -> step 4.
-//!    A decode error (`WireError::Pg`, non-fatal 08P01) is reported with `send_error_cycle`; in the
-//!    simple-protocol state it is followed by ReadyForQuery, in extended state it enters
-//!    skip-until-Sync. Fatal framing errors propagate.
+//!      A decode error (`WireError::Pg`, non-fatal 08P01) is reported with `send_error_cycle`; in the
+//!      simple-protocol state it is followed by ReadyForQuery, in extended state it enters
+//!      skip-until-Sync. Fatal framing errors propagate.
 //! 4. **Dispatch** (`msg`):
 //!    * while `ctx.skipping_until_sync` (an extended-protocol error happened): ignore EVERYTHING except
 //!      `Sync` (PG `ignore_till_sync`, including Query, Flush and Terminate; the client's EOF ends it);
@@ -131,39 +131,6 @@ fn send_fatal(io: &mut ConnIo, reporter: &mut ParamReporter, error: &PgError) ->
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duration_values() {
-        for (input, expected) in [("0", 0), ("5000", 5000), ("5s", 5000), ("1min", 60_000),
-            ("250ms", 250), ("1h", 3_600_000), ("1d", 86_400_000), ("garbage", 0)] {
-            assert_eq!(parse_pg_duration_ms(input).ok(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn dispatch_table_and_skip_until_sync() {
-        let cases = [
-            (Frontend::Query(String::new()), Action::Query),
-            (Frontend::Parse { name: String::new(), query: String::new(), param_oids: vec![] }, Action::Extended),
-            (Frontend::Bind { portal: String::new(), statement: String::new(), param_formats: vec![], params: vec![], result_formats: vec![] }, Action::Extended),
-            (Frontend::Execute { portal: String::new(), max_rows: 0 }, Action::Extended),
-            (Frontend::Describe { kind: crate::frontend::TargetKind::Statement, name: String::new() }, Action::Extended),
-            (Frontend::Close { kind: crate::frontend::TargetKind::Portal, name: String::new() }, Action::Extended),
-            (Frontend::Sync, Action::Sync), (Frontend::Flush, Action::Extended),
-            (Frontend::Terminate, Action::Terminate), (Frontend::CopyData(vec![]), Action::Ignore),
-            (Frontend::CopyDone, Action::Ignore), (Frontend::CopyFail(String::new()), Action::Ignore),
-            (Frontend::FunctionCall(vec![]), Action::FunctionCall), (Frontend::Password(vec![]), Action::Password),
-        ];
-        for (msg, expected) in cases {
-            assert_eq!(classify(&msg, false), expected);
-            assert_eq!(classify(&msg, true), if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore });
-        }
-    }
-}
-
 /// The command loop (module docs).
 pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
     let mut idle_since = Instant::now();
@@ -245,6 +212,39 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                     notify_out::deliver(&mut io, session)?;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_values() {
+        for (input, expected) in [("0", 0), ("5000", 5000), ("5s", 5000), ("1min", 60_000),
+            ("250ms", 250), ("1h", 3_600_000), ("1d", 86_400_000), ("garbage", 0)] {
+            assert_eq!(parse_pg_duration_ms(input).ok(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn dispatch_table_and_skip_until_sync() {
+        let cases = [
+            (Frontend::Query(String::new()), Action::Query),
+            (Frontend::Parse { name: String::new(), query: String::new(), param_oids: vec![] }, Action::Extended),
+            (Frontend::Bind { portal: String::new(), statement: String::new(), param_formats: vec![], params: vec![], result_formats: vec![] }, Action::Extended),
+            (Frontend::Execute { portal: String::new(), max_rows: 0 }, Action::Extended),
+            (Frontend::Describe { kind: crate::frontend::TargetKind::Statement, name: String::new() }, Action::Extended),
+            (Frontend::Close { kind: crate::frontend::TargetKind::Portal, name: String::new() }, Action::Extended),
+            (Frontend::Sync, Action::Sync), (Frontend::Flush, Action::Extended),
+            (Frontend::Terminate, Action::Terminate), (Frontend::CopyData(vec![]), Action::Ignore),
+            (Frontend::CopyDone, Action::Ignore), (Frontend::CopyFail(String::new()), Action::Ignore),
+            (Frontend::FunctionCall(vec![]), Action::FunctionCall), (Frontend::Password(vec![]), Action::Password),
+        ];
+        for (msg, expected) in cases {
+            assert_eq!(classify(&msg, false), expected);
+            assert_eq!(classify(&msg, true), if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore });
         }
     }
 }

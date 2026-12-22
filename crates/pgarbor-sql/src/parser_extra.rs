@@ -144,6 +144,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::CommentConstraint => parse_comment_constraint(&mut cx),
             Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
             Known::LargeObject => parse_large_object(&mut cx),
         },
@@ -211,6 +212,8 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    /// `COMMENT ON CONSTRAINT`: sqlparser does not parse the object kind.
+    CommentConstraint,
     Rule,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
@@ -240,6 +243,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["COMMENT", "ON", "CONSTRAINT"], Known::CommentConstraint),
     (&["CREATE", "RULE"], Known::Rule),
     (&["ALTER", "RULE"], Known::Rule),
     (&["DROP", "RULE"], Known::Rule),
@@ -290,7 +294,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
     (&["COMMIT", "PREPARED"], "COMMIT PREPARED"),
@@ -956,6 +959,28 @@ fn maintenance_option(cx: &mut Cx<'_>) -> Result<MaintenanceOption> {
 
 /// PG `CommentStmt` for routines (gram.y): `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} function_with_argtypes
 /// IS {Sconst|NULL}`, where the name may be followed by `( [arg, ...] )`.
+/// `COMMENT ON CONSTRAINT name ON [DOMAIN] any_name IS {'text' | NULL}`.
+fn parse_comment_constraint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("COMMENT")?;
+    cx.expect_word("ON")?;
+    cx.expect_word("CONSTRAINT")?;
+    let name = cx.ident()?;
+    cx.expect_word("ON")?;
+    let domain = cx.word("DOMAIN");
+    let table = cx.object_name()?;
+    cx.expect_word("IS")?;
+    let comment = if cx.word("NULL") {
+        None
+    } else {
+        match cx.string_const() {
+            Some(s) => Some(s),
+            None => return Err(cx.fail_here()),
+        }
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::CommentConstraint { name, table, domain, comment })
+}
+
 fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("COMMENT")?;
     cx.expect_word("ON")?;
@@ -2306,21 +2331,39 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
-/// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
+/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`),
+/// and `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] column {SET | RESET} (opts)` (PG `AT_SetOptions`,
+/// `AT_ResetOptions`). The statistics target is not stored yet, so that form is 0A000; the option forms
+/// are refused for every index by the binder.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("INDEX")?;
-    parse_if_exists(cx)?;
-    cx.object_name()?;
+    let if_exists = parse_if_exists(cx)?;
+    let name = cx.object_name()?;
     cx.expect_word("ALTER")?;
     cx.word("COLUMN");
-    if matches!(cx.peek().token, Token::Number(..)) {
+    // The grammar takes a bare column number only for SET STATISTICS.
+    let numbered = matches!(cx.peek().token, Token::Number(..));
+    if numbered {
         cx.numeric()?;
     } else {
         cx.ident()?;
+        if cx.word("RESET") {
+            cx.expect_token(&Token::LParen)?;
+            cx.comma_list(|c| dotted_name(c))?;
+            cx.expect_token(&Token::RParen)?;
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: false });
+        }
     }
     cx.expect_word("SET")?;
+    if !numbered && matches!(cx.peek().token, Token::LParen) {
+        cx.expect_token(&Token::LParen)?;
+        cx.comma_list(|c| reloption_def(c))?;
+        cx.expect_token(&Token::RParen)?;
+        cx.finish()?;
+        return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: true });
+    }
     cx.expect_word("STATISTICS")?;
     cx.signed_int()?;
     cx.finish()?;

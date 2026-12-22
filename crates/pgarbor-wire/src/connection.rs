@@ -69,7 +69,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     };
 
     if shared.is_stopping() {
-        let error = fatal_state(SqlState([b'5', b'7', b'P', b'0', b'3']), "the database system is shutting down");
+        let error = fatal_state(SqlState(*b"57P03"), "the database system is shutting down");
         send_fatal(&mut io, error);
         io.shutdown();
         return Ok(());
@@ -77,7 +77,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let _session_permit = match shared.sessions.try_acquire() {
         Some(permit) => permit,
         None => {
-            send_fatal(&mut io, fatal_state(SqlState([b'5', b'3', b'3', b'0', b'0']), "sorry, too many clients already"));
+            send_fatal(&mut io, fatal_state(SqlState(*b"53300"), "sorry, too many clients already"));
             io.shutdown();
             return Ok(());
         }
@@ -145,7 +145,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     match outcome {
         Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
         Ok(Err(WireError::Shutdown)) => {
-            let error = fatal_state(SqlState([b'5', b'7', b'P', b'0', b'1']), "terminating connection due to administrator command");
+            let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
         }
         Ok(Err(WireError::Pg(error))) => {
@@ -155,7 +155,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             let message = payload.downcast_ref::<String>().map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
             eprintln!("pgarbor-wire: connection {conn_id} panicked: {message}");
-            let error = fatal_state(SqlState([b'X', b'X', b'0', b'0', b'0']), "internal error");
+            let error = fatal_state(SqlState(*b"XX000"), "internal error");
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
         }
     }
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn fatal_state_preserves_state_and_sets_fatal_severity() {
-        let error = fatal_state(SqlState([b'5', b'7', b'P', b'0', b'3']), "the database system is shutting down");
+        let error = fatal_state(SqlState(*b"57P03"), "the database system is shutting down");
         assert_eq!(error.sqlstate.code(), "57P03");
         assert_eq!(error.severity, Severity::Fatal);
         assert_eq!(error.message, "the database system is shutting down");
@@ -240,6 +240,6 @@ mod duplex_e2e {
         let out=exchange(input);no_errors(&out);
         assert_eq!(rows(&out),vec![vec![Some("42".into())]]);
         assert_eq!(out.iter().filter(|f|f.0==b'Z').count(),2);
-        for tag in [b'1',b'2',b'T',b'D',b'C'] {assert!(out.iter().any(|f|f.0==tag));}
+        for tag in *b"12TDC" {assert!(out.iter().any(|f|f.0==tag));}
     }
 }

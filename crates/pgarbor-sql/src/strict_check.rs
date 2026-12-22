@@ -153,6 +153,21 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 colid(&sig, 1, src)?;
             }
         }
+        // gram.y: `SAVEPOINT ColId`, `RELEASE [SAVEPOINT] ColId`, `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] ColId`.
+        "SAVEPOINT" => {
+            colid(&sig, 1, src)?;
+        }
+        "RELEASE" => {
+            let at = if word(1) == "SAVEPOINT" { 2 } else { 1 };
+            colid(&sig, at, src)?;
+        }
+        "ROLLBACK" => {
+            let to = if matches!(word(1).as_str(), "WORK" | "TRANSACTION") { 2 } else { 1 };
+            if word(to) == "TO" {
+                let at = if word(to + 1) == "SAVEPOINT" { to + 2 } else { to + 1 };
+                colid(&sig, at, src)?;
+            }
+        }
         "EXECUTE" => {
             let end = colid(&sig, 1, src)?;
             if matches!(sig.get(end).map(|t| &t.token), Some(Token::Period)) {
@@ -310,7 +325,7 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
         None => return Err(diag::syntax_error_eof(src.end_pos())),
     };
     match &t.token {
-        Token::EOF => return Err(diag::syntax_error_eof(src.end_pos())),
+        Token::EOF => return Err(at_token(t, src)),
         Token::Word(w) if w.quote_style == Some('"') && !w.value.is_empty() => {}
         Token::Word(w) if w.quote_style == Some('"') => return Err(at_token(t, src)),
         Token::Word(w) if w.quote_style.is_none() => {
@@ -492,6 +507,11 @@ mod tests {
         assert_eq!(reject("UNLISTEN select"), ("syntax error at or near \"select\"".into(), Some(10)));
         assert!(parse("LISTEN \"select\"").is_ok());
         assert!(parse("UNLISTEN \"select\"").is_ok());
+        assert_eq!(reject("SAVEPOINT select"), ("syntax error at or near \"select\"".into(), Some(11)));
+        assert_eq!(reject("RELEASE select"), ("syntax error at or near \"select\"".into(), Some(9)));
+        assert_eq!(reject("ROLLBACK WORK TO select"), ("syntax error at or near \"select\"".into(), Some(18)));
+        assert!(parse("ROLLBACK TO SAVEPOINT \"select\"").is_ok());
+        assert_eq!(reject("SAVEPOINT;"), ("syntax error at or near \";\"".into(), Some(10)));
         assert!(parse("LISTEN virtual").is_ok());
     }
 

@@ -1,0 +1,547 @@
+//! `tsquery`: a tree of weighted, optionally prefixed operands joined by `!`, `<N>`, `&` and `|`.
+use super::{syntax_error, too_long, Wire};
+use pgarbor_common::{PgError, Result, SqlState};
+use std::cmp::Ordering;
+
+/// Largest phrase distance.
+pub const MAX_DISTANCE: i32 = 1 << 14;
+/// Node limit. Trees are walked recursively, so their size must stay far below the thread stack.
+pub const MAX_NODES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Operand {
+    pub word: String,
+    /// Allowed position weights as bits (`A` = 8 ... `D` = 1); 0 means any.
+    pub weight: u8,
+    pub prefix: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Val(Operand),
+    Not(Box<Node>),
+    And(Box<Node>, Box<Node>),
+    Or(Box<Node>, Box<Node>),
+    Phrase(Box<Node>, Box<Node>, u16),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TsQuery {
+    pub root: Option<Node>,
+}
+
+/// Binary and unary operators in ascending binding strength.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Or,
+    And,
+    Phrase(u16),
+    Not,
+}
+
+impl Op {
+    fn priority(self) -> u8 {
+        match self {
+            Op::Or => 1,
+            Op::And => 2,
+            Op::Phrase(_) => 3,
+            Op::Not => 4,
+        }
+    }
+}
+
+impl Node {
+    pub fn and(a: Node, b: Node) -> Node {
+        Node::And(Box::new(a), Box::new(b))
+    }
+    pub fn or(a: Node, b: Node) -> Node {
+        Node::Or(Box::new(a), Box::new(b))
+    }
+    pub fn phrase(a: Node, b: Node, distance: u16) -> Node {
+        Node::Phrase(Box::new(a), Box::new(b), distance)
+    }
+    pub fn negate(a: Node) -> Node {
+        Node::Not(Box::new(a))
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            Node::Val(_) => 1,
+            Node::Not(a) => 1 + a.count(),
+            Node::And(a, b) | Node::Or(a, b) | Node::Phrase(a, b, _) => 1 + a.count() + b.count(),
+        }
+    }
+
+    /// Operands in left to right order.
+    pub fn operands<'a>(&'a self, out: &mut Vec<&'a Operand>) {
+        match self {
+            Node::Val(v) => out.push(v),
+            Node::Not(a) => a.operands(out),
+            Node::And(a, b) | Node::Or(a, b) | Node::Phrase(a, b, _) => {
+                a.operands(out);
+                b.operands(out);
+            }
+        }
+    }
+
+    fn write(&self, out: &mut String, parent: u8, right_of_phrase: bool) {
+        let (op, a, b) = match self {
+            Node::Val(v) => {
+                super::push_quoted(out, &v.word);
+                if v.weight != 0 || v.prefix {
+                    out.push(':');
+                    if v.prefix {
+                        out.push('*');
+                    }
+                    for (bit, letter) in [(8, 'A'), (4, 'B'), (2, 'C'), (1, 'D')] {
+                        if v.weight & bit != 0 {
+                            out.push(letter);
+                        }
+                    }
+                }
+                return;
+            }
+            Node::Not(a) => {
+                let parens = Op::Not.priority() < parent;
+                if parens {
+                    out.push_str("( ");
+                }
+                out.push('!');
+                a.write(out, Op::Not.priority(), false);
+                if parens {
+                    out.push_str(" )");
+                }
+                return;
+            }
+            Node::And(a, b) => (Op::And, a, b),
+            Node::Or(a, b) => (Op::Or, a, b),
+            Node::Phrase(a, b, d) => (Op::Phrase(*d), a, b),
+        };
+        let phrase = matches!(op, Op::Phrase(_));
+        let parens = op.priority() < parent || (phrase && right_of_phrase);
+        if parens {
+            out.push_str("( ");
+        }
+        a.write(out, op.priority(), false);
+        match op {
+            Op::Or => out.push_str(" | "),
+            Op::And => out.push_str(" & "),
+            Op::Phrase(1) => out.push_str(" <-> "),
+            Op::Phrase(d) => out.push_str(&format!(" <{d}> ")),
+            Op::Not => {}
+        }
+        b.write(out, op.priority(), phrase);
+        if parens {
+            out.push_str(" )");
+        }
+    }
+
+    /// Prefix form used by the binary format: an operator precedes its right then left operand.
+    fn send(&self, out: &mut Vec<u8>) {
+        let (code, a, b, distance) = match self {
+            Node::Val(v) => {
+                out.extend_from_slice(&[1, v.weight, u8::from(v.prefix)]);
+                out.extend_from_slice(v.word.as_bytes());
+                out.push(0);
+                return;
+            }
+            Node::Not(a) => {
+                out.extend_from_slice(&[2, 1]);
+                return a.send(out);
+            }
+            Node::And(a, b) => (2, a, b, None),
+            Node::Or(a, b) => (3, a, b, None),
+            Node::Phrase(a, b, d) => (4, a, b, Some(*d)),
+        };
+        out.extend_from_slice(&[2, code]);
+        if let Some(d) = distance {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        b.send(out);
+        a.send(out);
+    }
+
+    fn recv(r: &mut Wire<'_>, left: &mut usize) -> Option<Node> {
+        *left = left.checked_sub(1)?;
+        match r.u8()? {
+            1 => {
+                let weight = r.u8()?;
+                let prefix = r.u8()? != 0;
+                let word = r.cstring()?;
+                (weight <= 15 && word.len() <= super::vector::MAX_LEXEME)
+                    .then_some(Node::Val(Operand { word, weight, prefix }))
+            }
+            2 => {
+                let code = r.u8()?;
+                if code == 1 {
+                    return Some(Node::negate(Node::recv(r, left)?));
+                }
+                let distance = if code == 4 { r.u16()? } else { 0 };
+                let b = Node::recv(r, left)?;
+                let a = Node::recv(r, left)?;
+                match code {
+                    2 => Some(Node::and(a, b)),
+                    3 => Some(Node::or(a, b)),
+                    4 if i32::from(distance) <= MAX_DISTANCE => Some(Node::phrase(a, b, distance)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Legacy CRC-32 of an operand, which PostgreSQL's `tsquery` ordering compares first.
+fn operand_crc(word: &str) -> i32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in word.bytes() {
+        let mut t = u32::from((crc >> 24) as u8 ^ byte);
+        for _ in 0..8 {
+            t = if t & 1 != 0 { (t >> 1) ^ 0xEDB8_8320 } else { t >> 1 };
+        }
+        crc = t ^ (crc << 8);
+    }
+    (crc ^ 0xFFFF_FFFF) as i32
+}
+
+/// PostgreSQL's order of two query trees. Larger values sort first at each step.
+pub fn node_cmp(a: &Node, b: &Node) -> Ordering {
+    fn code(n: &Node) -> u8 {
+        match n {
+            Node::Val(_) => 0,
+            Node::Not(_) => 1,
+            Node::And(..) => 2,
+            Node::Or(..) => 3,
+            Node::Phrase(..) => 4,
+        }
+    }
+    let is_op = |n: &Node| !matches!(n, Node::Val(_));
+    is_op(b).cmp(&is_op(a)).then_with(|| match (a, b) {
+        (Node::Val(x), Node::Val(y)) => operand_crc(&y.word)
+            .cmp(&operand_crc(&x.word))
+            .then_with(|| x.word.cmp(&y.word)),
+        (Node::Not(x), Node::Not(y)) => node_cmp(x, y),
+        (Node::And(x1, x2), Node::And(y1, y2)) | (Node::Or(x1, x2), Node::Or(y1, y2)) => {
+            node_cmp(x2, y2).then_with(|| node_cmp(x1, y1))
+        }
+        (Node::Phrase(x1, x2, dx), Node::Phrase(y1, y2, dy)) => {
+            node_cmp(x2, y2).then_with(|| node_cmp(x1, y1)).then_with(|| dy.cmp(dx))
+        }
+        _ => code(b).cmp(&code(a)),
+    })
+}
+
+/// Join two queries with an operator; an empty side yields the other one.
+pub fn combine(a: &TsQuery, b: &TsQuery, op: Op) -> Result<TsQuery> {
+    let root = match (&a.root, &b.root) {
+        (Some(a), Some(b)) => Some(match op {
+            Op::Or => Node::or(a.clone(), b.clone()),
+            Op::Phrase(d) => Node::phrase(a.clone(), b.clone(), d),
+            _ => Node::and(a.clone(), b.clone()),
+        }),
+        (a, b) => a.clone().or_else(|| b.clone()),
+    };
+    TsQuery::checked(root)
+}
+
+impl TsQuery {
+    pub fn checked(root: Option<Node>) -> Result<TsQuery> {
+        if root.as_ref().is_some_and(|n| n.count() > MAX_NODES) {
+            return Err(too_long("tsquery is too large".into()));
+        }
+        Ok(TsQuery { root })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    pub fn numnode(&self) -> usize {
+        self.root.as_ref().map_or(0, Node::count)
+    }
+
+    pub fn operands(&self) -> Vec<&Operand> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            root.operands(&mut out);
+        }
+        out
+    }
+
+    pub fn output(&self) -> String {
+        let mut out = String::new();
+        if let Some(root) = &self.root {
+            root.write(&mut out, 0, false);
+        }
+        out
+    }
+
+    /// Parse `tsquery` input. An empty result is valid; the caller reports PostgreSQL's notice.
+    pub fn parse(input: &str) -> Result<TsQuery> {
+        let mut parser = Parser { input, at: 0, nodes: 0, depth: 0 };
+        if input.chars().all(super::is_space) {
+            return Ok(TsQuery::default());
+        }
+        let root = parser.expression(0)?;
+        parser.skip_space();
+        if parser.at < input.len() {
+            return Err(syntax_error("tsquery", input));
+        }
+        TsQuery::checked(Some(root))
+    }
+
+    pub fn send(&self) -> Vec<u8> {
+        let mut out = (self.numnode() as i32).to_be_bytes().to_vec();
+        if let Some(root) = &self.root {
+            root.send(&mut out);
+        }
+        out
+    }
+
+    pub fn recv(buf: &[u8]) -> Option<TsQuery> {
+        let mut r = Wire { buf };
+        let n = usize::try_from(r.i32()?).ok()?;
+        let mut left = n.min(MAX_NODES);
+        let root = if n == 0 { None } else { Some(Node::recv(&mut r, &mut left)?) };
+        let query = TsQuery { root };
+        (r.buf.is_empty() && query.numnode() == n).then_some(query)
+    }
+
+    /// Size of PostgreSQL's in-memory value.
+    fn pg_size(&self) -> usize {
+        8 + 12 * self.numnode() + self.operands().iter().map(|o| o.word.len() + 1).sum::<usize>()
+    }
+
+    pub fn pg_cmp(&self, other: &TsQuery) -> Ordering {
+        self.numnode()
+            .cmp(&other.numnode())
+            .then_with(|| self.pg_size().cmp(&other.pg_size()))
+            .then_with(|| match (&self.root, &other.root) {
+                (Some(a), Some(b)) => node_cmp(a, b),
+                _ => Ordering::Equal,
+            })
+    }
+
+    /// `@>`: every lexeme of `other` appears in `self`.
+    pub fn contains(&self, other: &TsQuery) -> bool {
+        let mine: Vec<&str> = self.operands().iter().map(|o| o.word.as_str()).collect();
+        other.operands().iter().all(|o| mine.contains(&o.word.as_str()))
+    }
+
+    /// The part of the query an index can use; `T` when nothing is indexable.
+    pub fn querytree(&self) -> String {
+        fn clean(n: &Node) -> Option<Node> {
+            match n {
+                Node::Val(_) => Some(n.clone()),
+                Node::Not(_) => None,
+                Node::Or(a, b) => Some(Node::or(clean(a)?, clean(b)?)),
+                Node::And(a, b) => match (clean(a), clean(b)) {
+                    (Some(a), Some(b)) => Some(Node::and(a, b)),
+                    (a, b) => a.or(b),
+                },
+                Node::Phrase(a, b, d) => match (clean(a), clean(b)) {
+                    (Some(a), Some(b)) => Some(Node::phrase(a, b, *d)),
+                    (a, b) => a.or(b),
+                },
+            }
+        }
+        match &self.root {
+            None => String::new(),
+            Some(root) => match clean(root) {
+                None => "T".into(),
+                root => TsQuery { root }.output(),
+            },
+        }
+    }
+}
+
+pub(crate) fn distance_error() -> PgError {
+    PgError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        format!("distance in phrase operator must be an integer value between zero and {MAX_DISTANCE} inclusive"),
+    )
+}
+
+/// Precedence-climbing parser of `tsquery` input.
+struct Parser<'a> {
+    input: &'a str,
+    at: usize,
+    nodes: usize,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.input[self.at..].chars().next()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+    fn eat(&mut self, c: char) -> bool {
+        let found = self.peek() == Some(c);
+        if found {
+            self.at += c.len_utf8();
+        }
+        found
+    }
+    fn skip_space(&mut self) {
+        while self.peek().is_some_and(super::is_space) {
+            self.bump();
+        }
+    }
+    fn fail(&self) -> PgError {
+        syntax_error("tsquery", self.input)
+    }
+    fn count(&mut self) -> Result<()> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(too_long("tsquery is too large".into()));
+        }
+        Ok(())
+    }
+
+    /// The binary operator at the cursor, if any, with the cursor moved past it.
+    fn operator(&mut self, min: u8) -> Result<Option<Op>> {
+        self.skip_space();
+        let start = self.at;
+        let op = match self.peek() {
+            Some('&') => {
+                self.bump();
+                Op::And
+            }
+            Some('|') => {
+                self.bump();
+                Op::Or
+            }
+            Some('<') => {
+                self.bump();
+                let distance = if self.eat('-') {
+                    1
+                } else {
+                    let negative = self.eat('-');
+                    let mut n: i64 = 0;
+                    let mut any = false;
+                    while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
+                        self.bump();
+                        any = true;
+                        n = (n * 10 + i64::from(d)).min(i64::from(u32::MAX));
+                    }
+                    if !any {
+                        return Err(self.fail());
+                    }
+                    if negative || n > i64::from(MAX_DISTANCE) {
+                        return Err(distance_error());
+                    }
+                    n as u16
+                };
+                if !self.eat('>') {
+                    return Err(self.fail());
+                }
+                Op::Phrase(distance)
+            }
+            _ => return Ok(None),
+        };
+        if op.priority() < min {
+            self.at = start;
+            return Ok(None);
+        }
+        Ok(Some(op))
+    }
+
+    fn expression(&mut self, min: u8) -> Result<Node> {
+        let mut left = self.operand()?;
+        while let Some(op) = self.operator(min)? {
+            self.count()?;
+            let right = self.expression(op.priority() + 1)?;
+            left = match op {
+                Op::Or => Node::or(left, right),
+                Op::Phrase(d) => Node::phrase(left, right, d),
+                _ => Node::and(left, right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn operand(&mut self) -> Result<Node> {
+        self.skip_space();
+        self.count()?;
+        self.depth += 1;
+        if self.depth > MAX_NODES / 4 {
+            return Err(too_long("tsquery is nested too deeply".into()));
+        }
+        let node = match self.peek() {
+            None => {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("no operand in tsquery: \"{}\"", self.input),
+                ))
+            }
+            Some('!') => {
+                self.bump();
+                Node::negate(self.operand()?)
+            }
+            Some('(') => {
+                self.bump();
+                let inner = self.expression(0)?;
+                self.skip_space();
+                if !self.eat(')') {
+                    return Err(self.fail());
+                }
+                inner
+            }
+            Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
+            Some(_) => Node::Val(self.value()?),
+        };
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    fn value(&mut self) -> Result<Operand> {
+        let input = self.input;
+        let no_escape = || {
+            PgError::new(SqlState::SYNTAX_ERROR, format!("there is no escaped character: \"{input}\""))
+        };
+        let mut word = String::new();
+        if self.eat('\'') {
+            loop {
+                match self.bump() {
+                    None => return Err(self.fail()),
+                    Some('\\') => word.push(self.bump().ok_or_else(no_escape)?),
+                    Some('\'') if !self.eat('\'') => break,
+                    Some(c) => word.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = self.peek() {
+                if super::is_space(c) || matches!(c, ':' | '!' | '&' | '|' | '(' | ')' | '<') && !word.is_empty() {
+                    break;
+                }
+                self.bump();
+                word.push(if c == '\\' { self.bump().ok_or_else(no_escape)? } else { c });
+            }
+        }
+        if word.is_empty() {
+            return Err(self.fail());
+        }
+        if word.len() > super::vector::MAX_LEXEME {
+            return Err(too_long(format!("word is too long in tsquery: \"{input}\"")));
+        }
+        let mut operand = Operand { word, weight: 0, prefix: false };
+        if self.eat(':') {
+            loop {
+                match self.peek() {
+                    Some('a' | 'A') => operand.weight |= 8,
+                    Some('b' | 'B') => operand.weight |= 4,
+                    Some('c' | 'C') => operand.weight |= 2,
+                    Some('d' | 'D') => operand.weight |= 1,
+                    Some('*') => operand.prefix = true,
+                    _ => break,
+                }
+                self.bump();
+            }
+        }
+        Ok(operand)
+    }
+}
