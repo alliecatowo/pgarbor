@@ -640,11 +640,6 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
             "ROWS is not applicable when function does not return a set",
         ));
     }
-    if attrs.window {
-        // Only a C function can use the window-function API.
-        return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
-    }
-
     // ProcedureCreate.
     let in_types = function.in_arg_types();
     check_polymorphic_result(ret, &in_types)?;
@@ -671,6 +666,11 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
             ));
         }
         check_replace(env, old, &function)?;
+    }
+    if attrs.window {
+        // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a
+        // WINDOW definition that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
+        return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
     }
     validate(b, &function, &lang, source.as_ref(), analyzed)?;
     Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction { function, or_replace: cr.or_replace, config })))
