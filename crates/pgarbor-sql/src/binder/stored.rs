@@ -48,7 +48,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{reg_constant_dependency, sublink_dependencies};
+use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
 use crate::parser::parse_expr_text;
@@ -505,6 +505,9 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 /// resulting order is first occurrence.
 fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
+    for op in node_operators(&e.kind).into_iter().filter(|op| user(op.op)) {
+        push_dep(out, ObjectAddress::new(ObjClass::Operator, op.op));
+    }
     match &e.kind {
         ExprKind::Column(c) => {
             if let Some(t) = table {
@@ -539,9 +542,6 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
             }
         }
         ExprKind::Op(o) => {
-            if user(o.op.op) {
-                push_dep(out, ObjectAddress::new(ObjClass::Operator, o.op.op));
-            }
             if user(o.op.proc) {
                 push_dep(out, ObjectAddress::proc(o.op.proc));
             }

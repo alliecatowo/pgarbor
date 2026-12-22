@@ -340,7 +340,7 @@ fn compare_to_subquery(
         if width > 1 {
             match op_expr.op.name.as_str() {
                 "=" | "<>" => {}
-                "<" | "<=" | ">" | ">=" => eq_ops.push(expr_ops::resolve_named_op(b, "=", left_arg.ty, right.ty, pos)?),
+                "<" | "<=" | ">" | ">=" => eq_ops.push(expr_ops::row_equality_op(b, &op_expr.op, left_arg.ty, right.ty, pos)?),
                 other => return Err(diag::row_operator_uninterpretable(other, pos)),
             }
         }

@@ -282,6 +282,19 @@ pub fn opclass_family(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
         .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.family))
 }
 
+/// The `=` that belongs with the user ordering operator `op`: the equality member for the same operand
+/// types in a btree family that orders by `op` (PG `make_row_comparison_op`).
+pub fn row_equality_operator(env: &CatalogEnv, op: Oid) -> Option<Oid> {
+    const EQUAL: i16 = 3;
+    env.snapshot().user_opfamilies().filter(|f| f.method == IndexMethod::Btree.am_oid()).find_map(|f| {
+        let member = f.operators.iter().find(|o| o.operator == op && o.purpose == b's' && o.strategy != EQUAL)?;
+        f.operators
+            .iter()
+            .find(|o| o.strategy == EQUAL && o.lefttype == member.lefttype && o.righttype == member.righttype)
+            .map(|o| o.operator)
+    })
+}
+
 /// The equality operator of a btree or hash operator class over its input type
 /// (PG `get_opfamily_member_for_cmptype` with `COMPARE_EQ`).
 pub fn equality_operator(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
