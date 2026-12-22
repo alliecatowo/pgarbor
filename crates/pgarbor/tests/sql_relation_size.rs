@@ -53,3 +53,28 @@ fn reload_moves_the_configuration_load_time_and_needs_a_superuser() {
     let refused = s.simple_query("SELECT pg_reload_conf()").expect_err("not a superuser");
     assert_eq!((refused.sqlstate.code(), refused.message.as_str()), ("42501", "permission denied for function pg_reload_conf"));
 }
+
+#[test]
+fn an_unlogged_relation_has_init_forks() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE UNLOGGED TABLE u(a int PRIMARY KEY, b text, c int[], p point); CREATE INDEX uh ON u USING hash(a);
+         CREATE INDEX ugin ON u USING gin(c); CREATE INDEX ugist ON u USING gist(p); CREATE INDEX uspg ON u USING spgist(p);
+         CREATE INDEX ubrin ON u USING brin(a); CREATE UNLOGGED TABLE e(a int); CREATE UNLOGGED SEQUENCE sq;
+         CREATE TABLE l(a int PRIMARY KEY)",
+    )
+    .expect("setup");
+    let init = |names: &str| format!("SELECT {}", names.split(' ').map(|n| format!("pg_relation_size('{n}', 'init')")).collect::<Vec<_>>().join(", "));
+    assert_eq!(
+        sizes(&mut s, &init("u u_pkey uh ugin ugist uspg ubrin e sq l l_pkey")),
+        [0, 1, 4, 2, 1, 3, 1, 0, 1, 0, 0].map(|pages| pages * 8192)
+    );
+    // The other sizes add all forks up: the TOAST index of `u` has two of one page each.
+    assert_eq!(
+        sizes(&mut s, "SELECT pg_table_size('u'), pg_table_size('e'), pg_total_relation_size('u_pkey'), pg_total_relation_size('sq'), pg_relation_size('u_pkey')"),
+        [2 * 8192, 0, 2 * 8192, 2 * 8192, 8192]
+    );
+    let difference = sizes(&mut s, "SELECT pg_indexes_size('u') - (SELECT sum(pg_relation_size(i::regclass)) FROM unnest('{u_pkey,uh,ugin,ugist,uspg,ubrin}'::text[]) i)::bigint");
+    assert_eq!(difference, [12 * 8192]);
+}

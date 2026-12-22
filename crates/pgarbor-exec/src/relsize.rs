@@ -9,7 +9,7 @@
 //! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
 //! materialized.
 use pgarbor_catalog::errors::database_does_not_exist;
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{IndexMethod, Persistence, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -56,9 +56,9 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
         return database_size(ex, args);
     }
     let oid = args.first().and_then(Datum::as_oid).ok_or_else(|| PgError::internal("missing relation argument"))?;
-    let main_fork = match args.get(1).and_then(Datum::as_str) {
-        None | Some("main") => true,
-        Some("fsm" | "vm" | "init") => false,
+    let fork = match args.get(1).and_then(Datum::as_str) {
+        None => "main",
+        Some(fork @ ("main" | "fsm" | "vm" | "init")) => fork,
         Some(_) => {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid fork name")
                 .with_hint("Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\"."))
@@ -67,7 +67,10 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
     let Some((_, _, kind)) = ex.cx.se.env.snapshot().class_identity(oid) else {
         return Ok(Datum::Null);
     };
-    if !main_fork {
+    if fork == "init" {
+        return Ok(bytes(init_fork(&ex.cx.se.env, oid)));
+    }
+    if fork != "main" {
         return Ok(bytes(0));
     }
     // Measuring a table reads all its rows; with no index there is nothing to add up.
@@ -94,7 +97,50 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
         }
         _ => 0,
     };
-    Ok(bytes(u64::from(pages)))
+    // Every size but `pg_relation_size` adds up all forks, and an unlogged relation has an init fork.
+    let init = match name {
+        "pg_relation_size" => 0,
+        "pg_indexes_size" => indexes_init_forks(&ex.cx.se.env, oid),
+        "pg_table_size" => init_fork(&ex.cx.se.env, oid) + toast_init_fork(ex, oid)?,
+        _ => init_fork(&ex.cx.se.env, oid) + toast_init_fork(ex, oid)? + indexes_init_forks(&ex.cx.se.env, oid),
+    };
+    Ok(bytes(u64::from(pages) + init))
+}
+
+/// Pages of the init fork: what an unlogged relation is reset to after a crash. A heap's is empty,
+/// an index's is that of an index without entries (`ambuildempty`).
+fn init_fork(env: &CatalogEnv, oid: Oid) -> u64 {
+    let snap = env.snapshot();
+    if let Some(index) = snap.index(oid) {
+        if !snap.relation(index.table).is_some_and(|t| t.persistence == Persistence::Unlogged) {
+            return 0;
+        }
+        return match index.method {
+            IndexMethod::Btree | IndexMethod::Gist | IndexMethod::Brin => 1,
+            IndexMethod::Gin => 2,
+            IndexMethod::SpGist => 3,
+            IndexMethod::Hash => 4,
+        };
+    }
+    u64::from(snap.sequence(oid).is_some_and(|s| s.persistence == Persistence::Unlogged))
+}
+
+fn indexes_init_forks(env: &CatalogEnv, table: Oid) -> u64 {
+    env.snapshot().indexes_of(table).iter().map(|i| init_fork(env, i.oid)).sum()
+}
+
+/// The TOAST table of an unlogged table is unlogged too, and its index has an init fork of one page.
+fn toast_init_fork(ex: &mut Executor, table: Oid) -> Result<u64> {
+    if !ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.persistence == Persistence::Unlogged) {
+        return Ok(0);
+    }
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    Ok(u64::from(has_toast_table(&ex.se().env, &td)?))
+}
+
+fn has_toast_table(env: &CatalogEnv, td: &TableDesc) -> Result<bool> {
+    let live: Vec<StoredColumn> = td.cols.iter().filter(|c| !c.dropped).map(StoredColumn::from).collect();
+    needs_toast_table(env, &live)
 }
 
 fn bytes(pages: u64) -> Datum {
@@ -120,8 +166,7 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     // Each column's `attstorage` decides what may be compressed or moved out of the row.
     let columns: Vec<StoredColumn> = td.cols.iter().map(StoredColumn::from).collect();
-    let live: Vec<StoredColumn> = td.cols.iter().filter(|c| !c.dropped).map(StoredColumn::from).collect();
-    let has_toast = needs_toast_table(&ex.se().env, &live)?;
+    let has_toast = has_toast_table(&ex.se().env, &td)?;
     let fillfactor = ex.se().env.snapshot().relation(oid).map_or(100, |r| fillfactor(&r.options));
     let mut layout = HeapLayout::new(fillfactor);
     let mut chunks = 0;
@@ -228,6 +273,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
     let data = snap.data();
     // Sequences take one page each.
     let mut total = data.sequences.len() as u64;
+    total += data.sequences.keys().map(|&oid| init_fork(&ex.cx.se.env, oid)).sum::<u64>();
     let tables = data.relations.values().filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView)).map(|r| r.oid);
     // Catalogs PGArbor does not materialize hold no rows here; asking for one of them alone is 0A000.
     let catalogs = builtin::SYSTEM_RELS
@@ -237,6 +283,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
     for oid in tables.chain(catalogs) {
         let t = table_pages(ex, oid, Indexes::All)?;
         total += u64::from(t.heap) + u64::from(t.toast) + u64::from(t.index_total());
+        total += toast_init_fork(ex, oid)? + indexes_init_forks(&ex.cx.se.env, oid);
     }
     Ok(bytes(total))
 }
