@@ -276,7 +276,7 @@ impl Session {
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, plan_times, prepared, db, handle, listen, signatures, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -297,7 +297,6 @@ impl Session {
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
             se.params = params;
-            se.plan_times = Some(&*plan_times);
             se.param_types = param_types;
 
             let mut cx = ExecContext::new(&mut kv, se);

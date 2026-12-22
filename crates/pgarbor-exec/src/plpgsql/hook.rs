@@ -190,13 +190,7 @@ impl Interp {
         let hook = self.make_hook();
         let (ptypes, pvalues) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        // A DO block's statements are analyzed afresh each time it runs.
-        let bound = if self.is_inline {
-            spi::bind(cx, &raws[0], &ptypes, Some(dynhook))
-        } else {
-            spi::bind_cached_plan(cx, self.fn_oid, &raws[0], &ptypes, Some(dynhook))
-        }
-        .map_err(|e| decorate(e, true))?;
+        let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(bound.statement, BoundStatement::Transaction(_)) {
             return Err(spi::unsupported_transaction_command());

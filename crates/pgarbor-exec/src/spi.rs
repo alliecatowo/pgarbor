@@ -20,7 +20,7 @@ use pgarbor_sql::ir::{BoundStatement, CopyTarget, SetValue};
 use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::context::{ExecContext, PlanKey};
+use crate::context::ExecContext;
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -43,51 +43,11 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
 
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
-    bind_at(cx, raw, declared, hook, cx.se.txn_ts)
-}
-
-/// [`bind`] for a statement of `function` whose plan the session caches: datetime literals such as
-/// `'now'` keep the value they had when it was first analyzed.
-pub fn bind_cached_plan(
-    cx: &ExecContext,
-    function: Oid,
-    raw: &RawStatement,
-    declared: &[TypeId],
-    hook: Option<Rc<dyn PlVarHook>>,
-) -> Result<BindOutput> {
-    let Some(times) = cx.se.plan_times else { return bind(cx, raw, declared, hook) };
-    let key = PlanKey {
-        function,
-        text: raw.text.clone(),
-        param_types: declared.iter().map(|t| t.oid).collect(),
-        catalog_version: cx.se.env.snapshot().version(),
-        search_path: cx.se.guc.get("search_path").unwrap_or_default(),
-    };
-    let cached = times.borrow().get(&key).copied();
-    let analyzed = cached.unwrap_or(cx.se.txn_ts);
-    let bound = bind_at(cx, raw, declared, hook, analyzed)?;
-    if cached.is_none() {
-        let mut times = times.borrow_mut();
-        if times.len() > 4096 {
-            times.clear();
-        }
-        times.insert(key, analyzed);
-    }
-    Ok(bound)
-}
-
-fn bind_at(
-    cx: &ExecContext,
-    raw: &RawStatement,
-    declared: &[TypeId],
-    hook: Option<Rc<dyn PlVarHook>>,
-    analyzed: i64,
-) -> Result<BindOutput> {
     let ctx = BindContext {
         env: &cx.se.env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
-        statement_timestamp: analyzed,
+        statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
         transform_null_equals: false,
     };

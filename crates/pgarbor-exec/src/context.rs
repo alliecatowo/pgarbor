@@ -240,20 +240,6 @@ pub struct ExecOptions {
     pub collect_stats: bool,
 }
 
-/// What a cached PL/pgSQL statement was analyzed from: a change to any part analyzes it again.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PlanKey {
-    pub function: pgarbor_common::Oid,
-    pub text: String,
-    pub param_types: Vec<pgarbor_common::Oid>,
-    pub catalog_version: pgarbor_catalog::persist::meta::CatalogVersion,
-    pub search_path: String,
-}
-
-/// When each cached statement was first analyzed. PostgreSQL runs datetime input functions on
-/// literals at analysis, so `'now'` keeps that instant for as long as the plan is cached.
-pub type PlanTimes = RefCell<std::collections::HashMap<PlanKey, i64>>;
-
 /// Everything of the session environment that execution only READS (module docs).
 // CONTRACT
 pub struct SessionEnv<'a> {
@@ -277,8 +263,6 @@ pub struct SessionEnv<'a> {
     pub txn_ts: i64,
     /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
     pub rng: &'a Cell<u128>,
-    /// The session's analysis times of cached PL/pgSQL statements, when it keeps them.
-    pub plan_times: Option<&'a PlanTimes>,
     /// Notices raised during execution, in order.
     pub notices: RefCell<Vec<PgError>>,
     pub options: ExecOptions,
@@ -330,7 +314,6 @@ impl<'a> SessionEnv<'a> {
             statement_ts,
             txn_ts,
             rng,
-            plan_times: None,
             notices: RefCell::new(Vec::new()),
             options: ExecOptions::default(),
         }
