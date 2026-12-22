@@ -1090,8 +1090,12 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
 /// `explain_fmt`): `Text` -> lines; `Json`/`Yaml`/`Xml` -> the document split into lines by `\n`
 /// (the executor wraps them as the single-column result `QUERY PLAN`; JSON is ONE row containing the
 /// whole document).
-pub fn explain_plan(plan: &Plan, options: &ExplainOptions) -> Result<Vec<String>> {
-    crate::explain_fmt::render(plan, options)
+pub fn explain_plan(
+    plan: &Plan,
+    options: &ExplainOptions,
+    session: &crate::explain_fmt::ExplainSession,
+) -> Result<Vec<String>> {
+    crate::explain_fmt::render(plan, options, session)
 }
 
 /// Is `kind` rendered as a node in the EXPLAIN tree? (`Project` and `Filter` are folded into their

@@ -60,7 +60,7 @@ pub struct ExecSideEffects {
 }
 
 /// Wall clock as timestamptz microseconds since 2000-01-01 UTC (`statement_timestamp()` source).
-fn now_pg_us() -> Result<i64> {
+pub(crate) fn now_pg_us() -> Result<i64> {
     let since_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| PgError::internal("system clock is set before 1970-01-01"))?;

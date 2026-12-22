@@ -50,8 +50,7 @@
 //! (`"Plan"`), plus `"Planning Time"` only with SUMMARY.
 //! ## YAML (`FORMAT YAML`): same structure, block style (`- Plan: ` ... as in the oracle sample below).
 //! ## XML (`FORMAT XML`): `<explain xmlns="http://www.postgresql.org/2009/explain">` with
-//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes. v1 may report
-//! 0A000 for XML (`EXPLAIN FORMAT XML`).
+//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes.
 //! Oracle YAML sample:
 //! ```text
 //! - Plan: 
@@ -67,6 +66,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
 
+use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
     AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
@@ -105,17 +105,48 @@ pub struct NodeActual {
     /// Tuples removed by the node's own `Filter` over all loops (`Rows Removed by Filter`). `None`
     /// when the operator does not count them, so no line is shown.
     pub removed_by_filter: Option<f64>,
+    pub scan: ScanCounters,
+}
+
+/// Work of a scan over all loops. `None` where the node does not do such work, so no line is shown.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScanCounters {
+    /// Descents of a btree, or searches of another index (`Index Searches`).
+    pub index_searches: Option<u64>,
+    /// Rows the recheck of an index condition removed (`Rows Removed by Index Recheck`).
+    pub removed_by_recheck: Option<u64>,
+    /// Heap pages a bitmap scan visits (`Heap Blocks: exact`), by PostgreSQL's page layout.
+    pub heap_blocks: Option<u64>,
+    /// Row ids a bitmap producer found; its output rows are ranges of them.
+    pub bitmap_rows: Option<u64>,
+}
+
+/// What the rendering shows of the session besides the plan itself.
+#[derive(Clone, Debug, Default)]
+pub struct ExplainSession {
+    /// The planner switches the plan was made with: a node of a kind that is switched off was used for
+    /// want of an alternative and is marked `Disabled`.
+    pub planner: PlanOptions,
+    /// `EXPLAIN (SETTINGS)`: planner-relevant parameters that differ from their built-in defaults, with
+    /// their `SHOW` values.
+    pub settings: Vec<(String, String)>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
-pub fn render(plan: &Plan, options: &ExplainOptions) -> Result<Vec<String>> {
-    build_and_emit(plan, options, None)
+pub fn render(plan: &Plan, options: &ExplainOptions, session: &ExplainSession) -> Result<Vec<String>> {
+    build_and_emit(plan, options, session, None)
 }
 
 /// Render with ANALYZE actuals (`(actual time=0.010..0.020 rows=5 loops=1)` appended after the cost
 /// annotation; `Planning Time:` / `Execution Time:` footer lines).
-pub fn render_analyze(plan: &Plan, options: &ExplainOptions, actual: &ActualStats) -> Result<Vec<String>> {
-    build_and_emit(plan, options, Some(actual))
+pub fn render_analyze(
+    plan: &Plan,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: &ActualStats,
+) -> Result<Vec<String>> {
+    build_and_emit(plan, options, session, Some(actual))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -136,6 +167,8 @@ struct TNode {
     heading: Option<String>,
     cost: Option<Estimate>,
     actual: Option<NodeActual>,
+    /// The planner had to use a node of a kind that is switched off.
+    disabled: bool,
     props: Vec<Prop>,
     children: Vec<TNode>,
 }
@@ -163,10 +196,16 @@ fn vnum(x: f64, digits: usize) -> Val {
     }
 }
 
-fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualStats>) -> Result<Vec<String>> {
+fn build_and_emit(
+    plan: &Plan,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: Option<&ActualStats>,
+) -> Result<Vec<String>> {
     let mut builder = Builder {
         plan,
         opts: options,
+        session,
         actual,
         want_labels: options.format == ExplainFormat::Text,
         next_index: 0,
@@ -177,9 +216,8 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
         ExplainFormat::Text => {
             let mut lines = Vec::new();
             text_node(&mut lines, &root, None, options);
-            if options.settings && !options.modified_settings.is_empty() {
-                let list: Vec<String> =
-                    options.modified_settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
+            if options.settings && !session.settings.is_empty() {
+                let list: Vec<String> = session.settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
                 lines.push(format!("Settings: {}", list.join(", ")));
             }
             if let Some(a) = actual {
@@ -201,19 +239,19 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
             Ok(lines)
         }
         ExplainFormat::Json => {
-            let doc = Val::Arr(vec![Val::Obj(top_entries(&root, options, actual))]);
+            let doc = Val::Arr(vec![Val::Obj(top_entries(&root, options, session, actual))]);
             let mut s = String::new();
             json_write(&doc, 0, &mut s);
             Ok(s.split('\n').map(str::to_string).collect())
         }
         ExplainFormat::Yaml => {
             let mut lines = Vec::new();
-            yaml_obj(&top_entries(&root, options, actual), 2, Some("- "), &mut lines);
+            yaml_obj(&top_entries(&root, options, session, actual), 2, Some("- "), &mut lines);
             Ok(lines)
         }
         ExplainFormat::Xml => {
             let mut lines = vec!["<explain xmlns=\"http://www.postgresql.org/2009/explain\">".to_string()];
-            xml_element("Query", &Val::Obj(top_entries(&root, options, actual)), 2, &mut lines);
+            xml_element("Query", &Val::Obj(top_entries(&root, options, session, actual)), 2, &mut lines);
             lines.push("</explain>".to_string());
             Ok(lines)
         }
@@ -227,11 +265,16 @@ fn serialize_name(format: ExplainSerialize) -> &'static str {
     }
 }
 
-/// Entries of the single top-level object: `Plan`, then the footer keys (ANALYZE only).
-fn top_entries(root: &TNode, options: &ExplainOptions, actual: Option<&ActualStats>) -> Vec<(String, Val)> {
+/// Entries of the single top-level object: `Plan`, `Settings`, then the footer keys (ANALYZE only).
+fn top_entries(
+    root: &TNode,
+    options: &ExplainOptions,
+    session: &ExplainSession,
+    actual: Option<&ActualStats>,
+) -> Vec<(String, Val)> {
     let mut top = vec![("Plan".to_string(), node_val(root, options))];
     if options.settings {
-        let entries = options.modified_settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
+        let entries = session.settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
         top.push(("Settings".to_string(), Val::Obj(entries)));
     }
     if let Some(a) = actual {
@@ -263,6 +306,7 @@ fn top_entries(root: &TNode, options: &ExplainOptions, actual: Option<&ActualSta
 struct Builder<'a> {
     plan: &'a Plan,
     opts: &'a ExplainOptions,
+    session: &'a ExplainSession,
     actual: Option<&'a ActualStats>,
     /// Labels come from `node_label` only for the text format.
     want_labels: bool,
@@ -306,6 +350,7 @@ impl<'a> Builder<'a> {
                         heading: Some(heading),
                         cost: first.cost,
                         actual: None,
+                        disabled: false,
                         props: Vec::new(),
                         children: vec![first, second],
                     }
@@ -416,6 +461,7 @@ impl<'a> Builder<'a> {
                     heading: None,
                     cost,
                     actual: None,
+                    disabled: false,
                     props: Vec::new(),
                     children: vec![inner],
                 });
@@ -439,6 +485,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual,
+            disabled: is_disabled(&node.kind, &self.session.planner),
             props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
             children,
         })
@@ -550,6 +597,25 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Whether nodes of this kind are switched off by an `enable_*` parameter.
+fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
+    match kind {
+        NodeKind::SeqScan(s) => s.sample.is_none() && !on.enable_seqscan,
+        NodeKind::VirtualScan(_) => !on.enable_seqscan,
+        NodeKind::IndexScan(_) => !on.enable_indexscan,
+        NodeKind::BitmapHeapScan(_) => !on.enable_bitmapscan,
+        NodeKind::NestedLoop(_) => !on.enable_nestloop,
+        NodeKind::HashJoin(_) => !on.enable_hashjoin,
+        NodeKind::MergeJoin(_) => !on.enable_mergejoin,
+        NodeKind::Aggregate(a) => matches!(a.strategy, AggStrategy::Hashed) && !on.enable_hashagg,
+        NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed) && !on.enable_hashagg,
+        NodeKind::SetOp(_) => !on.enable_hashagg,
+        NodeKind::Sort(_) => !on.enable_sort,
+        NodeKind::Materialize(_) => !on.enable_material,
+        _ => false,
+    }
+}
+
 fn join_name(join: JoinType) -> &'static str {
     match join {
         JoinType::Inner => "Inner",
@@ -610,7 +676,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.recheck.iter());
             v.extend(n.filter.iter());
         }
-        NodeKind::BitmapIndexScan(n) => v.extend(n.probes.iter().filter_map(|p| p.test.value())),
+        NodeKind::BitmapIndexScan(n) => {
+            v.extend(n.probes.iter().filter_map(|p| p.test.value()));
+            v.extend(n.bounds.iter().flat_map(|b| b.values()));
+        }
         NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
@@ -766,6 +835,9 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     }
     out.push(line);
     let pad = " ".repeat(props_col);
+    if t.disabled {
+        out.push(format!("{pad}Disabled: true"));
+    }
     for p in &t.props {
         out.push(format!("{}{}: {}", pad, p.key, prop_text(&p.value)));
     }
@@ -782,7 +854,9 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
-/// no extra line, and the text format also omits it when no row was removed.
+/// no extra line, and the text format also omits it when no row was removed. The other counters of a
+/// scan ([`ScanCounters`]) follow PostgreSQL's order: the recheck count after its condition, heap blocks
+/// and index searches last, as totals.
 fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool) -> Vec<Prop> {
     let mut out = props.to_vec();
     let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops))).filter(|(n, _)| !text || *n > 0.0);
@@ -792,6 +866,25 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool
             pos + 1,
             Prop { key: "Rows Removed by Filter".to_string(), value: PropValue::Int(per_loop.round_ties_even() as i64) },
         );
+    }
+    let Some(actual) = actual else { return out };
+    let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+    if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0) {
+        if let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
+            let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
+            out.insert(pos + 1, int("Rows Removed by Index Recheck", per_loop));
+        }
+    }
+    if let Some(n) = actual.scan.heap_blocks {
+        if !text {
+            out.push(int("Exact Heap Blocks", n));
+            out.push(int("Lossy Heap Blocks", 0));
+        } else if n > 0 {
+            out.push(Prop { key: "Heap Blocks".to_string(), value: PropValue::Text(format!("exact={n}")) });
+        }
+    }
+    if let Some(n) = actual.scan.index_searches {
+        out.push(int("Index Searches", n));
     }
     out
 }
@@ -852,7 +945,7 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
         o.push(("Actual Rows".to_string(), vnum(a.rows, row_digits)));
         o.push(("Actual Loops".to_string(), Val::Num(a.loops.to_string())));
     }
-    o.push(("Disabled".to_string(), Val::Bool(false)));
+    o.push(("Disabled".to_string(), Val::Bool(t.disabled)));
     for p in &t.props {
         o.push((p.key.clone(), prop_val(&p.value)));
     }
@@ -956,12 +1049,9 @@ fn json_write(v: &Val, indent: usize, out: &mut String) {
             out.push(']');
         }
         Val::Obj(entries) => {
-            if entries.is_empty() {
-                out.push_str("{}");
-                return;
-            }
+            // PG closes a group on a line of its own even when nothing is in it.
             out.push_str("{\n");
-            let last = entries.len() - 1;
+            let last = entries.len().saturating_sub(1);
             for (i, (k, item)) in entries.iter().enumerate() {
                 out.push_str(&" ".repeat(indent + 2));
                 out.push_str(&json_quote(k));
@@ -1052,6 +1142,7 @@ mod tests {
             heading: None,
             cost: None,
             actual: None,
+            disabled: false,
             props: props
                 .iter()
                 .map(|(k, v)| Prop { key: k.to_string(), value: PropValue::Text(v.to_string()) })
@@ -1110,7 +1201,7 @@ mod tests {
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
         };
-        let entries = top_entries(&tn("Result", &[], vec![]), &o, Some(&actual));
+        let entries = top_entries(&tn("Result", &[], vec![]), &o, &ExplainSession::default(), Some(&actual));
         let mut json = String::new();
         json_write(&Val::Obj(entries), 0, &mut json);
         assert!(json.contains("\"Output Volume\": 2"), "{json}");
@@ -1214,10 +1305,10 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default() });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
@@ -1225,23 +1316,23 @@ mod tests {
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
             serialization: None,
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None }],
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,
         };
         let off = ExplainOptions { analyze: true, summary: false, timing: false, ..opts(false) };
-        let lines = render_analyze(&seq_scan_plan(), &off, &actual).expect("render");
+        let lines = render_analyze(&seq_scan_plan(), &off, &ExplainSession::default(), &actual).expect("render");
         assert!(lines.iter().all(|l| !l.starts_with("Execution Time") && !l.starts_with("Planning Time")));
         assert!(lines[0].ends_with("(actual rows=2.00 loops=1)"), "got {:?}", lines[0]);
         let on = ExplainOptions { analyze: true, summary: true, timing: false, ..opts(false) };
-        let lines = render_analyze(&seq_scan_plan(), &on, &actual).expect("render");
+        let lines = render_analyze(&seq_scan_plan(), &on, &ExplainSession::default(), &actual).expect("render");
         assert_eq!(lines.last().map(String::as_str), Some("Execution Time: 0.200 ms"));
     }
 
     #[test]
     fn json_seq_scan_matches_doc_fixture() {
         let o = ExplainOptions { format: ExplainFormat::Json, ..opts(false) };
-        let lines = render(&seq_scan_plan(), &o).expect("render");
+        let lines = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect("render");
         let expected = [
             "[",
             "  {",
@@ -1263,7 +1354,7 @@ mod tests {
 
     #[test]
     fn yaml_seq_scan_matches_doc_fixture() {
-        let lines = render(&seq_scan_plan(), &ExplainOptions { format: ExplainFormat::Yaml, ..opts(false) })
+        let lines = render(&seq_scan_plan(), &ExplainOptions { format: ExplainFormat::Yaml, ..opts(false) }, &ExplainSession::default())
             .expect("render");
         let expected = [
             "- Plan: ",
@@ -1282,21 +1373,21 @@ mod tests {
     #[test]
     fn xml_wraps_the_plan_in_a_query_element() {
         let o = ExplainOptions { format: ExplainFormat::Xml, ..opts(false) };
-        let lines = render(&seq_scan_plan(), &o).expect("xml");
+        let lines = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect("xml");
         assert_eq!(lines.get(1).map(String::as_str), Some("  <Query>"));
         assert!(lines.iter().any(|l| l == "      <Node-Type>Seq Scan</Node-Type>"), "{lines:?}");
     }
 
     #[test]
     fn text_seq_scan_from_plan_uses_node_label() {
-        let lines = render(&seq_scan_plan(), &opts(false)).expect("render");
+        let lines = render(&seq_scan_plan(), &opts(false), &ExplainSession::default()).expect("render");
         assert_eq!(lines, vec!["Seq Scan on t".to_string(), "  Filter: (a = 5)".to_string()]);
     }
 
     #[test]
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
-        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0) };
+        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default() };
         let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");
@@ -1307,6 +1398,12 @@ mod tests {
         let zero = NodeActual { removed_by_filter: Some(0.0), ..actual };
         assert_eq!(with_removed_by_filter(&props, Some(zero), true).len(), 1);
         assert_eq!(with_removed_by_filter(&props, Some(zero), false).len(), 2);
+        let scan = ScanCounters { index_searches: Some(1), heap_blocks: Some(2), ..ScanCounters::default() };
+        let keys = |text| -> Vec<String> {
+            with_removed_by_filter(&props, Some(NodeActual { scan, ..none }), text).into_iter().map(|p| p.key).collect()
+        };
+        assert_eq!(keys(true), ["Filter", "Heap Blocks", "Index Searches"]);
+        assert_eq!(keys(false), ["Filter", "Exact Heap Blocks", "Lossy Heap Blocks", "Index Searches"]);
         // A count without a Filter property has nowhere to go: no line.
         assert_eq!(with_removed_by_filter(&[], Some(actual), true).len(), 0);
     }

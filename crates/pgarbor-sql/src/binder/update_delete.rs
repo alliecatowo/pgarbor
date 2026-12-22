@@ -178,6 +178,43 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
 // Statement bodies (run with the DML scope already pushed; the caller pops it)
 // ---------------------------------------------------------------------------------------------
 
+/// The WHERE clause of UPDATE or DELETE: a condition, or `CURRENT OF cursor` (PG `transformCurrentOfExpr`).
+/// In PL/pgSQL the cursor may be a `refcursor` variable, which holds the cursor's name.
+fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> Result<BoundExpr> {
+    let Some(cursor) = current_of_cursor(e) else {
+        return bind_boolean(b, e, ExprCtx::where_(), "WHERE");
+    };
+    if super::target_table::names_view(b, target)? {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "WHERE CURRENT OF on a view is not implemented"));
+    }
+    let name = crate::names::ident_name(cursor, &mut b.notices);
+    let variable = super::plhook::resolve_with_hook(b.src, &[], &name, None, || Ok(None))?;
+    let cursor = match variable {
+        Some(v) if v.ty.oid == oids::REFCURSOR => v,
+        _ => BoundExpr::constant(pgarbor_types::Datum::Text(name.as_str().into()), TypeId::TEXT),
+    };
+    let args = vec![
+        cursor,
+        BoundExpr::column(0, target_rt, super::scope::TABLEOID_ATTNUM, TypeId::OID),
+        BoundExpr::column(0, target_rt, -1, TypeId::INT8),
+    ];
+    Ok(BoundExpr::new(ExprKind::CurrentOf(args), TypeId::BOOL))
+}
+
+/// The cursor of a marked `WHERE CURRENT OF` (`parser::CURRENT_OF_MARKER`).
+fn current_of_cursor(e: &Expr) -> Option<&Ident> {
+    let Expr::Function(f) = e else { return None };
+    let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
+    if id.value != crate::parser::CURRENT_OF_MARKER {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else { return None };
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(cursor)))] => Some(cursor),
+        _ => None,
+    }
+}
+
 fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
     let (mut target, target_rt) = open_row_change_target(b, name, alias, DmlKind::Update)?;
     // `open_row_change_target` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
@@ -188,7 +225,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let assignments = bind_assignments(b, &u.assignments, &target, target_rt)?;
     super::target_table::bind_update_defaults(b, &mut target, &assignments)?;
     let where_ = match &u.selection {
-        Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
+        Some(e) => Some(bind_where(b, e, target_rt, name)?),
         None => None,
     };
     let returning = bind_returning(b, u.returning.as_deref(), target_rt)?;
@@ -220,7 +257,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         None => Vec::new(),
     };
     let where_ = match &d.selection {
-        Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
+        Some(e) => Some(bind_where(b, e, target_rt, name)?),
         None => None,
     };
     let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;

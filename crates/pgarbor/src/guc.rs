@@ -178,10 +178,10 @@ pub struct GucInner {
     pub(crate) levels: Vec<Option<String>>,
     pub(crate) reported: Vec<(String, String)>,
     pub(crate) superuser: bool,
-    /// Slots in the order they last left their default source (EXPLAIN SETTINGS lists them so).
-    changed_order: Vec<usize>,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
     placeholders: std::collections::BTreeMap<String, Placeholder>,
+    /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
+    nondefault: Vec<usize>,
     /// Value of the last `seed` assignment the session PRNG has not applied yet.
     pending_seed: Option<f64>,
 }
@@ -503,90 +503,16 @@ impl GucTable {
     }
 }
 
-/// The parameters PostgreSQL 18 flags `EXPLAIN` (`pg_settings_get_flags`).
-const EXPLAIN_PARAMETERS: &[&str] = &[
-    "constraint_exclusion",
-    "cpu_index_tuple_cost",
-    "cpu_operator_cost",
-    "cpu_tuple_cost",
-    "cursor_tuple_fraction",
-    "debug_parallel_query",
-    "effective_cache_size",
-    "effective_io_concurrency",
-    "enable_async_append",
-    "enable_bitmapscan",
-    "enable_distinct_reordering",
-    "enable_gathermerge",
-    "enable_group_by_reordering",
-    "enable_hashagg",
-    "enable_hashjoin",
-    "enable_incremental_sort",
-    "enable_indexonlyscan",
-    "enable_indexscan",
-    "enable_material",
-    "enable_memoize",
-    "enable_mergejoin",
-    "enable_nestloop",
-    "enable_parallel_append",
-    "enable_parallel_hash",
-    "enable_partition_pruning",
-    "enable_partitionwise_aggregate",
-    "enable_partitionwise_join",
-    "enable_presorted_aggregate",
-    "enable_self_join_elimination",
-    "enable_seqscan",
-    "enable_sort",
-    "enable_tidscan",
-    "from_collapse_limit",
-    "geqo",
-    "geqo_effort",
-    "geqo_generations",
-    "geqo_pool_size",
-    "geqo_seed",
-    "geqo_selection_bias",
-    "geqo_threshold",
-    "hash_mem_multiplier",
-    "jit",
-    "jit_above_cost",
-    "jit_inline_above_cost",
-    "jit_optimize_above_cost",
-    "join_collapse_limit",
-    "maintenance_io_concurrency",
-    "max_parallel_workers",
-    "max_parallel_workers_per_gather",
-    "min_parallel_index_scan_size",
-    "min_parallel_table_scan_size",
-    "parallel_leader_participation",
-    "parallel_setup_cost",
-    "parallel_tuple_cost",
-    "plan_cache_mode",
-    "random_page_cost",
-    "recursive_worktable_factor",
-    "search_path",
-    "seq_page_cost",
-    "temp_buffers",
-    "work_mem",
-];
-
 impl pgarbor_exec::GucAccess for GucTable {
-    fn explain_settings(&self) -> Vec<(String, String)> {
+    fn explain_settings(&self) -> Result<Vec<(String, String)>> {
         let inner = self.inner.borrow();
-        // Startup values (never assigned in the session) come first, then assignments in order.
-        let startup = (0..inner.slots.len()).filter(|i| !inner.changed_order.contains(i));
-        startup
-            .chain(inner.changed_order.iter().copied())
-            .filter_map(|i| inner.slots.get(i))
-            .filter(|s| EXPLAIN_PARAMETERS.contains(&s.def.name) && !matches!(s.source, GucSource::Default))
-            .filter(|s| {
-                let boot = if s.def.vartype == GucType::Int {
-                    guc_value::normalize(s.def, s.def.boot_val).unwrap_or_else(|_| s.def.boot_val.to_string())
-                } else {
-                    s.def.boot_val.to_string()
-                };
-                s.value != boot
-            })
+        Ok(inner
+            .nondefault
+            .iter()
+            .map(|idx| &inner.slots[*idx])
+            .filter(|s| EXPLAIN_PARAMETERS.binary_search(&s.def.name).is_ok() && !has_boot_value(s))
             .map(|s| (s.def.name.to_string(), s.value.clone()))
-            .collect()
+            .collect())
     }
 
     fn take_seed(&self) -> Option<f64> {
@@ -825,8 +751,8 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
     let slot = &mut inner.slots[idx];
     slot.value = text.clone();
     slot.reset_val = text;
-    slot.source = source;
     slot.reset_source = source;
+    set_source(inner, idx, source);
     Ok(())
 }
 
@@ -1100,8 +1026,94 @@ fn put(inner: &mut GucInner, idx: usize, value: String, source: GucSource) {
         inner.reported.push((slot.def.name.to_string(), value.clone()));
     }
     slot.value = value;
-    slot.source = source;
+    set_source(inner, idx, source);
 }
+
+fn set_source(inner: &mut GucInner, idx: usize, source: GucSource) {
+    inner.slots[idx].source = source;
+    if source == GucSource::Default {
+        inner.nondefault.retain(|i| *i != idx);
+    } else if !inner.nondefault.contains(&idx) {
+        inner.nondefault.push(idx);
+    }
+}
+
+/// The value is the built-in default, whatever its source.
+fn has_boot_value(slot: &GucSlot) -> bool {
+    match slot.def.vartype {
+        GucType::Int => guc_value::normalize(slot.def, slot.def.boot_val).is_ok_and(|boot| boot == slot.value),
+        GucType::Real => match (slot.def.boot_val.parse::<f64>(), slot.value.parse::<f64>()) {
+            (Ok(boot), Ok(value)) => boot == value,
+            _ => slot.def.boot_val == slot.value,
+        },
+        _ => slot.def.boot_val == slot.value,
+    }
+}
+
+/// Parameters that influence planning (PG flag `GUC_EXPLAIN`), sorted.
+const EXPLAIN_PARAMETERS: &[&str] = &[
+    "constraint_exclusion",
+    "cpu_index_tuple_cost",
+    "cpu_operator_cost",
+    "cpu_tuple_cost",
+    "cursor_tuple_fraction",
+    "debug_parallel_query",
+    "effective_cache_size",
+    "effective_io_concurrency",
+    "enable_async_append",
+    "enable_bitmapscan",
+    "enable_distinct_reordering",
+    "enable_gathermerge",
+    "enable_group_by_reordering",
+    "enable_hashagg",
+    "enable_hashjoin",
+    "enable_incremental_sort",
+    "enable_indexonlyscan",
+    "enable_indexscan",
+    "enable_material",
+    "enable_memoize",
+    "enable_mergejoin",
+    "enable_nestloop",
+    "enable_parallel_append",
+    "enable_parallel_hash",
+    "enable_partition_pruning",
+    "enable_partitionwise_aggregate",
+    "enable_partitionwise_join",
+    "enable_presorted_aggregate",
+    "enable_self_join_elimination",
+    "enable_seqscan",
+    "enable_sort",
+    "enable_tidscan",
+    "from_collapse_limit",
+    "geqo",
+    "geqo_effort",
+    "geqo_generations",
+    "geqo_pool_size",
+    "geqo_seed",
+    "geqo_selection_bias",
+    "geqo_threshold",
+    "hash_mem_multiplier",
+    "jit",
+    "jit_above_cost",
+    "jit_inline_above_cost",
+    "jit_optimize_above_cost",
+    "join_collapse_limit",
+    "maintenance_io_concurrency",
+    "max_parallel_workers",
+    "max_parallel_workers_per_gather",
+    "min_parallel_index_scan_size",
+    "min_parallel_table_scan_size",
+    "parallel_leader_participation",
+    "parallel_setup_cost",
+    "parallel_tuple_cost",
+    "plan_cache_mode",
+    "random_page_cost",
+    "recursive_worktable_factor",
+    "search_path",
+    "seq_page_cost",
+    "temp_buffers",
+    "work_mem",
+];
 
 /// Undo one saved entry: the slot gets back its prior value and source.
 fn restore(inner: &mut GucInner, entry: GucSaved) -> Result<()> {
@@ -1138,10 +1150,6 @@ fn assign(inner: &mut GucInner, idx: usize, value: String, source: GucSource, sc
         return;
     }
     let prior = (slot.value.clone(), slot.source);
-    if matches!(slot.source, GucSource::Default) || !inner.changed_order.contains(&idx) {
-        inner.changed_order.retain(|&i| i != idx);
-        inner.changed_order.push(idx);
-    }
     if record_assignment(&mut inner.saved, inner.levels.len(), slot.def.name.to_string(), prior, scope) {
         put(inner, idx, value, source);
     }

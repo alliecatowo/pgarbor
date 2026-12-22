@@ -26,11 +26,16 @@ use pgarbor_types::Datum;
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
 
 /// Sort operator state (module docs).
 struct SortOp {
+    /// The locks of each input row, when the input locks rows. Buffered rows then end in a slot with
+    /// their index here.
+    locks: Vec<Vec<RowPosition>>,
+    /// The locks of the row returned last.
+    current: Option<Vec<RowPosition>>,
     input: Box<dyn RowSource>,
     keys: Vec<SortKeyRt>,
     /// Top-N bound (`SortNode::limit`), converted to `usize`.
@@ -50,14 +55,32 @@ struct SortOp {
 }
 
 impl SortOp {
+    fn input_locks(&self) -> Vec<RowPosition> {
+        let mut all = Vec::new();
+        self.input.positions(&mut all);
+        all.retain(|p| p.locked);
+        all
+    }
+
+    /// Note which rows an input row locked.
+    fn note_locks(&mut self, locking: bool, row: &mut Row) {
+        if locking {
+            row.push(Datum::Int8(self.locks.len() as i64));
+            self.locks.push(self.input_locks());
+        }
+    }
+
     /// Drain the input and sort it into `rows`.
     fn fill(&mut self, ex: &mut Executor) -> Result<()> {
         let limit = self.limit;
+        let locking = !self.input_locks().is_empty();
+        self.locks.clear();
         let rows: Vec<Row> = match limit {
             None => {
                 let mut all: Vec<Row> = Vec::new();
-                while let Some(row) = self.input.next(ex)? {
+                while let Some(mut row) = self.input.next(ex)? {
                     ex.tick(&mut self.ticks)?;
+                    self.note_locks(locking, &mut row);
                     all.push(row);
                 }
                 sort_rows(ex, &self.keys, &mut all)?;
@@ -65,8 +88,9 @@ impl SortOp {
             }
             Some(n) => {
                 let mut top = TopN::new(n);
-                while let Some(row) = self.input.next(ex)? {
+                while let Some(mut row) = self.input.next(ex)? {
                     ex.tick(&mut self.ticks)?;
+                    self.note_locks(locking, &mut row);
                     let kv = eval_keys(ex, &self.keys, &row)?;
                     top.push(ex, &self.keys, kv, row)?;
                 }
@@ -83,16 +107,32 @@ impl SortOp {
 }
 
 impl RowSource for SortOp {
+    /// Locked rows alone: PG locks above a sort, while a scan below one is out of a cursor's reach.
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        match &self.current {
+            Some(locks) => out.extend(locks),
+            None => out.extend(self.input_locks().into_iter().map(|p| RowPosition { rowid: None, ..p })),
+        }
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.filled {
             self.fill(ex)?;
         }
         if self.pos >= self.rows.len() {
+            self.current = None;
             return Ok(None);
         }
         // Clone instead of taking: a rescan may re-emit the buffered rows.
-        let row = self.rows[self.pos].clone();
+        let mut row = self.rows[self.pos].clone();
         self.pos += 1;
+        if !self.locks.is_empty() {
+            let noted = match row.pop() {
+                Some(Datum::Int8(i)) => self.locks.get(i as usize).cloned(),
+                _ => None,
+            };
+            self.current = Some(noted.ok_or_else(|| PgError::internal("sorted row lost its row locks"))?);
+        }
         Ok(Some(row))
     }
 
@@ -101,6 +141,7 @@ impl RowSource for SortOp {
         let reuse = self.filled && self.filled_no_params && no_params && self.filled_epoch == ex.epoch();
         self.cur_no_params = no_params;
         self.pos = 0;
+        self.current = None;
         if reuse {
             return Ok(());
         }
@@ -119,6 +160,8 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         None => None,
     };
     Ok(Box::new(SortOp {
+        locks: Vec::new(),
+        current: None,
         input,
         keys: n.keys.iter().map(SortKeyRt::from_spec).collect(),
         limit,
@@ -203,6 +246,10 @@ impl LimitOp {
 }
 
 impl RowSource for LimitOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.input.positions(out);
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.finished {
             return Ok(None);

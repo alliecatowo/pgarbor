@@ -764,6 +764,10 @@ pub enum ExprKind {
     JsonCtor(Box<JsonCtorExpr>),
     /// An SQL/XML construct (`XMLELEMENT`, `XMLPARSE`, `IS DOCUMENT`, ...).
     Xml(Box<XmlExpr>),
+    /// `WHERE CURRENT OF cursor`: whether this row is the one the cursor is on. The arguments are the
+    /// cursor's name (a constant or a `refcursor` parameter), then `tableoid` and the row id
+    /// (`ctid`, int8) of the target's row.
+    CurrentOf(Vec<BoundExpr>),
     /// The `DEFAULT` keyword in INSERT VALUES / UPDATE SET: replaced by the column default during
     /// planning (`pgarbor_plan::dml`). `attnum` is filled by the binder.
     SetToDefault { attnum: i16 },

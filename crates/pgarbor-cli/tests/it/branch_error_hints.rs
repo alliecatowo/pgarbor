@@ -57,3 +57,33 @@ fn failed_branch_command_leaves_the_branches_unchanged() {
     let text = listed.to_string();
     assert!(text.contains("feature/auth") && !text.contains("feature/x"), "list={text}");
 }
+
+#[test]
+fn commands_that_open_the_file_themselves_suggest_names_too() {
+    let c = Cli::new();
+    c.init();
+    for args in [&["branch", "diff", "mian"][..], &["branch", "compare", "main", "mian"], &["branch", "apply", "mian"]] {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        full.extend_from_slice(&["--db", path(&c.db)]);
+        let out = c.run(&full);
+        code(&out, 5);
+        assert_eq!(error_json(&out)["hint"], "did you mean \"main\"?", "{args:?}");
+    }
+}
+
+#[test]
+fn unknown_snapshot_and_deleted_branch_say_what_to_run() {
+    let c = Cli::new();
+    c.init();
+    ok(c.run(&["branch", "snapshot", "create", "main", "before", "--db", path(&c.db)]));
+    let out = c.run(&["--json", "branch", "snapshot", "drop", "main", "befor", "--db", path(&c.db)]);
+    code(&out, 5);
+    assert_eq!(error_json(&out)["hint"], "did you mean \"before\"?");
+
+    ok(c.run(&["branch", "create", "old", "--from", "main", "--db", path(&c.db)]));
+    ok(c.run(&["branch", "delete", "old", "--yes", "--db", path(&c.db)]));
+    let out = c.run(&["--json", "branch", "set-default", "old", "--db", path(&c.db)]);
+    code(&out, 5);
+    assert_eq!(error_json(&out)["hint"], "it was deleted; restore it with: pgarbor branch restore old");
+}

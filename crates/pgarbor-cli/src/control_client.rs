@@ -138,7 +138,12 @@ fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> 
             .and_then(|code| u8::try_from(code).ok())
             .map(Exit)
             .unwrap_or(Exit::FAILURE);
-        return Err(CliError::new(exit, message));
+        let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let mut error = CliError::new(exit, message);
+        error.hint = field("hint");
+        error.detail = field("detail");
+        error.sqlstate = field("sqlstate");
+        return Err(error);
     }
     if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err(invalid_response());

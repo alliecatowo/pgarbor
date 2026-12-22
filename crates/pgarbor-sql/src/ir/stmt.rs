@@ -924,16 +924,12 @@ pub struct ExplainOptions {
     /// The first `$n` the explained statement mentions (number, position), unless GENERIC_PLAN was
     /// given: the session refuses it when no value was bound for it.
     pub unbound_param: Option<(u32, Option<u32>)>,
-    /// The planner settings that differ from their built-in values (name, SHOW form), filled in by the
-    /// executor when SETTINGS is on.
-    pub modified_settings: Vec<(String, String)>,
 }
 
 impl Default for ExplainOptions {
     fn default() -> ExplainOptions {
         ExplainOptions {
             unbound_param: None,
-            modified_settings: Vec::new(),
             analyze: false,
             verbose: false,
             costs: true,

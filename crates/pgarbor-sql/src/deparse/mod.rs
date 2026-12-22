@@ -67,11 +67,14 @@ pub struct DeparseOptions {
     /// EXPLAIN display mode: plan-time nodes allowed (`InputRef`), parameters as `$1`, no trailing
     /// `;`, `VERBOSE` column qualification decided by the namer.
     pub explain: bool,
+    /// Column at which a pretty-printed view wraps its target and FROM lists (`pg_get_viewdef(oid, int)`).
+    /// 0 puts every item on its own line.
+    pub wrap_column: usize,
 }
 
 impl Default for DeparseOptions {
     fn default() -> DeparseOptions {
-        DeparseOptions { pretty_paren: false, qualify_non_visible: true, explain: false }
+        DeparseOptions { pretty_paren: false, qualify_non_visible: true, explain: false, wrap_column: 0 }
     }
 }
 
