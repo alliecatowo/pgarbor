@@ -275,6 +275,10 @@ fn bind_cmp_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundArg> {
         let expr = expr_misc::bind_row_keep_unknown(b, elems, ec)?;
         return Ok(BoundArg::new(expr, pos));
     }
+    if let Some(expr) = expr_func::bind_row_cmp_operand(b, strip_nested(e), ec)? {
+        let pos = b.pos(strip_nested(e));
+        return Ok(BoundArg::new(expr, pos));
+    }
     bind_operand(b, e, ec)
 }
 
