@@ -63,7 +63,7 @@ use crate::index_key::{self, EntryKey};
 use crate::index_method::{self, compared};
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
-use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
+use crate::tabledesc::{table_desc, IdxKeyDesc, IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, LatestRead};
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
@@ -90,7 +90,7 @@ pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Resu
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
 /// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
-    let value = index_key::entry_value(rowid);
+    let value = &e.value;
     match &e.probe {
         Some(probe) if idx.deferrable => {
             let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::SkipLocked)? {
@@ -98,7 +98,7 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
                 LatestRead::NotAvailable => true,
             };
             let key = if owned { index_key::with_rowid(probe, rowid) } else { e.key.clone() };
-            ex.txn().put(&key, &value)?;
+            ex.txn().put(&key, value)?;
             Ok(owned)
         }
         Some(probe) => {
@@ -108,7 +108,7 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
                     let desc = key_desc(ex, idx, &e.values)?;
                     Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
                 }
-                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, &value).map(|()| false),
+                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, value).map(|()| false),
                 LatestRead::NotAvailable => Err(PgError::internal(format!(
                     "unique probe lock on index \"{}\" not available under a blocking wait",
                     idx.name
@@ -117,9 +117,9 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
         }
         None => {
             if fresh_row {
-                ex.txn().put_fresh(&e.key, &value)?;
+                ex.txn().put_fresh(&e.key, value)?;
             } else {
-                ex.txn().put(&e.key, &value)?;
+                ex.txn().put(&e.key, value)?;
             }
             Ok(false)
         }
@@ -175,7 +175,7 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
         return Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc));
     }
     ex.txn().delete(&own)?;
-    ex.txn().put(&e.key, &index_key::entry_value(rowid))
+    ex.txn().put(&e.key, &e.value)
 }
 
 /// Insert the entries of a NEW heap row `rowid` into every index of `td` (module docs). On a unique
@@ -239,7 +239,9 @@ fn index_touched(idx: &IndexDesc, cols: &[i16]) -> bool {
     if idx.predicate.is_some() {
         return true;
     }
-    idx.keys.iter().any(|k| match k.column {
+    // Entries of the other access methods do not hold the INCLUDE columns.
+    let stored: &[IdxKeyDesc] = if index_method::handles(idx) { &[] } else { &idx.include };
+    idx.keys.iter().chain(stored).any(|k| match k.column {
         Some(attnum) => cols.contains(&attnum),
         None => true,
     })
@@ -276,7 +278,12 @@ pub fn update_entries(
         let new_e = index_key::make_entry(ex, idx, rowid, new_row)?;
         if let (Some(o), Some(n)) = (&old_e, &new_e) {
             if o.key == n.key {
-                // Same key bytes (same key values, same rowid): nothing to do.
+                // Same key bytes (equal key values, same rowid): at most the stored columns changed.
+                if o.value != n.value {
+                    let value = n.value.clone();
+                    let key = stored_key(ex, idx, n.clone(), rowid)?;
+                    ex.txn().put(&key, &value)?;
+                }
                 continue;
             }
         }
@@ -456,11 +463,10 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
                 return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
             }
         }
-        let value = index_key::entry_value(rowid);
         if fresh {
-            ex.txn().put_fresh(&e.key, &value)?;
+            ex.txn().put_fresh(&e.key, &e.value)?;
         } else {
-            ex.txn().put(&e.key, &value)?;
+            ex.txn().put(&e.key, &e.value)?;
         }
         written += 1;
     }
