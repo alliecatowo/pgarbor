@@ -672,7 +672,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
                 format!("function \"{}\" already exists with same argument types", qn.name),
             ));
         }
-        check_replace(env, old, &function)?;
+        let new_kind = if attrs.window { FuncKind::Window } else { function.kind };
+        check_replace(env, old, &Function { kind: new_kind, ..function.clone() })?;
     }
     if attrs.window {
         // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a
