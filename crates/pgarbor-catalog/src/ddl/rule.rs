@@ -21,7 +21,7 @@ pub fn missing_rule(name: &str, table: &str) -> PgError {
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// Rules and SQL-standard routine bodies are stored as whole statements. After an object named
+    /// Rules, policy sublinks and SQL-standard routine bodies are stored as whole statements. After an object named
     /// `old_name` was renamed or moved, has `rewriter` bind each with `old` (the catalog before the
     /// change) and print it again with the current one, so the text keeps following the same objects.
     pub(crate) fn rewrite_statement_texts(
@@ -41,12 +41,17 @@ impl<'a> CatalogTxn<'a> {
                 updates.push(CatalogObject::Function(changed));
             }
         }
-        for rel in self.data.relations.values().filter(|r| !r.rules.is_empty()) {
+        for rel in self.data.relations.values().filter(|r| !r.rules.is_empty() || !r.policies.is_empty()) {
             let mut changed = rel.clone();
+            for policy in &mut changed.policies {
+                for expr in [&mut policy.using, &mut policy.with_check].into_iter().flatten() {
+                    *expr = rewriter.rewrite_policy_condition(rel.oid, expr, old_name, old, &new)?;
+                }
+            }
             for rule in &mut changed.rules {
                 *rule = rewriter.rewrite_rule(rel.oid, rule, old_name, old, &new)?;
             }
-            if changed.rules != rel.rules {
+            if changed.rules != rel.rules || changed.policies != rel.policies {
                 updates.push(CatalogObject::Relation(changed));
             }
         }

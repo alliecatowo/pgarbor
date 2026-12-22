@@ -31,8 +31,11 @@ fn rules_and_atomic_bodies_follow_renames() {
     execute(&mut s, "CREATE TABLE log (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)");
     execute(&mut s, "CREATE FUNCTION total() RETURNS bigint BEGIN ATOMIC SELECT sum(a) FROM log; END");
+    execute(&mut s, "CREATE TABLE allowed (a int)");
+    execute(&mut s, "CREATE POLICY p ON t USING (EXISTS (SELECT 1 FROM allowed WHERE a > 0))");
     execute(&mut s, "CREATE SCHEMA other");
     for sql in [
+        "ALTER TABLE allowed RENAME COLUMN a TO z",
         "ALTER TABLE log RENAME TO log2",
         "ALTER TABLE t RENAME COLUMN a TO b",
         "ALTER TABLE log2 RENAME COLUMN a TO c",
@@ -41,6 +44,10 @@ fn rules_and_atomic_bodies_follow_renames() {
     ] {
         execute(&mut s, sql);
     }
+    assert_eq!(
+        rows(&mut s, "SELECT qual LIKE '%allowed.z > 0%' FROM pg_policies WHERE policyname = 'p'"),
+        vec![vec![Datum::Bool(true)]]
+    );
     execute(&mut s, "INSERT INTO t (b) VALUES (4)");
     assert_eq!(rows(&mut s, "SELECT total()::int, (SELECT c FROM kept.log2)"), vec![vec![Datum::Int4(4), Datum::Int4(4)]]);
 }

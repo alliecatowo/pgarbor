@@ -708,6 +708,16 @@ pub trait ExprRewriter {
         new: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
 
+    /// The same for a policy condition of `table` that holds a sublink.
+    fn rewrite_policy_condition(
+        &self,
+        table: Oid,
+        expr: &StoredExpr,
+        old_name: &str,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
     /// The same for a rule of relation `table`.
     fn rewrite_rule(
         &self,
@@ -751,6 +761,17 @@ impl ExprRewriter for NoRewrite {
         _new: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr> {
         Ok(body.clone())
+    }
+
+    fn rewrite_policy_condition(
+        &self,
+        _table: Oid,
+        expr: &StoredExpr,
+        _old_name: &str,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(expr.clone())
     }
 
     fn rewrite_rule(
