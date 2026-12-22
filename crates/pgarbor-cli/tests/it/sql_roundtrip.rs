@@ -388,3 +388,33 @@ fn dump_completes_row_types_before_expressions_that_use_them() {
         assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
     }
 }
+
+#[test]
+fn dump_omits_sequences_outside_its_inventory_and_refuses_uses_of_them() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main", concat!(
+        "CREATE TABLE information_schema.hidden(id int GENERATED ALWAYS AS IDENTITY, n serial);",
+        "CREATE SEQUENCE information_schema.loose;",
+        "CREATE TABLE kept(id int GENERATED ALWAYS AS IDENTITY, v int);",
+        "INSERT INTO kept(v) VALUES (1);"
+    )));
+    let dump=c.dir.path().join("inventory.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    assert_eq!(json_ok(c.run(&["--json","exec",path(&dest),"-c","INSERT INTO kept(v) VALUES (2) RETURNING id"]))["statements"][0]["rows"],json!([[2]]));
+
+    for (name,sql,cleanup) in [
+        ("default","ALTER TABLE kept ALTER v SET DEFAULT nextval('information_schema.loose')","ALTER TABLE kept ALTER v DROP DEFAULT"),
+        ("check","ALTER TABLE kept ADD CONSTRAINT uses CHECK (v <> 'information_schema.loose'::regclass::oid::int)","ALTER TABLE kept DROP CONSTRAINT uses"),
+        ("index","CREATE INDEX uses ON kept ((v + 'information_schema.loose'::regclass::oid::int))","DROP INDEX uses"),
+    ] {
+        json_ok(c.sql("main",sql));
+        let refused=c.dir.path().join(format!("{name}.sql"));
+        let out=c.run(&["dump",path(&c.db),"--output",path(&refused)]);
+        assert!(!out.status.success(),"{name}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("information_schema.loose"),"{name}: {}",String::from_utf8_lossy(&out.stderr));
+        assert!(!refused.exists(),"{name}");
+        json_ok(c.sql("main",cleanup));
+    }
+}

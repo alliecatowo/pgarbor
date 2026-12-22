@@ -184,11 +184,13 @@ struct SequenceOwner {
     identity: bool,
 }
 
-fn read_sequences(s: &mut pgarbor::Session) -> CliResult<Vec<SequenceDef>> {
+/// The sequences among `relations`, the dump's relation inventory.
+fn read_sequences(s: &mut pgarbor::Session, relations: &[Vec<Option<String>>]) -> CliResult<Vec<SequenceDef>> {
     let owners=text_rows(s,"SELECT d.objid, d.refobjid, a.attname, d.deptype FROM pg_depend d JOIN pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid WHERE d.classid=1259 AND d.refclassid=1259 AND d.deptype IN ('a','i')")?;
     let mut sequences=Vec::new();
     for q in text_rows(s,"SELECT s.seqrelid, n.nspname, c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY s.seqrelid")? {
         let oid=required(&q,0)?.to_owned();
+        if !relations.iter().any(|r|r.first().and_then(|v|v.as_deref())==Some(oid.as_str())) {continue;}
         let mut options=format!("START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} CACHE {}",required(&q,4)?,required(&q,5)?,required(&q,6)?,required(&q,7)?,required(&q,8)?);
         if required(&q,9)?=="t" {options.push_str(" CYCLE");}
         let owner=match owners.iter().find(|o|o.first().and_then(|v|v.as_deref())==Some(oid.as_str())) {
@@ -389,6 +391,21 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             None=>blockers.push(format!("object oid {oid} (comment)")),
         }
     }
+    // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
+    if !args.data_only {
+        let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));
+        let outside=text_rows(s,"SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='S'")?;
+        for d in text_rows(s,"SELECT COALESCE(a.adrelid, k.conrelid, i.indrelid), d.refobjid FROM pg_depend d LEFT JOIN pg_attrdef a ON d.classid=2604 AND a.oid=d.objid LEFT JOIN pg_constraint k ON d.classid=2606 AND k.oid=d.objid LEFT JOIN pg_index i ON d.classid=1259 AND i.indexrelid=d.objid WHERE d.refclassid=1259")? {
+            let Some(user)=d.first().and_then(|v|v.as_deref()).and_then(listed) else {continue;};
+            let referenced=required(&d,1)?;
+            if listed(referenced).is_some() {continue;}
+            for q in &outside {
+                if required(q,0)?==referenced {
+                    blockers.push(format!("{} ({}): uses sequence {}, which the dump excludes",qualified_name(required(user,1)?,required(user,2)?)?,relkind_name(required(user,3)?),qualified_name(required(q,1)?,required(q,2)?)?));
+                }
+            }
+        }
+    }
     let volatile: std::collections::HashSet<String> = text_rows(s,"SELECT proname FROM pg_proc WHERE provolatile = 'v'")?
         .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
@@ -410,7 +427,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
-    let sequences=read_sequences(s)?;
+    let sequences=read_sequences(s,&relations)?;
     // Identity sequences are created by ADD ... AS IDENTITY; all others precede the tables whose
     // defaults call them.
     if !args.data_only {for q in &sequences {
