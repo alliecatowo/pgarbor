@@ -134,6 +134,6 @@ impl Executor<'_, '_, '_> {
 }
 
 /// The `xid` value of a 64-bit transaction id: its low half, as PG shows it.
-fn xid(id: u64) -> Datum {
+pub(crate) fn xid(id: u64) -> Datum {
     Datum::Oid(id as u32)
 }

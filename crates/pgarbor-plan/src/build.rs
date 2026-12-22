@@ -456,9 +456,6 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
     let system = extras.system_of(rt_index);
-    if !system.is_empty() && matches!(source, ScanSource::Table { is_virtual: true, .. }) {
-        return Err(PgError::unimplemented("PLN-01", "system columns of a system catalog or sequence"));
-    }
     Ok(LogicalScan {
         rt_index,
         source,

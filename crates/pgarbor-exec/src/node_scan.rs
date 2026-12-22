@@ -48,7 +48,9 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use std::rc::Rc;
 
+use pgarbor_catalog::builtin::relid;
 use pgarbor_catalog::model::common::acl_mode;
+use pgarbor_catalog::row_versions::{RowVersions, FROZEN};
 use pgarbor_catalog::vrel::{scan as vrel_scan, ScanContext, ScanRequest};
 use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -73,6 +75,7 @@ use crate::index_key::{self, entry_value, interval_for_bounds, rowid_of_entry_va
 use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
+use crate::rowver::{self, CMAX, CMIN, CTID, XMAX, XMIN};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use pgarbor_sql::ir::{BoolOp, ExprKind as IrKind};
 use crate::tabledesc::TableDesc;
@@ -853,8 +856,10 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
 
 struct VirtualScanSource {
     oid: Oid,
-    /// Output width (relation columns), checked against every produced row.
+    /// Relation columns, checked against every produced row.
     width: usize,
+    /// System columns after them.
+    system: Vec<i16>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
     loaded: bool,
@@ -865,7 +870,9 @@ struct VirtualScanSource {
 impl VirtualScanSource {
     fn load(&mut self, ex: &mut Executor) -> Result<()> {
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
-        for (attnum, expr) in &self.eq_filters {
+        // The position of a row is its place among all rows.
+        let numbered = self.system.contains(&CTID);
+        for (attnum, expr) in self.eq_filters.iter().filter(|_| !numbered) {
             let value = eval(ex, expr, &[])?;
             // A NULL hint can never match; the complete `filter` is re-applied anyway, so skip it.
             if matches!(value, Datum::Null) {
@@ -876,7 +883,8 @@ impl VirtualScanSource {
             })?;
             eq.push((idx, value));
         }
-        let rows = if ex.cx.se.env.snapshot().sequence(self.oid).is_some() {
+        let is_sequence = ex.cx.se.env.snapshot().sequence(self.oid).is_some();
+        let mut rows = if is_sequence {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
@@ -887,7 +895,41 @@ impl VirtualScanSource {
             let ctx = ScanContext { env: &ex.cx.se.env, session: &info, io_config: &ex.cx.se.io };
             vrel_scan(&ctx, self.oid, &ScanRequest { eq })?
         };
+        if !self.system.is_empty() {
+            self.add_system_columns(ex, &mut rows, is_sequence)?;
+        }
         self.buf = rows.into();
+        Ok(())
+    }
+}
+
+impl VirtualScanSource {
+    /// Appends the system columns. A visible catalog row was not ended by anyone, so `xmax` is 0, and
+    /// `cmin` and `cmax` show the command that wrote it.
+    fn add_system_columns(&self, ex: &Executor, rows: &mut [Row], is_sequence: bool) -> Result<()> {
+        let snapshot = ex.cx.se.env.snapshot();
+        let versions = RowVersions::new(snapshot, self.oid);
+        let by_writer = self.system.iter().any(|a| matches!(*a, XMIN | CMIN | CMAX));
+        if by_writer && matches!(self.oid, relid::PG_LARGEOBJECT | relid::PG_LARGEOBJECT_METADATA) {
+            return Err(PgError::unimplemented("PLN-01", "xmin, cmin and cmax of large objects"));
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            let version = match by_writer {
+                // The row of a sequence is written once and then changed in place, outside transactions.
+                true if is_sequence => FROZEN,
+                true => versions.of(row)?,
+                false => FROZEN,
+            };
+            for attr in &self.system {
+                row.push(match *attr {
+                    CTID => tid::from_rowid(i as u64 + 1)?,
+                    XMIN => rowver::xid(version.xmin),
+                    XMAX => rowver::xid(0),
+                    CMIN | CMAX => Datum::Oid(version.cid),
+                    _ => Datum::Oid(self.oid),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -904,11 +946,11 @@ impl RowSource for VirtualScanSource {
                 Some(r) => r,
                 None => return Ok(None),
             };
-            if row.len() != self.width {
+            if row.len() != self.width + self.system.len() {
                 return Err(PgError::internal(format!(
                     "virtual relation produced a row of {} values, expected {}",
                     row.len(),
-                    self.width
+                    self.width + self.system.len()
                 )));
             }
             if eval_opt_qual(ex, &self.filter, &row)? {
@@ -932,7 +974,8 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     perm::require_catalog_select(&b.cx.se, n.table.oid, &n.table.name, &n.table.select_cols, n.table.check_as)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
-        width: node.width(),
+        width: node.width().saturating_sub(n.system.len()),
+        system: n.system.clone(),
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
         loaded: false,

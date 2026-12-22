@@ -112,7 +112,8 @@ fn bad() -> PgError {
     PgError::corruption("invalid row version header")
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+/// Append `v` in groups of 7 bits, the lowest first.
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -120,7 +121,8 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn take_varint(rest: &mut &[u8]) -> Result<u64> {
+/// Read what [`put_varint`] wrote and move `rest` behind it.
+pub fn take_varint(rest: &mut &[u8]) -> Result<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let (byte, tail) = rest.split_first().ok_or_else(bad)?;

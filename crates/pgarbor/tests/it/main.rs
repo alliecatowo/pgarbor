@@ -15,6 +15,7 @@ mod agg_user_moving;
 mod view_privileges;
 mod atomic_body;
 mod branch_apply;
+mod catalog_row_versions;
 mod branch_fork_point;
 mod branch_live_contract;
 mod branch_reset_recovery;

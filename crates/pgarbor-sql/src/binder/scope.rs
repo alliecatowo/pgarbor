@@ -42,6 +42,7 @@
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
+use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
@@ -635,7 +636,8 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
         // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
         let is_relation = entry_at(scope, rt).is_some_and(|e| {
-            matches!(e.kind, RangeKind::Relation { pseudo, .. } if pseudo != Some(PseudoRelation::Excluded))
+            matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
+                if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
         });
         if is_relation {
             let ty = system_type(attnum);

@@ -1310,6 +1310,7 @@ fn choose(
         let width = cost::output_width(&out);
         let node = VirtualScan {
             table: table.clone(),
+            system: scan.system.clone(),
             eq_filters: virtual_eq_filters(st.ctx.env, quals, rt),
             filter: make_and(quals.clone()),
         };
