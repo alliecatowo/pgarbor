@@ -77,10 +77,6 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
     let mut process = |item: ScriptItem, session: &mut pgarbor::Session, ctx: &mut Ctx,
                        statements_run: &mut u64, copy_rows: &mut u64, errors: &mut Vec<ScriptErrorJson>,
                        failed: &mut bool| -> CliResult<bool> {
-        let copying = if let ItemKind::CopyFromStdin { data } = &item.kind {
-            session.set_copy_channel(Some(Box::new(pgarbor::MemChannel { input: Some(data.clone()), output: Vec::new() })));
-            true
-        } else { false };
         match item.kind {
             ItemKind::Meta => {
                 if !matches!(item.text.trim(), "\\." | "\\connect" | "\\c" | "\\restrict" | "\\unrestrict") {
@@ -89,15 +85,20 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 Ok(true)
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+                let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
+                session.set_copy_channel(None);
+                let copied = copy.take();
+                // With `--json` stdout holds the report, so COPY data goes to stderr.
+                let sink = if ctx.json { &mut ctx.err } else { &mut ctx.out };
+                sink.write_all(&copied).map_err(|e| CliError::io("could not write COPY data", &e))?;
                 // Explicit transaction boundaries invalidate a count of durable statements.
                 if (out.status.byte() == b'I') == args.single_transaction {
                     script_controls_transaction = true;
                 }
-                if copying { session.set_copy_channel(None); }
                 if let Some(e) = out.error {
                     errors.push(ScriptErrorJson { statement: item.index, line: item.line,
-                        sqlstate: e.sqlstate.code().to_string(), message: e.message.clone() });
+                        sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), context: e.context.clone() });
                     if !ctx.json { crate::render::print_error(ctx, &item.text, &e)?; }
                     *failed = true;
                     Ok(args.continue_on_error)
@@ -139,7 +140,7 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
             committed = out.error.is_none();
             if let Some(e) = out.error {
                 errors.push(ScriptErrorJson { statement: statements_run + 1, line: 1,
-                    sqlstate: e.sqlstate.code().to_string(), message: e.message.clone() });
+                    sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), context: e.context.clone() });
                 failed = true;
             }
         }
@@ -147,7 +148,7 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
             if let Some(e) = session.simple_query_raw("ROLLBACK").error {
                 rollback_failed = true;
                 errors.push(ScriptErrorJson { statement: statements_run + 1, line: 1,
-                    sqlstate: e.sqlstate.code().to_string(), message: e.message.clone() });
+                    sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), context: e.context.clone() });
             }
         }
     } else { committed = !failed; }

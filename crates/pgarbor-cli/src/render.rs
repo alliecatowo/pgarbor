@@ -90,6 +90,7 @@ pub fn print_error(ctx: &mut Ctx, sql: &str, err: &PgError) -> Result<(), CliErr
             let _ = writeln!(ctx.err, "{}{}^", " ".repeat(7 + line_no.to_string().len()), caret);
         }
     }
+    if let Some(context) = &err.context { let _ = writeln!(ctx.err, "CONTEXT:  {context}"); }
     let _ = ctx.err.flush();
     Ok(())
 }
@@ -111,7 +112,7 @@ pub fn statement_json(
     outcome: Result<&StatementOutput, &PgError>,
 ) -> Result<ExecStatementJson, CliError> {
     match outcome {
-        Err(e) => Ok(ExecStatementJson { index, sql: sql.to_string(), tag: None, columns: None, rows: None, notices: Vec::new(), error: Some(ErrorJson { sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), detail: e.detail.clone(), hint: e.hint.clone(), position: e.position }) }),
+        Err(e) => Ok(ExecStatementJson { index, sql: sql.to_string(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(e)) }),
         Ok(output) => {
             let (tag, columns, rows) = match &output.result {
                 StatementResult::Empty => (None, None, None),
@@ -123,7 +124,7 @@ pub fn statement_json(
                     (Some(tag.clone()), Some(cols), Some(json_rows))
                 }
             };
-            Ok(ExecStatementJson { index, sql: sql.to_string(), tag, columns, rows, notices: output.notices.iter().map(|n| n.message.clone()).collect(), error: None })
+            Ok(ExecStatementJson { index, sql: sql.to_string(), tag, columns, rows, notices: output.notices.iter().map(|n| n.message.clone()).collect(), copy_data: None, error: None })
         }
     }
 }
