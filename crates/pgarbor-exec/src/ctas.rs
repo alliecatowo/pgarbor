@@ -129,7 +129,12 @@ fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> 
     for notice in analysed.notices {
         cx.notice(notice);
     }
-    let pgarbor_sql::ir::BoundStatement::Query(query) = analysed.statement else {
+    // A statement prepared by SQL `PREPARE` keeps that whole command as its source.
+    let inner = match analysed.statement {
+        pgarbor_sql::ir::BoundStatement::Prepare(prepare) => *prepare.statement,
+        other => other,
+    };
+    let pgarbor_sql::ir::BoundStatement::Query(query) = inner else {
         return Err(not_select());
     };
     ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;

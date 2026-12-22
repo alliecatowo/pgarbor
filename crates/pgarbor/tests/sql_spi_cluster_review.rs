@@ -56,3 +56,27 @@ fn functions_reach_the_prepared_statements_of_the_session() {
     let e = s.simple_query("DO $$ BEGIN EXECUTE 'PREPARE q AS SELECT 3'; END $$").unwrap_err();
     assert_eq!(e.sqlstate.code(), "42P05");
 }
+
+#[test]
+fn altering_a_function_analyses_it_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT NULL::int = NULL); END'");
+    execute(&mut s, "SET transform_null_equals = on");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
+    execute(&mut s, "SET transform_null_equals = off");
+    execute(&mut s, "ALTER FUNCTION f() COST 10");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Null]]);
+}
+
+#[test]
+fn the_print_strict_params_setting_lists_the_parameters() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE u(id int)");
+    execute(&mut s, "SET plpgsql.print_strict_params = on");
+    let e = s
+        .simple_query("DO $$ DECLARE r record; n int := 5; BEGIN SELECT * INTO STRICT r FROM u WHERE id = n; END $$")
+        .unwrap_err();
+    assert_eq!(e.detail.as_deref(), Some("parameters: n = '5'"));
+}

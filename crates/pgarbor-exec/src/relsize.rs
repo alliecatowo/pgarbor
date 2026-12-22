@@ -11,6 +11,7 @@
 use pgarbor_catalog::errors::database_does_not_exist;
 use pgarbor_catalog::model::{GeneratedKind, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::physical::{needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE};
@@ -25,6 +26,7 @@ use crate::runtime::Executor;
 use crate::tabledesc::{self, TableDesc};
 
 const GLOBAL_TABLESPACE: Oid = 1664;
+const PG_READ_ALL_STATS: Oid = 3375;
 
 pub(crate) const NAMES: &[&str] =
     &["pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size", "pg_tablespace_size"];
@@ -237,9 +239,24 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
             let database = Datum::Oid(ex.cx.se.env.database());
             database_size(ex, &[database])
         }
-        GLOBAL_TABLESPACE => Err(PgError::unimplemented("CAT-49", "size of the pg_global tablespace")),
-        _ => Ok(Datum::Null),
+        GLOBAL_TABLESPACE => {
+            require_read_all_stats(ex, "tablespace pg_global")?;
+            Err(PgError::unimplemented("CAT-49", "size of the pg_global tablespace"))
+        }
+        // The two built-in tablespaces are the only ones there are.
+        _ => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace with OID {oid} does not exist"))),
     }
+}
+
+/// 42501 unless the current user may see the statistics of `object`.
+fn require_read_all_stats(ex: &Executor, object: &str) -> Result<()> {
+    let env = &ex.cx.se.env;
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let user = env.current_user();
+    if graph.is_superuser(user) || graph.has_privs_of_role(user, PG_READ_ALL_STATS)? {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for {object}")))
 }
 
 /// `pg_database_size(name | oid)`: every relation of the database, catalogs included.

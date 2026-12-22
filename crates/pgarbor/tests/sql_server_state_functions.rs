@@ -25,3 +25,14 @@ fn connection_addresses_come_from_the_session() {
         )
         .unwrap();
 }
+
+#[test]
+fn tablespace_size_refuses_what_it_cannot_show() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session("main", SessionOptions::default()).unwrap();
+    let error = session.simple_query("SELECT pg_tablespace_size(999999)").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "42704");
+    session.simple_query("CREATE ROLE nobody_special; SET ROLE nobody_special").unwrap();
+    let error = session.simple_query("SELECT pg_tablespace_size('pg_global')").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "42501");
+}

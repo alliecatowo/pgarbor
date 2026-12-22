@@ -25,5 +25,5 @@ good for one catalog snapshot, path and user only. This record decides over it: 
 a valid `PlAnalysis` loses its binding too, and both are made anew by the same bind.
 
 `EngineServices::forget_plpgsql_analyses(function)` drops the session's analyses of a routine that
-`CREATE OR REPLACE` rewrote, also when the new definition is identical. Other sessions keep theirs
+`CREATE OR REPLACE` or `ALTER FUNCTION` rewrote, also when the new definition is identical. Other sessions keep theirs
 until the body or a dependency changes.
