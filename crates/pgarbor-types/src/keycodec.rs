@@ -239,9 +239,10 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
     match base {
         oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
         | oids::CIRCLE | oids::RECORD => false,
-        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::XID8 | oids::PG_LSN | oids::CHAR | oids::FLOAT4
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::MONEY | oids::XID8 | oids::PG_LSN | oids::CHAR | oids::FLOAT4
         | oids::FLOAT8 | oids::NUMERIC | oids::TEXT | oids::VARCHAR | oids::NAME | oids::ACLITEM | oids::BPCHAR
-        | oids::BYTEA | oids::BIT | oids::VARBIT | oids::UUID | oids::DATE | oids::TIME | oids::TIMETZ
+        | oids::BYTEA | oids::BIT | oids::VARBIT | oids::UUID | oids::INET | oids::CIDR | oids::MACADDR | oids::MACADDR8
+        | oids::DATE | oids::TIME | oids::TIMETZ
         | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::INTERVAL | oids::JSONB | oids::OID | oids::REGPROC
         | oids::REGPROCEDURE | oids::REGOPER | oids::REGOPERATOR | oids::REGCLASS | oids::REGTYPE | oids::REGROLE
         | oids::REGNAMESPACE | oids::REGCOLLATION | oids::REGCONFIG | oids::REGDICTIONARY | oids::XID | oids::CID => true,
@@ -272,7 +273,7 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
             Datum::Int4(v) => put_i32(out, *v),
             _ => return Err(type_mismatch("int4", d)),
         },
-        oids::INT8 => match d {
+        oids::INT8 | oids::MONEY => match d {
             Datum::Int8(v) => put_i64(out, *v),
             _ => return Err(type_mismatch("int8", d)),
         },

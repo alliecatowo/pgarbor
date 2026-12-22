@@ -24,6 +24,7 @@ use crate::overlay::ReadView;
 use crate::txn::Txn;
 use crate::types::{LockOutcome, WaitPolicy};
 use pgarbor_common::{KvIter, KvRead, KvWrite, Result, SpaceId};
+use pgarbor_storage::TreeSnapshot;
 use std::ops::Bound;
 
 // CONTRACT
@@ -34,6 +35,14 @@ pub struct TxnKv<'t> {
     /// Use ForNoKeyUpdate instead of ForUpdate for implicit write locks (UPDATE not touching key
     /// columns, PG semantics so FK checks' KEY SHARE locks do not block it).
     pub(crate) no_key_update: bool,
+}
+
+/// What one statement could read at one instant: its snapshot's tree plus the transaction's own
+/// writes so far. It stays readable after later statements take newer snapshots.
+#[derive(Clone, Debug)]
+pub struct FrozenView {
+    tree: TreeSnapshot,
+    own: ReadView,
 }
 
 impl Txn {
@@ -82,6 +91,24 @@ impl<'t> TxnKv<'t> {
         ssi_read(&*self.txn, lower, upper)?;
         let base = snap.tree.scan(lower, upper)?;
         self.txn.overlay.view_scan(view, base, lower, upper, limit)
+    }
+
+    /// Keep what can be read now readable for the rest of the transaction.
+    pub fn freeze(&mut self) -> Result<FrozenView> {
+        let tree = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.tree.clone();
+        Ok(FrozenView { tree, own: self.txn.overlay.open_view() })
+    }
+
+    /// The pairs of `scan` as they were when `at` was taken.
+    pub fn scan_frozen(
+        &self,
+        at: &FrozenView,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        ssi_read(&*self.txn, lower, upper)?;
+        let base = at.tree.scan(lower, upper)?;
+        self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 
     /// Unlocked insert of a freshly allocated row key (module docs).

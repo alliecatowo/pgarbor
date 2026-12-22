@@ -106,8 +106,21 @@ pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
     Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag })))
 }
 
+/// Refuse to update a view automatically when it has rules for `kind` that are not an
+/// unconditional INSTEAD (those never get here).
+pub(super) fn check_auto_update(rel: &Relation, kind: DmlKind) -> Result<()> {
+    let rules = firing(rel, kind);
+    if rules.iter().any(|r| r.instead) {
+        return Err(super::view_dml::view_error(kind, false, &rel.name, "Views with conditional DO INSTEAD rules are not automatically updatable."));
+    }
+    if !rules.is_empty() {
+        return Err(unsupported("DO ALSO rules on an automatically updatable view"));
+    }
+    Ok(())
+}
+
 /// PG refuses a MERGE action whose kind a rule applies to.
-fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
+pub(super) fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(merge.target.oid) else { return Ok(()) };
     let ruled = merge.whens.iter().any(|w| {
         let kind = match w.action {
