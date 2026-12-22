@@ -1,9 +1,10 @@
 //! Copy-on-write delete with rebalancing (STORE-08). Lease STO-09 (sonnet).
 use crate::btree::node::{
     decode_node, node_capacity, underflow_threshold, write_node, InternalEntry, InternalNode, LeafEntry, LeafNode,
-    LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
+    InternalView, LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
 };
 use crate::btree::overflow::release_overflow;
+use crate::format::consts::PageKind;
 use crate::btree::read::RangeIter;
 use crate::error;
 use crate::pager::{PageSink, PageSource};
@@ -57,10 +58,10 @@ pub fn delete(sink: &mut dyn PageSink, root: PageId, key: &[u8]) -> Result<Delet
     }
     let out = match del_rec(sink, root, key, None, 0)? {
         None => return Ok(DeleteResult { root, existed: false }),
-        Some(o) => o,
+        Some(None) => return Ok(DeleteResult { root, existed: true }),
+        Some(Some(node)) => node,
     };
-    let dirty = out.dirty;
-    let new_root = match out.node {
+    let new_root = match out {
         Node::Leaf(l) if l.entries.is_empty() => {
             sink.release_page(root)?;
             PageId::NONE
@@ -70,13 +71,7 @@ pub fn delete(sink: &mut dyn PageSink, root: PageId, key: &[u8]) -> Result<Delet
             sink.release_page(root)?;
             n.first_child
         }
-        node => {
-            if dirty {
-                write_node(sink, root, &node)?
-            } else {
-                root
-            }
-        }
+        node => write_node(sink, root, &node)?,
     };
     Ok(DeleteResult { root: new_root, existed: true })
 }
@@ -136,13 +131,6 @@ pub fn delete_range(
 /// Maximum descent depth before declaring a cycle (same bound as `read::get`).
 const MAX_DEPTH: usize = 64;
 
-/// Result of a recursive delete step: the modified node (not yet written) and whether its page
-/// needs to be (re)written. `dirty == false` means the page itself is untouched.
-struct Outcome {
-    node: Node,
-    dirty: bool,
-}
-
 fn node_level(n: &Node) -> u16 {
     match n {
         Node::Leaf(_) => 0,
@@ -164,56 +152,46 @@ fn del_rec(
     key: &[u8],
     expect_level: Option<u16>,
     depth: usize,
-) -> Result<Option<Outcome>> {
+) -> Result<Option<Option<Node>>> {
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
-    let node = {
-        let pg = sink.read_page(page)?;
-        decode_node(&pg)?
+    let check_level = |got: u16| match expect_level {
+        Some(e) if got != e => Err(error::invalid_page(page, format!("b-tree node has level {got}, expected {e}"))),
+        _ => Ok(()),
     };
-    if let Some(e) = expect_level {
-        let got = node_level(&node);
-        if got != e {
-            return Err(error::invalid_page(page, format!("b-tree node has level {got}, expected {e}")));
+    let pg = sink.read_page(page)?;
+    if pg.kind != PageKind::Internal {
+        let mut node = decode_node(&pg)?;
+        check_level(node_level(&node))?;
+        let Node::Leaf(l) = &mut node else { return Err(error::invalid_page(page, "expected a b-tree leaf")) };
+        let Ok(i) = l.search(key) else { return Ok(None) };
+        let e = l.entries.remove(i);
+        if let LeafValue::Overflow { first, len } = e.value {
+            release_overflow(sink, first, len)?;
         }
+        return Ok(Some(Some(node)));
     }
-    match node {
-        Node::Leaf(mut l) => match l.search(key) {
-            Err(_) => Ok(None),
-            Ok(i) => {
-                let e = l.entries.remove(i);
-                if let LeafValue::Overflow { first, len } = e.value {
-                    release_overflow(sink, first, len)?;
-                }
-                Ok(Some(Outcome { node: Node::Leaf(l), dirty: true }))
-            }
-        },
-        Node::Internal(mut n) => {
-            let i = n.child_index(key);
-            let cp = n.child_at(i);
-            let child_level =
-                n.level.checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
-            let out = match del_rec(sink, cp, key, Some(child_level), depth + 1)? {
-                None => return Ok(None),
-                Some(o) => o,
-            };
-            if !out.dirty {
-                return Ok(Some(Outcome { node: Node::Internal(n), dirty: false }));
-            }
-            let ps = sink.page_size();
-            if is_underflow(&out.node, ps) {
-                rebalance(sink, &mut n, i, cp, out.node)?;
-            } else {
-                let nid = write_node(sink, cp, &out.node)?;
-                if nid == cp {
-                    return Ok(Some(Outcome { node: Node::Internal(n), dirty: false }));
-                }
-                n.set_child(i, nid);
-            }
-            Ok(Some(Outcome { node: Node::Internal(n), dirty: true }))
-        }
+    // Most deletes leave the internal nodes as they are, so they are searched in place and only
+    // decoded (every separator copied) when a child changes.
+    let view = InternalView::parse(pg.id, &pg.payload)?;
+    check_level(view.level())?;
+    let i = view.child_index(key);
+    let cp = view.child(i);
+    let child_level = view.level().checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
+    let Some(out) = del_rec(sink, cp, key, Some(child_level), depth + 1)? else { return Ok(None) };
+    let Some(child) = out else { return Ok(Some(None)) };
+    let underflow = is_underflow(&child, sink.page_size());
+    let written = if underflow { None } else { Some(write_node(sink, cp, &child)?) };
+    if written == Some(cp) {
+        return Ok(Some(None));
     }
+    let mut n = view.to_owned_node();
+    match written {
+        Some(nid) => n.set_child(i, nid),
+        None => rebalance(sink, &mut n, i, cp, child)?,
+    }
+    Ok(Some(Some(Node::Internal(n))))
 }
 
 /// Pick the split index. Entries have encoded sizes `sizes`; `skip` is 0 for leaves (the entry at

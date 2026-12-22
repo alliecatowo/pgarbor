@@ -124,7 +124,10 @@ pub fn eval_window_func(
         "dense_rank" => Ok(Datum::Int8(part.dense_rank(i))),
         "percent_rank" => Ok(Datum::Float8(percent_rank_of(part, i))),
         "cume_dist" => Ok(Datum::Float8(cume_dist_of(part, i))),
-        "ntile" => eval_ntile(ex, call, part, i),
+        "ntile" => ntile_column(ex, call, part)?
+            .into_iter()
+            .nth(i)
+            .ok_or_else(|| PgError::internal("ntile row is outside the partition")),
         "lag" => eval_lead_lag(ex, call, part, i, false),
         "lead" => eval_lead_lag(ex, call, part, i, true),
         "first_value" => eval_first_value(ex, call, part, frame),
@@ -205,19 +208,35 @@ fn ntile_bucket(i: usize, total: usize, buckets: i64) -> i64 {
     }
 }
 
-fn eval_ntile(ex: &mut Executor, call: &WindowCall, part: &WinPartition, i: usize) -> Result<Datum> {
+/// The `ntile` column of a whole partition. As in PostgreSQL the bucket count is read once, at the
+/// first row where it is not NULL: earlier rows give NULL, and the buckets are filled from that row
+/// on, sized by the number of rows in the whole partition.
+pub(crate) fn ntile_column(ex: &mut Executor, call: &WindowCall, part: &WinPartition) -> Result<Vec<Datum>> {
     let e = arg_expr(call, 0)?;
-    let buckets = match int_value(&eval(ex, e, row_at(part, i)?)?)? {
-        None => return Ok(Datum::Null),
-        Some(v) => v,
-    };
-    if buckets <= 0 {
-        return Err(PgError::new(SqlState(*b"22014"), "argument of ntile must be greater than zero"));
+    let mut out = Vec::with_capacity(part.len());
+    let mut state: Option<(usize, i64)> = None;
+    let mut counter = 0u32;
+    for i in 0..part.len() {
+        ex.tick(&mut counter)?;
+        if state.is_none() {
+            if let Some(buckets) = int_value(&eval(ex, e, row_at(part, i)?)?)? {
+                if buckets <= 0 {
+                    return Err(PgError::new(SqlState(*b"22014"), "argument of ntile must be greater than zero"));
+                }
+                state = Some((i, buckets));
+            }
+        }
+        out.push(match state {
+            None => Datum::Null,
+            Some((first, buckets)) => {
+                // ntile returns int4 (pg_proc prorettype 23)
+                let b = i32::try_from(ntile_bucket(i - first, part.len(), buckets))
+                    .map_err(|_| PgError::internal("ntile bucket out of int4 range"))?;
+                Datum::Int4(b)
+            }
+        });
     }
-    let b = ntile_bucket(i, part.len(), buckets);
-    // ntile returns int4 (pg_proc prorettype 23)
-    let b = i32::try_from(b).map_err(|_| PgError::internal("ntile bucket out of int4 range"))?;
-    Ok(Datum::Int4(b))
+    Ok(out)
 }
 
 /// Partition index `i + signed` when it lies inside `[0, len)`.

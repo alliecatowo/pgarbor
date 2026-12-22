@@ -104,7 +104,6 @@ EMPTY = {
 
 # --- relations whose data exists in PG but PGArbor cannot serve yet: scan raises 0A000 (CAT-37)
 UNSUPPORTED = {
-    ("pg_catalog", "pg_init_privs"): "initial privileges of builtin objects are not materialized",
     ("pg_catalog", "pg_ts_config"): "text search is unsupported",
     ("pg_catalog", "pg_ts_config_map"): "text search is unsupported",
     ("pg_catalog", "pg_ts_dict"): "text search is unsupported",

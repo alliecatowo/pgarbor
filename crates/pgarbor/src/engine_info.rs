@@ -96,6 +96,11 @@ pub(crate) fn unix_ms_to_timestamptz(ms: u64) -> i64 {
     ms.saturating_mul(1000).saturating_sub(PG_EPOCH_UNIX_US)
 }
 
+/// Unix microseconds as a timestamptz.
+pub(crate) fn unix_us_to_timestamptz(us: u64) -> i64 {
+    i64::try_from(us).unwrap_or(i64::MAX).saturating_sub(PG_EPOCH_UNIX_US)
+}
+
 /// One `pg_stat_activity` row from the core diagnostics row (field-for-field, times converted).
 fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
     ActivityRow {
@@ -112,8 +117,8 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         server_addr: r.server_addr,
         server_port: r.server_port,
         backend_start: Some(unix_ms_to_timestamptz(r.backend_start_ms)),
-        xact_start: r.xact_start_ms.map(unix_ms_to_timestamptz),
-        query_start: r.query_start_ms.map(unix_ms_to_timestamptz),
+        xact_start: r.xact_start_us.map(unix_us_to_timestamptz),
+        query_start: r.query_start_us.map(unix_us_to_timestamptz),
         state_change: r.state_change_ms.map(unix_ms_to_timestamptz),
         wait_event_type: r.wait_event_type,
         wait_event: r.wait_event,

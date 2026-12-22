@@ -187,7 +187,7 @@ pub fn bind_array_subquery(b: &mut Binder, q: &Query, pos: Option<u32>, ec: Expr
     let elem = sub.output[0].ty;
     let env: &dyn TypeEnv = b.env;
     // PG get_promoted_array_type: an array-valued column makes the (multidimensional) array type itself.
-    let promoted = if is_array_type(env, elem.oid) { Some(elem.oid) } else { array_type_of(env, elem.oid) };
+    let promoted = array_type_of(env, elem.oid).or_else(|| is_array_type(env, elem.oid).then_some(elem.oid));
     let array_oid = match promoted {
         Some(oid) => oid,
         None => {

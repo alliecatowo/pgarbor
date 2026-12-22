@@ -145,8 +145,9 @@ pub struct WaitEvent {
 pub struct Activity {
     pub state: BackendState,
     pub query: String,
-    pub query_start_ms: Option<u64>,
-    pub xact_start_ms: Option<u64>,
+    /// Unix microseconds: `statement_timestamp()` and `now()` are read back from these.
+    pub query_start_us: Option<u64>,
+    pub xact_start_us: Option<u64>,
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
     pub backend_xid: Option<TxnId>,
@@ -335,8 +336,8 @@ impl SessionRegistry {
             activity: Mutex::new(Activity {
                 state: BackendState::Idle,
                 query: String::new(),
-                query_start_ms: None,
-                xact_start_ms: None,
+                query_start_us: None,
+                xact_start_us: None,
                 state_change_ms: now_ms,
                 backend_xid: None,
                 txn: None,

@@ -195,7 +195,12 @@ impl PreparedStore {
 
 /// 26000 `prepared statement "x" does not exist`.
 pub(crate) fn missing_statement(name: &str) -> PgError {
-    PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, format!("prepared statement \"{name}\" does not exist"))
+    let message = if name.is_empty() {
+        "unnamed prepared statement does not exist".to_string()
+    } else {
+        format!("prepared statement \"{name}\" does not exist")
+    };
+    PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, message)
 }
 
 /// 42P05 `prepared statement "x" already exists`.

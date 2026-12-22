@@ -32,6 +32,7 @@ pub mod ctx_build;
 pub mod database;
 pub mod engine_info;
 pub mod extended;
+mod fastpath;
 pub mod ffi;
 pub mod guc;
 pub use pgarbor_sql::lex;

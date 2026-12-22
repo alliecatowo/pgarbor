@@ -46,6 +46,7 @@
 //! grouped (single group) and ungrouped columns in HAVING/targets are errors. For grouping sets, an
 //! expression grouped in only some sets is still "grouped" for this check.
 //! Windows on grouped queries: window PARTITION/ORDER BY expressions follow the same rule.
+use crate::parser::GROUP_DISTINCT_MARKER;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{ops, TypeEnv, TypeId};
@@ -85,6 +86,10 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
             exprs
         }
     };
+    let (distinct, items) = match items.split_first() {
+        Some((Expr::Identifier(first), rest)) if first.value == GROUP_DISTINCT_MARKER => (true, rest),
+        _ => (false, items.as_slice()),
+    };
 
     let mut exprs: Vec<usize> = Vec::new();
     let mut has_sets = false;
@@ -103,7 +108,17 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
 
     // Plain `GROUP BY a, b` is one grouping set holding every item; any grouping-set construct (or
     // an empty `()` item) makes the clause a list of explicit sets.
-    let sets = if has_sets { Some(product(alternatives)?) } else { None };
+    let mut sets = if has_sets { Some(product(alternatives)?) } else { None };
+    // `GROUP BY DISTINCT` keeps one of each grouping set, whatever the order of its members.
+    if let Some(sets) = sets.as_mut().filter(|_| distinct) {
+        let mut seen = std::collections::HashSet::new();
+        sets.retain(|set| {
+            let mut members = set.clone();
+            members.sort_unstable();
+            members.dedup();
+            seen.insert(members)
+        });
+    }
     if !has_sets {
         written.clear();
     }
