@@ -650,7 +650,13 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
     if let Some(w) = &t.when {
         buf.push_str(&format!("WHEN ({}) ", w.sql));
     }
-    buf.push_str(&format!("EXECUTE FUNCTION {}(", function_name(env, t.function)?));
+    buf.push_str(&trigger_action_statement(env, t)?);
+    Ok(Some(buf))
+}
+
+/// The execution clause of a trigger definition, also exposed by information_schema.triggers.
+pub(crate) fn trigger_action_statement(env: &CatalogEnv, t: &crate::model::object::Trigger) -> Result<String> {
+    let mut buf = format!("EXECUTE FUNCTION {}(", function_name(env, t.function)?);
     for (i, a) in t.args.iter().enumerate() {
         if i > 0 {
             buf.push_str(", ");
@@ -658,7 +664,7 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
         simple_quote_literal(&mut buf, a);
     }
     buf.push(')');
-    Ok(Some(buf))
+    Ok(buf)
 }
 
 /// `pg_get_viewdef(oid)`.

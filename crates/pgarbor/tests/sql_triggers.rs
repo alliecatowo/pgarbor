@@ -86,3 +86,25 @@ fn truncate_fires_statement_triggers() {
     execute(&mut s, "TRUNCATE t");
     assert_eq!(log(&mut s), ["t BEFORE STATEMENT TRUNCATE", "t AFTER STATEMENT TRUNCATE"]);
 }
+
+#[test]
+fn statement_trigger_replacement_keeps_partition_row_clones_like_postgres() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE p(v int) PARTITION BY RANGE(v);
+        CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10);
+        CREATE TRIGGER z BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION note();
+        CREATE OR REPLACE TRIGGER z BEFORE INSERT ON p FOR EACH STATEMENT EXECUTE FUNCTION note();
+        INSERT INTO p VALUES (1)");
+    assert_eq!(log(&mut s), ["p BEFORE STATEMENT INSERT", "c BEFORE ROW INSERT"]);
+}
+
+#[test]
+fn information_schema_trigger_statement_preserves_arguments() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(v int);
+        CREATE TRIGGER z BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION note('EXECUTE FUNCTION')");
+    assert_eq!(
+        rows(&mut s, "SELECT action_statement FROM information_schema.triggers WHERE trigger_name='z'"),
+        vec![vec![Datum::Text("EXECUTE FUNCTION note('EXECUTE FUNCTION')".into())]]
+    );
+}

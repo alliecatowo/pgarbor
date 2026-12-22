@@ -451,6 +451,12 @@ impl<'a> CatalogTxn<'a> {
                         format!("constraint \"{}\" conflicts with non-inherited constraint on relation \"{}\"", con.name, rel.name),
                     ));
                 }
+                if con.validated && !old.validated {
+                    return Err(PgError::new(
+                        SqlState::INVALID_OBJECT_DEFINITION,
+                        format!("constraint \"{}\" conflicts with NOT VALID constraint on relation \"{}\"", con.name, rel.name),
+                    ));
+                }
                 self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", con.name)));
                 self.update_constraint(old.oid, |c| {
                     c.inh_count += 1;
