@@ -128,6 +128,12 @@ impl Geo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distance_is_the_correctly_rounded_hypotenuse() {
+        // PostgreSQL 18.6: '(1,2)'::point <-> '(-1.5,3)'::point = 2.692582403567252
+        assert_eq!(super::math::hypot(2.5, -1.0).unwrap(), 2.692582403567252);
+    }
+
     use super::*;
     use crate::context::{IoConfig, IoCtx};
     use crate::datum::TypeId;
