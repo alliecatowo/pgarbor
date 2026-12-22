@@ -102,6 +102,12 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
     Ok(Some(plan))
 }
 
+/// The error for a transaction statement run from PL/pgSQL SQL text (0A000). Callers that reject
+/// it before execution (`plpgsql::hook`) use the same error, so the message stays in one place.
+pub fn unsupported_transaction_command() -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")
+}
+
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
 pub fn execute_bound(
     cx: &mut ExecContext,
@@ -281,7 +287,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 returns_rows: true,
             }))
         }
-        S::Transaction(_) => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")),
+        S::Transaction(_) => Err(unsupported_transaction_command()),
         // PreventInTransactionBlock(isTopLevel = false): 25001 `X cannot be executed from a function`.
         S::Vacuum(v) if v.vacuum => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "VACUUM cannot be executed from a function"))
@@ -330,4 +336,16 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     cx.se.env = env;
     cx.stmt.tables.borrow_mut().clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsupported_transaction_command;
+
+    #[test]
+    fn transaction_command_in_plpgsql_is_0a000_with_fixed_message() {
+        let e = unsupported_transaction_command();
+        assert_eq!(e.sqlstate.code(), "0A000");
+        assert_eq!(e.message, "unsupported transaction command in PL/pgSQL");
+    }
 }
