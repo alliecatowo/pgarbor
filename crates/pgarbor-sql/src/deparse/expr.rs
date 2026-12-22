@@ -23,7 +23,8 @@
 //!   `'{1,2}'::integer[]`; enums `'happy'::mood`; embedded quotes doubled; backslash literal strings
 //!   use `E'...'` when the text contains a backslash. Typmod display via `names::format_type`
 //!   (`'abc'::character varying`, `'1.5'::numeric(10,2)`).
-//! * **Casts** (`ExprKind::Cast`): `CoercionForm::Implicit` prints ONLY the operand (so a `numeric`
+//! * **Casts** (`ExprKind::Cast`): as an operator operand or argument every conversion is written;
+//!   otherwise `CoercionForm::Implicit` prints ONLY the operand (so a `numeric`
 //!   constant default of a `float8` column prints `2.5`, and `-1.5` prints `'-1.5'::numeric`);
 //!   `Explicit` prints `(expr)::type` (`(5)::text`), `'2020-01-01'::date` for constants; `ExplicitCall`
 //!   prints `type(expr)` only for datetime/interval-style calls PG preserves, else same as Explicit.
@@ -157,9 +158,24 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
         if variadic && i == last {
             out.push_str("VARIADIC ");
         }
-        expr(ctx, a, out)?;
+        argument(ctx, a, out)?;
     }
     Ok(())
+}
+
+/// An operand of an operator or an argument of a function or list construct. PG deparses these with
+/// `showimplicit`, so an implicit conversion to another type is written out (`(0)::numeric`,
+/// `(name)::text`); elsewhere only the converted expression shows.
+fn argument(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    let converted = match &e.kind {
+        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
+        ExprKind::CoerceToDomain(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
+        _ => None,
+    };
+    match converted {
+        Some(arg) if arg.ty.oid != e.ty.oid => coercion(ctx, arg, e.ty, out),
+        _ => expr(ctx, e, out),
+    }
 }
 
 fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<()> {
@@ -559,16 +575,16 @@ fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
     out.push('(');
     match op.args.as_slice() {
         [l, r] => {
-            expr(ctx, l, out)?;
+            argument(ctx, l, out)?;
             out.push(' ');
             out.push_str(name);
             out.push(' ');
-            expr(ctx, r, out)?;
+            argument(ctx, r, out)?;
         }
         [a] => {
             out.push_str(name);
             out.push(' ');
-            expr(ctx, a, out)?;
+            argument(ctx, a, out)?;
         }
         _ => return Err(PgError::internal("operator expression needs one or two operands")),
     }
@@ -732,7 +748,8 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
 mod tests {
     use super::*;
     use crate::deparse::{DeparseOptions, TableColumns};
-    use crate::ir::{ArrayExpr, CaseArm, ScalarArrayOp};
+    use crate::ir::{ArrayExpr, CaseArm, CastExpr, ScalarArrayOp};
+    use pgarbor_types::cast::{CastContext, CastPlan};
     use pgarbor_catalog::testing;
     use pgarbor_types::catalog_data::Volatility;
 
@@ -762,6 +779,29 @@ mod tests {
             assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "E'a\\\\b'::text");
             assert_eq!(deparse_const(ctx, &Datum::Null, TypeId::TEXT)?, "NULL::text");
             assert_eq!(deparse_const(ctx, &Datum::Bool(true), TypeId::BOOL)?, "true");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn implicit_casts_show_only_on_operands() -> Result<()> {
+        with_ctx(&["a"], |ctx| {
+            let cast = |arg: BoundExpr| {
+                BoundExpr::new(
+                    ExprKind::Cast(Box::new(CastExpr {
+                        arg,
+                        plan: CastPlan { from: TypeId::INT4, to: TypeId::INT8, context: CastContext::Implicit, steps: Vec::new() },
+                        form: CoercionForm::Implicit,
+                    })),
+                    TypeId::INT8,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &cast(int(1)))?, "1");
+            let e = BoundExpr::new(
+                ExprKind::Op(Box::new(OpExpr { op: op(551, "+"), args: vec![cast(int(1)), int(1)] })),
+                TypeId::INT8,
+            );
+            assert_eq!(deparse_expr(ctx, &e)?, "((1)::bigint + 1)");
             Ok(())
         })
     }

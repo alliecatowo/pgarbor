@@ -355,7 +355,7 @@ fn is_numeric_oid_text(s: &str) -> bool {
 /// Identifier components of a possibly qualified, possibly quoted name (the lexing of
 /// `stringToQualifiedNameList`, simplified): unquoted parts fold to ASCII lower case, quoted parts keep
 /// their case and `""` unescapes to `"`.
-fn name_components(s: &str) -> Vec<String> {
+pub fn name_components(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;

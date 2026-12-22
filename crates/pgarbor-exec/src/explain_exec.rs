@@ -24,11 +24,11 @@
 use pgarbor_common::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, NodeActual};
+use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, NodeActual, Serialization};
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_plan::{PlanContext, PlanOptions};
-use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions, ExplainSerialize};
+use pgarbor_types::{io, Datum, TypeId};
 
 use crate::build::open_plan;
 use crate::context::ExecContext;
@@ -106,20 +106,26 @@ fn analyze_lines(
     planning_ms: f64,
 ) -> Result<Vec<String>> {
     cx.se.options.collect_stats = true;
-    let run = run_instrumented(cx, stmt, plan);
+    let run = run_instrumented(cx, stmt, plan, opts.serialize);
     cx.se.options.collect_stats = false;
-    let (nodes, execution_ms) = match run? {
+    let (nodes, execution_ms, serialization) = match run? {
         Some(done) => done,
         None => return Ok(Vec::new()),
     };
-    let actual = ActualStats { nodes, planning_ms, execution_ms };
+    let actual = ActualStats { nodes, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
     render_analyze(plan, opts, &actual)
 }
 
 /// Run `plan` to completion, discarding its rows, and return the per-node actuals with the wall time of
 /// the run. The caller's transaction owns the effects (DML really writes; CREATE TABLE AS fills the new
 /// table). `None` when CREATE TABLE AS skipped an existing table.
-fn run_instrumented(cx: &mut ExecContext, stmt: &BoundStatement, plan: &Plan) -> Result<Option<(Vec<NodeActual>, f64)>> {
+fn run_instrumented(
+    cx: &mut ExecContext,
+    stmt: &BoundStatement,
+    plan: &Plan,
+    serialize: Option<ExplainSerialize>,
+) -> Result<Option<(Vec<NodeActual>, f64, Serialization)>> {
+    let mut serialization = Serialization::default();
     let t_exec = Instant::now();
     let nodes = match stmt {
         BoundStatement::CreateTableAs(ctas) => match ctas::analyze_create_table_as(cx, ctas, plan)? {
@@ -129,7 +135,10 @@ fn run_instrumented(cx: &mut ExecContext, stmt: &BoundStatement, plan: &Plan) ->
         _ => {
             let mut stream = open_plan(plan, cx)?;
             while !stream.is_done() {
-                stream.fetch(cx, Some(ANALYZE_FETCH_BATCH))?;
+                let rows = stream.fetch(cx, Some(ANALYZE_FETCH_BATCH))?;
+                if let Some(format) = serialize {
+                    serialize_rows(cx, plan, format, &rows, &mut serialization)?;
+                }
             }
             stream.actuals().ok_or_else(|| {
                 PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")
@@ -137,7 +146,36 @@ fn run_instrumented(cx: &mut ExecContext, stmt: &BoundStatement, plan: &Plan) ->
         }
     };
     let execution_ms = elapsed_ms(t_exec);
-    Ok(Some((nodes, execution_ms)))
+    Ok(Some((nodes, execution_ms, serialization)))
+}
+
+/// Encode `rows` as the wire protocol would and add up the DataRow bodies: a field count, then a
+/// length word per column followed by its bytes (none for NULL).
+fn serialize_rows(
+    cx: &ExecContext,
+    plan: &Plan,
+    format: ExplainSerialize,
+    rows: &[Vec<Datum>],
+    total: &mut Serialization,
+) -> Result<()> {
+    if plan.output.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let ctx = cx.se.io_ctx();
+    for row in rows {
+        total.bytes += 2;
+        for (column, value) in plan.output.iter().zip(row) {
+            let len = match format {
+                _ if value.is_null() => 0,
+                ExplainSerialize::Text => io::output(&ctx, column.type_id, value)?.len(),
+                ExplainSerialize::Binary => io::send(&ctx, column.type_id, value)?.len(),
+            };
+            total.bytes += 4 + len as u64;
+        }
+    }
+    total.time_ms += elapsed_ms(started);
+    Ok(())
 }
 
 /// The single `QUERY PLAN` column: `json` for FORMAT JSON, `text` for every other format (PG:

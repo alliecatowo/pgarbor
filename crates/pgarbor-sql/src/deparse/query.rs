@@ -885,22 +885,9 @@ impl<'e> Printer<'e> {
     /// The view `query` is the expansion of: a view owns every output column of its expansion
     /// (`from::expand_view`), while no range entry of its own definition can show the same view.
     fn expanded_view(&self, query: &BoundQuery) -> Option<&'e pgarbor_catalog::model::Relation> {
-        let owner = |columns: &[crate::ir::OutputColumn]| {
-            let first = columns.first()?.origin.as_ref()?.table;
-            columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
-        };
-        let view = owner(&query.output)?;
+        let view = expansion_owner(query)?;
         let env: &'e pgarbor_catalog::CatalogEnv = self.env;
         let relation = env.snapshot().relation(view).filter(|r| r.view.is_some() && r.kind == pgarbor_catalog::model::RelKind::View)?;
-        if let crate::ir::QueryBody::Select(sel) = &query.body {
-            let inner = sel.range_table.iter().any(|e| match &e.kind {
-                RangeKind::Subquery { query } => owner(&query.output) == Some(view),
-                _ => false,
-            });
-            if inner {
-                return None;
-            }
-        }
         Some(relation)
     }
 
@@ -1538,6 +1525,9 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 
 /// Accumulates dependency addresses in first-occurrence order without duplicates.
 struct DepCollector {
+    /// Views expanded while the query was bound. A reference to one depends on the view, not on
+    /// what its definition reads.
+    views: Vec<Oid>,
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
@@ -1563,13 +1553,38 @@ impl DepCollector {
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
 pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
-    Ok(collect_references(q)?.out)
+    Ok(collect_references(q, &[])?.out)
+}
+
+/// [`query_dependencies`] of a view definition; `views` are the views expanded while binding it.
+pub fn view_dependencies(q: &BoundQuery, views: &[Oid]) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(q, views)?.out)
+}
+
+/// The view (or relation) owning every output column of `query`, unless one of its own range entries
+/// shows the same one: the mark `from::expand_view` leaves on an expansion.
+fn expansion_owner(query: &BoundQuery) -> Option<Oid> {
+    let owner = |columns: &[crate::ir::OutputColumn]| {
+        let first = columns.first()?.origin.as_ref()?.table;
+        columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
+    };
+    let view = owner(&query.output)?;
+    if let crate::ir::QueryBody::Select(sel) = &query.body {
+        let inner = sel.range_table.iter().any(|e| match &e.kind {
+            RangeKind::Subquery { query } => owner(&query.output) == Some(view),
+            _ => false,
+        });
+        if inner {
+            return None;
+        }
+    }
+    Some(view)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).
 pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
     let mut out = Vec::new();
-    for plan in &collect_references(q)?.casts {
+    for plan in &collect_references(q, &[])?.casts {
         record_casts(env, plan, &mut out);
     }
     Ok(out)
@@ -1598,13 +1613,15 @@ pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result
         casts: Vec::new(),
         fields: Vec::new(),
         outer_table: table,
+        views: Vec::new(),
     };
     collect_query(q, &mut vec![&[]], &mut d)?;
     Ok(d.out)
 }
 
-fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
+fn collect_references(q: &BoundQuery, views: &[Oid]) -> Result<DepCollector> {
     let mut d = DepCollector {
+        views: views.to_vec(),
         outer_table: None,
         out: Vec::new(),
         seen: HashSet::new(),
@@ -1680,7 +1697,13 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             Ok(())
         }
-        RangeKind::Subquery { query } => collect_query(query, stack, d),
+        RangeKind::Subquery { query } => match expansion_owner(query).filter(|v| d.views.contains(v)) {
+            Some(view) => {
+                d.add(ObjAddr::new(ObjClass::Relation, view));
+                Ok(())
+            }
+            None => collect_query(query, stack, d),
+        },
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),

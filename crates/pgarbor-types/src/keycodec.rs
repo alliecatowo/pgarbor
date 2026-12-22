@@ -233,7 +233,7 @@ fn put_f32(out: &mut Vec<u8>, v: f32) {
 }
 
 /// Escaped, terminated byte string (text, bytea).
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.reserve(bytes.len() + 2);
     for &b in bytes {
         if b == 0 {
@@ -434,6 +434,14 @@ fn encode_body(
                 out.extend_from_slice(&((iv.cmp_span() as u128) ^ SIGN128).to_be_bytes());
             }
             _ => return Err(type_mismatch("interval", d)),
+        },
+        oids::TSVECTOR => match d {
+            Datum::TsVector(v) => v.key_body(out),
+            _ => return Err(type_mismatch("tsvector", d)),
+        },
+        oids::TSQUERY => match d {
+            Datum::TsQuery(q) => q.key_body(out),
+            _ => return Err(type_mismatch("tsquery", d)),
         },
         oids::JSONB => match d {
             Datum::Jsonb(j) => put_jsonb(out, j, true),

@@ -290,6 +290,10 @@ pub struct StoredExpr {
     ///   says `x::t`, so the choice is recorded here and used again on every re-bind.
     #[serde(default)]
     pub casts: Vec<StoredCast>,
+    /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
+    /// such a column default (`AddRelationNewConstraints`).
+    #[serde(skip)]
+    pub null_const: bool,
 }
 
 /// One conversion used by a stored expression (see `StoredExpr::casts`).
@@ -308,7 +312,7 @@ pub struct StoredCast {
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new() }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), null_const: false }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {

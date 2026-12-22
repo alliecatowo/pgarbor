@@ -862,7 +862,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 

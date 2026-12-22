@@ -753,6 +753,13 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         };
         let (expr, origin) = match &entry.kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
+            // A function in FROM that returns a base type: its whole row is that one value (PG
+            // `makeWholeRowVar` with `allowScalar`).
+            RangeKind::Function { funcs, with_ordinality: false }
+                if funcs.len() == 1 && item.columns.len() == 1 && item.columns[0].expr.ty == funcs[0].expr.ty =>
+            {
+                (BoundExpr::column(0, rt, 1, funcs[0].expr.ty), None)
+            }
             // The key encoder checks this shape's width against the value it is given.
             _ if ty == TypeId::RECORD => {
                 let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
