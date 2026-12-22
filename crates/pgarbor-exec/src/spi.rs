@@ -151,6 +151,33 @@ pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Da
 
 /// Run the single query a function takes as text, returning column types and rows.
 pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec<Datum>>)> {
+    let mut cursor = open_query(cx, text)?;
+    let rows = cursor.fetch(cx, None)?;
+    Ok((cursor.types(), rows))
+}
+
+/// The single query a function takes as text, run only as far as its rows are fetched.
+pub struct QueryCursor(crate::runtime::PlanStream);
+
+impl QueryCursor {
+    /// Result column types.
+    pub fn types(&self) -> Vec<Oid> {
+        self.0.desc.iter().map(|c| c.type_id.oid).collect()
+    }
+
+    /// The next `max_rows` rows (`None` = all); empty once the query is finished.
+    pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
+        // The query takes no parameters, whatever the calling statement has.
+        let saved_params = std::mem::take(&mut cx.se.params);
+        let saved_types = std::mem::take(&mut cx.se.param_types);
+        let rows = self.0.fetch(cx, max_rows);
+        cx.se.params = saved_params;
+        cx.se.param_types = saved_types;
+        rows
+    }
+}
+
+pub fn open_query(cx: &mut ExecContext, text: &str) -> Result<QueryCursor> {
     let stmts = parse(text)?;
     let [raw] = stmts.as_slice() else {
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
@@ -168,9 +195,9 @@ pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec
     for notice in bound.notices {
         cx.notice(notice);
     }
-    let plan = plan(cx, &bound.statement, &types)?;
-    let result = execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?;
-    Ok((result.columns.iter().map(|c| c.type_id.oid).collect(), result.rows))
+    let plan = plan(cx, &bound.statement, &types)?
+        .ok_or_else(|| PgError::internal("query without a plan"))?;
+    Ok(QueryCursor(crate::build::open_plan(&plan, cx)?))
 }
 
 /// Declared types extended by the binder's final parameter types.

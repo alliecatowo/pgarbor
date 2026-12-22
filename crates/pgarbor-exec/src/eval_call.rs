@@ -143,8 +143,16 @@ fn invoke_collated(
         if matches!(base, Datum::TsQuery(query) if query.is_empty()) {
             return Ok(base.clone());
         }
-        let (types, rows) = crate::spi::query_rows(ex.cx, text_arg(args, 1)?)?;
-        return funcs::ts_rewrite_rows(base, &types, &rows);
+        // PG `tsquery_rewrite_query` reads a cursor 100 rows at a time, and has already fetched
+        // the next batch when it sees that the query is empty.
+        let mut cursor = crate::spi::open_query(ex.cx, text_arg(args, 1)?)?;
+        let mut rows = cursor.fetch(ex.cx, Some(100))?;
+        let mut rewrite = funcs::TsRewriteRows::new(base, &cursor.types())?;
+        while !rows.is_empty() && !rewrite.is_empty() {
+            rewrite.apply(&rows)?;
+            rows = cursor.fetch(ex.cx, Some(100))?;
+        }
+        return rewrite.finish();
     }
     if let FuncImpl::External = handle.imp {
         if session_fns::handles(proc) {

@@ -22,6 +22,24 @@ fn ts_rewrite_empty_query_and_inner_notice() {
 }
 
 #[test]
+fn ts_rewrite_stops_reading_rules_once_the_query_is_empty() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE read");
+    // The row that empties the query is in the first or the second batch of 100 rows; PostgreSQL
+    // reads one batch past it.
+    for (emptied_at, read) in [(1, 200), (150, 300)] {
+        execute(&mut s, "ALTER SEQUENCE read RESTART");
+        let sql = format!("SELECT ts_rewrite('a'::tsquery, $$SELECT CASE g WHEN {emptied_at} THEN 'a'::tsquery ELSE 'z' END, CASE WHEN nextval('read') > 0 THEN ''::tsquery END FROM generate_series(1,1000) g$$)::text");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text("")]]);
+        assert_eq!(rows(&mut s, "SELECT last_value FROM read"), vec![vec![Datum::Int8(read)]]);
+    }
+    let failing = |row: u32| format!("SELECT ts_rewrite('a'::tsquery, $$SELECT CASE g WHEN 1 THEN 'a'::tsquery ELSE 'z' END, CASE WHEN g = {row} THEN (1/(g-g))::text::tsquery ELSE '' END FROM generate_series(1,1000) g$$)::text");
+    assert_eq!(rows(&mut s, &failing(201)), vec![vec![Datum::text("")]]);
+    assert!(s.simple_query(&failing(200)).is_err());
+}
+
+#[test]
 fn sql_rewrite_does_not_flatten_a_substitution_between_rules() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

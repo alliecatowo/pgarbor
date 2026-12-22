@@ -144,23 +144,38 @@ fn collapse(and: bool, mut children: Vec<Flat>) -> Option<Flat> {
     }
 }
 
-/// Apply the rules in order. The query is put into canonical order before each rule; `resort`
-/// also reorders the result of each rule (the form that reads rules from a query does).
-pub fn rewrite(query: &TsQuery, rules: &[(TsQuery, TsQuery)], resort: bool) -> TsResult<TsQuery> {
-    let Some(root) = &query.root else { return Ok(TsQuery::default()) };
-    let mut tree = Some(flatten(root));
-    if let Some(node) = tree.as_mut() {
-        sort(node);
+/// A query being rewritten one rule at a time. The query is put into canonical order before the
+/// first rule.
+pub struct Rewriter(Option<Flat>);
+
+impl Rewriter {
+    pub fn new(query: &TsQuery) -> Rewriter {
+        let mut tree = query.root.as_ref().map(flatten);
+        if let Some(node) = tree.as_mut() {
+            sort(node);
+        }
+        Rewriter(tree)
     }
-    for (target, substitute) in rules {
-        let Some(target) = &target.root else { continue };
-        let Some(node) = tree.take() else { break };
+
+    /// The rules so far removed every term.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `resort` also reorders the result of the rule (the form that reads rules from a query does).
+    pub fn apply(&mut self, target: &TsQuery, substitute: &TsQuery, resort: bool) -> TsResult<()> {
+        let Some(target) = &target.root else { return Ok(()) };
+        let Some(node) = self.0.take() else { return Ok(()) };
         let mut rule = Rule { target: flatten(target), substitute: substitute.root.as_ref().map(flatten) };
         sort(&mut rule.target);
-        tree = apply(node, &rule, &mut (MAX_NODES * 2))?;
-        if let Some(t) = tree.as_mut().filter(|_| resort) {
+        self.0 = apply(node, &rule, &mut (MAX_NODES * 2))?;
+        if let Some(t) = self.0.as_mut().filter(|_| resort) {
             sort(t);
         }
+        Ok(())
     }
-    TsQuery::checked(tree.as_ref().map(binary))
+
+    pub fn finish(self) -> TsResult<TsQuery> {
+        TsQuery::checked(self.0.as_ref().map(binary))
+    }
 }
