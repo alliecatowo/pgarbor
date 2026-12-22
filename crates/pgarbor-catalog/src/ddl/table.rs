@@ -308,7 +308,7 @@ impl<'a> CatalogTxn<'a> {
                     oid: self.new_oid()?,
                     expr: CatalogTxn::bind_self_deps(&g.expr, table_oid),
                 });
-            } else if let Some(d) = &c.default {
+            } else if let Some(d) = c.default.as_ref().filter(|d| !d.null_const) {
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
                     expr: CatalogTxn::bind_self_deps(d, table_oid),

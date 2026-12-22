@@ -396,7 +396,7 @@ impl<'a> CatalogTxn<'a> {
             } else if column.identity.is_some() {
                 want_not_null = Some(None);
                 rewrite = true;
-            } else if let Some(d) = &column.default {
+            } else if let Some(d) = column.default.as_ref().filter(|d| !d.null_const) {
                 let oid = self.new_oid()?;
                 col.default = Some(ColumnDefault { oid, expr: Self::bind_self_deps(d, table) });
                 if column.default_is_volatile {

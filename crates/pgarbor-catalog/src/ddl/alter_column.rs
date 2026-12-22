@@ -579,7 +579,7 @@ impl<'a> CatalogTxn<'a> {
             };
             return Err(generated_column_error(column, &rel.name, hint));
         }
-        match expr {
+        match expr.filter(|e| !e.null_const) {
             None => {
                 let Some(oid) = col.default.as_ref().map(|d| d.oid) else { return Ok(()) };
                 self.update_relation(table, |r| {
