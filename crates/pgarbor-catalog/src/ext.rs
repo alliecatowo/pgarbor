@@ -800,6 +800,15 @@ impl CatalogEnv {
         None
     }
 
+    /// C symbol of a function compiled into the server: a builtin, or a user function in
+    /// `LANGUAGE internal`.
+    pub fn internal_symbol(&self, func: Oid) -> Option<&str> {
+        if let Some(p) = pgarbor_types::catalog_data::builtin_proc(func) {
+            return (p.lang == builtin::LANG_INTERNAL).then_some(p.prosrc);
+        }
+        self.snapshot().function(func).filter(|f| f.language == builtin::LANG_INTERNAL).map(|f| f.body.as_str())
+    }
+
     pub fn opclass_info(&self, oid: Oid) -> Option<OpClassInfo> {
         if let Some(c) = self.snapshot().user_opclass(oid) {
             return Some(OpClassInfo {

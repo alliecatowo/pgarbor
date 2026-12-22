@@ -81,6 +81,7 @@ fn branch_commands_run_inside_the_serving_process() {
     let failed = branch(&["create", "two", "--json"]);
     assert_eq!(failed.status.code(), Some(6), "{failed:?}");
     assert!(String::from_utf8_lossy(&failed.stderr).contains("42710"), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("choose another name"), "{failed:?}");
 
     // Confirmation is still required by the caller.
     assert_eq!(branch(&["delete", "two"]).status.code(), Some(7));

@@ -12,7 +12,7 @@ use crate::cli::{
     BranchCreateArgs, BranchDeleteArgs, BranchListArgs, BranchPurgeArgs, BranchRenameArgs, BranchRestoreArgs,
     BranchSetDefaultArgs, DbFlag,
 };
-use crate::cmd::branch::{basic, snapshot};
+use crate::cmd::branch::{basic, hints, snapshot};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{self, OpenSpec};
@@ -55,6 +55,10 @@ pub struct Forwarded {
 }
 
 fn execute(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {
+    dispatch(ctx, db, path, op).map_err(|e| hints::explain_branch_error(e, db))
+}
+
+fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {
     let flag = DbFlag::default;
     match op {
         BranchOp::Create { name, from, snapshot, copy_snapshots } => basic::create_on(ctx, db, &BranchCreateArgs {
