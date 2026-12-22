@@ -59,7 +59,7 @@ use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm, ExprKind};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -233,6 +233,20 @@ pub fn bind_boolean(b: &mut Binder, e: &Expr, ec: ExprCtx, what: &str) -> Result
 /// nothing matches, the same lookup is repeated with `want_error = true` so that the error is the
 /// one of the whole-name interpretation (42703 / 42P01 / 42702 as produced by `scope`).
 pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    // `current_catalog` and `current_schema` are keywords in PostgreSQL: unquoted, they are the
+    // SQL value functions (no parentheses), never a column reference.
+    if let [part] = parts {
+        if part.quote_style.is_none() {
+            let op = match part.value.to_ascii_lowercase().as_str() {
+                "current_catalog" => Some(SqlValueOp::CurrentCatalog),
+                "current_schema" => Some(SqlValueOp::CurrentSchema),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return expr_func::bind_sql_value_function(b, op, None, pos);
+            }
+        }
+    }
     if !ec.columns_ok && ec.clause == ExprClause::ColumnDefault {
         return Err(diag::with_position(
             PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use column reference in DEFAULT expression"),
