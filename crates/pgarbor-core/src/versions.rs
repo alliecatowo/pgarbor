@@ -137,6 +137,14 @@ impl Txn {
         Ok((rowids.start.saturating_sub(1), next_slot.saturating_sub(1)))
     }
 
+    /// Whether a row of `relid` can have another slot than its row id. A slot is taken from the counter before its row
+    /// is written, so one counter is ahead of the other as soon as a row differs, or the commit saved the counter.
+    pub fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        let (rowids, slots, saved) = alloc::next_rows(self, relid, 0, 0)?;
+        let own = self.versions.moved.contains(&relid) || self.versions.storages.contains_key(&relid);
+        Ok(saved || own || rowids.start != slots.start)
+    }
+
     /// Slots for the new versions of `n` existing rows.
     pub fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         if let Some(new) = self.versions.storages.get_mut(&relid) {

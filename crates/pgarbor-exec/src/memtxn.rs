@@ -128,6 +128,9 @@ impl ExecTxn for MemTxn {
         let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
         Ok((rowids, slots))
     }
+    fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        Ok(self.next_slot.contains_key(&relid))
+    }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         let start = match (self.next_slot.get(&relid), self.next_rowid.get(&relid)) {
             (Some(v), _) | (None, Some(v)) => *v,

@@ -114,6 +114,10 @@ pub trait ExecTxn: KvWrite {
     fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
         Ok(None)
     }
+    /// Whether a row of `relid` can have another slot than its row id (core `Txn::rows_moved`).
+    fn rows_moved(&self, _relid: RelId) -> Result<bool> {
+        Ok(true)
+    }
     /// Slots for the new versions of `n` existing rows.
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// The table is about to be written again from empty: its slots start at 1.
@@ -451,6 +455,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
         self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
+    }
+    fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        self.txn().rows_moved(relid)
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)

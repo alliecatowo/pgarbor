@@ -60,6 +60,14 @@ pub fn to_rowid(d: &Datum) -> Result<u64> {
     Ok(u64::from(block) * OFFSETS_PER_BLOCK + offset)
 }
 
+/// How many row ids have a `ctid` less than `d`, or not greater than it if `inclusive`. `d` need not name a row.
+pub fn rows_up_to(d: &Datum, inclusive: bool) -> Result<u64> {
+    let (block, offset) = unpack(d)?;
+    let offset = u64::from(offset);
+    let below = if inclusive { offset } else { offset.saturating_sub(1) };
+    Ok(u64::from(block) * OFFSETS_PER_BLOCK + below.min(OFFSETS_PER_BLOCK))
+}
+
 /// C `strtoul(s, &end, 10)` for a 64-bit `long`: the value and the rest of the string. `None` on overflow.
 /// Without digits the value is 0 and nothing is consumed.
 fn strtoul(s: &[u8]) -> Option<(u64, &[u8])> {

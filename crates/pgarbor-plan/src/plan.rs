@@ -430,13 +430,13 @@ pub enum TidTest {
     AnyOf(BoundExpr),
     /// `CURRENT OF cursor`.
     Current,
-    /// `ctid < value` and the like.
-    End,
+    /// `ctid < value` and the like: the range ends at `value`, which belongs to it if `inclusive`.
+    End { upper: bool, inclusive: bool, value: BoundExpr },
 }
 
 impl TidSearch {
     pub fn is_range(&self) -> bool {
-        self.tests.iter().all(|t| *t == TidTest::End)
+        self.tests.iter().all(|t| matches!(t, TidTest::End { .. }))
     }
     /// The conditions as one.
     pub fn cond(&self) -> BoundExpr {
@@ -444,14 +444,14 @@ impl TidSearch {
     }
     pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
         self.tests.iter().filter_map(|t| match t {
-            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
-            TidTest::Current | TidTest::End => None,
+            TidTest::Equal(v) | TidTest::AnyOf(v) | TidTest::End { value: v, .. } => Some(v),
+            TidTest::Current => None,
         })
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
         self.tests.iter_mut().filter_map(|t| match t {
-            TidTest::Equal(v) | TidTest::AnyOf(v) => Some(v),
-            TidTest::Current | TidTest::End => None,
+            TidTest::Equal(v) | TidTest::AnyOf(v) | TidTest::End { value: v, .. } => Some(v),
+            TidTest::Current => None,
         })
     }
 }
