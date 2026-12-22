@@ -1531,3 +1531,35 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod call_argument_tests {
+    use super::super::context::{BindContext, BindSession};
+    use super::*;
+    use crate::parser::{parse, Parsed};
+    use crate::source::SourceMap;
+    use pgarbor_catalog::testing;
+    use pgarbor_types::context::IoConfig;
+
+    #[test]
+    fn call_positional_after_named_is_42601_at_the_positional_argument() {
+        let sql = "CALL p_def(a => 1, 2)";
+        let mut stmts = parse(sql).expect("test SQL parses");
+        let parsed = stmts.remove(0).parsed;
+        let Parsed::Ast(stmt) = &parsed else { panic!("CALL is a plain statement") };
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let src = SourceMap::new(sql);
+        let mut b = Binder::new(&ctx, &src);
+        let err = bind_call(&mut b, &**stmt).expect_err("a positional argument after a named one must fail");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "positional argument cannot follow named argument");
+        assert_eq!(err.position, Some(20));
+    }
+}
