@@ -78,6 +78,7 @@ enum ObjType {
     Language,
     Type,
     Domain,
+    LargeObject,
 }
 
 impl ObjType {
@@ -91,6 +92,7 @@ impl ObjType {
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
             ObjType::Language => acl_mode::ALL_LANGUAGE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
+            ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
     }
 
@@ -106,6 +108,7 @@ impl ObjType {
             ObjType::Language => "language",
             ObjType::Type => "type",
             ObjType::Domain => "domain",
+            ObjType::LargeObject => "large object",
         }
     }
 }
@@ -260,11 +263,8 @@ pub fn bind_alter_default_privileges(b: &mut Binder, s: &AlterDefaultPrivileges)
         DefaultAclObject::Sequences => AclObject::Sequence,
         DefaultAclObject::Functions => AclObject::Function,
         DefaultAclObject::Types => AclObject::Type,
+        DefaultAclObject::LargeObjects => AclObject::LargeObject,
         DefaultAclObject::Schemas => AclObject::Schema,
-        // Large objects have no ACL to receive the privileges.
-        DefaultAclObject::LargeObjects => {
-            return Err(diag::unsupported_construct("ALTER DEFAULT PRIVILEGES ON LARGE OBJECTS", None));
-        }
     };
     let privileges = s.privileges.as_ref().map(|_| named.iter().fold(0, |mask, (_, bit)| mask | bit));
     Ok(BoundStatement::AlterDefaultPrivileges(Box::new(DefaultPrivilegesSpec {
@@ -671,6 +671,21 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                 out.push(language_target(env, language)?);
             }
             ObjType::Language
+        }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
+            for name in names {
+                let text = single_name(b, name)?;
+                let oid: Oid = text.parse().map_err(|_| {
+                    PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, format!("value \"{text}\" is out of range for type oid"))
+                })?;
+                out.push(Resolved {
+                    target: GrantTarget::LargeObject(oid),
+                    name: format!("large object {oid}"),
+                    is_sequence: false,
+                    relation: None,
+                });
+            }
+            ObjType::LargeObject
         }
         GrantObjects::Schemas(names) if matches!(routine_keyword.as_deref(), Some("type" | "domain")) => {
             let domain = routine_keyword.as_deref() == Some("domain");
@@ -1126,14 +1141,6 @@ mod tests {
         assert_eq!(e.message, "grant options can only be granted to roles");
         let e = error_of(&env, "alter default privileges grant select on tables to nobody_here");
         assert_eq!(e.sqlstate.code(), "42704");
-        Ok(())
-    }
-
-    #[test]
-    fn alter_default_privileges_large_objects_are_unsupported() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
-        let e = extra_error_of(&env, "alter default privileges grant select on large objects to postgres");
-        assert_eq!(e.sqlstate.code(), "0A000");
         Ok(())
     }
 

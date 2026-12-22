@@ -352,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
         for oid in self.large_objects_owned_by(roles)? {
             self.unlink_large_object(oid)?;
         }
+        self.revoke_large_object_grants(roles)?;
 
         self.drop_owned_default_acls(roles)?;
 
