@@ -207,7 +207,7 @@ impl Session {
         }
         // 4d.
         let result = match raw {
-            SimpleStatement::Ordinary(stmt) => self.run_statement(stmt, &ParamValues::default()),
+            SimpleStatement::Ordinary(stmt) => self.run_statement_started(stmt, &ParamValues::default(), started),
             _ => self.run_cursor(raw),
         };
         let mut output = match result {

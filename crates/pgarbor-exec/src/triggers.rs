@@ -104,6 +104,9 @@ fn run_trigger(
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
     }
+    if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
+        return crate::tsvector_trigger::run(cx, config, trigger, td, event, new);
+    }
     crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
 }
 
@@ -138,8 +141,7 @@ fn suppress_redundant_updates(
     if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
         return Ok(None);
     }
-    // The row keeps its dropped-column slots: the caller addresses it by attribute number.
-    Ok(Some(new.to_vec()))
+    Ok(Some(new_live))
 }
 
 /// NEW has no generated values while BEFORE triggers run.

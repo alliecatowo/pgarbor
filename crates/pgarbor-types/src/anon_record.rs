@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
 
 use pgarbor_common::{PgError, Result, SqlState};
 
-use crate::context::{CompositeField, TypeEnv};
+use crate::context::TypeEnv;
 use crate::{oids, TypeId};
 
 // Count both descriptors and fields so wide rows cannot bypass the memory bound.
@@ -30,7 +30,12 @@ struct Descriptor {
     fields: Arc<[TypeId]>,
     has_unknown: bool,
     has_key_shape: bool,
+    /// Column names of a shape taken from a row source; None for `ROW(..)`, whose columns are `fN`.
+    names: Option<Arc<[String]>>,
 }
+
+/// Field types and, for a named shape, column names.
+type ShapeKey = (Arc<[TypeId]>, Option<Arc<[String]>>);
 
 /// The record descriptors of one session.
 #[derive(Debug, Default)]
@@ -38,9 +43,7 @@ pub struct RecordShapes(RwLock<Shapes>);
 
 #[derive(Debug, Default)]
 struct Shapes {
-    named_ids: HashMap<Vec<(String, TypeId)>, i32>,
-    named: HashMap<i32, Arc<[CompositeField]>>,
-    ids: HashMap<Arc<[TypeId]>, i32>,
+    ids: HashMap<ShapeKey, i32>,
     fields: HashMap<i32, Descriptor>,
     entries: usize,
 }
@@ -58,57 +61,44 @@ impl RecordShapes {
     /// The result is the shapeless [`TypeId::RECORD`] when a field is still `unknown`. A full
     /// registry gives a marked record type that [`check_shape`] rejects.
     pub fn record_type(&self, fields: impl IntoIterator<Item = TypeId>) -> Result<TypeId> {
+        self.shape_type(fields, None)
+    }
+
+    /// [`Self::record_type`] of a row whose columns have names (PG's blessed tuple descriptor).
+    pub fn named_record_type(&self, columns: impl IntoIterator<Item = (String, TypeId)>) -> Result<TypeId> {
+        let (names, fields): (Vec<String>, Vec<TypeId>) = columns.into_iter().unzip();
+        self.shape_type(fields, Some(names.into()))
+    }
+
+    fn shape_type(&self, fields: impl IntoIterator<Item = TypeId>, names: Option<Arc<[String]>>) -> Result<TypeId> {
         let fields: Arc<[TypeId]> = fields
             .into_iter()
-            .map(|ty| if ty.oid == oids::RECORD { ty } else { TypeId::of(ty.oid) })
+            // A named shape keeps column typmods, which conversion into its columns applies.
+            .map(|ty| if ty.oid == oids::RECORD || names.is_some() { ty } else { TypeId::of(ty.oid) })
             .collect();
         let poisoned = || PgError::internal("record descriptor registry is poisoned");
         // Most rows repeat a known shape, which needs only the shared lock.
-        if let Some(&typmod) = self.0.read().map_err(|_| poisoned())?.ids.get(&fields) {
+        if let Some(&typmod) = self.0.read().map_err(|_| poisoned())?.ids.get(&(fields.clone(), names.clone())) {
             return Ok(TypeId::new(oids::RECORD, typmod));
         }
-        self.0.write().map_err(|_| poisoned())?.intern(fields)
+        self.0.write().map_err(|_| poisoned())?.intern(fields, names)
+    }
+
+    /// Column names and types of a named record type.
+    pub fn named_fields(&self, ty: TypeId) -> Option<Vec<(String, TypeId)>> {
+        if ty.oid != oids::RECORD || ty.typmod < 0 {
+            return None;
+        }
+        let shapes = self.shared();
+        let descriptor = shapes.fields.get(&ty.typmod)?;
+        let names = descriptor.names.as_ref()?;
+        Some(names.iter().cloned().zip(descriptor.fields.iter().copied()).collect())
     }
 
     /// Lookups survive a poisoned lock: descriptors are only ever added, so none is half-changed, and
     /// reporting a known shape as unknown would change how its values compare.
     fn shared(&self) -> RwLockReadGuard<'_, Shapes> {
         self.0.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The row type of a column definition list (`AS t(a int, b text)`): an anonymous record that also
-    /// knows its field names and typmods, for functions that match input by name. The result is the
-    /// shapeless [`TypeId::RECORD`] when the registry is full.
-    pub fn named_record_type(&self, columns: Vec<(String, TypeId)>) -> Result<TypeId> {
-        let poisoned = || PgError::internal("record descriptor registry is poisoned");
-        let mut shapes = self.0.write().map_err(|_| poisoned())?;
-        if let Some(&typmod) = shapes.named_ids.get(&columns) {
-            return Ok(TypeId::new(oids::RECORD, typmod));
-        }
-        if columns.len() >= MAX_SHAPE_ENTRIES - shapes.entries {
-            return Ok(TypeId::RECORD);
-        }
-        let Ok(typmod) = NEXT_TYPMOD.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < OVERFLOW_TYPMOD).then(|| n + 1)
-        }) else {
-            return Ok(TypeId::RECORD);
-        };
-        let fields: Arc<[CompositeField]> = columns
-            .iter()
-            .map(|(name, ty)| CompositeField { name: name.clone(), type_id: ty.clone(), dropped: false })
-            .collect();
-        shapes.entries += columns.len() + 1;
-        shapes.named_ids.insert(columns, typmod);
-        shapes.named.insert(typmod, fields);
-        Ok(TypeId::new(oids::RECORD, typmod))
-    }
-
-    /// The fields of a [`RecordShapes::named_record_type`].
-    pub fn named_fields(&self, ty: TypeId) -> Option<Arc<[CompositeField]>> {
-        if ty.oid != oids::RECORD || ty.typmod < 0 {
-            return None;
-        }
-        self.shared().named.get(&ty.typmod).cloned()
     }
 
     /// Field types of an anonymous record type, when its shape is known.
@@ -128,7 +118,7 @@ impl RecordShapes {
 }
 
 impl Shapes {
-    fn intern(&mut self, fields: Arc<[TypeId]>) -> Result<TypeId> {
+    fn intern(&mut self, fields: Arc<[TypeId]>, names: Option<Arc<[String]>>) -> Result<TypeId> {
         let overflow = TypeId::new(oids::RECORD, OVERFLOW_TYPMOD);
         if fields.contains(&overflow) {
             return Ok(overflow);
@@ -137,7 +127,8 @@ impl Shapes {
         if fields.iter().any(|ty| ty.oid == oids::RECORD && ty.typmod >= 0 && !self.fields.contains_key(&ty.typmod)) {
             return Err(PgError::unimplemented("TYP-50", "using an unknown nested record descriptor"));
         }
-        if let Some(&typmod) = self.ids.get(&fields) {
+        let key = (fields.clone(), names.clone());
+        if let Some(&typmod) = self.ids.get(&key) {
             return Ok(TypeId::new(oids::RECORD, typmod));
         }
         let remaining = MAX_SHAPE_ENTRIES - self.entries;
@@ -149,7 +140,7 @@ impl Shapes {
         });
         let Ok(typmod) = typmod else { return Ok(overflow) };
         self.entries += fields.len() + 1;
-        self.ids.insert(fields.clone(), typmod);
+        self.ids.insert(key, typmod);
         let nested = |ty: &TypeId| self.fields.get(&ty.typmod).filter(|_| ty.oid == oids::RECORD);
         let descriptor = Descriptor {
             has_unknown: fields.iter().any(|ty| ty.oid == oids::UNKNOWN || nested(ty).is_some_and(|d| d.has_unknown)),
@@ -159,6 +150,7 @@ impl Shapes {
                 _ => true,
             }),
             fields,
+            names,
         };
         self.fields.insert(typmod, descriptor);
         Ok(TypeId::new(oids::RECORD, typmod))
@@ -261,12 +253,12 @@ mod tests {
     fn full_registry_keeps_existing_ids() {
         let mut shapes = Shapes { entries: MAX_SHAPE_ENTRIES - 2, ..Shapes::default() };
         let fields: Arc<[TypeId]> = vec![TypeId::INT4].into();
-        let known = shapes.intern(fields.clone()).unwrap();
-        let overflow = shapes.intern(vec![TypeId::INT8].into()).unwrap();
+        let known = shapes.intern(fields.clone(), None).unwrap();
+        let overflow = shapes.intern(vec![TypeId::INT8].into(), None).unwrap();
         assert_eq!(check_shape(overflow).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
         // A row nesting it is equally unusable, not an internal error.
-        assert_eq!(shapes.intern(vec![overflow].into()).unwrap(), overflow);
-        assert_eq!(shapes.intern(fields).unwrap(), known);
+        assert_eq!(shapes.intern(vec![overflow].into(), None).unwrap(), overflow);
+        assert_eq!(shapes.intern(fields, None).unwrap(), known);
         assert!(check_shape(known).is_ok() && check_shape(TypeId::RECORD).is_ok());
     }
 }

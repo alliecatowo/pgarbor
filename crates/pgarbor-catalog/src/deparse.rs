@@ -121,6 +121,38 @@ fn flatten_reloptions(opts: &[String]) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
+/// Pretty mode drops the parentheses around a top-level operator expression. Only the unambiguous
+/// shape is rewritten: one enclosing pair whose interior has no parentheses other than call syntax.
+/// Nested operator trees keep their stored (fully parenthesized) text.
+fn pretty_top_level(sql: &str) -> &str {
+    let Some(inner) = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return sql;
+    };
+    let (mut depth, mut quote, mut prev) = (0i32, None, ' ');
+    for c in inner.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '(' => {
+                if !(prev.is_alphanumeric() || prev == '_' || prev == '"') {
+                    return sql;
+                }
+                depth += 1;
+            }
+            None if c == ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return sql;
+                }
+            }
+            None => {}
+        }
+        prev = c;
+    }
+    inner
+}
+
 /// How an index expression key is printed by `pg_get_indexdef` (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
 pub fn index_expr_key_text(sql: &str) -> String {
     if looks_like_function(sql) {
@@ -332,17 +364,21 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
 
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
 fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
-    let row = index_am::builtin_opclass(opclass).ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
+    let class = env
+        .all_opclasses()
+        .into_iter()
+        .find(|c| c.oid == opclass)
+        .ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
     if index_am::default_opclass(env, keytype, method) == Some(opclass) {
         return Ok(());
     }
     buf.push(' ');
-    let visible = row.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&row.namespace);
+    let visible = class.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&class.namespace);
     if !visible {
-        buf.push_str(&quote_identifier(&namespace_name(env, row.namespace)?)?);
+        buf.push_str(&quote_identifier(&namespace_name(env, class.namespace)?)?);
         buf.push('.');
     }
-    buf.push_str(&quote_identifier(row.name)?);
+    buf.push_str(&quote_identifier(&class.name)?);
     Ok(())
 }
 
@@ -478,7 +514,7 @@ fn build_indexdef(
                 buf.push(')');
             } else {
                 buf.push_str(" WHERE ");
-                buf.push_str(&p.sql);
+                buf.push_str(if pretty { pretty_top_level(&p.sql) } else { &p.sql });
             }
         }
     }
@@ -569,7 +605,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
                 .as_ref()
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
-            buf.push_str(&e.sql);
+            buf.push_str(if pretty { pretty_top_level(&e.sql) } else { &e.sql });
             buf.push(')');
             if c.no_inherit {
                 buf.push_str(" NO INHERIT");
@@ -1381,5 +1417,17 @@ mod tests {
             depends_on: Vec::new(),
             extensions: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod pretty_tests {
+    use super::pretty_top_level;
+
+    #[test]
+    fn pretty_mode_strips_only_an_unambiguous_outer_pair() {
+        assert_eq!(pretty_top_level("(a > 0)"), "a > 0");
+        assert_eq!(pretty_top_level("(lower(b) = ')'::text)"), "lower(b) = ')'::text");
+        assert_eq!(pretty_top_level("((a > 0) AND (b > 0))"), "((a > 0) AND (b > 0))");
     }
 }

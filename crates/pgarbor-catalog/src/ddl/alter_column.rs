@@ -177,6 +177,14 @@ fn generated_column_error(col: &str, rel: &str, hint: Option<&str>) -> PgError {
     }
 }
 
+/// The identity property of a partition's column follows the partitioned table (42P16 `msg`).
+fn refuse_partition(rel: &Relation, msg: &str) -> Result<()> {
+    if rel.partition_of.is_some() {
+        return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, msg));
+    }
+    Ok(())
+}
+
 /// 55000 `column "c" of relation "t" is not a generated column`.
 fn not_generated_error(col: &str, rel: &str) -> PgError {
     PgError::new(
@@ -579,7 +587,7 @@ impl<'a> CatalogTxn<'a> {
             };
             return Err(generated_column_error(column, &rel.name, hint));
         }
-        match expr {
+        match expr.filter(|e| !e.null_const) {
             None => {
                 let Some(oid) = col.default.as_ref().map(|d| d.oid) else { return Ok(()) };
                 self.update_relation(table, |r| {
@@ -678,6 +686,7 @@ impl<'a> CatalogTxn<'a> {
         if !matches!(col.type_id.oid, 21 | 23 | 20) {
             return Err(errors::identity_bad_type());
         }
+        refuse_partition(&rel, "cannot add identity to a column of a partition")?;
         let attnum = (idx + 1) as i16;
         if !col.not_null {
             return Err(PgError::new(
@@ -752,6 +761,7 @@ impl<'a> CatalogTxn<'a> {
             "ALTER COLUMN ... SET",
         )?;
         let idx = find_column(&rel, column)?;
+        refuse_partition(&rel, "cannot change identity column of a partition")?;
         let ident = match rel.columns[idx].identity {
             Some(i) => i,
             None => return Err(errors::column_not_identity(column, &rel.name)),
@@ -780,6 +790,7 @@ impl<'a> CatalogTxn<'a> {
             &[RelKind::Table, RelKind::PartitionedTable, RelKind::View, RelKind::ForeignTable],
             "ALTER COLUMN ... DROP IDENTITY",
         )?;
+        refuse_partition(&rel, "cannot drop identity from a column of a partition")?;
         let idx = find_column(&rel, column)?;
         let ident = match rel.columns[idx].identity {
             Some(i) => i,

@@ -23,7 +23,8 @@
 //!   `'{1,2}'::integer[]`; enums `'happy'::mood`; embedded quotes doubled; backslash literal strings
 //!   use `E'...'` when the text contains a backslash. Typmod display via `names::format_type`
 //!   (`'abc'::character varying`, `'1.5'::numeric(10,2)`).
-//! * **Casts** (`ExprKind::Cast`): `CoercionForm::Implicit` prints ONLY the operand (so a `numeric`
+//! * **Casts** (`ExprKind::Cast`): as an operator operand or argument every conversion is written;
+//!   otherwise `CoercionForm::Implicit` prints ONLY the operand (so a `numeric`
 //!   constant default of a `float8` column prints `2.5`, and `-1.5` prints `'-1.5'::numeric`);
 //!   `Explicit` prints `(expr)::type` (`(5)::text`), `'2020-01-01'::date` for constants; `ExplicitCall`
 //!   prints `type(expr)` only for datetime/interval-style calls PG preserves, else same as Explicit.
@@ -157,9 +158,24 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
         if variadic && i == last {
             out.push_str("VARIADIC ");
         }
-        expr(ctx, a, out)?;
+        argument(ctx, a, out)?;
     }
     Ok(())
+}
+
+/// An operand of an operator or an argument of a function or list construct. PG deparses these with
+/// `showimplicit`, so an implicit conversion to another type is written out (`(0)::numeric`,
+/// `(name)::text`); elsewhere only the converted expression shows.
+fn argument(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    let converted = match &e.kind {
+        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
+        ExprKind::CoerceToDomain(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
+        _ => None,
+    };
+    match converted {
+        Some(arg) if arg.ty.oid != e.ty.oid => coercion(ctx, arg, e.ty, out),
+        _ => expr(ctx, e, out),
+    }
 }
 
 fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<()> {
@@ -188,19 +204,15 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
     Ok(())
 }
 
-/// PG `simple_quote_literal` with the E-string rule of this module: `'` doubled; a value with a
-/// backslash gets the `E` prefix and doubled backslashes.
+/// PG `simple_quote_literal` under `standard_conforming_strings = on`: only `'` is doubled; a
+/// backslash is an ordinary character and there is no `E` prefix.
 pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
-    if s.contains('\\') {
-        out.push('E');
-    }
     out.push('\'');
     for ch in s.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+        if ch == '\'' {
+            out.push(ch);
         }
+        out.push(ch);
     }
     out.push('\'');
 }
@@ -545,6 +557,19 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
             }
         }
     }
+    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
+    if f.sql_normalize && f.args.len() == 2 {
+        if let ExprKind::Const(form) = &f.args[1].kind {
+            if let Some(form) = form.as_str() {
+                out.push_str("NORMALIZE(");
+                expr(ctx, &f.args[0], out)?;
+                out.push_str(", ");
+                out.push_str(form);
+                out.push(')');
+                return Ok(());
+            }
+        }
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -557,16 +582,16 @@ fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
     out.push('(');
     match op.args.as_slice() {
         [l, r] => {
-            expr(ctx, l, out)?;
+            argument(ctx, l, out)?;
             out.push(' ');
             out.push_str(name);
             out.push(' ');
-            expr(ctx, r, out)?;
+            argument(ctx, r, out)?;
         }
         [a] => {
             out.push_str(name);
             out.push(' ');
-            expr(ctx, a, out)?;
+            argument(ctx, a, out)?;
         }
         _ => return Err(PgError::internal("operator expression needs one or two operands")),
     }
@@ -754,7 +779,8 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
 mod tests {
     use super::*;
     use crate::deparse::{DeparseOptions, TableColumns};
-    use crate::ir::{ArrayExpr, CaseArm, ScalarArrayOp};
+    use crate::ir::{ArrayExpr, CaseArm, CastExpr, ScalarArrayOp};
+    use pgarbor_types::cast::{CastContext, CastPlan};
     use pgarbor_catalog::testing;
     use pgarbor_types::catalog_data::Volatility;
 
@@ -781,9 +807,32 @@ mod tests {
             assert_eq!(deparse_const(ctx, &Datum::Int4(-5), TypeId::INT4)?, "'-5'::integer");
             assert_eq!(deparse_const(ctx, &Datum::Text("abc".into()), TypeId::TEXT)?, "'abc'::text");
             assert_eq!(deparse_const(ctx, &Datum::Text("it's".into()), TypeId::TEXT)?, "'it''s'::text");
-            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "E'a\\\\b'::text");
+            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "'a\\b'::text");
             assert_eq!(deparse_const(ctx, &Datum::Null, TypeId::TEXT)?, "NULL::text");
             assert_eq!(deparse_const(ctx, &Datum::Bool(true), TypeId::BOOL)?, "true");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn implicit_casts_show_only_on_operands() -> Result<()> {
+        with_ctx(&["a"], |ctx| {
+            let cast = |arg: BoundExpr| {
+                BoundExpr::new(
+                    ExprKind::Cast(Box::new(CastExpr {
+                        arg,
+                        plan: CastPlan { from: TypeId::INT4, to: TypeId::INT8, context: CastContext::Implicit, steps: Vec::new() },
+                        form: CoercionForm::Implicit,
+                    })),
+                    TypeId::INT8,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &cast(int(1)))?, "1");
+            let e = BoundExpr::new(
+                ExprKind::Op(Box::new(OpExpr { op: op(551, "+"), args: vec![cast(int(1)), int(1)] })),
+                TypeId::INT8,
+            );
+            assert_eq!(deparse_expr(ctx, &e)?, "((1)::bigint + 1)");
             Ok(())
         })
     }
@@ -916,6 +965,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract,
+                        sql_normalize: false,
                         input_collation: 0,
                     })),
                     TypeId::FLOAT8,
@@ -923,6 +973,37 @@ mod tests {
             };
             assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
             assert_eq!(deparse_expr(ctx, &extract(false))?, "\"extract\"('year'::text, logdate)");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn normalize_uses_sql_syntax() -> Result<()> {
+        with_ctx(&["raw"], |ctx| {
+            let normalize = |sql_normalize: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 4350,
+                        name: "normalize".into(),
+                        args: vec![
+                            BoundExpr::column(0, 1, 1, TypeId::TEXT),
+                            BoundExpr::constant(Datum::text("NFC"), TypeId::TEXT),
+                        ],
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Immutable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract: false,
+                        sql_normalize,
+                        input_collation: 0,
+                    })),
+                    TypeId::TEXT,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &normalize(true))?, "NORMALIZE(raw, NFC)");
+            // `normalize` is a column-name keyword, so a plain call of it is quoted.
+            assert_eq!(deparse_expr(ctx, &normalize(false))?, "\"normalize\"(raw, 'NFC'::text)");
             Ok(())
         })
     }
@@ -941,6 +1022,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::TEXT,
@@ -957,6 +1039,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::new(1184, -1),

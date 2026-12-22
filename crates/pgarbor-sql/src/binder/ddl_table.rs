@@ -50,7 +50,7 @@
 //! outputs renamed by the optional column list (more names than columns 42601 `too many column names
 //! were specified`); no constraints; `with_data` from `WITH [NO] DATA`. Duplicate output names:
 //! 42701 `column "x" specified more than once`. `IF NOT EXISTS`, `UNLOGGED` honored; TEMP 0A000;
-//! `CREATE TABLE AS EXECUTE` 0A000. Result `BoundStatement::CreateTableAs`.
+//! `CREATE TABLE AS EXECUTE`: [`bind_create_table_as_execute`]. Result `BoundStatement::CreateTableAs`.
 use std::collections::HashSet;
 
 use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};
@@ -62,7 +62,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, TypeEnv, TypeId};
-use sqlparser::ast::{
+use sqlparser::ast::{Statement, 
     ArrayElemTypeDef, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType, Expr,
     GeneratedAs, GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr,
     SequenceOptions as AstSequenceOption, SqlOption, TableConstraint,
@@ -933,7 +933,30 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         inherits: Vec::new(),
         extra: pgarbor_catalog::ddl::spec::CreateTableExtra { on_commit, ..Default::default() },
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false, execute: None })))
+}
+
+/// `CREATE TABLE ... AS EXECUTE`: bind the statement around its placeholder query and attach the
+/// EXECUTE. The column list is kept aside until the prepared statement's columns are known.
+pub fn bind_create_table_as_execute(b: &mut Binder, create: &Statement, execute: &Statement) -> Result<BoundStatement> {
+    let Statement::CreateTable(ct) = create else {
+        return Err(PgError::internal("CREATE TABLE AS EXECUTE without a CREATE TABLE"));
+    };
+    let mut ct = ct.clone();
+    let aliases: Vec<String> = ct.columns.iter().map(|c| b.ident(&c.name)).collect();
+    if let Some(def) = ct.columns.iter().find(|d| !matches!(d.data_type, DataType::Unspecified) || !d.options.is_empty()) {
+        let pos = b.pos_span(def.name.span.clone());
+        return Err(diag::syntax_error_near(&def.name.value, pos));
+    }
+    ct.columns.clear();
+    let mut bound = bind_create_table_as(b, &ct)?;
+    if let BoundStatement::CreateTableAs(ctas) = &mut bound {
+        let BoundStatement::Execute(exe) = super::utility::bind_execute(b, execute)? else {
+            return Err(PgError::internal("EXECUTE did not bind as EXECUTE"));
+        };
+        ctas.execute = Some(Box::new((*exe, aliases)));
+    }
+    Ok(bound)
 }
 
 /// A copy of `q` whose top SELECT block no longer carries its `INTO` clause. The statement-level
@@ -996,7 +1019,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         inherits: Vec::new(),
         extra: Default::default(),
     };
-    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true, select_into: true })))
+    Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data: true, select_into: true, execute: None })))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1176,7 +1199,7 @@ fn set_implied_not_null(col: &mut ColumnSpec) {
 
 /// Output columns of a query, renamed by the optional column list (42601 when there are more names
 /// than columns; 42701 for duplicate output names).
-fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
+pub fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
     if aliases.len() > bq.output.len() {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "too many column names were specified"));
     }

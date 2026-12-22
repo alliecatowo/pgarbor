@@ -231,6 +231,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
+        ExtraStatement::CreateTableAsExecute { create, execute } => {
+            super::ddl_table::bind_create_table_as_execute(b, create, execute)
+        }
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
         }

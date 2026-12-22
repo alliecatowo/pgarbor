@@ -2,7 +2,7 @@
 //! them and comparison.
 use crate::context::IoConfig;
 use crate::datum::{Datum, TypeId};
-use crate::datetime::{calendar, tz, POSTGRES_EPOCH_JDATE};
+use crate::datetime::{calendar, tz, Tm, POSTGRES_EPOCH_JDATE};
 use crate::json::build::{push_date, push_xsd_zone, xsd_tm};
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
@@ -115,6 +115,29 @@ impl Dt {
             Datum::TimestampTz(t) => Dt::TimestampTz(t, tz::offset_at_utc(&z.io.time_zone, t)?.wrapping_neg()),
             _ => return Ok(None),
         }))
+    }
+
+    /// `.datetime(template)`: the template's fields pick the type.
+    pub fn parse_template(input: &str, template: &str) -> Result<Dt> {
+        let p = crate::formatting::parse_templated(input, template)?;
+        let (year, mon, mday) = p.date;
+        let (hour, min, sec, fsec) = p.time;
+        let tm = Tm { year, mon, mday, hour, min, sec, fsec, ..Tm::default() };
+        let time = (i64::from(hour * 3600 + min * 60 + sec)) * 1_000_000 + i64::from(fsec);
+        let dt = match (p.dated, p.timed, p.zoned) {
+            (true, false, _) => {
+                let days = calendar::tm2timestamp(&tm, None)?.div_euclid(USECS_PER_DAY);
+                Dt::Date(i32::try_from(days).map_err(|_| out_of_range())?)
+            }
+            (true, _, true) => Dt::TimestampTz(calendar::tm2timestamp(&tm, Some(p.west))?, p.west),
+            (true, _, false) => Dt::Timestamp(calendar::tm2timestamp(&tm, None)?),
+            (false, _, true) => Dt::TimeTz(time, p.west),
+            (false, _, false) => Dt::Time(time),
+        };
+        Ok(match u32::try_from(p.precision) {
+            Ok(precision) if precision > 0 => dt.round(precision),
+            _ => dt,
+        })
     }
 
     /// Cast as the `.date()`, `.time()`, ... methods do; `None` when PG has no such conversion.
@@ -337,5 +360,22 @@ impl Dt {
                 Dt::TimestampTz(local.checked_add(i64::from(w) * USECS_PER_SEC)?, w)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn template_fields_pick_the_type_and_matching_is_strict() {
+        let dt = Dt::parse_template("03:04 2015-02-01", "HH24:MI YYYY-MM-DD").unwrap();
+        assert!(matches!(dt, Dt::Timestamp(_)));
+        let dt = Dt::parse_template("12:30 +02", "HH24:MI TZH").unwrap();
+        assert!(matches!(dt, Dt::TimeTz(_, -7200)));
+        let message = |input, template| Dt::parse_template(input, template).unwrap_err().message;
+        assert_eq!(message("2015/02/01", "YYYY-MM-DD"), "unmatched format separator \"-\"");
+        assert_eq!(message("2015-02-01 x", "YYYY-MM-DD"), "trailing characters remain in input string after datetime format");
+        assert_eq!(message("2015-02", "YYYY-MM-DD"), "input string is too short for datetime format");
     }
 }

@@ -547,7 +547,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
         Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
-        None => (None, k.name.clone()),
+        None => (None, pgarbor_types::text::format::quote_identifier(&k.name)?),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })
 }
@@ -778,7 +778,7 @@ mod tests {
         Ok((oid, next))
     }
 
-    fn session<'a>(env: CatalogEnv, guc: &'a NoGuc, services: &'a NoServices, rng: &'a Cell<u64>) -> SessionEnv<'a> {
+    fn session<'a>(env: CatalogEnv, guc: &'a NoGuc, services: &'a NoServices, rng: &'a Cell<u128>) -> SessionEnv<'a> {
         SessionEnv::new(env, IoConfig::default(), guc, services, rng, 0, 0)
     }
 
@@ -813,7 +813,7 @@ mod tests {
             ],
             vec![pk(&["a"]), fk],
         )?;
-        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u64));
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = session(env, &guc, &services, &rng);
 
         let td = build_table_desc(&se, child)?;
@@ -858,7 +858,7 @@ mod tests {
             vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::TEXT)],
             vec![unique, pk(&["a"])],
         )?;
-        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u64));
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = session(env, &guc, &services, &rng);
         let td = build_table_desc(&se, t)?;
         assert_eq!(td.indexes.len(), 2);
@@ -883,7 +883,7 @@ mod tests {
         added.fast_default = Some("5".into());
         let (_, env) = testing::run(&mut kv, &env, |x| x.add_column(t, &added, false).map(|_| ()))?;
         let (_, env) = testing::run(&mut kv, &env, |x| x.drop_column(t, "gone", DropBehavior::Restrict, false).map(|_| ()))?;
-        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u64));
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = session(env, &guc, &services, &rng);
 
         let td = build_table_desc(&se, t)?;
@@ -901,7 +901,7 @@ mod tests {
     fn table_desc_is_cached_per_statement() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
         let (t, env) = make_table(&mut kv, &env, "t", vec![ColumnSpec::new("a", TypeId::INT4)], Vec::new())?;
-        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u64));
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = session(env, &guc, &services, &rng);
         let mut txn = MemTxn::new();
         let cx = ExecContext::new(&mut txn, se);
@@ -939,7 +939,7 @@ mod tests {
             vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::TEXT)],
             vec![pk(&["a"]), check],
         )?;
-        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u64));
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = session(env, &guc, &services, &rng);
         let td = build_table_desc(&se, t)?;
         assert_eq!(td.ncols(), 2);

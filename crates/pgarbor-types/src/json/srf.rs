@@ -517,8 +517,9 @@ fn row_fields(ctx: &FuncCtx, row_ty: TypeId, name: &str) -> Result<Arc<[Composit
     if let Some(fields) = ctx.env.composite_fields(oid) {
         return Ok(fields);
     }
-    if let Some(fields) = ctx.env.record_shapes().named_fields(row_ty) {
-        return Ok(fields);
+    if let Some(columns) = ctx.env.record_shapes().named_fields(row_ty) {
+        let field = |(name, type_id)| CompositeField { name, type_id, dropped: false };
+        return Ok(columns.into_iter().map(field).collect());
     }
     if name.ends_with("_to_record") || name.ends_with("_to_recordset") {
         return Err(PgError::new(

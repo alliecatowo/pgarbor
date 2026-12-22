@@ -62,7 +62,7 @@ use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
 use crate::ir::{
     BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, BoundVacuum, CoercionForm,
-    ExplainFormat, ExplainOptions, ExprKind, LockMode, MaintenanceKind, VacuumTarget,
+    ExplainFormat, ExplainSerialize, ExplainOptions, ExprKind, LockMode, MaintenanceKind, VacuumTarget,
 };
 use crate::names::QualName;
 
@@ -477,7 +477,6 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     let mut timing: Option<bool> = None;
     let mut buffers: Option<bool> = None;
     let mut summary: Option<bool> = None;
-    let mut serialize = false;
     let mut generic_plan = false;
     let mut memory = false;
 
@@ -497,14 +496,15 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
             "summary" => summary = Some(option_bool(&name, arg)?),
             "memory" => memory = option_bool(&name, arg)?,
             "serialize" => {
-                serialize = match arg {
+                o.serialize = match arg {
                     // SERIALIZE without an argument means TEXT.
-                    None => true,
+                    None => Some(ExplainSerialize::Text),
                     Some(_) => {
                         let v = option_text(&name, arg)?;
                         match v.as_str() {
-                            "off" | "none" => false,
-                            "text" | "binary" => true,
+                            "off" | "none" => None,
+                            "text" => Some(ExplainSerialize::Text),
+                            "binary" => Some(ExplainSerialize::Binary),
                             _ => return Err(bad_option_value(&name, &v, pos)),
                         }
                     }
@@ -538,7 +538,7 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     if o.timing && !o.analyze {
         return Err(requires_analyze("TIMING"));
     }
-    if serialize && !o.analyze {
+    if o.serialize.is_some() && !o.analyze {
         return Err(requires_analyze("SERIALIZE"));
     }
     if generic_plan && o.analyze {
@@ -549,12 +549,6 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     }
     // Accepted by PostgreSQL but without an effect PGArbor can report yet: turning them on is an
     // explicit 0A000 rather than a silent no-op.
-    if serialize {
-        return Err(diag::unsupported_construct("EXPLAIN option SERIALIZE", None));
-    }
-    if generic_plan {
-        return Err(diag::unsupported_construct("EXPLAIN option GENERIC_PLAN", None));
-    }
     if memory {
         return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
     }

@@ -186,6 +186,10 @@ pub fn extension_user_rows(ctx: &ScanContext, schema: &'static SystemRel, req: &
     let name = text_eq(req, 1);
     let mut rows = Vec::new();
     for e in ctx.env.snapshot().user_extensions() {
+        // The stored record of a built-in extension only holds dependencies; its row is built in.
+        if crate::builtin::EXTENSIONS.iter().any(|x| x.oid == e.oid) {
+            continue;
+        }
         if oid.is_some_and(|x| x != e.oid) || name.is_some_and(|n| n != e.name) {
             continue;
         }

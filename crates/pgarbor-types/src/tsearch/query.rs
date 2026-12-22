@@ -231,6 +231,35 @@ pub fn node_cmp(a: &Node, b: &Node) -> Ordering {
     })
 }
 
+/// [`node_cmp`] as a prefix-free byte string: descending parts are stored complemented.
+fn node_key(node: &Node, out: &mut Vec<u8>) {
+    match node {
+        Node::Val(v) => {
+            out.push(1);
+            let crc = (operand_crc(&v.word) as u32) ^ 0x8000_0000;
+            out.extend_from_slice(&(!crc).to_be_bytes());
+            crate::keycodec::put_bytes(out, v.word.as_bytes());
+        }
+        Node::Not(x) => {
+            out.extend_from_slice(&[0, 3]);
+            node_key(x, out);
+        }
+        Node::And(x, y) | Node::Or(x, y) => {
+            out.extend_from_slice(&[0, if matches!(node, Node::And(..)) { 2 } else { 1 }]);
+            node_key(y, out);
+            node_key(x, out);
+        }
+        Node::Phrase(x, y, distance) => {
+            out.extend_from_slice(&[0, 0]);
+            node_key(y, out);
+            node_key(x, out);
+            let start = out.len();
+            out.extend_from_slice(&distance.to_be_bytes());
+            out.iter_mut().skip(start).for_each(|b| *b = !*b);
+        }
+    }
+}
+
 /// Join two queries with an operator; an empty side yields the other one.
 pub fn combine(a: &TsQuery, b: &TsQuery, op: Op) -> Result<TsQuery> {
     let root = match (&a.root, &b.root) {
@@ -320,6 +349,15 @@ impl TsQuery {
                 (Some(a), Some(b)) => node_cmp(a, b),
                 _ => Ordering::Equal,
             })
+    }
+
+    /// Append bytes whose order and equality are those of [`TsQuery::pg_cmp`].
+    pub(crate) fn key_body(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.numnode() as u64).to_be_bytes());
+        out.extend_from_slice(&(self.pg_size() as u64).to_be_bytes());
+        if let Some(root) = &self.root {
+            node_key(root, out);
+        }
     }
 
     /// `@>`: every lexeme of `other` appears in `self`.

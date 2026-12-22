@@ -32,6 +32,7 @@ use pgarbor_types::json::Jsonb;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::{registry, Datum, TypeId};
 
+use super::jsonpath::{self, Need};
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest};
 use crate::index_key::{entry_value, index_prefix, rowid_of_entry_value};
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
@@ -60,6 +61,8 @@ enum Query {
     Any { items: Items, recheck: bool },
     /// Rows with all of the items.
     All { items: Items, recheck: bool },
+    /// Rows with the items a jsonpath requires, to be rechecked.
+    Path(Need),
 }
 
 // ---------------------------------------------------------------------------------------- items
@@ -71,7 +74,7 @@ fn encoded(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
 }
 
 /// The item as stored, and whether it had to be shortened.
-fn bounded(mut item: Vec<u8>) -> Result<(Vec<u8>, bool)> {
+pub(super) fn bounded(mut item: Vec<u8>) -> Result<(Vec<u8>, bool)> {
     if item.len() <= MAX_ITEM {
         return Ok((item, false));
     }
@@ -111,7 +114,7 @@ fn elements(v: &Datum) -> Result<&[Datum]> {
 }
 
 /// Tagged item of an object key or of a string that is an array element: `?` looks for both.
-fn json_key(env: &dyn TypeEnv, s: &str) -> Result<Vec<u8>> {
+pub(super) fn json_key(env: &dyn TypeEnv, s: &str) -> Result<Vec<u8>> {
     tagged(env, b'K', TypeId::TEXT, &Datum::text(s))
 }
 
@@ -122,7 +125,7 @@ fn tagged(env: &dyn TypeEnv, tag: u8, ty: TypeId, v: &Datum) -> Result<Vec<u8>> 
 }
 
 /// Tagged item of a scalar that is not a key.
-fn json_scalar(env: &dyn TypeEnv, j: &Jsonb) -> Result<Vec<u8>> {
+pub(super) fn json_scalar(env: &dyn TypeEnv, j: &Jsonb) -> Result<Vec<u8>> {
     match j {
         Jsonb::Null => Ok(vec![b'N']),
         Jsonb::Bool(b) => Ok(vec![if *b { b'T' } else { b'F' }]),
@@ -145,6 +148,11 @@ fn json_items(env: &dyn TypeEnv, j: &Jsonb, is_element: bool, out: &mut Items, c
     }
 }
 
+/// Item of `jsonb_path_ops` for a scalar below the object keys whose hash is `path`.
+pub(super) fn json_path_item(env: &dyn TypeEnv, scalar: &Jsonb, path: u64) -> Result<Vec<u8>> {
+    Ok(pg_hash_bytes_extended(&json_scalar(env, scalar)?, path)?.to_be_bytes().to_vec())
+}
+
 /// Items of `jsonb_path_ops`; `path` is the hash of the object keys above `j`.
 fn json_paths(env: &dyn TypeEnv, j: &Jsonb, path: u64, out: &mut Items) -> Result<()> {
     match j {
@@ -154,7 +162,7 @@ fn json_paths(env: &dyn TypeEnv, j: &Jsonb, path: u64, out: &mut Items) -> Resul
             json_paths(env, v, below, out)
         }),
         scalar => {
-            out.insert(pg_hash_bytes_extended(&json_scalar(env, scalar)?, path)?.to_be_bytes().to_vec());
+            out.insert(json_path_item(env, scalar, path)?);
             Ok(())
         }
     }
@@ -337,6 +345,18 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
             _ => Err(unexpected("a tsquery")),
         },
         (KeyRule::GinJsonb | KeyRule::GinJsonbPath, 7) => Ok(everything_or(items_of(env, rule, ty, value)?.0, true)),
+        (KeyRule::GinJsonb | KeyRule::GinJsonbPath, 15 | 16) => {
+            // A jsonpath value is its text.
+            let Datum::Text(text) = value else { return Err(unexpected("a jsonpath")) };
+            let path = pgarbor_types::jsonpath::parse(text)?;
+            let by_path = rule == KeyRule::GinJsonbPath;
+            let need = if strategy == 15 {
+                jsonpath::exists(env, by_path, &path)?
+            } else {
+                jsonpath::matches(env, by_path, &path)?
+            };
+            Ok(need.map_or(Query::Everything { recheck: true }, Query::Path))
+        }
         (KeyRule::GinJsonb, 9) => match value {
             Datum::Text(s) => {
                 Ok(Query::All { items: Items::from([bounded(json_key(env, s)?)?.0]), recheck: true })
@@ -366,25 +386,18 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         if found.as_ref().is_some_and(Bitmap::is_empty) {
             break;
         }
-        let query = query_of(&ex.cx.se.env, rule(idx, c.column)?, idx.key_cols[c.column].ty, &c.test)?;
-        let prefix = column_prefix(idx, c.column)?;
-        let rows = match query {
-            Query::Nothing => Bitmap::default(),
-            Query::Everything { recheck } => {
-                // Entries are in item order here, so a row comes up once per item.
-                let mut ids = Posting::open(ex, prefix)?.rest(ex)?;
-                ids.sort_unstable();
-                Bitmap::from_sorted(ids, recheck)
-            }
-            Query::Any { items, recheck } => {
-                let mut ids = Vec::new();
-                for item in &items {
-                    ids.append(&mut Posting::open(ex, [prefix.as_slice(), item].concat())?.rest(ex)?);
+        let rule = rule(idx, c.column)?;
+        let rows = match &c.test {
+            SearchTest::AnyOf(strategy, values) if rule != KeyRule::Hash => {
+                // GiST and SP-GiST read the same entries whatever the value is.
+                let values = if rule == KeyRule::Scan { values.get(..1).unwrap_or_default() } else { values };
+                let mut any = Bitmap::default();
+                for v in values {
+                    any = any.union(&search_one(ex, idx, c.column, rule, &SearchTest::Op(*strategy, v.clone()))?);
                 }
-                ids.sort_unstable();
-                Bitmap::from_sorted(ids, recheck)
+                any
             }
-            Query::All { items, recheck } => Bitmap::from_sorted(rows_with_all(ex, &prefix, &items)?, recheck),
+            test => search_one(ex, idx, c.column, rule, test)?,
         };
         found = Some(match found {
             Some(f) => f.intersect(&rows),
@@ -392,6 +405,60 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         });
     }
     Ok(found.unwrap_or_default())
+}
+
+/// Rows whose key passes one condition with a single value (or `= ANY` on a hash index).
+fn search_one(ex: &mut Executor, idx: &IndexDesc, column: usize, rule: KeyRule, test: &SearchTest) -> Result<Bitmap> {
+    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+    })?;
+    let query = query_of(&ex.cx.se.env, rule, ty, test)?;
+    let prefix = column_prefix(idx, column)?;
+    Ok(match query {
+        Query::Nothing => Bitmap::default(),
+        Query::Everything { recheck } => {
+            // Entries are in item order here, so a row comes up once per item.
+            let mut ids = Posting::open(ex, prefix)?.rest(ex)?;
+            ids.sort_unstable();
+            Bitmap::from_sorted(ids, recheck)
+        }
+        Query::Any { items, recheck } => {
+            let mut ids = Vec::new();
+            for item in &items {
+                ids.append(&mut Posting::open(ex, [prefix.as_slice(), item].concat())?.rest(ex)?);
+            }
+            ids.sort_unstable();
+            Bitmap::from_sorted(ids, recheck)
+        }
+        Query::All { items, recheck } => Bitmap::from_sorted(rows_with_all(ex, &prefix, &items)?, recheck),
+        Query::Path(need) => rows_with(ex, &prefix, &need)?,
+    })
+}
+
+/// Rows with the items `need` asks for, all to be rechecked.
+fn rows_with(ex: &mut Executor, prefix: &[u8], need: &Need) -> Result<Bitmap> {
+    match need {
+        Need::Item(item) => {
+            let ids = Posting::open(ex, [prefix, item.as_slice()].concat())?.rest(ex)?;
+            Ok(Bitmap::from_sorted(ids, true))
+        }
+        Need::Any(parts) => parts.iter().try_fold(Bitmap::default(), |all, p| Ok(all.union(&rows_with(ex, prefix, p)?))),
+        Need::All(parts) => {
+            let items: Items = parts.iter().filter_map(|p| if let Need::Item(i) = p { Some(i.clone()) } else { None }).collect();
+            let mut found = match items.is_empty() {
+                true => None,
+                false => Some(Bitmap::from_sorted(rows_with_all(ex, prefix, &items)?, true)),
+            };
+            for p in parts.iter().filter(|p| !matches!(p, Need::Item(_))) {
+                if found.as_ref().is_some_and(Bitmap::is_empty) {
+                    break;
+                }
+                let rows = rows_with(ex, prefix, p)?;
+                found = Some(found.map_or_else(|| rows.clone(), |f| f.intersect(&rows)));
+            }
+            Ok(found.unwrap_or_default())
+        }
+    }
 }
 
 /// Rowids that have every item, ascending. Starts from an item with few rows and looks the others up

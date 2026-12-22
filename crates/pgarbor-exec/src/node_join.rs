@@ -309,7 +309,7 @@ mod tests {
 
     fn run(join: &mut NestLoop) -> Result<Vec<Row>> {
         let mut txn = MemTxn::new();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);

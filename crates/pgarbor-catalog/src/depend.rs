@@ -301,7 +301,8 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
             push(out, ad, col, t);
             push_expr_normal(out, ad, &def.expr);
         }
-        if let Some(id) = &c.identity {
+        // A partition shares the identity sequence of its partitioned table, which alone owns it.
+        if let Some(id) = c.identity.as_ref().filter(|_| r.partition_of.is_none()) {
             push(out, ObjectAddress::relation(id.sequence), col, DepType::Internal);
         }
     }
