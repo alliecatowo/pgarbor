@@ -389,6 +389,11 @@ fn view_relation<'e>(b: &Binder<'e>, oid: Oid) -> Result<&'e Relation> {
     b.env.snapshot().relation(oid).ok_or_else(|| PgError::internal(format!("view {oid} vanished")))
 }
 
+/// PG `error_view_not_updatable` for a view whose only INSTEAD rules are conditional.
+pub fn conditional_rule_error(kind: DmlKind, view: &str) -> PgError {
+    view_error(kind, false, view, "Views with conditional DO INSTEAD rules are not automatically updatable.")
+}
+
 /// PG `error_view_not_updatable`.
 fn view_error(kind: DmlKind, merge: bool, view: &str, detail: &str) -> PgError {
     let (msg, hint) = match (kind, merge) {
