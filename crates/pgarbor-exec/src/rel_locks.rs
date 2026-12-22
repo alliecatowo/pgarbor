@@ -4,7 +4,7 @@
 
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
-use pgarbor_catalog::ddl::spec::ConstraintSpecKind;
+use pgarbor_catalog::ddl::spec::{ConstraintSpecKind, CreateTableSpec};
 use pgarbor_catalog::model::{ObjClass, ObjectAddress};
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, Result};
@@ -61,6 +61,22 @@ pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropp
     for address in dropped {
         if address.class == ObjClass::Relation && address.sub_id == 0 {
             wait_for(cx, before, address.oid, LockMode::AccessExclusive)?;
+        }
+    }
+    Ok(())
+}
+
+/// `CREATE TABLE`: its inheritance parents (SHARE UPDATE EXCLUSIVE) and the tables its foreign keys
+/// reference (SHARE ROW EXCLUSIVE). OIDs that stand for the new table itself are not relations yet.
+pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<()> {
+    for &parent in &spec.inherits {
+        lock_relation(cx, parent, LockMode::ShareUpdateExclusive)?;
+    }
+    for constraint in &spec.constraints {
+        if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &constraint.kind {
+            if cx.se.env.snapshot().relation(*ref_table).is_some() {
+                lock_relation(cx, *ref_table, LockMode::ShareRowExclusive)?;
+            }
         }
     }
     Ok(())
