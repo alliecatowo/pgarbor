@@ -37,3 +37,21 @@ fn deferred_trigger_notices_travel_with_the_committing_statement() {
     let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
     assert_eq!(notices, ["fired"]);
 }
+
+#[test]
+fn a_cte_statement_trigger_follows_the_outer_rows_it_fed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE q (a int)");
+    execute(&mut s, "INSERT INTO q VALUES (1), (2)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ begin raise notice '% % %', tg_level, tg_op, coalesce(new.a, old.a); return null; end $$",
+    );
+    execute(&mut s, "CREATE TRIGGER r AFTER INSERT OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION tr()");
+    execute(&mut s, "CREATE TRIGGER s AFTER DELETE ON q FOR EACH STATEMENT EXECUTE FUNCTION tr()");
+    let out = s.simple_query("WITH d AS (DELETE FROM q RETURNING *) INSERT INTO q SELECT * FROM d").unwrap();
+    let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
+    assert_eq!(notices, ["ROW DELETE 1", "ROW INSERT 1", "ROW DELETE 2", "ROW INSERT 2", "STATEMENT DELETE <NULL>"]);
+}
