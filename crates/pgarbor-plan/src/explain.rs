@@ -583,7 +583,13 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(r.exprs.iter());
             exprs.extend(r.one_time_filter.iter());
         }
-        NodeKind::SeqScan(s) => exprs.extend(s.filter.iter()),
+        NodeKind::SeqScan(s) => {
+            if let Some(sample) = &s.sample {
+                exprs.push(&sample.percent);
+                exprs.extend(sample.repeatable.iter());
+            }
+            exprs.extend(s.filter.iter());
+        }
         NodeKind::IndexScan(s) => {
             exprs.extend(s.index_cond.iter());
             exprs.extend(s.filter.iter());
