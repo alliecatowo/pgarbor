@@ -1,0 +1,15 @@
+name: ApprovaBot reply
+on:
+  pull_request_review_comment:
+    types: [created]
+permissions: {}
+jobs:
+  notify:
+    if: >-
+      github.actor == 'alliecatowo' && github.event.comment.in_reply_to_id &&
+      github.event.pull_request.user.login == 'alliecatowo' &&
+      github.event.pull_request.head.repo.id == github.repository_id &&
+      github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Owner replied. The default branch workflow will reassess open findings.'
