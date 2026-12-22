@@ -33,3 +33,26 @@ fn keys_of_partitioned_tables_reach_old_and_new_partitions() {
     execute(s, "INSERT INTO p VALUES (1, 'again'), (11, 'again')");
     fails(s, "CREATE UNIQUE INDEX ON p (id)", "23505", "could not create unique index \"p1_id_idx\"");
 }
+
+#[test]
+fn adopting_a_partitioned_index_keeps_its_existing_leaf_index() {
+    use pgarbor_types::Datum;
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (x int, y int) PARTITION BY LIST(x)");
+    execute(&mut s, "CREATE TABLE m PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST(y)");
+    execute(&mut s, "CREATE TABLE c PARTITION OF m FOR VALUES IN (2)");
+    execute(&mut s, "CREATE INDEX ON m (x)");
+    execute(&mut s, "CREATE INDEX ON p (x)");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE indrelid = 'c'::regclass"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 'I' AND relname IN ('p_x_idx', 'm_x_idx') AND relfilenode = 0 AND relpages = 0"), vec![vec![Datum::Int8(2)]]);
+}
+
+#[test]
+fn unique_partition_index_must_use_the_partition_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(x text COLLATE \"C\") PARTITION BY LIST(x)");
+    fails(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"POSIX\")", "0A000", "unique constraint on partitioned table must include all partitioning columns");
+    execute(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"C\")");
+}

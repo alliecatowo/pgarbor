@@ -21,7 +21,7 @@ use crate::context::ExecContext;
 use crate::index_method::brin;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
-use crate::tabledesc::{self, TableDesc};
+use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::{error, eval, index_key, perm, ExecResult};
 
 /// One relation to process.
@@ -131,21 +131,23 @@ struct Rows {
     pages: u32,
 }
 
-/// Every `total / want`-th row, in physical order.
+/// A uniform sample without replacement, in physical order for correlation statistics.
 fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
     let total = rows.len();
     if total <= want {
         return rows;
     }
-    let mut taken = 0;
-    rows.into_iter()
-        .enumerate()
-        .filter_map(|(i, row)| {
-            let take = taken < want && i * want >= taken * total;
-            taken += usize::from(take);
-            take.then_some(row)
-        })
-        .collect()
+    let mut positions = rand::seq::index::sample(&mut rand::rng(), total, want).into_vec();
+    positions.sort_unstable();
+    let mut selected = positions.into_iter().peekable();
+    rows.into_iter().enumerate().filter_map(|(i, row)| {
+        if selected.peek() == Some(&i) {
+            selected.next();
+            Some(row)
+        } else {
+            None
+        }
+    }).collect()
 }
 
 fn read_rows(ex: &mut Executor, td: &TableDesc, rows: &mut Vec<Vec<Datum>>) -> Result<u32> {
@@ -192,10 +194,13 @@ fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc) -> Resul
     Ok(Rows { total: rows.len(), rows, pages })
 }
 
+fn default_statistics_target(cx: &ExecContext) -> usize {
+    cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100)
+}
+
 /// Which columns are analyzed, with their specifications.
 fn column_specs(cx: &ExecContext, td: &TableDesc, columns: &[String], inherited: bool) -> Result<Vec<ColumnSpec>> {
-    let default_target =
-        cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+    let default_target = default_statistics_target(cx);
     let rel = cx.se.env.snapshot().relation(td.oid).ok_or_else(|| error::relation_vanished(td.oid))?;
     Ok(rel
         .columns
@@ -325,9 +330,15 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
 }
 
 /// `pg_class` estimates and expression statistics of every index of `td`.
-fn index_stats(cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target: Option<usize>) -> Result<Vec<IndexStats>> {
+fn index_stats(
+    cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target: Option<usize>, analyze: bool,
+) -> Result<Vec<IndexStats>> {
     let mut out = Vec::new();
     for idx in &td.indexes {
+        if !analyze && (idx.predicate.is_some() || idx.keys.iter().any(|k| k.expr.is_some())) {
+            out.push(vacuum_index_stats(cx, td.oid, idx)?);
+            continue;
+        }
         let mut kept = Vec::new();
         match &idx.predicate {
             Some(p) => {
@@ -365,6 +376,34 @@ fn index_stats(cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target
         });
     }
     Ok(out)
+}
+
+/// VACUUM does not evaluate expressions or predicates again. Use the stored index entries, or the
+/// existing estimates for BRIN, whose summaries do not represent individual rows.
+fn vacuum_index_stats(cx: &ExecContext, table: Oid, idx: &IndexDesc) -> Result<IndexStats> {
+    let snap = cx.se.env.snapshot();
+    let old = snap.relation_stats(table).and_then(|s| s.index(idx.oid));
+    if idx.method == IndexMethod::Brin {
+        return Ok(old.cloned().unwrap_or(IndexStats { index: idx.oid, pages: 1, tuples: 0.0, columns: Vec::new() }));
+    }
+    let mut bytes = 0;
+    let mut entries = 0;
+    let mut rowids = HashSet::new();
+    for entry in cx.txn.scan_prefix(&idx.oid.to_be_bytes())? {
+        let (key, value) = entry?;
+        bytes += key.len().saturating_sub(if idx.unique { 4 } else { 12 });
+        entries += 1;
+        if idx.method == IndexMethod::Gin {
+            rowids.insert(index_key::rowid_of_entry_value(&value)?);
+        }
+    }
+    let pages = btree_pages(entries as u64, bytes / entries.max(1));
+    Ok(IndexStats {
+        index: idx.oid,
+        pages: i32::try_from(pages).unwrap_or(i32::MAX),
+        tuples: if idx.method == IndexMethod::Gin { rowids.len() as f32 } else { entries as f32 },
+        columns: Vec::new(),
+    })
 }
 
 fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
@@ -418,8 +457,8 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
             stats.all_visible = stats.pages;
         }
         // Expression statistics are collected only when the whole table is analyzed.
-        let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
-        let mut indexes = index_stats(cx, &td, &own.rows, expression_target)?;
+        let expression_target = (v.analyze && work.columns.is_empty()).then(|| default_statistics_target(cx)).filter(|target| *target > 0);
+        let mut indexes = index_stats(cx, &td, &own.rows, expression_target, v.analyze)?;
         if expression_target.is_none() {
             for index in &mut indexes {
                 if let Some(old) = stats.index(index.index) {
@@ -474,6 +513,11 @@ mod tests {
         let rows: Vec<Vec<Datum>> = (0..10).map(|i| vec![Datum::Int4(i)]).collect();
         assert_eq!(sample(rows.clone(), 20).len(), 10);
         let picked = sample(rows, 4);
-        assert_eq!(picked, [0, 3, 5, 8].map(|i| vec![Datum::Int4(i)]).to_vec());
+        assert_eq!(picked.len(), 4);
+        assert!(picked.windows(2).all(|w| matches!((&w[0][0], &w[1][0]), (Datum::Int4(a), Datum::Int4(b)) if a < b)));
+        let rows: Vec<_> = (0..60_000).map(|i| vec![Datum::Int4(i % 2)]).collect();
+        let picked = sample(rows, 30_000);
+        assert!(picked.contains(&vec![Datum::Int4(0)]));
+        assert!(picked.contains(&vec![Datum::Int4(1)]));
     }
 }

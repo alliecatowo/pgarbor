@@ -502,12 +502,14 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relispartition = idx.parent != 0;
     c.relhassubclass = partitioned && !snap.inheritance_children(idx.table).is_empty();
     c.relam = idx.method.am_oid();
-    c.relfilenode = idx.oid;
-    c.relpages = 1;
     c.reltuples = 0.0;
-    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
-        c.relpages = stats.pages;
-        c.reltuples = stats.tuples;
+    if !partitioned {
+        c.relfilenode = idx.oid;
+        c.relpages = 1;
+        if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
+            c.relpages = stats.pages;
+            c.reltuples = stats.tuples;
+        }
     }
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());

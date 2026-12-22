@@ -26,6 +26,8 @@ pub const LINE_POINTER: usize = 4;
 pub const TUPLE_HEADER: usize = 23;
 /// `TOAST_TUPLE_THRESHOLD` = `TOAST_TUPLE_TARGET`.
 const TOAST_THRESHOLD: usize = 2032;
+/// `TOAST_TUPLE_TARGET_MAIN` (one tuple per page).
+const TOAST_TARGET_MAIN: usize = PAGE_SIZE - max_align(PAGE_HEADER + LINE_POINTER);
 /// `TOAST_POINTER_SIZE`.
 const TOAST_POINTER: usize = 18;
 /// Longest value (header excluded) that can take a 1-byte varlena header.
@@ -192,15 +194,20 @@ fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> R
 pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
     let mut attrs = measure(env, types, row)?;
     let header = header_size(row);
-    while header + data_size(&attrs) > TOAST_THRESHOLD {
-        let widest = attrs
-            .iter_mut()
-            .flatten()
-            .filter(|(s, size)| s.len == -1 && s.storage != b'p' && *size > max_align(TOAST_POINTER))
-            .max_by_key(|(_, size)| *size);
-        match widest {
-            Some((_, size)) => *size = TOAST_POINTER,
-            None => break,
+    for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
+        while header + data_size(&attrs) > target {
+            let widest = attrs
+                .iter_mut()
+                .flatten()
+                .filter(|(s, size)| {
+                    s.len == -1 && (if main { s.storage == b'm' } else { matches!(s.storage, b'x' | b'e') })
+                        && *size > max_align(TOAST_POINTER)
+                })
+                .max_by_key(|(_, size)| *size);
+            match widest {
+                Some((_, size)) => *size = TOAST_POINTER,
+                None => break,
+            }
         }
     }
     Ok(header + data_size(&attrs))
@@ -303,6 +310,20 @@ mod tests {
         assert_eq!(size(1562, "101010101010"), 7);
         assert_eq!(size(16, "t"), 1);
         assert_eq!(size(1186, "1 day"), 16);
+    }
+
+    #[test]
+    fn main_storage_stays_inline_until_the_larger_toast_target() {
+        let env = builtin_env();
+        let cfg = IoConfig::default();
+        let ty = TypeId::of(1700);
+        let numeric = io::input(&IoCtx::new(env, &cfg), ty, &"12345679".repeat(750)).expect("numeric");
+        let inline = stored_size(env, ty.oid, &numeric).expect("size");
+        assert!(inline > TOAST_THRESHOLD);
+        assert!(inline < TOAST_TARGET_MAIN);
+        assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 24 + inline);
+        let text = Datum::Text("x".repeat(5000));
+        assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 24 + inline + TOAST_POINTER);
     }
 
     #[test]

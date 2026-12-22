@@ -7,18 +7,22 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::ddl::spec::FollowUp;
 use crate::errors;
-use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, ObjClass, ObjectAddress, RelKind, Relation};
+use crate::index_am::{builtin_opclass, default_opclass, search_strategy};
+use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, IndexMethod, ObjClass, ObjectAddress, RelKind, Relation};
 use crate::naming;
 use crate::partition;
 use crate::txn::CatalogTxn;
 
 impl<'a> CatalogTxn<'a> {
     /// A unique index of a partitioned table must include every partition key column.
-    pub(crate) fn check_partitioned_unique(&self, rel: &Relation, index: &Index) -> Result<()> {
+    pub(crate) fn check_partitioned_unique(&mut self, rel: &Relation, index: &Index) -> Result<()> {
         let Some(key) = &rel.partition_key else { return Ok(()) };
         if !index.unique {
             return Ok(());
         }
+        let env = self.env()?;
+        let partition_method = if key.strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
+        let partition_eq_strategy = if key.strategy == b'h' { 1 } else { 3 };
         let what = if index.primary { "PRIMARY KEY" } else { "UNIQUE" };
         let key_columns = index.keys.iter().take(usize::from(index.n_key_columns));
         for attnum in &key.columns {
@@ -29,8 +33,19 @@ impl<'a> CatalogTxn<'a> {
                 )
                 .with_detail(format!("{what} constraints cannot be used when partition keys include expressions.")));
             }
-            if !key_columns.clone().any(|k| k.column == Some(*attnum)) {
-                let column = rel.column(*attnum).map(|c| c.name.clone()).unwrap_or_default();
+            let column = rel.column(*attnum).ok_or_else(|| errors::cache_lookup_failed("relation", rel.oid))?;
+            let opclass = default_opclass(&env, column.type_id.oid, partition_method).and_then(builtin_opclass);
+            let equality = opclass.and_then(|opclass| {
+                crate::builtin::ext_rows::AMOPS.iter().find(|r| {
+                    r.1 == opclass.family && r.2 == opclass.input_type && r.3 == opclass.input_type
+                        && r.4 == partition_eq_strategy && r.5 == b's'
+                }).map(|r| r.6)
+            });
+            if !key_columns.clone().any(|k| {
+                k.column == Some(*attnum) && k.collation == column.collation
+                    && equality.is_some_and(|eq| search_strategy(k.opclass, eq) == Some(3))
+            }) {
+                let column = &column.name;
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "unique constraint on partitioned table must include all partitioning columns",
@@ -56,7 +71,9 @@ impl<'a> CatalogTxn<'a> {
         }
         self.check_partitioned_unique(rel, idx)?;
         for (child, _) in partition::partitions_of(&snap, table)? {
-            self.clone_index_to_partition(index, child, false)?;
+            if !snap.indexes_of(child).iter().any(|i| i.parent == index) {
+                self.clone_index_to_partition(index, child, false)?;
+            }
         }
         Ok(())
     }

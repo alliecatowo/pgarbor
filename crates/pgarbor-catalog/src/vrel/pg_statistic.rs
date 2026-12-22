@@ -266,7 +266,7 @@ fn pg_statistic_ext_data(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result
     Ok(out)
 }
 
-/// The table of `s` when the current user may read every column the object covers.
+/// The table of `s` when the current user has the privileges of its owner.
 fn readable_table<'a>(
     ctx: &ScanContext<'a>,
     graph: &RoleGraph,
@@ -274,10 +274,8 @@ fn readable_table<'a>(
 ) -> Result<Option<&'a Relation>> {
     let env = ctx.env;
     let Some(table) = env.snapshot().relation(s.relation) else { return Ok(None) };
-    for &key in &s.keys {
-        if !can_select_column(env, graph, s.relation, key)? {
-            return Ok(None);
-        }
+    if !graph.has_privs_of_role(env.current_user(), table.owner)? {
+        return Ok(None);
     }
     Ok((!hidden_by_row_security(ctx, graph, table)?).then_some(table))
 }
