@@ -141,3 +141,19 @@ fn plpgsql_compile_errors_carry_postgresql_codes_and_texts() {
         assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message), "{sql}");
     }
 }
+
+#[test]
+fn plpgsql_context_lines_name_only_what_postgresql_names() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (sql, context) in [
+        (
+            "DO $$ declare r record; begin r.x := 1; end $$",
+            "PL/pgSQL assignment \"r.x := 1\"\nPL/pgSQL function inline_code_block line 1 at assignment",
+        ),
+        ("DO $$ begin execute 'commit'; end $$", "PL/pgSQL function inline_code_block line 1 at EXECUTE"),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!(e.context.as_deref(), Some(context), "{sql}");
+    }
+}
