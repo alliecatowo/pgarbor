@@ -573,7 +573,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
             if let Some(a) = alias {
                 apply_column_aliases(b, &mut entry, a)?;
             }
-            return register_entry(b, entry);
+            return register_derived(b, entry, alias.is_some());
         }
     }
     let bq = select::bind_subselect(b, subquery, &[])?;
@@ -593,7 +593,22 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
-    register_entry(b, entry)
+    register_derived(b, entry, alias.is_some())
+}
+
+/// Register a sub-select or VALUES item. Without an alias it has no name to refer to or to clash
+/// with (PG `addRangeTableEntryForSubquery`).
+fn register_derived(b: &mut Binder, entry: RangeEntry, named: bool) -> Result<FromItem> {
+    if named {
+        return register_entry(b, entry);
+    }
+    let rt = scope::add_range_entry(b, entry)?;
+    scope::add_namespace_for_range(b, rt, false, true)?;
+    if let Some(ns) = b.scope_mut()?.namespace.last_mut() {
+        ns.lateral_ok = true;
+        ns.lateral_only = false;
+    }
+    Ok(FromItem::Range(rt))
 }
 
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument
