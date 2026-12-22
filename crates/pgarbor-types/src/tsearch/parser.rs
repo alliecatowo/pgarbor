@@ -105,6 +105,8 @@ struct Text<'a> {
     /// The last domain scanned at a token, and the last one scanned after an `@`.
     token_domain: Cell<Domain>,
     email_domain: Cell<Domain>,
+    /// Set once a `<!--` has found no `-->`: then no later one can.
+    unclosed_comment: Cell<bool>,
 }
 
 /// One scan over dot-separated labels.
@@ -118,7 +120,13 @@ struct Domain {
 
 impl<'a> Text<'a> {
     fn new(input: &'a str) -> Self {
-        Text { input, local_part: Cell::default(), token_domain: Cell::default(), email_domain: Cell::default() }
+        Text {
+            input,
+            local_part: Cell::default(),
+            token_domain: Cell::default(),
+            email_domain: Cell::default(),
+            unclosed_comment: Cell::default(),
+        }
     }
     fn at(&self, i: usize) -> u8 {
         self.input.as_bytes().get(i).copied().unwrap_or(0)
@@ -315,7 +323,12 @@ impl<'a> Text<'a> {
     fn tag(&self, i: usize) -> Option<usize> {
         let rest = self.input.get(i..)?;
         if rest.starts_with("<!--") {
-            return rest[4..].find("-->").map(|n| i + 4 + n + 3);
+            if self.unclosed_comment.get() {
+                return None;
+            }
+            let end = rest[4..].find("-->").map(|n| i + 4 + n + 3);
+            self.unclosed_comment.set(end.is_none());
+            return end;
         }
         let mut j = i + 1;
         if matches!(self.at(j), b'/' | b'!' | b'?') {

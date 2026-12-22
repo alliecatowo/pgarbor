@@ -174,3 +174,15 @@ fn rejected_email_and_host_chains_are_scanned_once() {
     let input = format!("{}a@{}a", "a_".repeat(words), "b_".repeat(words));
     assert_eq!(parse(&input).len(), 4 * words + 3);
 }
+
+#[test]
+fn unclosed_comment_openers_are_scanned_once() {
+    assert_eq!(tokens("<!--x <!--y"), "12:[<!] 12:[-] 12:[-] 1:[x] 12:[ ] 12:[<!] 12:[-] 12:[-] 1:[y]");
+    assert_eq!(tokens("<!--a--><!--b"), "13:[<!--a-->] 12:[<!] 12:[-] 12:[-] 1:[b]");
+    // Searching the rest of the input from each opener takes billions of steps.
+    let openers = 200_000;
+    assert_eq!(parse(&"<!--".repeat(openers)).len(), 3 * openers);
+    // Inside a script element the openers are blank text.
+    let input = format!("<script>{}", "<!--".repeat(openers));
+    assert_eq!(parse(&input).len(), 1 + openers);
+}
