@@ -39,7 +39,9 @@ use super::select::{bind_query, QueryCtx};
 use super::stored::{bind_ddl_expr, store_expr, table_expr_scope};
 use super::types::resolve_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
-use crate::ir::{BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm};
+use super::expr_func::{is_variadic_marker, variadic_call};
+use crate::diag;
+use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -1132,16 +1134,34 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         sublinks_ok: true,
         columns_ok: true,
     };
+    // `CALL p(VARIADIC arr)`: the keyword is only allowed on the last argument (PG grammar).
+    let variadic_kw = variadic_call(func, name_pos)?;
     let mut args: Vec<BoundArg> = Vec::with_capacity(list.len());
     let mut names: Vec<Option<String>> = Vec::with_capacity(list.len());
+    let mut seen_named = false;
     for a in list {
+        if is_variadic_marker(a) {
+            // The VARIADIC marker is a positional argument that also sets the keyword flag.
+            let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
+            | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(e), .. }) = a
+            else {
+                return Err(unsupported("this CALL argument form"));
+            };
+            args.push(bind_arg(b, e, ctx)?);
+            names.push(None);
+            continue;
+        }
         match a {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                if seen_named {
+                    return Err(diag::syntax("positional argument cannot follow named argument", b.pos(e)));
+                }
                 args.push(bind_arg(b, e, ctx)?);
                 names.push(None);
             }
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. }
             | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
+                seen_named = true;
                 let n = b.ident(name);
                 args.push(bind_arg(b, e, ctx)?);
                 names.push(Some(n));
@@ -1173,7 +1193,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         name: qn.name.clone(),
         arg_types: arg_oids.clone(),
         arg_names: names.clone(),
-        variadic_keyword: false,
+        variadic_keyword: variadic_kw,
     };
     let all = env.function_candidates(qn.schema.as_deref(), &qn.name)?;
     let all_procs: Vec<FuncCandidate> = all.iter().filter(|c| matches!(c.kind, ProcKind::Procedure)).cloned().collect();
@@ -1259,9 +1279,6 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             ));
         }
     };
-    if resolved.nvariadic > 0 {
-        return Err(unsupported("CALL with a VARIADIC parameter"));
-    }
     let target = env
         .snapshot()
         .function(resolved.oid)
@@ -1278,6 +1295,25 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         .collect();
     let mut in_exprs: Vec<BoundExpr> = Vec::with_capacity(in_decl.len());
     for (p, decl) in in_decl.iter().enumerate() {
+        if resolved.nvariadic > 0 && p + 1 == in_decl.len() {
+            // The VARIADIC parameter takes every trailing argument as one array (PG `ExecEvalArray`
+            // packing in the call): each element is coerced to the element type, then built.
+            let elem = resolved.coerce_to.get(resolved.arg_order.get(p).copied().unwrap_or(usize::MAX)).copied();
+            let elem = elem.ok_or_else(|| PgError::internal("CALL: missing VARIADIC element type"))?;
+            let mut elements: Vec<BoundExpr> = Vec::with_capacity(resolved.nvariadic);
+            for &idx in resolved.arg_order.get(p..).unwrap_or(&[]) {
+                let source = kept.get(idx).ok_or_else(|| PgError::internal("CALL: VARIADIC argument out of range"))?;
+                let ty = resolved.coerce_to.get(idx).copied().unwrap_or(elem);
+                elements.push(coerce_strict(b, source, TypeId::of(ty), CastContext::Implicit, CoercionForm::Implicit)?);
+            }
+            let arr = pgarbor_types::registry::array_type_of(env, elem)
+                .ok_or_else(|| PgError::internal("CALL: no array type for the VARIADIC element type"))?;
+            in_exprs.push(BoundExpr::new(
+                ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: elem, multidims: false })),
+                TypeId::of(arr),
+            ));
+            continue;
+        }
         let idx = resolved.arg_order.get(p).copied().unwrap_or(usize::MAX);
         if idx != usize::MAX && idx < kept.len() {
             let ty = resolved.coerce_to.get(idx).copied().unwrap_or(decl.type_oid);
