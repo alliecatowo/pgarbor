@@ -190,6 +190,7 @@ impl Session {
         }
         self.closed = true;
         self.portals.clear();
+        pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         if let Some(t) = self.txn.take() {
             let _ = t.rollback();
         }

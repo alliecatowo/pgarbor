@@ -94,6 +94,8 @@ pub struct Interp {
     pub is_inline: bool,
     /// Transaction control is not allowed (any call that is not a top-level CALL / DO).
     pub atomic: bool,
+    /// Bound statements of the function, looked up on first use.
+    pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.
     pub retval_fields: Option<Vec<(String, TypeId)>>,
@@ -154,6 +156,7 @@ impl Interp {
             is_procedure: false,
             is_inline: false,
             atomic: true,
+            statements: std::cell::OnceCell::new(),
             retval: None,
             retval_fields: None,
             returned: false,
