@@ -38,6 +38,8 @@
 //! no probe; `lock_and_read_latest` the probe (so the conflicting row cannot vanish/change under us);
 //! first index with a live value wins: return the conflicting `rowid` and the LATEST committed image
 //! of that heap row (via `rowstore::lock_row`), and keep the probe locks. No entries are written.
+//! A probe that holds exclusion constraint locks never waits for a key or a writer: it gives its
+//! locks up, waits and starts over.
 //! The caller (`dml_conflict`) then either skips the row (DO NOTHING) or updates the existing row.
 //!
 //! ## Building (`build_index`, FollowUp::BuildIndex)
@@ -101,7 +103,12 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
             Ok(owned)
         }
         Some(probe) => {
-            let latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+            let mut latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::NoWait)?;
+            if matches!(latest, LatestRead::NotAvailable) {
+                // An ON CONFLICT probe may have left constraint locks, which the holder may need.
+                crate::exclusion::release_all(ex, td)?;
+                latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+            }
             match latest {
                 LatestRead::Locked { value: Some(_), .. } => {
                     let desc = key_desc(ex, idx, &e.values)?;
@@ -291,17 +298,40 @@ pub fn update_entries(
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
-    let found = probe_arbiters(ex, td, row, arbiters)?;
-    if found.is_some() {
-        // No insert follows, so give up the constraints probed before the one that conflicted.
-        for idx in td.indexes.iter().filter(|i| !i.exclusion.is_empty()) {
-            crate::exclusion::release(ex, idx)?;
+    let mut ticks = 0u32;
+    loop {
+        ex.tick(&mut ticks)?;
+        crate::exclusion::lock_all(ex, td, row)?;
+        let mut probed = Vec::new();
+        match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+            Probe::Done(found) => return Ok(found),
+            Probe::Wait(writer) => {
+                // The writer may need any lock this probe took before it can finish.
+                crate::exclusion::release_all(ex, td)?;
+                for key in probed {
+                    ex.txn().release_key(&key)?;
+                }
+                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+            }
         }
     }
-    Ok(found)
 }
 
-fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+enum Probe {
+    Done(Option<ConflictRow>),
+    /// Wait for this key, holding none of the probe's locks, and probe again.
+    Wait(Vec<u8>),
+}
+
+/// One pass over the arbiters. `probed` collects the unique keys this pass locked and found free.
+fn probe_arbiters(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    probed: &mut Vec<Vec<u8>>,
+) -> Result<Probe> {
+    let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
     for idx in td.indexes.iter().filter(|i| i.unique || !i.exclusion.is_empty()) {
         if let Some(list) = arbiters {
             if !list.contains(&idx.oid) {
@@ -317,12 +347,17 @@ fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Op
             .with_constraint(&idx.name));
         }
         if !idx.exclusion.is_empty() {
-            if let Some(c) = crate::exclusion::find(ex, td, idx, None, row, false)? {
-                // Only DO NOTHING arbitrates on an exclusion constraint, so the row is left alone.
-                crate::exclusion::check_visible(ex, td, &c)?;
-                return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false }));
+            match crate::exclusion::look(ex, td, idx, None, row, false)? {
+                crate::exclusion::Look::Clear => continue,
+                crate::exclusion::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
+                crate::exclusion::Look::Conflict(c) => {
+                    // Only DO NOTHING arbitrates on an exclusion constraint: the row is left alone,
+                    // and no insert follows.
+                    crate::exclusion::release_all(ex, td)?;
+                    crate::exclusion::check_visible(ex, td, &c)?;
+                    return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false })));
+                }
             }
-            continue;
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -334,10 +369,19 @@ fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Op
             Some(p) => p.clone(),
             None => continue,
         };
-        let latest = ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+        // Do not wait for a key while holding a constraint lock.
+        let policy = if excluding { WaitPolicy::NoWait } else { WaitPolicy::Block };
+        let held = ex.txn().holds_key(&probe);
+        let latest = ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, policy)?;
         let value = match latest {
             LatestRead::Locked { value: Some(v), .. } => v,
-            LatestRead::Locked { value: None, .. } => continue,
+            LatestRead::Locked { value: None, .. } => {
+                if !held {
+                    probed.push(probe);
+                }
+                continue;
+            }
+            LatestRead::NotAvailable if excluding => return Ok(Probe::Wait(probe)),
             LatestRead::NotAvailable => {
                 return Err(PgError::internal(format!(
                     "unique probe lock on index \"{}\" not available under a blocking wait",
@@ -346,12 +390,14 @@ fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Op
             }
         };
         let rowid = index_key::rowid_of_entry_value(&value)?;
+        // A conflict: no insert follows, and the row may be locked by someone else.
+        crate::exclusion::release_all(ex, td)?;
         match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
             RowLock::Current(img) => {
-                return Ok(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false }));
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false })));
             }
             RowLock::Changed(img) => {
-                return Ok(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: true }));
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: true })));
             }
             RowLock::Gone => {
                 return Err(PgError::corruption(format!(
@@ -366,7 +412,7 @@ fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Op
             }
         }
     }
-    Ok(None)
+    Ok(Probe::Done(None))
 }
 
 /// Point lookup in a UNIQUE index by key values (already cast to the index key types): the heap

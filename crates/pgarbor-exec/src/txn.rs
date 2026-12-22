@@ -157,6 +157,11 @@ pub trait ExecTxn: KvWrite {
     fn writer_id(&self) -> (u64, u32) {
         (0, 0)
     }
+    /// Whether this transaction already holds a lock on `key`. A single-session implementation
+    /// keeps no locks to give up.
+    fn holds_key(&self, _key: &[u8]) -> bool {
+        false
+    }
     /// Release a lock that protects nothing read or written yet.
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
         Ok(())
@@ -346,6 +351,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn writer_id(&self) -> (u64, u32) {
         (self.txn().id().0, self.txn().current_subxact().0)
+    }
+
+    fn holds_key(&self, key: &[u8]) -> bool {
+        self.txn().holds_key(key)
     }
 
     fn release_key(&mut self, key: &[u8]) -> Result<()> {

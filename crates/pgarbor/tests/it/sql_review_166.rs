@@ -522,3 +522,39 @@ fn exclusion_check_stops_waiting_when_the_conflicting_version_is_rolled_back() {
         execute(&mut a, "ROLLBACK");
     }
 }
+
+#[test]
+fn exclusion_on_conflict_probe_holds_no_lock_while_it_waits() {
+    let two = "CREATE TABLE t(a int, b int, EXCLUDE USING btree (a WITH =), EXCLUDE USING btree (b WITH =))";
+    let keyed = "CREATE TABLE t(a int, b int UNIQUE, EXCLUDE USING btree (a WITH =))";
+    let reversed = "CREATE TABLE t(a int, b int, EXCLUDE USING btree (b WITH =), CONSTRAINT arb EXCLUDE USING btree (a WITH =))";
+    for (table, pending, probe, meanwhile, error) in [
+        // The probe waits on the second constraint; the first writer then needs the first.
+        (two, "(1, 1)", "(2, 1) ON CONFLICT DO NOTHING", "(3, 2)", None),
+        // The same with a unique arbiter, and with the writer needing a key the probe looked up.
+        (keyed, "(1, 1)", "(1, 2) ON CONFLICT DO NOTHING", "(3, 2)", None),
+        (keyed, "(1, 1)", "(2, 1) ON CONFLICT DO NOTHING", "(3, 2)", None),
+        // Constraints that do not arbitrate are waited for by the insert itself.
+        (reversed, "(1, 1)", "(2, 1) ON CONFLICT ON CONSTRAINT arb DO NOTHING", "(2, 2)", Some("23P01")),
+        (keyed, "(1, 1)", "(2, 1) ON CONFLICT ON CONSTRAINT t_a_excl DO NOTHING", "(2, 2)", Some("23505")),
+    ] {
+        let (db, mut a) = setup();
+        execute(&mut a, table);
+        execute(&mut a, "BEGIN");
+        execute(&mut a, &format!("INSERT INTO t VALUES {pending}"));
+        std::thread::scope(|scope| {
+            let db = &db;
+            let insert = scope.spawn(move || {
+                let mut b = session(db, "main");
+                execute(&mut b, "SET lock_timeout = '2s'");
+                b.simple_query(&format!("INSERT INTO t VALUES {probe}")).map(|_| ()).map_err(|e| e.sqlstate.code().to_string())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!insert.is_finished(), "{probe}: did not wait");
+            execute(&mut a, &format!("INSERT INTO t VALUES {meanwhile}"));
+            execute(&mut a, "COMMIT");
+            assert_eq!(insert.join().expect("insert thread").err().as_deref(), error, "{table} {probe}");
+        });
+        assert_eq!(rows(&mut a, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(2)]], "{table} {probe}");
+    }
+}
