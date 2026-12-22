@@ -139,10 +139,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let default = default.clone();
             run_plain(cx, |d| d.alter_domain_default(domain, default))?;
         }
-        AlterAction::DomainNotNull { domain, set } => {
+        AlterAction::DomainNotNull { domain, set, name } => {
             let domain = *domain;
             let set = *set;
-            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set))?;
+            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set, name.as_deref()))?;
             if set {
                 validate_domain_not_null(cx, &cols)?;
             }

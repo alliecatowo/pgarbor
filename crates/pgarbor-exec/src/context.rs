@@ -319,6 +319,9 @@ impl<'a> SessionEnv<'a> {
 /// Per-statement bookkeeping.
 #[derive(Default)]
 pub struct StmtState {
+    /// Column definition list of the `record` function about to be called from FROM
+    /// (`FROM f() AS t(a int, ...)`): the shape its result must have.
+    pub record_columns: Option<Vec<(String, pgarbor_types::TypeId)>>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,

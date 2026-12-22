@@ -560,7 +560,7 @@ pub enum AlterAction {
     /// `alter_domain_default(domain, default)`.
     DomainDefault { domain: Oid, default: Option<StoredExpr> },
     /// `alter_domain_not_null(domain, set)`; the executor validates the returned columns.
-    DomainNotNull { domain: Oid, set: bool },
+    DomainNotNull { domain: Oid, set: bool, name: Option<String> },
     /// `add_domain_constraint(domain, &spec)`.
     AddDomainConstraint { domain: Oid, spec: DomainConstraintSpec },
     /// `drop_domain_constraint(domain, name, missing_ok, behavior)`.

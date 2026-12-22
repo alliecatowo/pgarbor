@@ -304,7 +304,17 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
     }
 
     if let Some(v) = &r.view {
-        push_expr_normal(out, me, &v.query);
+        // PG records no dependency for the type of a column reference: a view selecting a column of
+        // type `t` reaches `t` through that column, which is what DROP TYPE CASCADE reports.
+        let through_column = |ty: Oid| {
+            v.query.depends_on.iter().filter(|d| d.class == ObjClass::Relation && d.sub_id != 0).any(|d| {
+                let column = snapshot.relation(d.oid).and_then(|t| t.columns.iter().find(|c| i32::from(c.attnum) == d.sub_id));
+                column.is_some_and(|c| c.type_id.oid == ty)
+            })
+        };
+        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid))) {
+            push(out, me, *d, DepType::Normal);
+        }
     }
 
     // A user rule goes with its relation; everything else its condition and actions name blocks DROP.

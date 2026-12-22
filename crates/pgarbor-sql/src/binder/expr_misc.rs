@@ -53,7 +53,9 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
-use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
+use sqlparser::ast::{
+    AccessExpr, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, IntervalFields, Subscript,
+};
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
@@ -254,15 +256,35 @@ pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD))
 }
 
+/// The members of a written row, `(a, b)` or `ROW(a, b)`. `None` for anything else, including a
+/// `ROW` with a `t.*` member or decorations, which binds as an ordinary expression.
+pub fn row_literal_elems(e: &Expr) -> Option<Vec<Expr>> {
+    match e {
+        Expr::Tuple(elems) => Some(elems.clone()),
+        Expr::Function(f) if super::expr_func::is_row_keyword(f) && f.within_group.is_empty() => match &f.args {
+            FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => list
+                .args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
 /// fields stay unknown, and nested `ROW` fields are bound the same way, so `coerce_record_to_complex`
 /// can coerce each literal to its declared field type.
 pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
     let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
     for e in elems {
-        let arg = match e {
-            Expr::Tuple(inner) => bind_composite_row_literal(b, inner, ec)?,
-            _ => bind_arg(b, e, ec)?.expr,
+        let arg = match row_literal_elems(e) {
+            Some(inner) => bind_composite_row_literal(b, &inner, ec)?,
+            None => bind_arg(b, e, ec)?.expr,
         };
         args.push(arg);
     }
@@ -690,6 +712,8 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg
     match field_expr {
         Expr::Identifier(id) => {
             let pos = b.pos_span(id.span);
+            // PG reports a missing field where the whole selected expression starts.
+            let pos = cur.pos.or(pos);
             let expr = select_field(b, cur.expr, id, pos)?;
             Ok(BoundArg::new(expr, pos))
         }

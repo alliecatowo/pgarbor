@@ -1199,7 +1199,10 @@ fn resolve_with(
     pos: Option<u32>,
 ) -> Result<ResolvedFunc> {
     let call = FuncCall { name: name.to_string(), arg_types, arg_names, variadic_keyword: variadic_kw };
-    func::resolve_function(b.env, &call, cands).map_err(|e| diag::with_position(e, pos))
+    func::resolve_function(b.env, &call, cands).map_err(|e| {
+        // PG `enforce_generic_type_consistency` reports no error position.
+        if e.sqlstate == SqlState::DATATYPE_MISMATCH { e } else { diag::with_position(e, pos) }
+    })
 }
 
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].

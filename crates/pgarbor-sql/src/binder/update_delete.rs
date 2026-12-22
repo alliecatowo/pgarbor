@@ -146,6 +146,15 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
                     mark_update(b, target_rt, attnum)?;
                 }
             }
+            AssignmentTarget::ColumnName(name) if field_target(b, name, target).is_some() => {
+                let idents = field_target(b, name, target).unwrap_or_default();
+                let at = subscripted.len();
+                let pos = b.pos(name);
+                super::subscript_assign::bind_field(b, &idents, &a.value, pos, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
+                if let Some(&(attnum, _)) = subscripted.get(at) {
+                    mark_update(b, target_rt, attnum)?;
+                }
+            }
             AssignmentTarget::ColumnName(name) => {
                 if let Some((col, chain)) = field_path(b, target, name) {
                     let pos = b.pos(name);
@@ -342,6 +351,20 @@ fn is_subscript_target(name: &ObjectName) -> bool {
     )
 }
 
+/// The identifiers of a `SET col.field` target: two or more names, the first one a column.
+fn field_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> Option<Vec<Ident>> {
+    let idents: Vec<Ident> = name
+        .0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let column = b.ident(idents.first()?);
+    (idents.len() > 1 && target.live_columns().any(|c| c.name == column)).then_some(idents)
+}
+
 /// `SET a[2] = ..` / `SET c.f = ..`: the parser rewrites the indirection of a SET target into a trailing
 /// [`crate::parser::SUBSCRIPT_TARGET_MARKER`] part. Assigning into a subscript or field is not executed yet
 /// (amendment pgarbor-sql-01), so it fails here with 0A000 instead of resolving a qualified column name.
@@ -398,8 +421,8 @@ pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt
             None => Err(diag::column_of_relation_missing(&col, &target.name, pos)),
         };
     }
-    // Qualified or indirected target: only a column that exists can take indirection, and field /
-    // subscript assignment is not representable in the IR yet.
+    // Qualified or indirected target: `bind_field` takes plain column fields; other forms reaching
+    // here with an existing column are not supported.
     if target.live_columns().any(|c| c.name == col) {
         return Err(diag::unsupported_construct("field or subscript assignment in SET", pos));
     }

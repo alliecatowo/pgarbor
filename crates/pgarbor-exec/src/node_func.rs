@@ -53,7 +53,13 @@ impl FunctionScanOp {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
         for item in &self.funcs {
             let it: SrfIter = match &item.expr.kind {
-                ExprKind::FuncCall(call) => open_srf(ex, call, item.expr.ty, &[])?,
+                ExprKind::FuncCall(call) => {
+                    if item.expr.ty.oid == pgarbor_types::oids::RECORD && call.func >= crate::plfunc::FIRST_USER_OID {
+                        let columns = item.columns.iter().map(|ty| (String::new(), *ty)).collect();
+                        ex.cx.stmt.record_columns = Some(columns);
+                    }
+                    open_srf(ex, call, item.expr.ty, &[])?
+                }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))

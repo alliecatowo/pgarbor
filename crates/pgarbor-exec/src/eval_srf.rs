@@ -40,6 +40,8 @@ pub type SrfIter = Box<dyn Iterator<Item = Result<Datum>>>;
 
 /// Evaluate arguments and start a SRF (module docs). `result_type` is the call's static type.
 pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row: &[Datum]) -> Result<SrfIter> {
+    // Arguments may call functions themselves; the column list belongs to this call only.
+    let record_columns = ex.cx.stmt.record_columns.take();
     let mut args: Vec<Datum> = Vec::with_capacity(call.args.len());
     let mut arg_types: Vec<TypeId> = Vec::with_capacity(call.args.len());
     for a in &call.args {
@@ -48,6 +50,7 @@ pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row
     }
 
     if call.func >= crate::plfunc::FIRST_USER_OID {
+        ex.cx.stmt.record_columns = record_columns;
         let out = crate::plfunc::call_user_function(&mut *ex.cx, call.func, args, arg_types, result_type, call.retset)?;
         return Ok(values_iter(out.into_set()));
     }
