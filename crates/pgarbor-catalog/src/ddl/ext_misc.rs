@@ -805,11 +805,28 @@ impl<'a> CatalogTxn<'a> {
         let Some(oid) = env.extension_oid(name) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
         };
-        let mut extension = self
-            .snapshot()?
-            .user_extension(oid)
-            .cloned()
-            .ok_or_else(|| PgError::unimplemented("CAT-EXT-08", "DEPENDS ON EXTENSION with the built-in plpgsql"))?;
+        let mut extension = match self.snapshot()?.user_extension(oid) {
+            Some(e) => e.clone(),
+            // A built-in extension gets a stored record to hold its dependents; `pg_extension` keeps
+            // showing the built-in row.
+            None => {
+                let builtin = crate::builtin::EXTENSIONS
+                    .iter()
+                    .find(|e| e.oid == oid)
+                    .ok_or_else(|| crate::errors::cache_lookup_failed("extension", oid))?;
+                Extension {
+                    oid,
+                    name: builtin.name.to_string(),
+                    owner: builtin.owner,
+                    namespace: builtin.namespace,
+                    relocatable: builtin.relocatable,
+                    version: builtin.version.to_string(),
+                    members: Vec::new(),
+                    auto_dependents: Vec::new(),
+                    requires: Vec::new(),
+                }
+            }
+        };
         extension.auto_dependents.retain(|m| *m != target);
         if !no {
             extension.auto_dependents.push(target);
