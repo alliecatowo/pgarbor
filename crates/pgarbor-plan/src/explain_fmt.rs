@@ -1279,7 +1279,7 @@ mod tests {
     #[test]
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
-        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0) };
+        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), heap_blocks: None, removed_by_recheck: None };
         let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");
