@@ -7,9 +7,9 @@
 //! 2. the result:
 //!    * `Empty` -> `EmptyQueryResponse`;
 //!    * `Command{tag}` -> `CommandComplete{tag}`;
-//!    * `Rows{columns, rows, tag}` -> `RowDescription` (all columns format 0 = text; simple Query
-//!      always returns text), one `DataRow` per row, `CommandComplete{tag}`. Every row is encoded with
-//!      `Session::encode_row(columns, &[], row)` BEFORE the RowDescription is queued; if encoding fails
+//!    * `Rows{columns, rows, tag}` -> `RowDescription` (formats from `out.result_formats`: text unless
+//!      a BINARY cursor's FETCH set them), one `DataRow` per row, `CommandComplete{tag}`. Every row is
+//!      encoded with `Session::encode_row(columns, &out.result_formats, row)` BEFORE the RowDescription is queued; if encoding fails
 //!      the function returns that `PgError` having queued nothing for this result (the caller reports it
 //!      as the statement's error);
 //! 3. `param_status` is NOT written here: it is handed to the [`ParamReporter`], which emits
@@ -73,7 +73,7 @@ pub fn send_statement_output(
         StatementResult::Rows { columns, rows, .. } => {
             let mut encoded = Vec::with_capacity(rows.len());
             for row in rows {
-                encoded.push(session.encode_row(columns, &[], row).map_err(WireError::Pg)?);
+                encoded.push(session.encode_row(columns, &out.result_formats, row).map_err(WireError::Pg)?);
             }
             encoded
         }
@@ -86,7 +86,7 @@ pub fn send_statement_output(
             io.send(&Backend::CommandComplete { tag: tag.clone() })?
         }
         StatementResult::Rows { columns, tag, .. } => {
-            io.send(&Backend::RowDescription(row_fields(columns, &[])))?;
+            io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
             for row in encoded_rows {
                 io.send(&Backend::DataRow(row))?;
             }
