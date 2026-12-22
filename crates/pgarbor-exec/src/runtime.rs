@@ -312,21 +312,47 @@ pub struct PlanStream {
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
     /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
     after: Vec<crate::after::AfterEvent>,
+    /// The plan writes (DML, or a data-modifying CTE) and has not run yet: the first fetch runs all of
+    /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
+    /// `PORTAL_ONE_MOD_WITH`).
+    pub(crate) writes: bool,
+    /// Such a plan has run: its row events are due although rows may still be waiting.
+    ran: bool,
+}
+
+/// The rows a writing plan produced, waiting to be fetched.
+struct Completed {
+    rows: std::vec::IntoIter<Row>,
+    affected: Option<u64>,
+}
+
+impl RowSource for Completed {
+    fn next(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+        Ok(self.rows.next())
+    }
+    fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+        Err(PgError::internal("rescan of a finished writing plan"))
+    }
+    fn affected_rows(&self) -> Option<u64> {
+        self.affected
+    }
 }
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new() }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
     /// `None`. A DML plan without RETURNING returns no rows but performs all its writes on the
-    /// first call. Safe to call again after completion (returns nothing).
+    /// first call, as does any plan that writes (RETURNING, data-modifying CTEs), whose row events
+    /// fire before that call returns. A stream that is never fetched writes nothing.
+    /// Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         let mut out = self.fetch_from_view(cx, max_rows);
-        if self.done && out.is_ok() {
+        if (self.done || self.ran) && out.is_ok() {
             if let Err(e) = crate::after::finish_query(cx) {
                 out = Err(e);
             }
@@ -342,7 +368,7 @@ impl PlanStream {
         let out = self.fetch_rows(cx, max_rows);
         cx.stmt.view = saved;
         // A finished stream reads nothing more: stop collecting before-images for it.
-        if self.done {
+        if self.done || self.ran {
             self.view = None;
         }
         out
@@ -352,6 +378,9 @@ impl PlanStream {
         let mut out: Vec<Row> = Vec::new();
         if self.done {
             return Ok(out);
+        }
+        if std::mem::take(&mut self.writes) {
+            self.run_to_completion(cx)?;
         }
         let PlanStream { root, rt, .. } = self;
         let mut ex = Executor::new(rt, cx);
@@ -374,6 +403,21 @@ impl PlanStream {
         }
         self.returned += out.len() as u64;
         Ok(out)
+    }
+
+    /// Run the data-modifying CTEs, then the whole plan. Their row events share one queue: the
+    /// stream's, which `fetch` has installed.
+    fn run_to_completion(&mut self, cx: &mut ExecContext) -> Result<()> {
+        let mut ex = Executor::new(&mut self.rt, cx);
+        crate::node_cte::run_modify_ctes(&mut ex)?;
+        let mut rows = Vec::new();
+        while let Some(row) = self.root.next(&mut ex)? {
+            rows.push(row);
+        }
+        let affected = self.root.affected_rows();
+        self.root = Box::new(Completed { rows: rows.into_iter(), affected });
+        self.ran = true;
+        Ok(())
     }
 
     /// The operator returned `None`.
