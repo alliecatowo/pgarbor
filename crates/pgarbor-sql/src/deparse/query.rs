@@ -249,14 +249,13 @@ impl ColumnNamer for ScopeNamer<'_> {
 
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
-fn make_names(env: &pgarbor_catalog::CatalogEnv, rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
+fn make_names(bases: impl Iterator<Item = String>, enclosing: &[String]) -> Vec<String> {
     let mut taken: HashMap<String, u32> = HashMap::new();
     for name in enclosing {
         taken.insert(name.clone(), 0);
     }
-    let mut out = Vec::with_capacity(rt.len());
-    for entry in rt {
-        let base = entry_alias(env, entry);
+    let mut out = Vec::new();
+    for base in bases {
         let name = if taken.contains_key(&base) {
             let candidate = loop {
                 let counter = taken.entry(base.clone()).or_insert(0);
@@ -616,7 +615,7 @@ impl<'e> Printer<'e> {
             QueryBody::Values(_) => 1,
             QueryBody::SetOp(_) => 2,
         };
-        let names = make_names(self.env, rt, enclosing);
+        let names = make_names(rt.iter().map(|e| entry_alias(self.env, e)), enclosing);
         let cols: Vec<Vec<String>> = rt.iter().map(|e| entry_cols(self.env, e)).collect();
         let scope = ScopeNamer {
             outer,
@@ -1978,11 +1977,11 @@ mod tests {
     fn unique_refnames() {
         let rt = vec![rel_entry(1259, "u", &[]), rel_entry(1259, "u", &[])];
         assert_eq!(
-            make_names(&rt, &[]),
+            make_names(rt.iter().map(|e| e.alias.clone()), &[]),
             vec!["u".to_string(), "u_1".to_string()]
         );
         assert_eq!(
-            make_names(&rt[..1], &["u".to_string()]),
+            make_names(rt[..1].iter().map(|e| e.alias.clone()), &["u".to_string()]),
             vec!["u_1".to_string()]
         );
     }

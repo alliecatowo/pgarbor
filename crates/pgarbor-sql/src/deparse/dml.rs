@@ -124,7 +124,7 @@ impl<'e> Printer<'e> {
         let saved_level = self.level;
         let scope = ScopeNamer {
             outer,
-            names: make_names(self.env, range_table, enclosing),
+            names: make_names(range_table.iter().map(|e| entry_alias(self.env, e)), enclosing),
             cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
             qualify: true,
             transparent: false,
