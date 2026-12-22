@@ -54,3 +54,16 @@ fn set_alias_xml_named_statement_and_xml_statistics_expression() {
     assert_eq!(rows(&mut s, "EXECUTE xmlforest(3)"), vec![vec![Datum::Int4(3)]]);
     execute(&mut s, "CREATE STATISTICS st ON a, (xmlconcat('<a/>')::text) FROM u");
 }
+
+#[test]
+fn using_expressions_are_not_from_items() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE u(a int)");
+    execute(&mut s, "INSERT INTO u VALUES (7)");
+    execute(&mut s, "ALTER TABLE u ALTER COLUMN a TYPE text USING CAST(a AS text)");
+    execute(&mut s, "ALTER TABLE u ALTER COLUMN a TYPE int USING extract(epoch FROM to_timestamp(a::float8))::int");
+    execute(&mut s, "CREATE POLICY p ON u USING (coalesce(a, 0) > 0)");
+    assert_eq!(rows(&mut s, "SELECT a FROM u"), vec![vec![Datum::Int4(7)]]);
+    execute(&mut s, "DELETE FROM u USING coalesce(7) c WHERE u.a = c");
+    assert_eq!(rows(&mut s, "SELECT a FROM u"), Vec::<Vec<Datum>>::new());
+}

@@ -62,6 +62,7 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut closes: Vec<usize> = Vec::new();
     let mut levels = vec![Level::default()];
     let mut at_item = false;
+    let mut merging = false;
     // The previous token ends a FROM item, so a following `SET` is its alias (gram.y `alias_clause`
     // takes the unreserved keyword; `UPDATE t SET` has no FROM list before it).
     let mut after_item = false;
@@ -83,7 +84,10 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 }
             }
             Token::Comma => at_item = level.in_from_list,
-            Token::SemiColon => level.in_from_list = false,
+            Token::SemiColon => {
+                level.in_from_list = false;
+                merging = false;
+            }
             // A qualified item name.
             Token::Period => at_item = was_after_item,
             Token::Word(w) if w.quote_style.is_none() => {
@@ -108,7 +112,9 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                         level.in_from_list = true;
                         at_item = true;
                     }
-                    "JOIN" | "USING" => {
+                    "MERGE" => merging = true,
+                    // Elsewhere `USING` takes an expression (`ALTER COLUMN .. TYPE`, `CREATE POLICY`).
+                    "JOIN" | "USING" if word == "JOIN" || level.in_from_list || merging => {
                         level.in_from_list = true;
                         at_item = true;
                     }
