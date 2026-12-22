@@ -43,7 +43,7 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: alliecatowo/approvabot@278a85be6fa78566509f490b0ddc9880463c95cd
+      - uses: alliecatowo/approvabot@0bd2d49b016743c8845b8964cf10ee5feee8d8ed
         with:
           # The installed App owns counted reviews. Dispatch tests the same order without publishing.
           dry-run: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
