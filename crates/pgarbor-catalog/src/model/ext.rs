@@ -342,6 +342,16 @@ pub struct BuiltinRoutineAcl {
     pub acl: Option<Acl>,
 }
 
+/// `relacl` and `attacl` of a built-in relation that GRANT or REVOKE changed. The rest of its rows stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinRelationAcl {
+    /// The relation's `pg_class` OID.
+    pub oid: Oid,
+    pub acl: Option<Acl>,
+    /// The columns that have an ACL, by attribute number.
+    pub columns: Vec<(i16, Acl)>,
+}
+
 /// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite
 /// types included). There is no entry while the ACL is the default one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,8 +407,10 @@ pub enum ExtObject {
     /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
     DroppedBuiltin(Oid),
     TypeAcl(TypeAcl),
-    // Appended last (persisted encoding).
+    // Appended after TypeAcl (persisted encoding).
     BuiltinNamed(BuiltinNamed),
+    // Appended last (persisted encoding).
+    BuiltinRelationAcl(BuiltinRelationAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -442,6 +454,7 @@ impl ExtObject {
             ExtObject::DroppedBuiltin(oid) => *oid,
             ExtObject::TypeAcl(a) => a.oid,
             ExtObject::BuiltinNamed(b) => b.oid,
+            ExtObject::BuiltinRelationAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

@@ -29,7 +29,7 @@
 //!   name, and its encoding. `pg_has_role(r, 'USAGE')` = `graph.has_privs_of_role(current_user, r)`;
 //!   `pg_has_role(m, r, 'USAGE')` = `graph.has_privs_of_role(m, r)` (never called with PUBLIC = 0).
 //! - Relations are enumerated as user relations plus `builtin::builtin_relations()` (owner 10,
-//!   `acl` None), sorted by OID. Routines are the builtin `PROCS` (owner 10, `proacl` NULL) plus user
+//!   the ACLs initdb and GRANT left), sorted by OID. Routines are the builtin `PROCS` (owner 10, `proacl` NULL) plus user
 //!   functions. Types are the builtin `TYPES` (typacl NULL) plus user domains/enums and the rowtypes of
 //!   user relations.
 //! - Every view is a list of exploded grants passed through the same resolution: an inner join to the
@@ -465,7 +465,7 @@ fn is_table_like(kind: RelKind) -> bool {
 fn all_relations(snap: &CatalogSnapshot) -> Vec<&Relation> {
     let mut rels: Vec<&Relation> = Vec::new();
     rels.extend(snap.user_relations());
-    rels.extend(builtin::builtin_relations().iter());
+    rels.extend(builtin::builtin_relations().iter().map(|r| snap.relation(r.oid).unwrap_or(r)));
     rels.sort_by_key(|r| r.oid);
     rels
 }

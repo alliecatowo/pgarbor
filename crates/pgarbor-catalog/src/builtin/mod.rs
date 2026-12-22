@@ -24,6 +24,7 @@ pub mod descriptions;
 pub mod objects;
 pub mod proc_acl;
 pub mod proc_support;
+pub mod rel_acl;
 pub mod ext_rows;
 pub mod system_rels;
 
@@ -263,6 +264,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                         let coll = pgarbor_types::registry::lookup_type(c.type_oid).map(|t| t.collation).unwrap_or(0);
                         let mut col = Column::new(c.attnum, c.name, TypeId::new(c.type_oid, c.typmod), coll);
                         col.not_null = c.not_null;
+                        col.acl = rel_acl::initial_column_acl(r.name, c.name);
                         col
                     })
                     .collect();
@@ -282,7 +284,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     array_type,
                     array_type_name: None,
                     options: Vec::new(),
-                    acl: None,
+                    acl: rel_acl::initial_relation_acl(r.namespace, r.name),
                     replica_identity: if kind == RelKind::View {
                         crate::model::ReplicaIdentity::Nothing
                     } else {

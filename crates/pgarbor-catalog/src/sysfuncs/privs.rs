@@ -376,10 +376,22 @@ struct Owned {
     owner: Oid,
     acl: Option<Acl>,
     kind: AclObject,
+    /// A system catalog, which only superusers may write whatever its ACL says.
+    catalog_table: bool,
 }
 
 impl Owned {
-    fn check(&self, graph: &RoleGraph, user: Oid, mask: PrivMask) -> Result<bool> {
+    fn check(&self, graph: &RoleGraph, user: Oid, mut mask: PrivMask) -> Result<bool> {
+        if matches!(self.kind, AclObject::Table | AclObject::Sequence) {
+            // PG `pg_class_aclmask`: the data roles hold these without any ACL entry.
+            if mask.plain & graph.predefined_data_privileges(user) != 0 {
+                return Ok(true);
+            }
+        }
+        if self.catalog_table && !graph.is_superuser(user) {
+            mask.plain &= !acl::CATALOG_WRITE;
+            mask.grant &= !acl::CATALOG_WRITE;
+        }
         let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
         // Schema `USAGE` is the only bit the data roles add outside relations.
         if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && acl::data_role_uses_schemas(graph, user)? {
@@ -391,14 +403,14 @@ impl Owned {
 
 /// An object with no stored ACL: default privileges of `kind`, owned by `owner`.
 fn builtin_owned(owner: Oid, kind: AclObject) -> Owned {
-    Owned { owner, acl: None, kind }
+    Owned { owner, acl: None, kind, catalog_table: false }
 }
 
 fn class_owned(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
     Some(match snap.class(oid)? {
         ClassRef::Relation(o) => {
             let r = snap.relation(o)?;
-            Owned { owner: r.owner, acl: r.acl.clone(), kind: AclObject::Table }
+            Owned { owner: r.owner, acl: r.acl.clone(), kind: AclObject::Table, catalog_table: acl::is_catalog_table(r) }
         }
         ClassRef::Index(o) => {
             let i = snap.index(o)?;
@@ -406,7 +418,7 @@ fn class_owned(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
         }
         ClassRef::Sequence(o) => {
             let s = snap.sequence(o)?;
-            Owned { owner: s.owner, acl: s.acl.clone(), kind: AclObject::Sequence }
+            Owned { owner: s.owner, acl: s.acl.clone(), kind: AclObject::Sequence, catalog_table: false }
         }
         ClassRef::SystemIndex(_) => builtin_owned(builtin::BOOTSTRAP_SUPERUSER, AclObject::Table),
     })
@@ -414,23 +426,23 @@ fn class_owned(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
 
 fn owned_namespace(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
     let n = snap.namespace(oid)?;
-    Some(Owned { owner: n.owner, acl: n.acl.clone(), kind: AclObject::Schema })
+    Some(Owned { owner: n.owner, acl: n.acl.clone(), kind: AclObject::Schema, catalog_table: false })
 }
 
 fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
     if let Some(f) = snap.function(oid) {
-        return Ok(Some(Owned { owner: f.owner, acl: f.acl.clone(), kind: AclObject::Function }));
+        return Ok(Some(Owned { owner: f.owner, acl: f.acl.clone(), kind: AclObject::Function, catalog_table: false }));
     }
     if builtin_proc(oid).is_none() {
         return Ok(None);
     }
     let acl = snap.builtin_routine_acl(oid);
-    Ok(Some(Owned { owner: builtin::BOOTSTRAP_SUPERUSER, acl, kind: AclObject::Function }))
+    Ok(Some(Owned { owner: builtin::BOOTSTRAP_SUPERUSER, acl, kind: AclObject::Function, catalog_table: false }))
 }
 
 fn owned_type(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
     let (owner, acl) = snap.type_owner_acl(snap.privilege_type(oid))?;
-    Some(Owned { owner, acl: acl.cloned(), kind: AclObject::Type })
+    Some(Owned { owner, acl: acl.cloned(), kind: AclObject::Type, catalog_table: false })
 }
 
 /// Column attnum by name (PG `convert_column_name`): dropped columns are NULL (`None`), unknown
@@ -487,16 +499,14 @@ fn column_check(
             return Ok(None);
         };
         let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
-        if mask_any(graph, user, rel.owner, &col_acl, mask)?
-            || builtin_select(snap, graph, user, oid, mask, Some(&col.name))?
-        {
+        if mask_any(graph, user, rel.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
     }
     let Some(table) = class_owned(snap, oid) else {
         return Ok(None);
     };
-    Ok(Some(table.check(graph, user, mask)? || builtin_select(snap, graph, user, oid, mask, None)?))
+    Ok(Some(table.check(graph, user, mask)?))
 }
 
 /// `has_column_privilege(current_user, relation, attnum, 'SELECT')`, as the statistics views use it.
@@ -537,25 +547,7 @@ fn class_privilege(ctx: &CatalogCallCtx, args: &[Datum], words: &[(&str, u32)], 
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(snap, env.database())?;
-    Ok(Datum::Bool(owned.check(&graph, user, mask)? || builtin_select(snap, &graph, user, oid, mask, None)?))
-}
-
-/// The `SELECT` every role holds on built-in relations, which their stored ACL does not record.
-fn builtin_select(
-    snap: &CatalogSnapshot,
-    graph: &RoleGraph,
-    user: Oid,
-    oid: Oid,
-    mask: PrivMask,
-    column: Option<&str>,
-) -> Result<bool> {
-    if oid >= pgarbor_common::FIRST_NORMAL_OID || mask.plain & acl_mode::SELECT == 0 {
-        return Ok(false);
-    }
-    match snap.relation(oid) {
-        Some(r) => acl::catalog_initial_select(graph, user, &r.name, column),
-        None => Ok(false),
-    }
+    Ok(Datum::Bool(owned.check(&graph, user, mask)?))
 }
 
 /// has_any_column_privilege: table-level OR any non-dropped column's ACL.
@@ -578,14 +570,11 @@ fn has_any_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(snap, env.database())?;
-    if table.check(&graph, user, mask)? || builtin_select(snap, &graph, user, oid, mask, None)? {
+    if table.check(&graph, user, mask)? {
         return Ok(Datum::Bool(true));
     }
     if let Some(rel) = snap.relation(oid) {
         for col in rel.columns.iter().filter(|c| !c.dropped) {
-            if builtin_select(snap, &graph, user, oid, mask, Some(&col.name))? {
-                return Ok(Datum::Bool(true));
-            }
             let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
             if mask_any(&graph, user, rel.owner, &col_acl, mask)? {
                 return Ok(Datum::Bool(true));
@@ -668,7 +657,7 @@ pub fn has_large_object_privilege(
         return Ok(Datum::Null);
     };
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
-    let owned = Owned { owner, acl, kind: AclObject::LargeObject };
+    let owned = Owned { owner, acl, kind: AclObject::LargeObject, catalog_table: false };
     Ok(Datum::Bool(owned.check(&graph, user, mask)?))
 }
 
@@ -710,7 +699,7 @@ fn resolve_database(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
             None => return Ok(None),
         },
     };
-    Ok(Some(Owned { owner: db.owner, acl: db.acl.clone(), kind: AclObject::Database }))
+    Ok(Some(Owned { owner: db.owner, acl: db.acl.clone(), kind: AclObject::Database, catalog_table: false }))
 }
 
 fn resolve_function(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
@@ -736,7 +725,7 @@ fn resolve_language(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
         }
         Ref::Id(o) => env.snapshot().language(o),
     };
-    Ok(lang.map(|l| Owned { owner: l.owner, acl: l.acl, kind: AclObject::Language }))
+    Ok(lang.map(|l| Owned { owner: l.owner, acl: l.acl, kind: AclObject::Language, catalog_table: false }))
 }
 
 fn resolve_tablespace(_env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
@@ -766,7 +755,7 @@ fn resolve_foreign_wrapper(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>
         Ref::Name(s) => Some(snap.foreign_wrapper_by_name(s).ok_or_else(|| crate::ddl::foreign::wrapper_does_not_exist(s))?),
         Ref::Id(o) => snap.foreign_wrapper(o),
     };
-    Ok(found.map(|w| Owned { owner: w.owner, acl: w.acl.clone(), kind: AclObject::ForeignDataWrapper }))
+    Ok(found.map(|w| Owned { owner: w.owner, acl: w.acl.clone(), kind: AclObject::ForeignDataWrapper, catalog_table: false }))
 }
 
 fn resolve_foreign_server(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
@@ -775,7 +764,7 @@ fn resolve_foreign_server(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>>
         Ref::Name(s) => Some(snap.foreign_server_by_name(s).ok_or_else(|| crate::ddl::foreign::server_does_not_exist(s))?),
         Ref::Id(o) => snap.foreign_server(o),
     };
-    Ok(found.map(|x| Owned { owner: x.owner, acl: x.acl.clone(), kind: AclObject::ForeignServer }))
+    Ok(found.map(|x| Owned { owner: x.owner, acl: x.acl.clone(), kind: AclObject::ForeignServer, catalog_table: false }))
 }
 
 /// has_parameter_privilege(name, priv) / (role, name, priv). An unknown parameter is not an error: it has no

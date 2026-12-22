@@ -198,7 +198,7 @@ impl<'a> Session<'a> {
     /// sorted by OID.
     fn all_relations(&self) -> Vec<&'a Relation> {
         let mut rels: Vec<&'a Relation> = self.snap.user_relations().collect();
-        rels.extend(builtin::builtin_relations().iter());
+        rels.extend(builtin::builtin_relations().iter().map(|r| self.snap.relation(r.oid).unwrap_or(r)));
         rels.sort_by_key(|r| r.oid);
         rels
     }
