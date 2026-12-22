@@ -295,18 +295,14 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
     let is_agg = matches!(resolved.kind, ProcKind::Aggregate);
-    let agg_info = if is_agg { builtin_aggregate(resolved.oid) } else { None };
-    if is_agg && agg_info.is_none() {
-        let snapshot = b.env.snapshot();
-        let normal = snapshot.aggregate_def(resolved.oid).is_some_and(|def| def.kind == b'n')
-            && snapshot.function(resolved.oid).is_some_and(|func| func.all_in());
-        if !normal {
-            return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
+    let agg_info = if is_agg {
+        match builtin_aggregate(resolved.oid) {
+            Some(info) => Some(info),
+            None => return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}"))),
         }
-        if args.is_empty() && !is_star_call(f) {
-            return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
-        }
-    }
+    } else {
+        None
+    };
     let ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
     let clauses = call_clauses(f, pos)?;
 

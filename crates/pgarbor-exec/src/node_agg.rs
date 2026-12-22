@@ -133,11 +133,8 @@ enum GroupState {
 struct CatalogCall {
     initial: Datum,
     transition: SupportFunction,
-    /// Inverse transition of the moving-aggregate implementation.
-    inverse: Option<SupportFunction>,
     final_fn: Option<SupportFunction>,
     state_type: TypeId,
-    result_type: TypeId,
     transition_types: Vec<TypeId>,
     final_types: Vec<TypeId>,
 }
@@ -182,176 +179,34 @@ impl SupportFunction {
 }
 
 impl CatalogCall {
-    /// `moving` selects the moving-aggregate implementation (`mstype`, `msfunc`, `mfinalfunc`).
-    fn resolve(cx: &ExecContext, agg: Oid, arg_types: &[TypeId], result_type: TypeId, moving: bool) -> Result<Self> {
+    fn resolve(cx: &ExecContext, call: &AggCall) -> Result<Self> {
         let env = &cx.se.env;
         let snap = env.snapshot();
-        let def = snap.aggregate_def(agg).ok_or_else(|| {
-            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("aggregate with OID {agg} does not exist"))
+        let def = snap.aggregate_def(call.agg).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("aggregate with OID {} does not exist", call.agg))
         })?;
-        let function = snap.function(agg)
-            .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {agg}")))?;
+        let function = snap.function(call.agg)
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {}", call.agg)))?;
         crate::perm::require_function_privilege(&cx.se, function)?;
 
-        let (transtype, transfn, finalfn, finalextra, initval) = if moving {
-            (def.mtranstype, def.mtransfn, def.mfinalfn, def.mfinalextra, &def.minitval)
-        } else {
-            (def.transtype, def.transfn, def.finalfn, def.finalextra, &def.initval)
-        };
-        let state_type = TypeId::of(transtype);
-        for ty in std::iter::once(&state_type).chain(arg_types).chain(std::iter::once(&result_type)) {
+        let state_type = TypeId::of(def.transtype);
+        for ty in std::iter::once(&state_type).chain(&call.arg_types).chain(std::iter::once(&call.result_type)) {
             if registry::type_info(env, ty.oid)?.typtype == b'p' {
                 return Err(PgError::unimplemented("EXE-19", "pseudo-types in user-defined aggregates"));
             }
         }
 
-        let initial = match initval {
+        let initial = match &def.initval {
             Some(text) => io::input(&IoCtx::new(env, &cx.se.io), state_type, text)?,
             None => Datum::Null,
         };
-        let transition = SupportFunction::resolve(cx, transfn, function.owner)?;
-        let final_fn = if finalfn == 0 { None } else { Some(SupportFunction::resolve(cx, finalfn, function.owner)?) };
-        let inverse = if moving { Some(SupportFunction::resolve(cx, def.minvtransfn, function.owner)?) } else { None };
+        let transition = SupportFunction::resolve(cx, def.transfn, function.owner)?;
+        let final_fn = if def.finalfn == 0 { None } else { Some(SupportFunction::resolve(cx, def.finalfn, function.owner)?) };
         let mut transition_types = vec![state_type];
-        transition_types.extend_from_slice(arg_types);
-        let final_types = if finalextra { transition_types.clone() } else { vec![state_type] };
-        Ok(Self { initial, transition, inverse, final_fn, state_type, result_type, transition_types, final_types })
+        transition_types.extend_from_slice(&call.arg_types);
+        let final_types = if def.finalextra { transition_types.clone() } else { vec![state_type] };
+        Ok(Self { initial, transition, final_fn, state_type, transition_types, final_types })
     }
-}
-
-impl CatalogCall {
-    fn advance(&self, ex: &mut Executor, value: &mut Datum, no_transition_value: &mut bool, args: &[Datum]) -> Result<()> {
-        // nodeAgg.c: a strict transition can seed from its first input if INITCOND
-        // was omitted. A NULL returned by the transition never re-enables seeding.
-        if self.transition.strict {
-            if args.iter().any(Datum::is_null) {
-                return Ok(());
-            }
-            if *no_transition_value {
-                *value = args.first().cloned().ok_or_else(|| PgError::internal("missing aggregate seed argument"))?;
-                *no_transition_value = false;
-                return Ok(());
-            }
-            if value.is_null() {
-                return Ok(());
-            }
-        }
-        let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(value.clone());
-        values.extend_from_slice(args);
-        *value = self.transition.call(ex, values, &self.transition_types, self.state_type)?;
-        *no_transition_value = false;
-        Ok(())
-    }
-
-    fn finalize(&self, ex: &mut Executor, value: &Datum) -> Result<Datum> {
-        let Some(final_fn) = &self.final_fn else { return Ok(value.clone()) };
-        // FINALFUNC_EXTRA receives NULL placeholders, even for a nonempty group.
-        let mut args = vec![value.clone()];
-        args.resize(self.final_types.len(), Datum::Null);
-        final_fn.call(ex, args, &self.final_types, self.result_type)
-    }
-}
-
-/// Transition state of a user-defined aggregate over a window frame.
-struct FrameState {
-    value: Datum,
-    no_transition_value: bool,
-    /// Rows held by a moving-aggregate state (PG `transValueCount`).
-    count: usize,
-}
-
-impl FrameState {
-    fn new(c: &CatalogCall) -> Self {
-        Self { value: c.initial.clone(), no_transition_value: c.initial.is_null(), count: 0 }
-    }
-
-    fn add(&mut self, ex: &mut Executor, c: &CatalogCall, args: &[Datum]) -> Result<()> {
-        if c.inverse.is_none() {
-            return c.advance(ex, &mut self.value, &mut self.no_transition_value, args);
-        }
-        if c.transition.strict && args.iter().any(Datum::is_null) {
-            return Ok(());
-        }
-        // A moving state starts over whenever it holds no rows.
-        let mut seed = self.count == 0 && self.value.is_null();
-        c.advance(ex, &mut self.value, &mut seed, args)?;
-        if self.value.is_null() {
-            return Err(PgError::new(
-                SqlState::NULL_VALUE_NOT_ALLOWED,
-                "moving-aggregate transition function must not return null",
-            ));
-        }
-        self.count += 1;
-        Ok(())
-    }
-
-    /// Remove the oldest row; `false` = the frame must be aggregated again.
-    fn remove(&mut self, ex: &mut Executor, c: &CatalogCall, args: &[Datum]) -> Result<bool> {
-        let Some(inverse) = &c.inverse else { return Ok(false) };
-        if inverse.strict && args.iter().any(Datum::is_null) {
-            return Ok(true);
-        }
-        if self.count <= 1 {
-            *self = Self::new(c);
-            return Ok(true);
-        }
-        let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(self.value.clone());
-        values.extend_from_slice(args);
-        self.value = inverse.call(ex, values, &c.transition_types, c.state_type)?;
-        self.count -= 1;
-        Ok(!self.value.is_null())
-    }
-}
-
-/// Results of a user-defined aggregate used as a window function, one per frame. `vals` holds each
-/// partition row's arguments (`None` = rejected by FILTER). A head that can move uses the
-/// moving-aggregate functions when the aggregate has them.
-pub(crate) fn user_window_column(
-    ex: &mut Executor,
-    agg: Oid,
-    arg_types: &[TypeId],
-    result_type: TypeId,
-    head_moves: bool,
-    vals: &[Option<Vec<Datum>>],
-    frames: &[crate::window_funcs::WinFrame],
-) -> Result<Vec<Datum>> {
-    let moving = head_moves
-        && ex.cx.se.env.snapshot().aggregate_def(agg).is_some_and(|d| d.mtransfn != 0 && d.minvtransfn != 0);
-    let call = CatalogCall::resolve(&*ex.cx, agg, arg_types, result_type, moving)?;
-    let mut out = Vec::with_capacity(frames.len());
-    let mut state = FrameState::new(&call);
-    let (mut lo, mut hi) = (0usize, 0usize);
-    let mut counter = 0u32;
-    for frame in frames {
-        let mut reuse = frame.excluded.is_empty() && frame.start >= lo && frame.start <= hi && frame.end >= hi;
-        if reuse {
-            for row in vals.iter().take(frame.start).skip(lo).flatten() {
-                if !state.remove(ex, &call, row)? {
-                    reuse = false;
-                    break;
-                }
-            }
-        }
-        if !reuse {
-            state = FrameState::new(&call);
-            hi = frame.start;
-        }
-        for i in hi.max(frame.start)..frame.end {
-            ex.tick(&mut counter)?;
-            if !frame.contains(i) {
-                continue;
-            }
-            if let Some(Some(args)) = vals.get(i) {
-                state.add(ex, &call, args)?;
-            }
-        }
-        // A state with excluded rows cannot be carried into the next frame.
-        (lo, hi) = if frame.excluded.is_empty() { (frame.start, frame.end) } else { (usize::MAX, 0) };
-        out.push(call.finalize(ex, &state.value)?);
-    }
-    Ok(out)
 }
 
 impl AggInstance {
@@ -362,7 +217,27 @@ impl AggInstance {
             }
             GroupState::Catalog { value, no_transition_value } => {
                 let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
-                catalog.advance(ex, value, no_transition_value, args)
+                // nodeAgg.c: a strict transition can seed from its first input if INITCOND
+                // was omitted. A NULL returned by the transition never re-enables seeding.
+                if catalog.transition.strict {
+                    if args.iter().any(Datum::is_null) {
+                        return Ok(());
+                    }
+                    if *no_transition_value {
+                        *value = args.first().cloned().ok_or_else(|| PgError::internal("missing aggregate seed argument"))?;
+                        *no_transition_value = false;
+                        return Ok(());
+                    }
+                    if value.is_null() {
+                        return Ok(());
+                    }
+                }
+                let mut values = Vec::with_capacity(args.len() + 1);
+                values.push(value.clone());
+                values.extend_from_slice(args);
+                *value = catalog.transition.call(ex, values, &catalog.transition_types, catalog.state_type)?;
+                *no_transition_value = false;
+                Ok(())
             }
         }
     }
@@ -428,7 +303,7 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     for call in &n.aggs {
         let mut rt = build_call(call);
         if builtin_aggregate(call.agg).is_none() {
-            rt.catalog = Some(CatalogCall::resolve(b.cx, call.agg, &call.arg_types, call.result_type, false)?);
+            rt.catalog = Some(CatalogCall::resolve(b.cx, call)?);
         }
         calls.push(rt);
     }
@@ -612,7 +487,11 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
         }
         GroupState::Catalog { value, .. } => {
             let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
-            catalog.finalize(ex, value)
+            let Some(final_fn) = &catalog.final_fn else { return Ok(value.clone()) };
+            // FINALFUNC_EXTRA receives NULL placeholders, even for a nonempty group.
+            let mut args = vec![value.clone()];
+            args.resize(catalog.final_types.len(), Datum::Null);
+            final_fn.call(ex, args, &catalog.final_types, c.call.result_type)
         }
     }
 }
