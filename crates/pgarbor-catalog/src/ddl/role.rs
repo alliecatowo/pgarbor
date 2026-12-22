@@ -148,6 +148,16 @@ fn check_password(p: &str) -> Result<Option<String>> {
     Ok(Some(p.to_string()))
 }
 
+pub const MD5_PASSWORD_WARNING: &str = "setting an MD5-encrypted password";
+
+/// PG `encrypt_password`: storing an MD5 verifier warns.
+fn md5_password_warning() -> PgError {
+    PgError::new(SqlState(*b"01P01"), MD5_PASSWORD_WARNING)
+        .with_severity(Severity::Warning)
+        .with_detail("MD5 password support is deprecated and will be removed in a future release of PostgreSQL.")
+        .with_hint("Refer to the PostgreSQL documentation for details about migrating to another password type.")
+}
+
 fn empty_password_notice() -> PgError {
     notice_msg(SqlState::SUCCESSFUL_COMPLETION, "empty string is not a valid password, clearing password".to_string())
 }
@@ -561,8 +571,10 @@ impl<'a> CatalogTxn<'a> {
         let mut password = None;
         if let Some(p) = &spec.password {
             password = check_password(p)?;
-            if password.is_none() {
-                self.notice(empty_password_notice());
+            match &password {
+                None => self.notice(empty_password_notice()),
+                Some(v) if v.starts_with("md5") => self.notice(md5_password_warning()),
+                Some(_) => {}
             }
         }
 
@@ -686,8 +698,10 @@ impl<'a> CatalogTxn<'a> {
             Some(None) => Some(None),
             Some(Some(p)) => {
                 let v = check_password(p)?;
-                if v.is_none() {
-                    self.notice(empty_password_notice());
+                match &v {
+                    None => self.notice(empty_password_notice()),
+                    Some(v) if v.starts_with("md5") => self.notice(md5_password_warning()),
+                    Some(_) => {}
                 }
                 Some(v)
             }
