@@ -61,6 +61,7 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
+use crate::contrib::Order;
 use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::HashSet;
@@ -528,7 +529,14 @@ fn encode_body(
             } else if let Some(order) = env.type_order(base) {
                 match d {
                     Datum::Text(value) => {
-                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(value)?), declared_elems, out)?;
+                        let key = order.key(value)?;
+                        // citext sorts by the collation; its own bytes then tell unequal values apart.
+                        if order == Order::Citext {
+                            if let TextOrder::Icu(c) = env.text_order() {
+                                put_bytes(out, &c.sort_key(&String::from_utf8_lossy(&key)));
+                            }
+                        }
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(key), declared_elems, out)?;
                     }
                     _ => return Err(type_mismatch("text", d)),
                 }
