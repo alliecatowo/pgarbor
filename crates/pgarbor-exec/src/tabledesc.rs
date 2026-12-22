@@ -390,7 +390,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_key_text(&stored.sql)),
+        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
         None => (None, k.name.clone()),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })

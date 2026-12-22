@@ -121,13 +121,24 @@ fn flatten_reloptions(opts: &[String]) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
-/// How an index expression key is printed by `pg_get_indexdef` and in the `Key (...)=(...)` error
-/// detail (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
+/// How an index expression key is printed by `pg_get_indexdef` (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
 pub fn index_expr_key_text(sql: &str) -> String {
     if looks_like_function(sql) {
         sql.to_string()
     } else {
         format!("({sql})")
+    }
+}
+
+/// An index expression key as the `Key (...)=(...)` error detail prints it. PG deparses it in pretty
+/// mode, without the parentheses the stored text of an operator expression already has, and then wraps
+/// it: text that one pair already encloses is therefore not wrapped again.
+pub fn index_expr_detail_text(sql: &str) -> String {
+    // `f(...)` looks like a function exactly when one pair of parentheses encloses all of `(...)`.
+    if sql.starts_with('(') && looks_like_function(&format!("f{sql}")) {
+        sql.to_string()
+    } else {
+        index_expr_key_text(sql)
     }
 }
 
@@ -1091,6 +1102,8 @@ mod tests {
         assert_eq!(index_expr_key_text("1"), "(1)");
         assert_eq!(index_expr_key_text("f1 || f2"), "(f1 || f2)");
         assert_eq!(index_expr_key_text("now()::text"), "(now()::text)");
+        assert_eq!(index_expr_detail_text("(f1 || f2)"), "(f1 || f2)");
+        assert_eq!(index_expr_detail_text("(a) || (b)"), "((a) || (b))");
     }
 
     #[test]

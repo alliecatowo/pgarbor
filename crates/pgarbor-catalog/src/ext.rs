@@ -809,6 +809,12 @@ impl CatalogEnv {
             .map(|a| a.oid)
             .or_else(|| self.snapshot().user_access_method_by_name(name).map(|a| a.oid))
     }
+    /// Name of the built-in or user-defined access method `oid`.
+    pub fn access_method_display_name(&self, oid: Oid) -> Option<String> {
+        builtin::ACCESS_METHODS.iter().find(|a| a.oid == oid).map(|a| a.name.to_string()).or_else(|| {
+            self.snapshot().user_access_methods().into_iter().find(|a| a.oid == oid).map(|a| a.name)
+        })
+    }
     /// Access method name by OID.
     pub fn access_method_name(&self, oid: Oid) -> Option<&'static str> {
         builtin::ACCESS_METHODS.iter().find(|a| a.oid == oid).map(|a| a.name)
