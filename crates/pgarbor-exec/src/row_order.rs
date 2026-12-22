@@ -11,10 +11,13 @@
 //! Rows an older PGArbor updated have a slot but no mark. They stay where their row id is until they are
 //! written again.
 use std::collections::VecDeque;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
-use pgarbor_common::rowver::{position_key, position_value, positions_key, split_position};
+use pgarbor_common::rowver::{encode_free_slots, position_key, position_value, positions_key, split_position};
 use pgarbor_common::{Oid, Result, RowHeader};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::txn::TxnSnapshot;
+use pgarbor_core::WaitPolicy;
 
 use crate::context::ExecContext;
 use crate::rowstore::{row_key, SCAN_BATCH};
@@ -177,6 +180,81 @@ pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, uppe
     }
 }
 
+/// Finds the slots of a table that no row uses, for VACUUM: give it every row.
+#[derive(Debug)]
+pub(crate) struct UsedSlots {
+    /// The slots from here on are of versions written since VACUUM started.
+    end: u64,
+    runs: Vec<Range<u64>>,
+    /// The slots that were free before.
+    free: Vec<Range<u64>>,
+}
+
+impl UsedSlots {
+    /// Start looking, if no other transaction is in the way: until the returned snapshot is given back
+    /// (`end_latest_read`), reads see every row that has a slot below the end.
+    pub(crate) fn begin(cx: &mut ExecContext, relid: Oid) -> Result<Option<(UsedSlots, Option<TxnSnapshot>)>> {
+        // With this lock no transaction has written rows that nobody sees yet.
+        if !cx.txn.lock_relation(relid, LockMode::Share, WaitPolicy::SkipLocked)? {
+            return Ok(None);
+        }
+        let begun = (|| {
+            let Some((end, free)) = cx.txn.begin_free_slots(relid)? else { return Ok(None) };
+            Ok(Some((UsedSlots { end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
+        })();
+        cx.txn.unlock_relation(relid, LockMode::Share)?;
+        begun
+    }
+
+    /// A version occupies its own slot and, as the start of a chain of heap-only updates, that of its root
+    /// (PG keeps a redirecting line pointer there).
+    pub(crate) fn add(&mut self, version: &RowHeader) {
+        for slot in [version.root, version.slot] {
+            match self.runs.last_mut() {
+                Some(run) if run.end == slot => run.end += 1,
+                Some(run) if run.contains(&slot) => {}
+                _ => self.runs.push(slot..slot.saturating_add(1)),
+            }
+        }
+    }
+
+    /// The other slots, ascending. `keep_dead`: VACUUM left the line pointers of dead rows because indexes
+    /// still refer to them, so only slots that were free before are.
+    pub(crate) fn free(mut self, keep_dead: bool) -> Vec<Range<u64>> {
+        if keep_dead {
+            self.runs.extend(gaps(self.free, self.end));
+        }
+        gaps(self.runs, self.end)
+    }
+}
+
+/// The slots from 1 to `end` outside `runs`.
+fn gaps(mut runs: Vec<Range<u64>>, end: u64) -> Vec<Range<u64>> {
+    runs.sort_unstable_by_key(|r| r.start);
+    let mut gaps = Vec::new();
+    let mut next = 1;
+    for run in runs.into_iter().chain(std::iter::once(end..end)) {
+        let start = run.start.min(end);
+        if next < start {
+            gaps.push(next..start);
+        }
+        next = next.max(run.end);
+    }
+    gaps
+}
+
+/// VACUUM is done with `relid`: new versions fill these slots first.
+pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, free: &[Range<u64>]) -> Result<()> {
+    let key = positions_key(relid);
+    if !free.is_empty() {
+        cx.txn.put(&key, &encode_free_slots(free))?;
+    } else if cx.txn.get(&key)?.is_some() {
+        cx.txn.delete(&key)?;
+    }
+    cx.txn.free_slots(relid, free);
+    Ok(())
+}
+
 /// Which of the rows, given by row id in their physical order, may stay in place: the most that also
 /// ascend by row id (the longest increasing subsequence).
 pub(crate) fn in_place(rowids: impl ExactSizeIterator<Item = u64> + Clone) -> Vec<bool> {
@@ -211,6 +289,22 @@ mod tests {
         assert_eq!(stays(&[1, 2, 5]), [true, true, true]);
         assert_eq!(stays(&[1, 2, 4, 5, 3]), [true, true, true, true, false]);
         assert_eq!(stays(&[9, 1, 2, 3]), [false, true, true, true]);
+    }
+
+    #[test]
+    fn a_redirected_slot_is_not_free() {
+        let mut used = UsedSlots { end: 14, runs: Vec::new(), free: vec![9..10, 12..13] };
+        let at = |slot, root| RowHeader { root, ..RowHeader::new(9, 0, slot) };
+        // The rows of PostgreSQL 18's answer to the statements of `vacuumed_space_is_filled_first`.
+        for version in [at(7, 1), at(10, 10), at(8, 3), at(4, 4), at(5, 5), at(6, 6)] {
+            used.add(&version);
+        }
+        let runs = used.runs.clone();
+        assert_eq!(used.free(false), [2..3, 9..10, 11..14]);
+        assert_eq!(UsedSlots { end: 14, runs, free: vec![9..10, 12..13] }.free(true), [9..10, 12..13]);
+        assert_eq!(gaps(Vec::new(), 1), []);
+        // A version written since VACUUM started.
+        assert_eq!(gaps(vec![5..6], 3), [1..3]);
     }
 
     #[test]

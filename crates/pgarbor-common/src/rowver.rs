@@ -10,6 +10,7 @@
 //! `varint` is unsigned LEB128. Values written before row versions have no header: they start with a
 //! tuple format byte (0x01, 0x02), which no header byte equals. [`RowHeader::frozen`] describes them.
 use crate::error::{PgError, Result};
+use std::ops::Range;
 
 /// PG `FrozenTransactionId`: the inserter of a row that is older than every transaction id in use.
 pub const FROZEN_XID: u64 = 2;
@@ -159,6 +160,29 @@ pub fn split_position(key: &[u8], value: &[u8]) -> Result<(u64, u64)> {
     Ok((number(slot)?, number(value)?))
 }
 
+/// Value of [`positions_key`]: runs of slots without a row, ascending.
+pub fn encode_free_slots(runs: &[Range<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut before = 0;
+    for run in runs.iter().filter(|r| !r.is_empty()) {
+        put_varint(&mut out, run.start.wrapping_sub(before));
+        put_varint(&mut out, run.end - run.start);
+        before = run.end;
+    }
+    out
+}
+
+pub fn decode_free_slots(mut value: &[u8]) -> Result<Vec<Range<u64>>> {
+    let mut runs = Vec::new();
+    let mut before = 0u64;
+    while !value.is_empty() {
+        let start = before.checked_add(take_varint(&mut value)?).ok_or_else(bad_position)?;
+        before = start.checked_add(take_varint(&mut value)?).ok_or_else(bad_position)?;
+        runs.push(start..before);
+    }
+    Ok(runs)
+}
+
 fn bad_position() -> PgError {
     PgError::corruption("invalid row position record")
 }
@@ -229,6 +253,15 @@ mod tests {
         let mut stored = Vec::new();
         RowHeader::new(100, 0, 41).encode(41, &mut stored);
         assert_eq!(stored, [0xA8, 100]);
+    }
+
+    #[test]
+    fn free_slots_round_trip() -> Result<()> {
+        for runs in [&[][..], &[1..2], &[3..9, 10..11, 1 << 40..u64::MAX]] {
+            assert_eq!(decode_free_slots(&encode_free_slots(runs))?, runs);
+        }
+        assert!(decode_free_slots(&[1]).is_err());
+        Ok(())
     }
 
     #[test]

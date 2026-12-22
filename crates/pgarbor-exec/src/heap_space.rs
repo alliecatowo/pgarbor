@@ -271,10 +271,9 @@ impl Update {
         Ok(Update { entry, size, changed: changed.contains(&true) })
     }
 
-    /// Rows of the new version's size on a page, if the version needs no index entry on its old one.
-    pub(crate) fn heap_only(&self) -> Option<u64> {
-        let rows = CAPACITY / (max_align(self.size) + LINE_POINTER);
-        (!self.entry).then_some(rows.max(1) as u64)
+    pub(crate) fn placement(&self) -> crate::rowstore::Placement {
+        let per_page = CAPACITY / (max_align(self.size) + LINE_POINTER);
+        crate::rowstore::Placement { per_page: per_page as u64, heap_only: !self.entry }
     }
 }
 
@@ -850,6 +849,11 @@ impl HeapSpace {
 }
 
 impl Vacuumed {
+    /// The line pointers of dead rows stay.
+    pub(crate) fn keeps_dead(&self) -> bool {
+        self.keep_entries
+    }
+
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.
     pub(crate) fn apply(self, cx: &mut ExecContext, indexes: &[(Oid, u32, u32)]) -> Result<()> {
         if self.records {

@@ -32,10 +32,10 @@ fn begin(e: &Arc<Engine>, s: &SessionHandle) -> Txn {
 
 fn insert(t: &mut Txn) -> (u64, RowHeader) {
     let cid = t.next_command().unwrap();
-    let (rowids, slots) = t.alloc_rows(T, 1).unwrap();
-    let header = RowHeader::new(t.write_xid(), cid, slots.start);
-    store(t, rowids.start, &header);
-    (rowids.start, header)
+    let (rowid, slot, moved) = t.alloc_rows(T, 1).unwrap().row(0);
+    let header = RowHeader { moved, ..RowHeader::new(t.write_xid(), cid, slot) };
+    store(t, rowid, &header);
+    (rowid, header)
 }
 
 fn store(t: &mut Txn, rowid: u64, header: &RowHeader) {

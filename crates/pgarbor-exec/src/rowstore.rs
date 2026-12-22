@@ -138,10 +138,10 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     // Encode first so that a malformed row burns no row id.
     let tuple = encode_row(td, row)?;
     let cid = ex.output_command()?;
-    let (rowids, slots) = ex.txn().alloc_rows(td.oid, 1)?;
-    let (rowid, slot) = (rowids.start, slots.start);
-    let header = RowHeader::new(ex.txn().write_xid(), cid, slot);
+    let (rowid, slot, moved) = ex.txn().alloc_rows(td.oid, 1)?.row(0);
+    let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &tuple))?;
+    row_order::place(ex.cx, td.oid, rowid, &header)?;
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(rowid)
 }
@@ -158,7 +158,8 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
     }
     let n = rows.len() as u64;
     let cid = ex.output_command()?;
-    let (range, slots) = ex.txn().alloc_rows(td.oid, n)?;
+    let new = ex.txn().alloc_rows(td.oid, n)?;
+    let range = &new.rowids;
     let xmin = ex.txn().write_xid();
     if range.end.checked_sub(range.start) != Some(n) {
         return Err(PgError::internal(format!(
@@ -173,9 +174,10 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         if i > 0 && i % 1024 == 0 {
             ex.check_interrupts()?;
         }
-        let rowid = range.start + i as u64;
-        let header = RowHeader::new(xmin, cid, slots.start + i as u64);
+        let (rowid, slot, moved) = new.row(i);
+        let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
         ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, value))?;
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
         ids.push(rowid);
     }
     Ok(ids)
@@ -238,25 +240,47 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, None)
+    let anywhere = Placement { per_page: pgarbor_types::tid::OFFSETS_PER_BLOCK, heap_only: false };
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere)
 }
 
-/// Store a row using the mode selected by the current UPDATE. `heap_only`: no index needs an entry for the
-/// new version if it is on the page of the old one, which holds this many such rows.
+/// Where an UPDATE may put the new version.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placement {
+    /// Versions of its size that fit a page.
+    pub per_page: u64,
+    /// No index needs an entry for it if it is on the page of the old one.
+    pub heap_only: bool,
+}
+
+impl Placement {
+    /// The slots on the page of `slot`.
+    fn page(&self, slot: u64) -> std::ops::Range<u64> {
+        let rows = self.per_page.max(1);
+        let start = slot.saturating_sub(1) / rows * rows + 1;
+        start..start.saturating_add(rows)
+    }
+}
+
+/// Store a row using the mode selected by the current UPDATE.
 pub(crate) fn write_row_locked(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,
     row: &[Datum],
     mode: LockMode,
-    heap_only: Option<u64>,
+    placement: Placement,
 ) -> Result<()> {
     let tuple = encode_row(td, row)?;
     let old = current_version(ex, td.oid, rowid)?;
     let cid = ex.output_command()?;
-    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
+    let page = old.map(|old| placement.page(old.slot));
+    let slot = match page.clone() {
+        Some(page) => ex.txn().alloc_slot_near(td.oid, page)?,
+        None => ex.txn().alloc_slots(td.oid, 1)?.start,
+    };
     let xmin = ex.txn().write_xid();
-    // The row id does not tell that the row is after all others now.
+    // The row id does not tell where the row is now.
     let mut header = RowHeader { moved: true, ..RowHeader::new(xmin, cid, slot) };
     let Some(old) = old else {
         ex.txn().put(&row_key(td.oid, rowid), &stored(&header, rowid, &tuple))?;
@@ -264,11 +288,8 @@ pub(crate) fn write_row_locked(
         ex.rt.versions.wrote(td.oid, rowid, header);
         return Ok(());
     };
-    if let Some(rows) = heap_only {
-        let page = |slot: u64| slot.saturating_sub(1) / rows.max(1);
-        if page(old.root) == page(slot) {
-            header.root = old.root;
-        }
+    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+        header.root = old.root;
     }
     let key = row_key(td.oid, rowid);
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.

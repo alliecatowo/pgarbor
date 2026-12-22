@@ -58,7 +58,7 @@ values, so applied rows get versions of the target branch.
 
 ## Known differences from PostgreSQL 18.6
 
-- Blocks hold 291 rows whatever their width, and space of dead versions is not reused after VACUUM.
+- Blocks hold 291 rows whatever their width. (VACUUM makes space for new versions since `exec-row-order.md`.)
 - (The order of a sequential scan is that of the slots since `exec-row-order.md`.)
 - `ctid = ...` is a filter on a sequential scan. There is no Tid Scan or Tid Range Scan.
 - Marks are lost when the file is closed, and the oldest finished ones above 65536 runs: `xmax` reads 0, as after a

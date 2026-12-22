@@ -271,7 +271,7 @@ pub(crate) fn store_update(
     constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     let update = crate::heap_space::Update::of(ex, td, old_row, &new_row)?;
-    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.heap_only())?;
+    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement())?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;

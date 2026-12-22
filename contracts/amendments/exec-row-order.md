@@ -18,6 +18,14 @@ after the others, and that is where the next scan finds it. Rows stay keyed by r
 - Files of older versions stay readable. A row they updated has a slot but no mark: it is scanned where its row id
   is until it is written again. An older PGArbor cannot read rows with the new flags.
 
+- VACUUM (not FULL) looks for the slots below the table's slot counter that are neither the `slot` nor the `root` of
+  a row, while no other transaction is open. It stores them as runs under `00 00 00 03 "pos:" [relation u32 BE]`
+  (`rowver::encode_free_slots`) and gives them to the slot counters in memory. A process that opens the file takes the
+  stored runs less the slots of `pos:` records. If VACUUM keeps dead line pointers (`INDEX_CLEANUP`, few pages),
+  only slots that were free before stay free.
+- `Txn::alloc_rows` returns `NewRows`: the first rows fill free slots, lowest first, and are marked. `alloc_slot_near`
+  prefers a free slot on the page of the old version.
+
 ## Read
 
 - `HeapCursor::new` and `for_query` merge the rows in place with the marked ones by slot. `by_rowid` and `seek` keep
@@ -29,5 +37,7 @@ after the others, and that is where the next scan finds it. Rows stay keyed by r
 ## Known differences from PostgreSQL 18.6
 
 - An index scan returns rows with equal keys by row id, not by `ctid`.
-- Page pruning does not free line pointers before a VACUUM, and `ctid` still counts 291 rows to a block, so on
-  tables with fillfactor below 100 or many updates of wide rows the new version can be in another place.
+- Page pruning does not free line pointers before a VACUUM, and `ctid` still counts 291 rows to a block. So with a
+  fillfactor below 100, or many updates that fill a page, the new version can be in another place, and a row that is
+  too wide for the space VACUUM freed is put there all the same.
+- VACUUM frees no slot while any other session has a transaction open, even one without a snapshot.
