@@ -679,7 +679,7 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             let call = pg_call(b, "extract", vec![field_arg, src], pos, ec)?;
             Ok(mark_sql_extract(call))
         }
-        Expr::Substring { expr, substring_from, substring_for, shorthand, .. } => {
+        Expr::Substring { expr, substring_from, substring_for, special, shorthand } => {
             let mut args = vec![bind_arg(b, expr, ec)?];
             if let Some(from) = substring_from {
                 args.push(bind_arg(b, from, ec)?);
@@ -706,12 +706,16 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             let name = if *shorthand { "substr" } else { "substring" };
             // Comma form, or no FROM/FOR: gram.y reads `SUBSTRING(...)`/`SUBSTR(...)` as an ordinary
             // call, so resolution errors are reported at the function name rather than at the argument.
-            let call_pos = if *shorthand || (substring_from.is_none() && substring_for.is_none()) {
+            let plain = *shorthand || *special || (substring_from.is_none() && substring_for.is_none());
+            let call_pos = if plain {
                 substring_keyword_pos(b.src, expr).or(pos)
             } else {
                 pos
             };
-            pg_call(b, name, args, call_pos, ec)
+            // Only the FROM/FOR syntax names `pg_catalog.substring`.
+            let schema = (!plain).then_some(PG_CATALOG);
+            let n = args.len();
+            resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
