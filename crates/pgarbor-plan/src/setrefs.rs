@@ -995,6 +995,7 @@ mod tests {
     fn scan(rt: u32, ncols: u32) -> PlanNode {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
             oid: 16384,
             schema: "public".to_string(),
             name: "t".to_string(),

@@ -662,6 +662,7 @@ mod tests {
     fn seq_scan(filter: Option<BoundExpr>, with_rowid: bool) -> PlanNode {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
             oid: 16400,
             schema: "public".to_string(),
             name: "t".to_string(),
