@@ -391,6 +391,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_index_options(&mut self, index: Oid, set: &[String], reset: &[String]) -> Result<()> {
         let env = self.env()?;
         let idx = index_of(&env, index)?;
+        if self.snapshot()?.class_identity(index).is_some_and(|(_, _, k)| k == RelKind::PartitionedIndex) {
+            let action = if set.is_empty() { "RESET" } else { "SET" };
+            return Err(errors::alter_action_not_supported(action, &idx.name, "partitioned indexes"));
+        }
         self.require_owner(&ObjectAddress::relation(index))?;
         let new_set = index_am::validate_options(idx.method, set)?;
         let mut opts = idx.options.clone();
@@ -518,7 +522,8 @@ fn index_of(env: &CatalogEnv, index: Oid) -> Result<Index> {
 fn relkind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table | RelKind::PartitionedTable => "tables",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::Sequence => "sequences",
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
@@ -530,7 +535,7 @@ fn relkind_plural(kind: RelKind) -> &'static str {
 
 /// `format_type_be`-style name (no typmod) for error messages.
 fn type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
-    format_type(env, oid, -1)
+    Ok(pgarbor_types::names::display_name(env, oid))
 }
 
 /// Type OID of a system column by name (PG `SystemAttributeDefinition`).
@@ -679,6 +684,13 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     for ks in &spec.keys {
         let key = resolve_key(env, rel, ks, am)?;
         index_am::require_key_rule(env, key.opclass, key.type_id)?;
+        // An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they
+        // name the default. PG says so only after the key and its operator class are found.
+        if !spec.method.can_order() && (ks.sort_written || ks.nulls_first.is_some()) {
+            let what = if ks.sort_written { "ASC/DESC options" } else { "NULLS FIRST/LAST options" };
+            let name = env.access_method_display_name(am).ok_or_else(|| errors::cache_lookup_failed("access method", am))?;
+            return Err(index_am::unsupported(&name, what));
+        }
         pre.push(key);
     }
     for name in &spec.include {
@@ -741,6 +753,7 @@ mod tests {
             opclass: None,
             collation: None,
             descending: false,
+            sort_written: false,
             nulls_first: None,
         }
     }

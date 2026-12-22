@@ -75,7 +75,7 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
-use crate::ir::{WindowFunc,
+use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
     Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CastExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
@@ -506,6 +506,12 @@ pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut Strin
 
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     pgarbor_common::stack::check()?;
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+        if let Some(name) = ctx.namer.merged_column(e) {
+            out.push_str(&name);
+            return Ok(());
+        }
+    }
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
         ExprKind::SqlJson(j) => super::json::sql_json(ctx, j, e.ty, out),
@@ -547,7 +553,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::NullTest(n) => {
             own_paren(ctx, '(', out);
             operand(ctx, &n.arg, Parent::Other, true, out)?;
-            out.push_str(if n.is_null { " IS NULL" } else { " IS NOT NULL" });
+            // A scalar test of a composite value has no `IS NULL` spelling (PG `get_rule_expr`).
+            let composite = !n.row_semantics
+                && (n.arg.ty.oid == pgarbor_types::oids::RECORD
+                    || pgarbor_types::registry::type_info(ctx.env, n.arg.ty.oid).is_ok_and(|t| t.is_composite()));
+            out.push_str(match (composite, n.is_null) {
+                (false, true) => " IS NULL",
+                (false, false) => " IS NOT NULL",
+                (true, true) => " IS NOT DISTINCT FROM NULL",
+                (true, false) => " IS DISTINCT FROM NULL",
+            });
             own_paren(ctx, ')', out);
             Ok(())
         }
@@ -899,9 +914,48 @@ fn case_expr(ctx: &DeparseCtx, e: &BoundExpr, c: &CaseExpr, out: &mut String) ->
 }
 
 fn push_query(ctx: &DeparseCtx, q: &BoundQuery, out: &mut String) -> Result<()> {
-    let text = deparse_query_inline(ctx, q)?;
+    let values = written_values(q);
+    let text = deparse_query_inline(ctx, values.as_ref().unwrap_or(q))?;
     out.push_str(&text);
     Ok(())
+}
+
+/// A sub-link written as `(VALUES ...)` is parsed as `SELECT * FROM (VALUES ...) "*VALUES*"`
+/// (`parser::values_subqueries`); this gives back the query as written.
+fn written_values(q: &BoundQuery) -> Option<BoundQuery> {
+    let QueryBody::Select(sel) = &q.body else { return None };
+    let [entry] = sel.range_table.as_slice() else { return None };
+    let all_columns = sel.target_list.iter().filter(|t| !t.junk).count() == entry.columns.len()
+        && sel.target_list.iter().enumerate().all(|(i, t)| {
+            matches!(&t.expr.kind, ExprKind::Column(c) if c.levels_up == 0 && usize::try_from(c.attnum).is_ok_and(|n| n == i + 1))
+        });
+    let bare = all_columns
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && sel.windows.is_empty()
+        && sel.distinct == DistinctSpec::None
+        && q.ctes.is_empty();
+    if !bare {
+        return None;
+    }
+    match &entry.kind {
+        RangeKind::Values { values } if entry.alias == "*VALUES*" => {
+            Some(BoundQuery { body: QueryBody::Values(values.clone()), ..q.clone() })
+        }
+        // `(VALUES ... ORDER BY 1)` keeps its tail inside.
+        RangeKind::Subquery { query }
+            if matches!(entry.alias.as_str(), "*VALUES*" | "unnamed_subquery")
+                && matches!(query.body, QueryBody::Values(_))
+                && q.order_by.is_empty()
+                && q.limit.is_none()
+                && q.offset.is_none() =>
+        {
+            Some((**query).clone())
+        }
+        _ => None,
+    }
 }
 
 fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {

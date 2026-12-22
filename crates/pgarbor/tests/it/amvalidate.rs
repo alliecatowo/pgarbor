@@ -29,7 +29,7 @@ fn check(s: &mut Session, name: &str, am: &str, valid: bool, want: &[&str]) {
 fn builtin_and_bundled_classes_are_valid() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    for name in ["btree_gin", "btree_gist", "citext", "cube", "hstore", "ltree", "pg_trgm"] {
+    for name in ["btree_gin", "btree_gist", "citext", "cube", "hstore", "intarray", "ltree", "pg_trgm"] {
         execute(&mut s, &format!("CREATE EXTENSION {name}"));
     }
     let output = s.simple_query("SELECT opcname::text FROM pg_opclass WHERE NOT amvalidate(oid)").unwrap();

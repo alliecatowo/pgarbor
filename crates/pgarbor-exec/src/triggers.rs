@@ -355,10 +355,15 @@ fn run_before_row(
         match run_trigger(cx, trigger, td, event, old, new, updated, TransitionTables::default())? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
+                let mut changed = false;
                 let live_slots =
                     row.iter_mut().zip(&td.cols).filter_map(|(slot, col)| (!col.dropped).then_some(slot));
                 for (slot, value) in live_slots.zip(values) {
+                    changed |= *slot != value;
                     *slot = value;
+                }
+                if changed && event == TriggerEvent::Insert && trigger.parent != Oid::default() {
+                    check_stays_in_partition(cx, td, trigger, &row)?;
                 }
                 // PL/pgSQL hands each BEFORE UPDATE trigger a NEW without generated values
                 // (`plpgsql_exec_trigger`); an INSERT carries over what the previous one assigned.
@@ -374,6 +379,24 @@ fn run_before_row(
         clear_generated(td, &mut row);
     }
     Ok(Some((row, true)))
+}
+
+/// A trigger cloned from a partitioned table may not move the row out of the partition it was routed to
+/// (PG `ExecBRInsertTriggers`). Its own triggers only meet the partition constraint afterwards.
+fn check_stays_in_partition(cx: &mut ExecContext, td: &TableDesc, trigger: &Trigger, row: &[Datum]) -> Result<()> {
+    let mut rt = Runtime::default();
+    if crate::partition::check_partition_constraint(&mut Executor::new(&mut rt, cx), td, row)? {
+        return Ok(());
+    }
+    let mut e = PgError::new(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
+    );
+    e.detail = Some(format!(
+        "Before executing trigger \"{}\", the row was to be in partition \"{}.{}\".",
+        trigger.name, td.schema, td.name
+    ));
+    Err(e)
 }
 
 /// Fire the INSTEAD OF triggers of a view for one row (`old` None = INSERT, `new` None = DELETE), each

@@ -420,6 +420,14 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
                 push(out, me, *d, DepType::Normal);
             }
         }
+        // The key's columns are internal parts of the table: whatever would drop one (a cascaded
+        // type, say) drops the whole table.
+        let in_exprs = k.exprs.iter().flat_map(|e| &e.depends_on);
+        let in_exprs = in_exprs.filter(|d| d.class == ObjClass::Relation && d.oid == r.oid).map(|d| d.sub_id);
+        for sub_id in k.columns.iter().map(|c| i32::from(*c)).chain(in_exprs).filter(|c| *c > 0) {
+            let column = ObjectAddress { class: ObjClass::Relation, oid: r.oid, sub_id };
+            push(out, column, ObjectAddress::relation(r.oid), DepType::Internal);
+        }
     }
 }
 
@@ -477,6 +485,13 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     if let Some(p) = &i.predicate {
         for d in &p.depends_on {
             expr_dep(out, d, &mut has_column_ref);
+        }
+    }
+    // A constraint's `conkey` lists only key columns, but its INCLUDE columns take it along too
+    // (PG `CreateConstraintEntry` records every index attribute).
+    if let Some(c) = i.constraint {
+        for att in i.include_columns().iter().filter_map(|k| k.column) {
+            push(out, ObjectAddress::constraint(c), ObjectAddress::column(i.table, att), DepType::Auto);
         }
     }
     if !has_column_ref {
@@ -899,7 +914,7 @@ mod derive_tests {
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation {
             tablespace: 0,
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.into(),
             namespace: NS,
@@ -954,6 +969,7 @@ mod derive_tests {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,

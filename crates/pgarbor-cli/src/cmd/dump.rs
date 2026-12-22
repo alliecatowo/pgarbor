@@ -12,12 +12,6 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
     if ctx.json && args.output.is_none() {
         return Err(CliError::usage("--json requires --output for dump"));
     }
-    if args.copy {
-        return Err(CliError::from(PgError::unimplemented(
-            "CLI-26",
-            "dump --copy needs COPY streaming (not implemented yet)",
-        )));
-    }
     let target = crate::paths::resolve_target(args.file.as_deref(), &args.target)?;
     let db = crate::open::open_database(&target.db_path, &crate::open::OpenSpec::read_only())?;
     let branch = crate::paths::bind_branch(&db, &target)?;
@@ -110,7 +104,6 @@ mod tests {
         assert!(err.hint.as_deref().is_some_and(|h| h.contains("rerun dump")));
         assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
         assert_eq!(relkind_name("S"), "sequence");
-        assert_eq!(typtype_name("e"), "enum");
     }
 }
 
@@ -138,9 +131,6 @@ fn refuse(blockers: &[String]) -> CliError {
 }
 fn relkind_name(kind: &str) -> &'static str {
     match kind {"r"=>"table","i"=>"index","S"=>"sequence","v"=>"view","m"=>"materialized view","c"=>"composite type","f"=>"foreign table","p"=>"partitioned table","I"=>"partitioned index",_=>"relation"}
-}
-fn typtype_name(kind: &str) -> &'static str {
-    match kind {"e"=>"enum","d"=>"domain","r"=>"range","m"=>"multirange",_=>"type"}
 }
 pub(super) fn qualified_name(schema: &str, name: &str) -> CliResult<String> {Ok(format!("{}.{}",quote_ident(schema)?,quote_ident(name)?))}
 
@@ -184,7 +174,7 @@ fn omitted_relations(s: &mut pgarbor::Session, relations: &[Vec<Option<String>>]
     let mut omitted=Vec::new();
     for r in text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltype, t.typarray FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_type t ON t.oid=c.reltype WHERE c.oid>=16384")? {
         let oid=required(&r,0)?;
-        if relations.iter().any(|listed|listed.first().and_then(|v|v.as_deref())==Some(oid)) {continue;}
+        if relations.iter().any(|listed|listed.first().and_then(|v|v.as_deref())==Some(oid) && !matches!(listed.get(3).and_then(|v|v.as_deref()),Some("v"|"m"))) {continue;}
         let number=|slot:usize|->CliResult<u32> {r.get(slot).and_then(|v|v.as_deref()).map_or(Ok(0),|v|v.parse().map_err(|_|CliError::internal("invalid catalog oid")))};
         omitted.push(super::dump_data::Omitted {
             oid:number(0)?,
@@ -393,8 +383,12 @@ struct RoutineDdl {
 /// The user's functions and procedures. Those the dump cannot reproduce are added to `blockers`.
 fn read_routines(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<RoutineDdl>> {
     let mut routines=Vec::new();
+    // A type's constructor functions are created with the type (PG: an internal dependency).
+    let constructors: std::collections::HashSet<String> = text_rows(s,"SELECT objid FROM pg_depend WHERE classid=1255 AND refclassid=1247 AND deptype='i'")?
+        .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
     for p in text_rows(s,"SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY p.oid")? {
         let oid=required(&p,0)?.to_owned();
+        if constructors.contains(&oid) {continue;}
         let qualified=qualified_name(required(&p,1)?,required(&p,2)?)?;
         if !matches!(required(&p,3)?,"f"|"p") {blockers.push(format!("{qualified} (routine): aggregate or window function"));continue;}
         if required(&p,4)?!="10" || p.get(5).is_some_and(Option::is_some) {blockers.push(format!("{qualified} (routine): custom ownership or privileges"));continue;}
@@ -428,13 +422,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let mut blockers:Vec<String>=Vec::new();
     for r in &relations {
         let kind=required(r,3)?;let object=qualified_name(required(r,1)?,required(r,2)?)?;let what=relkind_name(kind);
-        if !matches!(kind,"r"|"i"|"S") {blockers.push(format!("{object} ({what})"));continue;}
-        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if kind=="r" {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
+        // A composite type's relation is dumped as its type.
+        if kind=="c" {continue;}
+        if !matches!(kind,"r"|"i"|"S"|"v"|"m") {blockers.push(format!("{object} ({what})"));continue;}
+        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if matches!(kind,"r"|"m") {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
         if required(r,4)?=="t" || required(r,5)?=="t" || r.get(6).is_some_and(Option::is_some) {blockers.push(format!("{object} ({what}): row security or custom relation privileges"));}
     }
-    for t in text_rows(s,"SELECT n.nspname, t.typname, t.typtype FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND t.typtype IN ('e','d','r','m') ORDER BY n.nspname, t.typname")? {
-        blockers.push(format!("{} ({})",qualified_name(required(&t,0)?,required(&t,1)?)?,typtype_name(required(&t,2)?)));
-    }
+    let types=super::dump_objects::types(s,&mut blockers)?;
     let mut routines=read_routines(s,&mut blockers)?;
     let triggers=read_triggers(s,&mut blockers)?;
     for d in text_rows(s,"SELECT objoid FROM pg_description WHERE objoid >= 16384 ORDER BY objoid")? {
@@ -467,7 +461,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_tablespace WHERE oid >= 16384","tablespaces"),
         ("SELECT oid FROM pg_policy","row-level security policies"),
         ("SELECT oid FROM pg_event_trigger","event triggers"),
-        ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384","user-defined rules"),
+        ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384 AND rulename <> '_RETURN'","user-defined rules"),
         ("SELECT oid FROM pg_operator WHERE oid >= 16384","user-defined operators"),
         ("SELECT oid FROM pg_cast WHERE oid >= 16384","user-defined casts"),
         ("SELECT oid FROM pg_collation WHERE oid >= 16384","user-defined collations"),
@@ -489,7 +483,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
-    if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
+    if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}text.push_str(&types);}
     let text_search=super::dump_extras::text_search(s,&mut blockers)?;
     if !args.data_only {text.push_str(&text_search);}
     // A string body may name what a later statement creates, so it is not checked on reload.
@@ -659,6 +653,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     let statistics=super::dump_extras::extended_statistics(s,&mut blockers)?;
     if args.data_only {routines.clear();}
+    let views=super::dump_objects::views(s,&relations,&mut blockers)?;
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
@@ -680,7 +675,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     // Rows may name, in a reg* value, a relation that no schema dependency mentions.
     let omitted=if args.data_only || args.schema_only {Vec::new()} else {omitted_relations(s,&relations)?};
-    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&omitted,&mut blockers,&mut data)?;}
+    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,args.copy,&omitted,&mut blockers,&mut data)?;}
         if !blockers.is_empty() {
             let mut seen=std::collections::HashSet::new();
             blockers.retain(|b|seen.insert(b.clone()));
@@ -689,7 +684,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
     }
     // Foreign keys go last so forward, self and mutual references find their target unique index.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(statistics).chain(foreign_keys).chain(index_defaults).chain(triggers) {text.push_str(&ddl);}}
+    if !args.data_only {for ddl in after_rows.into_iter().chain(statistics).chain(foreign_keys).chain(index_defaults).chain([views.definitions]).chain(triggers) {text.push_str(&ddl);}}
+    if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     Ok((text,tables.len(),rows))

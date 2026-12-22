@@ -366,9 +366,9 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     vars.extend(w.funcs.iter().cloned());
     let ordering = input.ordering.clone();
 
-    let start = frame_bound(st, &input, &w.start)?;
+    let start = frame_bound(st, &w.start)?;
     let start = constant_offset(st, &start)?;
-    let end = frame_bound(st, &input, &w.end)?;
+    let end = frame_bound(st, &w.end)?;
     let end = constant_offset(st, &end)?;
     let node = WindowAggNode {
         input,
@@ -391,9 +391,10 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     Ok(result)
 }
 
-/// A frame bound whose offset may hold sub-selects.
-fn frame_bound(st: &mut PlannerState, input: &PlanNode, bound: &FrameBound) -> Result<FrameBound> {
-    let mut offset = |e: &BoundExpr| subplan::process_sublinks_over(st, &input.vars, e.clone());
+/// A frame bound whose offset may hold sub-selects. An offset is evaluated without an input row, so it
+/// cannot read a column the input computed for an equal key.
+fn frame_bound(st: &mut PlannerState, bound: &FrameBound) -> Result<FrameBound> {
+    let mut offset = |e: &BoundExpr| subplan::process_sublinks_over(st, &[], e.clone());
     Ok(match bound {
         FrameBound::Preceding(e) => FrameBound::Preceding(offset(e)?),
         FrameBound::Following(e) => FrameBound::Following(offset(e)?),
@@ -452,6 +453,8 @@ mod tests {
             exclusion: FrameExclusion::NoOthers,
             frame_is_default: true,
             between: false,
+            copies: None,
+            copied_order: false,
         }
     }
 

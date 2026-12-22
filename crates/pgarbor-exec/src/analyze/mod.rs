@@ -628,7 +628,10 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
     if v.analyze || v.process_main {
-        crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats))?;
+        crate::ddl_driver::run_ddl(cx, move |d| {
+            d.update_stats(oid, |s| *s = stats)?;
+            d.clear_sticky_flags(oid)
+        })?;
     }
     if let Some(toast) = toast {
         crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;

@@ -354,7 +354,7 @@ impl<'a> CatalogTxn<'a> {
 
         // 4. the relation row. NOT NULL flags are set by the constraint creator (and re-asserted below).
         self.put(CatalogObject::Relation(Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, had_trigger: false,
             oid: table_oid,
             name: spec.name.clone(),
             namespace: ns,
@@ -490,6 +490,11 @@ impl<'a> CatalogTxn<'a> {
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
         if spec.extra.partition_of.is_none() {
+            // Indexes that do not cover the partition key are refused before any foreign key is looked at.
+            if spec.extra.partition_key.is_some() {
+                self.set_partition_key(table_oid, spec)?;
+                self.check_partitioned_indexes(table_oid)?;
+            }
             constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
         }
 
@@ -579,6 +584,9 @@ impl<'a> CatalogTxn<'a> {
                         Some(k) if k.index != 0 => ObjectAddress::relation(k.index),
                         _ => ObjectAddress::constraint(*oid),
                     })
+                }
+                LikeObjectSource::Statistics { kinds, columns, exprs } => {
+                    Some(self.create_like_statistics(table, kinds, columns, exprs)?)
                 }
                 LikeObjectSource::Index(ix) => {
                     ix.table = table;

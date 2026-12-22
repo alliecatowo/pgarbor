@@ -190,6 +190,30 @@ pub(super) fn like_objects(b: &Binder, src: &LikeSource, scope: &[(String, TypeI
             out.push(LikeObject { source: clone_index(b, rel, ix, scope)?, comment });
         }
     }
+    if src.options.statistics {
+        let mut objects: Vec<_> = snap.statistics_of(rel.oid).collect();
+        objects.sort_by_key(|s| s.oid);
+        for s in objects {
+            let mut exprs = Vec::with_capacity(s.exprs.len());
+            for e in &s.exprs {
+                reject_whole_row(e, rel, || {
+                    format!("Statistics object \"{}\" contains a whole-row table reference.", s.name)
+                })?;
+                exprs.push(move_expr(e, rel, scope));
+            }
+            let source = LikeObjectSource::Statistics {
+                kinds: s.kinds.clone(),
+                columns: column_names(rel, &s.keys),
+                exprs,
+            };
+            let comment = if src.options.comments {
+                comment_of(b, ObjectAddress::new(ObjClass::Statistic, s.oid))
+            } else {
+                None
+            };
+            out.push(LikeObject { source, comment });
+        }
+    }
     Ok(out)
 }
 
@@ -205,13 +229,25 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
     let tablespace = b.env.snapshot().tablespace(ix.tablespace).map(|t| t.name.clone());
     if let Some(con) = ix.constraint {
         let con = b.env.snapshot().constraint(con).ok_or_else(|| errors::cache_lookup_failed("constraint", con))?;
-        let columns = column_names(rel, &ix.keys[..n_key].iter().filter_map(|k| k.column).collect::<Vec<_>>());
         let kind = match con.kind {
-            ConstraintKind::PrimaryKey => ConstraintSpecKind::PrimaryKey { columns, include },
-            ConstraintKind::Unique => {
-                ConstraintSpecKind::Unique { columns, include, nulls_not_distinct: ix.nulls_not_distinct }
+            ConstraintKind::PrimaryKey => ConstraintSpecKind::PrimaryKey { columns: key_names(rel, ix), include },
+            ConstraintKind::Unique => ConstraintSpecKind::Unique {
+                columns: key_names(rel, ix),
+                include,
+                nulls_not_distinct: ix.nulls_not_distinct,
+            },
+            ConstraintKind::Exclusion => {
+                let (keys, predicate) = clone_keys(rel, ix, scope)?;
+                ConstraintSpecKind::Exclusion {
+                    method: ix.method,
+                    user_am: ix.user_am,
+                    keys,
+                    operators: con.exclusion_ops.clone(),
+                    include,
+                    predicate,
+                }
             }
-            _ => return Err(PgError::unimplemented("SQL-30", "LIKE ... INCLUDING INDEXES with an exclusion constraint")),
+            _ => return Err(PgError::internal("index of a constraint that cannot own one")),
         };
         let mut spec = ConstraintSpec::new(kind);
         spec.deferrable = con.deferrable;
@@ -221,6 +257,37 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         spec.index_tablespace = tablespace;
         return Ok(LikeObjectSource::Constraint(spec));
     }
+    let (keys, predicate) = clone_keys(rel, ix, scope)?;
+    Ok(LikeObjectSource::Index(IndexSpec {
+        table: SELF_REL,
+        name: None,
+        unique: ix.unique,
+        nulls_not_distinct: ix.nulls_not_distinct,
+        method: ix.method,
+        user_am: ix.user_am,
+        keys,
+        include,
+        predicate,
+        options: ix.options.clone(),
+        tablespace,
+        if_not_exists: false,
+        concurrently: false,
+        only: false,
+    }))
+}
+
+fn key_names(rel: &Relation, ix: &Index) -> Vec<String> {
+    let n_key = usize::from(ix.n_key_columns).min(ix.keys.len());
+    column_names(rel, &ix.keys[..n_key].iter().filter_map(|k| k.column).collect::<Vec<_>>())
+}
+
+/// The key columns and predicate of `ix`, moved to the new table.
+fn clone_keys(
+    rel: &Relation,
+    ix: &Index,
+    scope: &[(String, TypeId)],
+) -> Result<(Vec<IndexKeySpec>, Option<StoredExpr>)> {
+    let n_key = usize::from(ix.n_key_columns).min(ix.keys.len());
     let whole_row = || format!("Index \"{}\" contains a whole-row table reference.", ix.name);
     let mut keys = Vec::with_capacity(n_key);
     for k in &ix.keys[..n_key] {
@@ -240,6 +307,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
             opclass: Some(k.opclass),
             collation: (k.collation != 0).then_some(k.collation),
             descending: k.descending,
+            sort_written: false,
             nulls_first: Some(k.nulls_first),
         });
     }
@@ -250,22 +318,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         }
         None => None,
     };
-    Ok(LikeObjectSource::Index(IndexSpec {
-        table: SELF_REL,
-        name: None,
-        unique: ix.unique,
-        nulls_not_distinct: ix.nulls_not_distinct,
-        method: ix.method,
-        user_am: ix.user_am,
-        keys,
-        include,
-        predicate,
-        options: ix.options.clone(),
-        tablespace,
-        if_not_exists: false,
-        concurrently: false,
-        only: false,
-    }))
+    Ok((keys, predicate))
 }
 
 /// The stand-alone composite type of `OF type`: its OID and columns.

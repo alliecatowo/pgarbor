@@ -478,7 +478,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         r.inherits.contains(&rel.oid) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == rel.oid)
     });
     c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
-    c.relhastriggers = snap.has_triggers(rel.oid);
+    c.relhastriggers = rel.had_trigger || snap.has_triggers(rel.oid);
     c.relrowsecurity = rel.row_security;
     c.relforcerowsecurity = rel.force_row_security;
     c.relispopulated = match (&rel.kind, &rel.view) {
@@ -730,7 +730,7 @@ mod tests {
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation {
             tablespace: 0,
-            had_subclass: false, had_index: false,
+            had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: name.to_string(),
             namespace: 2200,

@@ -236,6 +236,17 @@ impl BitString {
         u8::MAX << ((8 - len % 8) % 8)
     }
 
+    /// Overwrite the storage with the leading bytes of `source`, then `rest`, keeping the length.
+    pub(crate) fn fill_bytes(&mut self, source: &[u8], rest: u8) {
+        let n = source.len().min(self.bytes.len());
+        self.bytes[..n].copy_from_slice(&source[..n]);
+        self.bytes[n..].fill(rest);
+        let mask = Self::last_mask(self.len);
+        if let Some(last) = self.bytes.last_mut() {
+            *last &= mask;
+        }
+    }
+
     pub(crate) fn from_packed(len: u32, bytes: Vec<u8>) -> Self {
         debug_assert!(Self::valid_packed(len, &bytes));
         Self { len, bytes }
@@ -267,6 +278,14 @@ impl BitString {
 
     pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
         self.bytes.cmp(&other.bytes).then(self.len.cmp(&other.len))
+    }
+
+    /// What `bitcmp` and `varbitcmp` return: the `memcmp` of the common bytes, then -1 or 1 by length.
+    pub(crate) fn compare_int(&self, other: &Self) -> i32 {
+        match crate::compare::pg_memcmp(&self.bytes, &other.bytes) {
+            0 => self.compare(other) as i32,
+            difference => difference,
+        }
     }
 }
 

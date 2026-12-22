@@ -151,7 +151,8 @@ pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
         RelKind::Sequence => "sequences",
-        RelKind::Index | RelKind::PartitionedIndex => "indexes",
+        RelKind::Index => "indexes",
+        RelKind::PartitionedIndex => "partitioned indexes",
         RelKind::CompositeType => "composite types",
         RelKind::ForeignTable => "foreign tables",
         RelKind::Toast => "TOAST tables",
@@ -1520,6 +1521,17 @@ impl<'a> CatalogTxn<'a> {
             _ => {}
         }
         let cur = self.alter_target(rel, &[RelKind::Table, RelKind::PartitionedTable, RelKind::MatView], "SET")?;
+        // A partitioned table holds no rows to apply parameters to; RESET leaves it as it is.
+        if cur.kind == RelKind::PartitionedTable && set.iter().any(|o| !o.starts_with("toast.")) {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                "cannot specify storage parameters for a partitioned table",
+            )
+            .with_hint("Specify storage parameters for its leaf partitions instead."));
+        }
+        if cur.kind == RelKind::PartitionedTable {
+            return Ok(());
+        }
         let merged = merge_heap_options(&cur.options, set, reset)?;
         if merged == cur.options {
             return Ok(());
@@ -1558,7 +1570,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             });
         }
-        let rel = self.alter_target(table, &[RelKind::Table, RelKind::PartitionedTable], action)?;
+        let rel = self.alter_target(table, &[RelKind::Table], action)?;
         if rel.persistence == Persistence::Temp {
             return Err(PgError::new(
                 SqlState::INVALID_TABLE_DEFINITION,

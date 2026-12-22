@@ -349,10 +349,10 @@ impl Session {
         let env = self.refresh_env()?;
         let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
-                let out = {
-                    let ctx = self.bind_context(&env, declared.to_vec())?;
-                    pgarbor_sql::bind(r, &ctx)?
-                };
+                let mut lost = Vec::new();
+                let out = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
+                self.pending_notices.append(&mut lost);
+                let out = out?;
                 let columns = self.describe_columns(&env, &out.statement)?;
                 let role = plan_role(&env, out.depends_on_role);
                 (Some(out.statement), out.param_types, columns, out.notices, role)

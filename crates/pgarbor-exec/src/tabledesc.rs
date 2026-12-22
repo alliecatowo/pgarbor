@@ -23,7 +23,7 @@
 //! (`error::relation_vanished`).
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule};
+use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -121,6 +121,8 @@ pub struct IndexDesc {
     /// Support function 1 of the user operator class of each key whose rule calls it (`Compared`,
     /// `HashBy`), parallel to `keys`.
     pub support: Vec<Option<OpRef>>,
+    /// Keys each operator class refuses, parallel to `keys`; empty when none does.
+    pub checks: Vec<Option<KeyCheck>>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
@@ -551,6 +553,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
     let mut rules = Vec::with_capacity(i.key_columns().len());
     let mut support = Vec::with_capacity(i.key_columns().len());
+    let mut checks = Vec::with_capacity(i.key_columns().len());
     for k in i.key_columns() {
         // CREATE INDEX accepts only operator classes that have a rule.
         let rule = key_rule(&se.env, k.opclass).ok_or_else(|| {
@@ -561,6 +564,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
             KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, &i.name)?),
             _ => None,
         });
+        checks.push(key_check(&se.env, k.opclass));
         keys.push(index_key_desc(se, table, k)?);
         key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
     }
@@ -584,6 +588,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         });
     }
     Ok(IndexDesc {
+        checks,
         exclusion,
         oid: i.oid,
         name: i.name.clone(),
@@ -720,8 +725,8 @@ fn bound_row_expr(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<
 /// `se.io`, `se.statement_ts`, no declared params) and a throwaway `Binder`
 /// (`pgarbor_sql::binder::stored::bind_stored_expr`, `ExprCtx::check()`/`column_default()` as
 /// appropriate). Columns bind to `Column{levels_up:0, rt_index:1, attnum}`; apply
-/// [`columns_to_input_refs`] to make the result executable over a table row. Bind failure of stored
-/// text is an internal error XX000 `could not bind stored expression`.
+/// [`columns_to_input_refs`] to make the result executable over a table row. Class 42 bind errors
+/// are reported as they are; any other failure is XX000 `could not bind stored expression`.
 pub fn bind_stored_text(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     bind_stored_text_as(se, stored, rel_oid, None)
 }
@@ -761,6 +766,13 @@ fn bind_stored_text_as(
         Ok(expr) => expr,
         // Unimplemented features of a stored expression keep their 0A000 so they are not masked.
         Err(e) if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED => return Err(e),
+        // An expression that no longer type-checks after `ALTER COLUMN TYPE` reports what parsing
+        // it anew reports (class 42), as PG does when it rebuilds constraints and indexes. The
+        // position would point into the stored text, so it is dropped.
+        Err(mut e) if e.sqlstate.class() == "42" => {
+            e.position = None;
+            return Err(e);
+        }
         Err(_) => return Err(PgError::internal("could not bind stored expression")),
     };
     let bound = match env.snapshot().relation(rel_oid) {

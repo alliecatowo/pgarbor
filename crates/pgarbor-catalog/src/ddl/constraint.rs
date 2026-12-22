@@ -270,6 +270,36 @@ struct FkParams<'a> {
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// The operators of exclusion constraints keyed on a column that now has type `type_oid`. PostgreSQL
+    /// makes the constraint again from its definition, so the operator name is looked up for the new type.
+    pub(super) fn retype_exclusion_operators(&mut self, table: Oid, attnum: i16, type_oid: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let env = self.env()?;
+        for con in snap.constraints_of(table) {
+            // Keys WITHOUT OVERLAPS have operators like exclusion constraints.
+            let temporal_key = con.period && matches!(con.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique);
+            if !(con.kind == ConstraintKind::Exclusion || temporal_key) || !con.columns.contains(&attnum) {
+                continue;
+            }
+            let index = snap.index(con.index).ok_or_else(|| errors::cache_lookup_failed("index", con.index))?;
+            let mut operators = con.exclusion_ops.clone();
+            for ((column, op), key) in con.columns.iter().zip(operators.iter_mut()).zip(index.key_columns()) {
+                if *column != attnum {
+                    continue;
+                }
+                let old = env.operator_info(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
+                let candidates = env.operator_candidates(None, &old.name)?;
+                *op = pgarbor_types::ops::resolve_operator(&env, &old.name, Some(type_oid), type_oid, &candidates)?.oid;
+                check_exclusion_operator(&env, key.opclass, *op)?;
+            }
+            self.update_constraint(con.oid, move |c| {
+                c.exclusion_ops = operators;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ private helpers
 
     /// Current relation row (user or builtin) by OID.
@@ -401,6 +431,13 @@ impl<'a> CatalogTxn<'a> {
                         )
                         .with_detail(format!("A not-null constraint named \"{}\" already exists for this column.", con.name)));
                     }
+                    // Declared on this table too, an inherited constraint becomes a local one as well.
+                    if !con.is_local {
+                        self.update_constraint(con.oid, |c| {
+                            c.is_local = true;
+                            Ok(())
+                        })?;
+                    }
                 }
                 let (oid, created) =
                     self.ensure_not_null(table, attnum, spec.name.as_deref(), !creating && !not_valid)?;
@@ -467,14 +504,14 @@ impl<'a> CatalogTxn<'a> {
             PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
                 .with_detail("Cannot create a primary key or unique constraint using such an index.")
         };
+        if idx.constraint.is_some() {
+            return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
+        }
         if idx.table != table {
             return Err(state_error(format!("index \"{index_name}\" does not belong to table \"{}\"", rel.name)));
         }
         if !idx.valid {
             return Err(state_error(format!("index \"{index_name}\" is not valid")));
-        }
-        if idx.constraint.is_some() {
-            return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
         }
         if !idx.unique {
             return Err(unusable(format!("\"{index_name}\" is not a unique index")));
@@ -626,6 +663,7 @@ impl<'a> CatalogTxn<'a> {
                 opclass: None,
                 collation: None,
                 descending: false,
+                sort_written: false,
                 nulls_first: None,
             })
             .collect();
@@ -694,6 +732,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops,
+            detached: false,
             no_inherit: true,
             period: spec.period,
             fk: None,
@@ -804,6 +843,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: p.operators.to_vec(),
+            detached: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -889,6 +929,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit,
             period: false,
             fk: None,
@@ -1144,7 +1185,13 @@ impl<'a> CatalogTxn<'a> {
                     ff = None;
                 }
             }
-            let (Some(pf), Some(ff)) = (pf, ff) else { return Err(incompatible()?) };
+            let (Some(pf), Some(ff)) = (pf, ff) else {
+                let fk_type = pgarbor_types::names::display_name(&env, fkc.type_id.oid);
+                let pk_type = pgarbor_types::names::display_name(&env, pkc.type_id.oid);
+                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
+                let pk_name = if p.ref_columns.is_empty() { pkc.name.as_str() } else { p.ref_columns[i].as_str() };
+                return Err(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type));
+            };
             pf_ops.push(pf);
             ff_ops.push(ff);
             match pp {
@@ -1176,6 +1223,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: spec.period,
             fk: Some(ForeignKey {
@@ -1355,6 +1403,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -1569,6 +1618,7 @@ impl<'a> CatalogTxn<'a> {
         deferrable: Option<bool>,
         initially_deferred: Option<bool>,
         enforced: Option<bool>,
+        inherit: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
         let Some(con) = self.con_find(table, name) else {
@@ -1583,6 +1633,29 @@ impl<'a> CatalogTxn<'a> {
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("cannot alter enforceability of constraint \"{name}\" of relation \"{}\"", rel.name),
             ));
+        }
+        if inherit.is_some() && con.kind != ConstraintKind::NotNull {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("constraint \"{name}\" of relation \"{}\" is not a not-null constraint", rel.name),
+            ));
+        }
+        if inherit == Some(false) && con.inh_count > 0 {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot alter inherited constraint \"{name}\" on relation \"{}\"", rel.name),
+            ));
+        }
+        if inherit == Some(false) && rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("not-null constraint \"{name}\" on partitioned table \"{}\" cannot be NO INHERIT", rel.name),
+            ));
+        }
+        if let Some(inherit) = inherit {
+            if inherit == con.no_inherit {
+                self.set_not_null_inheritability(&rel, &con, inherit)?;
+            }
         }
         if con.parent != 0 {
             return Err(PgError::new(
@@ -1964,7 +2037,7 @@ mod tests {
         let (mut kv, env) = setup()?;
         let t = rel_oid(&env, "t");
         let (_, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(t, &unique(&["a"])).map(|_| ()))?;
-        let err = testing::run(&mut kv, &env, |tx| tx.alter_constraint(t, "t_a_key", Some(true), None, None)).err();
+        let err = testing::run(&mut kv, &env, |tx| tx.alter_constraint(t, "t_a_key", Some(true), None, None, None)).err();
         let err = err.expect("must fail");
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
         assert_eq!(err.message, "constraint \"t_a_key\" of relation \"t\" is not a foreign key constraint");

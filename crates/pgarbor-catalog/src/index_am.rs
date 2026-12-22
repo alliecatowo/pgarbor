@@ -281,6 +281,27 @@ fn builtin_key_rule(row: &BuiltinOpclass) -> Option<KeyRule> {
     }
 }
 
+/// What the compress function of a user operator class refuses to index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// intarray's GiST classes: an array with a null element, and for `gist__int_ops` one with more
+    /// distinct elements than its leaf keys hold.
+    IntArray { most: Option<usize> },
+}
+
+/// The [`KeyCheck`] of operator class `opclass`, if it has one.
+pub fn key_check(env: &CatalogEnv, opclass: Oid) -> Option<KeyCheck> {
+    const COMPRESS: i16 = 3;
+    env.snapshot().user_opclass(opclass)?;
+    let compress = support_proc(env, opclass, COMPRESS)?;
+    match env.snapshot().function(compress)?.body.as_str() {
+        // Two entries for each of the default 100 ranges, less one.
+        "g_int_compress" => Some(KeyCheck::IntArray { most: Some(199) }),
+        "g_intbig_compress" => Some(KeyCheck::IntArray { most: None }),
+        _ => None,
+    }
+}
+
 /// The support functions an index of `method` calls whatever the query is. PostgreSQL reports a class
 /// without one of them when the index is built.
 fn required_procs(method: IndexMethod) -> &'static [i16] {
@@ -337,7 +358,15 @@ fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
             const EXTRACT_VALUE: i16 = 2;
             let extract = support_proc(env, opclass, EXTRACT_VALUE)?;
             let family = builtin::ext_rows::AMPROCS.iter().find(|r| r.4 == EXTRACT_VALUE && r.5 == extract).map(|r| r.1);
+            // The consistent function decides what the strategy numbers mean: intarray's class shares
+            // the array extraction but numbers its operators differently.
+            const CONSISTENT: i16 = 4;
+            let consistent = support_proc(env, opclass, CONSISTENT);
             family
+                .filter(|family| {
+                    let builtin = builtin::ext_rows::AMPROCS.iter().find(|r| r.1 == *family && r.4 == CONSISTENT);
+                    builtin.is_none_or(|r| consistent == Some(r.5))
+                })
                 .and_then(|family| builtin_opclass_rows().iter().find(|r| r.method == 2742 && r.family == family))
                 .and_then(builtin_key_rule)
                 .or(Some(KeyRule::Scan))

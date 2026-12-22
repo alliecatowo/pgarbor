@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod dump;
 pub mod dump_data;
 mod dump_extras;
+mod dump_objects;
 pub mod exec;
 pub mod import;
 pub mod init;

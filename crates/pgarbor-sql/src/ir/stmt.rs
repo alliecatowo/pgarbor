@@ -509,8 +509,8 @@ pub enum AlterTableCmd {
     RenameConstraint { old: String, new: String },
     /// `validate_constraint`.
     ValidateConstraint { name: String },
-    /// `alter_constraint(table, name, deferrable, initially_deferred, enforced)`.
-    AlterConstraint { name: String, deferrable: Option<bool>, initially_deferred: Option<bool>, enforced: Option<bool> },
+    /// `alter_constraint(table, name, deferrable, initially_deferred, enforced, inherit)`.
+    AlterConstraint { name: String, deferrable: Option<bool>, initially_deferred: Option<bool>, enforced: Option<bool>, inherit: Option<bool> },
     /// `set_relation_options(rel, set, reset)`.
     SetOptions { set: Vec<String>, reset: Vec<String> },
     /// `set_persistence`.
