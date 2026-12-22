@@ -317,6 +317,15 @@ fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
     LogicalPlan { node: LogicalNode::Project(Box::new(project)), vars: exprs, out, rels, level }
 }
 
+/// A frame bound with its offset computed, if it is constant.
+fn constant_offset(st: &mut PlannerState, bound: &FrameBound) -> Result<FrameBound> {
+    Ok(match bound {
+        FrameBound::Preceding(e) => FrameBound::Preceding(crate::simplify::simplify_expr(st, e.clone())?),
+        FrameBound::Following(e) => FrameBound::Following(crate::simplify::simplify_expr(st, e.clone())?),
+        other => other.clone(),
+    })
+}
+
 /// Physical plan of a `LogicalWindow`.
 pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
     let child = planner::plan_logical(st, &w.input)?;
@@ -351,14 +360,15 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     vars.extend(w.funcs.iter().cloned());
     let ordering = input.ordering.clone();
 
+    let (start, end) = (constant_offset(st, &w.start)?, constant_offset(st, &w.end)?);
     let node = WindowAggNode {
         input,
         partition_by: w.partition_by.clone(),
         order_by: w.order_by.clone(),
         frame: FrameSpec {
             units: w.units,
-            start: w.start.clone(),
-            end: w.end.clone(),
+            start,
+            end,
             exclusion: w.exclusion,
             is_default: w.frame_is_default,
             between: w.between,
