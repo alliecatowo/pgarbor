@@ -3159,6 +3159,21 @@ mod tests {
         assert!(is_extra("ALTER PROCEDURAL LANGUAGE plpgsql RENAME TO x"));
     }
 
+    /// `IF EXISTS` belongs to the other forms of these ALTERs, so PostgreSQL fails at DEPENDS.
+    #[test]
+    fn depends_on_extension_takes_no_if_exists() {
+        for (sql, at) in [
+            ("ALTER INDEX IF EXISTS i DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER INDEX IF EXISTS s.i NO DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER MATERIALIZED VIEW IF EXISTS m DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER FUNCTION IF EXISTS f() DEPENDS ON EXTENSION plpgsql", "EXISTS"),
+        ] {
+            let error = crate::parser::parse(sql).expect_err(sql);
+            let position = sql.find(at).map(|i| i as u32 + 1);
+            assert_eq!((error.message, error.position), (format!("syntax error at or near \"{at}\""), position), "{sql}");
+        }
+    }
+
     #[test]
     fn alter_table_set_schema_and_create_extension_without_with() {
         assert_eq!(
