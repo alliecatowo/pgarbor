@@ -122,3 +122,28 @@ fn a_stored_definition_keeps_the_operator_of_its_quantified_sub_query() {
     execute(&mut s, "SET ROLE u");
     assert_eq!(rows(&mut s, "SELECT * FROM t"), a);
 }
+
+// Binding a body that defines a generated column would check the same call again, without end. PG
+// analyzes only the body's query, so such a function keeps its declared volatility.
+#[test]
+fn a_sql_function_with_a_ddl_body_is_not_analyzed_for_inlining() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET check_function_bodies = off");
+    for (n, body) in [
+        "CREATE TABLE inner_t (x int GENERATED ALWAYS AS (f0()) STORED)",
+        "CREATE TABLE inner_t (a int, x int GENERATED ALWAYS AS (f1()) STORED)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        execute(&mut s, &format!("CREATE FUNCTION f{n}() RETURNS int LANGUAGE sql AS '{body}'"));
+        let sql = format!("CREATE TABLE t (g int GENERATED ALWAYS AS (f{n}()) STORED)");
+        let error = s.simple_query(&sql).expect_err(body);
+        assert_eq!(
+            (error.sqlstate.code(), error.message.as_str()),
+            ("42P17", "generation expression is not immutable"),
+            "{body}"
+        );
+    }
+}

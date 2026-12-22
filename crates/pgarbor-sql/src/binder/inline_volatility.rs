@@ -5,12 +5,13 @@ use pgarbor_catalog::model::{ArgMode, FuncVolatility, Function};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, Volatility};
 use pgarbor_types::{oids, TypeId};
+use sqlparser::ast::Statement;
 
 use super::coerce;
 use super::context::{Binder, BoundArg};
 use super::routine::bind_body_statement;
 use crate::ir::{BoundExpr, BoundStatement, CoercionForm, DistinctSpec, ExprKind, FuncCallExpr, QueryBody};
-use crate::parser::{parse, parse_routine_body};
+use crate::parser::{parse, parse_routine_body, Parsed, RawStatement};
 
 const LANG_SQL: Oid = 14;
 
@@ -70,6 +71,10 @@ fn body_volatility(
         None => parse(&f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
+    // PG does not analyze a utility statement here. Binding DDL could ask about this same call again.
+    if !is_query_or_dml(statement) {
+        return Ok(None);
+    }
     // A polymorphic body is analyzed with the types of this call.
     let mut actual = f.clone();
     let inputs = actual.args.iter_mut().filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic));
@@ -111,6 +116,11 @@ fn body_volatility(
         }
     }
     volatility(b, &result, active).map(Some)
+}
+
+fn is_query_or_dml(statement: &RawStatement) -> bool {
+    let Parsed::Ast(ast) = &statement.parsed else { return false };
+    matches!(**ast, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_))
 }
 
 /// The type the body's value must have: the declared result, or its own type when that is polymorphic.
