@@ -581,3 +581,20 @@ fn pattern_ops_refuse_nondeterministic_collations() {
         assert_eq!((e.sqlstate.code(), e.message.as_str()), ("0A000", message.as_str()), "{sql}");
     }
 }
+
+#[test]
+fn a_hypothetical_set_aggregate_leaves_its_operands_as_they_evaluate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION en (provider = icu, locale = 'en'); CREATE TABLE u(v text); INSERT INTO u VALUES ('m')");
+    // In code point order greatest('a', 'Z') is 'a' and greatest(v, 'Z') is 'm'.
+    for (sql, rank) in [
+        ("SELECT rank(greatest('a', 'Z')) WITHIN GROUP (ORDER BY v COLLATE en) FROM u", 1),
+        ("SELECT rank(greatest('a', 'Z') COLLATE en) WITHIN GROUP (ORDER BY greatest(v, 'Z')) FROM u", 1),
+        ("SELECT rank('a' COLLATE en) WITHIN GROUP (ORDER BY v) FROM u", 1),
+        ("SELECT rank('Z' COLLATE \"default\") WITHIN GROUP (ORDER BY v) FROM (SELECT v COLLATE en AS v FROM u) x", 1),
+        ("SELECT rank('Z') WITHIN GROUP (ORDER BY v) FROM (SELECT v COLLATE en AS v FROM u) x", 2),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(rank)]], "{sql}");
+    }
+}

@@ -16,6 +16,7 @@ use pgarbor_types::{oids, Datum, TypeEnv};
 
 use super::context::Binder;
 use crate::ir::{
+    CollateExpr,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, ConflictAction, CopyTarget, CteBody, ExprKind,
     FrameBound, FromItem, InsertSource, MergeActionKind, OpRef, QueryBody, RangeEntry, RangeKind, SetOpKind, SubLink,
     SubLinkKind, TargetEntry,
@@ -141,6 +142,27 @@ impl Assign<'_, '_> {
             c => self.b.env.collation_info(c).is_some_and(|c| c.provider == b'i'),
         };
         if special { collation } else { 0 }
+    }
+
+    /// Put a sort column of a hypothetical-set aggregate under the collation it shares with its direct
+    /// argument, without changing what either evaluates under (PG `assign_hypothetical_collations`).
+    fn relabel(&self, e: &mut BoundExpr, pair: State) {
+        let stored = self.stored(pair);
+        if stored == e.collation {
+            return;
+        }
+        // Conflicting implicit collations are an error of the comparison, not a collation to write.
+        if stored == oids::INDETERMINATE_COLLATION {
+            e.collation = stored;
+            return;
+        }
+        let collation = match pair.collation() {
+            0 => oids::DEFAULT_COLLATION,
+            c => c,
+        };
+        let ty = e.ty;
+        let arg = std::mem::replace(e, BoundExpr::null(ty));
+        *e = BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg, collation })), ty).collated(stored);
     }
 
     fn type_collation(&self, ty: Oid) -> Oid {
@@ -314,8 +336,11 @@ impl Assign<'_, '_> {
                     AggKind::Hypothetical => {
                         for (direct, sort) in a.direct_args.iter_mut().zip(&mut a.order_by) {
                             let pair = self.all([&mut *direct, &mut sort.expr])?;
-                            sort.expr.collation = self.stored(pair);
-                            direct.collation = sort.expr.collation;
+                            self.relabel(&mut sort.expr, pair);
+                        }
+                        // `args` repeats the sort columns: these are the values that are collected and ranked.
+                        for (arg, sort) in a.args.iter_mut().zip(&a.order_by) {
+                            *arg = sort.expr.clone();
                         }
                     }
                 }
