@@ -21,3 +21,13 @@ fn folded_age_uses_the_session_zone() {
         "6 mons"
     );
 }
+
+#[test]
+fn int2_casts_to_oid_types() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        text(&mut s, "SELECT concat_ws(' ', 1::int2::oid, 23::int2::regtype, (-1)::int2::oid)"),
+        "1 integer 4294967295"
+    );
+}

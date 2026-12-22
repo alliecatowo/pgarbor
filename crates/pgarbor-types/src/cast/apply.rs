@@ -125,13 +125,19 @@ fn apply_func(plan: &CastPlan, proc_oid: Oid, nargs: u8, value: Datum, ctx: &Fun
         })
         .collect();
     let fctx = ctx.with_types(&declared, plan.to);
-    match nargs {
+    let out = match nargs {
         0 | 1 => handle.call(std::slice::from_ref(&value), &fctx),
         2 => handle.call(&[value, Datum::Int4(plan.to.typmod)], &fctx),
         _ => {
             let explicit = plan.context == CastContext::Explicit;
             handle.call(&[value, Datum::Int4(plan.to.typmod), Datum::Bool(explicit)], &fctx)
         }
+    }?;
+    // pg_cast reaches `oid` and the `reg*` types from `int2` through `int4(int2)`, whose result is
+    // binary-coercible to the target.
+    match out {
+        Datum::Int4(_) => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), out)),
+        other => Ok(other),
     }
 }
 
