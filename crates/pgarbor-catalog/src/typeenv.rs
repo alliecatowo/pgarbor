@@ -802,6 +802,10 @@ impl CatalogEnv {
 }
 
 impl TypeEnv for CatalogEnv {
+    fn record_shapes(&self) -> &pgarbor_types::anon_record::RecordShapes {
+        &self.record_shapes
+    }
+
     fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
         if let Some(t) = registry::lookup_type(oid) {
             return Some(TypeInfo::from(t));

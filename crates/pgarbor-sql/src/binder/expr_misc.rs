@@ -49,6 +49,7 @@
 //!   interval range/precision (same as `literal::bind_typed_string` with an `interval` type);
 //!   non-literal `value` expressions -> 0A000 (PG's grammar only allows string literals there).
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
@@ -241,7 +242,9 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
         args.push(bind_arg(b, e, ec)?.expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    // An unresolved literal may still take another type, so such a row has no shape yet.
+    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
 /// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
@@ -261,14 +264,18 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
 }
 
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
+///
+/// The record shape comes from the types before that resolution: PG keeps such a field `unknown` and
+/// cannot compare it, so a row holding one has no shape.
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
+    let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
     for a in bound {
         let expr = if a.ty().oid == oids::UNKNOWN { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
 /// `Expr::CompoundFieldAccess` (subscripts and `.field` chains) and `Expr::Subscript`-like forms.

@@ -18,6 +18,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod agg;
+pub mod anon_record;
 pub mod array;
 pub mod bytea;
 pub mod cast;

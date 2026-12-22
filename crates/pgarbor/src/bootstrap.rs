@@ -191,6 +191,7 @@ fn build_session(
         block: BlockState::Idle,
         guc,
         env: None,
+        record_shapes: Default::default(),
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
         rng: Cell::new(seed),

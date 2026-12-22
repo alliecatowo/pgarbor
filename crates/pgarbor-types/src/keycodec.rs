@@ -47,17 +47,22 @@
 //!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
 //!   exclusive / `0x01` inclusive, else unbounded `0x02`).
 //! - multirange: each range as `0x02` + range BODY, then `0x01`.
+//! - anonymous record: like a composite, with the field types named by the record typmod
+//!   (`anon_record`); a record of unknown shape is refused (0A000).
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
+use crate::anon_record;
 use crate::array::Array;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
+use crate::names;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use std::collections::HashSet;
 
 /// Encoding of one key column.
 // CONTRACT
@@ -106,13 +111,31 @@ pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -
 /// Append the encoding of one column value (tag + body) to `out`.
 // CONTRACT
 pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut Vec<u8>) -> Result<()> {
+    encode_typed_value(env, col, value, false, out)
+}
+
+fn encode_typed_value(
+    env: &dyn TypeEnv,
+    col: &KeyColumn,
+    value: &Datum,
+    declared_elems: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if value.is_null() {
         out.push(if col.nulls_first { TAG_NULL_FIRST } else { TAG_NULL_LAST });
         return Ok(());
     }
+    anon_record::check_shape(col.ty)?;
     let tag_pos = out.len();
     out.push(TAG_VALUE);
-    if let Err(e) = encode_body(env, col.ty.oid, value, out) {
+    // A descriptor of another width does not describe this value, which then has none.
+    let body = match (anon_record::comparable_field_types(env, col.ty), value) {
+        (Some(types), Datum::Record(fields)) if types.len() == fields.len() => {
+            put_anonymous_record(env, &types, fields, out)
+        }
+        _ => encode_body(env, col.ty.oid, value, declared_elems, out),
+    };
+    if let Err(e) = body {
         out.truncate(tag_pos);
         return Err(e);
     }
@@ -122,6 +145,45 @@ pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut
         }
     }
     Ok(())
+}
+
+fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
+    for (ty, v) in types.iter().zip(fields) {
+        // A NULL never reaches its type's encoder, but PG still needs a comparison for the column.
+        require_comparison(env, ty.oid)?;
+        encode_typed_value(env, &KeyColumn::asc(*ty), v, true, out)?;
+    }
+    Ok(())
+}
+
+/// PG `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
+/// a type without one is still 42883.
+fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
+    if has_comparison(env, oid, &mut HashSet::new()) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::UNDEFINED_FUNCTION,
+        format!("could not identify a comparison function for type {}", names::display_name(env, oid)),
+    ))
+}
+
+/// Whether PG has a default btree comparison for values of type `oid`. `seen` holds the composite
+/// types already looked into: many columns can share one, and a missing comparison ends the whole
+/// lookup, so none needs a second visit.
+fn has_comparison(env: &dyn TypeEnv, oid: Oid, seen: &mut HashSet<Oid>) -> bool {
+    match oid {
+        oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
+        | oids::CIRCLE | oids::XID | oids::CID => false,
+        _ => match env.type_info(oid) {
+            Some(info) if info.is_domain() && info.basetype != oid => has_comparison(env, info.basetype, seen),
+            Some(info) if info.is_array() => has_comparison(env, info.elem, seen),
+            Some(info) if info.is_composite() && seen.insert(oid) => env.composite_fields(oid).is_none_or(|fields| {
+                fields.iter().filter(|f| !f.dropped).all(|f| has_comparison(env, f.type_id.oid, seen))
+            }),
+            _ => true,
+        },
+    }
 }
 
 const TAG_NULL_FIRST: u8 = 0x00;
@@ -263,7 +325,13 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
 }
 
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
-fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Result<()> {
+fn encode_body(
+    env: &dyn TypeEnv,
+    oid: Oid,
+    d: &Datum,
+    declared_elems: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let base = registry::base_type(env, oid);
     match base {
         oids::BOOL => match d {
@@ -380,7 +448,7 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
         oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
         | oids::CIRCLE => return Err(unorderable(env, base)),
         oids::RECORD => {
-            return Err(PgError::unimplemented("TYP-50", "index key encoding of anonymous record type"));
+            return Err(PgError::unimplemented("TYP-50", "using a record of unknown column types as a key"));
         }
         _ => {
             let info = match env.type_info(base) {
@@ -397,21 +465,26 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
                 }
             } else if info.is_array() {
                 match d {
-                    Datum::Array(a) => put_array(env, a, info.elem, out)?,
+                    Datum::Array(a) => {
+                        // An array column keeps the element type it stores. Fields of a record or
+                        // composite compare by their declared type, whatever the array stores.
+                        let elem = if declared_elems || a.elem == 0 { info.elem } else { a.elem };
+                        put_array(env, a, elem, declared_elems, out)?;
+                    }
                     _ => return Err(type_mismatch("array", d)),
                 }
             } else if info.is_composite() {
                 match d {
-                    Datum::Record(fields) => put_record(env, base, fields, out)?,
+                    Datum::Record(fields) => put_record(env, base, fields, declared_elems, out)?,
                     _ => return Err(type_mismatch("record", d)),
                 }
             } else if info.is_range() || info.is_multirange() {
                 match d {
-                    Datum::Range(r) => put_range(env, r, out)?,
+                    Datum::Range(r) => put_range(env, r, declared_elems, out)?,
                     Datum::Multirange(m) => {
                         for r in &m.ranges {
                             out.push(0x02);
-                            put_range(env, r, out)?;
+                            put_range(env, r, declared_elems, out)?;
                         }
                         out.push(0x01);
                     }
@@ -428,15 +501,14 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
     Ok(())
 }
 
-fn put_array(env: &dyn TypeEnv, a: &Array, type_elem: Oid, out: &mut Vec<u8>) -> Result<()> {
-    let elem = if a.elem != 0 { a.elem } else { type_elem };
+fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, elem, item, out)?;
+            encode_body(env, elem, item, declared_elems, out)?;
         }
     }
     out.push(0x01);
@@ -451,7 +523,7 @@ fn put_array(env: &dyn TypeEnv, a: &Array, type_elem: Oid, out: &mut Vec<u8>) ->
     Ok(())
 }
 
-fn put_range(env: &dyn TypeEnv, r: &Range, out: &mut Vec<u8>) -> Result<()> {
+fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
     let Some((lower, upper)) = &r.bounds else {
         out.push(0x00);
         return Ok(());
@@ -462,7 +534,7 @@ fn put_range(env: &dyn TypeEnv, r: &Range, out: &mut Vec<u8>) -> Result<()> {
         None => out.push(0x00),
         Some(v) => {
             out.push(0x01);
-            encode_body(env, subtype, v, out)?;
+            encode_body(env, subtype, v, declared_elems, out)?;
             out.push(u8::from(!lower.inclusive));
         }
     }
@@ -470,14 +542,20 @@ fn put_range(env: &dyn TypeEnv, r: &Range, out: &mut Vec<u8>) -> Result<()> {
         None => out.push(0x02),
         Some(v) => {
             out.push(0x01);
-            encode_body(env, subtype, v, out)?;
+            encode_body(env, subtype, v, declared_elems, out)?;
             out.push(u8::from(upper.inclusive));
         }
     }
     Ok(())
 }
 
-fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
+fn put_record(
+    env: &dyn TypeEnv,
+    type_oid: Oid,
+    fields: &[Datum],
+    declared_elems: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let defs = env
         .composite_fields(type_oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {type_oid}")))?;
@@ -500,7 +578,8 @@ fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<
         if def.dropped {
             continue;
         }
-        encode_value(env, &KeyColumn::asc(def.type_id), v, out)?;
+        // Composite keys outside an anonymous record are persisted: their encoding must not change.
+        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)?;
     }
     Ok(())
 }
@@ -552,8 +631,64 @@ mod tests {
     use crate::compare::cmp_sort;
     use crate::datum::Interval;
     use crate::numeric::bigdecimal::BigDecimal;
+    use pgarbor_common::SqlState;
     use proptest::prelude::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn ordinary_array_key_keeps_runtime_element_encoding() {
+        let array = Datum::array(Array::from_vec(oids::TEXT, vec![Datum::text("x ")]));
+        let declared = enc(TypeId::of(oids::BPCHAR_ARRAY), &array, false, false);
+        assert_eq!(declared, enc(TypeId::of(oids::TEXT_ARRAY), &array, false, false));
+        let unpadded = Datum::array(Array::from_vec(oids::TEXT, vec![Datum::text("x")]));
+        assert_ne!(declared, enc(TypeId::of(oids::BPCHAR_ARRAY), &unpadded, false, false));
+    }
+
+    #[test]
+    fn array_without_an_element_oid_uses_the_column_element_type() {
+        let array = |elem| Datum::array(Array::from_vec(elem, vec![Datum::Int4(1)]));
+        let ty = TypeId::of(oids::INT4_ARRAY);
+        assert_eq!(enc(ty, &array(0), false, false), enc(ty, &array(oids::INT4), false, false));
+    }
+
+    #[test]
+    fn shaped_record_array_key_uses_declared_element_comparison() {
+        let ty = anon_record::record_type(env(), [TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
+        let key = |value: &str| {
+            let array = Array::from_vec(oids::TEXT, vec![Datum::text(value)]);
+            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
+        };
+        assert_eq!(key("x "), key("x"));
+    }
+
+    #[test]
+    fn record_of_another_width_than_its_descriptor_has_no_shape() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
+        for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1); 3]] {
+            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut Vec::new()).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        }
+    }
+
+    #[test]
+    fn shaped_record_rejects_incompatible_fields_without_appending_a_partial_key() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
+        let mut out = vec![42];
+        for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int8(2)]] {
+            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());
+            assert_eq!(out, [42]);
+        }
+    }
+
+    #[test]
+    fn shaped_record_needs_a_comparison_for_a_null_column_too() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::JSON)]).unwrap();
+        let mut out = vec![42];
+        let value = Datum::Record(vec![Datum::Int4(1), Datum::Null]);
+        let err = encode_value(env(), &KeyColumn::asc(ty), &value, &mut out).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
+        assert_eq!(out, [42]);
+    }
 
     fn env() -> &'static dyn TypeEnv {
         registry::builtin_env()

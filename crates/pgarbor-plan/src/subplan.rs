@@ -45,7 +45,7 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::is_orderable;
-use pgarbor_types::TypeId;
+use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
 use crate::logical::LogicalPlan;
@@ -131,7 +131,8 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        if left.ty.oid != col.ty.oid {
+        // A hashed set compares key bytes; records are compared by their `=` operator, row by row.
+        if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
             return Ok(false);
         }
         if !is_orderable(st.ctx.env, left.ty)? {

@@ -5,6 +5,7 @@
 use crate::search_path::{resolve_search_path, ResolvedSearchPath, SearchPath};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
+use pgarbor_types::anon_record::RecordShapes;
 use std::sync::Arc;
 
 /// Snapshot + session naming context.
@@ -30,6 +31,8 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
+    /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
+    pub(crate) record_shapes: Arc<RecordShapes>,
 }
 
 impl CatalogEnv {
@@ -72,6 +75,7 @@ impl CatalogEnv {
             stored_casts: Default::default(),
             committed: None,
             branch_catalogs: None,
+            record_shapes: Arc::default(),
         }
     }
 
@@ -129,6 +133,16 @@ impl CatalogEnv {
     }
 
     /// Same env with the `row_security` setting.
+    pub fn with_record_shapes(mut self, shapes: Arc<RecordShapes>) -> CatalogEnv {
+        self.record_shapes = shapes;
+        self
+    }
+
+    /// The registry to hand to another environment of the same session.
+    pub fn shared_record_shapes(&self) -> Arc<RecordShapes> {
+        self.record_shapes.clone()
+    }
+
     pub fn with_row_security(mut self, on: bool) -> CatalogEnv {
         self.row_security = on;
         self
