@@ -181,3 +181,24 @@ fn routine_bodies_defer_the_missing_constraint_index_until_execution() {
         assert_eq!(s.simple_query(call).unwrap_err().sqlstate.code(), "42809", "{call}");
     }
 }
+
+#[test]
+fn routine_bodies_keep_returning_row_version_aliases() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(n int); INSERT INTO t VALUES(1)");
+    let cases=[
+        ("f","UPDATE t SET n=n+1 RETURNING WITH (OLD AS before_row) before_row.n","RETURNING WITH (OLD AS before_row) before_row.n",1),
+        ("g",r#"UPDATE t SET n=n+1 RETURNING WITH (OLD AS o, NEW AS "New R") o.n*100+"New R".n"#,r#"RETURNING WITH (OLD AS o, NEW AS "New R") "#,203),
+        ("h","UPDATE t SET n=n+1 RETURNING WITH (OLD AS new, NEW AS old) new.n*100+old.n","RETURNING WITH (OLD AS new, NEW AS old) ",304),
+        ("i","INSERT INTO t AS old VALUES(7) RETURNING WITH (OLD AS q) coalesce(q.n,0)+old.n","RETURNING WITH (OLD AS q) ",7),
+        ("j","DELETE FROM t WHERE n=7 RETURNING WITH (NEW AS z) coalesce(z.n,0)+old.n","RETURNING WITH (NEW AS z) ",7),
+        ("k","MERGE INTO t USING (VALUES(4)) v(x) ON t.n=v.x WHEN MATCHED THEN UPDATE SET n=5 RETURNING WITH (OLD AS a, NEW AS b) a.n*10+b.n","RETURNING WITH (OLD AS a, NEW AS b) ",45),
+    ];
+    for (name,body,printed,result) in cases {
+        execute(&mut s,&format!("CREATE FUNCTION {name}() RETURNS int LANGUAGE sql BEGIN ATOMIC {body}; END"));
+        let def=rows(&mut s,&format!("SELECT pg_get_functiondef('{name}()'::regprocedure)"));
+        assert!(format!("{def:?}").contains(&printed.replace('"',"\\\"")), "{name}: {def:?}");
+        assert_eq!(rows(&mut s,&format!("SELECT {name}()")),vec![vec![Datum::Int4(result)]], "{name}");
+    }
+}

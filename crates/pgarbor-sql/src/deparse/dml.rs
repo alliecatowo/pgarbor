@@ -197,7 +197,7 @@ impl<'e> Printer<'e> {
         if let Some(oc) = &ins.on_conflict {
             self.on_conflict(oc, scope)?;
         }
-        self.returning(&ins.range_table, &ins.returning, scope)
+        self.returning(&ins.range_table, [ins.old_rt, ins.new_rt], &ins.returning, scope)
     }
 
     fn update_def(&mut self, u: &BoundUpdate, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -207,7 +207,7 @@ impl<'e> Printer<'e> {
         self.assignments(&u.assignments, scope)?;
         self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
         self.where_clause(u.where_.as_ref(), scope)?;
-        self.returning(&u.range_table, &u.returning, scope)
+        self.returning(&u.range_table, [u.old_rt, u.new_rt], &u.returning, scope)
     }
 
     fn delete_def(&mut self, d: &BoundDelete, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -215,7 +215,7 @@ impl<'e> Printer<'e> {
         self.dml_target(&d.range_table, d.target_rt, scope, false)?;
         self.dml_from(" USING ", &d.range_table, &d.using, scope, enc)?;
         self.where_clause(d.where_.as_ref(), scope)?;
-        self.returning(&d.range_table, &d.returning, scope)
+        self.returning(&d.range_table, [d.old_rt, d.new_rt], &d.returning, scope)
     }
 
     fn merge_def(&mut self, m: &BoundMerge, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -268,7 +268,7 @@ impl<'e> Printer<'e> {
                 }
             }
         }
-        self.returning(&m.range_table, &m.returning, scope)
+        self.returning(&m.range_table, [m.old_rt, m.new_rt], &m.returning, scope)
     }
 
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
@@ -353,11 +353,33 @@ impl<'e> Printer<'e> {
         self.from_clause(prefix, &sel, scope, enc)
     }
 
-    fn returning(&mut self, range_table: &[RangeEntry], list: &[TargetEntry], scope: &ScopeNamer<'_>) -> Result<()> {
+    fn returning(
+        &mut self,
+        range_table: &[RangeEntry],
+        [old_rt, new_rt]: [u32; 2],
+        list: &[TargetEntry],
+        scope: &ScopeNamer<'_>,
+    ) -> Result<()> {
         if list.is_empty() {
             return Ok(());
         }
         self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        // `get_returning_clause`: declare the row versions that go by other than their default names.
+        let mut declared = false;
+        for (rt, keyword, default) in [(old_rt, "OLD", "old"), (new_rt, "NEW", "new")] {
+            let Some(refname) = (rt as usize).checked_sub(1).and_then(|i| scope.names.get(i)) else { continue };
+            if refname == default {
+                continue;
+            }
+            self.buf.push_str(if declared { ", " } else { " WITH (" });
+            self.buf.push_str(keyword);
+            self.buf.push_str(" AS");
+            self.push_alias(refname)?;
+            declared = true;
+        }
+        if declared {
+            self.buf.push(')');
+        }
         let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
         self.target_list(&sel, scope, None, false)
     }
