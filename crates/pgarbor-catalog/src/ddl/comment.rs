@@ -302,6 +302,7 @@ impl<'a> CatalogTxn<'a> {
                     // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
                     | ExtObject::UserMapping(_)
                     | ExtObject::BuiltinRoutineAcl(_)
+                    | ExtObject::BuiltinRelationAcl(_)
                     | ExtObject::DroppedBuiltin(_)
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
@@ -414,7 +415,7 @@ impl<'a> CatalogTxn<'a> {
         }
         for addr in acl_addrs {
             let slot = if addr.is_column() {
-                match self.column_acl_slot(&addr) {
+                match self.column_acl_slot(env.snapshot(), &addr) {
                     Some(s) => s,
                     None => continue,
                 }
@@ -546,8 +547,9 @@ impl<'a> CatalogTxn<'a> {
     /// constraints, ...). Column addresses resolve to their table.
     /// ACL slot of a column address (`sub_id` = attnum): the owner is the relation's owner and the ACL
     /// is the column's own (PG `attacl`). Unknown or dropped columns have no slot.
-    fn column_acl_slot(&self, addr: &ObjectAddress) -> Option<AclSlot> {
-        let r = self.data().relations.get(&addr.oid)?;
+    fn column_acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
+        let stored = self.data().relations.get(&addr.oid);
+        let r = stored.or_else(|| snap.relation(addr.oid))?;
         let c = r.columns.iter().find(|c| i32::from(c.attnum) == addr.sub_id && !c.dropped)?;
         Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: c.name.clone(), acl: c.acl.clone() })
     }
@@ -560,7 +562,7 @@ impl<'a> CatalogTxn<'a> {
                 let n = d.namespaces.get(&addr.oid)?;
                 (n.owner, AclObject::Schema, n.name.clone(), n.acl.clone())
             }
-            ObjClass::Relation => match d.relations.get(&addr.oid) {
+            ObjClass::Relation => match d.relations.get(&addr.oid).or_else(|| snap.relation(addr.oid)) {
                 Some(r) => (r.owner, AclObject::Table, r.name.clone(), r.acl.clone()),
                 None => {
                     let s = d.sequences.get(&addr.oid)?;
@@ -600,8 +602,8 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             }),
             ObjClass::Relation => {
-                if self.data().relations.contains_key(&addr.oid) {
-                    self.update_relation(addr.oid, |r| {
+                if self.data().relations.contains_key(&addr.oid) || builtin::builtin_relation(addr.oid).is_some() {
+                    self.update_relation_acl(addr.oid, |r| {
                         r.acl = acl;
                         Ok(())
                     })

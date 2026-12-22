@@ -97,7 +97,7 @@ use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, Const
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
 use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_row_scope};
-use super::types::{is_pseudo_type, resolve_data_type};
+use super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
 // Evolving relation copy
@@ -774,7 +774,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                 Some(kind),
             ),
             None => {
-                let rt = resolve_data_type(b, &cd.data_type, None)?;
+                let rt = resolve_data_type(b, &cd.data_type, custom_type_pos(b, &cd.data_type))?;
                 if is_pseudo_type(rt.id.oid) {
                     return Err(PgError::new(
                         SqlState::INVALID_TABLE_DEFINITION,
@@ -1092,7 +1092,7 @@ fn cmd_alter_column_type(
 ) -> Result<TypeId> {
     let old_ty = ev.cols[idx].type_id;
     let attnum = (idx + 1) as i16;
-    let rt = resolve_data_type(b, data_type, None)?;
+    let rt = resolve_data_type(b, data_type, custom_type_pos(b, data_type))?;
     if is_pseudo_type(rt.id.oid) {
         return Err(PgError::new(
             SqlState::INVALID_TABLE_DEFINITION,
@@ -1804,7 +1804,7 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
                 if ev.find(&column).is_none() {
                     return Err(errors::column_of_relation_does_not_exist(&column, &qn.name));
                 }
-                resolve_data_type(b, data_type, None)?;
+                resolve_data_type(b, data_type, custom_type_pos(b, data_type))?;
             }
             check_typed_tables(b, oid, &qn.name, action.cascade)?;
         }
@@ -1817,7 +1817,7 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
         if ev.find(&column).is_none() {
             return Err(errors::column_of_relation_does_not_exist(&column, &qn.name));
         }
-        let rt = resolve_data_type(b, data_type, None)?;
+        let rt = resolve_data_type(b, data_type, custom_type_pos(b, data_type))?;
         if is_pseudo_type(rt.id.oid) {
             return Err(PgError::new(
                 SqlState::INVALID_TABLE_DEFINITION,

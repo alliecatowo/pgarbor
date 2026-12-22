@@ -121,6 +121,12 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         }
     };
     io.codec = session.text_codec()?;
+    // What the connection itself had to say comes before the parameters, as from PostgreSQL's InitPostgres.
+    if let Err(error) = crate::result_encode::send_notices(&mut io, &session.take_client_notices()) {
+        session.close();
+        io.shutdown();
+        return Err(error);
+    }
     for (name, value) in &initial_params {
         if let Err(error) = io.send(&Backend::ParameterStatus { name: name.clone(), value: value.clone() }) {
             session.close();

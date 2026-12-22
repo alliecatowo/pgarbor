@@ -19,6 +19,7 @@ use pgarbor_common::{KvIter, KvRead, KvWrite, MemKv, Oid, PgError, RelId, Result
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::sequence::state as seqstate;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
+use pgarbor_core::versions::NewRows;
 use pgarbor_core::{IsolationLevel, WaitPolicy};
 
 use crate::txn::{ExecTxn, LatestRead};
@@ -123,10 +124,10 @@ impl ExecTxn for MemTxn {
         self.next_rowid.insert(relid, start + n);
         Ok(start..start + n)
     }
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
         let rowids = self.alloc_rowids(relid, n)?;
         let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
-        Ok((rowids, slots))
+        Ok(NewRows { rowids, reused: Vec::new(), slots })
     }
     fn rows_moved(&self, relid: RelId) -> Result<bool> {
         Ok(self.next_slot.contains_key(&relid))

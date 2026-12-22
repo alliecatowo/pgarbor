@@ -240,6 +240,13 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
             }
+            ExtObject::BuiltinRelationAcl(a) => {
+                note(ObjectAddress::relation(a.oid), None, a.acl.as_ref());
+                for (attnum, acl) in &a.columns {
+                    note(ObjectAddress::column(a.oid, *attnum), None, Some(acl));
+                }
+                continue;
+            }
             ExtObject::TypeAcl(a) => {
                 // The owner of a row type is recorded for its relation.
                 if snapshot.type_owner_acl(a.oid).is_some_and(|(owner, _)| owner != role) {
@@ -359,6 +366,18 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         push(out, addr, me, DepType::Auto);
         for d in rule.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid && d.sub_id == 0)) {
             push(out, addr, *d, DepType::Normal);
+        }
+    }
+
+    // PG `CreatePolicy`: a policy goes with its table; what its expressions name (the table's own
+    // columns included) blocks DROP, or takes the policy along under CASCADE.
+    for policy in &r.policies {
+        let addr = ObjectAddress::new(ObjClass::Policy, policy.oid);
+        push(out, addr, me, DepType::Auto);
+        for e in [&policy.using, &policy.with_check].into_iter().flatten() {
+            for d in e.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid && d.sub_id == 0)) {
+                push(out, addr, *d, DepType::Normal);
+            }
         }
     }
 
@@ -735,7 +754,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         // A built-in routine depends on nothing that can be dropped.
         ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) | ExtObject::BuiltinNamed(_) => {}
         // Removed with the relation (`CatalogTxn::remove`).
-        ExtObject::TypeAcl(_) => {}
+        ExtObject::TypeAcl(_) | ExtObject::BuiltinRelationAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
         ExtObject::ForeignDataWrapper(w) => {
             let me = ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid);

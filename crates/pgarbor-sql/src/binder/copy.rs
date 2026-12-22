@@ -264,7 +264,7 @@ fn lookup_copy_relation<'a>(
 ) -> Result<CopyRelation<'a>> {
     let env: &'a CatalogEnv = b.env;
     let pos = b.pos(name);
-    let qn = qual_name(name, b.src, notices)?;
+    let qn = qual_name(name, b.src, pgarbor_types::TypeEnv::database_text(env).encoding, notices)?;
     if let Some(cat) = qn.catalog.as_deref() {
         if cat != b.ctx.session.database.as_str() {
             let mut text = String::from(cat);

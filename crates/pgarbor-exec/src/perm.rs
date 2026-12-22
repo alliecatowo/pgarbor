@@ -24,7 +24,7 @@
 //! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
 //! `check_as` = the view owner, unless the view is `security_invoker`.
 use pgarbor_catalog::acl::{
-    catalog_initial_select, catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
+    catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
 use pgarbor_catalog::errors::permission_denied_for;
 use pgarbor_catalog::model::acl_mode;
@@ -96,8 +96,9 @@ pub(crate) fn require_relation_privilege_as(
         return Ok(());
     }
 
+    let held = if pgarbor_catalog::acl::is_catalog_table(r) { mode & !pgarbor_catalog::acl::CATALOG_WRITE } else { mode };
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
-    if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
+    if held != 0 && privilege_mask(&graph, user, owner, &acl, held, false)? != 0 {
         return Ok(());
     }
 
@@ -145,7 +146,7 @@ pub(crate) fn require_select(se: &SessionEnv, rel: Oid, columns: &[i16], check_a
 }
 
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
-/// do); readable by everyone unless restricted.
+/// do); its ACL decides, as initdb or a later GRANT and REVOKE left it.
 pub(crate) fn require_catalog_select(
     se: &SessionEnv,
     rel: Oid,
@@ -160,20 +161,14 @@ pub(crate) fn require_catalog_select(
     let Some(r) = snap.relation(rel) else { return Ok(()) };
     let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
-    if graph.is_superuser(user) || catalog_initial_select(&graph, user, name, None)? {
+    if graph.is_superuser(user) || graph.predefined_data_privileges(user) & acl_mode::SELECT != 0 {
         return Ok(());
     }
-    // An explicit GRANT on the catalog is stored in its ACL.
-    if r.acl.is_some() {
-        let acl = effective_acl(AclObject::Table, r.owner, r.acl.as_ref())?;
-        if privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0 {
-            return Ok(());
-        }
+    let acl = effective_acl(AclObject::Table, r.owner, r.acl.as_ref())?;
+    if privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0 {
+        return Ok(());
     }
     let readable = |c: &pgarbor_catalog::model::Column| -> Result<bool> {
-        if catalog_initial_select(&graph, user, name, Some(&c.name))? {
-            return Ok(true);
-        }
         let acl = effective_acl(AclObject::Column, r.owner, c.acl.as_ref())?;
         Ok(c.acl.is_some() && privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
     };

@@ -355,8 +355,7 @@ impl<'a> Cx<'a> {
 
     /// Does the current user hold any of SELECT/INSERT/UPDATE/REFERENCES on the whole relation?
     fn table_any_privilege(&self, rel: &Relation) -> Result<bool> {
-        if rel.oid < FIRST_NORMAL_OID && rel.acl.is_none() {
-            // initdb grants SELECT on every system relation to PUBLIC.
+        if self.graph.predefined_data_privileges(self.user) != 0 {
             return Ok(true);
         }
         let a = acl::effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
@@ -423,7 +422,8 @@ impl<'a> Cx<'a> {
 
     /// Builtin then user relations, ascending OID.
     fn relations(&self) -> Vec<&'a Relation> {
-        let mut v: Vec<&'a Relation> = builtin::builtin_relations().iter().collect();
+        let system = builtin::builtin_relations().iter().map(|r| self.snap.relation(r.oid).unwrap_or(r));
+        let mut v: Vec<&'a Relation> = system.collect();
         v.extend(self.snap.user_relations());
         v
     }

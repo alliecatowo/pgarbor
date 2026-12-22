@@ -123,7 +123,11 @@ fn with_relation_scope<T>(b: &mut Binder, rel_oid: Oid, f: impl FnOnce(&mut Bind
         .snapshot()
         .relation(rel_oid)
         .ok_or_else(|| PgError::internal(format!("could not open relation with OID {rel_oid} for stored expression")))?;
-    let (kind, columns) = relation_range(rel);
+    let (mut kind, columns) = relation_range(rel);
+    // So that `schema.table.column` names the relation, as in PG.
+    if let RangeKind::Relation { schema, .. } = &mut kind {
+        *schema = env.snapshot().namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
+    }
     push_table_scope(b, &rel.name, kind, columns)?;
     let res = f(b);
     let _ = b.scopes.pop();
@@ -246,7 +250,10 @@ pub fn row_type_of(b: &Binder, oid: Oid) -> Option<TypeId> {
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
     let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
-    let row = row.map(|entry| quote_identifier(&entry.alias)).transpose()?;
+    let env = b.env;
+    // A policy is bound over the relation itself, whose whole row is written with its name.
+    let name = row.map(|entry| entry.alias.as_str()).or_else(|| table.and_then(|oid| env.snapshot().relation(oid)).map(|r| r.name.as_str()));
+    let row = name.map(quote_identifier).transpose()?;
     store_expr_as(b, bound, table, &StoredColumnNamer { names: column_names, row })
 }
 

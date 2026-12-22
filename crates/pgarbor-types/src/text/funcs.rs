@@ -718,10 +718,8 @@ fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "initcap")?;
     let s = text_arg(a, 0)?;
-    // ICU titlecases at word boundaries, which are those below only in plain words.
-    let plain = |c: char| c.is_ascii_alphanumeric() || c.is_ascii_whitespace();
-    if matches!(ctx.env.text_order(), TextOrder::Icu(_)) && !s.chars().all(plain) {
-        return Err(PgError::unimplemented("SQL-14", "initcap() with an ICU collation"));
+    if let TextOrder::Icu(c) = ctx.env.text_order() {
+        return c.initcap(s).map(Datum::Text);
     }
     Ok(Datum::Text(ctx.ctype().initcap(s)))
 }

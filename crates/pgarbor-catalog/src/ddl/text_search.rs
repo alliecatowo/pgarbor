@@ -447,7 +447,7 @@ impl CatalogEnv {
 
 /// A dotted name written as a definition value (`stringToQualifiedNameList`).
 fn qualified_name(text: &str) -> Result<QName> {
-    let mut parts = crate::typeenv::split_qualified(text)
+    let mut parts = crate::typeenv::split_qualified(text, pgarbor_types::text::encoding::UTF8)
         .ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
     let name = parts.pop().ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
     match parts.len() {

@@ -3,6 +3,7 @@
 use super::{arg, array, boolean, comparison, int4, scalar, text, Output};
 use crate::array::Array;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
+use crate::text::encoding::server_bytes;
 use crate::datum::Datum;
 use crate::text::funcs::simple_lower;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -156,19 +157,19 @@ fn common_ancestor(paths: &[&str]) -> Result<Datum> {
     joined(&first[..shared])
 }
 
-fn hash(path: &str) -> Result<i32> {
+fn hash(encoding: i32, path: &str) -> Result<i32> {
     labels(path).iter().try_fold(1u32, |h, label| {
-        Ok(h.wrapping_mul(31).wrapping_add(pg_hash_bytes(label.as_bytes())?))
+        Ok(h.wrapping_mul(31).wrapping_add(pg_hash_bytes(&server_bytes(encoding, label))?))
     }).map(|h| h as i32)
 }
 
-fn hash_extended(path: &str, seed: u64) -> Result<i64> {
+fn hash_extended(encoding: i32, path: &str, seed: u64) -> Result<i64> {
     let labels = labels(path);
     if labels.is_empty() {
         return Ok(1u64.wrapping_add(seed) as i64);
     }
     labels.iter().try_fold(1u64, |h, label| {
-        Ok(h.wrapping_mul(31).wrapping_add(pg_hash_bytes_extended(label.as_bytes(), seed)?))
+        Ok(h.wrapping_mul(31).wrapping_add(pg_hash_bytes_extended(&server_bytes(encoding, label), seed)?))
     }).map(|h| h as i64)
 }
 
@@ -654,7 +655,7 @@ fn find<'a>(paths: &'a Datum, mut test: impl FnMut(&str) -> bool) -> Result<Opti
     Ok(elements(paths)?.into_iter().find(|p| test(p)))
 }
 
-pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
+pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     let swapped = matches!(
         symbol,
         "ltq_rregex" | "lt_q_rregex" | "ltxtq_rexec" | "_ltq_rregex" | "_lt_q_rregex" | "_ltxtq_rexec" | "_ltree_r_isparent" | "_ltree_r_risparent"
@@ -691,9 +692,9 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         "_lca" => common_ancestor(&elements(array(args, 0)?)?).and_then(scalar),
         "ltree2text" => scalar(arg(args, 0)?.clone()),
         "text2ltree" => scalar(Datum::Text(parse_ltree(text(args, 0)?)?)),
-        "hash_ltree" => scalar(Datum::Int4(hash(text(args, 0)?)?)),
+        "hash_ltree" => scalar(Datum::Int4(hash(encoding, text(args, 0)?)?)),
         "hash_ltree_extended" => match arg(args, 1)? {
-            Datum::Int8(seed) => scalar(Datum::Int8(hash_extended(text(args, 0)?, *seed as u64)?)),
+            Datum::Int8(seed) => scalar(Datum::Int8(hash_extended(encoding, text(args, 0)?, *seed as u64)?)),
             _ => Err(PgError::internal("hash seed is not int8")),
         },
         "ltq_regex" | "ltq_rregex" => {

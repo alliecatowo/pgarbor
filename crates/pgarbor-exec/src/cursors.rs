@@ -1,6 +1,6 @@
 //! Cursors (portals opened by SQL `DECLARE` or PL/pgSQL `OPEN`), shared by both so a refcursor returned
-//! from a function can be fetched with SQL `FETCH`. Results are materialized when the cursor opens;
-//! positioning follows PG `PortalRunFetch` / `PortalRunSelect` exactly (`atStart` / `atEnd` / current
+//! from a function can be fetched with SQL `FETCH`. Results are materialized when the cursor opens, but for a
+//! query that locks rows ([`Unfetched`]); positioning follows PG `PortalRunFetch` / `PortalRunSelect` exactly (`atStart` / `atEnd` / current
 //! row), including the NO SCROLL rule (`cursor can only scan forward`, 55000).
 //!
 //! The registry is per backend (`EngineServices::backend_pid`). A cursor belongs to the transaction
@@ -12,13 +12,12 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_core::overlay::ReadView;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
-use crate::rowstore::row_key;
-use crate::runtime::{Executor, RowPosition};
+use crate::context::ExecContext;
+use crate::runtime::{Executor, PlanStream, Row, RowPosition};
 
 /// `FETCH_ALL`.
 pub const ALL: i64 = i64::MAX;
@@ -40,8 +39,100 @@ pub struct Portal {
     pub statement: String,
     pub creation_ms: i64,
     pub positions: Rc<CursorPositions>,
-    /// Opened with the cursor when its query locks rows (see [`skip_rewritten`]).
-    pub opened: Option<ReadView>,
+    /// What follows `rows`, shared by the copies of the portal.
+    pub rest: Rc<RefCell<Rest>>,
+}
+
+/// The query of a cursor with a locking clause. PostgreSQL locks its rows as they are fetched: until then
+/// others may lock, change or delete them, and a row its own transaction rewrites is passed over. So the
+/// query runs only as far as the cursor has been read. Such a cursor cannot go back or be held.
+pub struct Unfetched {
+    stream: PlanStream,
+    params: Vec<Datum>,
+    param_types: Vec<TypeId>,
+}
+
+impl std::fmt::Debug for Unfetched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unfetched").field("returned", &self.stream.rows_returned()).finish_non_exhaustive()
+    }
+}
+
+impl Unfetched {
+    /// The query as `cx` was about to run it.
+    pub(crate) fn new(stream: PlanStream, cx: &ExecContext) -> Unfetched {
+        Unfetched { stream, params: cx.se.params.clone(), param_types: cx.se.param_types.clone() }
+    }
+
+    /// The next `n` rows (`usize::MAX` = all) and their positions.
+    fn next(&mut self, cx: &mut ExecContext, n: usize) -> Result<Fetched> {
+        std::mem::swap(&mut cx.se.params, &mut self.params);
+        std::mem::swap(&mut cx.se.param_types, &mut self.param_types);
+        let rows = self.stream.fetch(cx, (n != usize::MAX).then_some(n));
+        std::mem::swap(&mut cx.se.params, &mut self.params);
+        std::mem::swap(&mut cx.se.param_types, &mut self.param_types);
+        // The first entry stays: it stands for the state before the first row.
+        let positions = self.stream.positions.as_mut().map(|p| p.split_off(p.len().min(1))).unwrap_or_default();
+        Ok(Fetched { rows: rows?, positions })
+    }
+}
+
+/// Rows a cursor's query gave, and the table rows behind each.
+#[derive(Debug, Default)]
+pub struct Fetched {
+    pub rows: Vec<Row>,
+    pub positions: Vec<Vec<RowPosition>>,
+}
+
+/// What a cursor has still to read.
+#[derive(Debug, Default)]
+pub enum Rest {
+    #[default]
+    Nothing,
+    Query(Unfetched),
+    /// The query failed, or is running (PG `PORTAL_FAILED`, `PORTAL_ACTIVE`).
+    Unusable,
+}
+
+impl Rest {
+    pub fn new(query: Option<Unfetched>) -> Rest {
+        query.map_or(Rest::Nothing, Rest::Query)
+    }
+
+    /// Read the next `n` rows of cursor `name`. While its query runs, and for good if it fails, the cursor
+    /// cannot be used, not even to read nothing.
+    pub fn read(rest: &RefCell<Rest>, cx: &mut ExecContext, name: &str, n: usize) -> Result<Fetched> {
+        match rest.replace(Rest::Unusable) {
+            Rest::Nothing => {
+                rest.replace(Rest::Nothing);
+                Ok(Fetched::default())
+            }
+            Rest::Unusable => {
+                Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("portal \"{name}\" cannot be run")))
+            }
+            Rest::Query(mut query) => {
+                let fetched = if n == 0 { Fetched::default() } else { query.next(cx, n)? };
+                rest.replace(if query.stream.is_done() { Rest::Nothing } else { Rest::Query(query) });
+                Ok(fetched)
+            }
+        }
+    }
+}
+
+/// Run the query of cursor `name` as far as `fetch(dir, count)` reads it. Call before [`Portal::fetch`].
+pub fn advance(cx: &mut ExecContext, name: &str, dir: Direction, count: i64) -> Result<()> {
+    let (pid, txn_id) = (cx.se.services.backend_pid(), cx.txn.txn_id());
+    // The query may use other cursors, so it runs outside the registry.
+    let (rest, n) = with_portal(pid, txn_id, name, |p| Ok((Rc::clone(&p.rest), p.reach(dir, count).saturating_sub(p.rows.len()))))?;
+    let fetched = Rest::read(&rest, cx, name, n)?;
+    if fetched.rows.is_empty() {
+        return Ok(());
+    }
+    with_portal(pid, txn_id, name, |p| {
+        p.rows.extend(fetched.rows);
+        Rc::make_mut(&mut p.positions).0.extend(fetched.positions);
+        Ok(())
+    })
 }
 
 /// The table rows behind each row of a cursor, for `WHERE CURRENT OF`: entry 0 is the state before
@@ -104,39 +195,11 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     place.positions.borrow().row_of(&name, place.cur.get(), table, &table_name)
 }
 
-/// PostgreSQL locks a `FOR UPDATE`/`FOR SHARE` cursor's rows as it fetches them, and passes over a
-/// row the cursor's own transaction has updated or deleted since the cursor opened
-/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows among those not fetched yet;
-/// `fetched` counts the rows already passed.
-pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize) {
-    // Entry 0 of the positions precedes the first row; entry `i + 1` belongs to `rows[i]`.
-    if positions.0.len() <= rows.len() {
-        return;
-    }
-    let mut i = fetched.min(rows.len());
-    while i < rows.len() {
-        let rewritten = positions.0[i + 1]
-            .iter()
-            .any(|p| p.locked && p.rowid.is_some_and(|rowid| opened.written(&row_key(p.table, rowid))));
-        if rewritten {
-            rows.remove(i);
-            positions.0.remove(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-}
-
 fn cursor_state(message: String) -> PgError {
     PgError::new(SqlState::INVALID_CURSOR_STATE, message)
 }
 
 impl CursorPositions {
-    /// Whether the cursor's query has a locking clause.
-    pub fn locks_rows(&self) -> bool {
-        self.0.first().is_some_and(|tables| tables.iter().any(|p| p.locked))
-    }
-
     fn row_of(&self, name: &str, cur: usize, table: Oid, table_name: &str) -> Result<Option<u64>> {
         let Some(tables) = self.0.first() else {
             return Err(cursor_state(format!("cursor \"{name}\" is not a SELECT query")));
@@ -178,7 +241,7 @@ impl Portal {
             statement: String::new(),
             creation_ms: 0,
             positions: Rc::default(),
-            opened: None,
+            rest: Rc::default(),
         }
     }
 
@@ -194,6 +257,19 @@ impl Portal {
     /// PG `portalPos`: rows fetched up to the current position.
     fn portal_pos(&self) -> usize {
         self.cur.min(self.len())
+    }
+
+    /// The last row `fetch(dir, count)` looks at.
+    fn reach(&self, dir: Direction, count: i64) -> usize {
+        let rows = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
+        match dir {
+            Direction::Forward | Direction::Relative if count > 0 => rows(count).saturating_add(self.cur),
+            Direction::Backward if count < 0 => rows(count.saturating_neg()).saturating_add(self.cur),
+            Direction::Absolute if count > 0 => rows(count),
+            // From the end.
+            Direction::Absolute if count < 0 => usize::MAX,
+            _ => 0,
+        }
     }
 
     /// PG `PortalRunSelect`.
@@ -253,9 +329,6 @@ impl Portal {
     pub fn fetch(&mut self, dir: Direction, count: i64, fetch_rows: bool) -> Result<(Vec<Vec<Datum>>, u64)> {
         let mut out: Option<Vec<Vec<Datum>>> = if fetch_rows { Some(Vec::new()) } else { None };
         let mut none: Option<Vec<Vec<Datum>>> = None;
-        if let Some(opened) = &self.opened {
-            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur);
-        }
         let mut dir = dir;
         let mut count = count;
         match dir {

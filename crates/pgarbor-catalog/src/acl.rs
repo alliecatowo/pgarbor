@@ -121,7 +121,7 @@ impl AclObject {
 /// The `pg_catalog` relations PUBLIC may not read (PG revokes it in `system_views.sql`), with the word
 /// their 42501 uses and whether `pg_read_all_stats` is granted SELECT. `pg_subscription` is absent:
 /// PUBLIC may read every column of it but `subconninfo`.
-const RESTRICTED_CATALOGS: &[(&str, &str, bool)] = &[
+pub(crate) const RESTRICTED_CATALOGS: &[(&str, &str, bool)] = &[
     ("pg_authid", "table", false),
     ("pg_largeobject", "table", false),
     ("pg_statistic", "table", false),
@@ -144,18 +144,11 @@ pub fn catalog_object_word(name: &str) -> &'static str {
     RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name).map_or("table", |(_, word, _)| word)
 }
 
-/// Whether `role` may `SELECT` the built-in relation `name` without an explicit `GRANT`: the whole
-/// relation (`column` is `None`) or one column of it. `pg_read_all_data` covers all of them.
-pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: Option<&str>) -> Result<bool> {
-    const PG_READ_ALL_STATS: Oid = 3375;
-    if name == "pg_subscription" {
-        return Ok(column.is_some_and(|c| c != "subconninfo") || graph.has_privs_of_role(role, PG_READ_ALL_DATA)?);
-    }
-    match RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name) {
-        None => Ok(true),
-        Some(_) if graph.has_privs_of_role(role, PG_READ_ALL_DATA)? => Ok(true),
-        Some(&(_, _, stats)) => Ok(stats && graph.has_privs_of_role(role, PG_READ_ALL_STATS)?),
-    }
+/// The privileges PG `pg_class_aclmask` withholds on system catalogs from everyone but superusers.
+pub const CATALOG_WRITE: u32 = acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE | acl_mode::TRUNCATE | acl_mode::USAGE;
+
+pub fn is_catalog_table(rel: &crate::model::Relation) -> bool {
+    rel.oid < pgarbor_common::FIRST_NORMAL_OID && rel.kind == crate::model::RelKind::Table
 }
 
 /// The name `pg_parameter_acl` keeps for a parameter (PG `convert_GUC_name_for_parameter_acl`): old spellings

@@ -38,7 +38,7 @@ use crate::container::handle::{ContainerInner, WriterState};
 use crate::container::tree_writer::TreeWriter;
 #[allow(unused_imports)]
 use crate::error;
-use crate::format::consts::PageKind;
+use crate::format::consts::{PageKind, FEATURE_ROW_PLACEMENT};
 #[allow(unused_imports)]
 use crate::format::page::{encode_page, Page, PageRef};
 use crate::format::consts::max_page_count;
@@ -253,6 +253,8 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
+            // A file of an older build gets the feature with the first commit that may use it.
+            feature_flags: self.base.feature_flags | FEATURE_ROW_PLACEMENT,
             ..self.base
         };
         let image = new_sb.encode()?;
