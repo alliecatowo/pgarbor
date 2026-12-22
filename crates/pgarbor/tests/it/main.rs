@@ -3,8 +3,12 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod after_trigger_role;
 mod agg_distinct_order;
+mod view_virtual_columns;
+mod partition_key_collation;
 mod agg_user_moving;
+mod view_privileges;
 mod atomic_body;
 mod branch_apply;
 mod branch_fork_point;
@@ -13,6 +17,7 @@ mod branch_reset_recovery;
 mod branch_since_fork;
 mod create_table_like;
 mod cte_scope_contract;
+mod dml_privileges;
 mod enum_array_hash;
 mod enum_rename_persistence;
 mod enum_uncommitted_label;

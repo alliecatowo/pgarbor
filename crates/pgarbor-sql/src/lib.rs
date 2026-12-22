@@ -28,6 +28,7 @@ pub mod ext_stmt;
 pub mod extra_stmt;
 pub mod fk_set_opts;
 pub mod identity_opts;
+mod legacy_strings;
 pub mod ir;
 mod locking;
 pub mod names;
@@ -51,5 +52,5 @@ pub mod view_trailer_opts;
 
 pub use binder::{bind, BindContext, BindOutput, BindSession};
 pub use ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind};
-pub use parser::{parse, parse_expr_text, parse_one, parse_routine_body, Parsed, RawStatement};
+pub use parser::{parse, parse_client, Lexing, parse_expr_text, parse_one, parse_routine_body, Parsed, RawStatement};
 pub use source::SourceMap;

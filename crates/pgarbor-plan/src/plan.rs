@@ -135,6 +135,16 @@ pub struct Prop {
     pub value: PropValue,
 }
 
+/// One view a statement reads: who needs `SELECT` on which of its columns.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewAccess {
+    pub view: Oid,
+    /// Referenced attnums (empty: any one column will do).
+    pub select_cols: Vec<i16>,
+    pub check_as: Option<Oid>,
+}
+
 /// A complete plan.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +161,8 @@ pub struct Plan {
     pub output: Vec<ColumnDesc>,
     /// Parameter types `$1..$n` (final), same as `BindOutput::param_types`.
     pub param_types: Vec<TypeId>,
+    /// `SELECT` checks on the views the statement reads, made before the plan runs.
+    pub view_access: Vec<ViewAccess>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
     /// Catalog snapshot version the plan was made against.
@@ -560,6 +572,8 @@ pub struct FunctionItem {
     pub expr: BoundExpr,
     /// Types of the columns this function contributes (1 for scalar SRFs; N for composite/OUT).
     pub columns: Vec<TypeId>,
+    /// Names of those columns (errors about a column definition list name them).
+    pub names: Vec<String>,
 }
 
 /// `FROM f(...)` / `ROWS FROM(f(), g())` / `unnest(...)` / `WITH ORDINALITY`. Several functions are
@@ -921,6 +935,9 @@ pub struct InsertSpec {
     /// the expression evaluated per row over no input (volatile functions such as `nextval` run once per
     /// row). Includes an entry for EVERY live attnum not in `columns` that is not a stored generated column.
     pub defaults: Vec<(i16, BoundExpr)>,
+    /// Domain checks of supplied columns that must run in attnum order with `defaults`: expression over
+    /// the row built so far (`InputRef(attnum-1)`), whose result replaces that column.
+    pub supplied_checks: Vec<(i16, BoundExpr)>,
     /// Stored generated columns: expression over the FULL NEW ROW (`InputRef(attnum-1)`), evaluated
     /// after defaults, in dependency (attnum) order.
     pub generated: Vec<(i16, BoundExpr)>,

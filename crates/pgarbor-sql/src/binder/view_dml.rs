@@ -113,7 +113,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
     let _names = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
     let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
+    let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
+    let outer = std::mem::replace(&mut b.check_as, check_as);
     let bound = select::bind_subselect(b, &query, &names);
+    b.check_as = outer;
     b.expanding_views.pop();
     bound.map_err(|mut e| {
         e.position = None;

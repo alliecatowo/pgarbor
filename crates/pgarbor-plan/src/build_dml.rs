@@ -737,7 +737,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     }
     let kept_attnums: Vec<i16> = kept.iter().map(|&p| ins.columns[p]).collect();
 
-    let input = match &ins.source {
+    let mut input = match &ins.source {
         InsertSource::Values(rows) => values_input(st, ins, rows, &kept)?,
         InsertSource::Query(q) => {
             check_query_insert(target, &ins.columns, ins.overriding)?;
@@ -761,6 +761,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
         let e = simplify::simplify_expr(st, e)?;
         defaults.push((col.attnum, e));
     }
+    let supplied_checks = defer_domain_checks(&mut input, &kept_attnums, &defaults);
 
     let generated = generated_exprs(st, target)?;
 
@@ -819,13 +820,20 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    let mut table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    // An INSERT has no scan of its target: RETURNING and ON CONFLICT reads are checked by the write.
+    if let Some(entry) = ins.range_table.first() {
+        if entry.access.select || !entry.access.select_cols.is_empty() {
+            table.select_cols = entry.access.select_cols.clone();
+            table.select_acl = Some(target.oid);
+        }
+    }
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: None,
-        insert: Some(InsertSpec { columns: kept_attnums, defaults, generated, on_conflict }),
+        insert: Some(InsertSpec { columns: kept_attnums, defaults, supplied_checks, generated, on_conflict }),
         update: None,
         returning,
         returning_extra_from: None,
@@ -863,6 +871,44 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
         return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out));
     }
     Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
+}
+
+/// PostgreSQL computes the new row's columns in attnum order, so a supplied value's domain check runs
+/// after the defaults (`nextval`) of earlier columns: a failing check still consumes their values.
+/// Where that order is observable, take the `CoerceToDomain` off the input column and return it as a
+/// check for the executor to run between the defaults.
+fn defer_domain_checks(input: &mut PlanNode, columns: &[i16], defaults: &[(i16, BoundExpr)]) -> Vec<(i16, BoundExpr)> {
+    let mut checks = Vec::new();
+    for (k, &attnum) in columns.iter().enumerate() {
+        if !defaults.iter().any(|(d, e)| *d < attnum && !matches!(e.kind, ExprKind::Const(_))) {
+            continue;
+        }
+        let rows: Vec<&mut Vec<BoundExpr>> = match &mut input.kind {
+            NodeKind::Result(n) => vec![&mut n.exprs],
+            NodeKind::Project(n) => vec![&mut n.exprs],
+            NodeKind::ValuesScan(n) => n.rows.iter_mut().collect(),
+            _ => break,
+        };
+        let domain_of = |e: &BoundExpr| match &e.kind {
+            ExprKind::CoerceToDomain(c) => Some(c.domain),
+            _ => None,
+        };
+        let Some(first) = rows.first().and_then(|r| r.get(k)).cloned() else { continue };
+        let Some(domain) = domain_of(&first) else { continue };
+        if !rows.iter().all(|r| r.get(k).and_then(domain_of) == Some(domain)) {
+            continue;
+        }
+        for row in rows {
+            if let Some(ExprKind::CoerceToDomain(c)) = row.get(k).map(|e| &e.kind) {
+                row[k] = c.arg.clone();
+            }
+        }
+        if let ExprKind::CoerceToDomain(mut c) = first.kind {
+            c.arg = BoundExpr::input_ref(attnum.max(1) as u32 - 1, c.arg.ty);
+            checks.push((attnum, BoundExpr::new(ExprKind::CoerceToDomain(c), first.ty)));
+        }
+    }
+    checks
 }
 
 /// INSERT ... SELECT: the planned query, projected down to the kept columns when some were overridden.

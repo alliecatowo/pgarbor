@@ -474,7 +474,7 @@ fn lateral_hidden(item: &NsItem) -> bool {
 /// generation expansion (`add_namespace_for_range`). `None` inside a table expression scope.
 fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_common::Oid>> {
     let scope = b.scope()?;
-    if scope.kind == ScopeKind::TableExpr {
+    if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
     Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {
@@ -660,7 +660,7 @@ fn item_in_schema(scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -
 
 /// Find the relation item named `name` (optionally `schema.name`) visible by name, innermost level
 /// first. Returns (scope index, namespace index). Two matches on one level are 42P09.
-fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<(usize, usize)>> {
+pub(super) fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<(usize, usize)>> {
     for (level, scope) in b.scopes.iter().enumerate().rev() {
         let mut hit: Option<usize> = None;
         for (ii, item) in scope.namespace.iter().enumerate() {

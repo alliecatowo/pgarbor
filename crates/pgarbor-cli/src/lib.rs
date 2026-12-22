@@ -25,6 +25,7 @@ pub mod cmd;
 pub mod confirm;
 pub mod control;
 pub mod control_client;
+pub mod copy_io;
 pub mod ctx;
 pub mod dispatch;
 pub mod exit;

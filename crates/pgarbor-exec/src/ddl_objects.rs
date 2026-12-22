@@ -31,7 +31,7 @@ use pgarbor_catalog::ddl::spec::{
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, IndexSpec,
     MembershipSpec,
 };
-use pgarbor_catalog::model::FuncKind;
+use pgarbor_catalog::model::{FuncKind, Persistence};
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
@@ -78,9 +78,21 @@ pub(crate) fn unsupported_trigger(feature: &'static str) -> pgarbor_common::PgEr
 /// snapshot (`retry` is that catalog_retry error, raised before any write). PG checked the name
 /// against its snapshot before waiting, so when the name is now committed the clash is the
 /// `pg_namespace` unique index (23505). Otherwise the session re-runs the statement as usual.
-fn schema_lost_wait(cx: &ExecContext, name: &str, retry: PgError) -> PgError {
-    if cx.se.env.snapshot().namespace_by_name(name).is_some() {
+fn schema_lost_wait(cx: &ExecContext, name: &str, owner: Oid, retry: PgError) -> PgError {
+    let env = &cx.se.env;
+    if env.snapshot().namespace_by_name(name).is_some() {
         return retry;
+    }
+    // PG fails these before it can collide on the name.
+    let checks = pgarbor_catalog::ddl::schema::check_new_schema(
+        env.snapshot(),
+        env.database(),
+        env.current_user(),
+        owner,
+        name,
+    );
+    if let Err(e) = checks {
+        return e;
     }
     let latest = LatestCatalog { txn: &*cx.txn };
     match pgarbor_catalog::persist::load_data(&latest) {
@@ -101,7 +113,7 @@ pub fn exec_create_schema(
 ) -> Result<ExecResult> {
     let created = match ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists)) {
         Ok(done) => done,
-        Err(e) if is_catalog_retry(&e) => return Err(schema_lost_wait(cx, name, e)),
+        Err(e) if is_catalog_retry(&e) => return Err(schema_lost_wait(cx, name, owner, e)),
         Err(e) => return Err(e),
     };
     if !elements.is_empty() {
@@ -142,7 +154,36 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     }
     cx.txn.ensure_rewrite_snapshot()?;
     crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
+    let temporary = cx.se.env.snapshot().relation(spec.table).is_some_and(|r| r.persistence == Persistence::Temp);
+    if spec.concurrently && !temporary {
+        return create_index_concurrently(cx, spec);
+    }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
+}
+
+/// CREATE INDEX CONCURRENTLY commits the index as invalid before building it (PG
+/// `DefineIndex`), so a failed build leaves it behind.
+fn create_index_concurrently(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
+    use pgarbor_core::{locks::LockMode, WaitPolicy};
+    let (index, outcome) = run_ddl(cx, |ddl| {
+        let index = ddl.create_index(spec)?;
+        if let Some(index) = index {
+            ddl.set_index_valid(index, false)?;
+        }
+        Ok(index)
+    })?;
+    let Some(index) = index else { return Ok(ExecResult::command("CREATE INDEX")) };
+    let (build, now): (Vec<_>, Vec<_>) =
+        outcome.follow_ups.into_iter().partition(|f| matches!(f, pgarbor_catalog::FollowUp::BuildIndex { .. }));
+    run_followups(cx, &now, None, &[])?;
+    crate::utility::procedure_txn_control(cx, true, false)?;
+    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
+    }
+    cx.txn.ensure_rewrite_snapshot()?;
+    run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
+    run_followups(cx, &build, None, &[])?;
+    Ok(ExecResult::command("CREATE INDEX"))
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {

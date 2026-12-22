@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse;
+use pgarbor_sql::parse_client;
 use pgarbor_types::io;
 use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
@@ -510,7 +510,7 @@ impl Session {
         let out: StatementOutput = match cursor_command(&portal.text)? {
             Some(command) => self.run_cursor_with(&command, &portal.params)?,
             None => {
-                let mut parsed = parse(&portal.text)?;
+                let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
                 if parsed.is_empty() {
                     return Ok((
                         PortalState::Done { tag: String::new() },

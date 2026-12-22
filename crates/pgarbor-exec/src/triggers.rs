@@ -279,10 +279,11 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
         let width = table_desc(cx, relation)?.ncols();
         if condition_holds(cx, &trigger, width, None, None)? {
             cx.stmt.after.retain(|queued| {
-                !matches!(queued, AfterEvent::Trigger { trigger: t, table, event: e, old: None, new: None }
+                !matches!(queued, AfterEvent::Trigger { trigger: t, table, event: e, old: None, new: None, .. }
                     if (*t, *table, *e) == (trigger.oid, relation, event))
             });
-            cx.stmt.after.push(AfterEvent::Trigger { trigger: trigger.oid, table: relation, event, old: None, new: None });
+            let role = cx.se.env.current_user();
+            cx.stmt.after.push(AfterEvent::Trigger { trigger: trigger.oid, table: relation, event, old: None, new: None, role });
         }
     }
     Ok(())
@@ -312,6 +313,7 @@ pub(crate) fn queue_after_row(
                 event,
                 old: old.map(<[Datum]>::to_vec),
                 new: new.map(<[Datum]>::to_vec),
+                role: cx.se.env.current_user(),
             });
         }
     }
