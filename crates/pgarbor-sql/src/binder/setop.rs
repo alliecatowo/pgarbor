@@ -408,7 +408,8 @@ pub fn bind_recursive_union(
             .ok_or_else(|| PgError::internal("recursive union: missing non-recursive column"))?;
         let rrep = column_rep(&mut rec, i)?;
         // PG `select_common_typmod`: a typmod holds only if both terms have this type and typmod.
-        let same_typmod = rrep.type_id() == ntype;
+        // An anonymous record's typmod only numbers its row shape.
+        let same_typmod = rrep.type_id() == ntype || matches!(ntype.oid, 2249 | 2287);
         let args = vec![BoundArg::new(BoundExpr::null(ntype), None), BoundArg::new(rrep, positions.get(i).copied().flatten())];
         let (mut exprs, common) = coerce::coerce_to_common(b, args, "UNION")?;
         if common.oid != ntype.oid || (ntype.typmod >= 0 && !same_typmod) {
