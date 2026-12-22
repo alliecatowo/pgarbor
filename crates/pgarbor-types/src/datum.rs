@@ -10,6 +10,7 @@
 //! | int2 (21)                                        | `Int2`                              |
 //! | int4 (23)                                        | `Int4`                              |
 //! | int8 (20), xid8 (5069, bits reinterpreted as u64), pg_lsn (3220, u64 bits) | `Int8`    |
+//! | tid (27, block above the 16 offset bits)          | `Int8`                              |
 //! | float4 (700) / float8 (701)                      | `Float4` / `Float8`                 |
 //! | numeric (1700)                                   | `Numeric`                           |
 //! | text (25), varchar (1043), bpchar (1042, stored WITH its blank padding), name (19), unknown (705), cstring (2275), pg_node_tree (194), aclitem (1033, canonical text), enum labels (any enum type) | `Text` |
@@ -84,6 +85,7 @@ impl TypeId {
     pub const JSON: TypeId = TypeId::of(oids::JSON);
     pub const JSONB: TypeId = TypeId::of(oids::JSONB);
     pub const OID: TypeId = TypeId::of(oids::OID);
+    pub const TID: TypeId = TypeId::of(oids::TID);
     pub const REGCLASS: TypeId = TypeId::of(oids::REGCLASS);
     pub const REGTYPE: TypeId = TypeId::of(oids::REGTYPE);
     pub const UNKNOWN: TypeId = TypeId::of(oids::UNKNOWN);
