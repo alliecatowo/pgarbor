@@ -586,8 +586,31 @@ fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datu
             }
             fold_call(b, ts, o.op.proc, &o.args, e.ty)
         }
+        // A domain without constraints adds nothing to check (PG `DomainHasConstraints`), so its
+        // value is still a constant missing value; a constrained one is rewritten per row.
+        ExprKind::CoerceToDomain(c) if !domain_has_constraints(b, c.domain) => fold_const(b, ts, &c.arg),
         _ => Ok(None),
     }
+}
+
+/// Whether `domain`, or a domain it is built on, has NOT NULL or a CHECK. Anything that is not a
+/// user domain counts as constrained.
+fn domain_has_constraints(b: &Binder, domain: Oid) -> bool {
+    use pgarbor_catalog::model::TypeDef;
+    let snap = b.env.snapshot();
+    let mut cur = domain;
+    for _ in 0..64 {
+        let Some(obj) = snap.type_obj(cur) else { return true };
+        let TypeDef::Domain { base, not_null, .. } = &obj.def else { return true };
+        if *not_null || snap.domain_constraints(cur).iter().any(|c| c.kind == pgarbor_catalog::ConstraintKind::Check) {
+            return true;
+        }
+        if !snap.type_obj(base.oid).is_some_and(|t| t.is_domain()) {
+            return false;
+        }
+        cur = base.oid;
+    }
+    true
 }
 
 /// `(fast_default, default_is_volatile)` for an ADD COLUMN default (PG stores a non-volatile
