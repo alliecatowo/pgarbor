@@ -270,7 +270,9 @@ impl ExecTxn for TxnKv<'_> {
         // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
         // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
         // Transaction snapshots keep their view.
+        // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
         let stale_reader = waited
+            && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let stale_writer = mode == LockMode::RowExclusive
