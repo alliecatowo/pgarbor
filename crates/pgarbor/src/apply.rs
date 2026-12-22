@@ -720,7 +720,7 @@ fn attempt(target: &mut Session, sql: &str) -> Result<std::result::Result<(), Pg
 }
 
 /// A single statement reaching the final state of `pending`: it deletes the old row of every
-/// delete and update, then inserts the updated and inserted rows. Constraints checked at the end of
+/// delete and update, then inserts the updated and inserted rows, possibly into several tables. Constraints checked at the end of
 /// a statement see only that state, as for rows referring to each other, and no unique value is
 /// taken while another row still holds it, as when rows swapped values. The caller's comparison
 /// of the parent's rows refuses any referential action the deletes may have fired.
@@ -739,7 +739,8 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
             updated.entry(oid).or_insert_with(|| (p.table, Vec::new())).1.push(row);
         }
     }
-    if old.is_empty() {
+    // A lone insert without deletes is the statement that already failed.
+    if old.is_empty() && inserts.len() < 2 {
         return None;
     }
     inserts.extend(updated.values().map(|(t, rows)| insert_statement(t, rows)));
@@ -750,7 +751,8 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
     // in the main query puts all of them before the inserts.
     let counts: Vec<String> = (0..ctes.len()).map(|n| format!("(SELECT count(*) FROM d{n})")).collect();
     ctes.extend(inserts.iter().enumerate().map(|(n, sql)| format!("i{n} AS ({sql} RETURNING 1)")));
-    Some(format!("WITH {} SELECT {}", ctes.join(", "), counts.join(", ")))
+    let result = if counts.is_empty() { "1".to_owned() } else { counts.join(", ") };
+    Some(format!("WITH {} SELECT {result}", ctes.join(", ")))
 }
 
 /// Run all row changes, deletes first. A statement that violates a constraint is retried after the
@@ -849,6 +851,22 @@ mod tests {
         let again = db.apply_branch("feat", false).expect("apply again");
         assert!(!again.applied);
         assert!(!again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn applies_inserts_that_refer_to_each_other_across_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("cycle.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE a (id int PRIMARY KEY, b int); \
+            CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a); ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO a VALUES (1, NULL); INSERT INTO b VALUES (1, 1); UPDATE a SET b = 1");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!(report.inserted, 2);
     }
 
     #[test]
