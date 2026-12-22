@@ -51,6 +51,7 @@ use crate::context::FuncCtx;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
+use crate::oids;
 use crate::text::io::{bpchar_trimmed, truncate_name};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -665,7 +666,18 @@ pub(super) fn ascii_ctype(collation: u32) -> bool {
     matches!(collation, 950 | 951 | 962)
 }
 
+/// 42P22 when the case mapping has no determinable collation. `casefold` reports itself as
+/// `lower()`, as PostgreSQL does.
+pub(super) fn check_case_collation(collation: u32, function: &str) -> Result<()> {
+    if collation != oids::INDETERMINATE_COLLATION {
+        return Ok(());
+    }
+    let msg = format!("could not determine which collation to use for {function}() function");
+    Err(PgError::new(SqlState::INDETERMINATE_COLLATION, msg).with_hint("Use the COLLATE clause to set the collation explicitly."))
+}
+
 fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_case_collation(ctx.collation, "lower")?;
     let s = text_arg(a, 0)?;
     Ok(Datum::Text(if ascii_ctype(ctx.collation) {
         s.to_ascii_lowercase()
@@ -675,6 +687,7 @@ fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 }
 
 fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_case_collation(ctx.collation, "upper")?;
     let s = text_arg(a, 0)?;
     Ok(Datum::Text(if ascii_ctype(ctx.collation) {
         s.to_ascii_uppercase()
@@ -686,6 +699,7 @@ fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 /// Words are maximal runs of alphanumerics: the first character of each word is titlecased, the
 /// rest are lowercased, and everything else is copied unchanged.
 fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_case_collation(ctx.collation, "initcap")?;
     let ascii = ascii_ctype(ctx.collation);
     let s = text_arg(a, 0)?;
     let mut out = String::with_capacity(s.len());

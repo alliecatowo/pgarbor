@@ -235,24 +235,7 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             None => {}
         }
     }
-    let collation = f.args.iter().find_map(explicit_collation).unwrap_or(0);
-    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, collation)
-}
-
-/// The `COLLATE` clause that decides a string expression's collation: its own, or one flowing up
-/// from the operands of the operators and functions that built it. Column collations are not
-/// visible on the expression tree and are not considered.
-fn explicit_collation(e: &BoundExpr) -> Option<u32> {
-    if let ExprKind::Collate(c) = &e.kind {
-        return Some(c.collation);
-    }
-    let ty = e.ty;
-    if ![TypeId::TEXT, TypeId::VARCHAR, TypeId::BPCHAR, TypeId::NAME].contains(&ty) {
-        return None;
-    }
-    let mut found = None;
-    e.for_each_child(&mut |child| found = found.or_else(|| explicit_collation(child)));
-    found
+    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, f.input_collation)
 }
 
 /// Evaluate an `Op` expression node over `row`.

@@ -245,6 +245,10 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if f.retset || f.variadic || f.volatility != Volatility::Immutable {
                 return Ok(None);
             }
+            // Folding runs without an input collation; a call that has one is left to execution.
+            if !matches!(f.input_collation, 0 | pgarbor_types::oids::DEFAULT_COLLATION) {
+                return Ok(None);
+            }
             fold_call(ctx, f.func, &f.args, e.ty)
         }
         ExprKind::Op(o) => {
@@ -911,6 +915,7 @@ mod tests {
                 strict: true,
                 is_cast_call: false,
                 sql_extract: false,
+                input_collation: 0,
             })),
             TypeId::of(1184),
         );
