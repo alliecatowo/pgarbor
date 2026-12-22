@@ -459,7 +459,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn inner_join_emits_cross_product_per_key() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(1), 11), int_row(Some(2), 12)];
         let inner = vec![int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(3), 22)];
@@ -477,7 +476,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn left_join_pads_unmatched_outer_rows() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(3), 11)];
         let inner = vec![int_row(Some(1), 20)];
@@ -493,7 +491,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn right_join_emits_unmatched_inner_including_null_keys() -> Result<()> {
         let outer = vec![int_row(Some(1), 10)];
         let inner = vec![int_row(Some(1), 20), int_row(Some(2), 21), int_row(None, 22)];
@@ -511,7 +508,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn full_join_combines_left_padding_and_right_tail() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(3), 11), int_row(None, 12)];
         let inner = vec![int_row(Some(1), 20), int_row(Some(2), 21), int_row(None, 22)];
@@ -531,7 +527,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn semi_join_emits_each_outer_row_once() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(1), 11), int_row(Some(2), 12)];
         let inner = vec![int_row(Some(1), 20), int_row(Some(1), 21)];
@@ -541,7 +536,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn anti_join_emits_rows_without_match() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(2), 11), int_row(None, 12)];
         let inner = vec![int_row(Some(1), 20)];
@@ -551,7 +545,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn null_keys_never_match() -> Result<()> {
         let outer = vec![int_row(None, 10)];
         let inner = vec![int_row(None, 20)];
@@ -561,7 +554,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn residual_qual_failing_for_all_candidates_leaves_left_row_unmatched() -> Result<()> {
         // Combined row is [outer key, outer flag, inner key, inner flag]; qual = inner flag.
         let qual = Some(BoundExpr::input_ref(3, TypeId::BOOL));
@@ -573,7 +565,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn rescan_replays_full_join_output() -> Result<()> {
         let outer = vec![int_row(Some(1), 10), int_row(Some(3), 11)];
         let inner = vec![int_row(Some(1), 20), int_row(Some(2), 21)];

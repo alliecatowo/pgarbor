@@ -1,6 +1,6 @@
 //! Amendment pgarbor-branches-05: reset a branch to its fork point, and report what each side changed
 //! since the fork.
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use pgarbor_branches::{BranchRef, ResetTarget, SpaceChanges};
 use support::*;

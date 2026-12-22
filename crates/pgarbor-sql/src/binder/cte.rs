@@ -944,7 +944,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn simple_cte_is_visible_to_main_query() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let out = bind_sql(&env, "with x as (select 1 a) select * from x").expect("bind");
@@ -959,7 +958,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn duplicate_name_is_42712() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let err = bind_sql(&env, "with x as (select 1), x as (select 2) select 1").expect_err("dup");
@@ -968,7 +966,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn recursive_cte_has_union_body() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let out = bind_sql(
@@ -991,7 +988,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn self_reference_in_non_recursive_term_is_42p19() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let err = bind_sql(
@@ -1056,7 +1052,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn column_alias_count_mismatch_is_42p10() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let err = bind_sql(&env, "with x(a, b) as (select 1) select * from x").expect_err("42P10");
@@ -1065,16 +1060,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and a catalog table t (create it with testing::run and a CreateTableSpec)"]
     fn data_modifying_cte_binds_as_modify() {
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let (env, _) = pgarbor_catalog::testing::with_tables(&[("t", &[("a", 23)])]).expect("table t");
         let out = bind_sql(&env, "with d as (delete from t returning *) select * from d").expect("bind");
         let q = query_of(&out).expect("query");
         assert!(matches!(q.ctes[0].body, CteBody::Modify(_)));
     }
 
     #[test]
-    #[ignore = "needs SQL-16"]
     fn nested_data_modifying_cte_is_0a000() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let err = bind_sql(&env, "select * from (with d as (delete from t returning *) select * from d) s")

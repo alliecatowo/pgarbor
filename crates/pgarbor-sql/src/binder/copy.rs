@@ -13,16 +13,17 @@
 //! * Errors about the relation or the column lists carry no position, as in PostgreSQL.
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{CatalogEnv, RelKind, Relation};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{Expr, Ident, ObjectName, Statement};
 
 use super::context::{Binder, ExprCtx};
+use super::select::{self, QueryCtx};
 use super::target_table::{self, DmlKind};
 use crate::diag::{self, ExprClause};
 use crate::extra_stmt::{CopyArg, CopyOptionAst, CopySourceAst, CopyStmt, CopyTargetAst};
 use crate::ir::stmt::{CopyLogVerbosity, Overriding};
 use crate::ir::{
-    BoundCopy, BoundExpr, BoundStatement, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget,
+    BoundCopy, BoundExpr, BoundQuery, BoundStatement, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget,
     TargetTable,
 };
 use crate::names::qual_name;
@@ -159,6 +160,11 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
         Some(e) => Some(bind_where(b, e, &table)?),
         None => None,
     };
+    let rls = super::rls::rls_active(b, rel)?;
+    if rls && is_from {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "COPY FROM not supported with row-level security")
+            .with_hint("Use INSERT statements instead."));
+    }
     let resolved = resolve_options(&stmt.options, is_from)?;
     check_copy_relation_kind(rel, is_from)?;
     let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
@@ -174,6 +180,23 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
         .collect();
     let list = if names.is_empty() { None } else { Some(names.as_slice()) };
     let attnums = copy_attnums(&specs, Some(table.name.as_str()), list)?;
+    if rls {
+        // PG `DoCopy`: a table under RLS is copied through `SELECT ... FROM ONLY t`, so the policies
+        // apply. The FORCE_* positions refer to the same column list.
+        let names: Vec<&str> = attnums
+            .iter()
+            .filter_map(|a| table.columns.iter().find(|c| c.attnum == *a).map(|c| c.name.as_str()))
+            .collect();
+        let query = bind_rls_copy_query(b, rel.namespace, &rel.name, &names)?;
+        let specs: Vec<ColSpec<'_>> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ColSpec { attnum: (i + 1) as i16, name, dropped: false, generated: false })
+            .collect();
+        let copied: Vec<i16> = specs.iter().map(|c| c.attnum).collect();
+        let forces = resolve_forces(&specs, None, &copied, &resolved)?;
+        return Ok((CopyTarget::Query(Box::new(BoundStatement::Query(Box::new(query)))), resolved, forces, where_));
+    }
     let forces = resolve_forces(&specs, Some(table.name.as_str()), &attnums, &resolved)?;
     Ok((CopyTarget::Table { table: Box::new(table), columns: attnums }, resolved, forces, where_))
 }
@@ -259,6 +282,26 @@ fn lookup_copy_relation<'a>(
 }
 
 const TRY_QUERY_VARIANT: &str = "Try the COPY (SELECT ...) TO variant.";
+
+/// `SELECT <columns> FROM ONLY <schema>.<table>`, bound like any query (row-level security applies).
+fn bind_rls_copy_query(b: &mut Binder, namespace: Oid, table: &str, columns: &[&str]) -> Result<BoundQuery> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let schema = b
+        .env
+        .snapshot()
+        .namespace(namespace)
+        .map(|n| n.name.clone())
+        .ok_or_else(|| PgError::internal("binder: COPY relation has no schema"))?;
+    let list: Vec<String> = columns.iter().map(|c| quote(c)).collect();
+    let sql = format!("SELECT {} FROM ONLY {}.{}", list.join(", "), quote(&schema), quote(table));
+    let crate::parser::Parsed::Ast(stmt) = crate::parser::parse_one(&sql)?.parsed else {
+        return Err(PgError::internal("binder: COPY row-security query did not parse"));
+    };
+    let Statement::Query(q) = *stmt else {
+        return Err(PgError::internal("binder: COPY row-security query is not a SELECT"));
+    };
+    select::bind_query(b, &q, &QueryCtx { top_level: true, ..QueryCtx::default() })
+}
 
 /// Relation-kind checks of `BeginCopyTo` (TO) and `CopyFrom` (FROM).
 fn check_copy_relation_kind(rel: &Relation, is_from: bool) -> Result<()> {

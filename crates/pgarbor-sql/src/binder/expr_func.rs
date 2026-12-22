@@ -78,6 +78,7 @@ use sqlparser::ast::{
     FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, TrimWhereField, Value,
 };
 
+use pgarbor_catalog::StoredExpr;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce;
 use super::expr::{bind_arg, bind_expr, collate_keyword_pos};
@@ -108,7 +109,7 @@ pub struct ProcInfo {
     pub retset: bool,
     pub ret: Oid,
     /// Defaults text for the trailing parameters (builtin: `arg_defaults`; user: stored exprs).
-    pub arg_defaults: Vec<String>,
+    pub arg_defaults: Vec<StoredExpr>,
 }
 
 /// Look up the [`ProcInfo`] of a function OID: `catalog_data::builtin_proc` for OIDs below 16384,
@@ -124,7 +125,7 @@ pub fn proc_info(b: &Binder, oid: Oid) -> Result<ProcInfo> {
             strict: p.strict,
             retset: p.retset,
             ret: p.ret,
-            arg_defaults: split_defaults(p.arg_defaults),
+            arg_defaults: split_defaults(p.arg_defaults).into_iter().map(StoredExpr::new).collect(),
         });
     }
     let f = b
@@ -132,11 +133,11 @@ pub fn proc_info(b: &Binder, oid: Oid) -> Result<ProcInfo> {
         .snapshot()
         .function(oid)
         .ok_or_else(|| PgError::internal(format!("unknown function oid {oid}")))?;
-    let arg_defaults: Vec<String> = f
+    let arg_defaults: Vec<StoredExpr> = f
         .args
         .iter()
         .filter(|a| matches!(a.mode.as_char(), b'i' | b'b' | b'v'))
-        .filter_map(|a| a.default.as_ref().map(|d| d.sql.clone()))
+        .filter_map(|a| a.default.clone())
         .collect();
     Ok(ProcInfo {
         oid,
@@ -1243,8 +1244,9 @@ fn take_arg(v: &mut [Option<BoundExpr>], i: usize) -> Result<BoundExpr> {
 }
 
 /// Bind one default expression text in an empty scope (no column references are possible).
-fn bind_default(b: &mut Binder, text: &str) -> Result<BoundExpr> {
-    let expr = crate::parser::parse_expr_text(text)?;
+fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
+    let expr = crate::parser::parse_expr_text(&stored.sql)?;
+    let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let saved = std::mem::take(&mut b.scopes);
     let bound = bind_expr(b, &expr, ExprCtx::column_default());
     b.scopes = saved;

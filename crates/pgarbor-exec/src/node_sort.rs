@@ -386,7 +386,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn limit_zero_pulls_no_input_row() {
         let pulls = std::rc::Rc::new(Cell::new(0));
         let src = VecSource { rows: VecDeque::from(vec![row(1), row(2)]), pulls: pulls.clone() };
@@ -399,7 +398,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn negative_limit_is_2201w() {
         let src = VecSource { rows: VecDeque::from(vec![row(1)]), pulls: std::rc::Rc::new(Cell::new(0)) };
         let err = with_executor(|ex| {
@@ -410,7 +408,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn offset_skips_rows_then_limits() {
         let src = VecSource {
             rows: VecDeque::from(vec![row(1), row(2), row(3), row(4)]),

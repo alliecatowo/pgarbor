@@ -10,7 +10,8 @@
 //!    each with `dml_insert::insert_row` (full constraint/index pipeline; the table has none besides
 //!    NOT NULL implied by nothing), counting rows. Plan output columns map 1:1 to the table's columns
 //!    (attnum order).
-//! 3. Tag `SELECT n` (PG tags CTAS as `SELECT n`), `SELECT 0` for `WITH NO DATA`.
+//! 3. Tag `SELECT n` when the query ran (PG tags CTAS as `SELECT n`); `WITH NO DATA` keeps the
+//!    `CREATE TABLE AS` tag because the query never runs.
 //! `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
@@ -53,8 +54,8 @@ const FETCH_BATCH: usize = 1000;
 /// 1024 rows in every long loop).
 const INTERRUPT_EVERY: u64 = 1024;
 
-/// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n`, or `SELECT 0` for
-/// `WITH NO DATA`. The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
+/// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n` when the query ran, or
+/// `CREATE TABLE AS` for `WITH NO DATA` (the query never runs; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
@@ -71,7 +72,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     }
     let plan = match plan {
         Some(p) if bound.with_data => p,
-        _ => return Ok(ExecResult::command("SELECT 0")),
+        _ => return Ok(ExecResult::command("CREATE TABLE AS")),
     };
     let oid = match cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
         Some(ClassRef::Relation(oid)) => oid,
@@ -367,7 +368,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_creates_table_and_reports_row_count() -> Result<()> {
         with_session(|cx| {
             let tag = run_sql(cx, "CREATE TABLE t_ctas AS SELECT 1 AS a UNION ALL SELECT 2")?.tag().to_string();
@@ -378,18 +378,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_with_no_data_creates_empty_table() -> Result<()> {
         with_session(|cx| {
             let tag = run_sql(cx, "CREATE TABLE t_nodata AS SELECT 1 AS a WITH NO DATA")?.tag().to_string();
-            assert_eq!(tag, "SELECT 0");
+            assert_eq!(tag, "CREATE TABLE AS");
             assert_eq!(run_sql(cx, "SELECT a FROM t_nodata")?.row_count(), 0);
             Ok(())
         })
     }
 
     #[test]
-    #[ignore = "needs EXE-27, EXE-33"]
     fn ctas_if_not_exists_skip_does_not_run_query() -> Result<()> {
         with_session(|cx| {
             run_sql(cx, "CREATE TABLE t_skip AS SELECT 1 AS a")?;
@@ -403,7 +401,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-02, EXE-27, EXE-33"]
     fn refresh_matview_replaces_rows() -> Result<()> {
         with_session(|cx| {
             run_sql(cx, "CREATE TABLE t_base AS SELECT 1 AS a")?;

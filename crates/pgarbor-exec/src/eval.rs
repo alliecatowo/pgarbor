@@ -102,6 +102,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, row),
         ExprKind::Subscript(s) => eval_cast::eval_subscript(ex, s, e.ty, row),
         ExprKind::SubscriptAssign(s) => eval_cast::eval_subscript_assign(ex, s, row),
+        ExprKind::FieldAssign(f) => eval_cast::eval_field_assign(ex, f, row),
         ExprKind::ScalarArrayOp(s) => eval_call::eval_scalar_array_op(ex, s, row),
         ExprKind::RowCompare(r) => eval_call::eval_row_compare(ex, r, row),
         ExprKind::SubPlan(sp) => eval_sub_plan(ex, sp, row),
@@ -663,7 +664,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn nullif_equal_values_is_null() {
         let e = BoundExpr::new(
             ExprKind::NullIf(Box::new(NullIfExpr { left: i4(1), right: i4(1), eq: eq_op() })),
@@ -673,7 +673,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn current_date_is_a_date() {
         let e = BoundExpr::new(ExprKind::SqlValue(SqlValueOp::CurrentDate), TypeId::DATE);
         assert!(matches!(run(&e), Ok(Datum::Date(_))));

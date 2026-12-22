@@ -449,7 +449,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-11, SQL-16"]
     fn exists_binds_to_sublink() {
         let stmt = bind_text("select exists(select 1)").unwrap();
         match first_target_kind(&stmt) {
@@ -459,7 +458,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-11, SQL-16"]
     fn scalar_subquery_rejects_two_columns() {
         let err = bind_text("select (select 1, 2)").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
@@ -467,7 +465,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-11, SQL-16"]
     fn in_subquery_rejects_too_many_columns() {
         let err = bind_text("select 1 in (select 1, 2)").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
@@ -475,7 +472,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-11, SQL-16"]
     fn in_subquery_without_common_operator_is_42883() {
         let err = bind_text("select 1 in (select 'x')").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);

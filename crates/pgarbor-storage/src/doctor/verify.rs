@@ -18,7 +18,7 @@ use crate::format::consts::PageKind;
 use crate::format::page::PageRef;
 use crate::format::superblock::{choose_slot, SlotStatus};
 use crate::gc::trace::{collect_roots, trace, KindCounts, ReachSet};
-use crate::io::{FileIo, LockMode, OpenMode, Vfs};
+use crate::io::{LockMode, OpenMode, Vfs};
 use crate::pager::PageSource;
 use crate::roots::RootResolver;
 use pgarbor_common::{PageId, PgError, Result, SqlState};

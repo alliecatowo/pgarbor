@@ -3351,6 +3351,12 @@ fn next_significant(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
 /// identifiers cannot contain.
 pub const SUBSCRIPT_TARGET_MARKER: &str = "\0pgarbor subscript target";
 
+/// Prefix of the identifier that stands for one indirected INSERT column-list entry (`INSERT INTO t
+/// (b[1:3], c.x)`). The identifier is this prefix followed by the entry's source text, which
+/// `binder::insert` parses with [`parse_expr_text`] into the column name and its subscripts and fields.
+/// It extends [`SUBSCRIPT_TARGET_MARKER`], so a check for that prefix finds both forms.
+pub const INSERT_TARGET_MARKER: &str = "\0pgarbor subscript target\0insert: ";
+
 /// Function name that carries a subscripted SET assignment. `SET p[1] = v` is rewritten to
 /// `p."<marker>" = "<this>"(p[1], v)` so that the subscripts and the value keep their source positions.
 pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
@@ -3687,7 +3693,7 @@ fn conflict_element(
 /// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
 /// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
 /// is returned as it is.
-fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
     if let Some(head) = next_significant(toks, 0) {
         match bare_word(&toks[head].token).as_deref() {
@@ -3714,15 +3720,18 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     if found.is_empty() {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     found.sort_unstable();
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 2 * found.len());
     let mut at = 0usize;
     for (name, first, last, whole_entry) in found {
         if whole_entry {
+            let (start, _) = token_bytes(src, &toks[name].span)?;
+            let (_, end) = token_bytes(src, &toks[last].span)?;
+            let marker = format!("{INSERT_TARGET_MARKER}{}", src.slice(start, end));
             out.extend_from_slice(&toks[at..name]);
-            out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_MARKER, Some('"')), toks[name].span));
+            out.push(TokenWithSpan::new(Token::make_word(&marker, Some('"')), toks[name].span));
         } else {
             out.extend_from_slice(&toks[at..first]);
             out.push(TokenWithSpan::new(Token::Period, toks[first].span));
@@ -3743,7 +3752,7 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         at = last + 1;
     }
     out.extend_from_slice(&toks[at..]);
-    out
+    Ok(out)
 }
 
 /// The `=` that follows the SET target ending at token `last`, and the index just past its value: the
@@ -5673,7 +5682,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
     let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
-    let toks = mark_subscript_targets(&toks);
+    let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
@@ -5964,15 +5973,34 @@ mod tests {
     }
 
     /// Indirected SET targets and INSERT column entries are marked; subscripts in values, query bodies and
+    /// An indirected INSERT column entry is one marker identifier carrying its source text, so the
+    /// binder can parse the subscripts and fields; a whole column name is left alone.
+    #[test]
+    fn insert_column_entry_carries_its_source_text() {
+        let sql = "insert into t (k, b[1:3], c . x, d) values (1, '{}', 5, 6)";
+        let dialect = PostgreSqlDialect {};
+        let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
+        let marked = mark_subscript_targets(&toks, &SourceMap::new(sql)).expect("marks");
+        let texts: Vec<String> = marked
+            .iter()
+            .filter_map(|t| match &t.token {
+                Token::Word(w) => w.value.strip_prefix(INSERT_TARGET_MARKER).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["b[1:3]".to_string(), "c . x".to_string()]);
+    }
+
     /// WHERE clauses are expressions and stay as they are.
     #[test]
     fn subscripted_targets_are_marked_only_in_target_lists() {
         let marked = |sql: &str| -> bool {
             let dialect = PostgreSqlDialect {};
             let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
-            mark_subscript_targets(&toks)
+            mark_subscript_targets(&toks, &SourceMap::new(sql))
+                .expect("marks")
                 .iter()
-                .any(|t| matches!(&t.token, Token::Word(w) if w.value == SUBSCRIPT_TARGET_MARKER))
+                .any(|t| matches!(&t.token, Token::Word(w) if w.value.starts_with(SUBSCRIPT_TARGET_MARKER)))
         };
         assert!(marked("update t set a[2] = 1, b[1:2][3] = 4 where k = 1"));
         assert!(marked("insert into t (k, b[1:3][1:3]) values (1, '{}')"));
@@ -6080,7 +6108,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_two_statements() {
         let v = parse("select 1; select 2").expect("parses");
         assert_eq!(v.len(), 2);
@@ -6092,7 +6119,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_empty_strings_yield_nothing() {
         assert!(parse("").expect("parses").is_empty());
         assert!(parse(";;").expect("parses").is_empty());
@@ -6100,14 +6126,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_literal_semicolons() {
         assert_eq!(parse("select ';'; select 2").expect("parses").len(), 2);
         assert_eq!(parse("select $$a;b$$").expect("parses").len(), 1);
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_syntax_error_fails_whole_string() {
         let err = parse("select 1; select 2 3").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -6116,7 +6140,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_select_1_2_is_42601_at_10() {
         let err = parse("select 1 2").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -6125,7 +6148,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
+    #[ignore = "missing: BEGIN ATOMIC function bodies (0A000, SQL-01)"]
     fn parse_begin_atomic_is_one_statement() {
         let v = parse("create function f() returns int language sql begin atomic select 1; select 2; end")
             .expect("parses");
@@ -6133,7 +6156,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_refresh_is_extra() {
         let v = parse("refresh materialized view v").expect("parses");
         assert!(v[0].as_extra().is_some());
@@ -6226,7 +6248,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_one_requires_exactly_one() {
         assert!(parse_one("select 1; select 2").is_err());
         assert!(parse_one("select 1").is_ok());

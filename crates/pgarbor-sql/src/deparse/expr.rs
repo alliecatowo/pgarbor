@@ -460,6 +460,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         // Only an UPDATE target list holds this, and it has no expression form.
         ExprKind::SubscriptAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing element assignment")),
+        ExprKind::FieldAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing field assignment")),
         ExprKind::ScalarArrayOp(s) => {
             out.push('(');
             expr(ctx, &s.left, out)?;
@@ -919,7 +920,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01 (parse_expr_text) for the round trip"]
     fn round_trip_parses() -> Result<()> {
         with_ctx(&["a"], |ctx| {
             let e = BoundExpr::new(

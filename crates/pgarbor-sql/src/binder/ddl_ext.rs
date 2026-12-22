@@ -455,31 +455,6 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             let target = tn(b, target)?;
             Ok(ext(ExtDdl::DropCast { if_exists: *if_exists, source, target, cascade: *cascade }))
         }
-        ExtStmt::CreateLanguage { or_replace, trusted, name, handler, inline, validator } => {
-            let Some(handler) = handler else {
-                return Err(PgError::unimplemented("SQL-EXT-03", "CREATE LANGUAGE without HANDLER"));
-            };
-            let name = b.ident(name);
-            let handler = qname(b, handler)?;
-            let inline = inline.as_ref().map(|n| qname(b, n)).transpose()?;
-            let validator = validator.as_ref().map(|n| qname(b, n)).transpose()?;
-            Ok(ext(ExtDdl::CreateLanguage {
-                or_replace: *or_replace,
-                trusted: *trusted,
-                name,
-                handler,
-                inline,
-                validator,
-            }))
-        }
-        ExtStmt::AlterLanguage { name, action } => {
-            let name = b.ident(name);
-            Ok(ext(ExtDdl::AlterLanguage { name, action: alter_ext(b, action)? }))
-        }
-        ExtStmt::DropLanguages { if_exists, names, cascade } => {
-            let names = names.iter().map(|n| b.ident(n)).collect();
-            Ok(ext(ExtDdl::DropLanguages { if_exists: *if_exists, names, cascade: *cascade }))
-        }
         ExtStmt::CreateConversion { is_default, name, for_encoding, to_encoding, func } => {
             let name = qname(b, name)?;
             let func = qname(b, func)?;
@@ -525,6 +500,32 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 v.push(qname(b, n)?);
             }
             Ok(ext(ExtDdl::DropCollations { if_exists: *if_exists, names: v, cascade: *cascade }))
+        }
+        ExtStmt::CreateLanguage { or_replace, trusted, name, handler, inline, validator } => {
+            let handler = qname(b, handler)?;
+            let inline = inline.as_ref().map(|n| qname(b, n)).transpose()?;
+            let validator = validator.as_ref().map(|n| qname(b, n)).transpose()?;
+            let (or_replace, trusted, name) = (*or_replace, *trusted, b.ident(name));
+            Ok(ext(ExtDdl::CreateLanguage { or_replace, trusted, name, handler, inline, validator }))
+        }
+        ExtStmt::AlterLanguage { name, action } => {
+            Ok(ext(ExtDdl::AlterLanguage { name: b.ident(name), action: alter_ext(b, action)? }))
+        }
+        ExtStmt::DropLanguage { if_exists, names, cascade } => {
+            let names = names.iter().map(|n| b.ident(n)).collect();
+            Ok(ext(ExtDdl::DropLanguages { if_exists: *if_exists, names, cascade: *cascade }))
+        }
+        ExtStmt::CreateTransform { or_replace, for_type, language, from_sql, to_sql } => {
+            let for_type = tn(b, for_type)?;
+            let language = b.ident(language);
+            let from_sql = from_sql.as_ref().map(|f| func_ref(b, &f.name, &f.args)).transpose()?;
+            let to_sql = to_sql.as_ref().map(|f| func_ref(b, &f.name, &f.args)).transpose()?;
+            Ok(ext(ExtDdl::CreateTransform { or_replace: *or_replace, for_type, language, from_sql, to_sql }))
+        }
+        ExtStmt::DropTransform { if_exists, for_type, language, cascade } => {
+            let for_type = tn(b, for_type)?;
+            let language = b.ident(language);
+            Ok(ext(ExtDdl::DropTransform { if_exists: *if_exists, for_type, language, cascade: *cascade }))
         }
         ExtStmt::CreateExtension { if_not_exists, name, schema, version, cascade } => Ok(ext(ExtDdl::CreateExtension {
             if_not_exists: *if_not_exists,

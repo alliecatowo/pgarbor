@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import subprocess
 import pytest
 from pgarbor_harness.cases.model import Case, Step
-from pgarbor_harness.model import ColumnDesc, StatementResult, StepObservation, Transcript
+from pgarbor_harness.model import CaseResult, ColumnDesc, StatementResult, StepObservation, Transcript
 from pgarbor_harness.runner import embedded
 
 
@@ -39,6 +39,18 @@ def test_async_is_blocked_before_process_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("launched")))
     result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
     assert result["outcome"] == "BLOCKED" and not result["executed"]
+
+
+def test_async_runs_over_the_wire_when_a_server_is_available(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch); case.steps[0].is_async = True
+    ran = []
+    def over_wire(case, server, expected_root, out_dir, reruns):
+        ran.append(server)
+        return CaseResult(case.id, case.family, embedded.Outcome.MISMATCH)
+    monkeypatch.setattr(embedded, "run_over_wire", over_wire)
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1, server="live")
+    assert ran == ["live"] and result["outcome"] == "MISMATCH"
+    assert result["executed"] and result["transport"] == "server"
 
 
 def test_timeout_never_counts_as_pass(tmp_path, monkeypatch):

@@ -124,7 +124,7 @@ fn initialize_inner(
     let report = RecoveryReport {
         chosen_slot: 0,
         commit_seq: sb.commit_seq,
-        slots: [SlotStatus::Valid(sb.clone()), SlotStatus::Empty],
+        slots: [SlotStatus::Valid(sb), SlotStatus::Empty],
         file_len: len,
         committed_len: len,
         truncated_tail_bytes: 0,
@@ -187,7 +187,7 @@ pub(crate) fn recover(vfs: &dyn Vfs, path: &Path, opts: &OpenOptions) -> Result<
         let other = 1 - choice.slot;
         match slots[other].valid() {
             Some(sb) if sb.committed_len() <= file_len => {
-                choice = SlotChoice { slot: other, superblock: sb.clone(), other_valid: false };
+                choice = SlotChoice { slot: other, superblock: *sb, other_valid: false };
                 fell_back = true;
             }
             _ => return Err(err),
@@ -364,7 +364,7 @@ mod tests {
     fn with_newer_slot1(vfs: &MemVfs) {
         drop(initialize(vfs, p(), &copts()).unwrap());
         let mut bytes = vfs.read_bytes(p()).unwrap();
-        let mut sb = Superblock::decode(&bytes[..4096]).unwrap().valid().unwrap().clone();
+        let mut sb = *Superblock::decode(&bytes[..4096]).unwrap().valid().unwrap();
         sb.commit_seq = CommitSeq(2);
         sb.page_count = 3;
         bytes[4096..8192].copy_from_slice(&sb.encode().unwrap());

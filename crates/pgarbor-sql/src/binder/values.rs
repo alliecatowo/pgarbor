@@ -34,6 +34,26 @@ pub struct InsertTargetCol {
     pub ty: TypeId,
     /// Position of the name in the statement's column list; `None` for an implicit column.
     pub pos: Option<u32>,
+    /// `Some` when the cell assigns into a part of the column (`INSERT (a[1]) ..`): it is coerced with
+    /// the subscript/field wording (see `insert_target::coerce_indirect`). `ty` is then the part's type.
+    pub indirect: Option<Indirect>,
+}
+
+/// What an indirected INSERT cell assigns into: decides the coercion error wording, and `pos` is the
+/// position of the column entry, where PG reports that error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Indirect {
+    pub kind: IndirectKind,
+    pub pos: Option<u32>,
+}
+
+/// The part an indirected INSERT cell assigns into.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IndirectKind {
+    /// An array element or slice.
+    Element,
+    /// A composite field of this name.
+    Field(String),
 }
 
 /// Bind a VALUES list. `insert_targets`: `Some` when this VALUES is an INSERT source (then rows must
@@ -162,7 +182,10 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
         for (cell, target) in cells.into_iter().zip(targets.iter()) {
             let bound = match cell {
                 Cell::Default(_) => BoundExpr::new(ExprKind::SetToDefault { attnum: target.attnum }, target.ty),
-                Cell::Value(arg) => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
+                Cell::Value(arg) => match &target.indirect {
+                    None => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
+                    Some(kind) => super::insert_target::coerce_indirect(b, &arg, &target.name, target.ty, kind)?,
+                },
             };
             out.push(bound);
         }
@@ -213,8 +236,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, pos: None },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, pos: None },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, pos: None, indirect: None },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, pos: None, indirect: None },
         ]
     }
 
@@ -260,28 +283,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn standalone_common_types() {
         let v = bind("values (1,'a'),(2,'b')", None).ok().expect("binds");
         assert_eq!(v.types, vec![TypeId::INT4, TypeId::TEXT]);
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn standalone_numeric_column() {
         let v = bind("values (1),(2.5)", None).ok().expect("binds");
         assert_eq!(v.types, vec![TypeId::NUMERIC]);
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg)"]
     fn standalone_length_mismatch() {
         let err = bind("values (1),(1,2)", None).err().expect("mismatch");
         assert_eq!(err.message, "VALUES lists must all be the same length");
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn insert_default_maps_to_set_to_default() {
         let targets = int_text_targets();
         let v = bind("values (1, default)", Some(&targets[..])).ok().expect("binds");

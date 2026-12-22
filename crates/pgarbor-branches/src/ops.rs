@@ -551,7 +551,7 @@ mod tests {
         delete(&mut kv, &ctx(3), &BranchRef::name("feature"), &DeleteOptions::default()).unwrap();
         let removed = purge_deleted(&mut kv, &ctx(4), &PurgeFilter::Id(feat.id)).unwrap();
         assert_eq!(removed, vec![feat.id]);
-        assert!(kv.map.get(&keys::branch_key(&feat.id)).is_none());
+        assert!(!kv.map.contains_key(&keys::branch_key(&feat.id)));
     }
 
     #[test]

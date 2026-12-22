@@ -90,6 +90,13 @@ pub enum WcoKind {
     /// Row-level security INSERT / UPDATE WITH CHECK: 42501 `new row violates row-level security policy ...`.
     RlsInsert,
     RlsUpdate,
+    /// USING quals a MERGE applies to the existing row once it has chosen UPDATE / DELETE: 42501
+    /// `target row violates row-level security policy ... (USING expression) ...`.
+    RlsMergeUpdate,
+    RlsMergeDelete,
+    /// USING quals of the existing row an `ON CONFLICT DO UPDATE` is about to update: 42501
+    /// `new row violates row-level security policy ... (USING expression) ...`.
+    RlsConflict,
 }
 
 /// One WITH CHECK OPTION (PG `WithCheckOption`).

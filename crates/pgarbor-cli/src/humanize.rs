@@ -112,10 +112,41 @@ mod tests {
     }
 }
 
+/// Time elapsed since `since_unix_ms` as one compact unit: `"45s"`, `"12m"`, `"3h"`, `"5d"`.
+/// `0` (unknown) -> `"-"`; a timestamp in the future (clock skew) reads as `"0s"`.
+pub fn age(since_unix_ms: u64, now_unix_ms: u64) -> String {
+    if since_unix_ms == 0 {
+        return "-".to_owned();
+    }
+    let seconds = now_unix_ms.saturating_sub(since_unix_ms) / 1000;
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => format!("{}h", seconds / 3_600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 /// Current time in unix milliseconds (`SystemTime`, 0 on clock error).
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod age_tests {
+    use super::age;
+
+    #[test]
+    fn age_uses_one_compact_unit() {
+        let now = 10_000_000_000u64;
+        assert_eq!(age(0, now), "-");
+        assert_eq!(age(now - 45_000, now), "45s");
+        assert_eq!(age(now - 12 * 60_000, now), "12m");
+        assert_eq!(age(now - 3 * 3_600_000, now), "3h");
+        assert_eq!(age(now - 5 * 86_400_000, now), "5d");
+        assert_eq!(age(now + 1_000, now), "0s");
+    }
 }

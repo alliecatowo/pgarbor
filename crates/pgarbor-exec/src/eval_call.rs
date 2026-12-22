@@ -488,7 +488,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn op_expr_evaluates_constants() {
         let plus = op(INT4PL_OPER, INT4PL_PROC, "+", true);
         let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
@@ -500,7 +499,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn row_compare_expression_with_nulls() {
         let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
         let mut rc = row_cmp(RowCompareKind::Lt, 2);

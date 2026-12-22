@@ -1,7 +1,7 @@
 //! Branch operations on a database that stays open: every copy of a branch (fork, snapshot, export,
 //! recovery snapshot, retained tombstone) carries the sequence state a reader sees at that moment,
 //! and sessions of one branch never see or count sessions of another.
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions, Session, SessionOptions};
 use pgarbor_branches::{BranchRef, DetachOptions, DetachStrategy, ResetTarget};
 use pgarbor_types::Datum;
