@@ -766,6 +766,12 @@ pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
 fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+    // A view that was expanded still has rows of its own type.
+    if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid)) {
+        if view.rowtype != 0 && entry.columns.len() == view.columns.len() {
+            return Ok(TypeId::of(view.rowtype));
+        }
+    }
     match &entry.kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.

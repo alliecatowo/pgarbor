@@ -217,5 +217,11 @@ fn a_view_names_the_views_it_reads() {
         ("SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'whole'::regclass AND attnum = 1", "v"),
     ]);
     execute(&mut s, "CREATE OR REPLACE VIEW v AS SELECT id, a FROM t");
-    check(&mut s, &[("SELECT string_agg(p::text, ',') FROM renamed", "2")]);
+    execute(&mut s, "CREATE FUNCTION g(v) RETURNS int LANGUAGE sql AS 'select $1.a'");
+    check(&mut s, &[
+        ("SELECT string_agg(p::text, ',') FROM renamed", "2"),
+        // A row of a view has the type of the view.
+        ("SELECT string_agg(v::text || g(v), ' ' ORDER BY (v).id) FROM whole", "(1,2)2 (2,3)3"),
+        ("SELECT string_agg(coalesce(x::text, '-'), ' ' ORDER BY v.id) FROM v LEFT JOIN v x ON x.id = v.id + 1", "(2,3) -"),
+    ]);
 }
