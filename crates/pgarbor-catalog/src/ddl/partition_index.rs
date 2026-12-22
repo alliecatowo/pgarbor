@@ -140,7 +140,12 @@ impl<'a> CatalogTxn<'a> {
             .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index)
             .filter(|i| {
                 i.method == wanted.method
-                    && i.keys == wanted.keys
+                    && i.keys.len() == wanted.keys.len()
+                    && i.keys.iter().zip(&wanted.keys).all(|(a, b)| {
+                        // PostgreSQL CompareIndexInfo ignores per-key ordering and NULLS placement.
+                        a.column == b.column && a.expr == b.expr && a.type_id == b.type_id
+                            && a.collation == b.collation && a.opclass == b.opclass
+                    })
                     && i.n_key_columns == wanted.n_key_columns
                     && i.unique == wanted.unique
                     && i.nulls_not_distinct == wanted.nulls_not_distinct

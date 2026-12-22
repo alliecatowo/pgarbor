@@ -1,0 +1,91 @@
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+#[test]
+fn invalid_statistics_target_is_checked_before_missing_object() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    let e=s.simple_query("ALTER STATISTICS IF EXISTS missing SET STATISTICS -2").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "22023");
+}
+
+#[test]
+fn column_list_analyze_does_not_evaluate_unrelated_index_expression() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int,b int); INSERT INTO t VALUES(1,1),(2,2)");
+    execute(&mut s,"CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'");
+    execute(&mut s,"CREATE INDEX i ON t(f(a)) WHERE f(a)>0");
+    execute(&mut s,"CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i/(i-i)'");
+    execute(&mut s,"ANALYZE t(b)");
+    assert_eq!(s.simple_query("ANALYZE t").unwrap_err().sqlstate.code(), "22012");
+}
+
+#[test]
+fn analyze_preserves_old_partial_index_expression_stats_when_no_rows_qualify() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int); INSERT INTO t VALUES(1),(2)");
+    execute(&mut s,"CREATE INDEX i ON t((a+1)) WHERE a=1");
+    execute(&mut s,"ANALYZE t");
+    let sql = "SELECT avg_width FROM pg_stats WHERE tablename='i'";
+    assert_eq!(rows(&mut s,sql),vec![vec![Datum::Int4(4)]]);
+    execute(&mut s,"DELETE FROM t WHERE a=1");
+    execute(&mut s,"ANALYZE t");
+    assert_eq!(rows(&mut s,sql),vec![vec![Datum::Int4(4)]]);
+}
+
+#[test]
+fn quoted_sql_procedure_defers_arbiter_inference_until_call() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(id int)");
+    execute(&mut s,"CREATE PROCEDURE f() LANGUAGE SQL AS 'INSERT INTO t VALUES(1) ON CONFLICT(id) DO NOTHING'");
+    assert_eq!(s.simple_query("CALL f()").unwrap_err().sqlstate.code(), "42P10");
+    execute(&mut s,"CREATE UNIQUE INDEX ON t(id)");
+    execute(&mut s,"CALL f()");
+    assert_eq!(rows(&mut s,"SELECT id FROM t"),vec![vec![Datum::Int4(1)]]);
+}
+
+#[test]
+fn explicit_variadic_does_not_fall_back_to_composite_field() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TYPE r AS (x int)");
+    assert_eq!(s.simple_query("SELECT x(VARIADIC ROW(1)::r)").unwrap_err().sqlstate.code(), "42883");
+}
+
+#[test]
+fn unsupported_order_clause_is_after_qualified_column() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int, \"order\" int)");
+    let sql="UPDATE t SET a=t.order ORDER BY a";
+    let e=s.simple_query(sql).unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42601");
+    assert_eq!(e.position, Some(sql.find("ORDER BY").unwrap() as u32 + 1));
+}
+
+#[test]
+fn stored_insert_coercion_keeps_its_assignment_cast() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TYPE pt AS (a int,b int)");
+    execute(&mut s,"CREATE FUNCTION i2p(int) RETURNS pt LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1,$1)::pt'");
+    execute(&mut s,"CREATE CAST(int AS pt) WITH FUNCTION i2p(int) AS ASSIGNMENT");
+    execute(&mut s,"CREATE TABLE dst(p pt)");
+    execute(&mut s,"CREATE PROCEDURE f() LANGUAGE SQL BEGIN ATOMIC INSERT INTO dst SELECT 7; END");
+    execute(&mut s,"DROP CAST(int AS pt)");
+    execute(&mut s,"CALL f()");
+    assert_eq!(rows(&mut s,"SELECT p::text FROM dst"),vec![vec![Datum::text("(7,7)")]]);
+}
+
+#[test]
+fn routine_placeholder_setting_requires_single_value() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    let e=s.simple_query("CREATE FUNCTION f() RETURNS int LANGUAGE sql SET myapp.mode TO 'a','b' AS 'SELECT 1'").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42601");
+}

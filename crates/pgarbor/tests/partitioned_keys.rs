@@ -56,3 +56,15 @@ fn unique_partition_index_must_use_the_partition_collation() {
     fails(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"POSIX\")", "0A000", "unique constraint on partitioned table must include all partitioning columns");
     execute(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"C\")");
 }
+
+#[test]
+fn root_index_adopts_existing_leaf_with_different_sort_order() {
+    use pgarbor_types::Datum;
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int) PARTITION BY LIST(a)");
+    execute(&mut s, "CREATE TABLE c PARTITION OF p FOR VALUES IN(1)");
+    execute(&mut s, "CREATE INDEX child_idx ON c(a DESC NULLS LAST)");
+    execute(&mut s, "CREATE INDEX root_idx ON p(a ASC NULLS FIRST)");
+    assert_eq!(rows(&mut s,"SELECT count(*) FROM pg_index WHERE indrelid='c'::regclass"),vec![vec![Datum::Int8(1)]]);
+}

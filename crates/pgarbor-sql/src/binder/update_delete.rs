@@ -557,18 +557,26 @@ fn top_level_keyword(b: &Binder, from: Option<u32>, word: &str) -> Option<(u32, 
     use sqlparser::tokenizer::{Token, Tokenizer};
 
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location().ok()?;
+    let mut tokens = tokens.into_iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).peekable();
     let mut depth = 0usize;
-    for token in tokens {
+    let mut after_period = false;
+    while let Some(token) = tokens.next() {
         let Some(pos) = b.src.pos_of_span(token.span) else { continue };
         if from.is_some_and(|start| pos < start) {
             continue;
         }
+        let qualified = after_period;
+        after_period = matches!(token.token, Token::Period);
         match token.token {
             Token::LParen | Token::LBracket => depth += 1,
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             Token::SemiColon if depth == 0 => return None,
-            Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => {
-                return Some((pos, w.value));
+            Token::Word(w) if depth == 0 && !qualified && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => {
+                if !word.eq_ignore_ascii_case("ORDER") || tokens.peek().is_some_and(|t| {
+                    matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("BY"))
+                }) {
+                    return Some((pos, w.value));
+                }
             }
             _ => {}
         }

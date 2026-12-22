@@ -369,7 +369,7 @@ fn index_stats(
     let rows = &data.rows;
     let mut out = Vec::new();
     for idx in &td.indexes {
-        if !analyze || rows.is_empty() {
+        if !analyze || rows.is_empty() || (target.is_none() && (idx.predicate.is_some() || idx.keys.iter().any(|k| k.expr.is_some()))) {
             out.push(vacuum_index_stats(cx, td.oid, idx, data.total)?);
             continue;
         }
@@ -495,11 +495,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
             stats.all_visible = stats.pages;
         }
         let mut indexes = index_stats(cx, &td, &own, expression_target, v.analyze)?;
-        if expression_target.is_none() {
-            for index in &mut indexes {
-                if let Some(old) = stats.index(index.index) {
-                    index.columns.clone_from(&old.columns);
+        for index in &mut indexes {
+            if let Some(old) = stats.index(index.index) {
+                for column in &old.columns {
+                    if !index.columns.iter().any(|new| new.attnum == column.attnum) {
+                        index.columns.push(column.clone());
+                    }
                 }
+                index.columns.sort_by_key(|c| c.attnum);
             }
         }
         stats.indexes = indexes;

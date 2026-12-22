@@ -168,7 +168,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     }
     attnums.sort_unstable();
     let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
-    if b.storing_definition {
+    if super::plhook::defer_arbiter_inference(b.src) {
         // PG picks the arbiter indexes when the statement is planned.
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }

@@ -89,6 +89,9 @@ impl PlVarHook for SqlFunctionHook {
     fn storing_definition(&self) -> bool {
         self.storing
     }
+    fn defer_arbiter_inference(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------- body text and positions

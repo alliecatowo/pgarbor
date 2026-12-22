@@ -7,9 +7,9 @@
 //! from the values themselves: varlena headers and alignment, the heap tuple header with its null
 //! bitmap, and line pointers on 8 kB pages.
 //!
-//! Limit: values are counted uncompressed. PostgreSQL compresses a value only when its row would
-//! exceed about 2 kB, so rows below that size are exact; for longer ones the widest values are counted
-//! as moved out of line, as PostgreSQL does when compression does not help.
+//! Rows above the TOAST target use the default PGLZ compression size for text, bytea and json
+//! byte payloads before externalization. For other varlena types the physical payload is modeled
+//! only by its uncompressed size; column-specific compression/storage choices are not modeled.
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
 use crate::json::Jsonb;
@@ -165,24 +165,118 @@ fn header_size(row: &[Datum]) -> usize {
     max_align(TUPLE_HEADER + bitmap)
 }
 
+#[derive(Clone, Copy)]
+struct MeasuredAttr {
+    shape: Shape,
+    size: usize,
+    packed: bool,
+}
+
 /// `heap_compute_data_size` over already measured attributes.
-fn data_size(attrs: &[Option<(Shape, usize)>]) -> usize {
-    attrs.iter().flatten().fold(0, |at, (s, size)| {
-        // A varlena with a 1-byte header (or an out-of-line pointer) is not aligned.
-        let packed = s.len == -1 && (*size <= MAX_SHORT + 1 && s.storage != b'p');
-        (if packed { at } else { align_up(at, s.align) }) + size
+fn data_size(attrs: &[Option<MeasuredAttr>]) -> usize {
+    attrs.iter().flatten().fold(0, |at, a| {
+        // A varlena with a 1-byte header or an out-of-line pointer is not aligned. Compressed
+        // inline values still have a four-byte aligned header, even when very small.
+        (if a.packed { at } else { align_up(at, a.shape.align) }) + a.size
     })
 }
 
-fn measure(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<Vec<Option<(Shape, usize)>>> {
-    types
-        .iter()
-        .zip(row)
-        .map(|(ty, d)| match d {
-            Datum::Null => Ok(None),
-            d => Ok(Some((shape(env, ty.oid)?, stored_size(env, ty.oid, d)?))),
-        })
-        .collect()
+fn measure(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<Vec<Option<MeasuredAttr>>> {
+    types.iter().zip(row).map(|(ty, d)| match d {
+        Datum::Null => Ok(None),
+        d => {
+            let shape = shape(env, ty.oid)?;
+            let size = stored_size(env, ty.oid, d)?;
+            let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
+            Ok(Some(MeasuredAttr { shape, size, packed }))
+        }
+    }).collect()
+}
+
+/// The compressed inline datum size using PostgreSQL's default PGLZ tokenization, without
+/// constructing output bytes. See PostgreSQL 18.6 `src/common/pg_lzcompress.c` for the format,
+/// match heuristics and 25% compression-rate cutoff.
+fn pglz_size(data: &[u8]) -> Option<usize> {
+    if data.len() < 32 { return None; }
+    let hash_count = match data.len() {
+        0..=127 => 512,
+        128..=255 => 1024,
+        256..=511 => 2048,
+        512..=1023 => 4096,
+        _ => 8192,
+    };
+    let hash = |p: usize| {
+        let n = usize::from(data[p]);
+        let n = if data.len() - p >= 4 {
+            (n << 6) ^ (usize::from(data[p + 1]) << 4) ^ (usize::from(data[p + 2]) << 2) ^ usize::from(data[p + 3])
+        } else { n };
+        n & (hash_count - 1)
+    };
+    // A circular history of the most recent 4096 input positions. Older links can be ignored once
+    // their offset no longer fits in the tag; that avoids retaining history proportional to input.
+    let mut heads = vec![None; hash_count];
+    let mut prev = vec![None; 4096];
+    let mut at = 0;
+    let mut output = 0;
+    let mut tokens = 0;
+    let mut found_match = false;
+    let max_output = data.len().saturating_mul(3) / 4;
+    while at < data.len() {
+        if output >= max_output || (!found_match && output >= 1024) { return None; }
+        let mut candidate: Option<usize> = heads[hash(at)];
+        let mut best = 0;
+        let mut good_match = 128;
+        while let Some(p) = candidate {
+            if at - p >= 4095 { break; }
+            let matched = data[at..].iter().zip(&data[p..]).take(273).take_while(|(a, b)| a == b).count();
+            best = best.max(matched);
+            candidate = prev[p % 4096];
+            if best >= good_match { break; }
+            good_match -= good_match / 10;
+        }
+        if tokens % 8 == 0 { output += 1; }
+        tokens += 1;
+        let length = if best >= 3 {
+            found_match = true;
+            output += if best >= 18 { 3 } else { 2 };
+            best
+        } else {
+            output += 1;
+            1
+        };
+        for p in at..at + length {
+            let h = hash(p);
+            prev[p % 4096] = heads[h];
+            heads[h] = Some(p);
+        }
+        at += length;
+    }
+    // Four-byte compressed varlena header and four-byte compression-info word.
+    (output < max_output).then_some(output + 8)
+}
+
+/// Compress eligible raw byte payloads in widest-first attribute order while over the TOAST target.
+fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, storage: u8) {
+    let mut attempted = vec![false; attrs.len()];
+    while header + data_size(attrs) > TOAST_THRESHOLD {
+        let widest = attrs.iter().enumerate().rev().filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
+            .filter(|(i, a)| !attempted[*i] && a.shape.len == -1 && a.shape.storage == storage
+                && a.size > max_align(TOAST_POINTER))
+            .max_by_key(|(_, a)| a.size).map(|(i, _)| i);
+        let Some(i) = widest else { break };
+        attempted[i] = true;
+        let bytes = match row.get(i) {
+            Some(Datum::Text(s) | Datum::Json(s)) => s.as_bytes(),
+            Some(Datum::Bytea(b)) => b.as_slice(),
+            _ => continue,
+        };
+        if let (Some(compressed), Some(attr)) = (pglz_size(bytes), attrs[i].as_mut()) {
+            if compressed < attr.size {
+                attr.size = compressed;
+                attr.packed = false;
+            }
+        }
+    }
 }
 
 fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
@@ -195,19 +289,25 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
     let mut attrs = measure(env, types, row)?;
     let header = header_size(row);
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
+        // EXTENDED compression precedes externalization at the normal target; MAIN compression
+        // is tried only after EXTENDED/EXTERNAL storage has done what it can.
+        compress_attrs(&mut attrs, row, header, if main { b'm' } else { b'x' });
         while header + data_size(&attrs) > target {
             let widest = attrs
                 .iter_mut()
                 .flatten()
                 // max_by_key keeps the last equal candidate; reverse to keep the first attribute.
                 .rev()
-                .filter(|(s, size)| {
-                    s.len == -1 && (if main { s.storage == b'm' } else { matches!(s.storage, b'x' | b'e') })
-                        && *size > max_align(TOAST_POINTER)
+                .filter(|a| {
+                    a.shape.len == -1 && (if main { a.shape.storage == b'm' } else { matches!(a.shape.storage, b'x' | b'e') })
+                        && a.size > max_align(TOAST_POINTER)
                 })
-                .max_by_key(|(_, size)| *size);
+                .max_by_key(|a| a.size);
             match widest {
-                Some((_, size)) => *size = TOAST_POINTER,
+                Some(a) => {
+                    a.size = TOAST_POINTER;
+                    a.packed = true;
+                }
                 None => break,
             }
         }
@@ -314,10 +414,20 @@ mod tests {
         assert_eq!(size(1186, "1 day"), 16);
     }
 
+    fn incompressible_text(len: usize) -> String {
+        let mut seed = 0x12345678u32;
+        (0..len).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            char::from(33 + (seed % 94) as u8)
+        }).collect()
+    }
+
     #[test]
     fn equal_toast_candidates_keep_attribute_order() {
         let env = builtin_env();
-        let text = Datum::text("x".repeat(1097));
+        let text = Datum::text(incompressible_text(1097));
         let types = [TypeId::TEXT, TypeId::BOOL, TypeId::TEXT];
         assert_eq!(tuple_size(env, &types, &[text.clone(), Datum::Bool(true), text]).expect("tuple"), 1145);
     }
@@ -332,7 +442,7 @@ mod tests {
         assert!(inline > TOAST_THRESHOLD);
         assert!(inline < TOAST_TARGET_MAIN);
         assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 24 + inline);
-        let text = Datum::Text("x".repeat(5000));
+        let text = Datum::Text(incompressible_text(5000));
         assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 24 + inline + TOAST_POINTER);
     }
 
@@ -351,9 +461,11 @@ mod tests {
         // A NULL adds the bitmap; bigint after int is aligned.
         assert_eq!(tuple_size(env, &types, &[Datum::Null, Datum::Int4(2)]).expect("size"), 28);
         assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::INT8], &[Datum::Int4(1), Datum::Int8(2)]).expect("size"), 40);
-        // A long value moves out of line.
+        // Pinned PostgreSQL: repeat('x', 5000) compresses to 69 bytes and stays inline.
         let long = [Datum::Int4(1), Datum::Text("x".repeat(5000))];
-        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &long).expect("size"), 24 + 4 + 18);
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &long).expect("size"), 97);
+        let incompressible = [Datum::Int4(1), Datum::Text(incompressible_text(5000))];
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &incompressible).expect("size"), 24 + 4 + 18);
         assert_eq!(btree_pages(0, 8), 1);
         assert_eq!(btree_pages(50, 8), 2);
     }

@@ -541,7 +541,10 @@ impl pgarbor_exec::GucAccess for GucTable {
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
             check_custom_name(name)?;
-            return Ok(format!("{name}={}", values.join(", ")));
+            let [value] = values else {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("SET {name} takes only one argument")));
+            };
+            return Ok(format!("{name}={value}"));
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;

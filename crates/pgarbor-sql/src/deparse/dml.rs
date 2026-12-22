@@ -458,7 +458,7 @@ fn collect_dml<'q>(
                         collect_expr(e, stack, d)?;
                     }
                 }
-                InsertSource::Query(q) => collect_query(uncoerced_source(q, i.source_coercion), stack, d)?,
+                InsertSource::Query(q) => collect_query(q, stack, d)?,
                 InsertSource::DefaultValues => {}
             }
             if let Some(oc) = &i.on_conflict {

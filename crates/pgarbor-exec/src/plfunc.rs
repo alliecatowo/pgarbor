@@ -426,7 +426,10 @@ pub fn call_sql_function(
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?;
+            let bound = {
+                let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(&body.casts));
+                spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?
+            };
             check_sql_statement(f, &bound.statement)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes)?;
