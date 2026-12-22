@@ -101,10 +101,15 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::Row(r) => eval_cast::eval_row(ex, r, row),
         ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, row),
         ExprKind::Subscript(s) => eval_cast::eval_subscript(ex, s, e.ty, row),
+        ExprKind::SubscriptAssign(s) => eval_cast::eval_subscript_assign(ex, s, row),
         ExprKind::ScalarArrayOp(s) => eval_call::eval_scalar_array_op(ex, s, row),
         ExprKind::RowCompare(r) => eval_call::eval_row_compare(ex, r, row),
         ExprKind::SubPlan(sp) => eval_sub_plan(ex, sp, row),
         ExprKind::SqlValue(op) => eval_sql_value(ex, *op, e.ty),
+        ExprKind::SqlJson(j) => crate::eval_json::eval_sql_json(ex, j, e.ty, row),
+        ExprKind::IsJson(j) => crate::eval_json::eval_is_json(ex, j, row),
+        ExprKind::JsonCtor(j) => crate::eval_json::eval_json_ctor(ex, j, e.ty, row),
+        ExprKind::JsonTable(_) => Err(PgError::internal("JSON_TABLE outside a FROM item")),
     }
 }
 

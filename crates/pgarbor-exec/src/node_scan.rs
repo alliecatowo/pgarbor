@@ -77,7 +77,7 @@ use crate::txn::kv_scan_vec;
 type Entry = (Vec<u8>, Vec<u8>);
 
 /// Attribute numbers (1-based) of the slots flagged in `needed` (`needed[i]` = attnum `i + 1`).
-fn needed_attnums(needed: &[bool]) -> Vec<i16> {
+pub(crate) fn needed_attnums(needed: &[bool]) -> Vec<i16> {
     let mut out = Vec::new();
     for (i, flag) in needed.iter().enumerate() {
         if *flag {
@@ -90,7 +90,7 @@ fn needed_attnums(needed: &[bool]) -> Vec<i16> {
 }
 
 /// The `needed` mask as a decode mask: `None` when every slot is needed (decode everything).
-fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
+pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
     if needed.iter().all(|f| *f) {
         None
     } else {
@@ -99,7 +99,7 @@ fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
 }
 
 /// Take the scan lock on the table (module docs): `AccessShare`, waiting for DDL only.
-fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
+pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
     if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? {
         Ok(())
     } else {
@@ -110,7 +110,7 @@ fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result
 /// PG `ExecOpenScanRelation`: a materialized view created or last refreshed `WITH NO DATA` is not
 /// scannable (55000, hint) until a plain `REFRESH MATERIALIZED VIEW` populates it. Checked when the
 /// scan node is opened, so plain EXPLAIN (which never opens the plan) is unaffected.
-fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
+pub(crate) fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
     let snap = b.cx.se.env.snapshot();
     let populated = snap.relation(relid).and_then(|r| r.view.as_ref()).map_or(true, |v| v.populated);
     if populated {
@@ -125,7 +125,7 @@ fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
 }
 
 /// Assignment cast of `v` from `from` to `to` (no-op when the types are equal).
-fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
+pub(crate) fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
     if from == to {
         return Ok(v);
     }

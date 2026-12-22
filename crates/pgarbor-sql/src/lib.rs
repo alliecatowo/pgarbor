@@ -1,8 +1,7 @@
 //! PGArbor SQL front end: `sqlparser` 0.63 adapter, binder, bound IR and deparser.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-sql.md` for the design and `contracts/leases/pgarbor-sql.json` for the
-//! implementation leases (SQL-01..).
+//! `contracts/crates/pgarbor-sql.md` for the design.
 //!
 //! ## Pipeline
 //! ```text
@@ -35,6 +34,7 @@ pub mod names;
 pub mod parser;
 pub mod parser_extra;
 pub mod parser_hier;
+pub mod parser_sqljson;
 pub mod plpgsql;
 pub mod rewrite;
 pub mod rule_syntax;

@@ -1,0 +1,95 @@
+//! `UPDATE .. SET col[i] = value` on the fixed-length geometric types. Expected values and SQLSTATEs
+//! were observed on PostgreSQL 18.6.
+
+mod support;
+
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(id int, p point, b box, l lseg, ln line, n text, a int[])");
+    execute(&mut s, "INSERT INTO t VALUES (1, '(1,2)', '(4,4),(0,0)', '[(1,2),(3,4)]', '{1,2,3}', 'x', '{1}')");
+    execute(&mut s, "INSERT INTO t (id) VALUES (2)");
+    (db, s)
+}
+
+fn texts(s: &mut Session, column: &str) -> Vec<Datum> {
+    let sql = format!("SELECT {column}::text FROM t ORDER BY id");
+    rows(s, &sql).into_iter().map(|mut r| r.remove(0)).collect()
+}
+
+fn state(s: &mut Session, sql: &str) -> (String, String) {
+    let err = s.simple_query(sql).expect_err(sql);
+    (String::from_utf8_lossy(&err.sqlstate.0).into_owned(), err.message.clone())
+}
+
+fn one(value: &str) -> Vec<Datum> {
+    vec![Datum::Text(value.into()), Datum::Null]
+}
+
+#[test]
+fn elements_are_replaced_from_the_old_row_and_null_changes_nothing() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "UPDATE t SET p[1] = p[0], p[0] = p[1]");
+    assert_eq!(texts(&mut s, "p"), one("(2,1)"));
+    execute(&mut s, "UPDATE t SET p[1] = NULL, p[2] = NULL");
+    assert_eq!(texts(&mut s, "p"), one("(2,1)"));
+    execute(&mut s, "UPDATE t SET b[0] = point '(-9,-9)', l[1] = point(9, 9), ln[2] = 5");
+    // PostgreSQL stores the box corner as given.
+    assert_eq!(texts(&mut s, "b"), one("(-9,-9),(0,0)"));
+    assert_eq!(texts(&mut s, "l"), one("[(1,2),(9,9)]"));
+    assert_eq!(texts(&mut s, "ln"), one("{1,2,5}"));
+}
+
+#[test]
+fn errors_match_postgresql() {
+    let (_db, mut s) = setup();
+    let cases = [
+        ("UPDATE t SET p[2] = 1", "2202E", "array subscript out of range"),
+        ("UPDATE t SET b[0][0] = point '(1,1)'", "2202E", "wrong number of array subscripts"),
+        ("UPDATE t SET p[NULL] = 1", "22004", "array subscript in assignment must not be null"),
+        ("UPDATE t SET p[1] = DEFAULT", "0A000", "cannot set an array element to DEFAULT"),
+        ("UPDATE t SET p[1] = 1, p = point(0, 0)", "42601", "multiple assignments to same column \"p\""),
+        ("UPDATE t SET p = point(0, 0), p[1] = 1", "42601", "multiple assignments to same column \"p\""),
+        ("UPDATE t SET n[1] = 'a'", "42804", "cannot subscript type text because it does not support subscripting"),
+        ("UPDATE t SET b[0] = 1", "42804", "subscripted assignment to \"b\" requires type point but expression is of type integer"),
+        ("UPDATE t SET a[1] = 2", "0A000", ""),
+    ];
+    for (sql, code, message) in cases {
+        let got = state(&mut s, sql);
+        assert_eq!(got.0, code, "{sql}: {}", got.1);
+        if !message.is_empty() {
+            assert_eq!(got.1, message, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_domain_is_checked_after_the_assignment() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE DOMAIN near AS point CHECK (VALUE[0] < 10)");
+    execute(&mut s, "CREATE TABLE d(x near)");
+    execute(&mut s, "INSERT INTO d VALUES ('(1,1)')");
+    assert_eq!(state(&mut s, "UPDATE d SET x[0] = 20").0, "23514");
+    execute(&mut s, "UPDATE d SET x[0] = 3, x[1] = 4");
+    let got = rows(&mut s, "SELECT x::text FROM d");
+    assert_eq!(got, vec![vec![Datum::Text("(3,4)".into())]]);
+}
+
+#[test]
+fn conflict_updates_views_and_clause_boundaries() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE k(id int PRIMARY KEY, p point)");
+    execute(&mut s, "INSERT INTO k VALUES (1, '(1,2)')");
+    execute(&mut s, "INSERT INTO k VALUES (1, '(7,8)') ON CONFLICT (id) DO UPDATE SET p[0] = excluded.p[0] WHERE k.id = 1");
+    execute(&mut s, "CREATE VIEW v AS SELECT id AS key, p AS pos FROM k");
+    // `IS DISTINCT FROM` inside the value is not the FROM clause.
+    let changed = rows(
+        &mut s,
+        "UPDATE v SET pos[1] = (u.id IS DISTINCT FROM 5)::int FROM t u WHERE u.id = v.key RETURNING pos::text",
+    );
+    assert_eq!(changed, vec![vec![Datum::Text("(7,1)".into())]]);
+}

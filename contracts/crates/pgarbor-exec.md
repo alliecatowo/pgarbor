@@ -1,6 +1,6 @@
 # pgarbor-exec — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-exec.json` (EXE-01..EXE-42, seed tasks
+Status: RATIFIED skeleton (contract freeze). Feature ids: (EXE-01..EXE-42, seed tasks
 EXEC-01..17, parts of CAT-05). Amendments: `pgarbor-exec-01-unique-null-entries`, `pgarbor-exec-02-upstream-requirements`.
 Depends on: pgarbor-common, pgarbor-types, pgarbor-catalog, pgarbor-sql, pgarbor-plan, pgarbor-core (public APIs only).
 

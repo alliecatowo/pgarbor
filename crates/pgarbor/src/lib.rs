@@ -3,7 +3,7 @@
 //! translator over this crate: it contains no SQL semantics.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor.md` and `contracts/leases/pgarbor.json` (API-01..).
+//! `contracts/crates/pgarbor.md`.
 //!
 //! ```ignore
 //! use pgarbor::{Database, OpenOptions, SessionOptions};

@@ -440,6 +440,17 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
             each_vec(&mut n.index_cond, Scope::Own, f)?;
             each_opt(&mut n.filter, Scope::Own, f)?;
         }
+        NodeKind::BitmapHeapScan(n) => {
+            each_vec(&mut n.recheck, Scope::Own, f)?;
+            each_opt(&mut n.filter, Scope::Own, f)?;
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+                f(value, Scope::NoRow)?;
+            }
+            each_vec(&mut n.index_cond, Scope::Own, f)?;
+        }
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e, Scope::NoRow)?;
@@ -603,6 +614,15 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
             out.extend(n.index_cond.iter());
             out.extend(n.filter.iter());
         }
+        NodeKind::BitmapHeapScan(n) => {
+            out.extend(n.recheck.iter());
+            out.extend(n.filter.iter());
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            out.extend(n.probes.iter().filter_map(|p| p.test.value()));
+            out.extend(n.index_cond.iter());
+        }
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in &n.eq_filters {
                 out.push(e);
@@ -796,6 +816,8 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     let scan = match &node.kind {
         NodeKind::SeqScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::IndexScan(s) => Some(scan_info(&s.table, &node.out)),
+        NodeKind::BitmapHeapScan(s) => Some(scan_info(&s.table, &node.out)),
+        NodeKind::BitmapIndexScan(s) => Some(scan_info(&s.table, &[])),
         NodeKind::VirtualScan(s) => Some(scan_info(&s.table, &node.out)),
         _ => None,
     };
