@@ -54,3 +54,4 @@ mod case_collation;
 mod plpgsql_call_targets;
 mod record_shape_paths;
 mod record_shape_reassign;
+mod index_conditions;

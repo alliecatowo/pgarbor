@@ -724,9 +724,6 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let on_conflict = match &ins.on_conflict {
         None => None,
         Some(oc) => {
-            if oc.arbiter.index_predicate.is_some() {
-                return Err(PgError::unimplemented("PLN-17", "ON CONFLICT with an arbiter index predicate"));
-            }
             let action = match &oc.action {
                 ConflictAction::DoNothing => ConflictPlanAction::DoNothing,
                 ConflictAction::DoUpdate { assignments, where_ } => {

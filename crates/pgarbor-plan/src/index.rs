@@ -55,6 +55,7 @@
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_sql::predicate::{implied_by, strip_relabel};
 use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpExpr, OpRef};
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{operators_named, CastContext, Volatility};
@@ -69,7 +70,6 @@ use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
 };
-use crate::predicate::implied_by;
 use crate::simplify::{make_and, split_conjuncts};
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
@@ -271,18 +271,6 @@ fn family(oid: Oid) -> Option<Family> {
         oids::NUMERIC => Some(Family::Numeric),
         _ => None,
     }
-}
-
-/// Strip relabel-only casts (`CastPlan::is_noop`) around an expression.
-pub(crate) fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
-    let mut cur = e;
-    while let ExprKind::Cast(c) = &cur.kind {
-        if !c.plan.is_noop() {
-            break;
-        }
-        cur = &c.arg;
-    }
-    cur
 }
 
 /// Recognizes a key of the index being matched: `(key id, type)`. A column key's id is its attribute
