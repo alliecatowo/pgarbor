@@ -107,6 +107,9 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     let _ = node;
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
+    if oid == pgarbor_catalog::builtin::system_rels::relid::PG_COLLATION {
+        return crate::catalog_update::build(n, b);
+    }
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
         ModifyOp::Insert => {
             let spec = n
@@ -827,7 +830,7 @@ fn rowid_of(input: &[Datum], slot: Option<u32>) -> Result<Option<u64>> {
 }
 
 /// Append one row version and its relation OID to the RETURNING input row, or NULLs when there is none.
-fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_common::Oid)>, ncols: usize) {
+pub(crate) fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_common::Oid)>, ncols: usize) {
     match version {
         Some((row, table)) => {
             out.extend_from_slice(row);
@@ -838,7 +841,7 @@ fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_common::Oid)>,
 }
 
 /// RETURNING input row: the stored image followed by the input's extra FROM/USING columns.
-fn returning_input(mut image: Row, input: &[Datum], extra_from: Option<usize>) -> Row {
+pub(crate) fn returning_input(mut image: Row, input: &[Datum], extra_from: Option<usize>) -> Row {
     if let Some(from) = extra_from {
         if let Some(extra) = input.get(from..) {
             image.extend_from_slice(extra);
