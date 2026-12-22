@@ -585,12 +585,6 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
             n.index.name, nused, nkeys
         )));
     }
-    if n.index.keys.iter().take(nused).any(|k| k.column.is_none()) {
-        return Err(PgError::internal(format!(
-            "index scan on {} uses an expression key column, which is not supported",
-            n.index.name
-        )));
-    }
     let key_cols: Vec<KeyColumn> = n
         .index
         .keys
