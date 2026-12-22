@@ -451,3 +451,31 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
 pub(crate) fn trigger_depth() -> i32 {
     TRIGGER_DEPTH.with(Cell::get)
 }
+
+#[cfg(test)]
+mod return_rejection_tests {
+    use super::return_value_rejection;
+
+    #[test]
+    fn rejection_follows_pg_order() {
+        // A set-returning routine is reported as such even when it is also void.
+        assert_eq!(
+            return_value_rejection(true, false, false, true),
+            Some("RETURN cannot have a parameter in function returning set")
+        );
+        // OUT parameters win over the procedure and void reasons.
+        assert_eq!(
+            return_value_rejection(false, true, true, true),
+            Some("RETURN cannot have a parameter in function with OUT parameters")
+        );
+        assert_eq!(
+            return_value_rejection(false, false, true, true),
+            Some("RETURN cannot have a parameter in a procedure")
+        );
+        assert_eq!(
+            return_value_rejection(false, false, false, true),
+            Some("RETURN cannot have a parameter in function returning void")
+        );
+        assert_eq!(return_value_rejection(false, false, false, false), None);
+    }
+}
