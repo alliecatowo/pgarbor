@@ -298,6 +298,10 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if pair[0].token == Token::RParen && closes_named_call(&sig[..=i]) {
             continue;
         }
+        // Empty brackets (`int4[] 'x'`) already fail at the `]`, which the parser reports.
+        if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
+            continue;
+        }
         if matches!(pair[1].token, Token::SingleQuotedString(_))
             && matches!(
                 pair[0].token,
@@ -627,6 +631,7 @@ mod tests {
         assert_eq!(reject("SELECT 'a' 'b'"), ("syntax error at or near \"'b'\"".into(), Some(12)));
         assert_eq!(reject("SELECT 1 'x'"), ("syntax error at or near \"'x'\"".into(), Some(10)));
         assert_eq!(reject("SELECT ('a') 'b'"), ("syntax error at or near \"'b'\"".into(), Some(14)));
+        assert_eq!(reject("SELECT int4[] '{1}'"), ("syntax error at or near \"]\"".into(), Some(13)));
         // A typmod before a string is a typed literal, not a second operand.
         let message = parse("SELECT varchar(3) 'abc'").err().map(|e| e.message);
         assert!(!message.is_some_and(|m| m.contains("'abc'")));
