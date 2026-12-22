@@ -212,7 +212,8 @@ fn bind_copy_query(b: &mut Binder, stmt: &Statement, overriding: Option<Overridi
         }
     }
     b.overriding = overriding;
-    super::dispatch::bind_inner_statement(b, stmt, true)
+    let bound = super::dispatch::bind_inner_statement(b, stmt, true)?;
+    super::rule_rewrite::rewrite_copy_query(b, bound)
 }
 
 /// STDIN and STDOUT are interchangeable in PG's grammar; the direction selects the pipe (`DoCopy`: a
