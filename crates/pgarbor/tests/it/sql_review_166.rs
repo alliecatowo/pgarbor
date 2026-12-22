@@ -179,3 +179,14 @@ fn select_into_analyzes_the_query_before_refusing_an_existing_target() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),code,"{sql}");
     }
 }
+
+#[test]
+fn xml_names_holding_control_characters_keep_their_fields_apart() {
+    let (_db,mut s)=setup();
+    let name="U&\"a\\0001b\"";
+    let sql=format!("SELECT XMLELEMENT(NAME {name}, XMLATTRIBUTES(1 AS {name}))::text, XMLFOREST(2 AS {name})::text, XMLPI(NAME {name})::text");
+    let text=|v: &str| Datum::Text(v.into());
+    assert_eq!(rows(&mut s,&sql),vec![vec![text("<a_x0001_b a_x0001_b=\"1\"/>"),text("<a_x0001_b>2</a_x0001_b>"),text("<?a_x0001_b?>")]]);
+    let table=format!("SELECT {name} FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS {name} int PATH 'none' DEFAULT 3)");
+    assert_eq!(rows(&mut s,&table),vec![vec![Datum::Int4(3)]]);
+}
