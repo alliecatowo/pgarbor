@@ -207,7 +207,62 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
         }
     };
 
+    scan_operators(tokens, src)
+}
+
+/// scan.l's `{operator}` rules, which the tokenizer does not apply: a comment opener inside a run of operator
+/// characters ends the operator there, and an operator of `NAMEDATALEN` or more characters is an error.
+fn scan_operators(mut tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if matches!(t.token, Token::Whitespace(_) | Token::EOF) {
+            i += 1;
+            continue;
+        }
+        let (start, end) = token_bytes(src, &t.span)?;
+        let text = src.slice(start, end);
+        if text.is_empty() || !text.bytes().all(|c| b"~!@#^&|`?+-*/%<>=".contains(&c)) {
+            i += 1;
+            continue;
+        }
+        let comment = [text.find("/*"), text.find("--")].into_iter().flatten().min().filter(|&k| k > 0);
+        let len = comment.unwrap_or(text.len());
+        if len >= 64 {
+            return Err(diag::unterminated("operator too long", &text[..len], Some(src.pos_of_byte(start))));
+        }
+        let Some(cut) = comment else {
+            i += 1;
+            continue;
+        };
+        // Tokenize the operator and everything after the cut again, then move the locations back.
+        let origin = t.span.start;
+        let mut tail = retokenize(&text[..cut], origin, src)?;
+        let rest = sqlparser::tokenizer::Location { line: origin.line, column: origin.column + cut as u64 };
+        tail.extend(retokenize(src.slice(start + cut, src.text().len()), rest, src)?);
+        tokens.truncate(i);
+        tokens.extend(tail);
+        // The prefix holds no comment opener, so the next pass moves past it.
+    }
     Ok(tokens)
+}
+
+/// Tokenize `sql`, a part of the query text that begins at `origin`.
+fn retokenize(sql: &str, origin: sqlparser::tokenizer::Location, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let shift = |l: sqlparser::tokenizer::Location| match l.line {
+        0 => l,
+        1 => sqlparser::tokenizer::Location { line: origin.line, column: origin.column + l.column - 1 },
+        n => sqlparser::tokenizer::Location { line: origin.line + n - 1, column: l.column },
+    };
+    match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() {
+        Ok(mut tokens) => {
+            for t in &mut tokens {
+                t.span = Span::new(shift(t.span.start), shift(t.span.end));
+            }
+            Ok(tokens)
+        }
+        Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, shift(e.location), src)?),
+    }
 }
 
 fn parse_ranges(
@@ -2277,6 +2332,9 @@ fn routine_grant_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, text).tokenize_with_location().ok()?;
+    if language_privilege_statement(&toks).is_some() {
+        return Some("language");
+    }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
@@ -5328,6 +5386,16 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
+/// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
+/// the statement text ([`grant_routine_text`]).
+fn language_grant_as_schema(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let keyword = toks.iter_mut().find(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LANGUAGE")));
+    if let Some(t) = keyword {
+        t.token = Token::make_keyword("SCHEMA");
+    }
+    toks
+}
+
 /// Is `word` the tail of a PostgreSQL octal or binary integer literal after its `0`: `o`/`b` (either case),
 /// then digits of that radix with single underscores between digits (scan.l `octinteger`, `bininteger`:
 /// `0[oO](_?{octdigit})+`). sqlparser reads `0o273` as the number `0` followed by the word `o273`.
@@ -6125,11 +6193,11 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
             format!("invalid privilege type {name} for column"),
         ));
     }
-    match language_privilege_statement(&toks) {
+    let toks = match language_privilege_statement(&toks) {
         Some(Err(e)) => return Err(e),
-        Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
-        None => {}
-    }
+        Some(Ok(())) => language_grant_as_schema(toks),
+        None => toks,
+    };
     let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
@@ -6258,7 +6326,10 @@ pub fn parse_one(sql: &str) -> Result<RawStatement> {
 pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
-    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
+    // Operators are spelled as in a statement, so a stored `a !<! b` reads back as one operator.
+    let src = SourceMap::new(sql);
+    let tokens = tokenize_batch(sql, &src).map_err(|_| fail())?;
+    let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_operator(&tokens);
     let tokens = mark_json_unique_keys(&tokens);
@@ -7128,5 +7199,27 @@ mod tablesample_tests {
             assert!(!toks.is_empty());
             assert_eq!(follows_relation(&toks), relation, "{prefix}");
         }
+    }
+}
+
+#[cfg(test)]
+mod operator_scan_tests {
+    use super::*;
+
+    #[test]
+    fn comment_opener_ends_an_operator() {
+        let sql = "select 1 ~/* x";
+        let err = tokenize_batch(sql, &SourceMap::new(sql)).unwrap_err();
+        assert_eq!(err.message, "unterminated /* comment at or near \"/* x\"");
+        assert_eq!(err.position, Some(11));
+    }
+}
+
+#[cfg(test)]
+mod language_grant_tests {
+    #[test]
+    fn language_grant_keeps_its_object_keyword() {
+        assert_eq!(super::grant_routine_text("GRANT USAGE ON LANGUAGE l TO r"), Some("language"));
+        assert_eq!(super::grant_routine_text("GRANT USAGE ON SCHEMA s TO r"), None);
     }
 }

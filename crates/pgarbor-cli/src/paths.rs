@@ -130,9 +130,30 @@ pub fn find_handle_upwards(start: &Path) -> CliResult<Option<PathBuf>> {
 
 /// Decide the branch NAME a command binds to (module docs, "Branch binding").
 pub fn bind_branch(db: &Database, target: &Target) -> CliResult<String> {
-    if let Some(origin) = &target.from_handle { check_handle_database(origin, &db.engine().container().db_uuid().to_hyphenated())?; }
+    if let Some(origin) = &target.from_handle { check_handle_database(&origin.db_uuid, &db.engine().container().db_uuid().to_hyphenated())?; }
     let handle = target.from_handle.as_ref().map(|o| (o.branch_id.to_hyphenated(), o.branch_name_hint.as_str()));
     select_branch(&db.list_branches(false)?, target.requested_name(), handle.as_ref().map(|(id, hint)| (id.as_str(), *hint)))
+}
+
+/// A branch bound by identity, with the name it had at that moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundBranch {
+    pub id: BranchId,
+    pub name: String,
+}
+
+/// [`bind_branch`] for a listener, which outlives the name: the branch must exist and is bound by id.
+pub fn bind_listener_branch(db: &Database, target: &Target) -> CliResult<BoundBranch> {
+    let name = bind_branch(db, target)?;
+    find_active(&db.list_branches(false)?, &name)
+}
+
+/// The active branch called `name`.
+pub(crate) fn find_active(branches: &[BranchInfo], name: &str) -> CliResult<BoundBranch> {
+    let found = branches.iter().find(|b| b.name == name)
+        .ok_or_else(|| CliError::not_found(format!("branch \"{name}\" does not exist")))?;
+    let id = BranchId::parse(&found.id).ok_or_else(|| CliError::internal(format!("branch \"{name}\" has a malformed id")))?;
+    Ok(BoundBranch { id, name: found.name.clone() })
 }
 
 impl Target {
@@ -143,8 +164,8 @@ impl Target {
 }
 
 /// A handle only names a branch of the database it was linked from.
-pub(crate) fn check_handle_database(origin: &HandleOrigin, db_uuid: &str) -> CliResult<()> {
-    if origin.db_uuid != db_uuid { return Err(CliError::data("branch handle database UUID does not match")); }
+pub(crate) fn check_handle_database(handle_uuid: &str, db_uuid: &str) -> CliResult<()> {
+    if handle_uuid != db_uuid { return Err(CliError::data("branch handle database UUID does not match")); }
     Ok(())
 }
 

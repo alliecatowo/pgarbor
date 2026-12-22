@@ -1031,6 +1031,7 @@ mod tests {
                 table: TableRef {
                     check_as: None,
                     select_cols: Vec::new(),
+                    select_acl: None,
                     oid: tbl,
                     schema: "public".to_string(),
                     name: "t".to_string(),

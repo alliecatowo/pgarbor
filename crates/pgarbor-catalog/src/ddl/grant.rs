@@ -128,6 +128,7 @@ enum Found {
     Namespace(Namespace),
     Function(Function),
     Database(Database),
+    Language(Language),
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -277,8 +278,12 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Err(errors::cache_lookup_failed("database", oid))
             }
-            // Language and tablespace ACLs need storage that the v1 catalog data does not have yet.
-            ObjClass::Language => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on language objects")),
+            ObjClass::Language => match self.ext_object(oid) {
+                Some(ExtObject::Language(l)) => Ok(Found::Language(l)),
+                // `sql` and `plpgsql` rows are built in, so their ACL has nowhere to be stored yet.
+                _ => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on built-in languages")),
+            },
+            // Tablespace ACLs need storage that the v1 catalog data does not have yet.
             ObjClass::Tablespace => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on tablespace objects")),
             // Not GRANT targets (PG `ExecGrantStmt_oids` / `objectNamesToOids` reject them by grammar).
             other => Err(PgError::internal(format!("unrecognized GrantStmt.objtype for {other:?}"))),
@@ -371,6 +376,21 @@ impl<'a> CatalogTxn<'a> {
                     x.acl = acl;
                     Ok(())
                 })
+            }
+            Found::Language(mut l) => {
+                let bits =
+                    requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
+                l.acl = self.grant_plain(
+                    snap,
+                    AclObject::Language,
+                    &l.name,
+                    l.owner,
+                    l.acl.as_ref(),
+                    bits,
+                    spec,
+                    revoke,
+                )?;
+                self.put_ext(ExtObject::Language(l))
             }
             Found::Database(d) => {
                 let bits =

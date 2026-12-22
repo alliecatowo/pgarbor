@@ -281,7 +281,10 @@ fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance) {
 /// `nextval(regclass)`.
 pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
     txn.check_not_failed()?;
-    txn.check_writable("nextval()")?;
+    // The caller sets `temp_writes` for a temporary sequence, which read-only transactions may advance.
+    if !txn.temp_writes {
+        txn.check_writable("nextval()")?;
+    }
     let skey = (txn.database, relid);
 
     // Session CACHE range first: no shared state involved.
@@ -327,7 +330,10 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
 /// `setval(regclass, bigint [, boolean])`; returns `value`.
 pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
     txn.check_not_failed()?;
-    txn.check_writable("setval()")?;
+    // The caller sets `temp_writes` for a temporary sequence, which read-only transactions may advance.
+    if !txn.temp_writes {
+        txn.check_writable("setval()")?;
+    }
     let new_state = state::validate_setval(params, value, is_called)?;
     let skey = (txn.database, relid);
 

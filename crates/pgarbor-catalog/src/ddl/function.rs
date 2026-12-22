@@ -310,7 +310,9 @@ impl<'a> CatalogTxn<'a> {
                 let Some(lang) = self.snapshot()?.language(other) else {
                     return Err(PgError::internal(format!("cache lookup failed for language {other}")));
                 };
-                if !lang.trusted && !self.is_superuser(cur_user)? {
+                if lang.trusted {
+                    self.require_language_usage(cur_user, &lang)?;
+                } else if !self.is_superuser(cur_user)? {
                     return Err(errors::permission_denied_for("language", &lang.name));
                 }
             }

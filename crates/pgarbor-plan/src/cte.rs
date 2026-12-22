@@ -92,7 +92,7 @@ pub fn unregister_ctes(st: &mut PlannerState) {
 /// Resolve a `RangeKind::Cte` range entry to its scan source and output columns.
 pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(ScanSource, Vec<OutCol>)> {
     let (cte_index, levels_up, recursive_self) = match kind {
-        RangeKind::Cte { cte_index, levels_up, recursive_self } => {
+        RangeKind::Cte { cte_index, levels_up, recursive_self, .. } => {
             (*cte_index as usize, *levels_up as usize, *recursive_self)
         }
         _ => return Err(PgError::internal("plan_cte_reference called for a range entry that is not a CTE")),
@@ -535,7 +535,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         register_ctes(&mut st, &[query_cte(1, None)])?;
         assert!(st.ctes.is_empty());
-        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false })?;
+        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false, collations: Vec::new() })?;
         assert!(matches!(source, ScanSource::Subquery(_)));
         assert!(columns.is_empty());
         unregister_ctes(&mut st);
