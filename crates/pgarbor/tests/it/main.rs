@@ -143,4 +143,5 @@ mod acl_and_snapshot_functions;
 mod collation_catalog_update;
 mod wal_positions;
 mod large_object_files;
+mod acl_storage;
 mod builtin_schema_acl;

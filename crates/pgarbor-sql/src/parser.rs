@@ -2657,7 +2657,7 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     if large_object_privilege_statement(&toks).is_some() {
         return Some("large object");
     }
-    if let Some((_, kind)) = foreign_privilege_statement(&toks) {
+    if let Some((_, kind)) = schema_like_privilege_statement(&toks) {
         return Some(kind);
     }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
@@ -6305,21 +6305,23 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
-/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
-/// spelled `SCHEMA`, and the kind.
-fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
+/// `GRANT` or `REVOKE ... ON {FOREIGN DATA WRAPPER | FOREIGN SERVER | TABLESPACE} name [, ...]`: the statement
+/// with the object kind spelled `SCHEMA`, and the kind.
+fn schema_like_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
         return None;
     }
     let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
-    if word(on + 1).as_deref() != Some("FOREIGN") {
-        return None;
-    }
-    let (rest, kind) = match (word(on + 2).as_deref(), word(on + 3).as_deref()) {
-        (Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
-        (Some("SERVER"), _) => (1, "foreign server"),
+    let (rest, kind) = match (word(on + 1).as_deref(), word(on + 2).as_deref(), word(on + 3).as_deref()) {
+        (Some("FOREIGN"), Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
+        (Some("FOREIGN"), Some("SERVER"), _) => (1, "foreign server"),
+        // `GRANT .. ON tablespace TO r` names a table: the word is not reserved.
+        (Some("TABLESPACE"), next, _) if !matches!(next, Some("TO" | "FROM")) => {
+            sig.get(on + 2).filter(|&&i| matches!(toks[i].token, Token::Word(_)))?;
+            (0, "tablespace")
+        }
         _ => return None,
     };
     let mut out = toks.to_vec();
@@ -7507,7 +7509,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
-    let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
+    let toks = schema_like_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
     // kind back from the statement text ([`grant_routine_text`]).
     let toks = match type_privilege_statement(&toks) {

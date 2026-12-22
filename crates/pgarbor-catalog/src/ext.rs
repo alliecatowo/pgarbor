@@ -391,7 +391,7 @@ pub fn encoding_name(enc: i32) -> &'static str {
 
 // ------------------------------------------------------------------ languages
 
-fn builtin_language(l: &builtin::BuiltinLanguage) -> Language {
+fn builtin_language(l: &builtin::BuiltinLanguage, acl: Option<&Acl>) -> Language {
     Language {
         oid: l.oid,
         name: l.name.to_string(),
@@ -401,7 +401,7 @@ fn builtin_language(l: &builtin::BuiltinLanguage) -> Language {
         call_handler: l.call_handler,
         inline_handler: l.inline_handler,
         validator: l.validator,
-        acl: None,
+        acl: acl.cloned(),
     }
 }
 
@@ -614,6 +614,13 @@ impl CatalogSnapshot {
             _ => builtin::proc_acl::builtin_proc_acl(oid),
         }
     }
+    /// The stored ACL of a built-in language or tablespace (None = the default).
+    pub fn builtin_object_acl(&self, oid: Oid) -> Option<&Acl> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::BuiltinObjectAcl(a)) => Some(&a.acl),
+            _ => None,
+        }
+    }
     /// The compiled-in routines of schema `ns` that this database did not drop.
     pub fn builtin_routines(&self, ns: Oid) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
         catalog_data::PROCS
@@ -751,7 +758,7 @@ impl CatalogSnapshot {
         let mut out: Vec<Language> = builtin::LANGUAGES
             .iter()
             .filter(|l| !matches!(self.data().ext.get(&l.oid), Some(ExtObject::Language(_) | ExtObject::DroppedBuiltin(_))))
-            .map(builtin_language)
+            .map(|l| builtin_language(l, self.builtin_object_acl(l.oid)))
             .collect();
         out.extend(self.ext_objects().filter_map(|e| match e {
             ExtObject::Language(l) => Some(l.clone()),
@@ -764,7 +771,10 @@ impl CatalogSnapshot {
         match self.data().ext.get(&oid) {
             Some(ExtObject::Language(l)) => Some(l.clone()),
             Some(ExtObject::DroppedBuiltin(_)) => None,
-            _ => builtin::LANGUAGES.iter().find(|l| l.oid == oid).map(builtin_language),
+            _ => {
+                let builtin = builtin::LANGUAGES.iter().find(|l| l.oid == oid);
+                builtin.map(|l| builtin_language(l, self.builtin_object_acl(oid)))
+            }
         }
     }
     pub fn language_by_name(&self, name: &str) -> Option<Language> {

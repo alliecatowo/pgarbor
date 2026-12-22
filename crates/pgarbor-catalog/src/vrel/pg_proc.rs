@@ -191,7 +191,7 @@ impl VirtualRelation for PgLanguage {
                 .set("lanplcallfoid", d::oid(l.call_handler))
                 .set("laninline", d::oid(l.inline_handler))
                 .set("lanvalidator", d::oid(l.validator))
-                .set("lanacl", Datum::Null);
+                .set("lanacl", d::acl_array(l.acl.as_ref()));
             rows.push(b.finish()?);
         }
         Ok(rows)

@@ -299,7 +299,6 @@ impl<'a> CatalogTxn<'a> {
         self.require_schema_create(f.namespace)?;
         let cur_user = self.current_user();
         match f.language {
-            LANG_SQL | LANG_PLPGSQL => {}
             LANG_INTERNAL => {
                 if !self.is_superuser(cur_user)? {
                     return Err(errors::permission_denied_for("language", "internal"));
@@ -314,7 +313,7 @@ impl<'a> CatalogTxn<'a> {
                     "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
                 ));
             }
-            // A language made with CREATE LANGUAGE: untrusted ones need superuser.
+            // Trusted languages need USAGE, untrusted ones superuser.
             other => {
                 let Some(lang) = self.snapshot()?.language(other) else {
                     return Err(PgError::internal(format!("cache lookup failed for language {other}")));

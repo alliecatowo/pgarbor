@@ -304,6 +304,7 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::BuiltinRoutineAcl(_)
                     | ExtObject::BuiltinRelationAcl(_)
                     | ExtObject::BuiltinSchemaAcl(_)
+                    | ExtObject::BuiltinObjectAcl(_)
                     | ExtObject::DroppedBuiltin(_)
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
@@ -591,6 +592,24 @@ impl<'a> CatalogTxn<'a> {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
             }
+            ObjClass::Language => {
+                let l = snap.language(addr.oid)?;
+                (l.owner, AclObject::Language, l.name, l.acl)
+            }
+            ObjClass::Tablespace => {
+                let t = builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid)?;
+                (t.owner, AclObject::Tablespace, t.name.to_string(), snap.builtin_object_acl(t.oid).cloned())
+            }
+            ObjClass::ForeignDataWrapper => match d.ext.get(&addr.oid)? {
+                ExtObject::ForeignDataWrapper(w) => {
+                    (w.owner, AclObject::ForeignDataWrapper, w.name.clone(), w.acl.clone())
+                }
+                _ => return None,
+            },
+            ObjClass::ForeignServer => match d.ext.get(&addr.oid)? {
+                ExtObject::ForeignServer(s) => (s.owner, AclObject::ForeignServer, s.name.clone(), s.acl.clone()),
+                _ => return None,
+            },
             ObjClass::ParameterAcl => {
                 let p = d.parameter_acls.get(&addr.oid)?;
                 (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
@@ -643,6 +662,18 @@ impl<'a> CatalogTxn<'a> {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;
                 self.store_parameter_acl(Some(addr.oid), name, acl)
+            }
+            ObjClass::Language | ObjClass::Tablespace | ObjClass::ForeignDataWrapper | ObjClass::ForeignServer => {
+                match self.ext_object(addr.oid) {
+                    Some(ExtObject::Language(l)) => self.put_ext(ExtObject::Language(Language { acl, ..l })),
+                    Some(ExtObject::ForeignDataWrapper(w)) => {
+                        self.put_ext(ExtObject::ForeignDataWrapper(ForeignDataWrapper { acl, ..w }))
+                    }
+                    Some(ExtObject::ForeignServer(s)) => {
+                        self.put_ext(ExtObject::ForeignServer(ForeignServer { acl, ..s }))
+                    }
+                    _ => self.store_builtin_object_acl(addr.class, addr.oid, acl),
+                }
             }
             _ => Ok(()),
         }

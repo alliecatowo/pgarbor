@@ -1021,7 +1021,8 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let env = self.env()?;
         let deps = crate::depend::role_dependencies(&snap, role)?;
-        let mut lines: Vec<String> = Vec::with_capacity(deps.len());
+        // Each line with the OID of its object: PG lists them in that order (`shared_dependency_comparator`).
+        let mut lines: Vec<(Oid, String)> = Vec::with_capacity(deps.len());
         let large_objects = self.large_objects_owned_by(&[role])?;
         let granting = self.large_objects_granting(&[role])?;
         for dep in &deps {
@@ -1029,35 +1030,34 @@ impl<'a> CatalogTxn<'a> {
                 Some(d) => d,
                 None => continue,
             };
-            lines.push(match dep.kind {
+            lines.push((dep.object.oid, match dep.kind {
                 crate::depend::SharedDepKind::Owner => format!("owner of {desc}"),
                 crate::depend::SharedDepKind::Acl => format!("privileges for {desc}"),
-            });
+            }));
         }
         // `SHARED_DEPENDENCY_POLICY`: roles named in a policy's TO list.
         for r in snap.user_relations() {
             for p in &r.policies {
                 if p.roles.contains(&role) {
-                    lines.push(format!("target of policy {} on table {}", p.name, r.name));
+                    lines.push((p.oid, format!("target of policy {} on table {}", p.name, r.name)));
                 }
             }
         }
         lines.extend(self.default_acl_role_dependencies(&snap, role));
         for oid in large_objects {
-            lines.push(format!("owner of large object {oid}"));
+            lines.push((oid, format!("owner of large object {oid}")));
         }
         for oid in granting {
-            lines.push(format!("privileges for large object {oid}"));
+            lines.push((oid, format!("privileges for large object {oid}")));
         }
         for m in self.data.memberships.values() {
             if m.grantor == role && m.role != role && m.member != role {
-                lines.push(format!(
-                    "privileges for membership of role {} in role {}",
-                    name_of(&self.data, m.member),
-                    name_of(&self.data, m.role)
-                ));
+                let (member, granted) = (name_of(&self.data, m.member), name_of(&self.data, m.role));
+                lines.push((m.oid, format!("privileges for membership of role {member} in role {granted}")));
             }
         }
+        lines.sort_by_key(|(oid, _)| *oid);
+        let lines: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
         if !lines.is_empty() {
             return Err(errors::role_cannot_be_dropped(&target.name, &lines));
         }

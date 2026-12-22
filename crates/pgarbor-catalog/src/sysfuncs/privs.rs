@@ -728,17 +728,17 @@ fn resolve_language(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
     Ok(lang.map(|l| Owned { owner: l.owner, acl: l.acl, kind: AclObject::Language, catalog_table: false }))
 }
 
-fn resolve_tablespace(_env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
-    match r {
-        Ref::Name(s) => match builtin::TABLESPACES.iter().find(|t| t.name == s) {
-            Some(t) => Ok(Some(builtin_owned(t.owner, AclObject::Tablespace))),
-            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{s}\" does not exist"))),
-        },
-        Ref::Id(o) => Ok(builtin::TABLESPACES
-            .iter()
-            .find(|t| t.oid == o)
-            .map(|t| builtin_owned(t.owner, AclObject::Tablespace))),
-    }
+fn resolve_tablespace(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
+    let space = match r {
+        Ref::Name(s) => Some(builtin::TABLESPACES.iter().find(|t| t.name == s).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{s}\" does not exist"))
+        })?),
+        Ref::Id(o) => builtin::TABLESPACES.iter().find(|t| t.oid == o),
+    };
+    Ok(space.map(|t| {
+        let acl = env.snapshot().builtin_object_acl(t.oid).cloned();
+        Owned { owner: t.owner, acl, kind: AclObject::Tablespace, catalog_table: false }
+    }))
 }
 
 fn resolve_type(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
