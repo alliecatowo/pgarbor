@@ -46,6 +46,7 @@ use crate::oids;
 use crate::registry;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::Hasher;
 
 // ---------------------------------------------------------------------------------------------
@@ -404,7 +405,7 @@ fn check_alike(a: &Datum, b: &Datum, i: usize) -> Result<()> {
 /// PG `record_cmp` / `record_eq` look up a column's operator before looking at its values, so a NULL
 /// column of a type without one is still 42883.
 pub(crate) fn require_field_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> Result<()> {
-    if has_operator(env, oid, eq) {
+    if has_operator(env, oid, eq, &mut HashSet::new()) {
         return Ok(());
     }
     let what = if eq { "an equality operator" } else { "a comparison function" };
@@ -415,17 +416,19 @@ pub(crate) fn require_field_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> R
 }
 
 /// Whether PG has a default equality (`eq`) or btree comparison for values of type `oid`.
-fn has_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> bool {
+/// `seen` holds the composite types already looked into: many columns can share one, and a missing
+/// operator ends the whole lookup, so none needs a second visit.
+fn has_operator(env: &dyn TypeEnv, oid: Oid, eq: bool, seen: &mut HashSet<Oid>) -> bool {
     match oid {
         oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
         | oids::CIRCLE => false,
         // Hashable only.
         oids::XID | oids::CID => eq,
         _ => match env.type_info(oid) {
-            Some(info) if info.is_domain() && info.basetype != oid => has_operator(env, info.basetype, eq),
-            Some(info) if info.is_array() => has_operator(env, info.elem, eq),
-            Some(info) if info.is_composite() => env.composite_fields(oid).is_none_or(|fields| {
-                fields.iter().filter(|f| !f.dropped).all(|f| has_operator(env, f.type_id.oid, eq))
+            Some(info) if info.is_domain() && info.basetype != oid => has_operator(env, info.basetype, eq, seen),
+            Some(info) if info.is_array() => has_operator(env, info.elem, eq, seen),
+            Some(info) if info.is_composite() && seen.insert(oid) => env.composite_fields(oid).is_none_or(|fields| {
+                fields.iter().filter(|f| !f.dropped).all(|f| has_operator(env, f.type_id.oid, eq, seen))
             }),
             _ => true,
         },

@@ -125,6 +125,19 @@ fn operators_are_resolved_column_by_column_as_postgres_does() {
 }
 
 #[test]
+fn operators_of_shared_composite_types_are_looked_up_once() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c0 AS (a int, b int)");
+    // 2^40 paths lead to the innermost columns.
+    for i in 1..=40 {
+        execute(&mut s, &format!("CREATE TYPE c{i} AS (a c{p}, b c{p})", p = i - 1));
+    }
+    let sql = "SELECT a = b FROM (SELECT row(NULL::c40) a) l, (SELECT row(NULL::c40) b) r";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
 fn whole_rows_group_by_every_supported_range_entry() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
