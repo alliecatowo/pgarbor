@@ -447,3 +447,18 @@ fn a_user_operator_named_like_a_comparison_bounds_no_index_scan() {
  fn arbiter_predicate_need_only_imply_the_index_predicate() {
      let db = Database::in_memory().expect("create");
 }
+
+#[test]
+fn explain_serialize_counts_rows_without_columns() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (query, volume) in [
+        ("SELECT FROM generate_series(1,1024)", "2kB"),
+        ("INSERT INTO t SELECT generate_series(1,1024)", "0kB"),
+    ] {
+        let sql = format!("EXPLAIN (ANALYZE, SERIALIZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {query}");
+        let plan = rows(&mut s, &sql);
+        let line = Datum::Text(format!("Serialization: output={volume}  format=text").into());
+        assert_eq!(plan.last(), Some(&vec![line]), "{query}: {plan:?}");
+    }
+}

@@ -198,9 +198,6 @@ fn serialize_rows(
     rows: &[Vec<Datum>],
     total: &mut Serialization,
 ) -> Result<()> {
-    if plan.output.is_empty() {
-        return Ok(());
-    }
     let started = Instant::now();
     let ctx = cx.se.io_ctx();
     for row in rows {
