@@ -14,11 +14,15 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 | 2026-12-22 | `1a5bcab2` | 5,743 / 5,837 | 94 | all pass (landing gate) |
 | 2026-12-22 | `e057c9f2` | 5,802 / 5,837 | 35 | all pass (landing gate) |
 | 2026-12-22 | `86772500` | 5,807 / 5,837 | 30 | all pass (landing gate) |
+| 2026-12-22 | `3b4ce549` | 5,810 / 5,837 | 27 | all pass (landing gate) |
 
 Complete parity (100%) is not reached yet.
 
-Another 192 cases do not run in the embedded corpus: 152 need async, protocol or restart steps or a
-fresh reference recording, and 40 are quarantined as invalid. They count as not done.
+Of the 5,837 cases, 5,604 run through the embedded API and 208 over the wire, against a server: those with several
+sessions, protocol steps or a restart. 5,810 of these 5,812 pass, and the result of the other 2 depends on the machine.
+The remaining 25 are invalid as recorded and do not run. Each needs something that one scratch database on the
+reference server does not have, such as another role, a standby or a foreign server; the `quarantine` entry in its file
+says what. All 27 count as open.
 
 ## How work lands
 
