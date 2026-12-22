@@ -19,8 +19,8 @@
 //!    `state::advance(..)`; if `persist` is Some → MINI-COMMIT before returning the value:
 //!    `w = container.begin_write()`; read the branch record (`directory::load_record`) — deleted →
 //!    `branch_deleted`; `new_root = w.apply(rec.database_root(db), {seq_key → persist.encode()})`;
-//!    `ops::advance_head(.., rec.generation, db, new_root)` (the generation of the CURRENT record:
-//!    sequence writes are valid on whatever the head is); `w.commit()`. Commit failure → error,
+//!    `ops::advance_head(.., rec.generation, db, new_root)` (refused with 55000 when the record's
+//!    generation is no longer the transaction's: the branch was reset meanwhile); `w.commit()`. Commit failure → error,
 //!    in-memory state unchanged (no value handed out).
 //! 5. Update the entry, push extras into the session CACHE range, record currval/lastval.
 //!
@@ -36,21 +36,22 @@
 //!
 //! # Lock order (CONTRACT, deadlock-free)
 //! `SequenceStore.entries` mutex BEFORE the container writer (`begin_write`). nextval/setval
-//! mini-commits take `entries` then `begin_write`; `Engine::create_branch` takes
-//! `lock_entries()` FIRST, then `begin_write`, then calls `flush_branch` with the guard. Never call
-//! `begin_write` and then lock `entries`. `forget_branch`/`invalidate_keys` lock `entries` alone
-//! and must not be called while holding a `WriteTxn` (commit.rs calls `invalidate_keys` after
-//! `w.commit()` consumed the writer).
+//! mini-commits take `entries` then `begin_write`; the engine's branch operations take
+//! `lock_entries()` FIRST, then `begin_write`, then call `flush_branch` with the guard. Never call
+//! `begin_write` and then lock `entries`. `invalidate_keys` locks `entries` alone and must not be
+//! called while holding a `WriteTxn` (commit.rs calls it after `w.commit()` consumed the writer).
 //!
 //! # Branch operations
-//! `flush_branch(entries, w, rec)`: before forking a branch, write every cached entry of `rec.id` as its
-//! VISIBLE state (not the logged-ahead image) into `rec`'s database trees inside the caller's write
-//! txn and drop those entries, so the child starts exactly at the parent's last value (RFC 001 §9
-//! "fork copies state at the branch snapshot"). Next nextval on the parent reloads with
-//! `force_log`, re-reserving ahead — never reissuing a value.
-//! `forget_branch(id)`: drop entries after reset/delete. `flush_all(engine)`: clean shutdown writes
-//! visible states of all branches in one commit (PG's shutdown checkpoint), so a clean reopen shows
-//! `log_cnt` as before.
+//! `flush_branch(entries, w, ctx, id)`: before a branch head is copied (fork, snapshot, reset target,
+//! recovery snapshot, export) or retired (delete), write every cached entry of `id` as its VISIBLE
+//! state (not the logged-ahead image) into the branch's database trees inside the caller's write txn
+//! and publish the new roots there, so the copy starts exactly at the source's last value (RFC 001 §9
+//! "fork copies state at the branch snapshot"). The entries stay cached: once the caller has tried
+//! to commit it drops them (`forget_entries`), so the next nextval reloads with `force_log` and
+//! re-reserves ahead - never reissuing a value. If the caller gives up before committing, the
+//! entries remain valid and no value is skipped.
+//! `flush_all(engine)`: clean shutdown writes visible states of all branches in one commit (PG's
+//! shutdown checkpoint), so a clean reopen shows `log_cnt` as before.
 use crate::engine::Engine;
 use crate::error as core_error;
 use crate::sequence::state::{self, seq_key, Advance, SequenceParams, SequenceState};
@@ -98,18 +99,31 @@ impl SequenceStore {
     }
 
     /// See module docs. `entries` is the guard from `lock_entries()`, taken BEFORE `w` was begun.
-    pub fn flush_branch(&self, entries: &mut SeqEntries, w: &mut WriteTxn<'_>, rec: &mut BranchRecord) -> Result<usize> {
-        let (roots, written) = flush_roots(entries, w, rec)?;
-        for (db, root) in roots {
-            rec.set_database_root(db, root);
+    /// `id` must be an active branch.
+    pub fn flush_branch(entries: &SeqEntries, w: &mut WriteTxn<'_>, ctx: &OpCtx, id: &BranchId) -> Result<()> {
+        if !entries.keys().any(|k| k.branch == *id) {
+            return Ok(());
         }
-        entries.retain(|k, _| k.branch != rec.id);
-        Ok(written)
+        let dir = w.directory_root();
+        let rec = directory::load_record(&w.tree(dir), id)?.ok_or_else(|| branch_error::branch_id_not_found(id))?;
+        let roots = flush_roots(entries, w, &rec)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let new_dir = {
+            let mut t = w.tree(dir);
+            for (db, root) in roots {
+                ops::advance_head(&mut t, ctx, id, rec.generation, db, root)?;
+            }
+            t.root()
+        };
+        w.set_directory_root(new_dir);
+        Ok(())
     }
 
-    /// Drop all cached entries of a branch.
-    pub fn forget_branch(&self, branch: &BranchId) {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.branch != *branch);
+    /// Drop the cached entries of a branch (the guard is the caller's).
+    pub fn forget_entries(entries: &mut SeqEntries, branch: &BranchId) {
+        entries.retain(|k, _| k.branch != *branch);
     }
 
     /// Drop cached entries whose `seq_key` appears in `keys` (committed DDL on sequences).
@@ -136,31 +150,17 @@ impl SequenceStore {
             }
         }
         let mut w = engine.container().begin_write()?;
-        let mut any = false;
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        let before = w.directory_root();
         for id in branches {
-            // The directory root moves with every head advance, so re-read it per branch.
             let dir = w.directory_root();
-            let loaded = directory::load_record(&w.tree(dir), &id)?;
-            let rec = match loaded {
-                Some(r) if r.state == BranchState::Active => r,
-                _ => continue,
-            };
-            let (roots, _) = flush_roots(&entries, &mut w, &rec)?;
-            if roots.is_empty() {
-                continue;
+            // The entries of a branch deleted meanwhile have nowhere to go.
+            let active = directory::load_record(&w.tree(dir), &id)?.is_some_and(|r| r.is_active());
+            if active {
+                Self::flush_branch(&entries, &mut w, &ctx, &id)?;
             }
-            let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
-            let new_dir = {
-                let mut t = w.tree(dir);
-                for (db, root) in roots {
-                    ops::advance_head(&mut t, &ctx, &id, rec.generation, db, root)?;
-                }
-                t.root()
-            };
-            w.set_directory_root(new_dir);
-            any = true;
         }
-        if any {
+        if w.directory_root() != before {
             w.commit()?;
         } else {
             w.abort();
@@ -197,14 +197,24 @@ fn overlay_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
     }
 }
 
-/// Durably write the given sequence states in one storage commit onto the CURRENT head of
-/// `branch` (whatever its generation is). Caller holds the `entries` lock.
-fn mini_commit(engine: &Engine, branch: &BranchId, db: Oid, writes: &[(RelId, SequenceState)]) -> Result<CommitSeq> {
+/// Durably write the given sequence states in one storage commit onto the head of `branch`,
+/// provided it was not reset since the transaction began (`generation`). Caller holds the
+/// `entries` lock.
+fn mini_commit(
+    engine: &Engine,
+    branch: &BranchId,
+    generation: u64,
+    db: Oid,
+    writes: &[(RelId, SequenceState)],
+) -> Result<CommitSeq> {
     let mut w = engine.container().begin_write()?;
     let dir = w.directory_root();
     let rec = directory::load_record(&w.tree(dir), branch)?.ok_or_else(|| branch_error::branch_id_not_found(branch))?;
     if rec.state != BranchState::Active {
         return Err(branch_error::branch_deleted(&rec.name, &rec.id));
+    }
+    if rec.generation != generation {
+        return Err(core_error::branch_changed_under_transaction(&rec.name));
     }
     let root = rec.database_root(db).ok_or_else(|| core_error::database_not_in_branch(db, &rec.name))?;
     let mut batch = WriteBatch::new();
@@ -223,9 +233,9 @@ fn mini_commit(engine: &Engine, branch: &BranchId, db: Oid, writes: &[(RelId, Se
 }
 
 /// Write the visible state of every cached entry of `rec.id` into the database trees inside `w`.
-/// Returns the new root per database that changed, and the number of states written. Entries
-/// whose key no longer exists (dropped sequence) or whose stored bytes already match are skipped.
-fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -> Result<(Vec<(Oid, PageId)>, usize)> {
+/// Returns the new root per database that changed. Entries whose key no longer exists (dropped
+/// sequence) or whose stored bytes already match are skipped.
+fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -> Result<Vec<(Oid, PageId)>> {
     let mut by_db: BTreeMap<Oid, Vec<(RelId, SequenceState)>> = BTreeMap::new();
     for (k, e) in entries.iter() {
         if k.branch == rec.id {
@@ -233,7 +243,6 @@ fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -
         }
     }
     let mut roots = Vec::new();
-    let mut written = 0usize;
     for (db, items) in by_db {
         let root = match rec.database_root(db) {
             Some(r) => r,
@@ -249,14 +258,13 @@ fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -
                 Some(_) => {}
             }
             batch.put(&key, &encoded);
-            written += 1;
         }
         if batch.is_empty() {
             continue;
         }
         roots.push((db, w.apply(root, &batch)?));
     }
-    Ok((roots, written))
+    Ok(roots)
 }
 
 /// Record the result of a nextval in the session memory (currval / lastval / CACHE range).
@@ -307,7 +315,7 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
         let adv = state::advance(&cur, params, force_log)?;
         if let Some(p) = adv.persist {
             // Durable before the value is handed out; on failure nothing changes in memory.
-            mini_commit(&engine, &ckey.branch, ckey.database, &[(relid, p)])?;
+            mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, p)])?;
         }
         entries.insert(ckey, SeqEntry { state: adv.state });
         adv
@@ -333,7 +341,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         if !entries.contains_key(&ckey) {
             load_from_head(&engine, &ckey.branch, ckey.database, relid)?;
         }
-        mini_commit(&engine, &ckey.branch, ckey.database, &[(relid, new_state)])?;
+        mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, new_state)])?;
         entries.insert(ckey, SeqEntry { state: new_state });
     }
 

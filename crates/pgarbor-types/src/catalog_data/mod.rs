@@ -15,12 +15,14 @@ use pgarbor_common::Oid;
 pub mod aggregates;
 pub mod casts;
 pub mod operators;
+mod pgarbor_procs;
 pub mod procs;
 pub mod types;
 
 pub use aggregates::AGGREGATES;
 pub use casts::CASTS;
 pub use operators::OPERATORS;
+pub use pgarbor_procs::PGARBOR_PROCS;
 pub use procs::PROCS;
 pub use types::TYPES;
 
@@ -346,9 +348,12 @@ pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {
     TYPES.binary_search_by_key(&oid, |t| t.oid).ok().map(|i| &TYPES[i])
 }
 
-/// Binary search a builtin proc row by OID.
+/// A builtin proc row by OID: PostgreSQL's, or one of PGArbor's own.
 pub fn builtin_proc(oid: Oid) -> Option<&'static BuiltinProc> {
-    PROCS.binary_search_by_key(&oid, |p| p.oid).ok().map(|i| &PROCS[i])
+    match PROCS.binary_search_by_key(&oid, |p| p.oid) {
+        Ok(i) => Some(&PROCS[i]),
+        Err(_) => PGARBOR_PROCS.iter().find(|p| p.oid == oid),
+    }
 }
 
 /// Binary search a builtin operator row by OID.
@@ -366,9 +371,9 @@ pub fn builtin_cast(source: Oid, target: Oid) -> Option<&'static BuiltinCast> {
     CASTS.iter().find(|c| c.source == source && c.target == target)
 }
 
-/// All builtin procs with the given name (any namespace), in OID order.
+/// All builtin procs with the given name (any namespace), PostgreSQL's (in OID order) then PGArbor's.
 pub fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
-    PROCS.iter().filter(move |p| p.name == name)
+    PROCS.iter().chain(PGARBOR_PROCS).filter(move |p| p.name == name)
 }
 
 /// All builtin operators with the given name, in OID order.

@@ -29,7 +29,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY")) {
         return true;
     }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
@@ -37,6 +37,25 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return true;
     }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
+        return true;
+    }
+    // CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE; ALTER|DROP [PROCEDURAL] LANGUAGE.
+    if at(0, "CREATE") {
+        let mut i = 1;
+        if at(i, "OR") && at(i + 1, "REPLACE") {
+            i += 2;
+        }
+        if at(i, "TRUSTED") {
+            i += 1;
+        }
+        if at(i, "PROCEDURAL") {
+            i += 1;
+        }
+        if at(i, "LANGUAGE") {
+            return true;
+        }
+    }
+    if (at(0, "ALTER") || at(0, "DROP")) && (at(1, "LANGUAGE") || (at(1, "PROCEDURAL") && at(2, "LANGUAGE"))) {
         return true;
     }
     if at(0, "CREATE") && at(1, "DEFAULT") && at(2, "CONVERSION") {
@@ -66,6 +85,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.finish()?;
         return Ok(stmt);
     }
+    if at(1, "TEXT") && at(2, "SEARCH") && at(3, "DICTIONARY") {
+        let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
+    }
     let stmt = if at(0, "CREATE") {
         cx.expect_word("CREATE")?;
         let or_replace = if cx.word("OR") {
@@ -74,7 +98,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         } else {
             false
         };
-        if cx.word("OPERATOR") {
+        let trusted = cx.word("TRUSTED");
+        if trusted || at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.word("PROCEDURAL");
+            parse_create_language(cx, or_replace, trusted)?
+        } else if cx.word("OPERATOR") {
             if cx.word("FAMILY") {
                 let name = cx.object_name()?;
                 cx.expect_word("USING")?;
@@ -146,6 +174,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
                 let action = alter_act(cx, true, true, true)?;
                 ExtStmt::AlterCollation { name, action: Some(action) }
             }
+        } else if cx.word("PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.expect_word("LANGUAGE")?;
+            let name = cx.ident()?;
+            let action = alter_act(cx, true, true, false)?;
+            ExtStmt::AlterLanguage { name, action }
         } else if cx.word("CONVERSION") {
             let name = cx.object_name()?;
             let action = alter_act(cx, true, true, true)?;
@@ -193,6 +226,12 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             cx.expect_token(&Token::RParen)?;
             let cascade = parse_drop_behavior(cx);
             ExtStmt::DropCast { if_exists, source, target, cascade }
+        } else if cx.word("PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.expect_word("LANGUAGE")?;
+            let if_exists = parse_if_exists(cx)?;
+            let names = cx.comma_list(|c| c.ident())?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropLanguages { if_exists, names, cascade }
         } else if cx.word("CONVERSION") {
             let if_exists = parse_if_exists(cx)?;
             let names = cx.comma_list(|c| c.object_name())?;
@@ -600,6 +639,29 @@ fn agg_sig(cx: &mut Cx<'_>) -> Result<AggSig> {
 }
 
 /// RENAME TO / OWNER TO / SET SCHEMA.
+/// `LANGUAGE name [HANDLER h [INLINE i] [VALIDATOR v | NO VALIDATOR]]` after the `CREATE` prefix.
+/// The clauses come in this fixed order (gram.y `opt_inline_handler`, `opt_validator`).
+fn parse_create_language(cx: &mut Cx<'_>, or_replace: bool, trusted: bool) -> Result<ExtStmt> {
+    cx.expect_word("LANGUAGE")?;
+    let name = match cx.string_const() {
+        Some(s) => Ident::with_quote('"', s),
+        None => cx.ident()?,
+    };
+    let handler = if cx.word("HANDLER") { Some(cx.object_name()?) } else { None };
+    let inline = if handler.is_some() && cx.word("INLINE") { Some(cx.object_name()?) } else { None };
+    let validator = if handler.is_none() {
+        None
+    } else if cx.word("VALIDATOR") {
+        Some(cx.object_name()?)
+    } else if cx.word("NO") {
+        cx.expect_word("VALIDATOR")?;
+        None
+    } else {
+        None
+    };
+    Ok(ExtStmt::CreateLanguage { or_replace, trusted, name, handler, inline, validator })
+}
+
 fn alter_act(cx: &mut Cx<'_>, rename: bool, owner: bool, schema: bool) -> Result<AlterAct> {
     if rename && cx.word("RENAME") {
         cx.expect_word("TO")?;
@@ -1069,6 +1131,26 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("TEXT")?;
+    cx.expect_word("SEARCH")?;
+    cx.expect_word("DICTIONARY")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropTsDictionaries { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    let name = cx.object_name()?;
+    if create {
+        return Ok(ExtStmt::CreateTsDictionary { name, defs: definition(cx)? });
+    }
+    if matches!(cx.peek().token, Token::LParen) {
+        return Ok(ExtStmt::AlterTsDictionaryOptions { name, defs: definition(cx)? });
+    }
+    Ok(ExtStmt::AlterTsDictionary { name, action: alter_act(cx, true, true, true)? })
 }
 
 fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {

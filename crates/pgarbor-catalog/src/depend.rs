@@ -230,6 +230,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Collation(c) => (ObjClass::Collation, c.oid, c.owner, None),
             ExtObject::Extension(e) => (ObjClass::Extension, e.oid, e.owner, None),
             ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
+            ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) => continue,
@@ -592,6 +593,14 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsConfig(c) => {
             let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+            let dictionaries: std::collections::BTreeSet<_> = c.mappings.values().flatten().copied().collect();
+            for dictionary in dictionaries {
+                push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
+            }
+        }
+        ExtObject::TsDict(d) => {
+            let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
+            push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
         }
         // `derive_language` covers the builtin languages too.
         ExtObject::Language(_) => {}

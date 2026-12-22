@@ -138,6 +138,10 @@ pub enum ExtStmt {
     AlterTsConfig { name: ObjectName, action: AlterAct },
     MapTsConfig { name: ObjectName, tokens: Vec<Ident>, action: TsMappingAst },
     DropTsConfig { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    CreateTsDictionary { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionaryOptions { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionary { name: ObjectName, action: AlterAct },
+    DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -165,6 +169,17 @@ pub enum ExtStmt {
     CreateCast { source: DataType, target: DataType, method: CastMethodAst, context: u8 },
     DropCast { if_exists: bool, source: DataType, target: DataType, cascade: bool },
 
+    /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
+    CreateLanguage {
+        or_replace: bool,
+        trusted: bool,
+        name: Ident,
+        handler: Option<ObjectName>,
+        inline: Option<ObjectName>,
+        validator: Option<ObjectName>,
+    },
+    AlterLanguage { name: Ident, action: AlterAct },
+    DropLanguages { if_exists: bool, names: Vec<Ident>, cascade: bool },
     CreateConversion { is_default: bool, name: ObjectName, for_encoding: String, to_encoding: String, func: ObjectName },
     AlterConversion { name: ObjectName, action: AlterAct },
     DropConversion { if_exists: bool, names: Vec<ObjectName>, cascade: bool },

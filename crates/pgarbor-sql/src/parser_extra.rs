@@ -59,7 +59,6 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
         || maintenance_kind(tokens).is_some()
-        || merge_returning_with(tokens)
         || ctas_execute(tokens))
 }
 
@@ -84,9 +83,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             src,
         };
         return ext::parse(&mut cx).map(ExtraStatement::Ext);
-    }
-    if merge_returning_with(&tokens) {
-        return Ok(unsupported("MERGE ... RETURNING WITH (OLD/NEW aliases)"));
     }
     if ctas_execute(&tokens) {
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
@@ -265,7 +261,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
-    (&["CREATE", "LANGUAGE"], "CREATE LANGUAGE"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "TRANSFORM"], "CREATE TRANSFORM"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -284,7 +279,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "STATISTICS"], "ALTER STATISTICS"),
-    (&["ALTER", "LANGUAGE"], "ALTER LANGUAGE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
@@ -297,7 +291,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "STATISTICS"], "DROP STATISTICS"),
-    (&["DROP", "LANGUAGE"], "DROP LANGUAGE"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "TRANSFORM"], "DROP TRANSFORM"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
@@ -1047,17 +1040,6 @@ fn comment_routine_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
         (Some(id), cx.data_type()?)
     };
     Ok(OperateFunctionArg { mode, name, data_type, default_expr: None })
-}
-
-/// `MERGE ... RETURNING WITH (OLD AS o, NEW AS n)` (PG 18 old and new row images). sqlparser's RETURNING
-/// has no alias list and PGArbor does not execute MERGE, so such a chunk is reported as unsupported rather
-/// than as a syntax error at the `(`.
-fn merge_returning_with(tokens: &[TokenWithSpan]) -> bool {
-    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    if !sig.first().is_some_and(|t| is_word(t, "MERGE")) {
-        return false;
-    }
-    sig.windows(3).any(|w| is_word(w[0], "RETURNING") && is_word(w[1], "WITH") && matches!(w[2].token, Token::LParen))
 }
 
 /// PG `CheckPointStmt`: `CHECKPOINT` with no arguments.
@@ -2487,6 +2469,24 @@ mod tests {
     }
 
     #[test]
+    fn create_language_clauses_follow_gram_order() {
+        let stmt = ok("CREATE OR REPLACE TRUSTED PROCEDURAL LANGUAGE 'mylang' HANDLER h.f INLINE i NO VALIDATOR");
+        assert!(matches!(
+            stmt,
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::CreateLanguage {
+                or_replace: true,
+                trusted: true,
+                handler: Some(_),
+                inline: Some(_),
+                validator: None,
+                ..
+            })
+        ));
+        let e = err("CREATE LANGUAGE x HANDLER h VALIDATOR v INLINE i");
+        assert_eq!(e.sqlstate.code(), "42601");
+    }
+
+    #[test]
     fn drop_aggregate_parses() {
         assert!(matches!(
             ok("DROP AGGREGATE IF EXISTS nosuch(integer)"),
@@ -2705,10 +2705,13 @@ mod tests {
             })
         );
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword").sqlstate, SqlState::SYNTAX_ERROR);
-        assert_eq!(
-            ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH".into() }
-        );
+        let parsed = ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)");
+        let ExtraStatement::Ext(ExtStmt::AlterTsDictionaryOptions { name: n, defs }) = parsed else {
+            return assert!(false, "expected AlterTsDictionaryOptions");
+        };
+        assert_eq!(n, name(&["d"]));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "stopwords");
     }
 
     #[test]
@@ -2885,10 +2888,6 @@ mod tests {
         assert!(matches!(
             ok("COMMENT ON FUNCTION f() IS 'x'"),
             ExtraStatement::CommentRoutine { args: Some(ref a), .. } if a.is_empty()
-        ));
-        assert!(matches!(
-            ok("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING WITH (OLD AS o, NEW AS n) o.id"),
-            ExtraStatement::Unsupported { .. }
         ));
     }
 

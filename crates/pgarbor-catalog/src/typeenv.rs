@@ -69,51 +69,6 @@ use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-// Configuration and dictionary identities from the pinned PG 18.6 UTF-8 oracle.
-// The language-specific objects are installed by initdb's Snowball script.
-const TEXT_SEARCH_BUILTINS: &[(&str, Oid, &str, Oid)] = &[
-    ("simple", 3748, "simple", 3765),
-    ("arabic", 13236, "arabic_stem", 13235),
-    ("armenian", 13238, "armenian_stem", 13237),
-    ("basque", 13240, "basque_stem", 13239),
-    ("catalan", 13242, "catalan_stem", 13241),
-    ("danish", 13244, "danish_stem", 13243),
-    ("dutch", 13246, "dutch_stem", 13245),
-    ("english", 13248, "english_stem", 13247),
-    ("estonian", 13250, "estonian_stem", 13249),
-    ("finnish", 13252, "finnish_stem", 13251),
-    ("french", 13254, "french_stem", 13253),
-    ("german", 13256, "german_stem", 13255),
-    ("greek", 13258, "greek_stem", 13257),
-    ("hindi", 13260, "hindi_stem", 13259),
-    ("hungarian", 13262, "hungarian_stem", 13261),
-    ("indonesian", 13264, "indonesian_stem", 13263),
-    ("irish", 13266, "irish_stem", 13265),
-    ("italian", 13268, "italian_stem", 13267),
-    ("lithuanian", 13270, "lithuanian_stem", 13269),
-    ("nepali", 13272, "nepali_stem", 13271),
-    ("norwegian", 13274, "norwegian_stem", 13273),
-    ("portuguese", 13276, "portuguese_stem", 13275),
-    ("romanian", 13278, "romanian_stem", 13277),
-    ("russian", 13280, "russian_stem", 13279),
-    ("serbian", 13282, "serbian_stem", 13281),
-    ("spanish", 13284, "spanish_stem", 13283),
-    ("swedish", 13286, "swedish_stem", 13285),
-    ("tamil", 13288, "tamil_stem", 13287),
-    ("turkish", 13290, "turkish_stem", 13289),
-    ("yiddish", 13292, "yiddish_stem", 13291),
-];
-
-fn text_search_objects(kind: RegKind) -> impl Iterator<Item = (&'static str, Oid)> {
-    TEXT_SEARCH_BUILTINS.iter().map(move |&(config, config_oid, dictionary, dictionary_oid)| {
-        if matches!(kind, RegKind::Config) {
-            (config, config_oid)
-        } else {
-            (dictionary, dictionary_oid)
-        }
-    })
-}
-
 fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
 }
@@ -123,7 +78,7 @@ fn trim_end_space(s: &str) -> &str {
 }
 
 /// PG `SplitIdentifierString(s, '.')` + `stringToQualifiedNameList`: `None` = invalid syntax.
-fn split_qualified(s: &str) -> Option<Vec<String>> {
+pub(crate) fn split_qualified(s: &str) -> Option<Vec<String>> {
     let b = s.as_bytes();
     let n = b.len();
     let mut i = 0;
@@ -427,7 +382,7 @@ impl CatalogEnv {
         self.snapshot().function(oid).map(|f| (f.name.clone(), f.namespace, f.in_arg_types()))
     }
 
-    fn qualified_if_invisible(&self, namespace: Oid, name: &str, visible: bool) -> Result<String> {
+    pub(crate) fn qualified_if_invisible(&self, namespace: Oid, name: &str, visible: bool) -> Result<String> {
         let q = quote_identifier(name)?;
         if visible {
             return Ok(q);
@@ -634,15 +589,16 @@ impl CatalogEnv {
                     }
                     _ => schema_and_name(&names)?,
                 };
-                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
-                let in_catalog = match schema {
-                    Some(schema) => self.explicit_namespace(schema) == Some(catalog),
-                    None => self.search_path().contains(&catalog),
+                let name = crate::ddl::ext_spec::QName::new(schema.map(str::to_string), object.to_string());
+                let found = if matches!(kind, RegKind::Config) {
+                    self.lookup_ts_config(&name).map(|c| c.map(|c| c.oid))
+                } else {
+                    self.lookup_ts_dict(&name).map(|d| d.map(|d| d.oid))
                 };
-                if !in_catalog {
-                    return Ok(None);
+                match found {
+                    Err(e) if e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(None),
+                    other => other,
                 }
-                Ok(text_search_objects(kind).find(|&(name, _)| name == object).map(|(_, oid)| oid))
             }
         }
     }
@@ -717,13 +673,20 @@ impl CatalogEnv {
                 None => Ok(None),
             },
             RegKind::Collation => Ok(self.format_collation(oid)),
-            RegKind::Config | RegKind::Dictionary => {
-                let Some((name, _)) = text_search_objects(kind).find(|&(_, entry_oid)| entry_oid == oid) else {
-                    return Ok(None);
-                };
-                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
-                Ok(Some(self.qualified_if_invisible(catalog, name, self.search_path().contains(&catalog))?))
-            }
+            RegKind::Config => match self.ts_config_by_oid(oid) {
+                Some(c) => {
+                    let visible = self.ts_config_is_visible(oid)?;
+                    Ok(Some(self.qualified_if_invisible(c.namespace, &c.name, visible)?))
+                }
+                None => Ok(None),
+            },
+            RegKind::Dictionary => match self.ts_dict_by_oid(oid) {
+                Some(d) => {
+                    let visible = self.ts_dict_is_visible(oid)?;
+                    Ok(Some(self.qualified_if_invisible(d.namespace, &d.name, visible)?))
+                }
+                None => Ok(None),
+            },
         }
     }
 }

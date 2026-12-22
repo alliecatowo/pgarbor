@@ -23,7 +23,7 @@
 //! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
-use crate::session::{ActivityRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use crate::session::{ActivityRow, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Array, Datum};
@@ -65,6 +65,8 @@ pub const NAMES: &[&str] = &[
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
     "pg_get_wal_summarizer_state",
+    "pgarbor_current_branch",
+    "pgarbor_branches",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -90,12 +92,14 @@ pub const SET_NAMES: &[&str] = &[
     "pg_get_publication_tables",
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
+    "pgarbor_branches",
 ];
 
 /// Scalar dispatch on `proc.name`.
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match proc.name {
+        "pgarbor_current_branch" => Ok(ctx.session.current_branch()?.map_or(Datum::Null, Datum::text)),
         "current_user" | "getpgusername" => role_name(ctx, ctx.env.current_user()),
         "session_user" => role_name(ctx, ctx.env.session_user()),
         // No authentication-method name is tracked (PG prints `scram-sha-256:alice`): NULL in v1.
@@ -131,6 +135,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_stat_get_activity" => activity_records(ctx, proc, arg_int4(args, 0)?),
         "pg_lock_status" => Ok(ctx.session.locks()?.iter().map(lock_record).collect()),
         "pg_cursor" => Ok(ctx.session.cursors()?.into_iter().map(cursor_record).collect()),
+        "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
         "pg_available_extensions" => extension_records(ctx, false),
         "pg_available_extension_versions" => extension_records(ctx, true),
@@ -259,6 +264,18 @@ fn lock_record(l: &LockRow) -> Datum {
         Datum::Bool(l.granted),
         Datum::Bool(l.fastpath),
         opt_ts(l.waitstart),
+    ])
+}
+
+/// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
+fn branch_record(b: BranchRow) -> Datum {
+    Datum::Record(vec![
+        Datum::text(b.name),
+        b.parent.map_or(Datum::Null, Datum::text),
+        Datum::TimestampTz(b.created),
+        b.fork_point.map_or(Datum::Null, Datum::Int8),
+        Datum::Int8(b.size_bytes),
+        Datum::Bool(b.is_default),
     ])
 }
 
