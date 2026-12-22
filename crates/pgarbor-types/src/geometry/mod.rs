@@ -129,9 +129,11 @@ impl Geo {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn distance_is_the_correctly_rounded_hypotenuse() {
+    fn distance_rounds_as_the_reference_does() {
         // PostgreSQL 18.6: '(1,2)'::point <-> '(-1.5,3)'::point = 2.692582403567252
         assert_eq!(super::math::hypot(2.5, -1.0).unwrap(), 2.692582403567252);
+        // '(5.1,34.5)'::point <-> '(-3,4)'::point
+        assert_eq!(super::math::hypot(8.1, 30.5).unwrap(), 31.55724956329369);
     }
 
     use super::*;
