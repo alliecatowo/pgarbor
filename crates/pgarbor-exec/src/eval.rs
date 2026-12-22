@@ -110,6 +110,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::SqlJson(j) => crate::eval_json::eval_sql_json(ex, j, e.ty, row),
         ExprKind::IsJson(j) => crate::eval_json::eval_is_json(ex, j, row),
         ExprKind::JsonCtor(j) => crate::eval_json::eval_json_ctor(ex, j, e.ty, row),
+        ExprKind::Xml(x) => crate::eval_xml::eval_xml(ex, x, e.ty, row),
         ExprKind::JsonTable(_) => Err(PgError::internal("JSON_TABLE outside a FROM item")),
     }
 }
