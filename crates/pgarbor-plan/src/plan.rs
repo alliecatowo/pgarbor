@@ -832,6 +832,10 @@ pub struct FrameSpec {
     pub start: pgarbor_sql::ir::FrameBound,
     pub end: pgarbor_sql::ir::FrameBound,
     pub exclusion: pgarbor_sql::ir::FrameExclusion,
+    /// No frame was written, so EXPLAIN shows none.
+    pub is_default: bool,
+    /// EXPLAIN shows both bounds (`BETWEEN .. AND ..`).
+    pub between: bool,
 }
 
 /// Window aggregation for ONE window definition. The input is sorted by `partition_by` then

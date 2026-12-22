@@ -1261,6 +1261,8 @@ mod tests {
                     start: FrameBound::UnboundedPreceding,
                     end: FrameBound::CurrentRow,
                     exclusion: FrameExclusion::NoOthers,
+                    is_default: false,
+                    between: false,
                 },
                 window_name: "w".to_string(),
                 funcs: vec![WindowCall {

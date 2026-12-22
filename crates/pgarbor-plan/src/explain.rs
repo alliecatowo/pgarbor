@@ -448,8 +448,7 @@ fn frame_bound_text(st: &PlannerState<'_>, b: &FrameBound, sc: Scope<'_>) -> Res
     })
 }
 
-/// Non-default frame clause (PG `get_window_frame_options`). The short form is used when the end is
-/// CURRENT ROW; FrameSpec does not record an explicit BETWEEN, so `BETWEEN` is printed otherwise.
+/// Frame clause as it was written (PG `get_window_frame_options`).
 fn frame_text(st: &PlannerState<'_>, f: &FrameSpec, sc: Scope<'_>) -> Result<String> {
     let units = match f.units {
         FrameUnits::Rows => "ROWS",
@@ -457,10 +456,10 @@ fn frame_text(st: &PlannerState<'_>, f: &FrameSpec, sc: Scope<'_>) -> Result<Str
         FrameUnits::Groups => "GROUPS",
     };
     let start = frame_bound_text(st, &f.start, sc)?;
-    let mut text = if matches!(f.end, FrameBound::CurrentRow) {
-        format!("{units} {start}")
-    } else {
+    let mut text = if f.between {
         format!("{units} BETWEEN {start} AND {}", frame_bound_text(st, &f.end, sc)?)
+    } else {
+        format!("{units} {start}")
     };
     match f.exclusion {
         FrameExclusion::NoOthers => {}
@@ -486,13 +485,8 @@ fn window_text(st: &PlannerState<'_>, w: &WindowAggNode, sc: Scope<'_>) -> Resul
         }
         parts.push(format!("ORDER BY {}", items.join(", ")));
     }
-    let f = &w.frame;
-    let default_frame = matches!(f.units, FrameUnits::Range)
-        && matches!(f.start, FrameBound::UnboundedPreceding)
-        && matches!(f.end, FrameBound::CurrentRow)
-        && matches!(f.exclusion, FrameExclusion::NoOthers);
-    if !default_frame {
-        parts.push(frame_text(st, f, sc)?);
+    if !w.frame.is_default {
+        parts.push(frame_text(st, &w.frame, sc)?);
     }
     Ok(format!("{} AS ({})", quote_identifier(&w.window_name)?, parts.join(" ")))
 }

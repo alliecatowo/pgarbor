@@ -79,6 +79,28 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.end == b.end
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
+        && a.between == b.between
+}
+
+/// `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist` and `ntile`: the frame makes no difference to
+/// them.
+fn ignores_frame(f: &BoundExpr) -> bool {
+    matches!(&f.kind, ExprKind::WindowFunc(w) if matches!(w.func, 3100..=3105))
+}
+
+/// The definition with the cheapest frame that gives `funcs` the same results (PG
+/// `optimize_window_clauses`), if it is another one.
+fn with_cheapest_frame(def: &WindowDef, funcs: &[BoundExpr]) -> Option<WindowDef> {
+    let cheapest = WindowDef {
+        units: FrameUnits::Rows,
+        start: FrameBound::UnboundedPreceding,
+        end: FrameBound::CurrentRow,
+        exclusion: FrameExclusion::NoOthers,
+        frame_is_default: false,
+        between: false,
+        ..def.clone()
+    };
+    (funcs.iter().all(ignores_frame) && cheapest != *def).then_some(cheapest)
 }
 
 /// Frame of a window definition. A frame that was not written gets the PG default explicitly:
@@ -137,8 +159,8 @@ fn collect_window_calls<'a>(e: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
 }
 
 /// A window clause that is referenced by at least one window function.
-struct Active<'a> {
-    def: &'a WindowDef,
+struct Active {
+    def: WindowDef,
     /// Explicit name (WINDOW clause name), if any.
     name: Option<String>,
     /// Distinct window function expressions using this clause.
@@ -177,7 +199,13 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
         if funcs.is_empty() {
             continue;
         }
-        let pos = active.iter().position(|a: &Active| same_window(a.def, def));
+        let cheaper = with_cheapest_frame(def, &funcs);
+        // Windows that only now have the same frame become one whatever their names are.
+        let pos = active.iter().position(|a: &Active| match &cheaper {
+            Some(d) => same_window(&a.def, &WindowDef { name: a.def.name.clone(), ..d.clone() }),
+            None => same_window(&a.def, def),
+        });
+        let def = cheaper.unwrap_or_else(|| def.clone());
         match pos {
             Some(i) => {
                 let a = &mut active[i];
@@ -191,8 +219,8 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
                 }
             }
             None => {
-                let req = required_keys(&def.partition_by, &order_keys(def));
-                active.push(Active { def, name: def.name.clone(), funcs, req });
+                let req = required_keys(&def.partition_by, &order_keys(&def));
+                active.push(Active { name: def.name.clone(), def, funcs, req });
             }
         }
     }
@@ -242,18 +270,20 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
             out.push(OutCol { name: wf.name.clone(), ty: f.ty });
             vars.push(f.clone());
         }
-        let (units, start, end, exclusion) = frame_of(a.def);
+        let (units, start, end, exclusion) = frame_of(&a.def);
         let rels = plan.rels.clone();
         let level = plan.level;
         let lw = LogicalWindow {
             input: plan,
             name,
             partition_by: a.def.partition_by.clone(),
-            order_by: order_keys(a.def),
+            order_by: order_keys(&a.def),
             units,
             start,
             end,
             exclusion,
+            frame_is_default: a.def.frame_is_default,
+            between: a.def.between,
             funcs: a.funcs,
         };
         plan = LogicalPlan { node: LogicalNode::Window(Box::new(lw)), vars, out, rels, level };
@@ -299,7 +329,14 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
         input,
         partition_by: w.partition_by.clone(),
         order_by: w.order_by.clone(),
-        frame: FrameSpec { units: w.units, start: w.start.clone(), end: w.end.clone(), exclusion: w.exclusion },
+        frame: FrameSpec {
+            units: w.units,
+            start: w.start.clone(),
+            end: w.end.clone(),
+            exclusion: w.exclusion,
+            is_default: w.frame_is_default,
+            between: w.between,
+        },
         window_name: w.name.clone(),
         funcs: calls,
     };
@@ -359,6 +396,7 @@ mod tests {
             end: FrameBound::CurrentRow,
             exclusion: FrameExclusion::NoOthers,
             frame_is_default: true,
+            between: false,
         }
     }
 
@@ -468,7 +506,8 @@ mod tests {
         assert_eq!(w.name, "w1");
         assert_eq!(w.partition_by, vec![col(2)]);
         assert_eq!(w.order_by.len(), 1);
-        assert_eq!(w.units, FrameUnits::Range);
+        // The frame makes no difference to row_number(), so it gets the cheapest one.
+        assert_eq!((w.units, w.frame_is_default, w.between), (FrameUnits::Rows, false, false));
         assert_eq!(lp.width(), 3);
         assert_eq!(lp.out[2].name, "row_number");
         assert_eq!(lp.vars[2], row_number(0));
