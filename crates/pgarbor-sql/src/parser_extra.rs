@@ -2802,6 +2802,11 @@ mod tests {
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
         assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        let e = err("CLUSTER (Bogus) t");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
+        assert_eq!(e.position, Some(10));
     }
 
     #[test]
