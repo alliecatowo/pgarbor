@@ -149,6 +149,9 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
         }
         "xmlelement" => {
             let count: usize = field(2)?.parse().map_err(|_| broken())?;
+            if count > args.len() || count > spec.len().saturating_sub(3) {
+                return Err(broken());
+            }
             let mut attributes: Vec<String> = Vec::with_capacity(count);
             for (i, a) in args.iter().enumerate() {
                 let (value, pos) = any(b, a, ec)?;
@@ -224,4 +227,30 @@ pub(super) fn bind_is_document(b: &mut Binder, left: &Expr, right: &Expr, ec: Ex
     let value = typed(b, left, oids::XML, "IS DOCUMENT", ec)?;
     let node = XmlExpr { op: XmlOp::IsDocument { negated }, args: vec![value] };
     Ok(Some(BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::BOOL)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binder::context::{BindContext, BindSession};
+    use crate::source::SourceMap;
+    use sqlparser::ast::{Ident, ObjectName};
+
+    #[test]
+    fn oversized_element_attribute_count_is_refused_before_allocation() -> Result<()> {
+        let (_, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env, session: BindSession { database: "postgres".into() }, io_config: Default::default(),
+            statement_timestamp: 0, declared_params: Vec::new(), transform_null_equals: false,
+        };
+        let source = SourceMap::new("");
+        let mut binder = Binder::new(&ctx, &source);
+        let spec = format!("xmlelement{SPEC_SEPARATOR}r{SPEC_SEPARATOR}{}", usize::MAX);
+        let expr = crate::parse_expr_text(&format!("marker('{spec}')"))?;
+        let Expr::Function(mut f) = expr else { panic!("function expression") };
+        f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', XML_MARKER))]);
+        let error = bind_call(&mut binder, &f, ExprCtx::check()).expect_err("oversized marker");
+        assert_eq!(error.message, "malformed XML construct");
+        Ok(())
+    }
 }

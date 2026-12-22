@@ -1,0 +1,95 @@
+use crate::support::{execute, rows, session};
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+
+fn setup() -> (Database, Session) {
+    let db=Database::in_memory().expect("database");
+    let s=session(&db,"main");
+    (db,s)
+}
+
+#[test]
+fn xmltable_null_document_precedes_all_path_and_namespace_evaluation() {
+    let (_db, mut s)=setup();
+    assert!(rows(&mut s,"SELECT * FROM XMLTABLE(XMLNAMESPACES(NULL AS x), '/r' PASSING (NULL::xml) COLUMNS n int)").is_empty());
+    assert!(rows(&mut s,"SELECT * FROM XMLTABLE(NULL PASSING (NULL::xml) COLUMNS n int PATH NULL)").is_empty());
+}
+
+#[test]
+fn exclusion_operator_resolves_in_the_named_schema_and_deparses_when_shadowed() {
+    let (_db, mut s)=setup();
+    assert_eq!(s.simple_query("CREATE TABLE t(id int, EXCLUDE USING btree (id WITH OPERATOR(no_such_schema.=)))").expect_err("missing schema").sqlstate.code(),"3F000");
+    execute(&mut s,"CREATE FUNCTION public.no_overlap(int4range,int4range) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS 'SELECT false'");
+    execute(&mut s,"CREATE OPERATOR public.&& (FUNCTION=no_overlap,LEFTARG=int4range,RIGHTARG=int4range)");
+    execute(&mut s,"SET search_path=public,pg_catalog");
+    execute(&mut s,"CREATE TABLE t(r int4range, CONSTRAINT x EXCLUDE USING gist (r WITH OPERATOR(pg_catalog.&&)))");
+    let definition=rows(&mut s,"SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='x'");
+    let Datum::Text(definition)=&definition[0][0] else { panic!("expected constraint text") };
+    assert!(definition.contains("OPERATOR(pg_catalog.&&)"),"{definition}");
+    execute(&mut s,&format!("CREATE TABLE restored(r int4range, {definition})"));
+}
+
+#[test]
+fn spi_transform_null_equals_preserves_comparison_grammar() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"SET transform_null_equals=on");
+    assert_eq!(s.simple_query("SELECT 1 < 2 = NULL").expect_err("comparison chain").sqlstate.code(),"42601");
+    execute(&mut s,"CREATE FUNCTION f(x int) RETURNS bool LANGUAGE plpgsql AS $$BEGIN IF x = NULL THEN RETURN true; END IF; RETURN false; END$$");
+    assert_eq!(rows(&mut s,"SELECT f(NULL), f(1)"),vec![vec![Datum::Bool(true),Datum::Bool(false)]]);
+    execute(&mut s,"SET transform_null_equals=off");
+    assert_eq!(rows(&mut s,"SELECT f(NULL)"),vec![vec![Datum::Bool(false)]]);
+}
+
+#[test]
+fn xmltable_defaults_parse_nullable_expressions_and_assignment_casts() {
+    let (_db,mut s)=setup();
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n integer PATH 'missing' DEFAULT 1.2)"),vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n int NULL DEFAULT 0)"),vec![vec![Datum::Int4(0)]]);
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n int DEFAULT 1 + NULL)"),vec![vec![Datum::Null]]);
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n int DEFAULT CASE WHEN true THEN 2 ELSE NULL END NOT NULL)"),vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn alter_policy_names_are_not_extension_clauses() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE extension(id int)");
+    execute(&mut s,"CREATE POLICY depends ON extension USING (true)");
+    execute(&mut s,"ALTER POLICY depends ON extension USING (true)");
+}
+
+#[test]
+fn xmlroot_keyword_clauses_reject_trailing_tokens() {
+    let (_db,mut s)=setup();
+    for sql in ["SELECT XMLROOT('<r/>'::xml, VERSION NO VALUE, STANDALONE YES + 1)", "SELECT XMLROOT('<r/>'::xml, VERSION NO VALUE + 1)"] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601");
+    }
+}
+
+#[test]
+fn xmlexists_syntax_is_not_shadowed_by_user_function() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE FUNCTION public.xmlexists(text,xml) RETURNS bool LANGUAGE SQL AS 'SELECT false'");
+    execute(&mut s,"SET search_path=public,pg_catalog");
+    assert_eq!(rows(&mut s,"SELECT XMLEXISTS('/r' PASSING ('<r/>'::xml))"),vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn xmltable_name_is_an_ordinary_ddl_identifier() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE xmltable(id integer)");
+    execute(&mut s,"INSERT INTO xmltable(id) VALUES(1)");
+    assert_eq!(rows(&mut s,"SELECT id FROM xmltable"),vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s,"SELECT n FROM xmltable AS base, XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n int DEFAULT 5)"),vec![vec![Datum::Int4(5)]]);
+}
+
+#[test]
+fn xpath_boolean_results_are_numeric_only_for_numeric_destinations() {
+    let (_db,mut s)=setup();
+    assert_eq!(rows(&mut s,"SELECT n,m,t,x::text FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS n int PATH 'true()', m int PATH 'false()', t text PATH 'true()', x xml PATH 'true()')"),vec![vec![Datum::Int4(1),Datum::Int4(0),Datum::Text("true".into()),Datum::Text("true".into())]]);
+}
+
+#[test]
+fn xml_timestamp_separator_follows_five_digit_year() {
+    let (_db,mut s)=setup();
+    assert_eq!(rows(&mut s,"SELECT XMLELEMENT(NAME r, timestamp '10000-01-01 12:00:00')::text"),vec![vec![Datum::Text("<r>10000-01-01T12:00:00</r>".into())]]);
+}

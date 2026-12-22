@@ -49,7 +49,7 @@ pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Opt
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
-        transform_null_equals: false,
+        transform_null_equals: cx.se.guc.get("transform_null_equals").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")),
     };
     match hook {
         Some(h) => bind_with_hook(raw, &ctx, h),

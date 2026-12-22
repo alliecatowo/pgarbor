@@ -6,7 +6,7 @@ pub(crate) mod funcs;
 pub mod parser;
 pub mod serialize;
 pub mod xpath;
-pub use funcs::table;
+pub use funcs::{table, TableValue};
 
 use crate::context::{DateStyle, IoConfig, IoCtx};
 use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
@@ -383,8 +383,10 @@ fn infinite(what: &str) -> PgError {
 /// ISO output in XML Schema form: `T` between date and time, a two-part zone offset.
 fn xsd_datetime(iso: &str, zoned: bool) -> String {
     let mut out = iso.to_string();
-    if out.as_bytes().get(10..12).is_some_and(|b| b[0] == b' ' && b[1].is_ascii_digit()) {
-        out.replace_range(10..11, "T");
+    if let Some(at) = out.find(' ') {
+        if out.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit) {
+            out.replace_range(at..at + 1, "T");
+        }
     }
     if zoned {
         let era = if out.ends_with(" BC") { out.split_off(out.len() - 3) } else { String::new() };

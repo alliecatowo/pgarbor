@@ -93,6 +93,34 @@ fn top_level(toks: &[TokenWithSpan], pred: impl Fn(&TokenWithSpan) -> bool) -> V
     found
 }
 
+/// XMLTABLE is a table-function grammar construct only in a FROM item; a table name in DDL
+/// may use the same spelling. For comma-separated items, find the preceding FROM at this level.
+fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
+    while index > 0 && toks[index - 1].token == Token::LParen {
+        index -= 1;
+    }
+    let Some(prev) = index.checked_sub(1).and_then(|i| toks.get(i)) else { return false };
+    if matches!(word(prev).as_deref(), Some("FROM" | "JOIN" | "LATERAL")) {
+        return true;
+    }
+    if prev.token != Token::Comma { return false; }
+    let mut depth = 0usize;
+    for t in toks[..index - 1].iter().rev() {
+        match t.token {
+            Token::RParen | Token::RBracket => depth += 1,
+            Token::LParen | Token::LBracket if depth == 0 => return false,
+            Token::LParen | Token::LBracket => depth -= 1,
+            _ if depth == 0 => match word(t).as_deref() {
+                Some("FROM" | "JOIN") => return true,
+                Some("SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "RETURNING" | "VALUES") => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -144,7 +172,7 @@ impl Rewriter<'_> {
                     continue;
                 }
             }
-            let name = w.filter(|w| NAMES.contains(&w.as_str()));
+            let name = w.filter(|w| NAMES.contains(&w.as_str()) && (w != "XMLTABLE" || xmltable_from_position(toks, i)));
             let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
             if let (Some(name), false, true) = (name, after_dot, open) {
@@ -277,6 +305,15 @@ impl Rewriter<'_> {
         self.expand(toks, depth + 1)
     }
 
+    /// Does this prefix form one complete expression, ending before the next XMLTABLE option?
+    fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> bool {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let Ok(mut expanded) = self.expr(toks, close, depth) else { return false };
+        expanded.push(synth(Token::EOF, close));
+        let mut parser = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(expanded);
+        parser.parse_expr().is_ok() && parser.peek_token().token == Token::EOF
+    }
+
     /// `a_expr [AS ColLabel]`; an absent label is recorded as empty.
     fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
         let mut expr = part;
@@ -351,16 +388,21 @@ impl Rewriter<'_> {
         if word(kw).as_deref() != Some("VERSION") {
             return Err(self.syntax(kw));
         }
-        let words = |toks: &[TokenWithSpan]| toks.iter().filter_map(word).collect::<Vec<_>>().join(" ");
-        if words(version) != "NO VALUE" {
+        let words = |toks: &[TokenWithSpan]| toks.iter().map(word).collect::<Option<Vec<_>>>().map(|w| w.join(" "));
+        if let [no, value, extra, ..] = version {
+            if word(no).as_deref() == Some("NO") && word(value).as_deref() == Some("VALUE") {
+                return Err(self.syntax(extra));
+            }
+        }
+        if words(version).as_deref() != Some("NO VALUE") {
             call.args.push(self.expr(version, close, depth)?);
         }
         let mode = match standalone {
             None => "omitted",
-            Some(s) => match words(s).as_str() {
-                "STANDALONE YES" => "yes",
-                "STANDALONE NO" => "no",
-                "STANDALONE NO VALUE" => "novalue",
+            Some(s) => match words(s).as_deref() {
+                Some("STANDALONE YES") => "yes",
+                Some("STANDALONE NO") => "no",
+                Some("STANDALONE NO VALUE") => "novalue",
                 _ => return Err(self.syntax(s.first().unwrap_or(close))),
             },
         };
@@ -438,12 +480,25 @@ impl Rewriter<'_> {
             return Ok(());
         }
         let is_option = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("PATH" | "DEFAULT" | "NOT" | "NULL"));
-        // `DEFAULT NULL` and `NOT NULL`: the word after an option keyword is its operand.
-        let mut starts: Vec<usize> = Vec::new();
-        for k in top_level(rest, is_option) {
-            let operand = starts.last().is_some_and(|&s| s + 1 == k);
-            if !operand {
-                starts.push(k);
+        let candidates = top_level(rest, is_option);
+        // The type ends at the first option. Each expression option consumes a complete expression,
+        // including a NULL literal or a CASE expression, before the next option starts.
+        let mut starts = Vec::new();
+        let mut at = candidates.first().copied();
+        while let Some(start) = at {
+            starts.push(start);
+            let option = word(&rest[start]);
+            if matches!(option.as_deref(), Some("PATH" | "DEFAULT")) {
+                at = None;
+                for next in candidates.iter().copied().filter(|&n| n > start + 1) {
+                    if self.complete_expr(&rest[start + 1..next], close, depth) {
+                        at = Some(next);
+                        break;
+                    }
+                }
+            } else {
+                let after = if option.as_deref() == Some("NOT") { start + 2 } else { start + 1 };
+                at = candidates.iter().copied().find(|&n| n >= after);
             }
         }
         let type_end = starts.first().copied().unwrap_or(rest.len());
@@ -512,6 +567,8 @@ impl Rewriter<'_> {
         if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
             document = &document[..document.len() - 2];
         }
+        out.push(quoted("pg_catalog", head));
+        out.push(synth(Token::Period, head));
         out.push(quoted("xmlexists", head));
         out.push(synth(Token::LParen, head));
         out.extend(self.expr(&body[..passing], close, depth)?);

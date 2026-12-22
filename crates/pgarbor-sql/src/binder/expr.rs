@@ -168,6 +168,8 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
+            let op_pos = binary_op_pos(b.src, left);
+            check_nonassoc_comparison(b, left, op, op_pos)?;
             if b.ctx.transform_null_equals && matches!(op, BinaryOperator::Eq) {
                 // Parentheses are transparent to the grammar, so `(NULL)` counts as a literal too.
                 if is_null_literal(left) {
@@ -177,8 +179,6 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                     return expr_ops::bind_is_test(b, left, "null", false, ec);
                 }
             }
-            let op_pos = binary_op_pos(b.src, left);
-            check_nonassoc_comparison(b, left, op, op_pos)?;
             expr_ops::bind_binary_op(b, left, op, right, op_pos, ec)
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {

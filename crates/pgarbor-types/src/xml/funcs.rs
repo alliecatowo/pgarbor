@@ -123,6 +123,13 @@ fn evaluate(
     finish(&doc, value)
 }
 
+/// An XMLTABLE XPath result, retaining booleans until the SQL destination type is known.
+#[derive(Debug, PartialEq)]
+pub enum TableValue {
+    Text(String),
+    Boolean(bool),
+}
+
 /// The values `XMLTABLE` takes from `document`: one row per node `row_path` selects, one value per
 /// column. A column is `(path, is_xml)`; `None` (the ordinality column) yields no value.
 pub fn table(
@@ -130,7 +137,7 @@ pub fn table(
     namespaces: &[(String, String)],
     row_path: &str,
     columns: &[Option<(String, bool)>],
-) -> Result<Vec<Vec<Option<String>>>> {
+) -> Result<Vec<Vec<Option<TableValue>>>> {
     let doc = parse_value(document, true, false)?.doc;
     let compile = |path: &str| xpath::compile(path).map_err(xpath_error);
     let row_path = compile(row_path)?;
@@ -153,13 +160,14 @@ pub fn table(
             let value = evaluator.evaluate(path, node).map_err(xpath_error)?;
             values.push(match value {
                 Value::Nodes(nodes) if nodes.is_empty() => None,
-                Value::Nodes(nodes) if *is_xml => Some(nodes.into_iter().map(|n| node_value(&doc, n)).collect()),
+                Value::Nodes(nodes) if *is_xml => Some(TableValue::Text(nodes.into_iter().map(|n| node_value(&doc, n)).collect())),
                 Value::Nodes(nodes) if nodes.len() > 1 => {
                     let message = "more than one value returned by column XPath expression";
                     return Err(PgError::new(SqlState(*b"21000"), message));
                 }
-                Value::Str(s) if *is_xml => Some(escape_text(&s)),
-                value => Some(evaluator.to_string(&value)),
+                Value::Str(s) if *is_xml => Some(TableValue::Text(escape_text(&s))),
+                Value::Bool(value) => Some(TableValue::Boolean(value)),
+                value => Some(TableValue::Text(evaluator.to_string(&value))),
             });
         }
         out.push(values);
