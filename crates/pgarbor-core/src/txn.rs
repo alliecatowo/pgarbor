@@ -373,6 +373,11 @@ impl Txn {
         }
     }
 
+    /// Whether this transaction holds exactly `mode` on the data-tree `key`.
+    pub(crate) fn holds_key(&self, key: &[u8], mode: LockMode) -> bool {
+        self.held_keys.get(key).is_some_and(|h| h.mode == mode)
+    }
+
     /// Lock for UPDATE/DELETE with isolation-dependent conflict handling (module docs).
     pub fn lock_key_for_write(&mut self, key: &[u8]) -> Result<LockOutcome> {
         let outcome = self.lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)?;

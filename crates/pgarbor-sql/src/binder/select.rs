@@ -708,13 +708,21 @@ enum LockSite<'a> {
 fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Result<Vec<LockingClause>> {
     let mut out: Vec<LockingClause> = Vec::with_capacity(locks.len());
     for lock in locks {
-        let clause = match lock.lock_type {
-            LockType::Update => "FOR UPDATE",
-            LockType::Share => "FOR SHARE",
-        };
-        let strength = match lock.lock_type {
-            LockType::Update => LockStrength::Update,
-            LockType::Share => LockStrength::Share,
+        // `parser::key_locking_strengths` marks FOR NO KEY UPDATE / FOR KEY SHARE on the OF name.
+        let mut name_parts = lock.of.as_ref().map_or_else(Vec::new, |name| name.0.clone());
+        let keyed = matches!(
+            name_parts.first(),
+            Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::KEY_LOCK_MARK
+        );
+        if keyed {
+            name_parts.remove(0);
+        }
+        let of_name = (!name_parts.is_empty()).then_some(ObjectName(name_parts));
+        let (strength, clause) = match (&lock.lock_type, keyed) {
+            (LockType::Update, false) => (LockStrength::Update, "FOR UPDATE"),
+            (LockType::Update, true) => (LockStrength::NoKeyUpdate, "FOR NO KEY UPDATE"),
+            (LockType::Share, false) => (LockStrength::Share, "FOR SHARE"),
+            (LockType::Share, true) => (LockStrength::KeyShare, "FOR KEY SHARE"),
         };
         match &site {
             LockSite::Values => {
@@ -728,7 +736,7 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             Some(NonBlock::Nowait) => LockWait::NoWait,
             Some(NonBlock::SkipLocked) => LockWait::SkipLocked,
         };
-        let of = match (&site, lock.of.as_ref()) {
+        let of = match (&site, of_name.as_ref()) {
             (LockSite::Select(s), Some(name)) => {
                 let qn = b.qual(name)?;
                 match s.range_table.iter().position(|entry| entry.alias == qn.name) {

@@ -226,6 +226,7 @@ fn stage_statement(
     let toks = prefix_qualified_operators(toks, src);
     let toks = mark_tablesample(toks, src)?;
     let toks = at_local(toks);
+    let toks = key_locking_strengths(toks);
     let unsupported_trigger_args = trigger_has_args(&toks);
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
@@ -3110,6 +3111,49 @@ fn trigger_has_args(toks: &[TokenWithSpan]) -> bool {
     false
 }
 
+/// `FOR NO KEY UPDATE` / `FOR KEY SHARE`: sqlparser only knows UPDATE and SHARE and one `OF` name, so
+/// the clause is rewritten to the plain form with the strength carried as a leading part of the `OF`
+/// name (alone when there is no `OF`). The binder strips it ([`KEY_LOCK_MARK`]).
+fn key_locking_strengths(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize| toks.get(i).and_then(|t| bare_word(&t.token));
+    let after = |i: usize| next_significant(&toks, i + 1);
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let found = (word(i).as_deref() == Some("FOR")).then(|| after(i)).flatten().and_then(|a| {
+            let b = after(a)?;
+            match (word(a)?.as_str(), word(b)?.as_str()) {
+                ("KEY", "SHARE") => Some(b),
+                ("NO", "KEY") => after(b).filter(|&c| word(c).as_deref() == Some("UPDATE")),
+                _ => None,
+            }
+        });
+        out.push(toks[i].clone());
+        let Some(strength) = found else {
+            i += 1;
+            continue;
+        };
+        let span = toks[strength].span;
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(toks[strength].clone());
+        let mark = TokenWithSpan::new(Token::make_word(KEY_LOCK_MARK, Some('"')), span);
+        let of = next_significant(&toks, strength + 1).filter(|&n| word(n).as_deref() == Some("OF"));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_word("OF", None), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(mark);
+        i = strength + 1;
+        if let Some(of) = of {
+            out.push(TokenWithSpan::new(Token::Period, span));
+            i = of + 1;
+        }
+    }
+    out
+}
+
+/// Marker name part written by [`key_locking_strengths`] (a control character: not a user's name).
+pub(crate) const KEY_LOCK_MARK: &str = "\u{1}key";
+
 /// `a_expr AT LOCAL` (gram.y, PG 18): the session time zone. sqlparser has no such form, so it is rewritten to
 /// `AT TIME ZONE current_setting('TimeZone')`, which converts to the same zone.
 fn at_local(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -4973,7 +5017,7 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     words.push("NULL");
                     for (n, word) in words.into_iter().enumerate() {
                         if n > 0 {
-                            out.push(TokenWithSpan::new(Token::Whitespace(Whitespace::Space), span));
+                            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
                         }
                         out.push(TokenWithSpan::new(Token::make_word(word, None), span));
                     }
