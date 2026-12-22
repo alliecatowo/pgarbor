@@ -34,11 +34,30 @@ fn significant(toks: &[TokenWithSpan]) -> Vec<usize> {
 }
 
 /// The index in `sig` just after the possibly qualified name that starts at `sig[k]`.
-fn after_name(toks: &[TokenWithSpan], sig: &[usize], mut k: usize) -> usize {
+pub(crate) fn after_name(toks: &[TokenWithSpan], sig: &[usize], mut k: usize) -> usize {
     while sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Period)) {
         k += 2;
     }
     k + 1
+}
+
+/// `ALTER [FOREIGN] TABLE [IF EXISTS] [ONLY] name [*]`: the index in `sig` where the first action starts.
+pub(crate) fn first_alter_action(toks: &[TokenWithSpan], sig: &[usize]) -> usize {
+    let at = |k: usize| word(toks, sig, k);
+    let mut k = if at(1).as_deref() == Some("FOREIGN") { 3 } else { 2 };
+    if at(k).as_deref() == Some("IF") && at(k + 1).as_deref() == Some("EXISTS") {
+        k += 2;
+    }
+    if at(k).as_deref() == Some("ONLY") {
+        k += 1;
+    }
+    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    if matches!(token(k), Some(Token::LParen)) {
+        // ONLY ( name )
+        return after_name(toks, sig, k + 1) + 1;
+    }
+    let end = after_name(toks, sig, k);
+    if matches!(token(end), Some(Token::Mul)) { end + 1 } else { end }
 }
 
 /// `<verb> FOREIGN TABLE ...`: the tokens without FOREIGN. `None` for other statements.
