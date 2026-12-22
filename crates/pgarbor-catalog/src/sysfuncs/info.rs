@@ -107,9 +107,11 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(ruledef(env, oid, pretty_arg(args, 1))?))
         }
-        // PG 18 `pg_get_triggerdef_worker` returns NULL for an unknown trigger OID (missing_ok);
-        // PGArbor has no triggers, so every OID is unknown.
-        "pg_get_triggerdef" => Ok(Datum::Null),
+        // PG 18 `pg_get_triggerdef_worker` returns NULL for an unknown trigger OID (missing_ok).
+        "pg_get_triggerdef" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(opt_text(deparse::triggerdef(env, oid)?))
+        }
         "pg_get_function_arguments" => func_text(args, |o| deparse::function_arguments(env, o)),
         "pg_get_function_identity_arguments" => func_text(args, |o| deparse::function_identity_arguments(env, o)),
         "pg_get_function_result" => func_text(args, |o| deparse::function_result(env, o)),
