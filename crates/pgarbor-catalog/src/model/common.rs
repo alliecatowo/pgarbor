@@ -30,6 +30,7 @@ pub mod class_oid {
     pub const PG_OPERATOR: Oid = 2617;
     pub const PG_REWRITE: Oid = 2618;
     pub const PG_TRIGGER: Oid = 2620;
+    pub const PG_POLICY: Oid = 3256;
     pub const PG_OPFAMILY: Oid = 2753;
     pub const PG_EXTENSION: Oid = 3079;
     pub const PG_COLLATION: Oid = 3456;
@@ -83,6 +84,7 @@ pub enum ObjClass {
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
     EventTrigger,
+    Policy,
 }
 
 impl ObjClass {
@@ -106,6 +108,7 @@ impl ObjClass {
             ObjClass::Extension => PG_EXTENSION,
             ObjClass::Rewrite => PG_REWRITE,
             ObjClass::Trigger => PG_TRIGGER,
+            ObjClass::Policy => PG_POLICY,
             ObjClass::Tablespace => PG_TABLESPACE,
             ObjClass::OpClass => PG_OPCLASS,
             ObjClass::OpFamily => PG_OPFAMILY,
@@ -140,6 +143,7 @@ impl ObjClass {
             PG_EXTENSION => ObjClass::Extension,
             PG_REWRITE => ObjClass::Rewrite,
             PG_TRIGGER => ObjClass::Trigger,
+            PG_POLICY => ObjClass::Policy,
             PG_TABLESPACE => ObjClass::Tablespace,
             PG_OPCLASS => ObjClass::OpClass,
             PG_OPFAMILY => ObjClass::OpFamily,

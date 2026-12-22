@@ -81,3 +81,24 @@ fn a_failing_start_trigger_stops_the_command() {
     execute(&mut s, "CREATE VIEW v AS SELECT 1");
     assert!(rows(&mut s, "SELECT 1 FROM pg_class WHERE relname = 't'").is_empty());
 }
+
+#[test]
+fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = support::session(&db, "main");
+    for sql in [
+        "create table t(id int default 1)",
+        "create policy p on t",
+        "create rule r as on delete to t do nothing",
+        "create function f() returns trigger language plpgsql as $$ begin return new; end $$",
+        "create trigger tt before insert on t for each row execute function f()",
+        "create function guard() returns event_trigger language plpgsql as $$ begin raise exception 'blocked %', tg_tag; end $$",
+        "create event trigger g on sql_drop execute function guard()",
+    ] {
+        support::execute(&mut s, sql);
+    }
+    for sql in ["drop policy p on t", "drop rule r on t", "drop trigger tt on t", "alter table t alter id drop default"] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!(e.sqlstate.code(), "P0001", "{sql}");
+    }
+}

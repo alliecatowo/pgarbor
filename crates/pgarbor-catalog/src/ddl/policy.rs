@@ -1,7 +1,7 @@
 //! CREATE / ALTER / DROP POLICY (amendment pgarbor-catalog-policies-rules). PG reference: `commands/policy.c`.
 //! Policies live inside their table's `Relation::policies`; dropping the table drops them.
 use crate::errors;
-use crate::model::{ObjectAddress, Policy, RelKind, StoredExpr};
+use crate::model::{ObjClass, ObjectAddress, Policy, RelKind, StoredExpr};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
@@ -128,7 +128,8 @@ impl<'a> CatalogTxn<'a> {
         // on the relation ("must be owner of relation t").
         let snap = self.snapshot()?;
         let rel = snap.relation(table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
-        if !rel.policies.iter().any(|p| p.name == name) {
+        let oid = rel.policies.iter().find(|p| p.name == name).map(|p| p.oid);
+        if oid.is_none() {
             if missing_ok {
                 self.notice(PgError::notice(format!(
                     "policy \"{name}\" for relation \"{}\" does not exist, skipping",
@@ -145,6 +146,10 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation(table, move |r| {
             r.policies.retain(|p| p.name != name);
             Ok(())
-        })
+        })?;
+        if let Some(oid) = oid {
+            self.record_dropped(ObjectAddress::new(ObjClass::Policy, oid));
+        }
+        Ok(())
     }
 }
