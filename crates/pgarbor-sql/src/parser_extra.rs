@@ -262,7 +262,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
-    (&["CREATE", "TRANSFORM"], "CREATE TRANSFORM"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
@@ -292,7 +291,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "STATISTICS"], "DROP STATISTICS"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
-    (&["DROP", "TRANSFORM"], "DROP TRANSFORM"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
@@ -2461,7 +2459,7 @@ mod tests {
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::CreateLanguage {
                 or_replace: true,
                 trusted: true,
-                handler: Some(_),
+                handler: _,
                 inline: Some(_),
                 validator: None,
                 ..

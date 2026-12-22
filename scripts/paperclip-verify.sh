@@ -2,7 +2,7 @@
 # Run from a factory worktree. No recording, publication or schedule changes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for n in 1 2; do
+for _ in 1 2; do
   env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/nonexistent XDG_CACHE_HOME=/nonexistent scripts/worker.sh mise exec -- cargo --version
 done
 scripts/worker.sh mise exec -- cargo build --locked --offline --workspace

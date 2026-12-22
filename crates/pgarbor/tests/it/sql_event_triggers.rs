@@ -1,6 +1,6 @@
 //! Event trigger firing and administration; expected values observed on PostgreSQL 18.6.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use support::{execute, rows, session};

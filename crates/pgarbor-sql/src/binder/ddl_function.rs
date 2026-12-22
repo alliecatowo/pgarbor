@@ -31,7 +31,7 @@ use sqlparser::ast::{
 };
 
 use super::coerce::{coerce_strict, coerce_to_specific};
-use super::routine::{find_language, BodySource};
+use super::routine::{find_language, reject_user_language, BodySource};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_expr};
 use super::params::ParamTable;
@@ -64,6 +64,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
+    reject_user_language(b, &name)?;
     let lang = find_language(&name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {

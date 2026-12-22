@@ -515,6 +515,14 @@ pub(super) fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
         .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
 }
 
+/// A language made with `CREATE LANGUAGE` exists, but nothing runs routines in it yet.
+pub(super) fn reject_user_language(b: &Binder<'_>, name: &str) -> Result<()> {
+    if find_language(name).is_err() && b.env.snapshot().language_by_name(name).is_some() {
+        return Err(PgError::unimplemented("SQL-37", "functions in user-defined languages"));
+    }
+    Ok(())
+}
+
 /// Planner trust in a LEAKPROOF function is a superuser's decision.
 pub(super) fn require_leakproof_right(b: &Binder<'_>) -> Result<()> {
     if RoleGraph::build(b.env.snapshot(), b.env.database())?.is_superuser(b.env.current_user()) {
@@ -551,6 +559,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         None if cr.body.is_some() => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
+    reject_user_language(b, &lang_name)?;
     let lang = find_language(&lang_name)?;
     let leakproof = attrs.leakproof.unwrap_or(false);
     if leakproof {
@@ -638,6 +647,16 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     // ProcedureCreate.
     let in_types = function.in_arg_types();
     check_polymorphic_result(ret, &in_types)?;
+    // PG `check_valid_internal_signature`.
+    let out_internal = function.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::Table) && a.type_oid == oids::INTERNAL);
+    if (ret == oids::INTERNAL || out_internal) && !in_types.contains(&oids::INTERNAL) {
+        return Err(invalid_fn_def("unsafe use of pseudo-type \"internal\"")
+            .with_detail("A result of type internal requires at least one input of type internal."));
+    }
+    // PG `interpret_AS_clause`: an empty internal symbol means the function's own name.
+    if lang.oid == LANG_INTERNAL && function.body.is_empty() {
+        function.body = function.name.clone();
+    }
     let existing = env
         .snapshot()
         .functions_in_namespace(namespace, &qn.name)
@@ -672,7 +691,7 @@ fn validate(
                 format!("there is no built-in function named \"{}\"", f.body),
             ));
         }
-        return Err(PgError::unimplemented("SQL-37", "internal language functions"));
+        return Ok(());
     }
     if lang.oid == LANG_SQL {
         return validate_sql(b, f, source, analyzed);
