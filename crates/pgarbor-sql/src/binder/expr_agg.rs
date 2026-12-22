@@ -316,15 +316,14 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
     let is_agg = matches!(resolved.kind, ProcKind::Aggregate);
-    let agg_info = if is_agg {
-        match builtin_aggregate(resolved.oid) {
-            Some(info) => Some(info),
+    let agg_info = if is_agg { builtin_aggregate(resolved.oid) } else { None };
+    let mut ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
+    if is_agg && agg_info.is_none() {
+        match b.env.snapshot().aggregate_def(resolved.oid) {
+            Some(def) => ordered_set = def.kind != b'n',
             None => return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}"))),
         }
-    } else {
-        None
-    };
-    let ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
+    }
     let clauses = call_clauses(f, pos)?;
 
     if distinct_flag(f) {
