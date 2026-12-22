@@ -172,6 +172,10 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::ValidateForeignKey { table, constraint } => {
             fk::validate_foreign_key(ex, *table, *constraint)?;
         }
+        FollowUp::CheckPartitionRemoval { table, constraint, partition, name } => {
+            fk::validate_foreign_key(ex, *table, *constraint)
+                .map_err(|e| fk::partition_removal_error(e, partition, name))?;
+        }
         FollowUp::DropRelationData { relation } => {
             rowstore::delete_relation_data(ex, *relation)?;
         }

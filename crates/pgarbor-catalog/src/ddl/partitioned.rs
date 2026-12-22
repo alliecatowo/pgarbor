@@ -352,6 +352,34 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// Queue the reference check for every foreign key pointing at `parent` or above it.
+    fn check_partition_removal(&mut self, parent: Oid, child: Oid, child_name: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        let mut tables = vec![parent];
+        tables.extend(snap.partition_ancestors(parent));
+        for table in tables {
+            let mut below: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
+            let mut next = 0;
+            while let Some(&p) = below.get(next) {
+                next += 1;
+                below.extend(partition::partitions_of(&snap, p)?.into_iter().map(|(c, _)| c));
+            }
+            below.sort_unstable();
+            let n = below.iter().position(|t| *t == child).map_or(1, |i| i + 1);
+            let keys: Vec<(Oid, Oid, String)> = snap
+                .foreign_keys_referencing(table)
+                .into_iter()
+                .filter(|c| c.kind == ConstraintKind::ForeignKey && c.enforced && c.parent == 0 && c.table != child)
+                .map(|c| (c.table, c.oid, format!("{}_{n}", c.name)))
+                .collect();
+            for (table, constraint, name) in keys {
+                let partition = child_name.to_string();
+                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, partition, name });
+            }
+        }
+        Ok(())
+    }
+
     /// Give `partition` (and everything below it) a derived copy of every foreign key of `parent`.
     fn clone_parent_foreign_keys(&mut self, parent: Oid, partition: Oid, creating: bool) -> Result<()> {
         let mut keys: Vec<Constraint> = self
@@ -500,6 +528,7 @@ impl<'a> CatalogTxn<'a> {
                 format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
             ));
         }
+        self.check_partition_removal(parent, child, &rel.name)?;
         let constraints: Vec<Oid> =
             self.snapshot()?.constraints_of(child).into_iter().filter(|k| k.inh_count > 0).map(|k| k.oid).collect();
         for oid in constraints {
