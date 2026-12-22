@@ -477,7 +477,7 @@ fn stage_tokens(
         let toks = strip_legacy_operator_options(toks);
         let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
-        let toks = strip_frame_exclusion(parenthesize_frame_strings(toks));
+        let toks = strip_frame_exclusion(parenthesize_frame_strings(mark_group_quantifier(toks)));
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
@@ -1095,6 +1095,45 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         out.push(toks[i].clone());
         i += 1;
+    }
+    out
+}
+
+/// Marker identifier that leads the items of a `GROUP BY DISTINCT` clause.
+pub const GROUP_DISTINCT_MARKER: &str = "\0pgarbor group distinct\0";
+
+/// gram.y `group_clause`: `GROUP BY set_quantifier group_by_list`, which sqlparser does not read.
+/// `ALL` is the default and is dropped; `DISTINCT` becomes a leading marker item for the binder.
+fn mark_group_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut found: Vec<(usize, bool)> = Vec::new();
+    for k in 2..sig.len() {
+        let distinct = match word(k).as_deref() {
+            Some("DISTINCT") => true,
+            Some("ALL") => false,
+            _ => continue,
+        };
+        // Without an item after it the clause is left for the parser to reject.
+        let has_item = sig.get(k + 1).is_some_and(|&i| !matches!(toks[i].token, Token::SemiColon | Token::RParen))
+            && !matches!(word(k + 1).as_deref(), Some("HAVING" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "UNION" | "INTERSECT" | "EXCEPT"));
+        if has_item && word(k - 1).as_deref() == Some("BY") && word(k - 2).as_deref() == Some("GROUP") {
+            found.push((sig[k], distinct));
+        }
+    }
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + found.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        match found.iter().find(|(at, _)| *at == i) {
+            Some((_, true)) => {
+                out.push(TokenWithSpan::new(Token::make_word(GROUP_DISTINCT_MARKER, Some('"')), t.span));
+                out.push(TokenWithSpan::new(Token::Comma, t.span));
+            }
+            Some((_, false)) => {}
+            None => out.push(t),
+        }
     }
     out
 }
