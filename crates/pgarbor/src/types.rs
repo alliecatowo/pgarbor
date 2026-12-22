@@ -111,6 +111,8 @@ pub struct StatementOutput {
     pub notices: Vec<PgError>,
     /// `(name, value)` of GUC_REPORT parameters that changed during the statement.
     pub param_status: Vec<(String, String)>,
+    /// The rows come from a `BINARY` cursor: a simple Query sends them in binary format.
+    pub binary: bool,
 }
 
 /// Outcome of a simple Query message: the results of the statements that completed, then optionally

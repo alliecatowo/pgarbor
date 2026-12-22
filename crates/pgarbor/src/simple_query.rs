@@ -152,7 +152,7 @@ impl Session {
                 let param_status = self.guc.take_reported_changes();
                 if let Err(error) = check_output(self, &StatementResult::Empty) {
                     self.fail_query(&mut out, StepFailure { error, notices });
-                } else if let Err(error) = emit(self, StatementOutput { result: StatementResult::Empty, notices, param_status }) {
+                } else if let Err(error) = emit(self, StatementOutput { result: StatementResult::Empty, notices, param_status, binary: false }) {
                     self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
                 }
             }

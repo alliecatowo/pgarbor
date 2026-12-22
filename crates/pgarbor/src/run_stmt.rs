@@ -226,7 +226,7 @@ impl Session {
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
         let param_status = self.guc.take_reported_changes();
-        Ok(StatementOutput { result, notices, param_status })
+        Ok(StatementOutput { result, notices, param_status, binary: false })
     }
 
     /// One bind/plan/execute attempt (steps 2-6). Notices are appended to `notices` as they arise.

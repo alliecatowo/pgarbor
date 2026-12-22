@@ -3,7 +3,7 @@ use super::*;
 
 pub enum SimpleStatement {
     Ordinary(RawStatement),
-    Declare { name: String, query: RawStatement, hold: bool, scroll: bool },
+    Declare { name: String, query: RawStatement, hold: bool, scroll: bool, binary: bool },
     Read { name: String, direction: Direction, moving: bool },
     Close(Option<String>),
 }
@@ -22,6 +22,7 @@ enum StagedSimple {
         query: Staged,
         hold: bool,
         scroll: bool,
+        binary: bool,
         unsupported: Option<PgError>,
     },
     CursorCommand(SimpleStatement),
@@ -62,11 +63,11 @@ pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
 
     staged.into_iter().enumerate().map(|(index, stmt)| match stmt {
         StagedSimple::Ordinary(raw) => Ok(SimpleStatement::Ordinary(raw.finish(&src, index)?)),
-        StagedSimple::Declare { name, query, hold, scroll, unsupported } => {
+        StagedSimple::Declare { name, query, hold, scroll, binary, unsupported } => {
             if let Some(err) = unsupported {
                 return Err(err);
             }
-            Ok(SimpleStatement::Declare { name, query: query.finish(&src, index)?, hold, scroll })
+            Ok(SimpleStatement::Declare { name, query: query.finish(&src, index)?, hold, scroll, binary })
         }
         StagedSimple::CursorCommand(stmt) => Ok(stmt),
     }).collect()
@@ -181,8 +182,6 @@ impl Header<'_> {
                 pgarbor_common::SqlState(*b"42P11"),
                 "cannot specify both SCROLL and NO SCROLL",
             ))
-        } else if binary {
-            Some(PgError::unimplemented("SQL-01", "binary SQL cursor"))
         } else if has_dml(ast) {
             Some(PgError::unimplemented("SQL-01", "modifying cursor query"))
         } else if modifying_query(ast) {
@@ -192,7 +191,7 @@ impl Header<'_> {
             lock.map(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
         };
         self.indices.clear();
-        Ok(StagedSimple::Declare { name, query, hold, scroll: scroll.unwrap_or(true), unsupported })
+        Ok(StagedSimple::Declare { name, query, hold, scroll: scroll.unwrap_or(true), binary, unsupported })
     }
 
     /// Position of the first `INTO` target name at or after `start` (skipping `TEMP`, `UNLOGGED` and

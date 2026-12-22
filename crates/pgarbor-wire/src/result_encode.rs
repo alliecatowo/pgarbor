@@ -69,11 +69,13 @@ pub fn send_statement_output(
     // Prepare every row before queuing this result. That way a failed conversion cannot leave a
     // RowDescription or partial set of DataRows on the wire (printtup.c sends each tuple only
     // after its output functions have completed).
+    // One format code applies to every column.
+    let formats: &[FormatCode] = if out.binary { &[FormatCode::Binary] } else { &[] };
     let encoded_rows = match &out.result {
         StatementResult::Rows { columns, rows, .. } => {
             let mut encoded = Vec::with_capacity(rows.len());
             for row in rows {
-                encoded.push(session.encode_row(columns, &[], row).map_err(WireError::Pg)?);
+                encoded.push(session.encode_row(columns, formats, row).map_err(WireError::Pg)?);
             }
             encoded
         }
@@ -86,7 +88,7 @@ pub fn send_statement_output(
             io.send(&Backend::CommandComplete { tag: tag.clone() })?
         }
         StatementResult::Rows { columns, tag, .. } => {
-            io.send(&Backend::RowDescription(row_fields(columns, &[])))?;
+            io.send(&Backend::RowDescription(row_fields(columns, formats)))?;
             for row in encoded_rows {
                 io.send(&Backend::DataRow(row))?;
             }
