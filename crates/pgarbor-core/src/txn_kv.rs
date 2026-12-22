@@ -163,12 +163,8 @@ impl<'t> TxnKv<'t> {
 
     /// Bookkeeping after a successful overlay write.
     fn note_write(&mut self) {
-        let first = !self.txn.wrote;
         self.txn.wrote = true;
-        if first {
-            let id = self.txn.id;
-            self.txn.session.update_activity(|a| a.backend_xid = Some(id));
-        }
+        self.txn.request_xid();
     }
 }
 
