@@ -389,3 +389,88 @@ fn alter_extension_names_the_written_signature_of_a_missing_routine() {
         assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
     }
 }
+
+#[test]
+fn exclusion_writers_that_could_coexist_do_not_deadlock() {
+    for (ty, existing, pending, moved) in [
+        ("int", "1", "2", "3"),
+        ("int4range", "'[1,2)'", "'[2,3)'", "'[3,4)'"),
+    ] {
+        let (db, mut a) = setup();
+        let op = if ty == "int" { "btree (k WITH =)" } else { "gist (k WITH &&)" };
+        execute(&mut a, &format!("CREATE TABLE t(k {ty}, EXCLUDE USING {op})"));
+        execute(&mut a, &format!("INSERT INTO t VALUES ({existing})"));
+        execute(&mut a, "BEGIN");
+        execute(&mut a, &format!("INSERT INTO t VALUES ({pending})"));
+        std::thread::scope(|scope| {
+            let (updated, wait) = std::sync::mpsc::channel();
+            let db = &db;
+            let writer = scope.spawn(move || {
+                let mut b = session(db, "main");
+                // The new value conflicts with nothing: the update must not wait for `a`.
+                execute(&mut b, "SET lock_timeout = '2s'");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, &format!("UPDATE t SET k = {moved} WHERE k = {existing}"));
+                updated.send(()).expect("send");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                execute(&mut b, "COMMIT");
+            });
+            wait.recv().expect("update");
+            execute(&mut a, &format!("INSERT INTO t VALUES ({existing})"));
+            writer.join().expect("writer thread");
+        });
+        execute(&mut a, "COMMIT");
+        assert_eq!(rows(&mut a, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(3)]], "{ty}");
+    }
+}
+
+#[test]
+fn exclusion_check_waits_only_for_pending_rows_that_conflict() {
+    for (first, end, conflict) in [
+        ("INSERT INTO t VALUES ('[1,10)')", "COMMIT", true),
+        ("INSERT INTO t VALUES ('[1,10)')", "ROLLBACK", false),
+        ("SAVEPOINT s; INSERT INTO t VALUES ('[1,10)'); ROLLBACK TO s", "", false),
+        ("INSERT INTO t VALUES ('[20,30)')", "", false),
+    ] {
+        let (db, mut a) = setup();
+        execute(&mut a, "CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+        execute(&mut a, "BEGIN");
+        execute(&mut a, first);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let insert = scope.spawn(move || {
+                let mut b = session(db, "main");
+                execute(&mut b, "SET lock_timeout = '2s'");
+                b.simple_query("INSERT INTO t VALUES ('[5,8)')").map(|_| ()).err().map(|e| e.sqlstate.code().to_string())
+            });
+            if !end.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert!(!insert.is_finished(), "{first}: did not wait");
+                execute(&mut a, end);
+            }
+            // With no end, `a` stays open: the insert must finish without it.
+            assert_eq!(insert.join().expect("insert thread"), conflict.then(|| "23P01".to_string()), "{first} {end}");
+        });
+    }
+}
+
+#[test]
+fn exclusion_on_conflict_probe_waits_for_a_pending_row() {
+    for (end, inserted) in [("COMMIT", 0), ("ROLLBACK", 1)] {
+        let (db, mut a) = setup();
+        execute(&mut a, "CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+        execute(&mut a, "BEGIN");
+        execute(&mut a, "INSERT INTO t VALUES ('[1,10)') ON CONFLICT DO NOTHING");
+        std::thread::scope(|scope| {
+            let db = &db;
+            let insert = scope.spawn(move || {
+                let mut b = session(db, "main");
+                rows(&mut b, "INSERT INTO t VALUES ('[5,8)') ON CONFLICT DO NOTHING RETURNING 1").len()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!insert.is_finished(), "{end}: did not wait");
+            execute(&mut a, end);
+            assert_eq!(insert.join().expect("insert thread"), inserted, "{end}");
+        });
+    }
+}

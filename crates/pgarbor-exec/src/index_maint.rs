@@ -291,6 +291,17 @@ pub fn update_entries(
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+    let found = probe_arbiters(ex, td, row, arbiters)?;
+    if found.is_some() {
+        // No insert follows, so give up the constraints probed before the one that conflicted.
+        for idx in td.indexes.iter().filter(|i| !i.exclusion.is_empty()) {
+            crate::exclusion::release(ex, idx)?;
+        }
+    }
+    Ok(found)
+}
+
+fn probe_arbiters(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
     for idx in td.indexes.iter().filter(|i| i.unique || !i.exclusion.is_empty()) {
         if let Some(list) = arbiters {
             if !list.contains(&idx.oid) {
@@ -306,7 +317,7 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             .with_constraint(&idx.name));
         }
         if !idx.exclusion.is_empty() {
-            while let Some(c) = crate::exclusion::find(ex, td, idx, None, row)? {
+            while let Some(c) = crate::exclusion::find(ex, td, idx, None, row, false)? {
                 // The search reads the latest rows. Locking the one found raises 40001 when a
                 // transaction snapshot cannot see it, as for a unique conflict (PG
                 // `ExecCheckTIDVisible`). The weakest row lock waits for the fewest holders.

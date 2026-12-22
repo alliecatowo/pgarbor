@@ -145,10 +145,12 @@ pub trait ExecTxn: KvWrite {
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
     /// subject to lock_timeout / deadlock detection / cancel.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
-    /// Whether this transaction already holds a lock on `key`.
-    fn holds_key(&self, _key: &[u8]) -> bool {
-        true
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;    /// Show `value` to other transactions under `key` until this one ends
+    /// (`pgarbor_core::Txn::announce`). A single-session implementation has nobody to tell.
+    fn announce(&mut self, _key: &[u8], _item: u64, _value: Vec<u8>) {}
+    /// What other unfinished transactions announced under `key`.
+    fn announced_by_others(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
     }
     /// Release a lock that protects nothing read or written yet.
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
@@ -329,8 +331,12 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().scan_latest(lower, upper, limit)
     }
 
-    fn holds_key(&self, key: &[u8]) -> bool {
-        self.txn().holds_key(key)
+    fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
+        self.txn_mut().announce(key, item, value)
+    }
+
+    fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().announced_by_others(key)
     }
 
     fn release_key(&mut self, key: &[u8]) -> Result<()> {

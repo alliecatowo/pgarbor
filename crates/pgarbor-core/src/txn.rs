@@ -128,6 +128,8 @@ pub struct Txn {
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
+    /// Keys this transaction has [announced](Txn::announce) items under.
+    pub(crate) announced_keys: std::collections::HashSet<LockTag>,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
@@ -185,6 +187,7 @@ impl Txn {
             savepoints: Vec::new(),
             last_subxact: 0,
             held_keys: HashMap::new(),
+            announced_keys: Default::default(),
             limits: WaitLimits::default(),
             wrote: false,
             xid_requested: false,
@@ -457,6 +460,26 @@ impl Txn {
         Ok(true)
     }
 
+    /// Show `value` to other transactions under `key` as this one's uncommitted `item`, until the
+    /// transaction ends or the current subtransaction is rolled back.
+    pub fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
+        let tag = self.key_tag(key);
+        self.announced_keys.insert(tag.clone());
+        self.engine.announcements.add(tag, self.id, self.current_subxact(), item, value);
+    }
+
+    /// What other unfinished transactions [announced](Txn::announce) under `key`, as `(item, value)`.
+    pub fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.engine.announcements.others(&self.key_tag(key), self.id)
+    }
+
+    /// Withdraw the announcements of subtransaction `from` and later ones.
+    pub(crate) fn forget_announced(&self, from: SubXactId) {
+        for tag in &self.announced_keys {
+            self.engine.announcements.forget(tag, self.id, from);
+        }
+    }
+
     fn key_tag(&self, key: &[u8]) -> LockTag {
         // A shared row is one object for every database: lock it under one tag.
         let database = if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
@@ -515,6 +538,9 @@ impl Txn {
         self.overlay.clear();
         self.savepoints.clear();
         self.held_keys.clear();
+        // Before the locks go: a waiter must not see the announcements of an ended transaction.
+        self.forget_announced(SubXactId::TOP);
+        self.announced_keys.clear();
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res
