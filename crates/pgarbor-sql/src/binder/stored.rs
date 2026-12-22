@@ -197,7 +197,8 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
 /// Deparse + dependencies -> `StoredExpr` (module docs, direction 1). `table`: OID of the owning table
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
-    store_expr_as(b, bound, table, &StoredColumnNamer { names: column_names })
+    let table_name = table.and_then(|oid| b.env.snapshot().relation(oid)).map(|r| r.name.as_str());
+    store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names })
 }
 
 /// [`store_expr`] with the caller's names for the columns.
@@ -467,6 +468,8 @@ pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<Stri
 /// (outer levels, other range entries, system columns, plan-time nodes) is not representable in a
 /// stored table expression and yields `None`, which makes the deparser fail with XX000.
 struct StoredColumnNamer<'n> {
+    /// The table, which qualifies its columns in the sub-selects of a policy.
+    table: Option<&'n str>,
     names: &'n dyn Fn(i16) -> Option<String>,
 }
 
@@ -485,6 +488,18 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         }
         let name = (self.names)(col.attnum)?;
         quote_identifier(&name).ok()
+    }
+    fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        Some(format!("{}.{}", quote_identifier(self.table?).ok()?, self.column(col)?))
+    }
+    fn column_name(&self, col: &ColumnRef) -> Option<String> {
+        if col.attnum == -6 {
+            return Some("tableoid".to_string());
+        }
+        (self.names)(col.attnum)
+    }
+    fn refnames(&self) -> Vec<String> {
+        self.table.map(str::to_string).into_iter().collect()
     }
     fn input_ref(&self, _index: u32) -> Option<String> {
         None

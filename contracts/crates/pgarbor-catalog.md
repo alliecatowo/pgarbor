@@ -24,7 +24,7 @@ The PostgreSQL 18-compatible SYSTEM CATALOG of one branch:
 | Item | Use |
 |---|---|
 | `CatalogSnapshot` (`Arc` inside) | `load(&dyn KvRead)`, `build(version, data)`, accessors: `relation`, `class`, `indexes_of`, `constraints_of`, `type_obj`, `function`, `role`, `description`, ... |
-| `CatalogCache` | version-keyed snapshot cache: `snapshot(&dyn KvRead)` (one point read when warm), `insert` |
+| `CatalogCache` | version-keyed snapshot cache: `snapshot(&dyn KvRead)` (one point read when warm), `insert`, `with_upgrade` (amendment pgarbor-sql-10-outer-column-names) |
 | `CatalogEnv` | snapshot + resolved `search_path` + current/session user + database; implements `TypeEnv`; name API: `lookup_class/resolve_class/resolve_relation`, `lookup_type`, `function_candidates`, `role_oid`, `collation_oid`, `creation_namespace_for`, `*_is_visible`, `qualified_class_name` |
 | `SearchPath`, `resolve_search_path` | GUC parsing / resolution |
 | `CatalogTxn` (+ `CatalogStore`/`OidSource`/`WithOids`, `DdlOutcome`, `FollowUp`, `ddl_lock_key`) | one DDL statement; `ddl/*.rs` add the operations; `finish_statement(stamp)` |

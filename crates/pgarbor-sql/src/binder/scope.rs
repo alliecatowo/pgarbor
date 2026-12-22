@@ -257,6 +257,9 @@ pub fn resolve_column(
     match qualifier {
         [] => {
             if let Some(found) = search_unqualified(b, name, pos)? {
+                if b.bare_outer.is_some() && b.scopes.len() > 1 && found.level == 0 {
+                    b.bare_outer = Some(true);
+                }
                 return finalize(b, found, pos).map(Some);
             }
             // PG transformColumnRef: a bare name that is not a column may name a relation (whole row).
@@ -591,12 +594,16 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     Ok(None)
 }
 
-/// Unqualified lookup: innermost level first; more than one match on a level is 42702.
+/// Unqualified lookup: innermost level first; more than one match on a level is 42702. Stored text always
+/// qualified a nested query's own columns, so [`Binder::bare_outer`] passes over them.
 fn search_unqualified(b: &Binder, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
     for (level, scope) in b.scopes.iter().enumerate().rev() {
         let mut hit: Option<Found> = None;
         for item in &scope.namespace {
             if !item.cols_visible || lateral_hidden(item) {
+                continue;
+            }
+            if b.bare_outer.is_some() && level > 0 && item.rt_index.is_some() {
                 continue;
             }
             if let Some(found) = item_column(scope, level, item, name, pos)? {

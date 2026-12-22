@@ -424,7 +424,15 @@ fn resolve_sort_item(
         let name = b.ident(id);
         let matches: Vec<usize> =
             target_list.iter().enumerate().filter(|(_, t)| !t.junk && t.name == name).map(|(i, _)| i).collect();
-        if let Some(&first) = matches.first() {
+        // Text stored before such keys were qualified names the input column.
+        let input = b.bare_outer.is_some() && !matches.is_empty() && super::scope::names_column(b, &name, pos)?;
+        if input {
+            let bound = bind_expr(b, inner, ExprCtx::order_by())?;
+            if matches.iter().any(|&m| target_list[m].expr != bound) {
+                b.bare_outer = Some(true);
+            }
+        }
+        if let Some(&first) = matches.first().filter(|_| !input) {
             for &m in &matches[1..] {
                 if target_list[m].expr != target_list[first].expr {
                     return Err(diag::output_name_ambiguous(clause, &name, pos));

@@ -191,12 +191,19 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
-    let tokens = tokenize_batch(sql, &src)?;
-    Ok(match crate::parser_extra::routine::routine_body(&tokens, &src)? {
+    let (body, src) = parse_routine_body_form(sql)?;
+    Ok(match body {
         RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
         RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
     })
+}
+
+/// [`parse_routine_body`] keeping which form the body has.
+pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    let body = crate::parser_extra::routine::routine_body(&tokens, &src)?;
+    Ok((body, src))
 }
 
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {

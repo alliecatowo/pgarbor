@@ -65,7 +65,7 @@ use super::expr_ops::make_op;
 use super::literal::bind_typed_string;
 use crate::diag;
 use crate::ir::{
-    ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
+    ColumnRef, ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };
 
@@ -355,10 +355,7 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
             let ty = attrs[i].ty;
             let number = field_number(i)?;
             record_field_dependency(b, arg.ty.oid, number);
-            Ok(BoundExpr::new(
-                ExprKind::FieldSelect(Box::new(FieldSelect { arg, field: number, field_name: name })),
-                ty,
-            ))
+            Ok(field_of(arg, number, name, ty))
         }
         None => {
             let msg = if arg.ty.oid == oids::RECORD {
@@ -403,14 +400,7 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
         }
         let number = field_number(i)?;
         record_field_dependency(b, arg.ty.oid, number);
-        let expr = BoundExpr::new(
-            ExprKind::FieldSelect(Box::new(FieldSelect {
-                arg: arg.clone(),
-                field: number,
-                field_name: attr.name.clone(),
-            })),
-            attr.ty,
-        );
+        let expr = field_of(arg.clone(), number, attr.name.clone(), attr.ty);
         out.push((attr.name.clone(), expr));
     }
     Ok(out)
@@ -659,6 +649,17 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
         .iter()
         .map(|f| CompositeAttr { name: f.name.clone(), ty: f.type_id, dropped: f.dropped })
         .collect())
+}
+
+/// Field `field` of a composite value. A field of a whole-row reference is the column itself (PG
+/// `ParseComplexProjection`), so `(t.*).id` and `t.id` are one expression.
+fn field_of(arg: BoundExpr, field: i16, field_name: String, ty: TypeId) -> BoundExpr {
+    match arg.kind {
+        ExprKind::Column(row) if row.attnum == 0 => {
+            BoundExpr::new(ExprKind::Column(ColumnRef { attnum: field, ..row }), ty)
+        }
+        _ => BoundExpr::new(ExprKind::FieldSelect(Box::new(FieldSelect { arg, field, field_name })), ty),
+    }
 }
 
 /// 1-based attribute number of the `i`-th (0-based) attribute, as `FieldSelect::field` stores it.
