@@ -90,7 +90,7 @@ fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
 /// The query of `query_to_xml`: it runs read-only, and the last result is the one mapped.
 fn run_query(cx: &mut ExecContext, sql: &str, execute: bool) -> Result<Data> {
     let mut data = None;
-    for raw in &spi::parse(sql)? {
+    for raw in &spi::parse(cx, sql)? {
         let bound = spi::bind(cx, raw, &[], None)?;
         let BoundStatement::Query(query) = &bound.statement else {
             return Err(read_only_error(&bound.statement, sql));
