@@ -375,45 +375,70 @@ fn warning(state: SqlState, msg: String) -> PgError {
 
 /// Shared ExecGrant core (`select_best_grantor` + `restrict_and_check_grant` +
 /// `merge_acl_with_grant`) for one object.
-fn exec_grant(req: &AclRequest, is_grant: bool) -> Result<AclChange> {
+/// GRANT or REVOKE on one column of `relation`, whose table-level ACL is `table_acl`: table-level
+/// grant options count for the column too (PG `ExecGrant_Attribute` merges the two ACLs), and the
+/// messages name the column of the relation.
+pub(crate) fn column_privileges(
+    req: &AclRequest,
+    is_grant: bool,
+    relation: &str,
+    table_acl: &Acl,
+) -> Result<AclChange> {
+    exec_grant(req, is_grant, Some((relation, table_acl)))
+}
+
+fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>) -> Result<AclChange> {
     if req.grantor != req.caller {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "grantor must be current user"));
     }
     let graph = RoleGraph::build(req.snapshot, DEFAULT_DATABASE_OID)?;
     let old_acl = effective_acl(req.kind, req.owner, req.current)?;
 
-    let (grantor, avail_goptions) = select_best_grantor(&graph, req.caller, req.privileges, &old_acl, req.owner);
+    let mut held = old_acl.clone();
+    if let Some((_, table_acl)) = column_of {
+        held.extend(table_acl.iter().cloned());
+    }
+    let (grantor, avail_goptions) = select_best_grantor(&graph, req.caller, req.privileges, &held, req.owner);
 
     // With no grant options, having any privilege at all on the object gets you by.
     if avail_goptions == 0 {
         let whole = req.kind.all_privileges();
-        let any = privilege_mask(&graph, grantor, req.owner, &old_acl, whole, false)?
-            | privilege_mask(&graph, grantor, req.owner, &old_acl, whole, true)?;
+        let any = privilege_mask(&graph, grantor, req.owner, &held, whole, false)?
+            | privilege_mask(&graph, grantor, req.owner, &held, whole, true)?;
         if any == 0 {
-            return Err(crate::errors::permission_denied_for(req.kind.word(), req.object_name));
+            return Err(match column_of {
+                Some((relation, _)) => PgError::new(
+                    SqlState::INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for column \"{}\" of relation \"{relation}\"", req.object_name),
+                ),
+                None => crate::errors::permission_denied_for(req.kind.word(), req.object_name),
+            });
         }
     }
 
     let this_privileges = req.privileges & avail_goptions;
     let all_privs = req.privileges == req.kind.all_privileges();
     let mut warnings = Vec::new();
-    let name = req.object_name;
+    let name = match column_of {
+        Some((relation, _)) => format!("column \"{}\" of relation \"{relation}\"", req.object_name),
+        None => format!("\"{}\"", req.object_name),
+    };
     if is_grant {
         if this_privileges == 0 {
-            warnings.push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("no privileges were granted for \"{name}\"")));
+            warnings.push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("no privileges were granted for {name}")));
         } else if !all_privs && this_privileges != req.privileges {
             warnings
-                .push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("not all privileges were granted for \"{name}\"")));
+                .push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("not all privileges were granted for {name}")));
         }
     } else if this_privileges == 0 {
         warnings.push(warning(
             WARNING_PRIVILEGE_NOT_REVOKED,
-            format!("no privileges could be revoked for \"{name}\""),
+            format!("no privileges could be revoked for {name}"),
         ));
     } else if !all_privs && this_privileges != req.privileges {
         warnings.push(warning(
             WARNING_PRIVILEGE_NOT_REVOKED,
-            format!("not all privileges could be revoked for \"{name}\""),
+            format!("not all privileges could be revoked for {name}"),
         ));
     }
 
@@ -442,13 +467,13 @@ fn exec_grant(req: &AclRequest, is_grant: bool) -> Result<AclChange> {
 /// GRANT on one object (module docs).
 // CONTRACT
 pub fn grant_privileges(req: &AclRequest) -> Result<AclChange> {
-    exec_grant(req, true)
+    exec_grant(req, true, None)
 }
 
 /// REVOKE on one object (module docs).
 // CONTRACT
 pub fn revoke_privileges(req: &AclRequest) -> Result<AclChange> {
-    exec_grant(req, false)
+    exec_grant(req, false, None)
 }
 
 /// PG `aclnewowner`: rewrite grantee/grantor references from `old_owner` to `new_owner`, merging
