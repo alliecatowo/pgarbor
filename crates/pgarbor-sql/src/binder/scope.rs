@@ -807,7 +807,7 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
             .relation(table.relation)
             .map(|rel| TypeId::of(rel.rowtype))
             .ok_or_else(|| PgError::internal(format!("binder: relation {} missing from catalog snapshot", table.relation))),
-        _ => match entry.table_oid() {
+        _ => match entry.relation_oid() {
             Some(oid) => match b.env.snapshot().relation(oid) {
                 Some(rel) => Ok(TypeId::of(rel.rowtype)),
                 None => Err(PgError::internal(format!("binder: relation {oid} missing from catalog snapshot"))),
