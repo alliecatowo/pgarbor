@@ -2600,17 +2600,23 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     if !is_index {
         cx.expect_word("TABLE")?;
     }
-    parse_if_exists(cx)?;
+    let if_exists = parse_if_exists(cx)?;
     if !is_index {
         cx.word("ONLY");
     }
-    cx.object_name()?;
+    let name = cx.object_name()?;
     let attach = cx.word("ATTACH");
     if !attach {
         cx.expect_word("DETACH")?;
     }
     cx.expect_word("PARTITION")?;
-    cx.object_name()?;
+    let partition = cx.object_name()?;
+    if attach && is_index {
+        if !is_eof(&cx.peek()) {
+            return Err(cx.fail_here());
+        }
+        return Ok(ExtraStatement::AlterIndexAttachPartition { if_exists, name, partition });
+    }
     if attach && !is_index && !(cx.word("DEFAULT") || cx.word("FOR")) {
         return Err(cx.fail_here());
     }
@@ -2618,7 +2624,7 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         cx.p.next_token();
     }
     Ok(unsupported(match (is_index, attach) {
-        (true, _) => "ALTER INDEX ... ATTACH PARTITION",
+        (true, _) => "ALTER INDEX ... DETACH PARTITION",
         (false, true) => "ALTER TABLE ... ATTACH PARTITION",
         (false, false) => "ALTER TABLE ... DETACH PARTITION",
     }))
@@ -2807,7 +2813,7 @@ mod tests {
         );
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... ATTACH PARTITION".into() }
+            ExtraStatement::AlterIndexAttachPartition { if_exists: false, name: name(&["p"]), partition: name(&["c"]) }
         );
     }
 

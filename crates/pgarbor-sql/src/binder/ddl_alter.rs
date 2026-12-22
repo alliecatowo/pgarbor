@@ -1945,6 +1945,43 @@ pub fn bind_alter_index_rename(
     })))
 }
 
+/// `ExtraStatement::AlterIndexAttachPartition`: `ALTER INDEX [IF EXISTS] i ATTACH PARTITION p`.
+pub fn bind_alter_index_attach_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let parent = match lookup_target(b, &qn)? {
+        Some((oid, RelKind::PartitionedIndex)) => oid,
+        Some((_, kind)) => {
+            let e = PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{}\"", qn.name),
+            );
+            return Err(match kind {
+                RelKind::Index => e.with_detail("This operation is not supported for indexes."),
+                _ => e,
+            });
+        }
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER INDEX".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, partition)?;
+    let child = match lookup_target(b, &pn)? {
+        Some((oid, RelKind::Index | RelKind::PartitionedIndex)) => oid,
+        Some(_) => return Err(errors::not_a(&pn.name, "index")),
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    Ok(BoundStatement::Alter(Box::new(AlterAction::AttachIndexPartition { parent, child })))
+}
+
 /// Tablespace named by `SET TABLESPACE` on an index. The engine has only `pg_default` (the database
 /// default, where every user index lives) and `pg_global` (shared relations only: 22023 for a user
 /// index). Any other name does not exist (42704).

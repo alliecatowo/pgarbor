@@ -60,6 +60,7 @@ fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
         | AlterAction::SetRelationSchema { rel, .. }
         | AlterAction::RelationOwner { rel, .. } => (*rel, LockMode::AccessExclusive),
         AlterAction::IndexOptions { index, .. } => (*index, LockMode::ShareUpdateExclusive),
+        AlterAction::AttachIndexPartition { parent, .. } => (*parent, LockMode::AccessExclusive),
         AlterAction::ViewOptions { view, .. } => (*view, LockMode::AccessExclusive),
         AlterAction::Sequence { sequence, .. } => (*sequence, LockMode::ShareRowExclusive),
         _ => return Ok(()),
@@ -91,6 +92,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let (rel, new_owner) = (*rel, *new_owner);
             crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), rel, "ALTER TABLE")?;
             run_plain(cx, |d| d.alter_relation_owner(rel, new_owner))?;
+        }
+        AlterAction::AttachIndexPartition { parent, child } => {
+            let (parent, child) = (*parent, *child);
+            run_plain(cx, |d| d.attach_partition_index(parent, child))?;
         }
         AlterAction::IndexOptions { index, set, reset } => {
             let index = *index;

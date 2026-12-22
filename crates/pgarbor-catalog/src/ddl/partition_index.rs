@@ -13,6 +13,52 @@ use crate::naming;
 use crate::partition;
 use crate::txn::CatalogTxn;
 
+/// The partition's attribute number of the parent column `attnum`.
+fn partition_attnum(prel: &Relation, crel: &Relation, attnum: i16) -> Result<i16> {
+    let name = prel.column(attnum).map(|c| c.name.as_str()).unwrap_or_default();
+    crel.column_by_name(name).map(|c| c.attnum).ok_or_else(|| errors::column_does_not_exist(name))
+}
+
+/// `pidx` as it reads on the partition `crel`: the same definition over that table's columns.
+fn index_for_partition(pidx: &Index, prel: &Relation, crel: &Relation) -> Result<Index> {
+    // Columns are matched by name: the partition may number them differently.
+    let attnum_of = |attnum: i16| partition_attnum(prel, crel, attnum);
+    let mut wanted = pidx.clone();
+    wanted.table = crel.oid;
+    // Expressions name their columns; only the recorded dependencies carry attribute numbers.
+    let remap = |e: &StoredExpr| -> StoredExpr {
+        let mut out = remap_expr(e, pidx.table, crel.oid, &|a| attnum_of(a).ok());
+        // A bound payload may hold attribute numbers: keep it only if none moved.
+        if e.depends_on.iter().zip(&out.depends_on).all(|(a, b)| a.sub_id == b.sub_id) {
+            out.bound = e.bound.clone();
+        }
+        out
+    };
+    for key in &mut wanted.keys {
+        if let Some(a) = key.column {
+            key.column = Some(attnum_of(a)?);
+        }
+        if let Some(e) = &mut key.expr {
+            *e = remap(e);
+        }
+    }
+    if let Some(p) = &mut wanted.predicate {
+        *p = remap(p);
+    }
+    Ok(wanted)
+}
+
+/// PG `CompareIndexInfo`: two indexes of one table have the same definition.
+fn same_definition(a: &Index, b: &Index) -> bool {
+    a.method == b.method
+        && a.keys == b.keys
+        && a.n_key_columns == b.n_key_columns
+        && a.unique == b.unique
+        && a.nulls_not_distinct == b.nulls_not_distinct
+        && a.predicate == b.predicate
+        && a.immediate == b.immediate
+}
+
 impl<'a> CatalogTxn<'a> {
     /// A unique index of a partitioned table must include every partition key column.
     pub(crate) fn check_partitioned_unique(&self, rel: &Relation, index: &Index) -> Result<()> {
@@ -62,6 +108,102 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// `CREATE INDEX ON ONLY` on a partitioned table: no partition gets the index, so it stays
+    /// invalid while the table has partitions without one.
+    pub(crate) fn leave_index_unpropagated(&mut self, index: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let Some(idx) = snap.index(index) else { return Err(errors::cache_lookup_failed("index", index)) };
+        let rel = snap.relation(idx.table).ok_or_else(|| errors::cache_lookup_failed("relation", idx.table))?;
+        self.check_partitioned_unique(rel, idx)?;
+        if !partition::partitions_of(&snap, idx.table)?.is_empty() {
+            self.update_index(index, |i| {
+                i.valid = false;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `ALTER INDEX parent ATTACH PARTITION child` (PG `ATExecAttachPartitionIdx`).
+    pub fn attach_partition_index(&mut self, parent: Oid, child: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let pidx = snap.index(parent).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent))?;
+        let cidx = snap.index(child).cloned().ok_or_else(|| errors::cache_lookup_failed("index", child))?;
+        let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
+        let crel = snap.relation(cidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", cidx.table))?;
+        if cidx.parent == parent {
+            return self.validate_partitioned_index(parent);
+        }
+        let refuse = |detail: String| {
+            PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot attach index \"{}\" as a partition of index \"{}\"", cidx.name, pidx.name),
+            )
+            .with_detail(detail)
+        };
+        let mismatch = |detail: String| {
+            let mut e = refuse(detail);
+            e.sqlstate = SqlState::INVALID_OBJECT_DEFINITION;
+            e
+        };
+        if self.data().indexes.values().any(|i| i.parent == parent && i.table == cidx.table) {
+            return Err(refuse(format!("Another index is already attached for partition \"{}\".", crel.name)));
+        }
+        if cidx.parent != 0 {
+            return Err(refuse(format!("Index \"{}\" is already attached to another index.", cidx.name)));
+        }
+        if !partition::partitions_of(&snap, pidx.table)?.iter().any(|(oid, _)| *oid == cidx.table) {
+            return Err(mismatch(format!("Index \"{}\" is not an index on any partition of table \"{}\".", cidx.name, prel.name)));
+        }
+        if !same_definition(&cidx, &index_for_partition(&pidx, prel, crel)?) {
+            return Err(mismatch("The index definitions do not match.".to_string()));
+        }
+        let pcon = pidx.constraint;
+        if pcon.is_some() && cidx.constraint.is_none() {
+            return Err(mismatch(format!(
+                "The index \"{}\" belongs to a constraint in table \"{}\" but no constraint exists for index \"{}\".",
+                pidx.name, prel.name, cidx.name
+            )));
+        }
+        self.update_index(child, |i| {
+            i.parent = parent;
+            Ok(())
+        })?;
+        if let (Some(c), Some(p)) = (cidx.constraint, pcon) {
+            self.update_constraint(c, |c| {
+                c.parent = p;
+                c.is_local = false;
+                c.inh_count = 1;
+                Ok(())
+            })?;
+        }
+        self.validate_partitioned_index(parent)
+    }
+
+    /// Mark a partitioned index valid once every partition has a valid index attached to it, then
+    /// look at the index above it (PG `validatePartitionedIndex`).
+    fn validate_partitioned_index(&mut self, index: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let Some(idx) = snap.index(index) else { return Err(errors::cache_lookup_failed("index", index)) };
+        let complete = partition::partitions_of(&snap, idx.table)?
+            .iter()
+            .all(|(child, _)| self.data().indexes.values().any(|i| i.table == *child && i.parent == index && i.valid));
+        if !complete {
+            return Ok(());
+        }
+        let above = idx.parent;
+        if !idx.valid {
+            self.update_index(index, |i| {
+                i.valid = true;
+                Ok(())
+            })?;
+        }
+        if above != 0 {
+            self.validate_partitioned_index(above)?;
+        }
+        Ok(())
+    }
+
     /// Give a newly created partition a counterpart of every index of its parent.
     pub(crate) fn clone_parent_indexes(&mut self, parent: Oid, child: Oid) -> Result<()> {
         let mut indexes: Vec<Oid> =
@@ -82,49 +224,15 @@ impl<'a> CatalogTxn<'a> {
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
         let pcon = pidx.constraint.and_then(|c| self.data().constraints.get(&c).cloned());
 
-        // Columns are matched by name: the partition may number them differently.
-        let attnum_of = |attnum: i16| -> Result<i16> {
-            let name = prel.column(attnum).map(|c| c.name.as_str()).unwrap_or_default();
-            crel.column_by_name(name).map(|c| c.attnum).ok_or_else(|| errors::column_does_not_exist(name))
-        };
-        let mut wanted = pidx.clone();
-        wanted.table = child;
-        // Expressions name their columns; only the recorded dependencies carry attribute numbers.
-        let remap = |e: &StoredExpr| -> StoredExpr {
-            let mut out = remap_expr(e, pidx.table, child, &|a| attnum_of(a).ok());
-            // A bound payload may hold attribute numbers: keep it only if none moved.
-            if e.depends_on.iter().zip(&out.depends_on).all(|(a, b)| a.sub_id == b.sub_id) {
-                out.bound = e.bound.clone();
-            }
-            out
-        };
-        for key in &mut wanted.keys {
-            if let Some(a) = key.column {
-                key.column = Some(attnum_of(a)?);
-            }
-            if let Some(e) = &mut key.expr {
-                *e = remap(e);
-            }
-        }
-        if let Some(p) = &mut wanted.predicate {
-            *p = remap(p);
-        }
+        let mut wanted = index_for_partition(&pidx, prel, &crel)?;
+        let attnum_of = |attnum: i16| partition_attnum(prel, &crel, attnum);
 
         let existing = self
             .data()
             .indexes
             .values()
             .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index)
-            .filter(|i| {
-                i.method == wanted.method
-                    && i.keys == wanted.keys
-                    && i.n_key_columns == wanted.n_key_columns
-                    && i.unique == wanted.unique
-                    && i.nulls_not_distinct == wanted.nulls_not_distinct
-                    && i.predicate == wanted.predicate
-                    && i.immediate == wanted.immediate
-                    && i.valid
-            })
+            .filter(|i| same_definition(i, &wanted) && i.valid)
             .filter(|i| {
                 let kind = i.constraint.and_then(|c| self.data().constraints.get(&c)).map(|c| c.kind);
                 pcon.as_ref().is_none_or(|p| kind == Some(p.kind))

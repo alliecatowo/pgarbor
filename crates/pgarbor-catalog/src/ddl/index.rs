@@ -143,7 +143,9 @@ impl<'a> CatalogTxn<'a> {
         };
         let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
         self.record_created(ObjectAddress::relation(oid));
-        if rel.kind == RelKind::PartitionedTable {
+        if rel.kind == RelKind::PartitionedTable && spec.only {
+            self.leave_index_unpropagated(oid)?;
+        } else if rel.kind == RelKind::PartitionedTable {
             self.propagate_index(oid)?;
         } else {
             self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
@@ -533,6 +535,7 @@ mod tests {
             options: Vec::new(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         }
     }
 

@@ -83,7 +83,7 @@ pub fn bind_create_index(b: &mut Binder, ci: &CreateIndex) -> Result<BoundStatem
         Some(n) => Some(index_name(b, n)?),
         None => None,
     };
-    let rel = resolve_table(b, &ci.table_name)?;
+    let rel = resolve_table(b, &crate::names::without_only_marker(&ci.table_name))?;
     let method = index_method(b, ci.using.as_ref(), ci)?;
 
     // Expression keys, the predicate and INCLUDE names are bound in a synthetic scope over the table's
@@ -132,6 +132,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
         options,
         if_not_exists: ci.if_not_exists,
         concurrently: ci.concurrently,
+        only: crate::names::is_only_marked(&ci.table_name),
     })
 }
 

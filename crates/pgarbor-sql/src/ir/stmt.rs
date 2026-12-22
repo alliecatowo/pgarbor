@@ -528,6 +528,8 @@ pub enum AlterRelKeyword {
 pub enum AlterAction {
     /// `rename_relation(rel, new_name, rewriter)` (table/view/matview/sequence/index/composite).
     RenameRelation { rel: Oid, new_name: String, keyword: AlterRelKeyword },
+    /// `ALTER INDEX parent ATTACH PARTITION child`.
+    AttachIndexPartition { parent: Oid, child: Oid },
     /// `rename_index` is used instead for indexes when the executor needs constraint renames:
     /// the executor chooses by `keyword == Index`.
     /// `set_relation_schema(rel, new_schema, rewriter)`.
@@ -625,7 +627,7 @@ impl AlterAction {
             AlterAction::RenameRelation { keyword, .. }
             | AlterAction::SetRelationSchema { keyword, .. }
             | AlterAction::RelationOwner { keyword, .. } => kw(keyword),
-            AlterAction::IndexOptions { .. } => "ALTER INDEX",
+            AlterAction::IndexOptions { .. } | AlterAction::AttachIndexPartition { .. } => "ALTER INDEX",
             AlterAction::ViewOptions { .. } => "ALTER VIEW",
             AlterAction::Sequence { .. } => "ALTER SEQUENCE",
             AlterAction::RenameSchema { .. } | AlterAction::SchemaOwner { .. } => "ALTER SCHEMA",

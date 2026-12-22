@@ -473,6 +473,7 @@ impl<'a> CatalogTxn<'a> {
             options: spec.index_options.clone(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         };
         let index = self.create_index_internal(&ispec, Some(coid), primary, !spec.deferrable)?;
 
@@ -572,6 +573,7 @@ impl<'a> CatalogTxn<'a> {
             options: spec.index_options.clone(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         };
         let index = self.create_index_internal(&ispec, Some(coid), false, !spec.deferrable)?;
         let mut idx = self

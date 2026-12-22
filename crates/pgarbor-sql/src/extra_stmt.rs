@@ -372,6 +372,8 @@ pub enum ExtraStatement {
     /// `ALTER INDEX ALL IN TABLESPACE from SET TABLESPACE to [NOWAIT]`.
     AlterIndexAllInTablespace { from: Ident, to: Ident },
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (the form without `IF EXISTS` stays with sqlparser).
+    /// `ALTER INDEX [IF EXISTS] name ATTACH PARTITION partition`.
+    AlterIndexAttachPartition { if_exists: bool, name: ObjectName, partition: ObjectName },
     AlterIndexRename { if_exists: bool, name: ObjectName, new_name: Ident },
     /// `ALTER VIEW [IF EXISTS] name action [, action ...]` with `SET (..)` / `RESET (..)`.
     AlterView { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },

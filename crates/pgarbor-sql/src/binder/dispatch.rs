@@ -267,6 +267,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_alter::bind_alter_index_column_options(b, *if_exists, name, *set)
         }
         ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
+        ExtraStatement::AlterIndexAttachPartition { if_exists, name, partition } => {
+            ddl_alter::bind_alter_index_attach_partition(b, *if_exists, name, partition)
+        }
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
         }
