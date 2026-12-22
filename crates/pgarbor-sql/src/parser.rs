@@ -4375,7 +4375,11 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         match t.token {
             Token::LParen => {
                 let wrap = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"))
-                    && next_significant(toks, i + 1).is_some_and(|j| bare_word(&toks[j].token).as_deref() == Some("VALUES"));
+                    && next_significant(toks, i + 1).is_some_and(|j| {
+                        // VALUES is also a column name, `(values)`: a list opens with its first row.
+                        bare_word(&toks[j].token).as_deref() == Some("VALUES")
+                            && next_significant(toks, j + 1).is_some_and(|k| matches!(toks[k].token, Token::LParen))
+                    });
                 out.push(t.clone());
                 if wrap {
                     out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
@@ -6438,6 +6442,19 @@ mod tests {
         let stmts = parse("SELECT (1, 2) < ANY (VALUES (1, 3), (0, 9)) AS ra, (1, 2) = ALL (VALUES (1, NULL::int)) AS rd")
             .expect("parse");
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn parenthesized_column_named_values_is_not_a_subquery() {
+        // VALUES is a col_name_keyword: it starts a list only when a row's `(` follows it.
+        for sql in [
+            "SELECT (values) FROM t",
+            "SELECT (values)[1], 1 + (values /* c */) FROM t",
+            "SELECT 1 = ANY (values), 1 = ALL (values), 1 = SOME (values) FROM t",
+            "SELECT 1 FROM t WHERE (values) IS NULL",
+        ] {
+            assert_eq!(parse(sql).expect(sql).len(), 1, "{sql}");
+        }
     }
 
     #[test]
