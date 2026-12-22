@@ -283,7 +283,7 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
                     ),
                 ));
             }
-            AlterTableCmd::AlterConstraint { .. } => {
+            AlterTableCmd::AlterConstraint { inherit: None, .. } => {
                 return Err(invalid_table_definition("constraint must be altered in child tables too".into())
                     .with_hint("Do not specify the ONLY keyword."));
             }
@@ -520,8 +520,8 @@ fn apply_command(
         AlterTableCmd::ValidateConstraint { name } => {
             ddl.alter_validate_constraint(table, name, only)?;
         }
-        AlterTableCmd::AlterConstraint { name, deferrable, initially_deferred, enforced } => {
-            ddl.alter_constraint(table, name, *deferrable, *initially_deferred, *enforced)?;
+        AlterTableCmd::AlterConstraint { name, deferrable, initially_deferred, enforced, inherit } => {
+            ddl.alter_constraint(table, name, *deferrable, *initially_deferred, *enforced, *inherit)?;
         }
         AlterTableCmd::SetOptions { set, reset } => {
             ddl.set_relation_options(table, set, reset)?;

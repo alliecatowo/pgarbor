@@ -183,12 +183,6 @@ fn view_columns(env: &CatalogEnv, columns: &[ColumnSpec]) -> Result<Vec<Column>>
     if columns.len() > MAX_COLUMNS {
         return Err(errors::too_many_columns());
     }
-    let mut seen: HashSet<&str> = HashSet::with_capacity(columns.len());
-    for c in columns {
-        if !seen.insert(c.name.as_str()) {
-            return Err(errors::column_specified_more_than_once(&c.name));
-        }
-    }
     let mut out = Vec::with_capacity(columns.len());
     for (i, c) in columns.iter().enumerate() {
         let info = env.type_info(c.type_id.oid);
@@ -336,6 +330,10 @@ impl<'a> CatalogTxn<'a> {
         if spec.materialized {
             self.require_view_column_types(spec)?;
         }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(spec.columns.len());
+        if let Some(c) = spec.columns.iter().find(|c| !seen.insert(c.name.as_str())) {
+            return Err(errors::column_specified_more_than_once(&c.name));
+        }
         let columns = view_columns(&env, &spec.columns)?;
         let (options, check_option) = view_options(spec)?;
         if !spec.materialized && !self.check_new_relation_name(spec.namespace, &spec.name, spec.if_not_exists)? {
@@ -418,6 +416,13 @@ impl<'a> CatalogTxn<'a> {
 
         let columns = view_columns(env, &spec.columns)?;
         check_replace_columns(&old.columns, &columns, env)?;
+        // The columns past the old ones are added one by one (PG `ATExecAddColumn`).
+        let mut names: HashSet<&str> = old.columns.iter().map(|c| c.name.as_str()).collect();
+        for c in columns.iter().skip(old.columns.len()) {
+            if !names.insert(c.name.as_str()) {
+                return Err(errors::column_already_exists(&c.name, &old.name));
+            }
+        }
 
         // The new definition replaces the options as a whole (PG `DefineVirtualRelation`, `AT_ReplaceRelOptions`).
         let (options, check_option) = view_options(spec)?;

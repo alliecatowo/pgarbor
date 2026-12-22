@@ -4,6 +4,7 @@
 //! `ATPrepDropExpression`, `ATExecAddIdentity`, `renameatt_internal`). Each operation applies the
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
+use super::common::is_system_column_name;
 use super::alter_column::ColumnAttribute;
 use super::spec::ChildCheck;
 use super::inherit::{reads_whole_row, remap_expr};
@@ -281,6 +282,37 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// `ALTER CONSTRAINT ... [NO] INHERIT` on a NOT NULL constraint whose status changes: the
+    /// children start inheriting it (gaining one where they have none, all the way down), or the
+    /// direct children keep theirs as their own.
+    pub(crate) fn set_not_null_inheritability(&mut self, rel: &Relation, con: &Constraint, inherit: bool) -> Result<()> {
+        self.update_constraint(con.oid, |c| {
+            c.no_inherit = !inherit;
+            Ok(())
+        })?;
+        let column = con
+            .columns
+            .first()
+            .and_then(|a| rel.column(*a))
+            .map(|c| c.name.clone())
+            .ok_or_else(|| PgError::internal("a NOT NULL constraint without its column"))?;
+        for child in self.rec_children(rel.oid)? {
+            if inherit {
+                self.propagate_not_null(child, &column, &con.name, con.validated)?;
+                continue;
+            }
+            let Some(attnum) = self.rec_rel(child)?.column_by_name(&column).map(|c| c.attnum) else { continue };
+            if let Some(below) = self.rec_not_null(child, attnum)? {
+                self.update_constraint(below.oid, |c| {
+                    c.inh_count -= 1;
+                    c.is_local = true;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one;
     /// a constraint new to `child` is inherited further down.
     fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<()> {
@@ -451,6 +483,13 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
         let rel = self.rec_rel(table)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        // A primary key added to an existing table names a missing column as the relation's
+        // (`ATPrepAddPrimaryKey`), unlike other keys.
+        if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind {
+            if let Some(missing) = columns.iter().find(|c| rel.column_by_name(c).is_none() && !is_system_column_name(c)) {
+                return Err(crate::errors::column_of_relation_does_not_exist(missing, &rel.name));
+            }
+        }
         if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
             self.not_null_for_only_primary_key(&rel, columns)?;
         }

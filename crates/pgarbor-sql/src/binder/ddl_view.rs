@@ -175,7 +175,8 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         }
     }
 
-    {
+    // Replacing a view reports a repeated name against the old view's columns (the catalog does).
+    if !cv.or_replace {
         let mut seen: HashSet<&str> = HashSet::with_capacity(bq.output.len());
         for out in &bq.output {
             if !seen.insert(out.name.as_str()) {

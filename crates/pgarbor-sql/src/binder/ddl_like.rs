@@ -303,6 +303,7 @@ fn clone_keys(
             opclass: Some(k.opclass),
             collation: (k.collation != 0).then_some(k.collation),
             descending: k.descending,
+            sort_written: false,
             nulls_first: Some(k.nulls_first),
         });
     }
