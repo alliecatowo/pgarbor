@@ -91,7 +91,11 @@ pub struct IdxKeyDesc {
 pub struct IndexDesc {
     pub oid: Oid,
     pub name: String,
+    /// Equal keys are the same key of the index. Not set for `WITHOUT OVERLAPS`, whose operators are in
+    /// `exclusion`.
     pub unique: bool,
+    /// The constraint is a key with `WITHOUT OVERLAPS`.
+    pub without_overlaps: bool,
     pub primary: bool,
     /// Backs a DEFERRABLE constraint: a duplicate key is accepted and rechecked later
     /// (`index_maint`, "Deferrable unique indexes").
@@ -566,7 +570,8 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         exclusion,
         oid: i.oid,
         name: i.name.clone(),
-        unique: i.unique,
+        unique: i.unique && !i.exclusion,
+        without_overlaps: i.unique && i.exclusion,
         primary: i.primary,
         deferrable: !i.immediate,
         nulls_not_distinct: i.nulls_not_distinct,

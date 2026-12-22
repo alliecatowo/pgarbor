@@ -1060,6 +1060,7 @@ mod tests {
         };
         let idx = IndexDesc {
             exclusion: Vec::new(),
+            without_overlaps: false,
             oid: 4000,
             name: "p_pkey".to_string(),
             unique: true,

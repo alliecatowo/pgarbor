@@ -58,6 +58,9 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use crate::ir::ExprKind;
 use super::stored;
 use crate::diag::{self, ExprClause};
+use crate::temporal_keys::WITHOUT_OVERLAPS;
+use pgarbor_types::registry::base_type;
+use pgarbor_types::TypeEnv;
 
 /// Context of the table being defined/altered, needed to resolve names inside constraints.
 // CONTRACT
@@ -78,18 +81,24 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
     match tc {
         TableConstraint::PrimaryKey(pk) => {
             let name = opt_name(b, pk.name.as_ref());
-            let columns = key_columns(b, &pk.columns)?;
+            let (columns, period) = key_columns(b, &pk.columns)?;
             check_duplicate_keys(&columns, "primary key")?;
+            check_period_key(b, &columns, period, tctx)?;
             let include = ident_list(b, &pk.include);
-            primary_key_spec(name, columns, include, pk.characteristics.as_ref())
+            let mut spec = primary_key_spec(name, columns, include, pk.characteristics.as_ref())?;
+            spec.period = period;
+            Ok(spec)
         }
         TableConstraint::Unique(u) => {
             let name = opt_name(b, u.name.as_ref());
-            let columns = key_columns(b, &u.columns)?;
+            let (columns, period) = key_columns(b, &u.columns)?;
             check_duplicate_keys(&columns, "unique")?;
+            check_period_key(b, &columns, period, tctx)?;
             let include = ident_list(b, &u.include);
             let nulls_not_distinct = u.nulls_distinct == NullsDistinctOption::NotDistinct;
-            unique_spec(name, columns, include, nulls_not_distinct, u.characteristics.as_ref())
+            let mut spec = unique_spec(name, columns, include, nulls_not_distinct, u.characteristics.as_ref())?;
+            spec.period = period;
+            Ok(spec)
         }
         TableConstraint::ForeignKey(fk) => {
             let name = opt_name(b, fk.name.as_ref());
@@ -309,16 +318,40 @@ fn ident_list(b: &mut Binder, ids: &[Ident]) -> Vec<String> {
 }
 
 /// Key list of PRIMARY KEY / UNIQUE. PG only accepts a bare column name here (`columnList: columnElem`,
-/// `columnElem: ColId`), so ordering, operator classes and expressions are syntax errors.
-fn key_columns(b: &mut Binder, cols: &[IndexColumn]) -> Result<Vec<String>> {
+/// `columnElem: ColId`), so ordering, operator classes and expressions are syntax errors. The flag tells
+/// whether the last column was followed by `WITHOUT OVERLAPS`.
+fn key_columns(b: &mut Binder, cols: &[IndexColumn]) -> Result<(Vec<String>, bool)> {
     let mut out = Vec::with_capacity(cols.len());
+    let mut period = false;
     for ic in cols {
-        out.push(key_column(b, ic)?);
+        let class = ic.operator_class.as_ref().and_then(|c| c.0.first()).and_then(|part| part.as_ident());
+        period = class.is_some_and(|c| c.value == WITHOUT_OVERLAPS);
+        out.push(key_column(b, ic, period)?);
     }
-    Ok(out)
+    Ok((out, period))
 }
 
-fn key_column(b: &mut Binder, ic: &IndexColumn) -> Result<String> {
+/// The column of `WITHOUT OVERLAPS` is a range or multirange, and not the only one. A column that does
+/// not exist is reported by the caller.
+fn check_period_key(b: &Binder, columns: &[String], period: bool, tctx: &ConstraintTableCtx) -> Result<()> {
+    let type_of = |name: &String| tctx.columns.iter().find(|(n, _)| n == name).map(|(_, ty)| ty.oid);
+    let types: Option<Vec<Oid>> = columns.iter().map(type_of).collect();
+    let Some(last) = types.filter(|_| period).and_then(|types| types.last().copied()) else { return Ok(()) };
+    let base = b.env.type_info(base_type(b.env, last));
+    if !base.is_some_and(|t| t.is_range() || t.is_multirange()) {
+        let column = columns.last().map_or("", String::as_str);
+        return Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{column}\" in WITHOUT OVERLAPS is not a range or multirange type"),
+        ));
+    }
+    if columns.len() < 2 {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "constraint using WITHOUT OVERLAPS needs at least two columns"));
+    }
+    Ok(())
+}
+
+fn key_column(b: &mut Binder, ic: &IndexColumn, period: bool) -> Result<String> {
     let opts = &ic.column.options;
     let stray = match opts.sort {
         Some(OrderBySort::Asc) => Some("ASC"),
@@ -330,8 +363,9 @@ fn key_column(b: &mut Binder, ic: &IndexColumn) -> Result<String> {
     if let Some(token) = stray {
         return Err(diag::syntax_error_near(token, None));
     }
-    if ic.operator_class.is_some() {
-        return Err(diag::syntax_error_near("(", None));
+    if let Some(class) = ic.operator_class.as_ref().filter(|_| !period) {
+        let token = class.0.first().and_then(|part| part.as_ident()).map_or("(", |id| id.value.as_str());
+        return Err(diag::syntax_error_near(token, None));
     }
     match &ic.column.expr {
         Expr::Identifier(id) => Ok(b.ident(id)),

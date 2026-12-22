@@ -1676,7 +1676,7 @@ impl<'a> CatalogTxn<'a> {
                 if index.table != table {
                     return Err(not_index_for(&index.name));
                 }
-                if !index.unique || index.method != IndexMethod::Btree {
+                if !index.unique || (index.method != IndexMethod::Btree && !index.exclusion) {
                     return Err(PgError::new(
                         SqlState::WRONG_OBJECT_TYPE,
                         format!("cannot use non-unique index \"{}\" as replica identity", index.name),

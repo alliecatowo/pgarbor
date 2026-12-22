@@ -238,6 +238,7 @@ fn check_exclusion(
         return Ok(());
     }
     if idx.deferrable {
+        crate::exclusion::reject_empty(ex, td, idx, row)?;
         rechecks.push(idx.oid);
         return Ok(());
     }
@@ -724,6 +725,7 @@ mod tests {
                 constraint: None,
                 method: IndexMethod::Btree,
                 exclusion: Vec::new(),
+                without_overlaps: false,
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
                 support: vec![None],
                 options: Vec::new(),

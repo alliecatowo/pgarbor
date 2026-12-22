@@ -38,7 +38,7 @@
 //! | confkey | FK `ref_columns` else NULL |
 //! | conpfeqop, conppeqop, conffeqop | FK `pf_eq_ops`, `pp_eq_ops`, `ff_eq_ops` as `oid[]`, NULL when empty or not FK |
 //! | confdelsetcols | `delete_set_columns` as `smallint[]` or NULL |
-//! | conexclop | NULL |
+//! | conexclop | exclusion and `WITHOUT OVERLAPS` constraints; else NULL |
 //! | conbin | CHECK expression text (`check.sql`) or NULL |
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
@@ -224,7 +224,7 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint, partitioned: bool) ->
         .set("conppeqop", conppeqop)
         .set("conffeqop", conffeqop)
         .set("confdelsetcols", confdelsetcols)
-        .set("conexclop", Datum::Null)
+        .set("conexclop", nonempty(c.exclusion_ops.as_slice(), d::oid_array))
         .set("conbin", d::opt_text(c.check.as_ref().map(|e| e.sql.as_str())));
     b.finish()
 }

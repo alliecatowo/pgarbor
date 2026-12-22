@@ -479,6 +479,7 @@ fn stage_tokens(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
+        let toks = crate::temporal_keys::mark(toks, src)?;
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
@@ -1789,7 +1790,7 @@ fn public_before_grantees(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     toks
 }
 
-fn bare_word(t: &Token) -> Option<String> {
+pub(crate) fn bare_word(t: &Token) -> Option<String> {
     match t {
         Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
         _ => None,
@@ -6634,7 +6635,7 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
 }
 
 /// 42601 at a token, or at the end of the text.
-fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgError {
+pub(crate) fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgError {
     if matches!(toks[at].token, Token::EOF) {
         return PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, "syntax error at end of input");
     }

@@ -47,6 +47,7 @@ mod index_only_scan;
 mod index_paths;
 mod pretty_viewdef;
 mod relation_size;
+mod temporal_keys;
 mod toast_catalog;
 mod toast_chunks;
 mod reindex_concurrently;

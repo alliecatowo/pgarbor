@@ -104,7 +104,7 @@ struct ExclusionParams<'a> {
 }
 
 /// The operator of an exclusion element must be commutative and searchable by the key's index.
-fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Result<()> {
+pub(super) fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Result<()> {
     let op = env.operator_info(operator).ok_or_else(|| errors::cache_lookup_failed("operator", operator))?;
     let type_name = |oid: Oid| env.type_info(oid).map(|t| t.name.to_string()).unwrap_or_else(|| oid.to_string());
     let signature = format!("{}({},{})", op.name, type_name(op.left), type_name(op.right));
@@ -613,7 +613,7 @@ impl<'a> CatalogTxn<'a> {
             name: Some(name.clone()),
             unique: true,
             nulls_not_distinct,
-            method: IndexMethod::Btree,
+            method: if spec.period { IndexMethod::Gist } else { IndexMethod::Btree },
             user_am: 0,
             keys,
             include: include.to_vec(),
@@ -645,6 +645,17 @@ impl<'a> CatalogTxn<'a> {
             }
         };
 
+        let mut exclusion_ops = Vec::new();
+        if spec.period {
+            let mut idx = self.data.indexes.get(&index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", index))?;
+            let env = self.env()?;
+            for (i, key) in idx.key_columns().iter().enumerate() {
+                let compare = if i + 1 == columns.len() { index_am::Compare::Overlap } else { index_am::Compare::Equal };
+                exclusion_ops.push(index_am::compare_operator(&env, key.opclass, compare)?);
+            }
+            idx.exclusion = true;
+            self.put(CatalogObject::Index(idx))?;
+        }
         let con = Constraint {
             oid: coid,
             name,
@@ -660,9 +671,9 @@ impl<'a> CatalogTxn<'a> {
             enforced: true,
             is_local: true,
             inh_count: 0,
-            exclusion_ops: Vec::new(),
+            exclusion_ops,
             no_inherit: true,
-            period: false,
+            period: spec.period,
             fk: None,
             check: None,
             parent: 0,

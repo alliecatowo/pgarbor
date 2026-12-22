@@ -747,6 +747,7 @@ mod tests {
             constraint: None,
             method: pgarbor_catalog::model::IndexMethod::Btree,
             exclusion: Vec::new(),
+            without_overlaps: false,
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
             support: vec![None],
             options: Vec::new(),
