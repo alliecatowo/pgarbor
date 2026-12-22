@@ -75,6 +75,9 @@ pub struct AccessNeeded {
     pub select_cols: Vec<i16>,
     pub insert_cols: Vec<i16>,
     pub update_cols: Vec<i16>,
+    /// The role whose privileges the check uses instead of the current user's: the owner of the
+    /// relation whose rule names this entry (PG `checkAsUser`).
+    pub check_as: Option<pgarbor_common::Oid>,
 }
 
 /// A column visible through a range entry (after any column-alias list).
@@ -114,8 +117,10 @@ pub enum RangeKind {
         rel_kind: RelKind,
         /// Written `ONLY t` (no inheritance children; irrelevant while inheritance is unsupported).
         only: bool,
-        /// Which pseudo relation this is, if any (ON CONFLICT `excluded`).
+        /// Which pseudo relation this is, if any (ON CONFLICT `excluded`, RETURNING `old` / `new`).
         pseudo: Option<PseudoRelation>,
+        /// `TABLESAMPLE` clause; only set on tables, materialized views and partitioned tables.
+        sample: Option<Box<TableSample>>,
     },
     /// `(SELECT ...) alias`, an expanded view, or a lateral subquery.
     Subquery { query: Box<BoundQuery> },
@@ -135,6 +140,10 @@ pub enum RangeKind {
 pub enum PseudoRelation {
     /// The row proposed for insertion, visible in `ON CONFLICT DO UPDATE` as `excluded`.
     Excluded,
+    /// The target row before the change, visible in RETURNING as `old` (amendment pgarbor-sql-returning-old-new).
+    Old,
+    /// The target row after the change, visible in RETURNING as `new`.
+    New,
 }
 
 /// One range-table entry.
@@ -154,6 +163,45 @@ pub struct RangeEntry {
     /// binding values, and for entries hidden by a join alias).
     pub visible: bool,
     pub access: AccessNeeded,
+}
+
+/// Built-in tablesample methods.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SampleMethod {
+    Bernoulli,
+    System,
+}
+
+impl SampleMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            SampleMethod::Bernoulli => "bernoulli",
+            SampleMethod::System => "system",
+        }
+    }
+}
+
+/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`. Both expressions are evaluated when the scan
+/// starts (and again on each rescan).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSample {
+    pub method: SampleMethod,
+    /// `float4`.
+    pub percent: BoundExpr,
+    /// `float8`.
+    pub repeatable: Option<BoundExpr>,
+}
+
+impl TableSample {
+    pub fn exprs(&self) -> impl Iterator<Item = &BoundExpr> {
+        std::iter::once(&self.percent).chain(self.repeatable.iter())
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        std::iter::once(&mut self.percent).chain(self.repeatable.iter_mut())
+    }
 }
 
 /// Join type of a [`JoinItem`]. Semi/anti joins are created by the planner, never the binder.

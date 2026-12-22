@@ -557,6 +557,7 @@ fn analyze_dml(
     let bound = dispatch::bind_inner_statement(b, st, false);
     scratch_restore(b, KEY_MODIFYING, saved);
     let bound = bound?;
+    super::rule_rewrite::check_nested(b, &bound, true)?;
     let mut columns = match &bound {
         BoundStatement::Insert(x) => output_columns(&x.returning),
         BoundStatement::Update(x) => output_columns(&x.returning),

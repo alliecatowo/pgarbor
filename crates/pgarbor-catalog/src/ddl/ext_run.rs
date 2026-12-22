@@ -13,9 +13,19 @@ impl<'a> CatalogTxn<'a> {
         use ExtDdl::*;
         match stmt {
             CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
+            CreateType { name, definition } => match definition {
+                TypeDefinition::Shell => self.create_shell_type(name).map(|_| ()),
+                TypeDefinition::Base(defs) => self.create_base_type(name, defs).map(|_| ()),
+                TypeDefinition::Range(defs) => self.create_range_type(name, defs).map(|_| ()),
+            },
+            AlterTypeSet { ty, defs } => self.alter_base_type(*ty, defs),
             AlterTsConfig { name, action } => self.alter_ts_config(name, action),
             MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
             DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
+            CreateTsDictionary { name, defs } => self.create_ts_dict(name, defs),
+            AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
+            AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
+            DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
             CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
             AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
             AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),
@@ -44,6 +54,11 @@ impl<'a> CatalogTxn<'a> {
             DropOpClasses { if_exists, names, method, cascade } => {
                 self.drop_opclasses(false, *if_exists, names, method, *cascade)
             }
+            CreateEventTrigger { name, event, filters, function } => {
+                self.create_event_trigger(name, event, filters, function)
+            }
+            AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
+            DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
             CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
@@ -74,6 +89,18 @@ impl<'a> CatalogTxn<'a> {
                 Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP of member objects"))
             }
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
+            CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
+                .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
+                .map(|_| ()),
+            AlterLanguage { name, action } => self.alter_language(name, action),
+            DropLanguages { if_exists, names, cascade } => self.drop_languages(*if_exists, names, *cascade),
+            CreateTransform { or_replace, for_type, language, from_sql, to_sql } => self
+                .create_transform(*or_replace, for_type, language, from_sql.as_ref(), to_sql.as_ref())
+                .map(|_| ()),
+            DropTransform { if_exists, for_type, language, cascade } => {
+                self.drop_transform(*if_exists, for_type, language, *cascade)
+            }
+            SecurityLabel { provider } => Err(no_label_provider(provider.as_deref())),
         }
     }
 
@@ -86,6 +113,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::OpFamily
             | ObjClass::Conversion
             | ObjClass::Collation
+            | ObjClass::Language
             | ObjClass::Extension => {
                 if !addr.is_pinned() {
                     self.require_owner(addr)?;
@@ -101,6 +129,13 @@ impl<'a> CatalogTxn<'a> {
                 let env = self.env()?;
                 let cast = env.cast_info(addr.oid).ok_or_else(|| crate::errors::cache_lookup_failed("cast", addr.oid))?;
                 self.require_cast_owner(cast.source, cast.target)?;
+                let key = DescriptionKey { objoid: addr.oid, classoid: addr.class.classid(), objsubid: 0 };
+                self.set_description(key, text)
+            }
+            ObjClass::Transform => {
+                let snap = self.snapshot()?;
+                let t = snap.transform(addr.oid).ok_or_else(|| crate::errors::cache_lookup_failed("transform", addr.oid))?;
+                self.require_owner(&ObjectAddress::type_(t.type_oid))?;
                 let key = DescriptionKey { objoid: addr.oid, classoid: addr.class.classid(), objsubid: 0 };
                 self.set_description(key, text)
             }
@@ -129,6 +164,16 @@ impl<'a> CatalogTxn<'a> {
             ),
         ))
     }
+}
+
+/// PG `ExecSecLabelStmt` without a registered label provider. Providers come from loadable modules
+/// (`register_label_provider`), which PGArbor has none of, so every SECURITY LABEL ends here.
+fn no_label_provider(provider: Option<&str>) -> PgError {
+    let msg = match provider {
+        Some(p) => format!("security label provider \"{p}\" is not loaded"),
+        None => "no security label providers have been loaded".to_string(),
+    };
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
 }
 
 /// Resolve an [`ExtObjRef`] to an address (PG `get_object_address`). `missing_ok` returns `Ok(None)`
@@ -172,6 +217,11 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                 )),
             }
         }
+        ExtObjRef::EventTrigger(name) => match env.snapshot().event_triggers().find(|t| &t.name == name) {
+            Some(t) => Ok(Some(ObjectAddress::new(ObjClass::EventTrigger, t.oid))),
+            None if missing_ok => Ok(None),
+            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("event trigger \"{name}\" does not exist"))),
+        },
         ExtObjRef::Conversion(name) => match env.lookup_conversion(name.schema.as_deref(), &name.name)? {
             Some(o) => Ok(Some(ObjectAddress::new(ObjClass::Conversion, o))),
             None if missing_ok => Ok(None),
@@ -185,6 +235,21 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             Err(e) if missing_ok && e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(None),
             Err(e) => Err(e),
         },
+        ExtObjRef::Language(name) => match env.snapshot().language_by_name(name) {
+            Some(l) => Ok(Some(ObjectAddress::new(ObjClass::Language, l.oid))),
+            None if missing_ok => Ok(None),
+            None => Err(crate::ext::language_does_not_exist(name)),
+        },
+        ExtObjRef::Transform { for_type, language } => {
+            let ty = resolve_tn(env, for_type)?;
+            let lang = env.snapshot().language_by_name(language);
+            match lang.as_ref().and_then(|l| env.snapshot().transform_for(ty, l.oid)) {
+                Some(t) => Ok(Some(ObjectAddress::new(ObjClass::Transform, t.oid))),
+                None if missing_ok => Ok(None),
+                None if lang.is_none() => Err(crate::ext::language_does_not_exist(language)),
+                None => Err(crate::ddl::ext_language::transform_does_not_exist(env, ty, language)),
+            }
+        }
         ExtObjRef::Extension(name) => match env.extension_oid(name) {
             Some(o) => Ok(Some(ObjectAddress::new(ObjClass::Extension, o))),
             None if missing_ok => Ok(None),

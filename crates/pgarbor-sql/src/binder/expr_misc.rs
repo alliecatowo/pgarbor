@@ -55,6 +55,9 @@ use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
 
+use pgarbor_catalog::ObjectAddress;
+use pgarbor_common::Oid;
+
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_column_ref};
@@ -312,6 +315,7 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
         Some(i) => {
             let ty = attrs[i].ty;
             let number = field_number(i)?;
+            record_field_dependency(b, arg.ty.oid, number);
             Ok(BoundExpr::new(
                 ExprKind::FieldSelect(Box::new(FieldSelect { arg, field: number, field_name: name })),
                 ty,
@@ -328,6 +332,24 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
     }
 }
 
+/// A definition that selects a field depends on that column of the composite type, as PG records for
+/// a `FieldSelect`: DROP ATTRIBUTE / DROP COLUMN must see it. Inside a view expansion the view's own
+/// dependencies stand for it (from.rs).
+fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
+    if !b.expanding_views.is_empty() {
+        return;
+    }
+    let env: &dyn TypeEnv = b.env;
+    let base = registry::base_type(env, type_oid);
+    let Some(relid) = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID) else {
+        return;
+    };
+    let dep = ObjectAddress::column(relid, field);
+    if !b.deps.contains(&dep) {
+        b.deps.push(dep);
+    }
+}
+
 /// `(composite_expr).*` -> (field name, FieldSelect) pairs; used by `target`.
 pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Result<Vec<(String, BoundExpr)>> {
     let attrs = composite_attrs(b, &arg, "*", pos)?;
@@ -337,6 +359,7 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
             continue;
         }
         let number = field_number(i)?;
+        record_field_dependency(b, arg.ty.oid, number);
         let expr = BoundExpr::new(
             ExprKind::FieldSelect(Box::new(FieldSelect {
                 arg: arg.clone(),
@@ -621,7 +644,7 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg
 }
 
 /// One subscript position as an int4 expression (PG transformContainerSubscripts, COERCION_ASSIGNMENT).
-fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
     match coerce::try_coerce(b, &arg, TypeId::INT4, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(expr) => Ok(expr),
@@ -640,7 +663,13 @@ fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: Expr
     if base == oids::JSONB {
         return Err(diag::unsupported_construct("jsonb subscripting", pos));
     }
-    let elem = match registry::element_type_of(env, base) {
+    // `point`, `line`, `lseg` and `box` subscript like fixed-length arrays (pg_type.typelem).
+    let fixed_length = match base {
+        oids::POINT | oids::LINE => Some(oids::FLOAT8),
+        oids::LSEG | oids::BOX => Some(oids::POINT),
+        _ => None,
+    };
+    let elem = match fixed_length.or_else(|| registry::element_type_of(env, base)) {
         Some(elem) => elem,
         None => {
             let msg = format!(
@@ -652,6 +681,9 @@ fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: Expr
     };
     // A slice anywhere makes every subscript a slice; a plain index then becomes [1:idx].
     let is_slice = chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. })));
+    if is_slice && fixed_length.is_some() {
+        return Err(diag::unsupported_construct("slices of fixed-length arrays", pos));
+    }
     let mut items: Vec<SubscriptItem> = Vec::with_capacity(chain.len());
     for access in chain {
         let AccessExpr::Subscript(sub) = access else {

@@ -57,6 +57,7 @@
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{
+    CaseArm, CaseExpr, NullTest, RowExpr,
     Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
     ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, TargetColumn,
     TargetEntry, TargetTable,
@@ -179,6 +180,7 @@ pub(crate) fn column_of(target: &TargetTable, attnum: i16) -> Result<&TargetColu
 
 pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
     TableRef {
+        check_as: target.check_as,
         oid: target.oid,
         schema: target.schema.clone(),
         name: target.name.clone(),
@@ -222,7 +224,7 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
 }
 
 /// `tableoid` system column attnum.
-const TABLEOID_ATTNUM: i16 = -6;
+pub(crate) const TABLEOID_ATTNUM: i16 = -6;
 
 /// Slot of a column of the DML target row (`attnum - 1`). Whole-row and system columns are not
 /// supported in DML expressions yet.
@@ -340,6 +342,7 @@ pub(crate) fn default_expr(st: &mut PlannerState, target: &TargetTable, attnum: 
                     arg: null,
                     domain: col.ty.oid,
                     form: pgarbor_sql::ir::CoercionForm::Implicit,
+                    pos: None,
                 })),
                 col.ty,
             ))
@@ -504,6 +507,62 @@ pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<
         let e = subplan::process_sublinks(st, e)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
+    }
+    Ok(out)
+}
+
+/// Slot of a reference to the `old` or `new` row, which follow the `base` columns of the RETURNING input
+/// (see `ModifyTableNode::returning_versions`); `None` for any other reference.
+fn version_slot(c: &ColumnRef, old_rt: u32, new_rt: u32, base: u32, ncols: u32) -> Option<Result<u32>> {
+    let start = match c.rt_index {
+        _ if c.levels_up != 0 => return None,
+        rt if rt == old_rt => base,
+        rt if rt == new_rt => base + ncols + 1,
+        _ => return None,
+    };
+    Some(match c.attnum {
+        TABLEOID_ATTNUM => Ok(start + ncols),
+        _ => row_slot(c, ncols).map(|slot| start + slot),
+    })
+}
+
+/// Spell out whole-row references to the target row versions `rows` (`(range table index, may be missing)`)
+/// as row constructors, which is NULL for a missing row.
+pub(crate) fn expand_whole_rows(
+    entries: &[TargetEntry],
+    target: &TargetTable,
+    rows: &[(u32, bool)],
+) -> Result<Vec<TargetEntry>> {
+    let mut out = entries.to_vec();
+    for entry in &mut out {
+        let expr = std::mem::replace(&mut entry.expr, BoundExpr::bool_const(false));
+        entry.expr = expr.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+            let found = rows.iter().find(|(rt, _)| *rt == c.rt_index);
+            let Some(&(rt, may_be_missing)) = found.filter(|_| c.levels_up == 0 && c.attnum == 0) else { return Ok(x) };
+            let args = target
+                .columns
+                .iter()
+                .map(|col| match col.dropped {
+                    true => BoundExpr::null(TypeId::TEXT),
+                    false => BoundExpr::column(0, rt, col.attnum, col.ty),
+                })
+                .collect();
+            let names = target.columns.iter().map(|col| col.name.clone()).collect();
+            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty);
+            if !may_be_missing {
+                return Ok(row);
+            }
+            let identity = BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID);
+            let missing = NullTest { arg: identity, is_null: true, row_semantics: false };
+            let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
+            let case = CaseExpr {
+                arg: None,
+                arms: vec![CaseArm { cond, result: BoundExpr::null(x.ty) }],
+                default: Some(Box::new(row)),
+            };
+            Ok(BoundExpr::new(ExprKind::Case(Box::new(case)), x.ty))
+        })?;
     }
     Ok(out)
 }
@@ -694,12 +753,16 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     // `tableoid` reads the slot the executor appends after the RETURNING input (the relation
     // that stored the row, e.g. the leaf partition; amendment pgarbor-plan-05).
     let ret_map = |c: &ColumnRef| {
+        if let Some(slot) = version_slot(c, ins.old_rt, ins.new_rt, ncols + 1, ncols) {
+            return slot;
+        }
         if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM {
             return Ok(ncols);
         }
         target_slot(c, 1, ncols)
     };
-    let (returning, out) = lower_returning(st, &ins.returning, &ret_map)?;
+    let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
+    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
     let node = ModifyTableNode {
@@ -711,6 +774,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
         update: None,
         returning,
         returning_extra_from: None,
+        returning_versions: ins.old_rt != 0 || ins.new_rt != 0,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -789,8 +853,14 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
 
     let generated = generated_exprs(st, target)?;
 
-    let ret_map = |c: &ColumnRef| dml_returning_slot(c, upd.target_rt, ncols, &from_vars);
-    let (returning, out) = lower_returning(st, &upd.returning, &ret_map)?;
+    let ret_map = |c: &ColumnRef| {
+        let base = ncols + from_vars.len() as u32 + 1;
+        version_slot(c, upd.old_rt, upd.new_rt, base, ncols)
+            .unwrap_or_else(|| dml_returning_slot(c, upd.target_rt, ncols, &from_vars))
+    };
+    let rows = [(upd.target_rt, false), (upd.old_rt, true), (upd.new_rt, true)];
+    let entries = expand_whole_rows(&upd.returning, target, &rows)?;
+    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
     let node = ModifyTableNode {
@@ -802,6 +872,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         update: Some(UpdateSpec { assignments: assign_out, generated }),
         returning,
         returning_extra_from: Some(ncols + 1),
+        returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -814,8 +885,14 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
 
     let (input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, del.where_.as_ref())?;
 
-    let ret_map = |c: &ColumnRef| dml_returning_slot(c, del.target_rt, ncols, &from_vars);
-    let (returning, out) = lower_returning(st, &del.returning, &ret_map)?;
+    let ret_map = |c: &ColumnRef| {
+        let base = ncols + from_vars.len() as u32 + 1;
+        version_slot(c, del.old_rt, del.new_rt, base, ncols)
+            .unwrap_or_else(|| dml_returning_slot(c, del.target_rt, ncols, &from_vars))
+    };
+    let rows = [(del.target_rt, false), (del.old_rt, true), (del.new_rt, true)];
+    let entries = expand_whole_rows(&del.returning, target, &rows)?;
+    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
     let node = ModifyTableNode {
@@ -827,6 +904,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         update: None,
         returning,
         returning_extra_from: Some(ncols + 1),
+        returning_versions: del.old_rt != 0 || del.new_rt != 0,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -866,6 +944,7 @@ mod tests {
             columns,
             checks: Vec::new(),
             wco: Vec::new(),
+            check_as: None,
         }
     }
 

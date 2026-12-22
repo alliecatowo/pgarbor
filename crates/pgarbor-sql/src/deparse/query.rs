@@ -130,15 +130,18 @@
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
 
-use pgarbor_types::TypeId;
+use pgarbor_types::{TypeEnv, TypeId};
 
 use super::expr::deparse_expr;
-use super::{ColumnNamer, DeparseCtx, DeparseOptions};
+use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
+use crate::binder::stored::record_casts;
 use crate::ir::{
+    BoundDelete, BoundInsert, BoundStatement, BoundUpdate, InsertSource, TargetEntry, TargetTable,
     BoundExpr, BoundQuery, BoundSelect, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -362,6 +365,17 @@ impl Drop for InlinePop {
             f.borrow_mut().pop();
         });
     }
+}
+
+fn reads_columns(e: &BoundExpr) -> bool {
+    let mut found = matches!(e.kind, ExprKind::Column(_));
+    e.for_each_child(&mut |child| found |= reads_columns(child));
+    found
+}
+
+/// The indent level of the query being printed, `None` for single-line output.
+pub(super) fn layout() -> Option<i32> {
+    INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
 }
 
 /// Pretty-printer state for one deparse (PG `deparse_context` + the `StringInfo` buffer).
@@ -616,6 +630,160 @@ impl<'e> Printer<'e> {
         }
     }
 
+    /// The namer and enclosing refnames of a data-modifying statement inside a rule.
+    fn dml_scope<'n>(rt: &[RangeEntry], outer: &'n dyn ColumnNamer) -> (ScopeNamer<'n>, Vec<String>) {
+        let enclosing = vec!["old".to_string(), "new".to_string()];
+        let names = make_names(rt, &enclosing);
+        let cols = rt.iter().map(entry_cols).collect();
+        let mut child = enclosing;
+        child.extend(names.iter().cloned());
+        (ScopeNamer { outer: Some(outer), names, cols, qualify: true, transparent: false }, child)
+    }
+
+    fn dml_target(&mut self, verb: &str, target: &TargetTable, alias: Option<&str>) -> Result<()> {
+        self.level += PRETTYINDENT_STD;
+        self.buf.push(' ');
+        self.buf.push_str(verb);
+        let name = self.env.qualified_class_name(target.oid)?;
+        self.buf.push_str(&name);
+        if let Some(a) = alias.filter(|a| *a != target.name) {
+            self.push_alias(a)?;
+        }
+        Ok(())
+    }
+
+    fn returning_def(&mut self, returning: &[TargetEntry], scope: &ScopeNamer<'_>) -> Result<()> {
+        if returning.is_empty() {
+            return Ok(());
+        }
+        self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        let mut sel = BoundSelect::empty();
+        sel.target_list = returning.to_vec();
+        self.target_list(&sel, scope, None, true)
+    }
+
+    fn where_def(&mut self, where_: Option<&BoundExpr>, scope: &ScopeNamer<'_>) -> Result<()> {
+        if let Some(w) = where_ {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            let t = self.expr(scope, w)?;
+            self.buf.push_str(&t);
+        }
+        Ok(())
+    }
+
+    fn value_list(&mut self, row: &[BoundExpr], scope: &ScopeNamer<'_>) -> Result<()> {
+        for (i, e) in row.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            match e.kind {
+                ExprKind::SetToDefault { .. } => self.buf.push_str("DEFAULT"),
+                _ => {
+                    let t = self.expr(scope, e)?;
+                    self.buf.push_str(&t);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `get_insert_query_def`.
+    fn insert_def(&mut self, ins: &BoundInsert, outer: &dyn ColumnNamer) -> Result<()> {
+        if ins.on_conflict.is_some() || !ins.ctes.is_empty() {
+            return Err(PgError::unimplemented("SQL-44", "ON CONFLICT or WITH in a rule action"));
+        }
+        let (scope, enc) = Self::dml_scope(&ins.range_table, outer);
+        let alias = ins.range_table.first().map(|e| e.alias.as_str());
+        self.dml_target("INSERT INTO ", &ins.target, alias)?;
+        self.buf.push(' ');
+        let names = ins
+            .columns
+            .iter()
+            .map(|a| {
+                ins.target
+                    .column(*a)
+                    .map(|c| c.name.clone())
+                    .ok_or_else(|| PgError::internal("INSERT column out of range"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !names.is_empty() {
+            self.push_col_list(&names)?;
+            self.buf.push(' ');
+        }
+        match &ins.source {
+            InsertSource::DefaultValues => self.buf.push_str("DEFAULT VALUES"),
+            InsertSource::Query(q) => self.query_def(q, Some(&scope), &enc, true, None, false)?,
+            InsertSource::Values(rows) => match rows.as_slice() {
+                [row] => {
+                    self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+                    self.value_list(row, &scope)?;
+                    self.buf.push(')');
+                }
+                _ => {
+                    self.keyword("VALUES ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+                    for (i, row) in rows.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        self.buf.push('(');
+                        self.value_list(row, &scope)?;
+                        self.buf.push(')');
+                    }
+                }
+            },
+        }
+        self.returning_def(&ins.returning, &scope)
+    }
+
+    /// `get_update_query_def`.
+    fn update_def(&mut self, upd: &BoundUpdate, outer: &dyn ColumnNamer) -> Result<()> {
+        if !upd.ctes.is_empty() {
+            return Err(PgError::unimplemented("SQL-44", "WITH in a rule action"));
+        }
+        let (scope, enc) = Self::dml_scope(&upd.range_table, outer);
+        let alias = upd.range_table.get((upd.target_rt as usize).saturating_sub(1)).map(|e| e.alias.clone());
+        self.dml_target("UPDATE ", &upd.target, alias.as_deref())?;
+        self.buf.push_str(" SET ");
+        for (i, a) in upd.assignments.iter().enumerate() {
+            let [target] = a.targets.as_slice() else {
+                return Err(PgError::unimplemented("SQL-44", "a multiple-column assignment in a rule action"));
+            };
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.buf.push_str(&quote_identifier(&target.name)?);
+            self.buf.push_str(" = ");
+            self.value_list(std::slice::from_ref(&a.value), &scope)?;
+        }
+        let mut sel = BoundSelect::empty();
+        sel.range_table = upd.range_table.clone();
+        sel.from = upd.from.clone();
+        self.from_clause(&sel, &scope, &enc)?;
+        self.where_def(upd.where_.as_ref(), &scope)?;
+        self.returning_def(&upd.returning, &scope)
+    }
+
+    /// `get_delete_query_def`.
+    fn delete_def(&mut self, del: &BoundDelete, outer: &dyn ColumnNamer) -> Result<()> {
+        if !del.ctes.is_empty() {
+            return Err(PgError::unimplemented("SQL-44", "WITH in a rule action"));
+        }
+        let (scope, enc) = Self::dml_scope(&del.range_table, outer);
+        let alias = del.range_table.get((del.target_rt as usize).saturating_sub(1)).map(|e| e.alias.clone());
+        self.dml_target("DELETE FROM ", &del.target, alias.as_deref())?;
+        if !del.using.is_empty() {
+            let mut sel = BoundSelect::empty();
+            sel.range_table = del.range_table.clone();
+            sel.from = del.using.clone();
+            let at = self.buf.len();
+            self.from_clause(&sel, &scope, &enc)?;
+            let using = self.buf.split_off(at).replacen(" FROM ", " USING ", 1);
+            self.buf.push_str(&using);
+        }
+        self.where_def(del.where_.as_ref(), &scope)?;
+        self.returning_def(&del.returning, &scope)
+    }
+
     /// `get_with_clause`.
     fn with_clause(
         &mut self,
@@ -845,6 +1013,28 @@ impl<'e> Printer<'e> {
         }
     }
 
+    /// The view `query` is the expansion of: a view owns every output column of its expansion
+    /// (`from::expand_view`), while no range entry of its own definition can show the same view.
+    fn expanded_view(&self, query: &BoundQuery) -> Option<&'e pgarbor_catalog::model::Relation> {
+        let owner = |columns: &[crate::ir::OutputColumn]| {
+            let first = columns.first()?.origin.as_ref()?.table;
+            columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
+        };
+        let view = owner(&query.output)?;
+        let env: &'e pgarbor_catalog::CatalogEnv = self.env;
+        let relation = env.snapshot().relation(view).filter(|r| r.view.is_some() && r.kind == pgarbor_catalog::model::RelKind::View)?;
+        if let crate::ir::QueryBody::Select(sel) = &query.body {
+            let inner = sel.range_table.iter().any(|e| match &e.kind {
+                RangeKind::Subquery { query } => owner(&query.output) == Some(view),
+                _ => false,
+            });
+            if inner {
+                return None;
+            }
+        }
+        Some(relation)
+    }
+
     fn range_item(
         &mut self,
         idx: u32,
@@ -864,12 +1054,15 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        if entry.lateral {
+        // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
+        let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_json_table {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
             RangeKind::Relation {
-                oid, name, only, ..
+                oid, name, only, sample, ..
             } => {
                 if *only {
                     self.buf.push_str("ONLY ");
@@ -881,6 +1074,28 @@ impl<'e> Printer<'e> {
                 };
                 self.buf.push_str(&rel);
                 if &refname != name {
+                    self.push_alias(&refname)?;
+                }
+                if let Some(s) = sample {
+                    let percent = self.expr(scope, &s.percent)?;
+                    self.buf.push_str(&format!(" TABLESAMPLE {} ({percent})", s.method.name()));
+                    if let Some(seed) = &s.repeatable {
+                        let seed = self.expr(scope, seed)?;
+                        self.buf.push_str(&format!(" REPEATABLE ({seed})"));
+                    }
+                }
+            }
+            RangeKind::Subquery { query } if self.expanded_view(query).is_some() => {
+                // A view reference was expanded at bind time; the definition names the view.
+                let view = self.expanded_view(query).ok_or_else(|| PgError::internal("view vanished"))?;
+                let name = view.name.clone();
+                let rel = if self.opts.qualify_non_visible {
+                    self.env.qualified_class_name(view.oid)?
+                } else {
+                    quote_identifier(&name)?
+                };
+                self.buf.push_str(&rel);
+                if refname != name {
                     self.push_alias(&refname)?;
                 }
             }
@@ -935,6 +1150,18 @@ impl<'e> Printer<'e> {
                 }
                 if *with_ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
+                }
+                if let Some(ExprKind::JsonTable(table)) = funcs.first().map(|f| &f.expr.kind) {
+                    if refname != "json_table" {
+                        self.push_alias(&refname)?;
+                    }
+                    let declared = super::json::column_names(&table.root);
+                    let names: Vec<String> =
+                        funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
+                    if declared != names {
+                        self.push_col_list(&names)?;
+                    }
+                    return Ok(());
                 }
                 self.push_alias(&refname)?;
                 let fname = match funcs.first().map(|f| &f.expr.kind) {
@@ -1398,6 +1625,29 @@ pub fn deparse_viewdef(
     Ok(p.buf)
 }
 
+/// One action of a rule as `pg_get_ruledef` prints it (PG `get_query_def` from `make_ruledef`), with a
+/// leading space and no `;`. `rule_rows` are the column names of the rule's table, which the OLD and NEW
+/// references (one query level above the action) print through.
+pub fn deparse_rule_action(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+    rule_rows: &[String],
+) -> Result<String> {
+    let outer = RangeColumns {
+        scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
+        qualify: true,
+    };
+    let mut p = Printer::new(env, DeparseOptions::default(), true);
+    match stmt {
+        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, true)?,
+        BoundStatement::Insert(i) => p.insert_def(i, &outer)?,
+        BoundStatement::Update(u) => p.update_def(u, &outer)?,
+        BoundStatement::Delete(d) => p.delete_def(d, &outer)?,
+        _ => return Err(PgError::unimplemented("SQL-44", "this rule action")),
+    }
+    Ok(p.buf)
+}
+
 /// Inline form for nested queries (sub-links, derived tables, CTE bodies).
 pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> {
     // Inside an expression deparse started by `Printer::expr`, reuse that printer's layout (sub-links
@@ -1423,6 +1673,8 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 struct DepCollector {
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
+    /// Plans of the casts met, for [`query_casts`].
+    casts: Vec<CastPlan>,
 }
 
 impl DepCollector {
@@ -1439,13 +1691,27 @@ impl DepCollector {
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
 pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(q)?.out)
+}
+
+/// The conversions a stored query uses (`StoredExpr::casts`).
+pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
+    let mut out = Vec::new();
+    for plan in &collect_references(q)?.casts {
+        record_casts(env, plan, &mut out);
+    }
+    Ok(out)
+}
+
+fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
     let mut d = DepCollector {
         out: Vec::new(),
         seen: HashSet::new(),
+        casts: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
-    Ok(d.out)
+    Ok(d)
 }
 
 /// Visits a query block: its own range table is visible to the expressions and sub-queries below it.
@@ -1507,7 +1773,10 @@ fn collect_select<'q>(
 ) -> Result<()> {
     for entry in &s.range_table {
         match &entry.kind {
-            RangeKind::Relation { oid, .. } => {
+            RangeKind::Relation { oid, sample, .. } => {
+                for e in sample.iter().flat_map(|s| s.exprs()) {
+                    collect_expr(e, stack, d)?;
+                }
                 // Pinned (pre-16384) catalog relations are never recorded, as in PG's pg_depend.
                 if *oid >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Relation, *oid));
@@ -1619,6 +1888,12 @@ fn collect_expr<'q>(
                     d.add(ObjAddr::new(ObjClass::Proc, w.func));
                 }
             }
+            ExprKind::Cast(c) => {
+                for func in c.plan.user_functions() {
+                    d.add(ObjAddr::new(ObjClass::Proc, func));
+                }
+                d.casts.push(c.plan.clone());
+            }
             ExprKind::Collate(c) => {
                 if c.collation >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Collation, c.collation));
@@ -1699,6 +1974,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: name.to_string(),
             columns: cols

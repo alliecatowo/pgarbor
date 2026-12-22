@@ -73,6 +73,9 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
+    /// modes. Lent to each statement (`ctx_build::run_exec`), empty between transactions.
+    pub(crate) deferred: pgarbor_exec::after::DeferredState,
 }
 
 impl Session {

@@ -43,6 +43,10 @@
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
 //!   `env.composite_fields` types.
+//! - range: empty `0x00`; otherwise `0x01`, then the lower bound (unbounded `0x00`, else `0x01` + subtype
+//!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
+//!   exclusive / `0x01` inclusive, else unbounded `0x02`).
+//! - multirange: each range as `0x02` + range BODY, then `0x01`.
 //! - anonymous record: like a composite, with the field types named by the record typmod
 //!   (`anon_record`); a record of unknown shape is refused (0A000).
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
@@ -55,6 +59,7 @@ use crate::enum_type;
 use crate::names;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::range::{range_info, Range};
 use crate::{oids, registry};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::HashSet;
@@ -295,6 +300,30 @@ fn unorderable(env: &dyn TypeEnv, oid: Oid) -> PgError {
     )
 }
 
+/// Whether every value of type `oid` has a key encoding (so an index on it can store its rows).
+pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    match base {
+        oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
+        | oids::CIRCLE | oids::RECORD => false,
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::MONEY | oids::XID8 | oids::PG_LSN | oids::CHAR | oids::FLOAT4
+        | oids::FLOAT8 | oids::NUMERIC | oids::TEXT | oids::VARCHAR | oids::NAME | oids::ACLITEM | oids::BPCHAR
+        | oids::BYTEA | oids::BIT | oids::VARBIT | oids::UUID | oids::INET | oids::CIDR | oids::MACADDR | oids::MACADDR8
+        | oids::DATE | oids::TIME | oids::TIMETZ
+        | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::INTERVAL | oids::JSONB | oids::OID | oids::REGPROC
+        | oids::REGPROCEDURE | oids::REGOPER | oids::REGOPERATOR | oids::REGCLASS | oids::REGTYPE | oids::REGROLE
+        | oids::REGNAMESPACE | oids::REGCOLLATION | oids::REGCONFIG | oids::REGDICTIONARY | oids::XID | oids::CID => true,
+        _ => match env.type_info(base) {
+            Some(info) if info.is_enum() => true,
+            Some(info) if info.is_array() => can_encode(env, info.elem),
+            Some(info) if info.is_composite() => env
+                .composite_fields(base)
+                .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
+            _ => false,
+        },
+    }
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(
     env: &dyn TypeEnv,
@@ -317,7 +346,7 @@ fn encode_body(
             Datum::Int4(v) => put_i32(out, *v),
             _ => return Err(type_mismatch("int4", d)),
         },
-        oids::INT8 => match d {
+        oids::INT8 | oids::MONEY => match d {
             Datum::Int8(v) => put_i64(out, *v),
             _ => return Err(type_mismatch("int8", d)),
         },
@@ -364,6 +393,18 @@ fn encode_body(
         oids::UUID => match d {
             Datum::Uuid(u) => out.extend_from_slice(u),
             _ => return Err(type_mismatch("uuid", d)),
+        },
+        oids::INET | oids::CIDR => match d {
+            Datum::Inet(v) => v.sort_key(out),
+            _ => return Err(type_mismatch("inet", d)),
+        },
+        oids::MACADDR => match d {
+            Datum::MacAddr(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr", d)),
+        },
+        oids::MACADDR8 => match d {
+            Datum::MacAddr8(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr8", d)),
         },
         oids::DATE => match d {
             Datum::Date(v) => put_i32(out, *v),
@@ -437,6 +478,18 @@ fn encode_body(
                     Datum::Record(fields) => put_record(env, base, fields, declared_elems, out)?,
                     _ => return Err(type_mismatch("record", d)),
                 }
+            } else if info.is_range() || info.is_multirange() {
+                match d {
+                    Datum::Range(r) => put_range(env, r, declared_elems, out)?,
+                    Datum::Multirange(m) => {
+                        for r in &m.ranges {
+                            out.push(0x02);
+                            put_range(env, r, declared_elems, out)?;
+                        }
+                        out.push(0x01);
+                    }
+                    _ => return Err(type_mismatch("range", d)),
+                }
             } else {
                 return Err(PgError::unimplemented(
                     "TYP-50",
@@ -466,6 +519,32 @@ fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out:
     }
     for (_, lb) in &a.dims {
         put_i32(out, *lb);
+    }
+    Ok(())
+}
+
+fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
+    let Some((lower, upper)) = &r.bounds else {
+        out.push(0x00);
+        return Ok(());
+    };
+    let subtype = range_info(env, r.type_oid)?.subtype;
+    out.push(0x01);
+    match &lower.value {
+        None => out.push(0x00),
+        Some(v) => {
+            out.push(0x01);
+            encode_body(env, subtype, v, declared_elems, out)?;
+            out.push(u8::from(!lower.inclusive));
+        }
+    }
+    match &upper.value {
+        None => out.push(0x02),
+        Some(v) => {
+            out.push(0x01);
+            encode_body(env, subtype, v, declared_elems, out)?;
+            out.push(u8::from(upper.inclusive));
+        }
     }
     Ok(())
 }

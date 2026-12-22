@@ -22,6 +22,7 @@
 //! are deleted (`rowstore::delete_relation_data` for the relation and each index), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
+use pgarbor_catalog::model::IndexMethod;
 use std::collections::HashMap;
 
 use pgarbor_catalog::snapshot::ClassRef;
@@ -144,6 +145,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
+        let _casts = owner_env.enter_stored_casts(&query.casts);
         let bctx = BindContext {
             env: &owner_env,
             session: BindSession { database: cx.se.services.database_name() },
@@ -179,6 +181,11 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         }
 
         let (n, _) = insert_query_rows(cx, &plan, &td)?;
+        // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
+        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+            let mut rt = Runtime::default();
+            crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?;
+        }
         Ok(n)
     })
 }
@@ -196,6 +203,7 @@ fn with_restricted_search_path<T>(
     let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
+        .with_check_function_bodies(caller.check_function_bodies())
         .with_committed(caller.committed().cloned())
         .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.

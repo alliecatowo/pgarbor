@@ -77,11 +77,13 @@ impl Interp {
         let saved_env = cx.se.env.clone();
         // Settings, the role among them, roll back with the subtransaction.
         cx.se.guc.push_nest()?;
+        let level = cx.stmt.deferred.begin_level();
         let body = self.exec_stmts(cx, &block.body);
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
                 cx.se.guc.release_nest()?;
+                cx.stmt.deferred.release_level(level);
                 self.err_site = saved_site;
                 Ok(flow)
             }
@@ -91,7 +93,7 @@ impl Interp {
                 cx.se.guc.pop_nest()?;
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
-                cx.stmt.pending_fk.clear();
+                cx.stmt.deferred.rollback_level(level);
                 let Some(h) = handlers.iter().find(|h| h.conditions.iter().any(|c| condition_matches(c, &err))) else {
                     return Err(err);
                 };

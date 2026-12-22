@@ -10,9 +10,10 @@
 //! - `IoCtx` / `FuncCtx`: cheap borrowed bundles passed to I/O and function implementations.
 //!
 //! CONTRACT: all items in this file are frozen (v1).
-use crate::catalog_data::{BuiltinCast, BuiltinProc};
+use crate::catalog_data::{BuiltinCast, BuiltinProc, Volatility};
 use crate::datum::{Datum, TypeId};
 use crate::func::SetIter;
+use crate::range::{self, RangeInfo};
 use crate::registry::TypeInfo;
 use pgarbor_common::{Oid, PgError, Result};
 use std::cell::{Cell, RefCell};
@@ -89,8 +90,20 @@ pub trait TypeEnv {
     fn composite_fields(&self, _type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         None
     }
+    /// `pg_range` row of a range type, or None if `oid` is not a range type.
+    fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
+        range::builtin_range_info(oid)
+    }
+    /// The range type whose multirange type is `oid`, or None if `oid` is not a multirange type.
+    fn range_of_multirange(&self, oid: Oid) -> Option<Oid> {
+        range::builtin_range_of_multirange(oid)
+    }
     /// User-defined (`CREATE CAST`) casts; builtin pg_cast rows are consulted separately.
     fn user_cast(&self, _source: Oid, _target: Oid) -> Option<BuiltinCast> {
+        None
+    }
+    /// Argument count (1 to 3) and volatility of the user function `func` behind a user cast.
+    fn user_cast_function(&self, _func: Oid) -> Option<(u8, Volatility)> {
         None
     }
     /// Resolve a reg* input name (`'pg_class'::regclass`). `Ok(None)` = not found (the caller raises
@@ -198,6 +211,8 @@ pub struct IoConfig {
     pub extra_float_digits: i32,
     pub bytea_output: ByteaOutput,
     pub time_zone: TimeZoneSetting,
+    /// `xmloption = document` (true) or `content` (false, the default).
+    pub xml_option_document: bool,
 }
 
 impl Default for IoConfig {
@@ -209,6 +224,7 @@ impl Default for IoConfig {
             extra_float_digits: 1,
             bytea_output: ByteaOutput::Hex,
             time_zone: TimeZoneSetting::Utc,
+            xml_option_document: false,
         }
     }
 }

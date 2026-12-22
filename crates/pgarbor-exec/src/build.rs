@@ -8,9 +8,9 @@
 //!    numbered after the main tree in `id` order, then CTEs in `id` order; `explain_exec` maps the
 //!    resulting `PlanStream::actuals()` vector onto the plan in exactly that order);
 //! 3. builds a `SubPlanRt` per `Plan::subplans` entry and a `CteRt` per `Plan::ctes` entry;
-//! 4. runs the data-modifying CTEs eagerly (`node_cte::run_modify_ctes`, only when the plan has any),
-//!    because PG executes them to completion even when unreferenced;
-//! 5. returns the resumable [`PlanStream`].
+//! 4. returns the resumable [`PlanStream`]. Nothing has executed yet: a plan that writes runs as a
+//!    whole on the first fetch, data-modifying CTEs first (PG runs them to completion even when
+//!    unreferenced).
 //! Per-node builders live in the `node_*` modules and have the signature
 //! `fn(node: &PlanNode, spec: &<NodeStruct>, b: &mut BuildCtx) -> Result<Box<dyn RowSource>>`:
 //! they COPY what they need out of the plan node (module `runtime` docs: operators own their data)
@@ -26,7 +26,7 @@ use crate::context::ExecContext;
 use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::{
-    modify, node_agg, node_basic, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
+    modify, node_agg, node_basic, node_bitmap, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
     node_setops, node_sort, node_window,
 };
 
@@ -73,6 +73,9 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
+        NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
+        NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
+        NodeKind::BitmapOr(inputs) => node_bitmap::build_bitmap_or(inputs, b),
         NodeKind::VirtualScan(n) => node_scan::build_virtual_scan(node, n, b),
         NodeKind::ValuesScan(n) => node_scan::build_values_scan(node, n, b),
         NodeKind::FunctionScan(n) => node_func::build_function_scan(node, n, b),
@@ -129,14 +132,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
             && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
     let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
-    if modify_ctes {
-        let outer = cx.stmt.view.clone();
-        cx.stmt.view = view.clone().or_else(|| outer.clone());
-        let ran = node_cte::run_modify_ctes(&mut Executor::new(&mut rt, cx));
-        cx.stmt.view = outer;
-        ran?;
-    }
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
+    stream.writes = modify_ctes
+        || matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     Ok(stream)
 }

@@ -119,6 +119,31 @@ pub fn lookup_func_exact(env: &CatalogEnv, name: &QName, args: &[Oid], missing_o
     Err(errors::function_does_not_exist(&func_signature(env, name, args)))
 }
 
+/// PG `LookupFuncWithArgs(OBJECT_FUNCTION, ..)`: a function by its argument types, or by its name
+/// alone when it is unique (42883 / 42725). A procedure is 42809 `p(integer) is not a function`.
+pub fn lookup_func_ref(env: &CatalogEnv, f: &FuncRef) -> Result<Oid> {
+    use pgarbor_types::catalog_data::ProcKind;
+    let cands = env.function_candidates(f.name.schema.as_deref(), &f.name.name)?;
+    let Some(args) = &f.args else {
+        return match cands.as_slice() {
+            [] => Err(errors::no_function_named("function", &f.name.display())),
+            [one] if one.kind == ProcKind::Procedure => {
+                Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{} is not a function", f.name.display())))
+            }
+            [one] => Ok(one.oid),
+            _ => Err(errors::function_name_not_unique(&f.name.display())),
+        };
+    };
+    let types = args.iter().map(|a| resolve_tn(env, a)).collect::<Result<Vec<Oid>>>()?;
+    match cands.iter().find(|c| c.arg_types == types) {
+        Some(c) if c.kind == ProcKind::Procedure => {
+            Err(errors::wrong_routine_kind(&func_signature(env, &f.name, &types), "function"))
+        }
+        Some(c) => Ok(c.oid),
+        None => Err(errors::function_does_not_exist(&func_signature(env, &f.name, &types))),
+    }
+}
+
 /// Return type of a builtin or user function.
 pub fn func_rettype(env: &CatalogEnv, f: Oid) -> Oid {
     if let Some(p) = pgarbor_types::catalog_data::builtin_proc(f) {

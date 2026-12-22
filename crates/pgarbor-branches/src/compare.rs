@@ -26,15 +26,16 @@
 //! A correct simpler fallback the implementer must keep as a test oracle: merge two full
 //! `RangeIter` scans. Unit tests must check `diff_trees` == fallback on randomized trees built with
 //! a `WriteTxn` (insert/delete random keys on a forked root, then compare).
-use crate::directory;
+use crate::record::{BranchRecord, ForkStatus};
+use crate::{directory, history};
 use crate::options::{BranchRef, CompareOptions};
-use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result};
+use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result, SqlState};
 use pgarbor_storage::btree::node::{decode_node, InternalNode, LeafNode, LeafValue, LeafValueRef, Node};
 use pgarbor_storage::btree::read::materialize;
 use pgarbor_storage::gc::trace::trace;
 use pgarbor_storage::{NamedRoot, PageSource, Snapshot};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Deepest tree a cursor follows before reporting a cycle (matches storage's walkers).
@@ -176,6 +177,122 @@ pub fn compare(snap: &Snapshot, a: &BranchRef, b: &BranchRef, opts: &CompareOpti
     })
 }
 
+// CONTRACT
+/// Changes of one key space since a fork point.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpaceChanges {
+    pub space: SpaceKind,
+    pub added: u64,
+    pub removed: u64,
+    pub changed: u64,
+    /// `change` is `added`, `removed` or `changed`.
+    pub samples: Vec<KeyDiffSample>,
+}
+
+// CONTRACT
+/// One branch of a [`SinceForkReport`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SinceForkSide {
+    pub branch: CompareSide,
+    pub spaces: Vec<SpaceChanges>,
+}
+
+// CONTRACT
+/// What each of two branches changed since one was forked from the other. No merge claim: a key
+/// counted on both sides was touched by both, whether or not the results agree.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SinceForkReport {
+    /// Name of the branch whose fork point is the common starting state.
+    pub forked: String,
+    pub fork_seq: CommitSeq,
+    pub a: SinceForkSide,
+    pub b: SinceForkSide,
+    /// Keys changed on both sides, per space (empty spaces omitted).
+    pub both: Vec<(SpaceKind, u64)>,
+    /// `max_differences` was hit on some side: all counts are lower bounds.
+    pub truncated: bool,
+}
+
+/// Compare branches `a` and `b` with the state one of them was forked from the other in. Errors:
+/// 55000 when neither was forked from the other, or the fork point is missing or released.
+/// `opts.include_pages` does not apply.
+pub fn compare_since_fork(
+    snap: &Snapshot,
+    a: &BranchRef,
+    b: &BranchRef,
+    opts: &CompareOptions,
+) -> Result<SinceForkReport> {
+    let dir = snap.directory();
+    let ra = directory::resolve(&dir, a)?;
+    let rb = directory::resolve(&dir, b)?;
+    // The fork of `child` from `source`. A record too old to know it names the source as parent.
+    let forked_from = |child: &BranchRecord, source: &BranchRecord| match child.fork_status() {
+        _ if child.id == source.id => None,
+        ForkStatus::Recorded(f) if f.source == source.id => Some(f.seq),
+        ForkStatus::NotRecorded if child.parent == Some(source.id) => Some(CommitSeq(0)),
+        _ => None,
+    };
+    let child = match (forked_from(&ra, &rb), forked_from(&rb, &ra)) {
+        // Each was reset to the other at some time: the later fork is the common state.
+        (Some(x), Some(y)) if x >= y => &ra,
+        (_, Some(_)) => &rb,
+        (Some(_), None) => &ra,
+        (None, None) => {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("neither of branches \"{}\" and \"{}\" was forked from the other", ra.name, rb.name),
+            ));
+        }
+    };
+    let (fork, base, databases) = history::retained_fork(child)?;
+    if !databases.is_empty() || !ra.extra_databases.is_empty() || !rb.extra_databases.is_empty() {
+        return Err(PgError::unimplemented("BR-06", "comparing branches with several databases"));
+    }
+
+    let mut a_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let (a_spaces, a_truncated) = walk_diff(snap, base, ra.data_root, opts, &mut |key| {
+        a_keys.insert(key.to_vec());
+    })?;
+    let mut both: BTreeMap<SpaceKind, u64> = BTreeMap::new();
+    let (b_spaces, b_truncated) = walk_diff(snap, base, rb.data_root, opts, &mut |key| {
+        if a_keys.contains(key) {
+            *both.entry(SpaceKind::of_key(key)).or_default() += 1;
+        }
+    })?;
+
+    let side = |rec: &BranchRecord, spaces: Vec<SpaceDiff>| SinceForkSide {
+        branch: CompareSide { id: rec.id, name: rec.name.clone(), root: rec.data_root, head_seq: rec.head_seq },
+        spaces: spaces.into_iter().map(changes_from_fork).collect(),
+    };
+    Ok(SinceForkReport {
+        forked: child.name.clone(),
+        fork_seq: fork.seq,
+        a: side(&ra, a_spaces),
+        b: side(&rb, b_spaces),
+        both: both.into_iter().collect(),
+        truncated: a_truncated || b_truncated,
+    })
+}
+
+/// Reword a diff whose `a` side is the fork point and whose `b` side is the branch.
+fn changes_from_fork(diff: SpaceDiff) -> SpaceChanges {
+    let mut samples = diff.samples;
+    for sample in &mut samples {
+        sample.change = match sample.change.as_str() {
+            "only_in_a" => "removed".to_string(),
+            "only_in_b" => "added".to_string(),
+            _ => "changed".to_string(),
+        };
+    }
+    SpaceChanges {
+        space: diff.space,
+        added: diff.only_in_b,
+        removed: diff.only_in_a,
+        changed: diff.changed,
+        samples,
+    }
+}
+
 /// One decoded node on a cursor stack.
 enum Frame {
     /// `lb` is the lower bound inherited by child 0 (empty = unbounded below).
@@ -281,15 +398,16 @@ enum Change {
 }
 
 /// Difference accumulator with the `max_differences` / sampling limits.
-struct Acc {
+struct Acc<'v> {
     spaces: BTreeMap<SpaceKind, SpaceDiff>,
     total: u64,
     max: u64,
     samples: usize,
     truncated: bool,
+    visit: &'v mut dyn FnMut(&[u8]),
 }
 
-impl Acc {
+impl Acc<'_> {
     /// Count one difference; `false` means the limit was hit and the walk must stop.
     fn record(&mut self, key: &[u8], change: Change) -> bool {
         if self.total >= self.max {
@@ -297,6 +415,7 @@ impl Acc {
             return false;
         }
         self.total += 1;
+        (self.visit)(key);
         let space = SpaceKind::of_key(key);
         let d = self.spaces.entry(space).or_insert_with(|| SpaceDiff {
             space,
@@ -373,6 +492,17 @@ enum Act {
 /// Structural diff of two trees of the same snapshot (algorithm in the module docs). Returns the
 /// per-space diffs (sorted, empty spaces omitted) and the `truncated` flag.
 pub fn diff_trees(snap: &Snapshot, a: PageId, b: PageId, opts: &CompareOptions) -> Result<(Vec<SpaceDiff>, bool)> {
+    walk_diff(snap, a, b, opts, &mut |_| {})
+}
+
+/// [`diff_trees`], also handing every counted key to `visit`.
+fn walk_diff(
+    snap: &Snapshot,
+    a: PageId,
+    b: PageId,
+    opts: &CompareOptions,
+    visit: &mut dyn FnMut(&[u8]),
+) -> Result<(Vec<SpaceDiff>, bool)> {
     if a == b {
         return Ok((Vec::new(), false));
     }
@@ -384,6 +514,7 @@ pub fn diff_trees(snap: &Snapshot, a: PageId, b: PageId, opts: &CompareOptions) 
         max: opts.max_differences,
         samples: opts.samples_per_space,
         truncated: false,
+        visit,
     };
     loop {
         ca.settle();

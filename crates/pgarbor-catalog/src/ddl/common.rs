@@ -169,6 +169,9 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::TsDictionary => "text search dictionary",
+        ObjClass::Transform => "transform",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -383,7 +386,12 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let oid = addr.oid;
         match addr.class {
-            ObjClass::Relation | ObjClass::Rewrite => relation_owner(&snap, oid),
+            ObjClass::Relation => relation_owner(&snap, oid),
+            // A view's `_RETURN` rule has the view's OID; a user rule belongs to its relation.
+            ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
+                Some(r) => Ok(r.owner),
+                None => relation_owner(&snap, oid),
+            },
             ObjClass::Type => type_owner(&snap, oid),
             ObjClass::Namespace => match snap.namespace(oid) {
                 Some(n) => Ok(n.owner),
@@ -418,7 +426,10 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
-            | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
+            | ObjClass::Language
+            | ObjClass::EventTrigger
+            | ObjClass::TsConfig
+            | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
                 None => builtin_or_missing_owner(oid, class_word(addr.class)),
             },
@@ -437,7 +448,10 @@ impl<'a> CatalogTxn<'a> {
                 Some((_, name, kind)) => (relkind_word(kind), name.to_string()),
                 None => return Err(errors::cache_lookup_failed("relation", oid)),
             },
-            ObjClass::Rewrite => ("view", relation_name(snap, oid)),
+            ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
+                Some(r) => ("relation", r.name.clone()),
+                None => ("view", relation_name(snap, oid)),
+            },
             ObjClass::Type => {
                 let env = self.env()?;
                 let shown = match snap.user_type(oid) {
@@ -478,7 +492,10 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
-            | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
+            | ObjClass::Language
+            | ObjClass::EventTrigger
+            | ObjClass::TsConfig
+            | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
                 None => (class_word(addr.class), oid.to_string()),
             },

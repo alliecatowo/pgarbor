@@ -36,6 +36,7 @@ use pgarbor_core::BackendState;
 use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
 use pgarbor_types::{oids, Datum};
 
+use crate::txn_block::BlockState;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::types::{SimpleQueryOutput, StatementOutput, StatementResult, TxnStatus};
@@ -81,6 +82,12 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
         Datum::Jsonb(_) => oids::JSONB,
         Datum::Oid(_) => oids::OID,
         Datum::Char(_) => oids::CHAR,
+        Datum::Range(r) => r.type_oid,
+        Datum::Multirange(m) => m.type_oid,
+        Datum::Geo(geo) => geo.type_oid(),
+        Datum::Inet(_) => oids::INET,
+        Datum::MacAddr(_) => oids::MACADDR,
+        Datum::MacAddr8(_) => oids::MACADDR8,
         Datum::Array(_) | Datum::Record(_) => {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -101,7 +108,7 @@ impl Session {
     /// Output errors become the statement ErrorResponse, matching wire query behavior.
     pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
     where F: FnMut(&Session, &StatementResult) -> Result<()> {
-        self.set_activity(BackendState::Active, Some(sql));
+        let started = self.set_activity(BackendState::Active, Some(sql));
         let mut out = SimpleQueryOutput {
             statements: Vec::new(),
             error: None,
@@ -127,7 +134,7 @@ impl Session {
                 let implicit = statements.len() > 1;
                 let count = statements.len();
                 for (index, raw) in statements.iter().enumerate() {
-                    match self.run_query_statement(raw, implicit, index + 1 == count, &mut check_output) {
+                    match self.run_query_statement(raw, started, implicit, index + 1 == count, &mut check_output) {
                         Ok(output) => out.statements.push(output),
                         Err(failure) => {
                             // Step 4f: the remaining statements are skipped.
@@ -150,13 +157,20 @@ impl Session {
     fn run_query_statement(
         &mut self,
         raw: &SimpleStatement,
+        started: u64,
         implicit: bool,
         last: bool,
         check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
     ) -> std::result::Result<StatementOutput, StepFailure> {
         // 4b: Idle -> Started.
+        let begins = self.block == BlockState::Idle;
         if let Err(error) = self.ensure_txn() {
             return Err(StepFailure { error, notices: Vec::new() });
+        }
+        // PostgreSQL: a transaction begun by a Query message starts when the message arrived, so
+        // `now()` and `statement_timestamp()` agree there.
+        if begins {
+            self.handle.shared().update_activity(|a| a.xact_start_ms = Some(started));
         }
         // 4c: every statement of the string starts (or continues) the implicit block.
         if implicit {
@@ -222,7 +236,7 @@ impl Session {
     }
 
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
-    fn set_activity(&self, state: BackendState, query: Option<&str>) {
+    fn set_activity(&self, state: BackendState, query: Option<&str>) -> u64 {
         let now = now_unix_ms();
         self.handle.shared().update_activity(|a| {
             a.state = state;
@@ -232,6 +246,7 @@ impl Session {
                 a.query_start_ms = Some(now);
             }
         });
+        now
     }
 
     /// `simple_query_raw` returning the first error as `Err`.

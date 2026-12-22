@@ -55,13 +55,15 @@
 //!   NULL in the bound argument list.
 use pgarbor_catalog::builtin::{self, BuiltinLanguage};
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
-use pgarbor_catalog::{CatalogEnv, StoredExpr};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{CastContext, ProcKind};
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
+use pgarbor_types::TypeEnv;
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
     ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
@@ -115,7 +117,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
-    let lang = find_language(&name)?;
+    let lang = find_language(b.env.snapshot(), &name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
         return Err(PgError::new(
@@ -123,7 +125,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
             format!("language \"{name}\" does not support inline code execution"),
         ));
     }
-    Ok(BoundStatement::Do(BoundDo { language: name, code: code.to_string() }))
+    Ok(BoundStatement::Do(BoundDo { language: lang.name.to_string(), code: code.to_string() }))
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -144,17 +146,21 @@ fn at(mut e: PgError, pos: Option<u32>) -> PgError {
     e
 }
 
-/// `builtin::LANGUAGES` lookup by (folded) name: 42704 `language "x" does not exist`.
-fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
+/// The language the catalog calls `name`, which ALTER LANGUAGE may have changed: 42704
+/// `language "x" does not exist`. The result is the built-in implementation behind it.
+fn find_language(snapshot: &CatalogSnapshot, name: &str) -> Result<&'static BuiltinLanguage> {
+    let lang = snapshot
+        .language_by_name(name)
+        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))?;
     builtin::LANGUAGES
         .iter()
-        .find(|l| l.name == name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
+        .find(|l| l.oid == lang.oid)
+        .ok_or_else(|| unsupported(&format!("functions in language {name}")))
 }
 
 /// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
-fn resolve_language(name: &str) -> Result<&'static BuiltinLanguage> {
-    let lang = find_language(name)?;
+fn resolve_language(snapshot: &CatalogSnapshot, name: &str) -> Result<&'static BuiltinLanguage> {
+    let lang = find_language(snapshot, name)?;
     if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
         return Err(unsupported(&format!("{} language functions", lang.name)));
     }
@@ -284,6 +290,7 @@ fn bind_create_default(b: &mut Binder<'_>, e: &Expr, ty: Oid, pos: Option<u32>) 
 
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
 fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<BoundExpr> {
+    let _stored = b.env.enter_stored(&sd.sql, &sd.depends_on);
     with_empty_scope(b, |b| {
         let e = parse_expr_text(&sd.sql)?;
         let bound = bind_expr(b, &e, ExprCtx::column_default())?;
@@ -293,47 +300,13 @@ fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<B
 
 /// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
 /// of a family that can deduce it. 42P13 `cannot determine result data type` with the PG DETAIL text.
-fn check_polymorphic_result(b: &Binder<'_>, ret: Oid, in_types: &[Oid]) -> Result<()> {
-    let has = |list: &[Oid]| in_types.iter().any(|t| list.contains(t));
-    let (ok, want) = match ret {
-        oids::ANYRANGE | oids::ANYMULTIRANGE => (
-            has(&[oids::ANYRANGE, oids::ANYMULTIRANGE]),
-            "anyrange or anymultirange",
-        ),
-        oids::ANYCOMPATIBLERANGE | oids::ANYCOMPATIBLEMULTIRANGE => (
-            has(&[oids::ANYCOMPATIBLERANGE, oids::ANYCOMPATIBLEMULTIRANGE]),
-            "anycompatiblerange or anycompatiblemultirange",
-        ),
-        oids::ANYELEMENT | oids::ANYARRAY | oids::ANYNONARRAY | oids::ANYENUM => (
-            has(&[
-                oids::ANYELEMENT,
-                oids::ANYARRAY,
-                oids::ANYNONARRAY,
-                oids::ANYENUM,
-                oids::ANYRANGE,
-                oids::ANYMULTIRANGE,
-            ]),
-            "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange",
-        ),
-        oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLEARRAY | oids::ANYCOMPATIBLENONARRAY => (
-            has(&[
-                oids::ANYCOMPATIBLE,
-                oids::ANYCOMPATIBLEARRAY,
-                oids::ANYCOMPATIBLENONARRAY,
-                oids::ANYCOMPATIBLERANGE,
-                oids::ANYCOMPATIBLEMULTIRANGE,
-            ]),
-            "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange",
-        ),
-        _ => return Ok(()),
-    };
-    if ok {
-        return Ok(());
+fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
+    match undetermined_result_detail(ret, in_types) {
+        None => Ok(()),
+        Some(detail) => {
+            Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(detail))
+        }
     }
-    Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(format!(
-        "A result of type {} requires at least one input of type {want}.",
-        b.type_name(TypeId::of(ret))
-    )))
 }
 
 /// PG `ProcedureCreate` / `sql_validator`: a SQL-language function cannot take a pseudo-type argument,
@@ -1707,7 +1680,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         None if inline_body => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    let lang = resolve_language(&lang_name)?;
+    let lang = resolve_language(b.env.snapshot(), &lang_name)?;
 
     // Result type: RETURNS, else the OUT parameters' type.
     let declared_ret: Option<(Oid, bool)> = match &cf.return_type {
@@ -1833,7 +1806,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let in_types: Vec<Oid> = specs.iter().filter(|p| p.is_input()).map(|p| p.type_oid).collect();
     let n_defaults = specs.iter().filter(|p| p.default.is_some()).count();
     // PG ProcedureCreate: a polymorphic result must be deducible from the inputs (before the duplicate check).
-    check_polymorphic_result(b, ret, &in_types)?;
+    check_polymorphic_result(ret, &in_types)?;
     let existing = env
         .snapshot()
         .functions_in_namespace(ns, &qn.name)
@@ -1850,8 +1823,11 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     }
     // Language validators reject invalid trigger signatures before checking the body.
     if lang.oid == LANG_SQL {
-        if ret == oids::TRIGGER {
-            return Err(invalid_fn_def("SQL functions cannot return type trigger"));
+        // PG `fmgr_sql_validator`: of the pseudo-types only record, void and the polymorphic ones.
+        let env: &dyn TypeEnv = b.env;
+        let pseudo = env.type_info(ret).is_some_and(|t| t.is_pseudo());
+        if pseudo && ret != oids::RECORD && ret != oids::VOID && !is_polymorphic(ret) {
+            return Err(invalid_fn_def(format!("SQL functions cannot return type {}", b.type_name(TypeId::of(ret)))));
         }
         check_sql_arg_types(b, &specs)?;
     }
@@ -1860,7 +1836,11 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
-    if let Some((e, text)) = &sql_check {
+    if lang.name == "plpgsql" && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
+        return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
+            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
+    }
+    if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {
         check_sql_body(b, &qn.name, &specs, e, text, lang, ret)?;
         check_plpgsql_body(b, e, text, lang, &specs)?;
     }
@@ -1937,7 +1917,7 @@ fn create_procedure(
         Some(id) => b.ident(id),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    resolve_language(&lang_name)?;
+    resolve_language(b.env.snapshot(), &lang_name)?;
     Err(PgError::unimplemented(
         "SQL-37",
         "CREATE PROCEDURE body: sqlparser keeps ConditionalStatements, not the procedure body text",
@@ -2480,14 +2460,16 @@ mod tests {
 
     #[test]
     fn language_lookup() {
-        let sql = find_language("sql").unwrap();
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let snapshot = env.snapshot();
+        let sql = find_language(snapshot, "sql").unwrap();
         assert_eq!(sql.oid, LANG_SQL);
         assert_eq!(sql.inline_handler, 0);
-        let plpgsql = find_language("plpgsql").unwrap();
+        let plpgsql = find_language(snapshot, "plpgsql").unwrap();
         assert_ne!(plpgsql.inline_handler, 0);
-        let e = find_language("nosuch").unwrap_err();
+        let e = find_language(snapshot, "nosuch").unwrap_err();
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "language \"nosuch\" does not exist");
-        assert!(resolve_language("c").is_err());
+        assert!(resolve_language(snapshot, "c").is_err());
     }
 }

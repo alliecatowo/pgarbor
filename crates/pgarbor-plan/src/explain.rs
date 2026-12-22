@@ -202,7 +202,10 @@ fn join_word(join_type: JoinType) -> Option<&'static str> {
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Result(_) => "Result".to_string(),
-        NodeKind::SeqScan(s) => format!("Seq Scan on {}", rel_display(&s.table, verbose)?),
+        NodeKind::SeqScan(s) => {
+            let kind = if s.sample.is_some() { "Sample Scan" } else { "Seq Scan" };
+            format!("{kind} on {}", rel_display(&s.table, verbose)?)
+        }
         NodeKind::IndexScan(s) => {
             let head = match s.direction {
                 ScanDirection::Forward => "Index Scan",
@@ -210,6 +213,9 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             };
             format!("{head} using {} on {}", s.index.name, rel_display(&s.table, verbose)?)
         }
+        NodeKind::BitmapHeapScan(s) => format!("Bitmap Heap Scan on {}", rel_display(&s.table, verbose)?),
+        NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
+        NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
         NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
@@ -582,6 +588,12 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(s.index_cond.iter());
             exprs.extend(s.filter.iter());
         }
+        NodeKind::BitmapHeapScan(s) => {
+            exprs.extend(s.recheck.iter());
+            exprs.extend(s.filter.iter());
+        }
+        NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -877,6 +889,8 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             None => match &node.kind {
                 NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
                 NodeKind::ProjectSet(p) => Some((p.exprs.as_slice(), level)),
+                // A bitmap has no target list; its `vars` only name the columns of `Index Cond`.
+                NodeKind::BitmapIndexScan(_) => None,
                 _ if node.vars.is_empty() => None,
                 _ => Some((node.vars.as_slice(), level)),
             },
@@ -910,13 +924,31 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             }
             push_filter(st, &mut props, "Filter", None, &pend_var, sc_up)?;
         }
-        NodeKind::SeqScan(s) => push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::SeqScan(s) => {
+            if let Some(sample) = &s.sample {
+                let mut text = format!("{} ({})", sample.method.name(), render_one(st, &sample.percent, sc_scan)?);
+                if let Some(seed) = &sample.repeatable {
+                    text.push_str(&format!(" REPEATABLE ({})", render_one(st, seed, sc_scan)?));
+                }
+                props.push(prop_text("Sampling", text));
+            }
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
         NodeKind::IndexScan(s) => {
             if !s.index_cond.is_empty() {
                 let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
                 props.push(prop_text("Index Cond", text));
             }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
+        NodeKind::BitmapHeapScan(s) => {
+            let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
+            props.push(prop_text("Recheck Cond", text));
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
+        NodeKind::BitmapIndexScan(s) => {
+            let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
+            props.push(prop_text("Index Cond", text));
         }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
@@ -1046,6 +1078,7 @@ mod tests {
 
     fn tref(name: &str, alias: &str) -> TableRef {
         TableRef {
+            check_as: None,
             oid: 16384,
             schema: "public".to_string(),
             name: name.to_string(),
@@ -1056,7 +1089,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true] };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true], sample: None, };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 

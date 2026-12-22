@@ -47,7 +47,7 @@ pub use savepoint::Savepoint;
 pub use sequence::{SequenceParams, SequenceState, SequenceStore};
 pub use session::{Activity, BackendState, Interrupts, SessionHandle, SessionRegistry, SessionShared};
 pub use txn::Txn;
-pub use txn_kv::TxnKv;
+pub use txn_kv::{FrozenView, TxnKv};
 pub use types::{
     AcquireResult, CommitOutcome, IsolationLevel, LockOutcome, SessionId, SubXactId, TxnKind, TxnOptions, TxnState,
     WaitLimits, WaitPolicy,

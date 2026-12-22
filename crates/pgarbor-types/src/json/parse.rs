@@ -75,6 +75,25 @@ pub fn parse_json_value(s: &str) -> Result<JsonValue> {
     run::<ValueBuilder>(s)
 }
 
+/// Whether any object in the value repeats a key.
+pub fn has_duplicate_keys(v: &JsonValue) -> bool {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            JsonValue::Array(items) => stack.extend(items),
+            JsonValue::Object(pairs) => {
+                let mut seen = std::collections::HashSet::new();
+                if !pairs.iter().all(|(k, _)| seen.insert(k.as_str())) {
+                    return true;
+                }
+                stack.extend(pairs.iter().map(|(_, v)| v));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Escape a string as a JSON string literal including quotes (PG `escape_json`):
 /// `"` → `\"`, `\` → `\\`, \b \f \n \r \t, other chars < 0x20 → `\u00XX` (lowercase hex), rest raw.
 pub fn escape_json(s: &str) -> String {
@@ -322,7 +341,8 @@ impl<'a> Scanner<'a> {
     /// `report_parse_error` + `json_errdetail`: the error for an unexpected current token.
     fn report(&self, ctx: Ctx) -> PgError {
         if self.cur.kind == Kind::End {
-            return syntax_error("The input string ended unexpectedly.".to_string());
+            let end = self.src.len();
+            return self.context(syntax_error("The input string ended unexpectedly.".to_string()), end, false);
         }
         let t = self.slice(self.cur.start, self.cur.end);
         let detail = match ctx {
@@ -334,7 +354,31 @@ impl<'a> Scanner<'a> {
             Ctx::ObjectNext => format!("Expected \",\" or \"}}\", but found \"{t}\"."),
             Ctx::End => format!("Expected end of input, but found \"{t}\"."),
         };
-        syntax_error(detail)
+        self.context(syntax_error(detail), self.cur.end, true)
+    }
+
+    /// PG `report_json_context`: the offending line up to `end` (the end of the bad token), cut to
+    /// less than 50 bytes. `more` appends "..." when input follows on the same line.
+    fn context(&self, err: PgError, end: usize, more: bool) -> PgError {
+        let upto = self.src.get(..end).unwrap_or(self.src);
+        let line = 1 + upto.bytes().filter(|&c| c == b'\n').count();
+        let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
+        let mut start = line_start;
+        while upto.len() - start >= 50 {
+            start += upto.get(start..).and_then(|t| t.chars().next()).map_or(1, char::len_utf8);
+        }
+        if start - line_start <= 3 {
+            start = line_start;
+        }
+        let prefix = if start > line_start { "..." } else { "" };
+        let rest = self.src.as_bytes().get(upto.len());
+        let suffix = if more && !matches!(rest, None | Some(b'\n' | b'\r')) { "..." } else { "" };
+        err.with_context_line(format!("JSON data, line {line}: {prefix}{}{suffix}", self.slice(start, upto.len())))
+    }
+
+    /// End offset of the character starting at `s`.
+    fn char_end(&self, s: usize) -> usize {
+        s + self.src.get(s..).and_then(|t| t.chars().next()).map_or(1, char::len_utf8)
     }
 
     /// Consume a `Str` token that is the current token, then the `:` after it.
@@ -346,13 +390,15 @@ impl<'a> Scanner<'a> {
     }
 
     fn invalid_token(&self, start: usize, end: usize) -> PgError {
-        syntax_error(format!("Token \"{}\" is invalid.", self.slice(start, end)))
+        let err = syntax_error(format!("Token \"{}\" is invalid.", self.slice(start, end)));
+        self.context(err, end, true)
     }
 
     fn escape_invalid(&self, s: usize) -> PgError {
         // The escaped character, whole (it may be multi-byte).
         let len = self.src.get(s..).and_then(|t| t.chars().next()).map_or(1, |c| c.len_utf8());
-        syntax_error(format!("Escape sequence \"\\{}\" is invalid.", self.slice(s, s + len)))
+        let err = syntax_error(format!("Escape sequence \"\\{}\" is invalid.", self.slice(s, s + len)));
+        self.context(err, s + len, true)
     }
 
     /// Lex the next token starting at `self.pos` (json_lex).
@@ -485,7 +531,7 @@ impl<'a> Scanner<'a> {
             let c = b[s];
             if c == b'"' {
                 if hi.is_some() {
-                    return Err(low_surrogate_error());
+                    return Err(self.context(low_surrogate_error(), s + 1, true));
                 }
                 return Ok((s + 1, out));
             }
@@ -504,13 +550,13 @@ impl<'a> Scanner<'a> {
                         }
                         match hex_value(b[s]) {
                             Some(d) => ch = ch * 16 + d,
-                            None => return Err(escape_format_error()),
+                            None => return Err(self.context(escape_format_error(), self.char_end(s), true)),
                         }
                     }
                     if decode {
                         if (0xD800..=0xDBFF).contains(&ch) {
                             if hi.is_some() {
-                                return Err(high_surrogate_error());
+                                return Err(self.context(high_surrogate_error(), s + 1, true));
                             }
                             hi = Some(ch);
                             s += 1;
@@ -519,24 +565,24 @@ impl<'a> Scanner<'a> {
                         if (0xDC00..=0xDFFF).contains(&ch) {
                             match hi.take() {
                                 Some(h) => ch = 0x10000 + ((h - 0xD800) << 10) + (ch - 0xDC00),
-                                None => return Err(low_surrogate_error()),
+                                None => return Err(self.context(low_surrogate_error(), s + 1, true)),
                             }
                         }
                         if hi.is_some() {
-                            return Err(low_surrogate_error());
+                            return Err(self.context(low_surrogate_error(), s + 1, true));
                         }
                         if ch == 0 {
-                            return Err(untranslatable_error());
+                            return Err(self.context(untranslatable_error(), s + 1, true));
                         }
                         match char::from_u32(ch) {
                             Some(chr) => out.push(chr),
-                            None => return Err(low_surrogate_error()),
+                            None => return Err(self.context(low_surrogate_error(), s + 1, true)),
                         }
                     }
                     s += 1;
                 } else if decode {
                     if hi.is_some() {
-                        return Err(low_surrogate_error());
+                        return Err(self.context(low_surrogate_error(), self.char_end(s), true));
                     }
                     let chr = match e {
                         b'"' => '"',
@@ -560,15 +606,13 @@ impl<'a> Scanner<'a> {
             } else {
                 // A run of ordinary characters up to the next quote or backslash.
                 if hi.is_some() {
-                    return Err(low_surrogate_error());
+                    return Err(self.context(low_surrogate_error(), self.char_end(s), true));
                 }
                 let mut p = s;
                 while p < n && b[p] != b'"' && b[p] != b'\\' {
                     if b[p] <= 31 {
-                        return Err(syntax_error(format!(
-                            "Character with value 0x{:02x} must be escaped.",
-                            b[p]
-                        )));
+                        let err = syntax_error(format!("Character with value 0x{:02x} must be escaped.", b[p]));
+                        return Err(self.context(err, p, true));
                     }
                     p += 1;
                 }

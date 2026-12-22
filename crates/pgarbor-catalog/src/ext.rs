@@ -389,6 +389,52 @@ pub fn encoding_name(enc: i32) -> &'static str {
     ENCODINGS.iter().find(|(e, _)| *e == enc).map(|(_, n)| *n).unwrap_or("")
 }
 
+// ------------------------------------------------------------------ languages
+
+fn builtin_language(l: &builtin::BuiltinLanguage) -> Language {
+    Language {
+        oid: l.oid,
+        name: l.name.to_string(),
+        owner: l.owner,
+        is_pl: l.is_pl,
+        trusted: l.trusted,
+        call_handler: l.call_handler,
+        inline_handler: l.inline_handler,
+        validator: l.validator,
+        acl: None,
+    }
+}
+
+/// What runs the functions of a language. PG calls the language's handler, so the engine follows
+/// the handler and not the language's name: a language made with
+/// `CREATE LANGUAGE x HANDLER plpgsql_call_handler` is PL/pgSQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanguageEngine {
+    Internal,
+    C,
+    Sql,
+    PlPgSql,
+    /// A handler PGArbor has no engine for.
+    Unknown,
+}
+
+impl Language {
+    pub fn engine(&self) -> LanguageEngine {
+        match (self.oid, self.call_handler) {
+            (builtin::LANG_INTERNAL, _) => LanguageEngine::Internal,
+            (builtin::LANG_C, _) => LanguageEngine::C,
+            (builtin::LANG_SQL, _) => LanguageEngine::Sql,
+            (_, builtin::PLPGSQL_CALL_HANDLER) => LanguageEngine::PlPgSql,
+            _ => LanguageEngine::Unknown,
+        }
+    }
+}
+
+/// 42704 `language "x" does not exist`.
+pub fn language_does_not_exist(name: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist"))
+}
+
 // ------------------------------------------------------------------ snapshot accessors
 
 impl CatalogSnapshot {
@@ -444,6 +490,18 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// Event triggers, in the order they fire (by name).
+    pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
+        let mut triggers: Vec<_> = self
+            .ext_objects()
+            .filter_map(|e| match e {
+                ExtObject::EventTrigger(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        triggers.into_iter()
+    }
     pub fn user_casts(&self) -> impl Iterator<Item = &CastDef> {
         self.ext_objects().filter_map(|e| match e {
             ExtObject::Cast(c) => Some(c),
@@ -491,6 +549,46 @@ impl CatalogSnapshot {
             Some(ExtObject::Extension(x)) => Some(x),
             _ => None,
         }
+    }
+    /// Every `pg_language` row in OID order: the builtin ones, replaced by their stored row when it
+    /// was altered, and the user languages.
+    pub fn languages(&self) -> Vec<Language> {
+        let mut out: Vec<Language> = builtin::LANGUAGES
+            .iter()
+            .filter(|l| !matches!(self.data().ext.get(&l.oid), Some(ExtObject::Language(_))))
+            .map(builtin_language)
+            .collect();
+        out.extend(self.ext_objects().filter_map(|e| match e {
+            ExtObject::Language(l) => Some(l.clone()),
+            _ => None,
+        }));
+        out.sort_by_key(|l| l.oid);
+        out
+    }
+    pub fn language(&self, oid: Oid) -> Option<Language> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::Language(l)) => Some(l.clone()),
+            _ => builtin::LANGUAGES.iter().find(|l| l.oid == oid).map(builtin_language),
+        }
+    }
+    pub fn language_by_name(&self, name: &str) -> Option<Language> {
+        self.languages().into_iter().find(|l| l.name == name)
+    }
+    pub fn transforms(&self) -> impl Iterator<Item = &Transform> {
+        self.ext_objects().filter_map(|e| match e {
+            ExtObject::Transform(t) => Some(t),
+            _ => None,
+        })
+    }
+    pub fn transform(&self, oid: Oid) -> Option<&Transform> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::Transform(t)) => Some(t),
+            _ => None,
+        }
+    }
+    /// The transform of a type in a language (`pg_transform_type_lang_index`).
+    pub fn transform_for(&self, type_oid: Oid, language: Oid) -> Option<&Transform> {
+        self.transforms().find(|t| t.type_oid == type_oid && t.language == language)
     }
     /// The extension an object is a member of (`pg_depend` deptype `e`).
     pub fn extension_member_of(&self, addr: &ObjectAddress) -> Option<Oid> {
@@ -712,6 +810,15 @@ impl CatalogEnv {
             return builtin_opfamilies().into_iter().find(|f| f.oid == oid);
         }
         None
+    }
+
+    /// C symbol of a function compiled into the server: a builtin, or a user function in
+    /// `LANGUAGE internal`.
+    pub fn internal_symbol(&self, func: Oid) -> Option<&str> {
+        if let Some(p) = pgarbor_types::catalog_data::builtin_proc(func) {
+            return (p.lang == builtin::LANG_INTERNAL).then_some(p.prosrc);
+        }
+        self.snapshot().function(func).filter(|f| f.language == builtin::LANG_INTERNAL).map(|f| f.body.as_str())
     }
 
     pub fn opclass_info(&self, oid: Oid) -> Option<OpClassInfo> {
@@ -1104,6 +1211,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             }
             None => None,
         },
+        ObjClass::EventTrigger => {
+            env.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| format!("event trigger {}", t.name))
+        }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
@@ -1114,7 +1224,23 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(e) => Some(format!("extension {}", e.name)),
             None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
         },
-        ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|c| format!("text search configuration {}", c.name)),
+        ObjClass::TsConfig => match env.ts_config_by_oid(oid) {
+            Some(c) => Some(format!("text search configuration {}", env.ts_display_name(c.namespace, &c.name, env.ts_config_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsDictionary => match env.ts_dict_by_oid(oid) {
+            Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
+        ObjClass::Transform => match env.snapshot().transform(oid) {
+            Some(t) => Some(format!(
+                "transform for {} language {}",
+                format_type(env, t.type_oid, -1)?,
+                env.snapshot().language(t.language).map(|l| l.name).unwrap_or_default()
+            )),
+            None => None,
+        },
         _ => return Ok(None),
     };
     Ok(Some(s))
@@ -1130,10 +1256,14 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::AmOp => env.amop_row(oid).map(|_| "operator of access method"),
         ObjClass::AmProc => env.amproc_row(oid).map(|_| "function of access method"),
         ObjClass::Conversion => env.conversion_info(oid).map(|_| "conversion"),
+        ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
+        ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
+        ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
+        ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         _ => return None,
     })
 }
@@ -1158,6 +1288,11 @@ impl CatalogEnv {
             ObjClass::Conversion => self.conversion_info(oid).map(|c| (c.owner, "conversion", c.name)),
             ObjClass::Collation => self.collation_info(oid).map(|c| (c.owner, "collation", c.name)),
             ObjClass::TsConfig => self.ts_config_by_oid(oid).map(|c| (c.owner, "text search configuration", c.name)),
+            ObjClass::EventTrigger => {
+                self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
+            }
+            ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
+            ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),
                 None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| (e.owner, "extension", e.name.to_string())),

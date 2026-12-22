@@ -49,7 +49,7 @@ use pgarbor_types::TypeId;
 use super::context::Binder;
 use super::stored::virtual_generation_exprs;
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, RangeEntry, RangeKind, WindowDef};
+use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
 use crate::names::QualName;
 
 /// What kind of statement owns the scope (affects which pseudo columns/hidden rules apply).
@@ -104,6 +104,16 @@ pub struct NsItem {
     pub lateral_only: bool,
     /// May be referenced by a LATERAL item (set while processing the FROM list).
     pub lateral_ok: bool,
+    /// The item is the view a DML statement modifies: `columns` are the view's, while the range entry is the
+    /// view's base table.
+    pub view: Option<ViewRow>,
+}
+
+/// The view behind a DML target item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewRow {
+    pub oid: pgarbor_common::Oid,
+    pub rowtype: pgarbor_common::Oid,
 }
 
 /// Grouping facts the aggregate checker needs; filled by `group::bind_group_by`.
@@ -467,6 +477,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         cols_visible,
         lateral_only: false,
         lateral_ok: false,
+        view: None,
     })
 }
 
@@ -684,27 +695,21 @@ fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<Ty
     }
 }
 
+/// The whole row of an item whose columns are not all stored: a view that is a DML target, or a table with
+/// virtual columns.
 /// The scan's physical tuple stores NULL in virtual slots. Use the namespace expressions
 /// already bound for this alias, and keep dropped slots aligned with the composite rowtype.
 /// A null-extended row from an outer join must stay NULL even if a generated expression
 /// returns a constant. Real rows with only NULL fields still have a tableoid.
 fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
-    use crate::ir::{CaseArm, CaseExpr, NullTest, RowExpr};
+    use crate::ir::RowExpr;
 
     let args = item.columns.iter().map(|c| {
         if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
     }).collect();
     let names = item.columns.iter().map(|c| c.name.clone()).collect();
     let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty);
-    let identity = BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID);
-    let missing = NullTest { arg: identity, is_null: true, row_semantics: false };
-    let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
-    let case = CaseExpr {
-        arg: None,
-        arms: vec![CaseArm { cond, result: BoundExpr::null(ty) }],
-        default: Some(Box::new(row)),
-    };
-    BoundExpr::new(ExprKind::Case(Box::new(case)), ty)
+    super::returning::null_unless_row(row, rt)
 }
 
 /// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
@@ -728,8 +733,12 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
             }
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
-        let ty = whole_row_type(b, entry, pos)?;
+        let ty = match item.view {
+            Some(view) => TypeId::of(view.rowtype),
+            None => whole_row_type(b, entry, pos)?,
+        };
         let (expr, origin) = match &entry.kind {
+            _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
             // The key encoder checks this shape's width against the value it is given.
             _ if ty == TypeId::RECORD => {
                 let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
@@ -885,6 +894,10 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
     let mut st = FuzzyState::new();
     for scope in b.scopes.iter().rev() {
         for rte in &scope.range_table {
+            if matches!(rte.kind, RangeKind::Relation { pseudo: Some(PseudoRelation::Old | PseudoRelation::New), .. }) {
+                // PG has no range entry for them.
+                continue;
+            }
             let penalty = match qualifier {
                 Some(q) => levenshtein_le(q, &rte.alias, MAX_FUZZY_DISTANCE + 1),
                 None => 0,

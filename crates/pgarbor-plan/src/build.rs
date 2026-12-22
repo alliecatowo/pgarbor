@@ -115,6 +115,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         let simplified = simplify_select_exprs(st, sel)?;
         let sel = &simplified;
         if grouped {
+            plan = expand_grouped_srfs(st, plan, sel)?;
             plan = agg::build_aggregate(st, plan, sel)?;
         }
         if !sel.windows.is_empty() {
@@ -154,7 +155,7 @@ fn select_exprs(sel: &BoundSelect) -> Vec<&BoundExpr> {
 fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect) -> Result<()> {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
-            if !matches!(scan.source, ScanSource::Table { .. }) {
+            if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
                 return Ok(());
             }
             let rt = scan.rt_index;
@@ -212,6 +213,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                     rt_index,
                     source: ScanSource::Table {
                         table: TableRef {
+                            check_as: entry.access.check_as,
                             oid: *oid,
                             schema: schema.clone(),
                             name: name.clone(),
@@ -247,6 +249,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .collect();
             ScanSource::Table {
                 table: TableRef {
+                    check_as: entry.access.check_as,
                     oid: *oid,
                     schema: schema.clone(),
                     name: name.clone(),
@@ -256,6 +259,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 },
                 is_virtual,
             }
+            .sampled(match &entry.kind {
+                RangeKind::Relation { sample, .. } => sample.clone(),
+                _ => None,
+            })
         }
         RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
         RangeKind::Function { funcs, with_ordinality } => {
@@ -496,6 +503,35 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, with_rowid: &[u32
             }
         }
     }
+}
+
+/// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
+/// below the aggregate: a `ProjectSet` appends the keys to the input row, and the aggregate then
+/// finds each key there by structural equality.
+fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
+    let mut keys: Vec<BoundExpr> = Vec::new();
+    for &idx in &sel.group_by.exprs {
+        if let Some(entry) = sel.target_list.get(idx) {
+            if entry.expr.contains_srf() {
+                keys.push(entry.expr.clone());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(input);
+    }
+    let mut exprs = input.vars.clone();
+    exprs.extend(keys);
+    let rels = input.rels.clone();
+    let level = input.level;
+    let n_visible = exprs.len();
+    Ok(LogicalPlan {
+        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf: true })),
+        vars: exprs,
+        out: Vec::new(),
+        rels,
+        level,
+    })
 }
 
 /// Step 6: `LogicalProject` over every target entry (junk entries last).
@@ -841,6 +877,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: "c".to_string(),
             columns: Vec::new(),
@@ -880,6 +917,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: "missing".to_string(),
             columns: Vec::new(),

@@ -1,0 +1,238 @@
+//! Bitmap scan nodes: `BitmapIndexScan` and `BitmapOr` produce rowid ranges (`index_method::Bitmap`),
+//! `BitmapHeapScan` reads the rows.
+//!
+//! The ranges travel as ordinary rows `(first rowid, last rowid, recheck)`, so these nodes are
+//! `RowSource`s like all others: EXPLAIN ANALYZE counts them and rescans reach them without a second
+//! protocol. The conditions of an index search are evaluated once per scan start.
+use std::rc::Rc;
+
+use pgarbor_catalog::model::common::acl_mode;
+use pgarbor_common::{PgError, Result};
+use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, PlanNode, ProbeTest};
+use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::{Datum, TypeId};
+
+use crate::build::BuildCtx;
+use crate::eval::{eval, eval_opt_qual, eval_qual};
+use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
+use crate::node_scan::{assign_cast, lock_scan_relation, needed_attnums, needed_mask, require_scannable};
+use crate::perm;
+use crate::rowstore::HeapCursor;
+use crate::runtime::{Executor, Row, RowSource};
+use crate::tabledesc::TableDesc;
+
+fn span_row(s: &Span) -> Row {
+    vec![Datum::Int8(s.lo as i64), Datum::Int8(s.hi as i64), Datum::Bool(s.recheck)]
+}
+
+fn row_span(row: &[Datum]) -> Result<Span> {
+    match row {
+        [Datum::Int8(lo), Datum::Int8(hi), Datum::Bool(recheck)] => {
+            Ok(Span { lo: *lo as u64, hi: *hi as u64, recheck: *recheck })
+        }
+        _ => Err(PgError::internal("bitmap heap scan got a row that is not a rowid range")),
+    }
+}
+
+// ------------------------------------------------------------------------------- bitmap producers
+
+/// A bitmap that is computed on the first `next` and then handed out range by range.
+struct BitmapSource {
+    kind: Producer,
+    out: Option<std::vec::IntoIter<Span>>,
+}
+
+enum Producer {
+    Index { td: Rc<TableDesc>, index: usize, probes: Vec<IndexProbe> },
+    Or(Vec<Box<dyn RowSource>>),
+}
+
+impl Producer {
+    fn compute(&mut self, ex: &mut Executor) -> Result<Bitmap> {
+        match self {
+            Producer::Index { td, index, probes } => {
+                let idx = &td.indexes[*index];
+                let mut conds = Vec::with_capacity(probes.len());
+                for p in probes.iter() {
+                    let column = usize::from(p.column);
+                    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+                        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+                    })?;
+                    match search_test(ex, &p.test, ty)? {
+                        Some(test) => conds.push(Search { column, test }),
+                        None => return Ok(Bitmap::default()),
+                    }
+                }
+                index_method::search(ex, idx, &conds)
+            }
+            Producer::Or(inputs) => {
+                let mut all = Bitmap::default();
+                for input in inputs {
+                    let mut one = Bitmap::default();
+                    while let Some(row) = input.next(ex)? {
+                        one.push(row_span(&row)?);
+                    }
+                    all = all.union(&one);
+                }
+                Ok(all)
+            }
+        }
+    }
+}
+
+/// Evaluate the value of a condition; `None` when it is NULL, which matches nothing.
+fn search_test(ex: &mut Executor, test: &ProbeTest, key: TypeId) -> Result<Option<SearchTest>> {
+    match test {
+        ProbeTest::Null(is_null) => Ok(Some(SearchTest::Null(*is_null))),
+        // The planner has already brought the value to a type the operator class compares.
+        ProbeTest::Op { strategy, value } => {
+            let v = eval(ex, value, &[])?;
+            Ok((!v.is_null()).then_some(SearchTest::Op(*strategy, v)))
+        }
+        ProbeTest::AnyOf { strategy, values } => match eval(ex, values, &[])? {
+            Datum::Null => Ok(None),
+            Datum::Array(a) => {
+                let elem = TypeId::of(a.elem);
+                let items =
+                    a.items.into_iter().filter(|v| !v.is_null()).map(|v| assign_cast(ex, v, elem, key));
+                Ok(Some(SearchTest::AnyOf(*strategy, items.collect::<Result<_>>()?)))
+            }
+            _ => Err(PgError::internal("index search = ANY argument is not an array")),
+        },
+    }
+}
+
+impl RowSource for BitmapSource {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let out = match &mut self.out {
+            Some(out) => out,
+            None => {
+                let spans = self.kind.compute(ex)?.spans().to_vec();
+                self.out.insert(spans.into_iter())
+            }
+        };
+        Ok(out.next().map(|s| span_row(&s)))
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.out = None;
+        if let Producer::Or(inputs) = &mut self.kind {
+            for input in inputs {
+                input.rescan(ex, params)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let td = b.table_desc(n.table.oid)?;
+    let index = td.indexes.iter().position(|i| i.oid == n.index.oid).ok_or_else(|| {
+        PgError::internal(format!("index \"{}\" of table \"{}\" is not maintained", n.index.name, n.table.name))
+    })?;
+    Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None }))
+}
+
+pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let inputs = inputs.iter().map(|i| b.child(i)).collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(BitmapSource { kind: Producer::Or(inputs), out: None }))
+}
+
+// ------------------------------------------------------------------------------------- heap side
+
+struct BitmapHeapSource {
+    td: Rc<TableDesc>,
+    source: Box<dyn RowSource>,
+    recheck: Vec<BoundExpr>,
+    filter: Option<BoundExpr>,
+    with_rowid: bool,
+    needed: Option<Vec<bool>>,
+    /// Rows of the current range.
+    cursor: HeapCursor,
+    /// Whether the rows of the current range need `recheck`; `None` = no current range.
+    current: Option<bool>,
+    locked: bool,
+    done: bool,
+    counter: u32,
+}
+
+impl BitmapHeapSource {
+    /// Next row of the bitmap that passes the recheck, or `None` at its end.
+    fn next_match(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        loop {
+            ex.tick(&mut self.counter)?;
+            let Some(recheck) = self.current else {
+                let Some(row) = self.source.next(ex)? else { return Ok(None) };
+                let span = row_span(&row)?;
+                self.cursor.seek(span.lo, span.hi);
+                self.current = Some(span.recheck);
+                continue;
+            };
+            let Some((rowid, mut row)) = self.cursor.next(ex, &self.td, self.needed.as_deref())? else {
+                self.current = None;
+                continue;
+            };
+            if self.with_rowid {
+                row.push(Datum::Int8(rowid as i64));
+            }
+            if !recheck || passes(ex, &self.recheck, &row)? {
+                return Ok(Some(row));
+            }
+        }
+    }
+}
+
+fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
+    for c in conds {
+        if !eval_qual(ex, c, row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl RowSource for BitmapHeapSource {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.locked {
+            lock_scan_relation(ex, self.td.oid, &self.td.name)?;
+            self.locked = true;
+        }
+        while let Some(row) = self.next_match(ex)? {
+            if eval_opt_qual(ex, &self.filter, &row)? {
+                return Ok(Some(row));
+            }
+        }
+        self.done = true;
+        Ok(None)
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.current = None;
+        self.locked = false;
+        self.done = false;
+        self.source.rescan(ex, params)
+    }
+}
+
+pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
+    require_scannable(b, n.table.oid, &n.table.name)?;
+    let td = b.table_desc(n.table.oid)?;
+    let source = b.child(&n.source)?;
+    Ok(Box::new(BitmapHeapSource {
+        source,
+        recheck: n.recheck.clone(),
+        filter: n.filter.clone(),
+        with_rowid: n.with_rowid,
+        needed: needed_mask(&n.needed),
+        cursor: HeapCursor::for_query(n.table.oid),
+        td,
+        current: None,
+        locked: false,
+        done: false,
+        counter: 0,
+    }))
+}

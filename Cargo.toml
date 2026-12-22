@@ -53,6 +53,7 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 md-5 = "0.10"
+unicode-normalization = { version = "=0.1.25", default-features = false }
 pbkdf2 = "0.12"
 libc = "0.2"
 tempfile = "3"

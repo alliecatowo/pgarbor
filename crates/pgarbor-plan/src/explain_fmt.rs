@@ -344,7 +344,7 @@ impl<'a> Builder<'a> {
             (Some(i), Some(stats)) => stats.nodes.get(i).copied(),
             _ => None,
         };
-        let is_append = matches!(node.kind, NodeKind::Append(_));
+        let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapOr(_));
         let is_binary = matches!(
             node.kind,
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::SetOp(_)
@@ -406,6 +406,12 @@ impl<'a> Builder<'a> {
         let verbose = self.opts.verbose;
         let (name, extra): (&str, Vec<(&'static str, Val)>) = match &node.kind {
             NodeKind::Result(_) => ("Result", Vec::new()),
+            NodeKind::SeqScan(s) if s.sample.is_some() => {
+                if self.opts.format != ExplainFormat::Text {
+                    return Err(PgError::unimplemented("SQL-23", "EXPLAIN of TABLESAMPLE in a non-text format"));
+                }
+                ("Sample Scan", table_extra(&s.table, verbose))
+            }
             NodeKind::SeqScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::IndexScan(s) => {
                 let dir = match s.direction {
@@ -416,6 +422,9 @@ impl<'a> Builder<'a> {
                 x.extend(table_extra(&s.table, verbose));
                 ("Index Scan", x)
             }
+            NodeKind::BitmapHeapScan(s) => ("Bitmap Heap Scan", table_extra(&s.table, verbose)),
+            NodeKind::BitmapIndexScan(s) => ("Bitmap Index Scan", vec![("Index Name", vstr(&s.index.name))]),
+            NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
             NodeKind::FunctionScan(s) => {
@@ -526,7 +535,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.exprs.iter());
             v.extend(n.one_time_filter.iter());
         }
-        NodeKind::SeqScan(n) => v.extend(n.filter.iter()),
+        NodeKind::SeqScan(n) => {
+            v.extend(n.sample.iter().flat_map(|s| s.exprs()));
+            v.extend(n.filter.iter());
+        }
         NodeKind::IndexScan(n) => {
             for k in &n.bounds.eq {
                 match k {
@@ -542,6 +554,12 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.index_cond.iter());
             v.extend(n.filter.iter());
         }
+        NodeKind::BitmapHeapScan(n) => {
+            v.extend(n.recheck.iter());
+            v.extend(n.filter.iter());
+        }
+        NodeKind::BitmapIndexScan(n) => v.extend(n.probes.iter().filter_map(|p| p.test.value())),
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
                 v.push(e);
@@ -939,6 +957,7 @@ mod tests {
 
     fn seq_scan_plan() -> Plan {
         let table = TableRef {
+            check_as: None,
             oid: 0,
             schema: "public".to_string(),
             name: "t".to_string(),
@@ -947,7 +966,7 @@ mod tests {
             col_types: Vec::new(),
         };
         let mut root = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: Vec::new() }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: Vec::new(), sample: None }),
             Vec::new(),
         );
         root.props.push(Prop { key: "Filter".to_string(), value: PropValue::Text("(a = 5)".to_string()) });

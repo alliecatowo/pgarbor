@@ -21,7 +21,7 @@ use sqlparser::ast::{Ident, Statement};
 
 use super::context::Binder;
 use super::from::relation_range_entry;
-use super::scope::{add_range_entry, NsColumn, NsItem};
+use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
@@ -78,7 +78,7 @@ impl ViewInfo {
 }
 
 /// Bind the stored definition of view `rel` (PG `ApplyRetrieveRule`).
-fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -98,6 +98,8 @@ fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
         _ => return Err(PgError::internal(format!("stored definition of view \"{}\" is not a query", rel.name))),
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+    let _stored = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
+    let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, &query, &names);
     b.expanding_views.pop();
@@ -142,6 +144,9 @@ fn query_detail(q: &BoundQuery) -> Option<&'static str> {
     }
     if sel.from.len() != 1 || !matches!(sel.from[0], FromItem::Range(_)) {
         return Some("Views that do not select from a single table or view are not automatically updatable.");
+    }
+    if sel.range_table.iter().any(|e| matches!(e.kind, RangeKind::Relation { sample: Some(_), .. })) {
+        return Some("Views containing TABLESAMPLE are not automatically updatable.");
     }
     None
 }
@@ -360,6 +365,7 @@ pub fn open_view_target(
         cols_visible: true,
         lateral_only: false,
         lateral_ok: false,
+        view: Some(ViewRow { oid: rel.oid, rowtype: rel.rowtype }),
     });
     let target = build_target_table(b, rel, bind_defaults)?;
     Ok((target, rt))
@@ -385,7 +391,7 @@ fn view_relation<'e>(b: &Binder<'e>, oid: Oid) -> Result<&'e Relation> {
 }
 
 /// PG `error_view_not_updatable`.
-fn view_error(kind: DmlKind, merge: bool, view: &str, detail: &str) -> PgError {
+pub(super) fn view_error(kind: DmlKind, merge: bool, view: &str, detail: &str) -> PgError {
     let (msg, hint) = match (kind, merge) {
         (DmlKind::Insert | DmlKind::Copy, false) => (
             format!("cannot insert into view \"{view}\""),
@@ -538,6 +544,7 @@ fn map_defaults(info: &ViewInfo, e: BoundExpr) -> Result<BoundExpr> {
 /// INSERT into a view (module docs).
 pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     let view = view_relation(b, ins.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Insert)?;
     let info = analyze_view(b, &view)?;
     // Columns the statement writes: supplied ones and omitted ones that have a view default.
     let mut modified: Vec<i16> = ins.columns.clone();
@@ -590,6 +597,7 @@ fn map_assignments(info: &ViewInfo, assignments: &mut [Assignment]) -> Result<()
 /// UPDATE of a view (module docs).
 pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     let view = view_relation(b, upd.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Update)?;
     let info = analyze_view(b, &view)?;
     let modified: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
@@ -606,6 +614,7 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
 /// DELETE from a view (module docs).
 pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let view = view_relation(b, del.target.oid)?.clone();
+    super::rule_rewrite::check_auto_update(&view, DmlKind::Delete)?;
     let info = analyze_view(b, &view)?;
     check_updatable(&info, &[DmlKind::Delete], false, &[])?;
     let tt = base_target(b, &info, &del.target, false)?;

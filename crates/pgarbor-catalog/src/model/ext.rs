@@ -1,8 +1,9 @@
 //! Extensibility catalog objects (amendment `pgarbor-catalog-09-extensibility-objects`):
 //! user operators (`pg_operator`), aggregate definitions (`pg_aggregate`), operator families and
 //! classes with their members (`pg_opfamily`, `pg_opclass`, `pg_amop`, `pg_amproc`), casts
-//! (`pg_cast`), conversions (`pg_conversion`), collations (`pg_collation`) and extensions
-//! (`pg_extension` + extension membership `pg_depend` rows with deptype `e`).
+//! (`pg_cast`), conversions (`pg_conversion`), collations (`pg_collation`), languages
+//! (`pg_language`), transforms (`pg_transform`) and extensions (`pg_extension` + extension
+//! membership `pg_depend` rows with deptype `e`).
 //!
 //! All of them are persisted under ONE object kind byte `b'x'` (`ObjKind::Ext`) as an
 //! externally-tagged serde enum [`ExtObject`]. OIDs come from the branch OID counter like every
@@ -11,7 +12,7 @@
 //! primary key): the proc row is a normal `Function` with `kind = Aggregate`.
 //!
 //! Plain data. New fields must be `#[serde(default)]`.
-use super::common::ObjectAddress;
+use super::common::{Acl, ObjectAddress};
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +150,21 @@ pub struct CastDef {
     pub method: u8,
 }
 
+/// `pg_event_trigger` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventTrigger {
+    pub oid: Oid,
+    pub name: String,
+    /// `ddl_command_start`, `ddl_command_end`, `sql_drop`, `table_rewrite`.
+    pub event: String,
+    pub owner: Oid,
+    pub func: Oid,
+    /// b'O' origin, b'R' replica, b'A' always, b'D' disabled.
+    pub enabled: u8,
+    /// Upper-cased command tags; empty fires for every tag.
+    pub tags: Vec<String>,
+}
+
 /// `pg_conversion` row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversion {
@@ -213,6 +229,46 @@ pub struct TsConfig {
     pub mappings: std::collections::BTreeMap<i32, Vec<Oid>>,
 }
 
+/// A text-search dictionary: a template and its `dictinitoption` text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsDict {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub template: Oid,
+    pub options: Option<String>,
+}
+
+/// `pg_language` row. Languages made with CREATE LANGUAGE have their own OID; a builtin language
+/// that was renamed, re-owned or granted is stored as a full row under its builtin OID and replaces
+/// the compiled-in one (amendment `pgarbor-catalog-languages`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Language {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    pub is_pl: bool,
+    pub trusted: bool,
+    pub call_handler: Oid,
+    /// 0 = no DO support.
+    pub inline_handler: Oid,
+    /// 0 = function bodies are not checked.
+    pub validator: Oid,
+    #[serde(default)]
+    pub acl: Option<Acl>,
+}
+
+/// `pg_transform` row; `from_sql` / `to_sql` are 0 for a direction that was not given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transform {
+    pub oid: Oid,
+    pub type_oid: Oid,
+    pub language: Oid,
+    pub from_sql: Oid,
+    pub to_sql: Oid,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -225,6 +281,11 @@ pub enum ExtObject {
     Collation(Collation),
     Extension(Extension),
     TsConfig(TsConfig),
+    TsDict(TsDict),
+    Language(Language),
+    Transform(Transform),
+    // Appended last: the persisted encoding numbers the variants.
+    EventTrigger(EventTrigger),
 }
 
 impl ExtObject {
@@ -240,6 +301,10 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::TsDict(d) => d.oid,
+            ExtObject::Language(l) => l.oid,
+            ExtObject::Transform(t) => t.oid,
+            ExtObject::EventTrigger(t) => t.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

@@ -213,6 +213,7 @@ impl Session {
         let env = CatalogEnv::new(base.snapshot().clone(), &path, current)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
             .with_record_shapes(self.record_shapes.clone());
         self.env = Some(env);
         Ok(())
@@ -285,6 +286,7 @@ impl Session {
             CatalogEnv::new(snapshot, &path, current)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+                .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
                 .with_record_shapes(self.record_shapes.clone())
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
@@ -450,6 +452,12 @@ impl Session {
                     Some(v) => Some(single_value(name, &v)?),
                 };
                 self.set_session_auth_impl(user.as_deref(), scope)?;
+            }
+            "default_text_search_config" if values.is_some() => {
+                // The value names a catalog object; it is stored schema-qualified.
+                let values = values.unwrap_or_default();
+                let value = self.refresh_env()?.ts_config_setting(&single_value(name, &values)?)?;
+                self.guc.set_internal(name, &value, scope)?;
             }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,

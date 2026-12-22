@@ -52,19 +52,23 @@
 
 use std::rc::Rc;
 
-use pgarbor_catalog::model::TypeDef;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_catalog::model::{StoredExpr, TypeDef};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
-use pgarbor_sql::ir::{ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptExpr, SubscriptItem};
+use pgarbor_sql::ir::{
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptAssignExpr, SubscriptExpr,
+    SubscriptItem,
+};
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::array::subscript::{self, Subscript};
-use pgarbor_types::cast::{apply_cast, cast_datum, CastContext, CastStep};
+use pgarbor_types::array::Array;
+use pgarbor_types::cast::{apply_cast, plan_cast, record_field_casts, CastContext, CastPlan, CastStep};
 use pgarbor_types::datum::type_mismatch;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
-use crate::context::{EngineServices, SessionEnv};
+use crate::context::{EngineServices, ExecContext, SessionEnv};
 use crate::eval::eval;
 use crate::eval_call::with_func_ctx;
 use crate::runtime::{DomainCheckRt, DomainRt, Executor};
@@ -76,13 +80,77 @@ const MAX_DOMAIN_DEPTH: usize = 64;
 /// `Cast(c)`: NULL input -> NULL, otherwise the planned cast applied with the cast's own errors.
 pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let value = eval(ex, &c.arg, row)?;
-    if value.is_null() {
+    if value.is_null() && c.plan.user_functions().is_empty() {
         return Ok(Datum::Null);
     }
-    let arg_types = [c.arg.ty];
-    let out = with_func_ctx(&*ex.cx, &arg_types, result_type, |fc| apply_cast(&c.plan, value, fc))?;
+    let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type)?;
     check_cast_domains(ex, &c.plan.steps, &out)?;
     Ok(out)
+}
+
+/// Apply a planned cast, calling the user functions behind CREATE CAST. `arg_type` and `result_type`
+/// are the static types of the operand and the result.
+fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeId, result_type: TypeId) -> Result<Datum> {
+    // Field casts of a row are only known once its types are looked up.
+    let mut builtin_only = true;
+    plan.for_each_step(&mut |_, step| match step {
+        CastStep::Func { proc, .. } if *proc >= FIRST_NORMAL_OID => builtin_only = false,
+        CastStep::RecordCoerce { .. } => builtin_only = false,
+        _ => {}
+    });
+    if builtin_only {
+        return with_func_ctx(cx, &[arg_type], result_type, |fc| apply_cast(plan, value, fc));
+    }
+    let mut value = value;
+    for step in &plan.steps {
+        value = match step {
+            CastStep::Func { proc, .. } if *proc >= FIRST_NORMAL_OID => call_cast_function(cx, plan, *proc, value)?,
+            _ if value.is_null() => Datum::Null,
+            CastStep::ArrayCoerce { elem_plan } => match value {
+                Datum::Array(arr) => {
+                    let Array { dims, items, .. } = *arr;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(run_cast(cx, elem_plan, item, elem_plan.from, elem_plan.to)?);
+                    }
+                    Datum::array(Array { elem: elem_plan.to.oid, dims, items: out })
+                }
+                other => return Err(type_mismatch("Array", &other)),
+            },
+            CastStep::RecordCoerce { to } => {
+                let fields = with_func_ctx(cx, &[arg_type], result_type, |fc| record_field_casts(plan, *to, value, fc))?;
+                let mut out = Vec::with_capacity(fields.len());
+                for field in fields {
+                    out.push(match field {
+                        Some((p, v)) => run_cast(cx, &p, v, p.from, p.to)?,
+                        None => Datum::Null,
+                    });
+                }
+                Datum::Record(out)
+            }
+            step => {
+                let one = CastPlan { from: plan.from, to: plan.to, context: plan.context, steps: vec![step.clone()] };
+                with_func_ctx(cx, &[arg_type], result_type, |fc| apply_cast(&one, value, fc))?
+            }
+        };
+    }
+    Ok(value)
+}
+
+/// Call cast function `proc` with the value and, when it takes them, the target's type modifier and
+/// whether the cast is explicit (PG `build_coercion_expression`). Only a strict function skips NULL.
+fn call_cast_function(cx: &mut ExecContext, plan: &CastPlan, proc: Oid, value: Datum) -> Result<Datum> {
+    let types: Vec<TypeId> = crate::plfunc::lookup(cx, proc)?.in_arg_types().into_iter().map(TypeId::of).collect();
+    let mut args = vec![value, Datum::Int4(plan.to.typmod), Datum::Bool(plan.context == CastContext::Explicit)];
+    args.truncate(types.len());
+    let result = TypeId::of(pgarbor_types::registry::base_type(&cx.se.env, plan.to.oid));
+    Ok(crate::plfunc::call_user_function(cx, proc, args, types, result, false)?.into_scalar())
+}
+
+/// Plan and apply the cast of one value in `context` (an operation the binder made no Cast node for).
+pub fn cast_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId, context: CastContext) -> Result<Datum> {
+    let plan = plan_cast(&cx.se.env, from, to, context)?;
+    run_cast(cx, &plan, value, from, to)
 }
 
 /// Run the domain checks recorded in a cast plan on the cast's result: `DomainCheck` steps check the
@@ -119,8 +187,51 @@ fn needs_domain_check(steps: &[CastStep]) -> bool {
 pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let _ = result_type;
     let value = eval(ex, &c.arg, row)?;
-    check_domain_value(ex, c.domain, &value)?;
+    // A literal of a container type reports the error at the literal, as PG's input function does.
+    check_value_domains(ex, c.domain, &value).map_err(|e| match c.pos {
+        Some(p) => e.with_position(p),
+        None => e,
+    })?;
     Ok(value)
+}
+
+/// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
+/// constraints, then the base type's parts), and the elements and fields of arrays and composites at
+/// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
+fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    if info.is_domain() {
+        check_domain_value(ex, ty, value)?;
+        let base = pgarbor_types::registry::base_type(&ex.se().env, ty);
+        return check_container_parts(ex, base, value);
+    }
+    check_container_parts(ex, ty, value)
+}
+
+/// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
+fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    match value {
+        Datum::Array(arr) if info.is_array() => {
+            for item in &arr.items {
+                check_value_domains(ex, info.elem, item)?;
+            }
+        }
+        Datum::Record(fields) if info.is_composite() => {
+            if let Some(cols) = ex.se().env.composite_fields(ty) {
+                for (col, field) in cols.iter().zip(fields) {
+                    if !col.dropped {
+                        check_value_domains(ex, col.type_id.oid, field)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
@@ -206,19 +317,57 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
     let arr = match array {
         Datum::Null => return Ok(Datum::Null),
         Datum::Array(a) => a,
+        // Fixed-length geometric arrays take exactly one zero-based subscript.
+        Datum::Geo(geo) => {
+            return Ok(match subs.as_slice() {
+                [Some(Subscript::Index(i))] => geo.component(*i),
+                _ => Datum::Null,
+            });
+        }
         other => return Err(type_mismatch("array", &other)),
     };
     subscript::fetch(&*arr, &subs)
 }
 
+/// `SET c[i] = value` on a fixed-length geometric value: a NULL subscript is an error; a NULL
+/// container or value leaves the column as it was.
+pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
+    let container = eval(ex, &s.container, row)?;
+    let mut indexes = Vec::with_capacity(s.subscripts.len());
+    for subscript in &s.subscripts {
+        match eval(ex, subscript, row)? {
+            Datum::Int4(i) => indexes.push(i),
+            Datum::Null => {
+                return Err(PgError::new(
+                    SqlState::NULL_VALUE_NOT_ALLOWED,
+                    "array subscript in assignment must not be null",
+                ))
+            }
+            other => return Err(type_mismatch("integer", &other)),
+        }
+    }
+    let value = eval(ex, &s.value, row)?;
+    let mut geo = match container {
+        Datum::Geo(geo) if !value.is_null() => geo,
+        unchanged => return Ok(unchanged),
+    };
+    let out_of_range = |message: &str| PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, message);
+    let [index] = indexes.as_slice() else {
+        return Err(out_of_range("wrong number of array subscripts"));
+    };
+    if !geo.set_component(*index, &value) {
+        return Err(out_of_range("array subscript out of range"));
+    }
+    Ok(Datum::Geo(geo))
+}
+
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to
-/// `to` using the same machinery as `Cast` (`cast::cast_datum` with `CastContext::Assignment`).
+/// `to` using the same machinery as `Cast` with `CastContext::Assignment`.
 pub fn coerce_assignment(ex: &mut Executor, value: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
     if from == to || value.is_null() {
         return Ok(value);
     }
-    let arg_types = [from];
-    with_func_ctx(&*ex.cx, &arg_types, to, |fc| cast_datum(value, from, to, CastContext::Assignment, fc))
+    cast_value(ex.cx, value, from, to, CastContext::Assignment)
 }
 
 /// Evaluate an expression and coerce the result with `coerce_assignment` if its static type differs
@@ -314,7 +463,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
         let (base, not_null) = match snap.type_obj(cur) {
             Some(obj) => match &obj.def {
                 TypeDef::Domain { base, not_null, .. } => (*base, *not_null),
-                TypeDef::Enum { .. } => return Err(PgError::internal(format!("type {cur} is not a domain"))),
+                _ => return Err(PgError::internal(format!("type {cur} is not a domain"))),
             },
             // Builtin information_schema domains (sql_identifier, character_data, ...) live in the
             // static type table, not in the user-type catalog; they carry no enforced NOT NULL.
@@ -348,7 +497,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
                 .check
                 .as_ref()
                 .ok_or_else(|| PgError::internal(format!("check constraint {} has no expression", con.name)))?;
-            let expr = bind_domain_check(se, base, &stored.sql)?;
+            let expr = bind_domain_check(se, base, stored)?;
             out.checks.push(DomainCheckRt { name: con.name.clone(), expr });
         }
     }
@@ -357,8 +506,10 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
 
 /// Parse and bind one stored CHECK text whose `VALUE` is a column of type `base`, then rewrite it to
 /// read the value from `InputRef(0)`.
-fn bind_domain_check(se: &SessionEnv, base: TypeId, sql: &str) -> Result<BoundExpr> {
+fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
+    let sql = stored.sql.as_str();
     let env = se.stored_text_env();
+    let _casts = env.enter_stored_casts(&stored.casts);
     let ctx = BindContext {
         env: &env,
         session: BindSession { database: EngineServices::database_name(se.services) },

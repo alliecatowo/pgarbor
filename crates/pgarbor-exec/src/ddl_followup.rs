@@ -88,6 +88,7 @@ pub fn run_followups(
                 }
                 rewritten.push(*table);
                 let rw: &[ColumnRewrite] = if rewrite_table_oid == Some(*table) { rewrites } else { &[] };
+                crate::event_trigger::table_rewrite(&mut *cx)?;
                 rewrite_table(&mut *cx, *table, rw)?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,
@@ -302,8 +303,8 @@ fn sequence_params(se: &SessionEnv, oid: Oid) -> Result<SequenceParams> {
 /// session's catalog, executable over a table row. `None` when the column has no default.
 fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExpr>> {
     let relation = se.env.snapshot().relation(rel).ok_or_else(|| error::relation_vanished(rel))?;
-    let sql = match relation.columns.iter().find(|c| c.attnum == attnum).and_then(|c| c.default.as_ref()) {
-        Some(d) => d.expr.sql.clone(),
+    let stored = match relation.columns.iter().find(|c| c.attnum == attnum).and_then(|c| c.default.as_ref()) {
+        Some(d) => d.expr.clone(),
         None => return Ok(None),
     };
     let (name, ty) = relation
@@ -312,7 +313,7 @@ fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExp
         .find(|c| c.attnum == attnum)
         .map(|c| (c.name.clone(), c.type_id))
         .ok_or_else(|| PgError::internal(format!("attnum {attnum} of relation {rel} does not exist")))?;
-    let bound = tabledesc::bind_column_default_text(se, &sql, rel, &name, ty)?;
+    let bound = tabledesc::bind_column_default_text(se, &stored, rel, &name, ty)?;
     Ok(Some(tabledesc::columns_to_input_refs(bound)?))
 }
 

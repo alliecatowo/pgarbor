@@ -1,0 +1,91 @@
+use super::datetime::Zone;
+use super::exec::{execute, Item, Vars};
+use super::*;
+use crate::context::IoConfig;
+use crate::json::io::format_jsonb;
+use crate::json::parse::parse_jsonb;
+use std::borrow::Cow;
+
+fn run(doc: &str, path: &str) -> std::result::Result<Vec<String>, String> {
+    let doc = parse_jsonb(doc).unwrap();
+    let io = IoConfig::default();
+    let found = execute(
+        &parse(path).unwrap(),
+        Item::Json(Cow::Borrowed(&doc)),
+        &Vars::default(),
+        Zone { io: &io, use_tz: false },
+        false,
+    )
+    .map_err(|e| e.message)?;
+    Ok(found.items.iter().map(|i| format_jsonb(&i.to_jsonb().unwrap()).unwrap()).collect())
+}
+
+fn ok(doc: &str, path: &str) -> Vec<String> {
+    run(doc, path).unwrap()
+}
+
+#[test]
+fn canonical_text() {
+    for (input, output) in [
+        ("$.a.b[1 to last, 3] ?(@ > 1 && @ < 2 || !(@ == 3)).type()", "$.\"a\".\"b\"[1 to last,3]?(@ > 1 && @ < 2 || !(@ == 3)).type()"),
+        (
+            "strict $.** ?(exists(@.a) || (@ starts with $\"x y\") || @ like_regex \"^a\" flag \"qi\")",
+            "strict $.**?((exists (@.\"a\") || @ starts with $\"x y\") || @ like_regex \"^a\" flag \"iq\")",
+        ),
+        ("$.**{2}.a.**{1 to last}.**{last}.*[*]", "$.**{2}.\"a\".**{1 to last}.**{last}.*[*]"),
+        ("1 + 2 * -$.a % (3 - 1)", "(1 + (2 * -$.\"a\") % (3 - 1))"),
+        ("(1).type()", "(1).type()"),
+        ("- $.a", "(-$.\"a\")"),
+        ("+(1+2)", "(+(1 + 2))"),
+        ("(($.a == 1) is unknown)", "($.\"a\" == 1) is unknown"),
+        ("0x1F", "31"),
+        ("1_000", "1000"),
+        (".5", "0.5"),
+        ("$.a.decimal(5,2).datetime(\"YYYY\").time_tz(3)", "$.\"a\".decimal(5,2).datetime(\"YYYY\").time_tz(3)"),
+    ] {
+        assert_eq!(canonicalize(input).unwrap(), output, "{input}");
+    }
+}
+
+#[test]
+fn syntax_errors() {
+    for (input, message) in [
+        ("@", "@ is not allowed in root expressions"),
+        ("last", "LAST is allowed only in array subscripts"),
+        ("$.", "syntax error at end of jsonpath input"),
+        ("$ $", "syntax error at or near \"$\" of jsonpath input"),
+        ("1a", "trailing junk after numeric literal at or near \"1a\" of jsonpath input"),
+        ("$.boo()", "syntax error at or near \"(\" of jsonpath input"),
+        ("\"abc", "unterminated quoted string at end of jsonpath input"),
+    ] {
+        assert_eq!(canonicalize(input).unwrap_err().message, message, "{input}");
+    }
+    assert!(canonicalize("1__0").is_err());
+    assert!(canonicalize("0x_1").is_err());
+}
+
+#[test]
+fn keyvalue_ids_follow_the_binary_layout() {
+    let doc = r#"{"x":[{"a":1,"b":"x"}],"y":{"c":1.5,"d":[{"e":1}]}}"#;
+    assert_eq!(
+        ok(doc, "$.x.keyvalue()"),
+        [r#"{"id": 32, "key": "a", "value": 1}"#, r#"{"id": 32, "key": "b", "value": "x"}"#]
+    );
+    assert_eq!(ok(doc, "$.y.d[*].keyvalue()"), [r#"{"id": 112, "key": "e", "value": 1}"#]);
+}
+
+#[test]
+fn methods_and_predicates() {
+    assert_eq!(ok("12.5", "$.bigint()"), ["13"]);
+    assert_eq!(ok("1.50", "$.string()"), ["\"1.50\""]);
+    assert_eq!(ok("[1,2,3]", "$[1.7]"), ["2"]);
+    assert_eq!(ok("[1,0,3]", "$[*] ? (1 / @ > 0)"), ["1", "3"]);
+    assert_eq!(ok("{\"a\":null}", "$.a != null"), ["false"]);
+    assert_eq!(ok("[1,\"a\"]", "strict $[*] == 1"), ["null"]);
+    assert_eq!(ok("\"2023-08-15 1:02:03+01\"", "$.datetime()"), ["\"2023-08-15T01:02:03+01:00\""]);
+    assert_eq!(
+        run("\"2023-08-15\"", "$.timestamp_tz()").unwrap_err(),
+        "cannot convert value from date to timestamptz without time zone usage"
+    );
+    assert_eq!(run("[1,2,3]", "strict $[2 to 1]").unwrap_err(), "jsonpath array subscript is out of bounds");
+}
