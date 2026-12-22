@@ -73,9 +73,13 @@ struct Inner {
     next_group: u64,
     /// Ended versions of committed transactions: (first transaction id that cannot see them, where).
     dead: VecDeque<(u64, Vec<EndedRun>)>,
+    /// Row ids that committed transactions moved to another partition, as first => last.
+    moved: HashMap<StorageKey, BTreeMap<u64, u64>>,
+    /// The runs of `moved`: (first transaction id that cannot see the rows in their old place, where).
+    moves: VecDeque<(u64, Vec<EndedRun>)>,
 }
 
-/// Slots of versions one transaction ended.
+/// Slots of versions one transaction ended, or ids of rows it moved to another partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EndedRun {
     pub xid: u64,
@@ -231,6 +235,7 @@ impl Inner {
 
     /// Drop every mark of the storages `gone` picks.
     fn forget(&mut self, gone: impl Fn(&StorageKey) -> bool) {
+        self.moved.retain(|k, _| !gone(k));
         let keys: Vec<StorageKey> = self.rows.keys().filter(|k| gone(k)).copied().collect();
         for key in keys {
             for run in self.rows.remove(&key).into_iter().flat_map(BTreeMap::into_values) {
@@ -329,16 +334,45 @@ impl RowMarks {
         inner.limit();
     }
 
+    /// A committed transaction moved the rows `runs` to other partitions. Transactions before `horizon` may
+    /// still find them in their old place.
+    pub(crate) fn rows_moved(&self, horizon: u64, runs: Vec<EndedRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        for run in &runs {
+            inner.moved.entry(run.key).or_default().insert(run.first, run.last);
+        }
+        inner.moves.push_back((horizon, runs));
+    }
+
+    /// Whether the deleted row `rowid` went to another partition (PG `HeapTupleHeaderIndicatesMovedPartitions`).
+    pub(crate) fn moved_away(&self, key: &StorageKey, rowid: u64) -> bool {
+        let inner = self.lock();
+        let run = inner.moved.get(key).and_then(|runs| runs.range(..=rowid).next_back());
+        run.is_some_and(|(_, last)| *last >= rowid)
+    }
+
     /// Drop the marks of versions no transaction can see: `oldest` is the oldest one running.
     pub(crate) fn prune(&self, oldest: impl FnOnce() -> u64) {
         let mut inner = self.lock();
-        if inner.dead.is_empty() {
+        if inner.dead.is_empty() && inner.moves.is_empty() {
             return;
         }
         let oldest = oldest();
         while let Some((_, ended)) = inner.dead.pop_front_if(|(horizon, _)| *horizon <= oldest) {
             for run in ended {
                 inner.clear(&run.key, run.first, run.last);
+            }
+        }
+        while let Some((_, runs)) = inner.moves.pop_front_if(|(horizon, _)| *horizon <= oldest) {
+            for run in runs {
+                let Some(rows) = inner.moved.get_mut(&run.key) else { continue };
+                rows.remove(&run.first);
+                if rows.is_empty() {
+                    inner.moved.remove(&run.key);
+                }
             }
         }
     }
@@ -393,6 +427,19 @@ mod tests {
         marks.lock_version(KEY, 2, 0, 10, &|x| x == 10, LockMode::ForUpdate);
         marks.finish(&[10], 11, Vec::new());
         assert_eq!(marks.end_version(KEY, 2, 0, 11, 0), 0);
+    }
+
+    #[test]
+    fn moved_rows_are_known_while_somebody_may_look_for_them() {
+        let marks = RowMarks::default();
+        let run = |first, last| EndedRun { xid: 10, key: KEY, first, last };
+        marks.rows_moved(12, vec![run(3, 5), run(9, 9)]);
+        assert_eq!([2, 3, 5, 6, 9].map(|r| marks.moved_away(&KEY, r)), [false, true, true, false, true]);
+        marks.prune(|| 11);
+        assert!(marks.moved_away(&KEY, 4));
+        marks.prune(|| 12);
+        assert!(!marks.moved_away(&KEY, 4));
+        assert!(marks.lock().moved.is_empty());
     }
 
     #[test]

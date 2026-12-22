@@ -33,6 +33,9 @@
 //! else yields `EpqPolicy { quals: None }`.
 //! `InputRef` slots in those quals index the scan's output = the table row, so they can be evaluated
 //! directly over a `latest` image.
+//! A target with inheritance members reads an `Append` of such scans, each under a projection to the target's
+//! layout, or the only one that pruning left: `EpqPolicy::members` has the quals of each member.
+//! MERGE tests a changed row, of the target or a member, with its own join condition (`lock_merge_target`).
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -54,7 +57,7 @@ use crate::build::BuildCtx;
 use crate::dml_conflict::ConflictState;
 use crate::dml_delete;
 use crate::dml_insert;
-use crate::dml_update::{self, EpqPolicy};
+use crate::dml_update::{self, EpqPolicy, MemberQuals};
 use crate::error;
 use crate::eval;
 use crate::perm;
@@ -185,6 +188,10 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Merge => EpqPolicy { merge: true, ..EpqPolicy::default() },
     };
     policy.system.clone_from(&n.target_system);
+    // Anything else in the input row, a joined table's columns say, belongs to the version that was read.
+    if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
+        policy.members.clear();
+    }
     Ok(Box::new(ModifyTableOp {
         part,
         op: n.op,
@@ -368,7 +375,7 @@ impl ModifyTableOp {
                         dml_update::update_one(ex, &p.td, &self.target, spec, &self.policy, input_row, rowid)?
                             .map(|(old, new)| (oid, old, oid, new))
                     } else {
-                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid, None)?
+                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, &self.policy, input_row, member, rowid)?
                     };
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
@@ -396,7 +403,7 @@ impl ModifyTableOp {
                     let deleted = if member == oid {
                         dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
                     } else {
-                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid, None)?
+                        crate::dml_inherit::delete_member(ex, &p.td, &self.policy, input_row, member, rowid)?
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
@@ -685,8 +692,23 @@ fn run_merge(
                             return Err(merge_twice());
                         }
                         if member != td.oid {
+                            let mtd = crate::tabledesc::table_desc(&*ex.cx, member)?;
+                            rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
+                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                                TargetLock::Current(img) => img,
+                                TargetLock::Restart(next) => {
+                                    restarted = Some(next);
+                                    continue 'row;
+                                }
+                                TargetLock::Unjoined(latest) => {
+                                    restarted = Some(latest);
+                                    unjoined = true;
+                                    continue 'row;
+                                }
+                            };
                             touched.insert((member, rowid));
-                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate))? {
+                            let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate);
+                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_locked_member(ex, td, target, u, input_row, &mtd, rowid, old, wco)? {
                                 count += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
                                 ex.rt.modified_rows.insert((member, rowid));
@@ -700,7 +722,7 @@ fn run_merge(
                         let change = if crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
                         rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
                         let mode = dml_update::update_lock_mode(ex, td, u);
-                        let old = match lock_merge_target(ex, td, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
+                        let old = match lock_merge_target(ex, td, td, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {
                                 restarted = Some(next);
@@ -729,8 +751,23 @@ fn run_merge(
                             return Err(merge_twice());
                         }
                         if member != td.oid {
+                            let mtd = crate::tabledesc::table_desc(&*ex.cx, member)?;
+                            dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
+                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                                TargetLock::Current(img) => img,
+                                TargetLock::Restart(next) => {
+                                    restarted = Some(next);
+                                    continue 'row;
+                                }
+                                TargetLock::Unjoined(latest) => {
+                                    restarted = Some(latest);
+                                    unjoined = true;
+                                    continue 'row;
+                                }
+                            };
                             touched.insert((member, rowid));
-                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete))? {
+                            let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete);
+                            if let Some((_, old)) = crate::dml_inherit::delete_locked_member(ex, td, &mtd, rowid, &old, wco)? {
                                 count += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                                 ex.rt.modified_rows.insert((member, rowid));
@@ -741,7 +778,7 @@ fn run_merge(
                             break 'row;
                         }
                         dml_delete::check_before_delete(ex, td, rowid, "updated or deleted")?;
-                        let existing = match lock_merge_target(ex, td, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                        let existing = match lock_merge_target(ex, td, td, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {
                                 restarted = Some(next);
@@ -815,14 +852,15 @@ enum TargetLock {
     Unjoined(Row),
 }
 
-/// Lock the target row `rowid` for a WHEN action and classify the outcome under READ COMMITTED.
-/// `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
+/// Lock the target row `rowid`, which is in `mtd` (`td` or a member of it), for a WHEN action and classify the outcome under READ COMMITTED.
+/// Images are in the layout of `mtd`, input rows in that of `td`. `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
 /// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
 /// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
 #[allow(clippy::too_many_arguments)]
 fn lock_merge_target(
     ex: &mut Executor,
     td: &TableDesc,
+    mtd: &TableDesc,
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
     target_system: &[(u32, i16)],
@@ -835,30 +873,32 @@ fn lock_merge_target(
     if let Some((_, img)) = pinned.as_ref().filter(|(held, _)| *held >= mode) {
         return Ok(TargetLock::Current(img.clone()));
     }
-    match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)? {
+    match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)? {
         RowLock::Current(img) => Ok(TargetLock::Current(img)),
-        RowLock::NotAvailable => Err(error::row_lock_not_available(&td.name)),
+        RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
         // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
         RowLock::Gone => {
+            rowstore::check_not_moved(ex, mtd.oid, rowid)?;
             Ok(TargetLock::Restart(null_target(spec, rowid_slot, target_system, input_row)?))
         }
         RowLock::Changed(latest) => {
-            if latest.len() != td.ncols() {
+            if latest.len() != mtd.ncols() {
                 return Err(PgError::internal(format!(
                     "latest image of row {rowid} has {} values, table {} has {} attributes",
                     latest.len(),
-                    td.name,
-                    td.ncols()
+                    mtd.name,
+                    mtd.ncols()
                 )));
             }
+            let shown = crate::partition::convert_row(mtd, td, &latest);
             let mut row = input_row.to_vec();
             for (attnum, slot) in spec.target_slots.iter().enumerate() {
                 if let Some(slot) = slot {
-                    *input_slot_mut(&mut row, *slot)? = latest[attnum].clone();
+                    *input_slot_mut(&mut row, *slot)? = shown.get(attnum).cloned().unwrap_or(Datum::Null);
                 }
             }
-            rowstore::mark_locked(ex, td.oid, rowid, mode)?;
-            ex.refresh_system_columns(&mut row, td.oid, rowid, target_system)?;
+            rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+            ex.refresh_system_columns(&mut row, mtd.oid, rowid, target_system)?;
             // A matched source row must still join the latest version; an absent source has no join to re-check.
             if has_source {
                 if let Some(on) = &spec.on_condition {
@@ -928,46 +968,51 @@ pub(crate) fn returning_input(mut image: Row, input: &[Datum], extra_from: Optio
 pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
     // Filters encountered walking down from the top; applied bottom-up below.
     let mut filters: Vec<&BoundExpr> = Vec::new();
-    let mut cur = input;
-    loop {
-        match &cur.kind {
-            NodeKind::Filter(f) => {
-                filters.push(&f.predicate);
-                cur = &f.input;
-            }
-            NodeKind::SeqScan(s) => {
-                if !s.with_rowid {
-                    return Ok(EpqPolicy::default());
-                }
-                let mut quals: Vec<BoundExpr> = s.tid.iter().map(|t| t.cond()).collect();
-                if let Some(q) = &s.filter {
-                    quals.push(q.clone());
-                }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
-            }
-            NodeKind::BitmapHeapScan(s) => {
-                if !s.with_rowid {
-                    return Ok(EpqPolicy::default());
-                }
-                let mut quals: Vec<BoundExpr> = s.recheck.clone();
-                if let Some(q) = &s.filter {
-                    quals.push(q.clone());
-                }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
-            }
-            NodeKind::IndexScan(s) => {
-                if !s.with_rowid {
-                    return Ok(EpqPolicy::default());
-                }
-                let mut quals: Vec<BoundExpr> = s.index_cond.clone();
-                if let Some(q) = &s.filter {
-                    quals.push(q.clone());
-                }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
-            }
-            _ => return Ok(EpqPolicy::default()),
-        }
+    let scan = below_filters(input, &mut filters);
+    if let Some((_, quals, _)) = scan_quals(scan) {
+        return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
     }
+    let children = match &scan.kind {
+        NodeKind::Append(a) => a.children.as_slice(),
+        // The only member that is left.
+        NodeKind::Project(_) => std::slice::from_ref(scan),
+        _ => return Ok(EpqPolicy::default()),
+    };
+    let members = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
+    Ok(EpqPolicy { members, ..EpqPolicy::default() })
+}
+
+fn below_filters<'a>(mut node: &'a PlanNode, filters: &mut Vec<&'a BoundExpr>) -> &'a PlanNode {
+    while let NodeKind::Filter(f) = &node.kind {
+        filters.push(&f.predicate);
+        node = &f.input;
+    }
+    node
+}
+
+/// The table of a scan that returns row ids, its conditions, and the system columns it returns.
+fn scan_quals(node: &PlanNode) -> Option<(pgarbor_common::Oid, Vec<BoundExpr>, Vec<i16>)> {
+    let (table, with_rowid, mut quals, filter, system) = match &node.kind {
+        NodeKind::SeqScan(s) => (s.table.oid, s.with_rowid, s.tid.iter().map(|t| t.cond()).collect(), &s.filter, &s.system),
+        NodeKind::BitmapHeapScan(s) => (s.table.oid, s.with_rowid, s.recheck.clone(), &s.filter, &s.system),
+        NodeKind::IndexScan(s) => (s.table.oid, s.with_rowid, s.index_cond.clone(), &s.filter, &s.system),
+        _ => return None,
+    };
+    quals.extend(filter.clone());
+    with_rowid.then(|| (table, quals, system.clone()))
+}
+
+/// The conditions on the rows `child` returns, a scan of one inheritance member whose rows a projection
+/// turns into the target's layout. `above`: those on the rows of all members.
+fn member_quals(child: &PlanNode, above: &[&BoundExpr]) -> Option<(pgarbor_common::Oid, MemberQuals)> {
+    let mut above = above.to_vec();
+    let mut own = Vec::new();
+    let mut scan = below_filters(child, &mut above);
+    if let NodeKind::Project(p) = &scan.kind {
+        scan = below_filters(&p.input, &mut own);
+    }
+    let (table, quals, system) = scan_quals(scan)?;
+    Some((table, MemberQuals { scan: finish_quals(quals, &own), system, above: finish_quals(Vec::new(), &above) }))
 }
 
 /// Append the filter predicates (collected top-down) to the scan quals, innermost first.

@@ -223,12 +223,16 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// What the transaction started with, before any `SET TRANSACTION`.
+    pub(crate) initial: TxnOptions,
     /// Set while a statement writes a temporary relation, which a read-only transaction allows.
     pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
+    /// `snapshot` is only this statement's ([`Txn::begin_passing_statement`]).
+    pub(crate) passing: bool,
     /// Data snapshot a utility statement took before it waited for locks ([`Txn::pin_snapshot`]).
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
@@ -342,11 +346,13 @@ impl Txn {
             generation: head.record.generation,
             kind: opts.kind,
             isolation: opts.isolation,
+            initial: opts.clone(),
             read_only,
             temp_writes: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
+            passing: false,
             pinned_snapshot: None,
             statements: 0,
             database_ops: Vec::new(),
@@ -394,6 +400,7 @@ impl Txn {
         let opts = after_end(commit && ended.is_ok());
         ended?;
         if let Some(opts) = opts? {
+            self.initial = opts.clone();
             self.isolation = opts.isolation;
             self.read_only = opts.read_only || self.engine.is_read_only();
             self.deferrable = opts.deferrable;
@@ -551,6 +558,10 @@ impl Txn {
     pub fn isolation(&self) -> IsolationLevel {
         self.isolation
     }
+    /// The characteristics the transaction started with, before any `SET TRANSACTION`.
+    pub fn initial_options(&self) -> TxnOptions {
+        self.initial.clone()
+    }
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -668,6 +679,7 @@ impl Txn {
     /// must not call this, so `SET TRANSACTION` stays legal after them.)
     pub fn begin_statement(&mut self) -> Result<()> {
         self.check_not_failed()?;
+        self.end_passing_statement();
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
             let take = || {
                 let head = fresh_head(self)?;
@@ -735,6 +747,30 @@ impl Txn {
             None => changed.is_empty(),
         };
         Ok(same && self.snapshot_matches_head(Some(keys))?)
+    }
+
+    /// Start of a statement that needs no transaction snapshot (PG `LOCK TABLE`): it reads what is committed
+    /// now, whatever the isolation level. [`Txn::end_passing_statement`] ends it. A transaction that has
+    /// its snapshot already goes on with it.
+    pub fn begin_passing_statement(&mut self) -> Result<()> {
+        if self.snapshot.is_some() && !self.passing {
+            return self.begin_statement();
+        }
+        self.check_not_failed()?;
+        let head = fresh_head(self)?;
+        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None });
+        self.passing = true;
+        self.versions.end_command()?;
+        self.statements += 1;
+        Ok(())
+    }
+
+    /// The statement [`Txn::begin_passing_statement`] started is over: the transaction has no snapshot
+    /// again, so the next statement takes it and `SET TRANSACTION` stays allowed.
+    pub fn end_passing_statement(&mut self) {
+        if std::mem::take(&mut self.passing) {
+            self.snapshot = None;
+        }
     }
 
     /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility

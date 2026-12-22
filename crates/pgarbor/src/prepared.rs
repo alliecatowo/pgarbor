@@ -52,7 +52,7 @@ use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::run_stmt::{statement_needs_snapshot, ParamValues};
+use crate::run_stmt::{statement_needs_snapshot, statement_reads_in_passing, ParamValues};
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, StatementDescription, StatementResult};
@@ -344,9 +344,15 @@ impl Session {
         } else if let Some(txn) = self.txn.as_mut() {
             if raw.as_ref().is_some_and(statement_needs_snapshot) {
                 txn.begin_statement()?;
+            } else if raw.as_ref().is_some_and(statement_reads_in_passing) {
+                txn.begin_passing_statement()?;
             }
         }
-        let env = self.refresh_env()?;
+        let env = self.refresh_env();
+        if let Some(txn) = self.txn.as_mut() {
+            txn.end_passing_statement();
+        }
+        let env = env?;
         let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
                 let out = {

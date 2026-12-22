@@ -392,6 +392,10 @@ pub fn update_entries(
 ) -> Result<Vec<Oid>> {
     let mut rechecks = Vec::new();
     for idx in &td.indexes {
+        // Whatever the update changed: until this transaction ends, nobody can tell whether the row stays.
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
+        }
         if let Some(cols) = modified_cols {
             if !index_touched(idx, cols) {
                 continue;
@@ -399,9 +403,6 @@ pub fn update_entries(
         }
         if idx.is_compared() && compared::unchanged(ex, idx, old_row, new_row)? {
             continue;
-        }
-        if !idx.exclusion.is_empty() {
-            crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
         if index_method::handles(idx) {
             index_method::update(ex, idx, rowid, old_row, new_row)?;

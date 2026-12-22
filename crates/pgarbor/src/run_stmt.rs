@@ -217,7 +217,15 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }
+        let outcome = self.run_attempts(raw, params);
+        if let Some(txn) = self.txn.as_mut() {
+            txn.end_passing_statement();
+        }
+        outcome
+    }
 
+    /// Steps 1-8 with the restarts of step 7.
+    fn run_attempts(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
@@ -284,6 +292,8 @@ impl Session {
             };
             if needs_snapshot {
                 self.live_txn()?.begin_statement()?;
+            } else if statement_reads_in_passing(raw) {
+                self.live_txn()?.begin_passing_statement()?;
             }
             // Constraint names are resolved against the current catalog even without a snapshot,
             // so the environment of an earlier statement must not be reused.
@@ -623,14 +633,15 @@ impl Session {
 }
 
 /// Statements that need a statement snapshot before binding (module docs, step 3). Transaction control,
-/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), DISCARD, LISTEN/UNLISTEN/NOTIFY and DEALLOCATE
-/// take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after `SET`. Everything
-/// else (data, catalog, PREPARE which binds its inner statement, EXECUTE, LOCK, ...) takes one. Statements
-/// that do not classify as handled take one too, so their binder error is raised against a fresh catalog.
+/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), LISTEN/UNLISTEN/NOTIFY, LOCK TABLE and CHECKPOINT
+/// ([`statement_reads_in_passing`]) take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after them
+/// (PG `PlannedStmtRequiresSnapshot`). Everything else (data, catalog, PREPARE which binds its inner
+/// statement, EXECUTE, DEALLOCATE, DISCARD, ...) takes one. Statements that do not classify as handled take
+/// one too, so their binder error is raised against a fresh catalog.
 pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
     // `TransactionModes` is BEGIN / START TRANSACTION / SET TRANSACTION parsed by the extra parser:
     // transaction control, which must not take a snapshot (SET TRANSACTION checks FirstSnapshotSet).
-    if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. })) {
+    if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. } | ExtraStatement::Checkpoint)) {
         return false;
     }
     !matches!(
@@ -639,11 +650,19 @@ pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
             StmtFamily::Transaction
                 | StmtFamily::Set
                 | StmtFamily::Show
-                | StmtFamily::Discard
                 | StmtFamily::Notify
-                | StmtFamily::Deallocate
+                | StmtFamily::Lock
         )
     )
+}
+
+/// LOCK TABLE looks its tables up in the current catalog without taking the transaction's snapshot, and
+/// CHECKPOINT the role's rights.
+pub(crate) fn statement_reads_in_passing(raw: &RawStatement) -> bool {
+    if matches!(raw.as_extra(), Some(ExtraStatement::Checkpoint)) {
+        return true;
+    }
+    matches!(classify_parsed(&raw.parsed), StmtClass::Handled(StmtFamily::Lock))
 }
 
 /// Command name of a bound statement for 25006 messages (`cannot execute {name} in a read-only
@@ -881,16 +900,16 @@ mod tests {
             "SET search_path = public",
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
             "SHOW server_version",
-            "DISCARD ALL",
             "LISTEN ch",
             "NOTIFY ch, 'x'",
-            "DEALLOCATE p",
+            "LOCK TABLE t",
+            "CHECKPOINT",
         ];
         for sql in session_sql {
             let raw = pgarbor_sql::parse_one(sql).expect("fixture parses");
             assert!(!statement_needs_snapshot(&raw), "{sql} must not take a snapshot");
         }
-        for sql in ["SELECT 1", "INSERT INTO t VALUES (1)", "CREATE TABLE t(id int)", "PREPARE p AS SELECT 1", "EXECUTE p"] {
+        for sql in ["SELECT 1", "INSERT INTO t VALUES (1)", "CREATE TABLE t(id int)", "PREPARE p AS SELECT 1", "EXECUTE p", "DEALLOCATE p", "DISCARD ALL"] {
             let raw = pgarbor_sql::parse_one(sql).expect("fixture parses");
             assert!(statement_needs_snapshot(&raw), "{sql} must take a snapshot");
         }

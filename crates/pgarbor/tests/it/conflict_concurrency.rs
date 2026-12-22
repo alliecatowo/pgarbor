@@ -1,5 +1,5 @@
 //! Two-session behavior of ON CONFLICT DO NOTHING and of concurrent CREATE.
-use crate::support::{execute, session};
+use crate::support::{execute, session, while_waiting};
 use pgarbor::Database;
 use std::time::Duration;
 
@@ -31,4 +31,22 @@ fn concurrent_create_table_fails_at_the_type_name_index() {
         assert_eq!(err.sqlstate.code(), "23505", "{err:?}");
         assert_eq!(err.constraint.as_deref(), Some("pg_type_typname_nsp_index"));
     });
+}
+
+#[test]
+fn an_exclusion_constraint_waits_for_any_running_update_of_the_row() {
+    let db = Database::in_memory().unwrap();
+    let mut first = session(&db, "main");
+    execute(&mut first, "CREATE TABLE e(id int, r int4range, EXCLUDE USING gist (r WITH &&))");
+    for (end, shown) in [("DELETE FROM e", ""), ("SELECT 1", "23P01 conflicting key value violates exclusion constraint \"e_r_excl\"")] {
+        execute(&mut first, "TRUNCATE e");
+        execute(&mut first, "INSERT INTO e VALUES (1, '[1,5)')");
+        execute(&mut first, "BEGIN");
+        execute(&mut first, "UPDATE e SET id = 9");
+        let waited = while_waiting(&db, &["INSERT INTO e VALUES (2, '[2,3)')"], || {
+            execute(&mut first, end);
+            execute(&mut first, "COMMIT");
+        });
+        assert_eq!(waited, [shown], "{end}");
+    }
 }

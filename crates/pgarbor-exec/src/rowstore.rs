@@ -473,7 +473,10 @@ pub enum RowLock {
 /// concurrent change surfaces as the 40001 error of `lock_and_read_latest`. For UPDATE and DELETE;
 /// see [`lock_row_for_select`].
 pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
-    let read = ex.txn().lock_and_read_latest(&row_key(td.oid, rowid), mode, policy)?;
+    let read = ex
+        .txn()
+        .lock_and_read_latest(&row_key(td.oid, rowid), mode, policy)
+        .map_err(|e| moved_is_updated(ex, td.oid, rowid, e))?;
     classify(ex, td, rowid, read)
 }
 
@@ -502,6 +505,26 @@ fn classify(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> 
             }
         }
     }
+}
+
+/// PG follows the versions of a row it locks, except into another partition: 40001 for a
+/// [`RowLock::Gone`] row that went there. Not for ON CONFLICT, which starts over.
+pub fn check_not_moved(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<()> {
+    if ex.txn().row_moved_away(relid, rowid) {
+        return Err(PgError::new(
+            SqlState::SERIALIZATION_FAILURE,
+            "tuple to be locked was already moved to another partition due to concurrent update",
+        ));
+    }
+    Ok(())
+}
+
+/// Under a transaction snapshot a row that went to another partition is one that was updated.
+fn moved_is_updated(ex: &mut Executor, relid: Oid, rowid: u64, e: PgError) -> PgError {
+    if e.sqlstate == SqlState::SERIALIZATION_FAILURE && ex.txn().row_moved_away(relid, rowid) {
+        return pgarbor_core::error::serialization_concurrent_update();
+    }
+    e
 }
 
 /// The CONTEXT PG gives an error raised while waiting for another transaction's row lock

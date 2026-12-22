@@ -687,7 +687,10 @@ fn referenced_row_exists(
         Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)
             .map_err(|e| rowstore::wait_context(ex, e, ref_td, rowid, "locking"))?
         {
-            RowLock::Gone => false,
+            RowLock::Gone => {
+                rowstore::check_not_moved(ex, ref_td.oid, rowid)?;
+                false
+            }
             RowLock::NotAvailable => return Err(row_lock_not_available(&ref_td.name)),
             RowLock::Current(img) | RowLock::Changed(img) => {
                 // PG runs `SELECT ... FOR KEY SHARE` for every row it checks.
@@ -823,7 +826,7 @@ fn lock_matching(
 ) -> Result<Option<Vec<Datum>>> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let img = match rowstore::lock_row(ex, fk_td, rowid, mode, WaitPolicy::Block)? {
-        RowLock::Gone => return Ok(None),
+        RowLock::Gone => return rowstore::check_not_moved(ex, fk_td.oid, rowid).map(|()| None),
         RowLock::NotAvailable => return Err(row_lock_not_available(&fk_td.name)),
         RowLock::Current(img) | RowLock::Changed(img) => img,
     };

@@ -3,7 +3,7 @@
 //!
 //! Semantics implemented:
 //! * `LISTEN ch` / `UNLISTEN ch` / `UNLISTEN *` take effect when the issuing transaction COMMITS
-//!   (kept in [`ListenState`] until then; dropped on abort);
+//!   (kept in [`ListenState`] until then; dropped on abort, also of the subtransaction that issued it);
 //! * `NOTIFY ch, 'payload'` / `pg_notify(ch, payload)` are queued per transaction (identical
 //!   `(channel, payload)` pairs de-duplicated, order preserved) and delivered at COMMIT to every
 //!   session listening on `ch` (including the sender), in commit order; dropped on abort;
@@ -142,6 +142,17 @@ pub enum ListenOp {
 pub struct ListenState {
     pub ops: Vec<ListenOp>,
     pub notifies: Vec<(String, String)>,
+    /// The open subtransactions, outermost first.
+    levels: Vec<Level>,
+}
+
+/// An open subtransaction, and how much was queued when it started.
+#[derive(Debug)]
+struct Level {
+    /// The savepoint, `None` for an internal subtransaction.
+    savepoint: Option<String>,
+    ops: usize,
+    notifies: usize,
 }
 
 /// Maximum NOTIFY payload length in bytes (PG `NOTIFY_PAYLOAD_MAX_LENGTH` - 1).
@@ -168,9 +179,37 @@ impl ListenState {
         self.ops.push(op);
     }
 
+    /// A subtransaction starts: a savepoint, or an internal one (`None`).
+    pub fn begin_level(&mut self, savepoint: Option<&str>) {
+        let (ops, notifies) = (self.ops.len(), self.notifies.len());
+        self.levels.push(Level { savepoint: savepoint.map(str::to_string), ops, notifies });
+    }
+
+    fn innermost(&self, savepoint: Option<&str>) -> Option<usize> {
+        self.levels.iter().rposition(|l| l.savepoint.as_deref() == savepoint)
+    }
+
+    /// The innermost subtransaction of that name ended: what it queued belongs to the enclosing one.
+    pub fn release_level(&mut self, savepoint: Option<&str>) {
+        if let Some(i) = self.innermost(savepoint) {
+            self.levels.truncate(i);
+        }
+    }
+
+    /// The innermost subtransaction of that name was rolled back, with everything queued since it
+    /// started. It stays open, as after `ROLLBACK TO`.
+    pub fn rollback_level(&mut self, savepoint: Option<&str>) {
+        if let Some(i) = self.innermost(savepoint) {
+            self.ops.truncate(self.levels[i].ops);
+            self.notifies.truncate(self.levels[i].notifies);
+            self.levels.truncate(i + 1);
+        }
+    }
+
     /// Apply at commit: LISTEN changes first (PG applies them in `PreCommit_Notify`), then deliver
     /// the queued notifications.
     pub fn at_commit(&mut self, hub: &NotifyHub, pid: i32) {
+        self.levels.clear();
         for op in self.ops.drain(..) {
             match op {
                 ListenOp::Listen(c) => hub.listen(pid, &c),
@@ -185,6 +224,7 @@ impl ListenState {
 
     /// Drop everything at abort.
     pub fn at_abort(&mut self) {
+        self.levels.clear();
         self.ops.clear();
         self.notifies.clear();
     }
@@ -209,6 +249,30 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].payload, "hi");
         assert!(hub.take(2).is_empty());
+    }
+
+    #[test]
+    fn a_rolled_back_subtransaction_takes_its_work_along() {
+        let hub = NotifyHub::new();
+        hub.register(1, (BranchId([0; 16]), 5), None);
+        let mut st = ListenState::default();
+        st.queue_op(ListenOp::Listen("a".into()));
+        st.queue_notify("a", "1").expect("notify");
+        st.begin_level(Some("s"));
+        st.queue_notify("a", "2").expect("notify");
+        st.begin_level(None);
+        st.queue_notify("a", "3").expect("notify");
+        st.release_level(None);
+        st.queue_op(ListenOp::UnlistenAll);
+        st.rollback_level(Some("s"));
+        // The savepoint is still there.
+        st.queue_notify("a", "4").expect("notify");
+        st.rollback_level(Some("s"));
+        st.queue_notify("a", "5").expect("notify");
+        st.at_commit(&hub, 1);
+        let got: Vec<String> = hub.take(1).into_iter().map(|n| n.payload).collect();
+        assert_eq!(got, ["1", "5"]);
+        assert_eq!(hub.listening(1), ["a"]);
     }
 
     #[test]

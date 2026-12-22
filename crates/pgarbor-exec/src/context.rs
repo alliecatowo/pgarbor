@@ -246,6 +246,10 @@ pub trait EngineServices {
     /// A transaction ended mid-statement: apply or discard what the session held for it
     /// (notifications, large object descriptors).
     fn transaction_ended(&self, _committed: bool) {}
+    /// An internal subtransaction (a PL/pgSQL block with an EXCEPTION clause) starts.
+    fn subtransaction_started(&self) {}
+    /// The innermost internal subtransaction ended: keep or discard what the session holds for it.
+    fn subtransaction_ended(&self, _rolled_back: bool) {}
     /// The name a session prints for a compiled function in CONTEXT lines: `current` when the
     /// definition `version` is first compiled, and that same text afterwards whatever the
     /// search_path has become (PG `fn_signature`).

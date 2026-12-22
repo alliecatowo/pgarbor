@@ -180,7 +180,7 @@ fn lock_row_targets(
             lock => lock,
         };
         match lock {
-            RowLock::Gone => return Ok(None),
+            RowLock::Gone => return rowstore::check_not_moved(ex, table, rowid).map(|()| None),
             RowLock::Current(_) => rowstore::mark_locked(ex, table, rowid, mode)?,
             RowLock::Changed(latest) => {
                 rowstore::mark_locked(ex, table, rowid, mode)?;

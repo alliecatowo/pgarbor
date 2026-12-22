@@ -315,6 +315,12 @@ pub trait ExecTxn: KvWrite {
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
         Ok(())
     }
+    /// This transaction deletes row `rowid` to store it in another partition.
+    fn move_row_away(&mut self, _relid: RelId, _rowid: u64) {}
+    /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
+    fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
+        false
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -380,6 +386,12 @@ pub trait ExecTxn: KvWrite {
             Some(value) => self.put(key, value),
             None => self.delete(key).map(drop),
         }
+    }
+
+    /// Whether catalog changes were committed since the statement read the catalog: it starts again
+    /// (`error::catalog_retry`).
+    fn catalog_moved_on(&self) -> Result<bool> {
+        Ok(false)
     }
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
     fn pin_snapshot(&mut self) {}
@@ -684,6 +696,14 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().release_key(key)
     }
 
+    fn move_row_away(&mut self, relid: RelId, rowid: u64) {
+        self.txn_mut().move_row_away(relid, rowid)
+    }
+
+    fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().row_moved_away(relid, rowid)
+    }
+
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
         self.txn_mut().wait_for_key(key, policy)
     }
@@ -808,6 +828,11 @@ impl ExecTxn for TxnKv<'_> {
 
     fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, unchanged: &[&[u8]]) -> Result<()> {
         self.txn_mut().write_if_unchanged(key, value, unchanged)
+    }
+
+    fn catalog_moved_on(&self) -> Result<bool> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        Ok(!self.txn().catalog_matches_head(&keys)?)
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
