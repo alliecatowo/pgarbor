@@ -75,4 +75,24 @@ fn policy_sub_selects_record_and_keep_their_relations() {
         "SET ROLE reader",
         "SET search_path = decoy",
     ]);
+    assert_rows(&mut s, "SELECT a FROM public.t", "VALUES (1)");
+}
+
+#[test]
+fn updatable_views_and_security_definer_functions_keep_their_objects() {
+    for path in ["decoy", "''"] {
+        let db = Database::in_memory().unwrap();
+        let mut s = session(&db, "main");
+        setup(&mut s, "public");
+        run(&mut s, &[
+            "CREATE VIEW public.w AS SELECT a FROM src WHERE f(a) = 2",
+            "CREATE FUNCTION public.add() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = ''
+               AS 'INSERT INTO public.t (s) VALUES (3)'",
+            &format!("SET search_path = {path}"),
+            "UPDATE public.w SET a = 1",
+            "SELECT public.add()",
+        ]);
+        assert_rows(&mut s, "SELECT * FROM public.w", "VALUES (1)");
+        assert_rows(&mut s, "SELECT id, a, g FROM public.t", "VALUES (1, 2, 3)");
+    }
 }
