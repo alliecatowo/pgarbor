@@ -84,7 +84,6 @@ use crate::ir::{BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStateme
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
-const LANG_INTERNAL: Oid = 12;
 const LANG_C: Oid = 13;
 const LANG_SQL: Oid = 14;
 
@@ -153,10 +152,11 @@ fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
         .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
 }
 
-/// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
+/// Language for a user function: `c` needs an object file, not supported. `internal` names a built-in
+/// function by symbol (validated by the catalog, PG `fmgr_internal_validator`).
 fn resolve_language(name: &str) -> Result<&'static BuiltinLanguage> {
     let lang = find_language(name)?;
-    if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
+    if lang.oid == LANG_C {
         return Err(unsupported(&format!("{} language functions", lang.name)));
     }
     Ok(lang)

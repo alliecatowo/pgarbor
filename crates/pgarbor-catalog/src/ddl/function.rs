@@ -71,6 +71,11 @@ use pgarbor_types::text::format::quote_identifier;
 
 /// Builtin language OIDs (`pg_language`).
 const LANG_INTERNAL: Oid = 12;
+
+/// Is `symbol` the C name (`prosrc`) of a built-in function (PG `fmgr_internal_function`)?
+fn is_builtin_symbol(symbol: &str) -> bool {
+    pgarbor_types::catalog_data::PROCS.iter().any(|p| p.lang == LANG_INTERNAL && p.prosrc == symbol)
+}
 const LANG_C: Oid = 13;
 const LANG_SQL: Oid = 14;
 const LANG_PLPGSQL: Oid = 13647;
@@ -300,6 +305,13 @@ impl<'a> CatalogTxn<'a> {
                     return Err(PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         format!("language \"{lang}\" functions cannot be loaded: PGArbor has no loadable code"),
+                    ));
+                }
+                if f.language == LANG_INTERNAL && !is_builtin_symbol(&f.body) {
+                    // PG `fmgr_internal_validator`: the AS string is the C symbol of a built-in function.
+                    return Err(PgError::new(
+                        SqlState::UNDEFINED_FUNCTION,
+                        format!("there is no built-in function named \"{}\"", f.body),
                     ));
                 }
             }
