@@ -10,6 +10,7 @@
 //! Rows above the TOAST target use the default PGLZ compression size for text, bytea and json
 //! byte payloads before externalization. For other varlena types the physical payload is modeled
 //! only by its uncompressed size; column-specific compression/storage choices are not modeled.
+use crate::range::Range;
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
 use crate::json::Jsonb;
@@ -100,9 +101,50 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             }
             tuple_size_untoasted(env, &types, fields)? - 4
         }
+        // RangeType: length word, range type, the finite bounds, one flag byte.
+        Datum::Range(r) => {
+            let sub = range_subtype(env, r.type_oid)?;
+            bounds_end(env, sub, r, RANGE_HEADER)? + 1 - 4
+        }
+        // MultirangeType: length word, type and count, then an offset for every range but the
+        // first and a flag byte for each, then each range's bounds aligned to the subtype.
+        Datum::Multirange(m) => {
+            let range = env.range_of_multirange(m.type_oid)
+                .ok_or_else(|| PgError::internal(format!("cache lookup failed for multirange type {}", m.type_oid)))?;
+            let sub = range_subtype(env, range)?;
+            let align = shape(env, sub)?.align;
+            let n = m.ranges.len();
+            let mut size = align_up(12 + 4 * n.saturating_sub(1) + n, align);
+            for r in &m.ranges {
+                size += align_up(bounds_end(env, sub, r, RANGE_HEADER)? - RANGE_HEADER, align);
+            }
+            size - 4
+        }
+        // inet_struct: family, prefix length and the address bytes.
+        Datum::Inet(a) => 2 + if a.v6 { 16 } else { 4 },
         // A fixed-width variant under a varlena type cannot occur (datum.rs table).
         other => return Err(PgError::internal(format!("{} value of a varlena type", other.variant_name()))),
     })
+}
+
+/// `sizeof(RangeType)`: the length word and the range type OID.
+const RANGE_HEADER: usize = 8;
+
+fn range_subtype(env: &dyn TypeEnv, range: Oid) -> Result<Oid> {
+    env.range_info(range).map(|i| i.subtype).ok_or_else(|| PgError::internal(format!("cache lookup failed for range type {range}")))
+}
+
+/// End offset after writing the finite bounds of `r` at offset `at` (`range_serialize`): a short
+/// varlena is not aligned.
+fn bounds_end(env: &dyn TypeEnv, sub: Oid, r: &Range, mut at: usize) -> Result<usize> {
+    let s = shape(env, sub)?;
+    let Some((lower, upper)) = &r.bounds else { return Ok(at) };
+    for value in [&lower.value, &upper.value].into_iter().flatten() {
+        let size = stored_size(env, sub, value)?;
+        let packed = s.len == -1 && size <= MAX_SHORT + 1 && s.storage != b'p';
+        at = (if packed { at } else { align_up(at, s.align) }) + size;
+    }
+    Ok(at)
 }
 
 /// Size of a value on its own: `typlen`, or the varlena size with a full 4-byte header
@@ -424,6 +466,22 @@ mod tests {
         // path and polygon.
         assert_eq!(size(602, "[(0,0),(1,1)]"), 45);
         assert_eq!(size(604, "((0,0),(1,1),(2,0))"), 85);
+        // int4range, numrange, int8range.
+        for (ty, text, want) in [
+            (3904, "[1,5)", 14), (3904, "empty", 6), (3904, "(,3)", 10),
+            (3906, "[1.5,2.25]", 20), (3906, "(1,]", 11), (3926, "(,5)", 14),
+        ] {
+            assert_eq!(size(ty, text), want, "range {text}");
+        }
+        // int4multirange, nummultirange, int8multirange.
+        for (ty, text, want) in [
+            (4451, "{[1,5),[7,9)}", 33), (4451, "{}", 9), (4532, "{[1,2],[3.5,4]}", 41),
+            (4536, "{}", 13), (4536, "{[1,2),[4,6),[8,9)}", 69),
+        ] {
+            assert_eq!(size(ty, text), want, "multirange {text}");
+        }
+        assert_eq!(size(869, "1.2.3.4"), 7);
+        assert_eq!(size(869, "::1"), 19);
     }
 
     fn incompressible_text(len: usize) -> String {

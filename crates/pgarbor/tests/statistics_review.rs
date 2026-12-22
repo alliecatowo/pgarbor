@@ -235,3 +235,20 @@ fn analyze_evaluates_stored_expressions_as_the_table_owner() {
     assert_eq!(s.simple_query("ANALYZE t").unwrap_err().sqlstate.code(), "22012");
     assert_eq!(rows(&mut s, "SELECT current_user::text"), vec![vec![Datum::Text("maintainer".into())]]);
 }
+
+#[test]
+fn analyze_measures_range_multirange_and_inet_columns() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE r(v int4range, n numrange, t tsrange, i8 int8range, m int4multirange, \
+                     nm nummultirange, mm int8multirange, a inet)");
+    execute(&mut s, "INSERT INTO r VALUES \
+        ('[1,5)', '[1.5,2.25]', '[\"2020-01-01\",)', '[1,2)', '{[1,5),[7,9)}', '{[1,2],[3.5,4]}', '{}', '1.2.3.4'), \
+        ('empty', '(,)', 'empty', '(,5)', '{}', '{(,1),[2,)}', '{(,)}', '::1'), \
+        ('(,3)', '(1,]', '(,\"2020-01-01\"]', '[1,)', '{[1,2)}', '{(,)}', '{[1,2),[4,6),[8,9)}', '10.0.0.0/8')");
+    execute(&mut s, "ANALYZE r");
+    // `pg_stats.avg_width` on PostgreSQL 18.6.
+    let want = [("a", 11), ("i8", 16), ("m", 21), ("mm", 31), ("n", 12), ("nm", 29), ("t", 11), ("v", 10)];
+    let want: Vec<_> = want.into_iter().map(|(name, width)| vec![Datum::Text(name.into()), Datum::Int4(width)]).collect();
+    assert_eq!(rows(&mut s, "SELECT attname::text, avg_width FROM pg_stats WHERE tablename = 'r' ORDER BY 1"), want);
+}
