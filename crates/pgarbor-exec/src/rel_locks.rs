@@ -91,6 +91,7 @@ fn command_mode(cmd: &AlterTableCmd) -> LockMode {
         | AlterTableCmd::SetOptions { .. }
         | AlterTableCmd::ValidateConstraint { .. }
         | AlterTableCmd::ClusterOn { .. } => LockMode::ShareUpdateExclusive,
+        AlterTableCmd::EnableTrigger { .. } => LockMode::ShareRowExclusive,
         AlterTableCmd::AddConstraint(spec) if matches!(spec.kind, ConstraintSpecKind::ForeignKey { .. }) => {
             LockMode::ShareRowExclusive
         }
