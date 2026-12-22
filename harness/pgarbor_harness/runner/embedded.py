@@ -494,24 +494,28 @@ def main(argv=None):
             server = None
         else:
             over_wire = {"server": server}
-    with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        def execute(c):
-            try:
-                return run_case(c, binary, root, out, args.timeout, **over_wire)
-            except Exception as e:
-                return dict(case_id=c.id, family=c.family, selected=1, executed=False,
-                            reference_valid=False, outcome="HARNESS_ERROR", reason=repr(e))
-        for i, record in enumerate(pool.map(execute, cases), 1):
-            log.write(json.dumps(record) + "\n"); log.flush()
-            f = families[record["family"]]
-            f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
-                      "executed": int(record["executed"]), record["outcome"]: 1})
-            if human:
-                records.append({key: record[key] for key in ("case_id", "outcome", "reason", "executed")})
-            elif i % 250 == 0:
-                print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
-    if server:
-        server.stop()
+    # PgarborTarget provisions a distinct database file, listener and process per
+    # case. Workers may share the target while independently restarting their env.
+    try:
+        with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            def execute(c):
+                try:
+                    return run_case(c, binary, root, out, args.timeout, **over_wire)
+                except Exception as e:
+                    return dict(case_id=c.id, family=c.family, selected=1, executed=False,
+                                reference_valid=False, outcome="HARNESS_ERROR", reason=repr(e))
+            for i, record in enumerate(pool.map(execute, cases), 1):
+                log.write(json.dumps(record) + "\n"); log.flush()
+                f = families[record["family"]]
+                f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
+                          "executed": int(record["executed"]), record["outcome"]: 1})
+                if human:
+                    records.append({key: record[key] for key in ("case_id", "outcome", "reason", "executed")})
+                elif i % 250 == 0:
+                    print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
+    finally:
+        if server:
+            server.stop()
     summary = dict(transport="embedded API; protocol and multi-session cases over the wire" if server
                              else "embedded API, no wire", binary=str(binary),
                    binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),

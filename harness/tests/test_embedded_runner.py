@@ -514,3 +514,24 @@ def test_bad_server_only_fails_wire_cases(campaign, monkeypatch):
     assert results[1]["outcome"] == "HARNESS_ERROR"
     assert results[1]["reason"] == "server_start_failed"
     assert results[1]["transport"] == "server"
+
+
+def test_campaign_stops_wire_target_when_results_log_cannot_open(campaign, monkeypatch):
+    case, _, out, args = campaign
+    case.steps[0].is_async = True
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    (binary.parent.parent / "pgarbor").touch()
+    called = []
+
+    def start():
+        called.append("start")
+        (out / "results.jsonl").mkdir()
+
+    fake = SimpleNamespace(start=start, stop=lambda: called.append("stop"))
+    monkeypatch.setattr(embedded, "PgarborTarget", lambda *a, **kw: fake)
+    with pytest.raises(IsADirectoryError):
+        embedded.main(args)
+    assert called == ["start", "stop"]
