@@ -133,6 +133,36 @@ fn a_user_validator_runs_before_the_row_is_stored() {
 }
 
 #[test]
+fn altering_table_options_validates_only_the_lists_it_changes() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE TABLE calls (n serial, line text);
+         CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+           INSERT INTO calls (line) VALUES ($1::text || ' ' || $2::regclass::text);
+         END $$;
+         CREATE FOREIGN DATA WRAPPER uw;
+         CREATE SERVER us FOREIGN DATA WRAPPER uw;
+         CREATE FOREIGN TABLE t (a int OPTIONS (x '1'), b int OPTIONS (y '2')) SERVER us OPTIONS (tb '1');
+         ALTER FOREIGN DATA WRAPPER uw VALIDATOR uval;
+         ALTER FOREIGN TABLE t ALTER COLUMN a OPTIONS (DROP x);
+         ALTER FOREIGN TABLE t OPTIONS (DROP tb);
+         ALTER FOREIGN TABLE t ALTER COLUMN b OPTIONS (ADD z '1'), OPTIONS (ADD q '1'), ALTER COLUMN b OPTIONS (DROP z)",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT line FROM calls ORDER BY n"),
+        [
+            "{} pg_attribute",
+            "{} pg_foreign_table",
+            "{y=2,z=1} pg_attribute",
+            "{q=1} pg_foreign_table",
+            "{y=2} pg_attribute",
+        ]
+    );
+}
+
+#[test]
 fn owners_and_usage_decide_who_may_change_what() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db);
