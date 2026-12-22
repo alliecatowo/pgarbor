@@ -744,6 +744,13 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                         Some("GIST") => !tsvector_gist,
                         _ => false,
                     };
+                    // Extension classes with options, which PGArbor does not implement.
+                    let extension_options = word(k - 1).is_some_and(|w| {
+                        matches!(w.as_str(), "GIST__INT_OPS" | "GIST__INTBIG_OPS" | "GIST_TRGM_OPS" | "GIST_LTREE_OPS" | "GIST__LTREE_OPS" | "GIST_HSTORE_OPS")
+                    });
+                    if extension_options && end > k + 1 {
+                        return Err(PgError::unimplemented("CAT-EXT-05", "options of an extension's operator class"));
+                    }
                     if no_opt_am && end > k + 1 {
                         // index_opclass_options: the access method's opclass has no options support procedure.
                         if let Token::Word(w) = &toks[sig[k - 1]].token {
