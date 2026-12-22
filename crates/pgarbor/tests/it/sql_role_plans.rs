@@ -225,3 +225,29 @@ fn a_row_lock_under_row_security_needs_update_and_its_policies() {
         ],
     );
 }
+
+#[test]
+fn a_row_lock_adds_each_policy_once() {
+    for policies in [
+        &["CREATE POLICY p ON s USING (nextval('c') > 0)"][..],
+        &["CREATE POLICY a ON s FOR SELECT USING (nextval('c') > 0)", "CREATE POLICY w ON s FOR UPDATE USING (nextval('c') > 0)"],
+    ] {
+        let (_db, mut s) = secured();
+        for sql in ["CREATE TABLE s(id int)", "INSERT INTO s VALUES (1), (2)", "CREATE SEQUENCE c", "GRANT ALL ON s, c TO r"] {
+            execute(&mut s, sql);
+        }
+        for sql in policies {
+            execute(&mut s, sql);
+        }
+        execute(&mut s, "ALTER TABLE s ENABLE ROW LEVEL SECURITY");
+        execute(&mut s, "SET ROLE r");
+        for query in [
+            "SELECT * FROM s FOR UPDATE",
+            "SELECT * FROM (SELECT * FROM s FOR UPDATE) q FOR UPDATE",
+            "SELECT * FROM (SELECT * FROM (SELECT * FROM s FOR SHARE) i) o FOR UPDATE",
+        ] {
+            // One call of the policy for each of the two rows.
+            check(&mut s, &[("SELECT setval('c', 1, false)", "1"), (query, "1; 2"), ("SELECT nextval('c')", "3")]);
+        }
+    }
+}
