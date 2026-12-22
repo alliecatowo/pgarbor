@@ -49,6 +49,7 @@
 //! no position) when the executor starts the node, even for constants (oracle: `select 1 limit -1`). `FETCH FIRST n ROWS
 //! ONLY|WITH TIES`: `FETCH FIRST ROW ONLY` = 1; `percent` -> 0A000; `FETCH` together with `LIMIT` -> 42601 `syntax error at or near "fetch"` (oracle). Returns
 //! `(limit, offset, with_ties)`.
+use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
@@ -58,7 +59,7 @@ use sqlparser::ast::{
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce::{coerce_to_specific, resolve_unknown_output};
 use super::expr::bind_expr;
-use super::expr_ops::resolve_named_op;
+use super::expr_ops::{op_ref, resolve_named_op};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, CoercionForm, ColumnRef, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
@@ -559,22 +560,12 @@ fn sort_type_of(b: &mut Binder, target_list: &mut Vec<TargetEntry>, idx: usize, 
 /// (PG `addTargetToSortList`).
 fn make_sort_key(b: &mut Binder, target_idx: usize, ty: TypeId, item: &OrderByExpr, pos: Option<u32>) -> Result<SortKey> {
     let (descending, using_op): (bool, Option<OpRef>) = match &item.options.sort {
-        None | Some(OrderBySort::Asc) => {
-            check_default_sort_ops(b, ty, false, pos)?;
-            (false, None)
-        }
-        Some(OrderBySort::Desc) => {
-            check_default_sort_ops(b, ty, true, pos)?;
-            (true, None)
-        }
+        None | Some(OrderBySort::Asc) => (false, default_sort_op(b, ty, false, pos)?),
+        Some(OrderBySort::Desc) => (true, default_sort_op(b, ty, true, pos)?),
         Some(OrderBySort::Using(name)) => {
             let op_name = last_name_part(name);
             let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
-            let descending = match op_name.as_str() {
-                "<" => false,
-                ">" => true,
-                _ => return Err(invalid_ordering_op(&op_name, pos)),
-            };
+            let descending = index_am::ordering_operator(b.env, op.op).ok_or_else(|| invalid_ordering_op(&op_name, pos))?;
             (descending, Some(op))
         }
     };
@@ -610,6 +601,16 @@ pub(super) fn sort_group_type(env: &dyn TypeEnv, ty: TypeId) -> TypeId {
     match registry::base_type(env, ty.oid) {
         base if base != ty.oid => TypeId::of(base),
         _ => ty,
+    }
+}
+
+/// The operator an ASC or DESC sort of `ty` uses when that is not the builtin one: the `<` or `>` of
+/// the user operator class that is the default for the type.
+pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<Option<OpRef>> {
+    let env: &CatalogEnv = b.env;
+    match index_am::user_sort_operator(env, ty.oid, descending) {
+        Some(op) => op_ref(b, op).map(Some),
+        None => check_default_sort_ops(b, ty, descending, pos).map(|()| None),
     }
 }
 

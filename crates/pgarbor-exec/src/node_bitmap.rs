@@ -65,7 +65,7 @@ impl Producer {
                         PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
                     })?;
                     // These methods store the key itself (or its hash), so values are compared in its type.
-                    let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::MinMax);
+                    let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
                     match search_test(ex, &p.test, by_key.then_some(ty))? {
                         Some(test) => conds.push(Search { column, test }),
                         None => return Ok(Bitmap::default()),

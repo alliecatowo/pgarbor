@@ -52,13 +52,14 @@
 //! `IndexScan.index_cond` lists the consumed conjuncts (EXPLAIN `Index Cond`), `filter` the rest;
 //! `recheck_index_cond = false` for exact bounds. `ordering` of the node is set from the index keys
 //! (for the equality-prefix columns the remaining order columns) so `sort_limit` can skip a Sort.
+use pgarbor_catalog::index_am::{self, builtin_opclass, KeyRule};
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::predicate::{implied_by, strip_relabel};
 use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpExpr, OpRef, SubLinkKind};
 use pgarbor_types::cast::{plan_cast, CastPlan};
-use pgarbor_types::catalog_data::{operators_named, CastContext, Volatility};
+use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
 use pgarbor_types::registry::element_type_of;
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -129,7 +130,12 @@ struct QualInfo {
     attnum: i16,
     /// Type of the key column.
     key_ty: TypeId,
-    cmp: Cmp,
+    /// What the builtin operator classes take the operator for; `None` for any other operator, which
+    /// only a user operator class can know ([`key_cmp`]).
+    cmp: Option<Cmp>,
+    /// The operator as written, and whether the key is its right operand.
+    op: Oid,
+    commuted: bool,
     /// The value side (for `AnyEq`: the array expression), not yet coerced to the key type.
     value: BoundExpr,
     /// The operator is one of the `*_pattern_ops` comparisons (`~<~` and friends).
@@ -143,17 +149,44 @@ const PATTERN_OPCLASSES: [Oid; 3] = [4217, 4218, 4219];
 /// The `C` and `POSIX` collations.
 const C_COLLATIONS: [Oid; 2] = [950, 951];
 
-/// Whether the operator of `q` belongs to the operator family of `key` and compares under its
-/// collation (PG `match_opclause_to_indexcol`, `IndexCollMatchesExprColl`).
-fn key_serves(q: &QualInfo, key: &IndexKey, column_collation: Option<Oid>) -> bool {
-    if q.cmp == Cmp::IsNull {
-        return true;
+/// The comparison `q` makes in the operator class of `key`, `None` when its operator is not in the
+/// operator family or compares under another collation (PG `match_opclause_to_indexcol`,
+/// `IndexCollMatchesExprColl`).
+fn key_cmp(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Option<Oid>) -> Option<Cmp> {
+    if q.cmp == Some(Cmp::IsNull) {
+        return q.cmp;
     }
-    let range = matches!(q.cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
-    if range && q.pattern_op != PATTERN_OPCLASSES.contains(&key.opclass) {
-        return false;
+    if key.collation != 0 && q.collation.or(column_collation).is_some_and(|c| c != key.collation) {
+        return None;
     }
-    key.collation == 0 || q.collation.or(column_collation).is_none_or(|c| c == key.collation)
+    if builtin_opclass(key.opclass).is_none() {
+        return user_class_cmp(env, q, key.opclass);
+    }
+    let range = matches!(q.cmp?, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
+    q.cmp.filter(|_| !range || q.pattern_op == PATTERN_OPCLASSES.contains(&key.opclass))
+}
+
+/// [`key_cmp`] for a user operator class: the strategy its family gives the operator, over the input
+/// type of the class.
+fn user_class_cmp(env: &CatalogEnv, q: &QualInfo, opclass: Oid) -> Option<Cmp> {
+    let op = if q.commuted { env.operator_info(q.op)?.commutator } else { q.op };
+    let input = index_am::opclass_input_type(env, opclass)?;
+    let member = env
+        .family_operators(index_am::opclass_family(env, opclass)?)
+        .into_iter()
+        .find(|m| m.operator == op && m.purpose == b's' && m.lefttype == input && m.righttype == input)?;
+    let cmp = match member.strategy {
+        1 => Cmp::Lt,
+        2 => Cmp::Le,
+        3 => Cmp::Eq,
+        4 => Cmp::Ge,
+        5 => Cmp::Gt,
+        _ => return None,
+    };
+    match q.cmp {
+        Some(Cmp::AnyEq) => (cmp == Cmp::Eq).then_some(Cmp::AnyEq),
+        _ => Some(cmp),
+    }
 }
 
 fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
@@ -334,7 +367,8 @@ fn classify(
 ) -> Option<QualInfo> {
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
-            let cmp = Cmp::from_op(&o.op.name)?;
+            let op = o.op.op;
+            let cmp = Cmp::from_op(&o.op.name).filter(|_| op < FIRST_NORMAL_OID);
             let l = &o.args[0];
             let r = &o.args[1];
             if let Some((attnum, key_ty)) = key_of(l) {
@@ -343,7 +377,7 @@ fn classify(
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let collation = explicit_collation(r);
-                return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone(), pattern_op, collation });
+                return Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: false, value: r.clone(), pattern_op, collation });
             }
             if let Some((attnum, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
@@ -351,7 +385,8 @@ fn classify(
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let collation = explicit_collation(l);
-                return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone(), pattern_op, collation });
+                let cmp = cmp.map(Cmp::commute);
+                return Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: true, value: l.clone(), pattern_op, collation });
             }
             None
         }
@@ -369,12 +404,14 @@ fn classify(
             }
             let collation = explicit_collation(&s.right);
             let value = s.right.clone();
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value, pattern_op: false, collation })
+            let (cmp, op) = (Some(Cmp::AnyEq), s.op.op);
+            Some(QualInfo { pos, attnum, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation })
         }
         ExprKind::NullTest(t) if t.is_null && !t.row_semantics => {
             let (attnum, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::IsNull, value, pattern_op: false, collation: None })
+            let cmp = Some(Cmp::IsNull);
+            Some(QualInfo { pos, attnum, key_ty, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None })
         }
         _ => None,
     }
@@ -530,11 +567,13 @@ fn build_match(
         let rel = env.snapshot().relation(idx.table)?;
         rel.columns.get(usize::try_from(attnum - 1).ok()?).map(|c| c.collation)
     };
-    infos.retain(|q| {
-        ids.iter()
-            .position(|id| *id == q.attnum)
-            .is_some_and(|k| key_serves(q, &keys[k], column_collation(q.attnum)))
-    });
+    let infos: Vec<(Cmp, QualInfo)> = infos
+        .into_iter()
+        .filter_map(|q| {
+            let k = ids.iter().position(|id| *id == q.attnum)?;
+            key_cmp(env, &q, &keys[k], column_collation(q.attnum)).map(|cmp| (cmp, q))
+        })
+        .collect();
     let prefix_of = |k: usize| {
         let attnum = ids[k];
         match &usable.exprs[k] {
@@ -554,11 +593,11 @@ fn build_match(
 
     for (k, &attnum) in ids.iter().enumerate() {
         let mut hit: Option<(usize, KeyEq)> = None;
-        for q in &infos {
+        for (cmp, q) in &infos {
             if q.attnum != attnum || used.contains(&q.pos) {
                 continue;
             }
-            match q.cmp {
+            match cmp {
                 Cmp::Eq => {
                     if let Some(v) = coerce_value(env, &q.value, q.key_ty) {
                         hit = Some((q.pos, KeyEq::Value(v)));
@@ -595,21 +634,21 @@ fn build_match(
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
     if let Some(&attnum) = ids.get(eq.len()) {
-        for q in &infos {
+        for (cmp, q) in &infos {
             if q.attnum != attnum || used.contains(&q.pos) {
                 continue;
             }
-            match q.cmp {
+            match cmp {
                 Cmp::Gt | Cmp::Ge if lower.is_none() => {
                     if let Some(v) = range_value(env, q) {
                         used.push(q.pos);
-                        lower = Some(RangeEnd { value: v, inclusive: q.cmp == Cmp::Ge });
+                        lower = Some(RangeEnd { value: v, inclusive: *cmp == Cmp::Ge });
                     }
                 }
                 Cmp::Lt | Cmp::Le if upper.is_none() => {
                     if let Some(v) = range_value(env, q) {
                         used.push(q.pos);
-                        upper = Some(RangeEnd { value: v, inclusive: q.cmp == Cmp::Le });
+                        upper = Some(RangeEnd { value: v, inclusive: *cmp == Cmp::Le });
                     }
                 }
                 _ => {}
@@ -671,12 +710,9 @@ fn build_match(
 
 /// Whether the index keys, read from the start (or fully reversed), satisfy `wanted`. Key columns
 /// fixed by an equality on a constant are ordered trivially and may be skipped.
-fn ordering_match(keys: &[IndexKey], eq: &[KeyEq], rt: u32, wanted: &[SortKeySpec], reverse: bool) -> bool {
+fn ordering_match(env: &CatalogEnv, keys: &[IndexKey], eq: &[KeyEq], rt: u32, wanted: &[SortKeySpec], reverse: bool) -> bool {
     let mut p = 0usize;
     for w in wanted {
-        if w.using_op.is_some() {
-            return false;
-        }
         let col = match scan_column(&w.expr, rt) {
             Some((col, _)) => col,
             None => return false,
@@ -703,6 +739,9 @@ fn ordering_match(keys: &[IndexKey], eq: &[KeyEq], rt: u32, wanted: &[SortKeySpe
         } else {
             (k.descending, k.nulls_first)
         };
+        if w.using_op.as_ref().map(|o| o.op) != sort_operator(env, k, desc).map(|o| o.op) {
+            return false;
+        }
         if w.descending != desc || w.nulls_first != nulls_first {
             return false;
         }
@@ -711,8 +750,24 @@ fn ordering_match(keys: &[IndexKey], eq: &[KeyEq], rt: u32, wanted: &[SortKeySpe
     true
 }
 
+/// The operator a sort in the order of key `k` names: the `<` (`>` when descending) of a user operator
+/// class with its own order; `None` for the order of the builtin classes.
+fn sort_operator(env: &CatalogEnv, k: &IndexKey, descending: bool) -> Option<OpRef> {
+    if index_am::key_rule(env, k.opclass) != Some(KeyRule::Compared) {
+        return None;
+    }
+    let strategy = if descending { 5 } else { 1 };
+    let op = env.operator_info(index_am::strategy_operator(env, k.opclass, strategy)?)?;
+    let (volatility, strict) = match builtin_proc(op.proc) {
+        Some(p) => (p.volatility, p.strict),
+        None => env.snapshot().function(op.proc).map(|f| (f.volatility.to_types(), f.strict))?,
+    };
+    Some(OpRef { op: op.oid, proc: op.proc, name: op.name, volatility, strict })
+}
+
 /// Scan direction under which the index provides the wanted order (forward preferred).
 fn wanted_direction(
+    env: &CatalogEnv,
     keys: &[IndexKey],
     eq: &[KeyEq],
     rt: u32,
@@ -722,9 +777,9 @@ fn wanted_direction(
     if wanted.is_empty() {
         return None;
     }
-    if ordering_match(keys, eq, rt, wanted, false) {
+    if ordering_match(env, keys, eq, rt, wanted, false) {
         Some(ScanDirection::Forward)
-    } else if ordering_match(keys, eq, rt, wanted, true) {
+    } else if ordering_match(env, keys, eq, rt, wanted, true) {
         Some(ScanDirection::Backward)
     } else {
         None
@@ -733,7 +788,7 @@ fn wanted_direction(
 
 /// The order an index scan in direction `dir` produces: the key columns in index order after the
 /// `skip` leading equality-on-constant columns (constant columns are trivially ordered).
-fn index_ordering(keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, table: &TableRef) -> Vec<SortKeySpec> {
+fn index_ordering(env: &CatalogEnv, keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, table: &TableRef) -> Vec<SortKeySpec> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys.iter().skip(skip) {
         let attnum = match k.column {
@@ -745,12 +800,17 @@ fn index_ordering(keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, t
             ScanDirection::Backward => (!k.descending, !k.nulls_first),
         };
         let idx0 = usize::try_from(attnum - 1).unwrap_or(0);
+        let using_op = sort_operator(env, k, descending);
+        if using_op.is_none() && index_am::key_rule(env, k.opclass) == Some(KeyRule::Compared) {
+            // A class without the operator orders the rows, but no sort can ask for that order.
+            break;
+        }
         out.push(SortKeySpec {
             expr: BoundExpr::column(0, rt, attnum, col_type(table, idx0)),
             descending,
             nulls_first,
             collation: k.collation,
-            using_op: None,
+            using_op,
         });
     }
     out
@@ -814,7 +874,7 @@ fn index_rows(base: f64, m: Option<&IndexMatch>) -> f64 {
 fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i16, BoundExpr)> {
     collect_infos(env, quals, rt, false)
         .into_iter()
-        .filter(|q| q.cmp == Cmp::Eq && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
+        .filter(|q| q.cmp == Some(Cmp::Eq) && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
         .map(|q| (q.attnum, q.value))
         .collect()
 }
@@ -885,7 +945,7 @@ fn index_scan_node(
     let leading_const = m
         .as_ref()
         .map_or(0, |x| x.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
-    let ordering = index_ordering(plain_key_columns(idx), leading_const, scan.rt_index, direction, table);
+    let ordering = index_ordering(st.ctx.env, plain_key_columns(idx), leading_const, scan.rt_index, direction, table);
     let rows = index_rows(base, m.as_ref()).max(1.0);
     let (bounds, index_cond, remaining) = match m {
         Some(mm) => (
@@ -1093,7 +1153,7 @@ fn choose(
             None => &[],
         };
         // A pattern operator class does not order rows as the sort operators do.
-        let dir = wanted_direction(keys, eq, rt, wanted_order)
+        let dir = wanted_direction(env, keys, eq, rt, wanted_order)
             .filter(|_| !keys.iter().any(|k| PATTERN_OPCLASSES.contains(&k.opclass)));
         let rank: u8 = match &m {
             Some(x) if x.unique_point => 3,
@@ -1222,7 +1282,7 @@ pub fn find_param_index(
     let env = st.ctx.env;
     let infos: Vec<QualInfo> = collect_infos(env, equi_quals, rt_index, true)
         .into_iter()
-        .filter(|q| q.cmp == Cmp::Eq)
+        .filter(|q| q.cmp == Some(Cmp::Eq))
         .collect();
     let mut best: Option<IndexMatch> = None;
     for idx in env.snapshot().indexes_of(table_oid) {

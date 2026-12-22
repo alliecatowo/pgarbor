@@ -117,7 +117,11 @@ pub struct Index {
     pub table: Oid,
     /// Owner (always equals the table owner).
     pub owner: Oid,
+    /// What the index does: for a user access method, the method its handler implements.
     pub method: IndexMethod,
+    /// `pg_am` OID of the user access method (`CREATE ACCESS METHOD`) named by USING, else 0.
+    #[serde(default)]
+    pub user_am: Oid,
     pub keys: Vec<IndexKey>,
     /// `indnkeyatts`.
     pub n_key_columns: u16,
@@ -160,6 +164,10 @@ fn default_true() -> bool {
 }
 
 impl Index {
+    /// `pg_class.relam`.
+    pub fn am_oid(&self) -> Oid {
+        if self.user_am != 0 { self.user_am } else { self.method.am_oid() }
+    }
     /// Key columns (excluding INCLUDE columns).
     pub fn key_columns(&self) -> &[IndexKey] {
         &self.keys[..(self.n_key_columns as usize).min(self.keys.len())]

@@ -31,6 +31,7 @@ use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::index_method::compared;
 use crate::index_key;
 use crate::txn::kv_scan_vec;
 use crate::context::ExecContext;
@@ -380,7 +381,10 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     let slots: Vec<u64> = rows.keys().copied().collect();
     let mut order = Vec::with_capacity(slots.len());
     let mut after: Option<Vec<u8>> = None;
-    loop {
+    if idx.is_compared() {
+        order.extend(compared::search(ex, idx, &compared::Bounds::default())?.iter().map(|e| e.rowid));
+    }
+    while !idx.is_compared() {
         ex.check_interrupts()?;
         let lower = match &after {
             Some(key) => Bound::Excluded(key.as_slice()),

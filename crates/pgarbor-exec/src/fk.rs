@@ -595,6 +595,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
 /// are excluded: they do not contain every referencing row).
 fn index_leads_with(idx: &IndexDesc, attnums: &[i16]) -> bool {
     idx.method == IndexMethod::Btree
+        && !idx.is_compared()
         && idx.predicate.is_none()
         && idx.keys.len() >= attnums.len()
         && idx.key_cols.len() >= attnums.len()
@@ -975,6 +976,7 @@ mod tests {
             constraint: None,
             method: IndexMethod::Btree,
             rules: Vec::new(),
+            support: Vec::new(),
             options: Vec::new(),
         };
         assert_eq!(index_order(&idx, &[1, 2]).unwrap(), vec![1, 0]);

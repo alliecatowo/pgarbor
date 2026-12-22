@@ -128,6 +128,7 @@
 //! `deparse_viewdef` returns the full text WITH the trailing `;`. `deparse_query_inline` is the form
 //! used inside parentheses by sub-links and sub-selects (no leading space, no `;`, single line
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
+use pgarbor_catalog::index_am;
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::model::{ArgMode, ObjClass, ObjectAddress as ObjAddr, StoredCast};
@@ -337,6 +338,13 @@ fn plain_setop(q: &BoundQuery) -> Option<&SetOpBody> {
         QueryBody::SetOp(s) => Some(s),
         _ => None,
     }
+}
+
+/// The `USING` operator of a sort, unless it is the one the default operator class of the type names.
+fn explicit_sort_op<'o>(env: &pgarbor_catalog::CatalogEnv, op: Option<&'o OpRef>, descending: bool) -> Option<&'o OpRef> {
+    let op = op?;
+    let default = env.operator_info(op.op).and_then(|i| index_am::user_sort_operator(env, i.left, descending));
+    (default != Some(op.op)).then_some(op)
 }
 
 /// `ORDER BY` / `WITHIN GROUP` direction suffix (PG `get_rule_orderby`): the default operators print
@@ -1384,7 +1392,7 @@ impl<'e> Printer<'e> {
                 self.buf.push_str(&direction_text(
                     k.descending,
                     k.nulls_first,
-                    k.using_op.as_ref(),
+                    explicit_sort_op(self.env, k.using_op.as_ref(), k.descending),
                 ));
             }
         }
@@ -1550,7 +1558,7 @@ impl<'e> Printer<'e> {
                 out.push_str(&direction_text(
                     s.descending,
                     s.nulls_first,
-                    s.using_op.as_ref(),
+                    explicit_sort_op(self.env, s.using_op.as_ref(), s.descending),
                 ));
             }
             needspace = true;

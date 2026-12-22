@@ -59,6 +59,7 @@
 //! every `Grouping` node of the query block so `args` index `GroupBy::exprs`, raising the 42P20
 //! error for an argument that is not a grouping expression.
 use pgarbor_types::oids;
+use pgarbor_catalog::index_am;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, AggKind, CastContext, ProcKind};
 use pgarbor_types::compare::is_orderable;
@@ -72,7 +73,7 @@ use sqlparser::ast::{
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce::{coerce_strict, coerce_to_boolean};
 use super::expr::bind_expr;
-use super::expr_ops::resolve_named_op;
+use super::expr_ops::{op_ref, resolve_named_op};
 use super::window::bind_window_spec;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -802,6 +803,10 @@ fn coerce_arg(b: &mut Binder, resolved: &ResolvedFunc, idx: usize, arg: &BoundAr
     coerce_strict(b, arg, TypeId::of(target), CastContext::Implicit, CoercionForm::Implicit)
 }
 
+fn user_sort_op(b: &Binder, ty: TypeId, descending: bool) -> Result<Option<crate::ir::OpRef>> {
+    index_am::user_sort_operator(b.env, ty.oid, descending).map(|op| op_ref(b, op)).transpose()
+}
+
 /// Sort key of an aggregate ORDER BY / WITHIN GROUP item: direction, null placement and the
 /// `USING` operator (PG `addTargetToSortList`, `get_sort_group_operators`). Without `USING` the
 /// type's default ordering operator is used at run time (`using_op: None`).
@@ -811,12 +816,12 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
     }
     let ty = expr.ty;
     let (descending, using_op) = match &item.options.sort {
-        None | Some(OrderBySort::Asc) => (false, None),
-        Some(OrderBySort::Desc) => (true, None),
+        None | Some(OrderBySort::Asc) => (false, user_sort_op(b, ty, false)?),
+        Some(OrderBySort::Desc) => (true, user_sort_op(b, ty, true)?),
         Some(OrderBySort::Using(name)) => {
             let op_name = bare_name(name);
             let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
-            (op_name == ">", Some(op))
+            (index_am::ordering_operator(b.env, op.op).unwrap_or(op_name == ">"), Some(op))
         }
     };
     if using_op.is_none() && !is_orderable(b.env, ty)? {

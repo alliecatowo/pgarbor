@@ -396,7 +396,7 @@ fn index_am(ctx: &CatalogCallCtx, oid: Oid) -> Option<Oid> {
     if kind.as_char() != b'i' {
         return None;
     }
-    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.method.am_oid()))
+    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.am_oid()))
 }
 
 fn indexam_has_property(args: &[Datum]) -> Result<Datum> {

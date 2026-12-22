@@ -286,14 +286,6 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
-    /// The default operator class of `type_oid` for `method`; btree also searches user classes.
-    pub(crate) fn default_key_opclass(&mut self, env: &CatalogEnv, type_oid: Oid, method: IndexMethod) -> Result<Option<Oid>> {
-        match method {
-            IndexMethod::Btree => self.default_btree_opclass(type_oid),
-            _ => Ok(crate::index_am::default_opclass(env, type_oid, method)),
-        }
-    }
-
     /// The default btree operator class OID for `type_oid` (domain -> base type, enum -> `enum_ops`,
     /// arrays -> `array_ops`, composite -> `record_ops`), or None. Reads `builtin::OPCLASSES`.
     // CONTRACT
@@ -316,6 +308,10 @@ impl<'a> CatalogTxn<'a> {
         immediate: bool,
         options: Vec<String>,
     ) -> Result<Oid> {
+        let env = self.env()?;
+        for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
+            index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
+        }
         let oid = self.new_oid()?;
         let index = Index {
             oid,
@@ -324,6 +320,7 @@ impl<'a> CatalogTxn<'a> {
             table: rel.oid,
             owner: rel.owner,
             method: spec.method,
+            user_am: spec.user_am,
             keys,
             n_key_columns: n_key,
             unique: spec.unique || primary,
@@ -435,15 +432,18 @@ fn type_default_collation(env: &CatalogEnv, oid: Oid) -> Oid {
 
 /// Default operator class of `ty` for `method`, or 42704 `data type X has no default operator class for
 /// access method "btree"`.
-fn opclass_for(env: &CatalogEnv, ty: TypeId, method: IndexMethod) -> Result<Oid> {
-    match index_am::default_opclass(env, ty.oid, method) {
+fn opclass_for(env: &CatalogEnv, ty: TypeId, am: Oid) -> Result<Oid> {
+    match index_am::default_opclass_of(env, ty.oid, am) {
         Some(oc) => Ok(oc),
-        None => Err(errors::no_default_opclass(&type_name(env, ty.oid)?, method.name())),
+        None => {
+            let am = env.access_method_display_name(am).ok_or_else(|| errors::cache_lookup_failed("access method", am))?;
+            Err(errors::no_default_opclass(&type_name(env, ty.oid)?, &am))
+        }
     }
 }
 
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
-fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: IndexMethod) -> Result<PreKey> {
+fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, am: Oid) -> Result<PreKey> {
     let descending = ks.descending;
     let nulls_first = ks.nulls_first.unwrap_or(descending);
     if let Some(col) = &ks.column {
@@ -457,7 +457,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => opclass_for(env, c.type_id, method)?,
+            None => opclass_for(env, c.type_id, am)?,
         };
         return Ok(PreKey {
             column: Some(c.attnum),
@@ -485,7 +485,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => opclass_for(env, ty, method)?,
+            None => opclass_for(env, ty, am)?,
         };
         let source = match &ks.expr_func_name {
             Some(f) => IndexKeySource::FunctionCall(f.clone()),
@@ -512,10 +512,10 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
         return Err(errors::too_many_index_columns());
     }
     let mut pre: Vec<PreKey> = Vec::with_capacity(spec.keys.len() + spec.include.len());
+    let am = if spec.user_am != 0 { spec.user_am } else { spec.method.am_oid() };
     for ks in &spec.keys {
-        let key = resolve_key(env, rel, ks, spec.method)?;
-        let behaves_as = index_am::equivalent_btree_opclass(env, key.opclass).unwrap_or(key.opclass);
-        index_am::require_key_rule(env, behaves_as, key.type_id)?;
+        let key = resolve_key(env, rel, ks, am)?;
+        index_am::require_key_rule(env, key.opclass, key.type_id)?;
         pre.push(key);
     }
     for name in &spec.include {
@@ -588,6 +588,7 @@ mod tests {
             unique: false,
             nulls_not_distinct: false,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys,
             include: Vec::new(),
             predicate: None,

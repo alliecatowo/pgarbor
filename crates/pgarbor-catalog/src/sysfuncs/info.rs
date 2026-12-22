@@ -648,7 +648,7 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
             part.push_str(" COLLATE ");
             part.push_str(&crate::deparse::collation_name(env, item.collation)?);
         }
-        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method, &mut part)?;
+        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method.am_oid(), &mut part)?;
         parts.push(part);
     }
     Ok(Some(format!("{strat} ({})", parts.join(", "))))

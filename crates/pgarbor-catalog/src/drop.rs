@@ -835,6 +835,7 @@ mod tests {
             table: T,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: vec![IndexKey {
                 column: Some(1),
                 expr: None,

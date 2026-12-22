@@ -18,7 +18,7 @@
 //! * [`row_key_bytes`]: `keycodec::encode_key_vec` over selected slots of a row with ascending
 //!   NULLS-equal semantics: equal SQL values (NULL = NULL) <=> equal bytes; used as hash keys by
 //!   DISTINCT, set operations, aggregation, hash join.
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::SortKeySpec;
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::compare::cmp_sort;
@@ -57,18 +57,6 @@ impl SortKeyRt {
 /// A key vector paired with its row, the unit that sorting moves around.
 type KeyedRow = (Vec<Datum>, Row);
 
-/// `ORDER BY ... USING op` accepts only btree `<` and `>` (PG parse_clause.c, 42809).
-fn check_ordering_op(name: &str) -> Result<()> {
-    if name == "<" || name == ">" {
-        return Ok(());
-    }
-    Err(PgError::new(
-        SqlState::WRONG_OBJECT_TYPE,
-        format!("operator {name} is not a valid ordering operator"),
-    )
-    .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."))
-}
-
 /// Evaluate `op(a, b)` and report whether it is TRUE (NULL counts as not true).
 fn operator_is_true(ex: &mut Executor, op: &OpRef, ty: TypeId, a: &Datum, b: &Datum) -> Result<bool> {
     let args = [a.clone(), b.clone()];
@@ -104,7 +92,6 @@ pub fn compare_keys(ex: &mut Executor, keys: &[SortKeyRt], a: &[Datum], b: &[Dat
         let ord = match &key.using_op {
             None => cmp_sort(&ex.se().env, key.ty, x, y, key.descending, key.nulls_first)?,
             Some(op) => {
-                check_ordering_op(&op.name)?;
                 using_compare(ex, op, key.ty, x, y, key.nulls_first)?
             }
         };
@@ -127,6 +114,9 @@ pub fn eval_keys(ex: &mut Executor, keys: &[SortKeyRt], row: &[Datum]) -> Result
 /// Stable sort of keyed rows. The comparator stores the first error and reports Equal afterwards, so
 /// the sort finishes; the error is returned once the sort is done.
 fn sort_pairs(ex: &mut Executor, keys: &[SortKeyRt], pairs: &mut [KeyedRow]) -> Result<()> {
+    if keys.iter().any(|k| k.using_op.is_some()) {
+        return try_sort_by(pairs, &mut |x, y| compare_keys(&mut *ex, keys, &x.0, &y.0));
+    }
     let first_err: RefCell<Option<PgError>> = RefCell::new(None);
     pairs.sort_by(|x, y| {
         let failed = first_err.borrow().is_some();
@@ -145,6 +135,44 @@ fn sort_pairs(ex: &mut Executor, keys: &[SortKeyRt], pairs: &mut [KeyedRow]) -> 
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Stable merge sort for an order that user code decides. The comparison may fail, which ends the sort
+/// at once, and it need not be a total order, which `slice::sort_by` may answer with a panic.
+pub(crate) fn try_sort_by<T>(items: &mut [T], compare: &mut dyn FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
+    // `order[i]` is the position in `items` of the i-th smallest item.
+    let n = items.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut merged: Vec<usize> = Vec::with_capacity(n);
+    let mut width = 1;
+    while width < n {
+        merged.clear();
+        for run in order.chunks(2 * width) {
+            let (mut left, mut right) = run.split_at(width.min(run.len()));
+            while let (Some((l, rest_l)), Some((r, rest_r))) = (left.split_first(), right.split_first()) {
+                if compare(&items[*l], &items[*r])? == Ordering::Greater {
+                    merged.push(*r);
+                    right = rest_r;
+                } else {
+                    merged.push(*l);
+                    left = rest_l;
+                }
+            }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
+        }
+        std::mem::swap(&mut order, &mut merged);
+        width *= 2;
+    }
+    // Apply the permutation one swap at a time: an item that was moved is found through `order`.
+    for i in 0..n {
+        let mut from = order[i];
+        while from < i {
+            from = order[from];
+        }
+        items.swap(i, from);
+    }
+    Ok(())
 }
 
 /// Stable in-memory sort (module docs). Keys are evaluated once per row; on error `rows` is left
@@ -363,9 +391,19 @@ mod tests {
     }
 
     #[test]
-    fn ordering_operator_must_be_lt_or_gt() {
-        assert!(check_ordering_op("<").is_ok());
-        assert!(check_ordering_op(">").is_ok());
-        assert!(check_ordering_op("~~").is_err());
+    fn fallible_sort_is_stable_and_survives_a_broken_order() -> Result<()> {
+        let mut rows: Vec<(i32, usize)> = [5, 1, 4, 1, 5, 9, 2, 6, 5, 3].into_iter().zip(0..).collect();
+        let mut wanted = rows.clone();
+        wanted.sort_by_key(|r| r.0);
+        try_sort_by(&mut rows, &mut |a, b| Ok(a.0.cmp(&b.0)))?;
+        assert_eq!(rows, wanted);
+        // Not an order at all: every item is greater than every other.
+        try_sort_by(&mut rows, &mut |_, _| Ok(Ordering::Greater))?;
+        rows.sort_unstable();
+        wanted.sort_unstable();
+        assert_eq!(rows, wanted);
+        let failed = try_sort_by(&mut rows, &mut |_, _| Err(PgError::internal("no")));
+        assert!(failed.is_err());
+        Ok(())
     }
 }

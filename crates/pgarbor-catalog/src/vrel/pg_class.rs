@@ -507,7 +507,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relispartition = idx.parent != 0;
     // An index created ON ONLY the partitioned table has no partitions of its own.
     c.relhassubclass = partitioned && !snap.partition_children(idx.oid).is_empty();
-    c.relam = idx.method.am_oid();
+    c.relam = idx.am_oid();
     // A partitioned index has no storage.
     c.relfilenode = if partitioned { 0 } else { idx.oid };
     // An index created on an empty table has its first pages.
@@ -783,6 +783,7 @@ mod tests {
             table: 16384,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: vec![IndexKey {
                 column: Some(1),
                 expr: None,

@@ -392,6 +392,9 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
         return;
     }
+    if i.user_am != 0 {
+        push(out, me, ObjectAddress::new(ObjClass::AccessMethod, i.user_am), DepType::Normal);
+    }
     let mut has_column_ref = false;
     // Expression dependency: anything on the index's own table is Auto, the rest Normal.
     let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress, has: &mut bool| {
@@ -936,6 +939,7 @@ mod derive_tests {
                 table: T,
                 owner: 16384,
                 method: IndexMethod::Btree,
+                user_am: 0,
                 keys: vec![IndexKey {
                     column: Some(1),
                     expr: None,

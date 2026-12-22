@@ -28,7 +28,7 @@ use sqlparser::ast::{
 use super::inline_volatility::inlined_volatility;
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::ddl_index::resolve_table_opclass;
+use super::ddl_index::{resolve_table_opclass, IndexAm};
 use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::ir::ExprKind;
@@ -294,13 +294,19 @@ pub(super) fn bind_partition_by(
         if let Some(name) = written.and_then(|w| w.opclass.as_ref()) {
             let ty = key_type.map_or(0, |t| t.oid);
             let unsupported = || PgError::unimplemented("SQL-30", "a partition key with this operator class");
-            let opclass = resolve_table_opclass(b, name, ty, method).map_err(|e| {
+            let opclass = resolve_table_opclass(b, name, ty, IndexAm::builtin(method)).map_err(|e| {
                 if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED { at(unsupported(), pos) } else { e }
             })?;
             if !partition::supports_opclass(b.env, ty, opclass, method) {
                 return Err(at(unsupported(), pos));
             }
             item.opclass = Some(opclass);
+        } else if let Some(ty) = key_type {
+            // The default class may be a user class with an order (or hash) of its own.
+            let default = pgarbor_catalog::index_am::default_opclass(b.env, ty.oid, method);
+            if default.is_some_and(|class| !partition::supports_opclass(b.env, ty.oid, class, method)) {
+                return Err(at(PgError::unimplemented("SQL-30", "a partition key with this operator class"), pos));
+            }
         }
         items.push(item);
     }

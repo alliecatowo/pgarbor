@@ -96,6 +96,7 @@ fn kind_plural(kind: RelKind) -> &'static str {
 /// 54011 `cannot have more than 32 keys in a foreign key`.
 struct ExclusionParams<'a> {
     method: IndexMethod,
+    user_am: Oid,
     keys: &'a [IndexKeySpec],
     operators: &'a [Oid],
     include: &'a [String],
@@ -104,19 +105,18 @@ struct ExclusionParams<'a> {
 
 /// The operator of an exclusion element must be commutative and searchable by the key's index.
 fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Result<()> {
-    let op = builtin_operator(operator)
-        .ok_or_else(|| PgError::unimplemented("CAT-12", "exclusion constraints with user-defined operators"))?;
+    let op = env.operator_info(operator).ok_or_else(|| errors::cache_lookup_failed("operator", operator))?;
     let type_name = |oid: Oid| env.type_info(oid).map(|t| t.name.to_string()).unwrap_or_else(|| oid.to_string());
     let signature = format!("{}({},{})", op.name, type_name(op.left), type_name(op.right));
     if op.commutator != operator {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("operator {signature} is not commutative"))
             .with_detail("Only commutative operators can be used in exclusion constraints."));
     }
-    if index_am::search_strategy(opclass, operator).is_none() {
-        let family = index_am::builtin_opclass(opclass)
-            .and_then(|c| builtin::OPFAMILIES.rows.iter().find(|r| r.first().copied().flatten() == Some(c.family.to_string().as_str())))
-            .and_then(|r| r.get(2).copied().flatten())
-            .unwrap_or("?");
+    if index_am::search_strategy(env, opclass, operator).is_none() {
+        let family = index_am::opclass_family(env, opclass)
+            .and_then(|f| env.opfamily_info(f))
+            .ok_or_else(|| errors::cache_lookup_failed("operator class", opclass))?
+            .name;
         return Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
             format!("operator {signature} is not a member of operator family \"{family}\""),
@@ -363,8 +363,8 @@ impl<'a> CatalogTxn<'a> {
                 };
                 self.con_add_fk(table, spec, &p, creating)
             }
-            ConstraintSpecKind::Exclusion { method, keys, operators, include, predicate } => {
-                let p = ExclusionParams { method: *method, keys, operators, include, predicate: predicate.as_ref() };
+            ConstraintSpecKind::Exclusion { method, user_am, keys, operators, include, predicate } => {
+                let p = ExclusionParams { method: *method, user_am: *user_am, keys, operators, include, predicate: predicate.as_ref() };
                 self.con_add_exclusion(table, spec, &p, creating)
             }
         }
@@ -539,6 +539,7 @@ impl<'a> CatalogTxn<'a> {
             unique: true,
             nulls_not_distinct,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys,
             include: include.to_vec(),
             predicate: None,
@@ -652,6 +653,7 @@ impl<'a> CatalogTxn<'a> {
             unique: false,
             nulls_not_distinct: false,
             method: p.method,
+            user_am: p.user_am,
             keys: p.keys.to_vec(),
             include: p.include.to_vec(),
             predicate: p.predicate.cloned(),
@@ -1823,6 +1825,7 @@ mod tests {
             table: 20000,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: cols.iter().map(|c| key(*c)).collect(),
             n_key_columns: cols.len() as u16,
             unique,

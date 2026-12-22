@@ -250,6 +250,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         unique: ix.unique,
         nulls_not_distinct: ix.nulls_not_distinct,
         method: ix.method,
+        user_am: ix.user_am,
         keys,
         include,
         predicate,

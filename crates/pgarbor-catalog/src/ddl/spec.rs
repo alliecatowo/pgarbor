@@ -186,6 +186,8 @@ pub enum ConstraintSpecKind {
     /// `EXCLUDE [USING method] (key WITH op, ...)`.
     Exclusion {
         method: IndexMethod,
+        /// `IndexSpec::user_am`.
+        user_am: Oid,
         keys: Vec<IndexKeySpec>,
         /// Operator OIDs, parallel to `keys`.
         operators: Vec<Oid>,
@@ -414,6 +416,8 @@ pub struct IndexSpec {
     pub unique: bool,
     pub nulls_not_distinct: bool,
     pub method: IndexMethod,
+    /// OID of the user access method named by USING, else 0 (`Index::user_am`).
+    pub user_am: Oid,
     pub keys: Vec<IndexKeySpec>,
     /// `INCLUDE (cols)`.
     pub include: Vec<String>,

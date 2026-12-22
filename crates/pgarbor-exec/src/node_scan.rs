@@ -67,7 +67,8 @@ use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::exec_session::ExecSessionInfo;
-use crate::index_key::{interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::index_key::{entry_value, interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
@@ -184,8 +185,8 @@ fn cartesian(lists: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
     acc
 }
 
-/// Values of one equality column in index order. `Ok(None)` = no row can match (a NULL value).
-fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Option<Vec<Datum>>> {
+/// Values of one equality column, in index order when `sorted`. `Ok(None)` = no row can match (a NULL value).
+fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn, sorted: bool) -> Result<Option<Vec<Datum>>> {
     match eq {
         KeyEq::IsNull => Ok(Some(vec![Datum::Null])),
         KeyEq::Value(e) => {
@@ -215,7 +216,7 @@ fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Op
                 }
                 vals.push(assign_cast(ex, item, elem_ty, col.ty)?);
             }
-            Ok(Some(sort_dedup(&ex.cx.se.env, col, vals)?))
+            Ok(Some(if sorted { sort_dedup(&ex.cx.se.env, col, vals)? } else { vals }))
         }
     }
 }
@@ -466,10 +467,14 @@ struct IndexScanSource {
 impl IndexScanSource {
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
+        self.buf.clear();
+        let td = Rc::clone(&self.td);
+        let compared = td.index(self.index_oid).filter(|i| i.is_compared());
+        let sorted = compared.is_none();
         let mut lists: Vec<Vec<Datum>> = Vec::with_capacity(self.eq.len());
         let mut possible = true;
         for (i, eq) in self.eq.iter().enumerate() {
-            match eq_column_values(ex, eq, &self.key_cols[i])? {
+            match eq_column_values(ex, eq, &self.key_cols[i], sorted)? {
                 Some(vals) => lists.push(vals),
                 None => {
                     possible = false;
@@ -496,6 +501,17 @@ impl IndexScanSource {
                 }
             }
         }
+        if let Some(idx) = compared {
+            // The order is not that of the entry bytes: `compared` finds and orders the entries.
+            if possible {
+                let bounds = compared::Bounds { eq: &lists, lower: lo.as_ref(), upper: hi.as_ref() };
+                let found = compared::search(ex, idx, &bounds)?;
+                self.buf.extend(found.iter().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
+                self.searches += 1;
+            }
+            lists = Vec::new();
+            possible = false;
+        }
         let mut order = if possible { cartesian(lists) } else { Vec::new() };
         if self.backward {
             order.reverse();
@@ -507,7 +523,6 @@ impl IndexScanSource {
         self.cur = None;
         self.cur_done = false;
         self.after = None;
-        self.buf.clear();
         self.started = true;
         Ok(())
     }
