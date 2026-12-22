@@ -477,6 +477,10 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let new_sql = lx.render(&repl)?;
 
     let owner = owner_table(change, depends_on);
+    // A domain CHECK has no table whose columns could be renamed or bound: the token rules are all.
+    if owner.is_none() && sig.iter().any(|(_, t)| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value == "VALUE")) {
+        return Ok(new_sql);
+    }
     // A policy may hold sublinks, which only the query rules can follow.
     if sig.iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
         return rewrite_with_sublinks(sql, change, env, owner);

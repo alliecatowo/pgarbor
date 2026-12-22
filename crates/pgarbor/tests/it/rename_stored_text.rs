@@ -59,3 +59,18 @@ fn column_rename_rewrites_every_stored_expression() {
     let using = rows(&mut s, "SELECT qual FROM pg_policies WHERE policyname = 'p'");
     assert!(matches!(&using[0][0], Datum::Text(q) if q.contains("(aa > 0)") && q.contains("u.k")), "{using:?}");
 }
+
+#[test]
+fn domain_check_survives_a_function_rename() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION pos(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0'");
+    execute(&mut s, "CREATE DOMAIN d AS int CHECK (pos(VALUE))");
+    execute(&mut s, "ALTER FUNCTION pos(int) RENAME TO positive");
+    execute(&mut s, "CREATE TABLE t(a d)");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'd_check'"),
+        [[Datum::Text("CHECK (positive(VALUE))".into())]]
+    );
+}
