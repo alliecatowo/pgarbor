@@ -4,6 +4,7 @@
 mod support;
 
 mod after_trigger_role;
+mod ispell_english;
 mod concurrent_index_build;
 mod function_scan_rescan;
 mod agg_distinct_order;

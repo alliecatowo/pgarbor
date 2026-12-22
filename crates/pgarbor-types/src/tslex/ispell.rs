@@ -1,6 +1,7 @@
 //! The ispell template (`spell.c`): a word list whose entries name the affix rules they accept.
 //! Reads the `ispell` affix format and the basic `hunspell` one; compound words are split.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgarbor_common::{PgError, Result};
@@ -56,6 +57,8 @@ struct Affix {
 #[derive(Debug, Default)]
 struct Entry {
     flags: BTreeSet<char>,
+    /// Every listing of the word restricts it to compounds.
+    only_compound: bool,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +91,107 @@ fn condition(text: &str) -> Vec<Class> {
     out
 }
 
+/// PostgreSQL's `qsort` (`sort_template.h`), which is not stable.
+fn pg_qsort<T>(mut a: &mut [T], cmp: &impl Fn(&T, &T) -> Ordering) {
+    let med3 = |a: &[T], x: usize, y: usize, z: usize| {
+        if cmp(&a[x], &a[y]).is_lt() {
+            if cmp(&a[y], &a[z]).is_lt() {
+                y
+            } else if cmp(&a[x], &a[z]).is_lt() {
+                z
+            } else {
+                x
+            }
+        } else if cmp(&a[y], &a[z]).is_gt() {
+            y
+        } else if cmp(&a[x], &a[z]).is_lt() {
+            x
+        } else {
+            z
+        }
+    };
+    loop {
+        let n = a.len();
+        if n < 7 {
+            for m in 1..n {
+                let mut l = m;
+                while l > 0 && cmp(&a[l - 1], &a[l]).is_gt() {
+                    a.swap(l, l - 1);
+                    l -= 1;
+                }
+            }
+            return;
+        }
+        if a.windows(2).all(|pair| !cmp(&pair[0], &pair[1]).is_gt()) {
+            return;
+        }
+        let mut m = n / 2;
+        if n > 7 {
+            let (mut l, mut r) = (0, n - 1);
+            if n > 40 {
+                let d = n / 8;
+                l = med3(a, l, l + d, l + 2 * d);
+                m = med3(a, m - d, m, m + d);
+                r = med3(a, r - 2 * d, r - d, r);
+            }
+            m = med3(a, l, m, r);
+        }
+        a.swap(0, m);
+        // The pivot is at 0; `c` and `d` stay at or above 0 because `b` starts at 1.
+        let (mut pa, mut b, mut c, mut d) = (1, 1, n - 1, n - 1);
+        loop {
+            while b <= c {
+                let r = cmp(&a[b], &a[0]);
+                if r.is_gt() {
+                    break;
+                }
+                if r.is_eq() {
+                    a.swap(pa, b);
+                    pa += 1;
+                }
+                b += 1;
+            }
+            while b <= c {
+                let r = cmp(&a[c], &a[0]);
+                if r.is_lt() {
+                    break;
+                }
+                if r.is_eq() {
+                    a.swap(c, d);
+                    d -= 1;
+                }
+                c -= 1;
+            }
+            if b > c {
+                break;
+            }
+            a.swap(b, c);
+            b += 1;
+            c -= 1;
+        }
+        // Bring the elements equal to the pivot from both ends to the middle.
+        let head = pa.min(b - pa);
+        for i in 0..head {
+            a.swap(i, b - head + i);
+        }
+        let tail = (d - c).min(n - d - 1);
+        for i in 0..tail {
+            a.swap(b + i, n - tail + i);
+        }
+        let (less, greater) = (b - pa, d - c);
+        let (left, rest) = a.split_at_mut(less);
+        let start = rest.len() - greater;
+        let right = &mut rest[start..];
+        if less <= greater {
+            pg_qsort(left, cmp);
+            a = right;
+        } else {
+            pg_qsort(right, cmp);
+            a = left;
+        }
+    }
+}
+
 impl Ispell {
     pub(super) fn load(dict: &str, affix: &str) -> Result<Ispell> {
         let mut out = Ispell::default();
@@ -96,14 +200,28 @@ impl Ispell {
         } else {
             out.read_ispell(affix)?;
         }
+        // The order of rules that add the same string is the order of the lexemes they yield, and
+        // `NISortAffixes` leaves it to `qsort`. Ordering by length afterwards is stable.
+        pg_qsort(&mut out.affixes, &|a, b| {
+            a.suffix.cmp(&b.suffix).then_with(|| match a.suffix {
+                true => a.add.bytes().rev().cmp(b.add.bytes().rev()),
+                false => a.add.cmp(&b.add),
+            })
+        });
         out.affixes.sort_by(|a, b| a.add.chars().count().cmp(&b.add.chars().count()).then_with(|| a.add.cmp(&b.add)));
         for line in dict.lines() {
-            let line = line.split_whitespace().next().unwrap_or("");
-            if line.is_empty() {
+            // `NIImportDictionary`: the flags follow the first '/', the word ends at a space.
+            let (word, flags) = line.split_once('/').unwrap_or((line, ""));
+            let word = word.split(char::is_whitespace).next().unwrap_or("");
+            if word.is_empty() {
                 continue;
             }
-            let (word, flags) = line.split_once('/').unwrap_or((line, ""));
-            out.words.entry(lower(word)).or_default().flags.extend(flags.chars());
+            let flags: BTreeSet<char> = flags.chars().take_while(char::is_ascii_graphic).collect();
+            let only = out.only_compound.is_some_and(|c| flags.contains(&c));
+            // Listings that differ only in case are one entry (`mkSPNode`).
+            let entry = out.words.entry(lower(word)).or_insert_with(|| Entry { flags: BTreeSet::new(), only_compound: true });
+            entry.flags.extend(flags);
+            entry.only_compound &= only;
         }
         Ok(out)
     }
@@ -173,33 +291,50 @@ impl Ispell {
     }
 
     fn read_hunspell(&mut self, text: &str) -> Result<()> {
-        let unread = |what: &str| PgError::unimplemented("CAT-EXT-TS", format!("hunspell affix directive {what}"));
         let mut cross_of = BTreeMap::new();
         for line in text.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
+            // A comment may end any line.
+            let fields: Vec<&str> = line.split_whitespace().take_while(|f| !f.starts_with('#')).collect();
+            let Some(&first) = fields.first() else { continue };
+            // Directives that change what a word means and are not read here. `FLAG default`
+            // is what is read; `NIImportOOAffixes` skips every other directive it does not name.
+            let changes_meaning = ["COMPOUNDBEGIN", "COMPOUNDMIDDLE", "COMPOUNDEND", "COMPOUNDLAST", "COMPOUNDPERMITFLAG", "COMPOUNDFORBIDFLAG"]
+                .iter()
+                .any(|name| first.starts_with(name))
+                || first.eq_ignore_ascii_case("AF")
+                || first == "FLAG" && fields.get(1) != Some(&"default");
+            if changes_meaning {
+                return Err(PgError::unimplemented("CAT-EXT-TS", format!("hunspell affix directive {first}")));
+            }
+            if first.starts_with("COMPOUNDFLAG") {
+                self.compound = fields.get(1).and_then(|flag| flag.chars().next());
+            } else if first.starts_with("ONLYINCOMPOUND") {
+                self.only_compound = fields.get(1).and_then(|flag| flag.chars().next());
+            }
+            let suffix = first.eq_ignore_ascii_case("SFX");
+            if !suffix && !first.eq_ignore_ascii_case("PFX") {
+                continue;
+            }
             match fields.as_slice() {
-                [] => {}
-                [first, ..] if first.starts_with('#') => {}
-                ["COMPOUNDFLAG", flag] => self.compound = flag.chars().next(),
-                ["ONLYINCOMPOUND", flag] => self.only_compound = flag.chars().next(),
-                [kind @ ("PFX" | "SFX"), flag, cross @ ("Y" | "N"), _count] => {
-                    cross_of.insert((*kind, flag.chars().next()), *cross == "Y");
+                // The header of a flag's rules.
+                [_, flag, cross, _count] => {
+                    cross_of.insert((suffix, flag.chars().next()), cross.eq_ignore_ascii_case("Y"));
                 }
-                [kind @ ("PFX" | "SFX"), flag, strip, add, rest @ ..] => {
+                [_, flag, strip, add, mask, ..] => {
                     let (add, extra) = add.split_once('/').unwrap_or((add, ""));
                     let Some(flag) = flag.chars().next() else { continue };
                     let blank = |s: &str| if s == "0" { String::new() } else { lower(s) };
                     self.affixes.push(Affix {
                         flag,
-                        suffix: *kind == "SFX",
-                        cross: cross_of.get(&(*kind, Some(flag))).copied().unwrap_or(false),
+                        suffix,
+                        cross: cross_of.get(&(suffix, Some(flag))).copied().unwrap_or(false),
                         compound_only: self.only_compound.is_some_and(|only| extra.contains(only)),
                         strip: blank(strip),
                         add: blank(add),
-                        condition: condition(&lower(rest.first().copied().unwrap_or("."))),
+                        condition: condition(&lower(mask)),
                     });
                 }
-                [other, ..] => return Err(unread(other)),
+                _ => {}
             }
         }
         Ok(())
@@ -209,8 +344,8 @@ impl Ispell {
     fn find(&self, word: &str, flags: &[char], part: Part) -> bool {
         self.words.get(word).is_some_and(|entry| {
             let compound = self.compound.is_some_and(|c| entry.flags.contains(&c));
-            let only = self.only_compound.is_some_and(|c| entry.flags.contains(&c));
-            let placed = if part == Part::Alone { !only } else { compound || only };
+            let restricted = self.only_compound.is_some_and(|c| entry.flags.contains(&c));
+            let placed = if part == Part::Alone { !entry.only_compound } else { compound || restricted };
             placed && flags.iter().all(|flag| entry.flags.contains(flag))
         })
     }
@@ -267,6 +402,10 @@ impl Ispell {
                 push(&stem);
             }
             for prefix in self.affixes.iter().filter(|a| !a.suffix) {
+                // `CheckAffix`: the prefix must not be all the suffix left of the word.
+                if word.len().saturating_sub(suffix.add.len()) + prefix.strip.len() <= prefix.add.len() {
+                    continue;
+                }
                 let Some(both) = self.strip_affix(&stem, prefix, part) else { continue };
                 // A cross-product pair needs no separate prefix flag on the entry.
                 let cross = prefix.cross && suffix.cross;
@@ -328,7 +467,8 @@ impl Ispell {
             out.extend(forms.into_iter().map(|form| Lexeme { variant, ..Lexeme::new(form) }));
             variant += 1;
         }
-        if self.compound.is_none() || word.len() > MAX_WORD_BYTES {
+        // Either directive turns compound splitting on.
+        if (self.compound.is_none() && self.only_compound.is_none()) || word.len() > MAX_WORD_BYTES {
             return out;
         }
         let mut splits = Vec::new();

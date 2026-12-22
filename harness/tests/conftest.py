@@ -21,3 +21,14 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "oracle" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _no_tsearch_mounts(request, monkeypatch):
+    """Lifecycle tests fake the container; its default spec mounts no tsearch files for them.
+    ``tests/test_tsearch_mounts.py`` and the real-oracle tests keep the real default."""
+    if request.path.name == "test_tsearch_mounts.py" or "oracle" in request.keywords:
+        return
+    from pgarbor_harness.oracle import container
+
+    monkeypatch.setattr(container, "tsearch_mounts", lambda: ())

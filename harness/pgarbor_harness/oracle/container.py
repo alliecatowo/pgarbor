@@ -19,6 +19,8 @@ Container contract
       -v pgarbor-harness-pg18-data:/var/lib/postgresql
       -v <regress_dir>:<regress_dir>:ro,Z           (identical host/container path, see below)
       -v <regress_out>:<regress_out>:rw,Z
+      -v <repo>/.../tslex/data/english.dict:/usr/share/postgresql/18/tsearch_data/english.dict:ro,Z
+      -v <repo>/.../tslex/data/english.affix:/usr/share/postgresql/18/tsearch_data/english.affix:ro,Z
       --shm-size=256m
       docker.io/library/postgres@sha256:7493...
       -c TimeZone=UTC -c DateStyle=ISO,\\ MDY ... (one ``-c k=v`` per config.PG_SERVER_GUCS,
@@ -36,12 +38,18 @@ Container contract
   (pg_isready can succeed while the docker-entrypoint temporary server is still up during
   first init; therefore require two consecutive successes 1 s apart).
 
+* tsearch files: the image ships no ispell dictionary, so the repository's copy of en_US
+  (see ``TSEARCH_FILES``) is mounted read-only. The fingerprint does not see mounted files, so
+  their sha256 is checked here: in the repository before mounting, and as the server sees them
+  each time the container is made ready.
+
 Errors are raised as ``OracleError`` with the podman/docker stderr attached. Callers classify
 oracle failures as HARNESS_ERROR, never as target failures.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import time
@@ -59,6 +67,15 @@ PERF_SERVER_FLAGS: tuple[tuple[str, str], ...] = (
     ("synchronous_commit", "off"),
     ("full_page_writes", "off"),
 )
+
+TSEARCH_DIR = "/usr/share/postgresql/18/tsearch_data"
+TSEARCH_REPO_DIR = "crates/pgarbor-types/src/tslex/data"
+#: Files mounted into the server's tsearch_data: name -> sha256. They are en_US.dic and
+#: en_US.aff of the Debian package hunspell-en-us 2020.12.07-4.
+TSEARCH_FILES: dict[str, str] = {
+    "english.dict": "829a043cf078d1e80e886289a13823454977f442a239a859d2133ea61944aa60",
+    "english.affix": "70fe5778717d097ce2f3326baaa5c1e4d2206d81a5a81d3ea8e11c4770806dd5",
+}
 
 DATA_VOLUME = f"{config.HARNESS_CONTAINER_NAME}-data"
 
@@ -110,6 +127,22 @@ def default_runner(argv: Sequence[str], input_text: Optional[str] = None) -> "su
     """Run argv with captured text output, no shell, no check (callers inspect returncode).
     ``input_text`` (optional) is written to the process stdin."""
     return subprocess.run(list(argv), input=input_text, capture_output=True, text=True, check=False)
+
+
+def tsearch_mounts(root: Optional[Path] = None) -> tuple[tuple[str, str, str], ...]:
+    """Read-only mounts of ``TSEARCH_FILES`` from the repository, after checking their sha256."""
+    data = (root or config.paths().root).resolve() / TSEARCH_REPO_DIR
+    mounts = []
+    for name, want in TSEARCH_FILES.items():
+        source = data / name
+        try:
+            got = hashlib.sha256(source.read_bytes()).hexdigest()
+        except OSError as e:
+            raise OracleError(f"cannot read oracle tsearch file {source}: {e}") from e
+        if got != want:
+            raise OracleError(f"oracle tsearch file {source} has sha256 {got}, expected {want}")
+        mounts.append((str(source), f"{TSEARCH_DIR}/{name}", "ro,Z"))
+    return tuple(mounts)
 
 
 @dataclass
@@ -176,7 +209,7 @@ class OracleContainer:
     """Manage the harness's pinned PG18 container. One instance per process."""
 
     def __init__(self, spec: Optional[ContainerSpec] = None, runner: Runner = default_runner):
-        self.spec = spec or ContainerSpec()
+        self.spec = spec or ContainerSpec(mounts=tsearch_mounts())
         self.runner = runner
 
     # -- private plumbing ----------------------------------------------------------------
@@ -369,7 +402,23 @@ class OracleContainer:
         elif not st.running:
             self._require_ok(self._run([runtime(), "start", name]), "podman start")
         self.wait_ready()
+        self.verify_tsearch_files()
         return self.endpoint("postgres")
+
+    def verify_tsearch_files(self) -> None:
+        """Check the sha256 of the tsearch files the spec mounts, as the server sees them."""
+        paths = [cont for _host, cont, _opts in self.spec.mounts if cont.startswith(TSEARCH_DIR + "/")]
+        if not paths:
+            return
+        proc = self._require_ok(
+            self._run([runtime(), "exec", self.spec.name, "sha256sum", *paths]), "sha256sum of tsearch files")
+        got = {path: digest for digest, path in
+               (line.split(None, 1) for line in (proc.stdout or "").splitlines() if " " in line)}
+        for path in paths:
+            want = TSEARCH_FILES.get(path.rsplit("/", 1)[1])
+            if got.get(path) != want:
+                raise OracleError(f"{path} in {self.spec.name} has sha256 {got.get(path, '<none>')}, "
+                                  f"expected {want} (recreate the container)")
 
     def wait_ready(self, timeout_s: float = config.CONTAINER_READY_TIMEOUT_S) -> None:
         """Poll per module docstring; raise OracleError("oracle not ready after N s: <log tail>")

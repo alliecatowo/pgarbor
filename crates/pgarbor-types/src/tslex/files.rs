@@ -1,5 +1,9 @@
 //! The `tsearch_data` files PostgreSQL 18.6 ships. A container has no share directory, so these
 //! are the only dictionary files that exist.
+//!
+//! `english.dict` and `english.affix` are not PostgreSQL's: they are `en_US.dic` and `en_US.aff`,
+//! unchanged, of the Debian package hunspell-en-us 2020.12.07-4 (SCOWL), distributed under the
+//! notice in `data/english.copyright`. The test oracle mounts the same two files.
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -33,6 +37,8 @@ files![
     "ispell_sample.dict",
     "ispell_sample.affix",
     "hunspell_sample.affix",
+    "english.dict",
+    "english.affix",
 ];
 
 /// Files PostgreSQL ships that use affix formats this module does not read.
