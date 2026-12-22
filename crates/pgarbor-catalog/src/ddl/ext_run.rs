@@ -89,9 +89,7 @@ impl<'a> CatalogTxn<'a> {
             }
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
-            AlterExtensionMember { .. } => {
-                Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP of member objects"))
-            }
+            AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
             DropAccessMethod { if_exists, name, cascade } => self.drop_access_method(*if_exists, name, *cascade),

@@ -89,6 +89,11 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     match e {
         Expr::Identifier(id) => {
             let p = b.pos_span(id.span);
+            // CURRENT_ROLE is a reserved keyword in PG's grammar (a SQLValueFunction, not a column),
+            // and sqlparser only recognizes CURRENT_USER / SESSION_USER / USER without parentheses.
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("current_role") {
+                return expr_func::bind_sql_value_function(b, crate::ir::SqlValueOp::CurrentRole, None, p);
+            }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
                 return Err(diag::syntax_error_near(&id.value, p));
             }

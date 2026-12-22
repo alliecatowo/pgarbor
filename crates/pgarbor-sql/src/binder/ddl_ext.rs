@@ -185,6 +185,17 @@ fn opclass_items(b: &mut Binder, items: &[OpClassItem]) -> Result<Vec<OpClassIte
     Ok(out)
 }
 
+/// ALTER EXTENSION ADD|DROP targets the binder resolves to an address: TYPE / DOMAIN (the type's
+/// `pg_type` row), and relations, routines and schemas through the COMMENT ON lookups.
+fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarbor_catalog::model::ObjectAddress>> {
+    if let ObjectRef::Type { ty, .. } = o {
+        let tn = tn(b, ty)?;
+        let oid = pgarbor_types::names::resolve_type_name(b.env, &tn)?.oid;
+        return Ok(Some(pgarbor_catalog::model::ObjectAddress::type_(oid)));
+    }
+    super::ddl_drop::extension_member_address(b, o)
+}
+
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     Ok(Some(match o {
         ObjectRef::Operator(sig) => ExtObjRef::Operator(oper_ref(b, sig)?),
@@ -417,8 +428,10 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             for s in sigs {
                 let r = agg_ref(b, s)?;
                 let mut types = Vec::new();
+                let mut spellings = Vec::new();
                 let mut skip = false;
                 for a in &r.args.args {
+                    spellings.push(a.ty.grammar_text());
                     match pgarbor_types::names::resolve_type_name(b.env, &a.ty) {
                         Ok(t) => types.push(t.oid),
                         Err(e) if *if_exists && e.sqlstate == SqlState::UNDEFINED_OBJECT => {
@@ -434,7 +447,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 if skip {
                     continue;
                 }
-                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false });
+                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
             }
             for n in notices {
                 b.notice(n);
@@ -633,8 +646,15 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
         ExtStmt::AlterExtensionSchema { name, schema } => {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
-        ExtStmt::AlterExtensionMember { .. } => {
-            Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of member objects"))
+        ExtStmt::AlterExtensionMember { name, add, object } => {
+            let object = match ext_obj_ref(b, object)? {
+                Some(o) => o,
+                None => match extension_member_object(b, object)? {
+                    Some(addr) => ExtObjRef::Address(addr),
+                    None => return Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
+                },
+            };
+            Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
         ExtStmt::DropExtension { if_exists, names, cascade } => {
             let names = names.iter().map(|n| b.ident(n)).collect();
