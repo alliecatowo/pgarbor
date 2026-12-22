@@ -45,3 +45,15 @@ fn dropping_an_included_column_drops_the_constraint_and_its_index() {
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass"), json!([[0]]));
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_indexes WHERE tablename = 't'"), json!([[0]]));
 }
+
+#[test]
+fn cascading_a_partition_key_type_drops_the_partitioned_table() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TYPE ct AS (x int); CREATE TABLE t(g ct, e int) PARTITION BY LIST (g); \
+         CREATE TABLE t1 PARTITION OF t DEFAULT; DROP TYPE ct CASCADE",
+    ));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_class WHERE relname IN ('t', 't1')"), json!([[0]]));
+}

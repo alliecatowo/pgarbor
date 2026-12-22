@@ -417,6 +417,14 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
                 push(out, me, *d, DepType::Normal);
             }
         }
+        // The key's columns are internal parts of the table: whatever would drop one (a cascaded
+        // type, say) drops the whole table.
+        let in_exprs = k.exprs.iter().flat_map(|e| &e.depends_on);
+        let in_exprs = in_exprs.filter(|d| d.class == ObjClass::Relation && d.oid == r.oid).map(|d| d.sub_id);
+        for sub_id in k.columns.iter().map(|c| i32::from(*c)).chain(in_exprs).filter(|c| *c > 0) {
+            let column = ObjectAddress { class: ObjClass::Relation, oid: r.oid, sub_id };
+            push(out, column, ObjectAddress::relation(r.oid), DepType::Internal);
+        }
     }
 }
 
