@@ -353,7 +353,13 @@ fn btree_indexes_on_nondeterministic_citext_are_refused() {
         &mut s,
         "CREATE EXTENSION citext;
          CREATE TABLE c(k citext COLLATE ci, a citext[] COLLATE ci, d citext COLLATE ui, t text COLLATE ci);
-         CREATE TABLE later(k citext PRIMARY KEY, a citext[] UNIQUE)",
+         CREATE TABLE later(k citext PRIMARY KEY, a citext[] UNIQUE);
+         CREATE COLLATION ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false);
+         CREATE TYPE pair AS (x citext COLLATE ai, n int);
+         CREATE TYPE pairs AS (p pair[]);
+         CREATE DOMAIN paired AS pair;
+         CREATE TYPE plain AS (x citext COLLATE ui, y text COLLATE ai);
+         CREATE TABLE r(c pair, a pair[], n pairs, d paired, ok plain)",
     );
     for sql in [
         "CREATE INDEX ON c(k)",
@@ -364,11 +370,17 @@ fn btree_indexes_on_nondeterministic_citext_are_refused() {
         "ALTER TABLE c ADD UNIQUE (a)",
         "ALTER TABLE later ALTER k TYPE citext COLLATE ci",
         "ALTER TABLE later ALTER a TYPE citext[] COLLATE ci",
+        "CREATE UNIQUE INDEX ON r(c)",
+        "CREATE INDEX ON r(a)",
+        "CREATE INDEX ON r(n)",
+        "CREATE INDEX ON r(d)",
+        "ALTER TABLE r ADD UNIQUE (c)",
     ] {
         let refused = s.simple_query(sql);
         assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"), "{sql}");
     }
     execute(&mut s, "CREATE INDEX ON c(d); CREATE INDEX ON c(t); CREATE INDEX ON c(k COLLATE ui); CREATE INDEX ON c USING hash(k)");
+    execute(&mut s, "CREATE INDEX ON r(ok)");
 }
 
 #[test]

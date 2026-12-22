@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::{contrib, keycodec};
+use pgarbor_types::{contrib, keycodec, range, registry};
 use pgarbor_types::{TypeEnv, TypeId};
 
 use crate::builtin;
@@ -286,12 +286,28 @@ pub fn is_extension_btree(env: &CatalogEnv, opclass: Oid) -> bool {
 /// 0A000 for a btree key whose entries would not be in the order of its collation: a range of them would
 /// miss rows, and a unique index would take values that are equal.
 pub fn require_key_order(env: &CatalogEnv, entry_collation: Oid, ty: TypeId) -> Result<()> {
-    let nondeterministic = env.collation_info(entry_collation).is_some_and(|c| !c.deterministic);
-    if nondeterministic && keycodec::keys_split_ties(env, ty.oid) {
+    if holds_split_ties(env, entry_collation, ty.oid) {
         let what = "btree index on citext under a nondeterministic collation";
         return Err(PgError::unimplemented("CAT-13", what));
     }
     Ok(())
+}
+
+/// Whether a value of type `oid` under `collation` holds one whose keys tell apart what its order calls
+/// equal. The fields of a composite value are each under the collation they were declared with.
+fn holds_split_ties(env: &CatalogEnv, collation: Oid, oid: Oid) -> bool {
+    let nondeterministic = env.collation_info(collation).is_some_and(|c| !c.deterministic);
+    if nondeterministic && keycodec::keys_split_ties(env, oid) {
+        return true;
+    }
+    let base = registry::base_type(env, oid);
+    match env.type_info(base) {
+        Some(info) if info.is_array() => holds_split_ties(env, collation, info.elem),
+        Some(info) if info.is_composite() => env.composite_fields(base).is_some_and(|fields| {
+            fields.iter().filter(|f| !f.dropped).any(|f| holds_split_ties(env, f.collation, f.type_id.oid))
+        }),
+        _ => range::range_subtype_of(env, base).is_some_and(|sub| holds_split_ties(env, collation, sub)),
+    }
 }
 
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
