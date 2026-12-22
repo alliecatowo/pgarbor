@@ -111,3 +111,21 @@ fn a_child_binds_the_check_again() {
         assert_eq!((error.sqlstate.to_string().as_str(), error.message.as_str()), (code, message), "{sql}");
     }
 }
+
+#[test]
+fn null_tests_skip_dropped_attributes_and_not_columns_named_like_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE t (\"........pg.dropped.keep\" int, g int GENERATED ALWAYS AS (NULL::int) VIRTUAL)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE u (a int, b int)",
+        "INSERT INTO u VALUES (1, NULL)",
+        "ALTER TABLE u DROP COLUMN b",
+        "CREATE TABLE w (x u)",
+        "INSERT INTO w SELECT u FROM u",
+    ]);
+    assert_rows(&mut s, "SELECT t IS NULL, t IS NOT NULL FROM t", "VALUES (false, false)");
+    assert_rows(&mut s, "SELECT u IS NULL, u IS NOT NULL FROM u", "VALUES (false, true)");
+    assert_rows(&mut s, "SELECT x IS NULL, x IS NOT NULL FROM w", "VALUES (false, true)");
+}
