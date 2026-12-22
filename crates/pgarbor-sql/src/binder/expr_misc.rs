@@ -558,7 +558,8 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
     }
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
-        _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_))) => {
+        // A subquery's output may have a collation of its own.
+        _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_) | ExprKind::SubLink(_))) => {
             // Known once the whole statement is bound (`collation.rs`).
             return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(collation_for_call(arg.expr))), TypeId::TEXT));
         }
