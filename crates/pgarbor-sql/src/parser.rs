@@ -6362,7 +6362,12 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0usize;
     for k in 2..sig.len() {
-        if word(k).as_deref() != Some("SET") || word(k + 1).as_deref() != Some("ACCESS") || word(k + 2).as_deref() != Some("METHOD") {
+        // A method named `set` belongs to the clause before it and starts no clause of its own.
+        if sig[k] < copied
+            || word(k).as_deref() != Some("SET")
+            || word(k + 1).as_deref() != Some("ACCESS")
+            || word(k + 2).as_deref() != Some("METHOD")
+        {
             continue;
         }
         let Some(&name_at) = sig.get(k + 3) else { continue };
@@ -7102,6 +7107,14 @@ mod tests {
                 (src.slice(b0, b1).to_string(), pos)
             })
             .collect()
+    }
+
+    #[test]
+    fn set_access_method_named_set_starts_no_second_clause() {
+        let err = parse("ALTER TABLE t SET ACCESS METHOD set ACCESS METHOD heap").expect_err("syntax error");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "syntax error at or near \"ACCESS\"");
+        assert!(parse("ALTER TABLE t SET ACCESS METHOD set").is_ok());
     }
 
     #[test]
