@@ -265,7 +265,7 @@ fn search(
     }
 }
 
-fn violation(ex: &Executor, td: &TableDesc, idx: &IndexDesc, c: &Conflict, building: bool) -> Result<PgError> {
+pub(crate) fn violation(ex: &Executor, td: &TableDesc, idx: &IndexDesc, c: &Conflict, building: bool) -> Result<PgError> {
     let new = crate::index_maint::key_desc(ex, idx, &c.new_values)?;
     let old = crate::index_maint::key_desc(ex, idx, &c.values)?;
     // `Key (a)=(1)` reads `key (a)=(1)` in the middle of the sentence.
