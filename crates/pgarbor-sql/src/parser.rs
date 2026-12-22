@@ -5553,7 +5553,11 @@ fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
     if word(0).as_deref() != Some("CREATE") {
         return Ok(());
     }
-    let Some(index_at) = (1..sig.len().min(4)).find(|&k| word(k).as_deref() == Some("INDEX")) else { return Ok(()) };
+    // `INDEX` is unreserved, so it counts only here: elsewhere it can name the object being created.
+    let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
+    if word(index_at).as_deref() != Some("INDEX") {
+        return Ok(());
+    }
     // The key group comes before the INCLUDE clause. Skip it (and every other
     // parenthesized group) so calls named include inside expressions do not match.
     let mut k = index_at + 1;
@@ -6914,6 +6918,9 @@ mod tests {
         assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (lower)").is_ok());
+        assert!(parse_one("CREATE UNIQUE INDEX i ON t (x) INCLUDE (lower(y))").is_err());
+        // `index` is an unreserved word, so it can name a table; this is not an index statement.
+        assert!(parse_one("CREATE TABLE index AS SELECT (1) AS a, include(abs(2)) AS b").is_ok());
     }
 
     #[test]
