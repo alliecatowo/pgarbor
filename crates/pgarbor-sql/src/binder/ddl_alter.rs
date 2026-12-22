@@ -1327,6 +1327,18 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Statistics(target) });
             Ok(())
         }
+        (crate::parser::SET_STORAGE_MARKER, Some(value)) => {
+            // `SET STORAGE mode`; the catalog rejects a non-PLAIN mode for a non-toastable type (0A000).
+            let code = match option_value_text(value)?.as_str() {
+                "plain" => b'p',
+                "external" => b'e',
+                "extended" => b'x',
+                "main" => b'm',
+                _ => return Err(syntax_at("")),
+            };
+            out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
+            Ok(())
+        }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
