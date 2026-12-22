@@ -16,3 +16,7 @@
   once.
 * The query of a CTE is run row by row as its scans ask for them, with an epoch of its own.
 * `HashJoin` looks for an outer row first, as `ExecHashJoinImpl` does, and does not read the outer side of an empty table.
+* None of these figures is measured. `Sort Method`, the `Hash` node's buckets, batches and memory, `Storage` and the
+  memory of `HashAggregate` are modelled from the rows. PGArbor sorts, hashes and stores in memory and writes nothing to
+  disk for them: a `Disk` figure (or `external merge`, or more than one batch) is what PostgreSQL would have written, not
+  space PGArbor used.

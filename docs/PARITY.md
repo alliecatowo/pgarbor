@@ -54,6 +54,10 @@ The first round of lanes started from these open cases. 30 cases were open in al
 
 ## Numbers that are modelled
 
+`Sort Method`, the `Hash` node's line, `Storage` and `HashAggregate` memory and disk figures in `EXPLAIN ANALYZE` are
+computed from the rows, not measured. PGArbor writes nothing to disk for sorts, hash tables or tuple stores, so a `Disk`
+figure or an external merge is what PostgreSQL would have written.
+
 `EXPLAIN ANALYZE` of hashed grouping shows `Memory Usage` as PostgreSQL's hash table would take it for the same
 groups. It is computed from the real groups and is not memory PGArbor uses; the number of batches is always one.
 The size of that table depends on the planner's estimate of the groups, which does not use column statistics yet, so
