@@ -60,7 +60,6 @@ use sqlparser::ast::Spanned;
 use sqlparser::ast::{
     AccessExpr, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, IntervalFields, Subscript,
 };
-use sqlparser::tokenizer::Token;
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
