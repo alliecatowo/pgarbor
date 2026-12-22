@@ -133,7 +133,7 @@ New file: slot 0 = commit 1 (empty directory, 0 pages), slot 1 = zeros, length 8
 - Internal: `nkeys u16 (>=1) | level u16 (>=1) | child0 u64 | slot[nkeys] u16 | cells`; cell = `key_len u16 |
   child u64 | key`. Child for key k = number of separators <= k.
 - Cells are packed right after the slot array in key order. Keys strictly ascending, bytewise.
-- Limits: `max_key_len = ps/4 - 64` (1984 @ 8 KiB) else 54000; values longer than `ps/4` (2048 @ 8 KiB) go to
+- Limits: `max_key_len = ps/4 - 64` (1984 @ 8 KiB); a longer key has a stand-in (amendment `pgarbor-storage-long-keys`); values longer than `ps/4` (2048 @ 8 KiB) go to
   overflow; values up to `u32::MAX`.
 - Overflow page payload: `next u64 | chunk`; chunks full (`ps - 40` bytes) except the last; ids ascending.
 

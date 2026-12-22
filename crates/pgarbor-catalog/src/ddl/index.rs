@@ -434,6 +434,24 @@ impl<'a> CatalogTxn<'a> {
         for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
             index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
         }
+        // A virtual generated column has no stored value to index.
+        let is_virtual = |attnum: i16| rel.column(attnum).is_some_and(|c| c.generated == Some(GeneratedKind::Virtual));
+        let in_expression = |e: &StoredExpr| {
+            e.depends_on.iter().any(|d| d.oid == rel.oid && i16::try_from(d.sub_id).is_ok_and(is_virtual))
+        };
+        let expressions = || keys.iter().filter_map(|k| k.expr.as_ref()).chain(&spec.predicate);
+        let on_column = keys.iter().filter_map(|k| k.column).any(is_virtual);
+        if on_column || expressions().any(in_expression) {
+            let what = match constraint {
+                Some(_) if on_column && primary => "primary keys",
+                Some(_) if on_column => "unique constraints",
+                _ => "indexes",
+            };
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("{what} on virtual generated columns are not supported"),
+            ));
+        }
         let oid = self.new_oid()?;
         let index = Index {
             oid,

@@ -219,7 +219,7 @@ fn ordered(args: &[Datum], ctx: &FuncCtx, accept: fn(Ordering) -> bool) -> Resul
 }
 
 /// The non-empty ranges of a range or multirange, in order.
-fn span(d: &Datum) -> Result<&[Range]> {
+pub(super) fn span(d: &Datum) -> Result<&[Range]> {
     match d {
         Datum::Range(r) if r.is_empty() => Ok(&[]),
         Datum::Range(r) => Ok(std::slice::from_ref(&**r)),
@@ -248,7 +248,7 @@ fn both(a: Option<&Range>, b: Option<&Range>, test: impl Fn(&Range, &Range) -> R
     }
 }
 
-fn overlaps(sub: &Subtype, a: &[Range], b: &[Range]) -> Result<bool> {
+pub(super) fn overlaps(sub: &Subtype, a: &[Range], b: &[Range]) -> Result<bool> {
     // Both lists are sorted and disjoint, so the earlier range can always be passed over.
     let (mut i, mut j) = (0, 0);
     while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
@@ -263,7 +263,7 @@ fn overlaps(sub: &Subtype, a: &[Range], b: &[Range]) -> Result<bool> {
     Ok(false)
 }
 
-fn contains(sub: &Subtype, a: &[Range], b: &[Range]) -> Result<bool> {
+pub(super) fn contains(sub: &Subtype, a: &[Range], b: &[Range]) -> Result<bool> {
     let mut candidates = a.iter().peekable();
     for inner in b {
         while let Some(outer) = candidates.peek() {

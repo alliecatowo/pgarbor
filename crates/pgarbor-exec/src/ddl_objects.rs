@@ -200,7 +200,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
     if !concurrently {
-        cx.txn.ensure_rewrite_snapshot()?;
+        cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
     }
     crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     if concurrently {

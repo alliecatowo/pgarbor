@@ -18,7 +18,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, Datum, TypeId};
 
-/// Maximum number of bytes of one value in `Failing row contains` / `Key` details (PG `maxfieldlen`).
+/// Maximum number of bytes of one value in `Failing row contains` details (PG `maxfieldlen`).
 pub const DETAIL_MAX_FIELD_LEN: usize = 64;
 
 /// One column of a row being described (see [`row_description`]).
@@ -44,10 +44,15 @@ fn clip(val: &str) -> String {
 }
 
 fn render_one(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+    render_whole(ctx, ty, d).map(|text| clip(&text))
+}
+
+/// A key value in an error detail: whole, unlike a value of [`row_description`].
+fn render_whole(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     if d.is_null() {
         return Ok("null".to_string());
     }
-    Ok(clip(&io::output(ctx, ty, d)?))
+    io::output(ctx, ty, d)
 }
 
 /// `(v1, v2, ...)` description of a whole table row (module docs). `cols` and `row` are parallel
@@ -76,7 +81,7 @@ pub fn key_description(ctx: &IoCtx, names: &[String], types: &[TypeId], values: 
     let mut vals: Vec<String> = Vec::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
         let ty = types.get(i).copied().unwrap_or(TypeId::TEXT);
-        vals.push(render_one(ctx, ty, v)?);
+        vals.push(render_whole(ctx, ty, v)?);
     }
     Ok(format!("Key ({})=({})", names.join(", "), vals.join(", ")))
 }

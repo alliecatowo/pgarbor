@@ -218,7 +218,7 @@ impl<'a> CatalogTxn<'a> {
         }
         // The index columns keep the parent's names, even if the table's column was renamed since.
         let names: Vec<String> = wanted.keys.iter().map(|k| k.name.clone()).collect();
-        wanted.name = if wanted.exclusion {
+        wanted.name = if wanted.exclusion && !wanted.unique {
             naming::choose_exclusion_name(&snap, crel.namespace, &crel.name, &names)
         } else {
             let unique_constraint = pcon.is_some() && !primary;

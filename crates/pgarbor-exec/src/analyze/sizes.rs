@@ -142,7 +142,7 @@ pub(crate) fn record_rewrite(cx: &mut ExecContext, table: Oid, built: &[BuiltInd
         forget_table_size(s);
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
     })?;
-    heap_space::forget(cx, table, false)
+    heap_space::forget(cx, table)
 }
 
 /// REFRESH MATERIALIZED VIEW replaced the storage of `relation` and filled it row by row.

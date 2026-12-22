@@ -379,6 +379,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     };
     for table in tables {
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
+        cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
     }
@@ -887,7 +888,7 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
     }
-    Ok(())
+    cx.txn.ensure_rewrite_snapshot(&[item.table])
 }
 
 /// Fill `indexes` of `table` from its rows, in place of what they hold.

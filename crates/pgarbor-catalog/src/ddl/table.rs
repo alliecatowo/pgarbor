@@ -159,6 +159,8 @@ fn check_key_columns(
         if !col_exists(n) {
             return Err(errors::key_column_does_not_exist(n));
         }
+    }
+    for n in cols {
         if !seen.insert(n.as_str()) {
             return Err(errors::column_appears_twice(n, what));
         }

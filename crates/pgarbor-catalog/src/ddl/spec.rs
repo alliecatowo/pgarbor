@@ -206,6 +206,8 @@ pub struct ConstraintSpec {
     pub kind: ConstraintSpecKind,
     pub deferrable: bool,
     pub initially_deferred: bool,
+    /// The last column of a key is `WITHOUT OVERLAPS`, or of a foreign key is a `PERIOD`.
+    pub period: bool,
     /// `NOT VALID` (CHECK / FOREIGN KEY / NOT NULL only).
     pub not_valid: bool,
     /// PG 18 `NOT ENFORCED` is `enforced = false`.
@@ -228,6 +230,7 @@ impl ConstraintSpec {
             kind,
             deferrable: false,
             initially_deferred: false,
+            period: false,
             not_valid: false,
             enforced: true,
             index_options: Vec::new(),

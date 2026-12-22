@@ -716,7 +716,7 @@ fn bind_key_constraints(
     let mut out: Vec<ConstraintSpec> = Vec::new();
     for p in pending.iter().filter(|p| p.is_key()) {
         let at = |e: PgError| match e.sqlstate {
-            SqlState::DUPLICATE_COLUMN => diag::with_position(e, p.pos),
+            SqlState::DUPLICATE_COLUMN | SqlState::DATATYPE_MISMATCH => diag::with_position(e, p.pos),
             _ => e,
         };
         let Some(spec) = p.bind(b, tctx).map_err(at)? else { continue };
@@ -750,13 +750,13 @@ fn bind_key_constraints(
 /// `transformIndexConstraints` creates one index for constraints over the same key (`PRIMARY KEY (a),
 /// UNIQUE (a)`): the primary key, else the first one, stays and takes the other's name if it has none.
 fn merge_equal_keys(mut specs: Vec<ConstraintSpec>) -> Vec<ConstraintSpec> {
-    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool)> {
+    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool, bool)> {
         let (columns, include, nulls) = match &c.kind {
             ConstraintSpecKind::PrimaryKey { columns, include } => (columns, include, false),
             ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => (columns, include, *nulls_not_distinct),
             _ => return None,
         };
-        Some((columns, include, nulls, c.deferrable, c.initially_deferred))
+        Some((columns, include, nulls, c.deferrable, c.initially_deferred, c.period))
     }
     specs.sort_by_key(|c| !matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. }));
     let mut out: Vec<ConstraintSpec> = Vec::with_capacity(specs.len());

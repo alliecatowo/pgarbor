@@ -215,6 +215,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         let mut spec = ConstraintSpec::new(kind);
         spec.deferrable = con.deferrable;
         spec.initially_deferred = con.initially_deferred;
+        spec.period = con.period;
         spec.index_options = ix.options.clone();
         return Ok(LikeObjectSource::Constraint(spec));
     }

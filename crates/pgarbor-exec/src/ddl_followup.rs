@@ -89,6 +89,14 @@ pub(crate) fn run_followups_by_table(
     follow_ups: &[FollowUp],
     rewrites: &[(Oid, ColumnRewrite)],
 ) -> Result<()> {
+    // A transaction snapshot may lack rows committed since it was taken. Work that reads the whole
+    // table must not miss them.
+    let mut scanned: Vec<Oid> = follow_ups.iter().filter_map(scanned_table).collect();
+    scanned.sort_unstable();
+    scanned.dedup();
+    if !scanned.is_empty() {
+        cx.txn.ensure_rewrite_snapshot(&scanned)?;
+    }
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -135,6 +143,22 @@ pub(crate) fn run_followups_by_table(
         }
     }
     Ok(())
+}
+
+/// The table whose rows the follow-up reads.
+fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
+    match follow_up {
+        FollowUp::RewriteTable { table }
+        | FollowUp::BuildIndex { table, .. }
+        | FollowUp::ValidateNotNull { table, .. }
+        | FollowUp::ValidateCheck { table, .. }
+        | FollowUp::ValidateForeignKey { table, .. }
+        | FollowUp::CheckPartitionRemoval { table, .. }
+        | FollowUp::RequireEmptyTable { table, .. }
+        | FollowUp::ValidatePartitionRows { table, .. }
+        | FollowUp::ConformComposite { table, .. } => Some(*table),
+        _ => None,
+    }
 }
 
 /// Rewrite all rows of `table` (module docs, "rewrite_table") and rebuild its indexes.

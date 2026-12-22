@@ -835,6 +835,16 @@ impl<'a> CatalogTxn<'a> {
                         &pts,
                     ));
                 }
+                if c.period && pf.len() + 1 == c.columns.len() {
+                    // The two sides have the same type, so `&&` is that of the referenced index.
+                    let class = index_am::default_opclass(&env, pt, IndexMethod::Gist);
+                    let class = class.ok_or_else(|| errors::no_default_opclass(&pt.to_string(), "gist"))?;
+                    let overlaps = index_am::compare_operator(&env, class, index_am::Compare::Overlap)?;
+                    for operators in [&mut pf, &mut pp, &mut ff] {
+                        operators.push(overlaps);
+                    }
+                    continue;
+                }
                 match (eq_operator(&env, pt, ft), eq_operator(&env, pt, pt), eq_operator(&env, ft, ft)) {
                     (Some(a), Some(b), Some(d)) => {
                         pf.push(a);
@@ -865,8 +875,19 @@ impl<'a> CatalogTxn<'a> {
         // over the definition `pg_get_indexdef` prints, which omits a default operator class).
         let tid = TypeId::new(new_type.oid, new_type.typmod);
         let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
+        let mut new_exclusion_ops: Vec<(Oid, usize, Oid)> = Vec::new();
         for (ix_oid, positions) in &index_updates {
             let Some(ix) = snap.index(*ix_oid) else { continue };
+            let constraint = ix.constraint.filter(|_| ix.exclusion).and_then(|c| snap.constraint(c));
+            if constraint.is_some_and(|c| c.period) && positions.contains(&(usize::from(ix.n_key_columns) - 1)) {
+                let base = env.type_info(pgarbor_types::registry::base_type(&env, new_type.oid));
+                if !base.is_some_and(|t| t.is_range() || t.is_multirange()) {
+                    return Err(PgError::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!("column \"{}\" in WITHOUT OVERLAPS is not a range or multirange type", old_col.name),
+                    ));
+                }
+            }
             for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                 let Some(key) = ix.keys.get(p) else { continue };
                 let was_default = Some(key.opclass) == index_am::default_opclass_of(&env, old_col.type_id.oid, ix.am_oid());
@@ -894,6 +915,13 @@ impl<'a> CatalogTxn<'a> {
                 };
                 if ix.method != IndexMethod::Btree {
                     index_am::require_key_rule(&env, opclass, tid)?;
+                }
+                // The operator with the same meaning for the new type.
+                if let Some((c, old)) = constraint.and_then(|c| Some((c, *c.exclusion_ops.get(p)?))) {
+                    let strategy = index_am::search_strategy(&env, key.opclass, old);
+                    let new = strategy.and_then(|s| index_am::strategy_operator(&env, opclass, s)).unwrap_or(old);
+                    super::constraint::check_exclusion_operator(&env, opclass, new)?;
+                    new_exclusion_ops.push((c.oid, p, new));
                 }
                 new_opclasses.push((*ix_oid, p, opclass));
             }
@@ -957,6 +985,14 @@ impl<'a> CatalogTxn<'a> {
                             k.opclass = *o;
                         }
                     }
+                }
+                Ok(())
+            })?;
+        }
+        for (constraint, position, operator) in new_exclusion_ops {
+            self.update_constraint(constraint, move |c| {
+                if let Some(op) = c.exclusion_ops.get_mut(position) {
+                    *op = operator;
                 }
                 Ok(())
             })?;

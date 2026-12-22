@@ -48,11 +48,15 @@ pub const FEATURE_REQUIRED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 // CONTRACT
 /// Feature bits this build understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES;
+pub const KNOWN_FEATURES: u64 = FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS;
 // CONTRACT
 /// Required: some heap row has a header that lists its long values (amendment `exec-toast-values`). Set by
 /// the first commit after such a row was written; never cleared.
 pub const FEATURE_LONG_VALUES: u64 = 1 << 33;
+// CONTRACT
+/// Required: some tree has a key stored under a stand-in (`btree::long_key`, amendment
+/// `pgarbor-storage-long-keys`). Set by the commit that writes the first one; never cleared.
+pub const FEATURE_LONG_KEYS: u64 = 1 << 34;
 // CONTRACT
 /// Largest value length representable in a leaf cell (`vlen` is u32).
 pub const MAX_VALUE_LEN: u64 = u32::MAX as u64;
