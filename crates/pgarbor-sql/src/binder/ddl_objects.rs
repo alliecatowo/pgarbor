@@ -1255,7 +1255,7 @@ mod tests {
     fn composite_type_duplicate_attribute() {
         let e = err_of(bind_sql("create type c as (a int, a text)"));
         assert_eq!(e.sqlstate, SqlState::DUPLICATE_COLUMN);
-        assert_eq!(e.message, "column name \"a\" specified more than once");
+        assert_eq!(e.message, "column \"a\" specified more than once");
     }
 
     #[test]
