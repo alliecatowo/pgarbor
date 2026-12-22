@@ -15,6 +15,7 @@ use pgarbor_types::TypeId;
 use sqlparser::ast::SelectItem;
 
 use super::context::{Binder, ExprCtx};
+use super::rule_walk::walk_expr;
 use super::scope::add_range_entry;
 use super::target::bind_target_list;
 use crate::diag::{self, ExprClause};
@@ -70,7 +71,9 @@ pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>, target_rt: u
     if !srf_before && b.scope()?.has_target_srfs {
         return Err(diag::srf_not_allowed(ExprClause::Other("RETURNING"), None));
     }
-    let used = close_row_versions(b, target_rt, &[old_rt, new_rt])?;
+    let mut items = items;
+    let read = version_reads(&mut items, &[old_rt, new_rt])?;
+    let used = close_row_versions(b, target_rt, &[old_rt, new_rt], read)?;
     Ok(if used { BoundReturning { items, old_rt, new_rt } } else { BoundReturning { items, old_rt: 0, new_rt: 0 } })
 }
 
@@ -102,16 +105,18 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
     item.rel_visible = true;
     item.cols_visible = false;
     for (i, col) in item.columns.iter_mut().enumerate() {
-        if col.dropped || col.expr.contains_sublink() {
+        if col.dropped {
             continue;
         }
-        let expr = std::mem::replace(&mut col.expr, BoundExpr::bool_const(false)).transform(&mut |mut e: BoundExpr| {
+        // Outer references inside a sub-query column are moved to the row version too.
+        let mut expr = std::mem::replace(&mut col.expr, BoundExpr::bool_const(false));
+        walk_expr(&mut expr, 0, &mut |e, depth| {
             if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 && c.rt_index == target_rt {
+                if c.levels_up == depth && c.rt_index == target_rt {
                     c.rt_index = rt;
                 }
             }
-            Ok(e)
+            Ok(false)
         })?;
         col.expr = if matches!(expr.kind, ExprKind::Column(_)) {
             expr
@@ -126,6 +131,25 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
     }
     b.scope_mut()?.namespace.push(item);
     Ok(rt)
+}
+
+/// What the list reads of the row versions `rts`, sub-queries included.
+fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<AccessNeeded> {
+    let mut read = AccessNeeded::default();
+    for item in items {
+        walk_expr(&mut item.expr, 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &e.kind {
+                if c.levels_up == depth && c.rt_index != 0 && rts.contains(&c.rt_index) {
+                    read.select = true;
+                    if c.attnum > 0 {
+                        read.select_cols.push(c.attnum);
+                    }
+                }
+            }
+            Ok(false)
+        })?;
+    }
+    Ok(read)
 }
 
 /// `expr` when row `rt` exists, else NULL.
@@ -144,13 +168,8 @@ pub(super) fn null_unless_row(expr: BoundExpr, rt: u32) -> BoundExpr {
 
 /// Take the row versions out of the namespace once the list is bound, and out of the range table when nothing
 /// reads them. What was read of them counts as read from the target. Returns whether they are used.
-fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32]) -> Result<bool> {
+fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32], mut read: AccessNeeded) -> Result<bool> {
     let scope = b.scope_mut()?;
-    let mut read = AccessNeeded::default();
-    let mut opaque = false;
-    for item in scope.namespace.iter().filter(|item| item.rt_index.is_some_and(|rt| rt != 0 && rts.contains(&rt))) {
-        opaque |= item.columns.iter().any(|c| !c.dropped && c.expr.contains_sublink());
-    }
     scope.namespace.retain(|item| !item.rt_index.is_some_and(|rt| rts.contains(&rt)));
     let added = rts.iter().filter(|rt| **rt != 0).count();
     for rt in rts.iter().filter(|rt| **rt != 0) {
@@ -166,9 +185,6 @@ fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32]) -> Result<boo
         let keep = scope.range_table.len() - added;
         scope.range_table.truncate(keep);
         return Ok(false);
-    }
-    if opaque {
-        return Err(PgError::unimplemented("SQL-28", "RETURNING OLD or NEW of a view with a sub-query column"));
     }
     if let Some(target) = scope.range_table.get_mut((target_rt as usize).saturating_sub(1)) {
         target.access.select = true;
