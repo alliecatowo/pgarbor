@@ -627,6 +627,8 @@ pub enum AlterAction {
     DatabaseConfigFromCurrent { name: String, guc: String },
     /// `ALTER DATABASE name RESET ALL`: removes every database-level setting.
     DatabaseResetAll { name: String },
+    /// `ALTER DATABASE name REFRESH COLLATION VERSION`.
+    DatabaseRefreshCollation { name: String },
     /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
     /// by the executor after the transaction-block check.
     DatabaseTablespace { name: String, tablespace: String },
@@ -682,6 +684,7 @@ impl AlterAction {
             | AlterAction::DatabaseOptions { .. }
             | AlterAction::DatabaseConfigFromCurrent { .. }
             | AlterAction::DatabaseResetAll { .. }
+            | AlterAction::DatabaseRefreshCollation { .. }
             | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
             AlterAction::Owner { .. } => "ALTER OWNER",
             AlterAction::Routine { tag, .. } => tag,

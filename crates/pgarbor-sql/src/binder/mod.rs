@@ -23,6 +23,7 @@
 //! | DDL | [`stored`], [`ddl_table`], [`ddl_constraint`], [`ddl_index`], [`ddl_alter`], [`ddl_alter_other`], [`ddl_objects`], [`ddl_view`], [`ddl_function`], [`ddl_drop`], [`ddl_grant`] |
 //! | utility | [`utility`], [`utility_session`], [`copy`] |
 pub mod coerce;
+mod collation;
 mod inline_volatility;
 pub mod context;
 pub mod copy;

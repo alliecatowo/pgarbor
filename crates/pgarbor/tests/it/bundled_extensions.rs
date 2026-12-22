@@ -1,0 +1,374 @@
+//! The bundled extensions: values PostgreSQL 18.6 returned for the same statements, and how extensions
+//! are installed and dropped.
+
+use crate::support;
+
+use pgarbor::{Database, Session, SessionOptions};
+use pgarbor_types::Datum;
+use support::{execute, rows};
+
+fn session(db: &Database, user: &str) -> Session {
+    let options = SessionOptions { user: user.into(), ..Default::default() };
+    db.session("main", options).expect("session")
+}
+
+fn text(s: &mut Session, sql: &str) -> String {
+    match rows(s, sql).into_iter().next().and_then(|row| row.into_iter().next()) {
+        Some(Datum::Text(t)) => t,
+        other => panic!("expected text, got {other:?}: {sql}"),
+    }
+}
+
+fn failure(s: &mut Session, sql: &str) -> String {
+    let e = s.simple_query(sql).expect_err(sql);
+    format!("{} {}", e.sqlstate.code(), e.message)
+}
+
+/// Runs `setup`, then checks the text each query returns and the error each statement fails with.
+fn check(setup: &[&str], values: &[(&str, &str)], failures: &[(&str, &str)]) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    for sql in setup {
+        execute(&mut s, sql);
+    }
+    for (sql, wanted) in values {
+        assert_eq!(text(&mut s, sql), *wanted, "{sql}");
+    }
+    for (sql, wanted) in failures {
+        assert_eq!(failure(&mut s, sql), *wanted, "{sql}");
+    }
+}
+
+#[test]
+fn citext_ignores_case_everywhere() {
+    check(
+        &[
+            "CREATE EXTENSION citext",
+            "CREATE TABLE names (n citext UNIQUE, k int)",
+            "INSERT INTO names VALUES ('bob', 1), ('Alice', 2), ('CAROL', 3), ('dave', 4)",
+        ],
+        &[
+            (
+                "SELECT string_agg(n::text, ',' ORDER BY n) FROM names",
+                "Alice,bob,CAROL,dave",
+            ),
+            (
+                "SELECT string_agg(k::text, ',' ORDER BY k) FROM names WHERE n = 'BOB' OR n IN ('alice', 'x')",
+                "1,2",
+            ),
+            (
+                "SELECT max(n)::text || min(n)::text FROM names",
+                "daveAlice",
+            ),
+            (
+                "SELECT count(DISTINCT x)::text FROM unnest('{a,A,b}'::citext[]) x",
+                "2",
+            ),
+            (
+                "SELECT string_agg(a.k::text || b.k::text, ',' ORDER BY a.k) FROM names a JOIN names b ON a.n = upper(b.n::text)::citext",
+                "11,22,33,44",
+            ),
+            (
+                "SELECT regexp_replace('Thomas'::citext, 'M', 'x') || replace('aBcB'::citext, 'b', '-') || strpos('xyZ'::citext, 'z')::text",
+                "Thoxasa-c-3",
+            ),
+            (
+                "SELECT array_to_string(regexp_split_to_array('aXbxc'::citext, 'x'), ',') || translate('abc'::citext, 'AB', 'xy') || split_part('oneTtwot3'::citext, 'T', 3)",
+                "a,b,cxycwo",
+            ),
+            (
+                "SELECT (regexp_match('foobar'::citext, 'O(B)'))[1] || ('ABC'::citext ~ 'b')::text || ('ABC'::citext LIKE 'a%')::text || ('ABC'::citext ~~* 'a%')::text",
+                "btruetruetrue",
+            ),
+        ],
+        &[
+        ],
+    );
+}
+
+#[test]
+fn cube_and_earthdistance() {
+    check(
+        &[
+            "CREATE EXTENSION earthdistance CASCADE",
+            "CREATE TABLE boxes (c cube)",
+            "INSERT INTO boxes VALUES ('(1,2),(3,4)'), ('(0,0)'), ('5'), ('(1,2,3)'), ('(3,4),(1,2)'), ('(0,0)')",
+            "CREATE INDEX ON boxes USING gist (c)",
+        ],
+        &[
+            (
+                "SELECT string_agg(c::text, ' ' ORDER BY c, c::text) FROM boxes",
+                "(0, 0) (0, 0) (1, 2, 3) (1, 2),(3, 4) (3, 4),(1, 2) (5)",
+            ),
+            (
+                "SELECT string_agg(x, ' ' ORDER BY x) FROM (SELECT c::text || count(*) AS x FROM boxes GROUP BY c) s",
+                "(0, 0)2 (1, 2),(3, 4)2 (1, 2, 3)1 (5)1",
+            ),
+            (
+                "SELECT string_agg(c::text, ' ' ORDER BY c::text) FROM boxes WHERE c && '(2,2),(4,4)'",
+                "(1, 2),(3, 4) (3, 4),(1, 2)",
+            ),
+            (
+                "SELECT string_agg(c::text, ' ' ORDER BY c::text) FROM boxes WHERE c <@ '(0,0),(4,4)'",
+                "(0, 0) (0, 0) (1, 2),(3, 4) (3, 4),(1, 2)",
+            ),
+            (
+                "SELECT c::text FROM boxes ORDER BY c <-> '(5,1)'::cube, c::text LIMIT 1",
+                "(5)",
+            ),
+            (
+                "SELECT cube_union('(1,2),(3,4)','5')::text || cube_inter('(1),(2)','(5),(6)')::text || cube_size('(1,2),(4,4)')::text",
+                "(1, 0),(5, 4)(5),(2)6",
+            ),
+            (
+                "SELECT ('(1,2),(3,4)'::cube -> 3)::text || ('(3,4),(1,2)'::cube ~> 1)::text || ('(3,4),(1,2)'::cube ~> -2)::text || cube_enlarge('(0)', 1.5, 2)::text",
+                "31-3(-1.5, -1.5),(1.5, 1.5)",
+            ),
+            (
+                "SELECT cube_subset('(1,3,5),(6,7,8)', '{3,2,1,1}')::text || cube(ARRAY[1,2]::float8[], ARRAY[3,4]::float8[])::text || cube(1.5)::text",
+                "(5, 3, 1, 1),(8, 7, 6, 6)(1, 2),(3, 4)(1.5)",
+            ),
+            (
+                "SELECT ('(1,2)'::cube <#> '(4,6)')::text || ('(1,2)'::cube <=> '(4,6)')::text || ('(1,2)'::cube <-> '(4,6)')::text",
+                "745",
+            ),
+            (
+                "SELECT round(earth_distance(ll_to_earth(40.7, -74), ll_to_earth(51.5, -0.1)))::text",
+                "5579075",
+            ),
+            (
+                "SELECT round(('(-74,40.7)'::point <@> '(-0.1,51.5)'::point)::numeric, 3)::text",
+                "3462.773",
+            ),
+            (
+                "SELECT round(latitude(ll_to_earth(12.5, 30))::numeric, 6)::text || (earth_box(ll_to_earth(1, 1), 1000) @> ll_to_earth(1.001, 1))::text || round(gc_to_sec(1000)::numeric, 3)::text",
+                "12.500000true1000.000",
+            ),
+            (
+                "SELECT string_agg(e.extname || r.extname, ',') FROM pg_extension e JOIN pg_depend d ON d.objid = e.oid AND d.refclassid = 'pg_extension'::regclass JOIN pg_extension r ON r.oid = d.refobjid WHERE d.classid = 'pg_extension'::regclass",
+                "earthdistancecube",
+            ),
+        ],
+        &[
+        ],
+    );
+}
+
+#[test]
+fn ltree_paths_and_queries() {
+    check(
+        &[
+            "CREATE EXTENSION ltree",
+            "CREATE TABLE tree (path ltree)",
+            "INSERT INTO tree VALUES ('Top'), ('Top.Science'), ('Top.Science.Astronomy'), ('Top.Hobbies'), ('Top.Hobbies.Amateurs_Astronomy'), ('Top-x')",
+            "CREATE INDEX ON tree USING gist (path)",
+            "CREATE UNIQUE INDEX ON tree (path)",
+        ],
+        &[
+            (
+                "SELECT string_agg(path::text, ' ' ORDER BY path) FROM tree",
+                "Top Top.Hobbies Top.Hobbies.Amateurs_Astronomy Top.Science Top.Science.Astronomy Top-x",
+            ),
+            (
+                "SELECT string_agg(path::text, ' ' ORDER BY path) FROM tree WHERE path <@ 'Top.Science'",
+                "Top.Science Top.Science.Astronomy",
+            ),
+            (
+                "SELECT string_agg(path::text, ' ' ORDER BY path) FROM tree WHERE path ~ '*.astro*@%.*'",
+                "Top.Hobbies.Amateurs_Astronomy Top.Science.Astronomy",
+            ),
+            (
+                "SELECT string_agg(path::text, ' ' ORDER BY path) FROM tree WHERE path ~ '*.!Science.*{1}'",
+                "Top.Hobbies Top.Hobbies.Amateurs_Astronomy Top.Science",
+            ),
+            (
+                "SELECT string_agg(path::text, ' ' ORDER BY path) FROM tree WHERE path @ 'Astro*% & !Hobbies'",
+                "Top.Science.Astronomy",
+            ),
+            (
+                "SELECT subpath(path, -2, 1)::text || nlevel(path)::text || index(path, 'Science')::text FROM tree WHERE path = 'Top.Science.Astronomy'",
+                "Science31",
+            ),
+            (
+                "SELECT lca('a.b.c', 'a.b.d.e')::text || ('a.b'::ltree || 'c')::text || subltree('a.b.c.d', 1, 3)::text",
+                "a.ba.b.cb.c",
+            ),
+            (
+                "SELECT ('{a.b,c.d}'::ltree[] ?@> 'a.b.c')::text || ('{a.b,c.d}'::ltree[] ~ 'c.*')::text || ('a.b'::ltree ? '{x,a.*}'::lquery[])::text",
+                "a.btruetrue",
+            ),
+            (
+                "SELECT hash_ltree('a.b')::text || hash_ltree_extended('a.b', 5)::text || encode(ltree_send('a.b'), 'hex')",
+                "-1103066928-115048303078156607501612e62",
+            ),
+        ],
+        &[
+            ("SELECT 'a..b'::ltree", "42601 ltree syntax error at character 3"),
+            ("SELECT 'a.*{5,2}'::lquery", "42601 lquery syntax error"),
+            ("SELECT subltree('a.b', 2, 3)", "22023 invalid positions"),
+            ("INSERT INTO tree VALUES ('Top')", r#"23505 duplicate key value violates unique constraint "tree_path_idx1""#),
+        ],
+    );
+}
+
+#[test]
+fn pg_trgm_similarity_and_settings() {
+    check(
+        &[
+            "CREATE EXTENSION pg_trgm",
+            "CREATE TABLE words (w text)",
+            "INSERT INTO words VALUES ('word'), ('two words'), ('sword'), ('other')",
+            "CREATE INDEX ON words USING gin (w gin_trgm_ops)",
+        ],
+        &[
+            (
+                "SELECT string_agg(w, ',' ORDER BY w) FROM words WHERE w % 'word'",
+                "sword,two words,word",
+            ),
+            (
+                "SELECT string_agg(w, ',' ORDER BY w) FROM words WHERE w LIKE '%wor%'",
+                "sword,two words,word",
+            ),
+            (
+                "SELECT string_agg(w, ',' ORDER BY w <-> 'word', w) FROM words",
+                "word,sword,two words,other",
+            ),
+            (
+                "SELECT similarity('word', 'two words')::text || word_similarity('word', 'two words')::text || strict_word_similarity('word', 'two words')::text",
+                "0.363636370.80.5714286",
+            ),
+            (
+                "SELECT ('word' <% 'two words')::text || ('two words' %>> 'word')::text || show_trgm('naïve')::text",
+                r#"truetrue{0xb96f40,0xd8acd7,"  n"," na",0x59a8da,"ve "}"#,
+            ),
+            (
+                "SELECT show_limit()::text || set_limit(0.9)::text",
+                "0.30.9",
+            ),
+            (
+                "SELECT current_setting('pg_trgm.similarity_threshold') || ('word' % 'words')::text",
+                "0.9false",
+            ),
+        ],
+        &[
+            ("SELECT set_limit(2)", r#"22023 2 is outside the valid range for parameter "pg_trgm.similarity_threshold" (0 .. 1)"#),
+        ],
+    );
+}
+
+#[test]
+fn btree_gist_exclusion_and_distances() {
+    check(
+        &[
+            "CREATE EXTENSION btree_gist",
+            "CREATE EXTENSION btree_gin",
+            "CREATE TABLE stays (guest varchar, room int, during daterange, EXCLUDE USING gist (guest WITH =, room WITH <>, during WITH &&))",
+            "INSERT INTO stays VALUES ('ann', 1, '[2024-01-01,2024-01-05)'), ('ann', 1, '[2024-01-02,2024-01-05)'), ('bob', 2, '[2024-01-02,2024-01-05)')",
+            "CREATE INDEX ON stays USING gin (room)",
+        ],
+        &[
+            (
+                "SELECT string_agg(guest, ',' ORDER BY guest) FROM stays WHERE room = 1",
+                "ann,ann",
+            ),
+            (
+                "SELECT (3 <-> 10)::text || (date '2024-01-01' <-> '2024-03-01')::text || (timestamp '2024-01-01' <-> '2025-03-01 01:00')::text || (interval '1 day' <-> interval '1 month')::text",
+                "760425 days 01:00:001 mon -1 days",
+            ),
+        ],
+        &[
+            ("INSERT INTO stays VALUES ('ann', 2, '[2024-01-04,2024-01-09)')", r#"23P01 conflicting key value violates exclusion constraint "stays_guest_room_during_excl""#),
+            ("SELECT (-2147483648) <-> 1", "22003 integer out of range"),
+        ],
+    );
+}
+
+#[test]
+fn xml2_queries() {
+    check(
+        &[
+            "CREATE EXTENSION xml2",
+        ],
+        &[
+            (
+                r#"SELECT xpath_string('<a><b c="q">1 &lt; 2</b></a>', '/a/b') || xpath_number('<a>1.5</a>', '/a')::text || xpath_bool('<a/>', '/a')::text"#,
+                "1 < 21.5true",
+            ),
+            (
+                "SELECT xpath_nodeset('<a><b>x</b><b>y</b></a>', '/a/b', 'all', 'one') || xpath_list('<a><b>x</b><b>y</b></a>', '/a/b', ';')",
+                "<all><one><b>x</b></one><one><b>y</b></one></all>x;y",
+            ),
+            (
+                r#"SELECT xml_valid('<a>')::text || xml_encode_special_chars('<"&>') || (xpath_string('<a', '/a') IS NULL)::text"#,
+                "false&lt;&quot;&amp;&gt;true",
+            ),
+        ],
+        &[
+            ("SELECT xpath_string('<a/>', '/a[')", "10608 XPath Syntax Error"),
+        ],
+    );
+}
+
+#[test]
+fn trusted_extensions_need_only_create_on_the_database() {
+    let db = Database::in_memory().expect("create");
+    let mut admin = session(&db, "postgres");
+    execute(&mut admin, "CREATE ROLE maker LOGIN");
+    let mut maker = session(&db, "maker");
+    assert_eq!(failure(&mut maker, "CREATE EXTENSION hstore"), "42501 permission denied to create extension \"hstore\"");
+    execute(&mut admin, "GRANT CREATE ON DATABASE postgres TO maker");
+    execute(&mut maker, "CREATE EXTENSION hstore");
+    assert_eq!(failure(&mut maker, "CREATE EXTENSION xml2"), "42501 permission denied to create extension \"xml2\"");
+    let owners = "SELECT extowner::regrole::text || (SELECT proowner::regrole::text FROM pg_proc WHERE proname = 'akeys') \
+                  FROM pg_extension WHERE extname = 'hstore'";
+    assert_eq!(text(&mut admin, owners), "makerpostgres");
+}
+
+#[test]
+fn required_extensions_block_a_drop() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION earthdistance CASCADE");
+    let refused = "2BP01 cannot drop extension cube because other objects depend on it";
+    assert_eq!(failure(&mut s, "DROP EXTENSION cube"), refused);
+    execute(&mut s, "DROP EXTENSION cube CASCADE");
+    let left = "SELECT count(*)::text FROM pg_extension WHERE extname IN ('cube', 'earthdistance')";
+    assert_eq!(text(&mut s, left), "0");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM pg_type WHERE typname IN ('cube', 'earth')"), "0");
+}
+
+#[test]
+fn plpgsql_can_be_dropped_and_installed_again() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "DROP EXTENSION plpgsql");
+    assert_eq!(failure(&mut s, "DO $$ BEGIN END $$"), "42704 language \"plpgsql\" does not exist");
+    let installed = "SELECT coalesce(installed_version, 'none') FROM pg_available_extensions WHERE name = 'plpgsql'";
+    assert_eq!(text(&mut s, installed), "none");
+    execute(&mut s, "CREATE EXTENSION plpgsql");
+    execute(&mut s, "DO $$ BEGIN END $$");
+    assert_eq!(text(&mut s, installed), "1.0");
+}
+
+#[test]
+fn c_functions_show_their_module() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    execute(&mut s, "CREATE EXTENSION xml2");
+    assert_eq!(
+        text(&mut s, "SELECT pg_get_functiondef('nlevel(ltree)'::regprocedure)"),
+        "CREATE OR REPLACE FUNCTION public.nlevel(ltree)\n RETURNS integer\n LANGUAGE c\n IMMUTABLE PARALLEL SAFE STRICT\n\
+         AS '$libdir/ltree', $function$nlevel$function$\n"
+    );
+    assert_eq!(text(&mut s, "SELECT probin::text FROM pg_proc WHERE proname = 'xpath_bool'"), "$libdir/pgxml");
+}
+
+#[test]
+fn unimplemented_extension_functions_say_so() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION xml2");
+    let call = "SELECT xslt_process('<a/>', '<b/>')";
+    assert!(failure(&mut s, call).starts_with("0A000 "));
+}

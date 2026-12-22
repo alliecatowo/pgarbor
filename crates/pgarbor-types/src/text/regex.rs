@@ -46,6 +46,7 @@
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
+use crate::text::collate::refuse_nondeterministic;
 use crate::datum::Datum;
 use crate::func::{FuncImpl, SetIter};
 use crate::oids;
@@ -1999,20 +2000,34 @@ fn regex_op(args: &[Datum], icase: bool, negate: bool) -> Result<Datum> {
     Ok(Datum::Bool(is_match(&re, s)? != negate))
 }
 
-fn textregexeq(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// PG `pg_set_regex_collation`.
+fn check_collation(ctx: &FuncCtx) -> Result<()> {
+    if ctx.collation == crate::oids::INDETERMINATE_COLLATION {
+        let e = PgError::new(SqlState::INDETERMINATE_COLLATION, "could not determine which collation to use for regular expression");
+        return Err(e.with_hint("Use the COLLATE clause to set the collation explicitly."));
+    }
+    refuse_nondeterministic(ctx.env, "regular expressions")
+}
+
+fn textregexeq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     regex_op(args, false, false)
 }
-fn textregexne(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn textregexne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     regex_op(args, false, true)
 }
-fn texticregexeq(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn texticregexeq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     regex_op(args, true, false)
 }
-fn texticregexne(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn texticregexne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     regex_op(args, true, true)
 }
 
-fn textregexsubstr(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn textregexsubstr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     regex_substring(s, p)
@@ -2034,6 +2049,7 @@ fn regex_substring(s: &str, p: &str) -> Result<Datum> {
 
 /// SQL-language `substring(string, pattern, escape)`: `textregexsubstr(s, similar_to_escape(p, e))`.
 fn substring_similar(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let result = crate::func::call(1986, &[args[1].clone(), args[2].clone()], ctx)
         .and_then(|conv| match conv {
             Datum::Null => Ok(Datum::Null),
@@ -2102,7 +2118,8 @@ fn match_array(subj: &Subj, slots: &[usize], nsub: usize) -> Datum {
     text_array(items)
 }
 
-fn regexp_match(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_match(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let flags = opt_flags(args.get(2))?;
@@ -2116,7 +2133,8 @@ fn regexp_match(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
 }
 
-fn regexp_matches(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
+fn regexp_matches(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let flags = opt_flags(args.get(2))?;
@@ -2145,18 +2163,21 @@ fn split_pieces(args: &[Datum], fname: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn regexp_split_to_array(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_split_to_array(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let pieces = split_pieces(args, "regexp_split_to_array()")?;
     Ok(text_array(pieces.into_iter().map(Datum::Text).collect()))
 }
 
-fn regexp_split_to_table(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
+fn regexp_split_to_table(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
+    check_collation(ctx)?;
     let pieces = split_pieces(args, "regexp_split_to_table()")?;
     let rows: Vec<Result<Datum>> = pieces.into_iter().map(|p| Ok(Datum::Text(p))).collect();
     Ok(Box::new(rows.into_iter()))
 }
 
-fn regexp_like(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_like(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let flags = opt_flags(args.get(2))?;
@@ -2165,7 +2186,8 @@ fn regexp_like(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Bool(is_match(&re, s)?))
 }
 
-fn regexp_count(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_count(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let mut start = 1;
@@ -2181,7 +2203,8 @@ fn regexp_count(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(ms.len() as i32))
 }
 
-fn regexp_instr(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_instr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let mut start = 1;
@@ -2230,7 +2253,8 @@ fn regexp_instr(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
 }
 
-fn regexp_substr(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_substr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let mut start = 1;
@@ -2366,7 +2390,8 @@ fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize
     }
 }
 
-fn regexp_replace(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
     let r = txt(&args[2])?;

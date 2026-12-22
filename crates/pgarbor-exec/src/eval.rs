@@ -53,6 +53,7 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_types::cast::{cast_datum, CastContext};
 use pgarbor_types::compare::cmp_datums;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::logic::{and3, bool3_to_datum, datum_to_bool3, is_false, is_true, is_unknown, not3, or3, qualifies};
 use pgarbor_types::{Datum, TypeId};
 
@@ -93,7 +94,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
             .ok_or_else(|| PgError::internal("CASE test value used outside of a CASE expression")),
         ExprKind::Coalesce(args) => eval_coalesce(ex, args, row),
         ExprKind::NullIf(n) => eval_nullif(ex, n, row),
-        ExprKind::MinMax(m) => eval_minmax(ex, m, e.ty, row),
+        ExprKind::MinMax(m) => eval_minmax(ex, m, e, row),
         ExprKind::Cast(c) => eval_cast::eval_cast(ex, c, e.ty, row),
         ExprKind::CoerceToDomain(c) => eval_cast::eval_coerce_to_domain(ex, c, e.ty, row),
         ExprKind::Collate(c) => eval(ex, &c.arg, row),
@@ -273,7 +274,7 @@ fn eval_nullif(ex: &mut Executor, n: &NullIfExpr, row: &[Datum]) -> Result<Datum
 }
 
 /// GREATEST / LEAST: NULLs are skipped; ties keep the first non-NULL argument.
-fn eval_minmax(ex: &mut Executor, m: &MinMaxExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+fn eval_minmax(ex: &mut Executor, m: &MinMaxExpr, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
     let mut best: Option<Datum> = None;
     for a in &m.args {
         let v = eval(ex, a, row)?;
@@ -283,7 +284,7 @@ fn eval_minmax(ex: &mut Executor, m: &MinMaxExpr, ty: TypeId, row: &[Datum]) -> 
         let replace = match &best {
             None => true,
             Some(cur) => {
-                let ord = cmp_datums(&ex.se().env, ty, &v, cur)?;
+                let ord = with_collation(&ex.se().env, e.collation, |env| cmp_datums(env, e.ty, &v, cur))?;
                 if m.greatest {
                     ord == Ordering::Greater
                 } else {
@@ -469,7 +470,7 @@ mod tests {
         BoundExpr::new(ExprKind::NullTest(Box::new(NullTest { arg, is_null, row_semantics })), TypeId::BOOL)
     }
     fn eq_op() -> OpRef {
-        OpRef { op: 96, proc: 65, name: "=".to_string(), volatility: Volatility::Immutable, strict: true }
+        OpRef { op: 96, proc: 65, name: "=".to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }
     }
 
     #[test]

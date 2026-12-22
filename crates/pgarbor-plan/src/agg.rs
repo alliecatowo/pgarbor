@@ -396,7 +396,7 @@ fn ordering_covers(ordering: &[SortKeySpec], groups: &[BoundExpr]) -> bool {
         let found = groups
             .iter()
             .enumerate()
-            .position(|(j, g)| !used[j] && *g == key.expr);
+            .position(|(j, g)| !used[j] && key.orders(g));
         match found {
             Some(j) => used[j] = true,
             None => return false,

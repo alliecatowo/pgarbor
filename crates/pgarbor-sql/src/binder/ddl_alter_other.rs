@@ -561,6 +561,7 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
             let tablespace = b.ident(id);
             Ok(alter(AlterAction::DatabaseTablespace { name: db, tablespace }))
         }
+        AlterDatabaseAction::RefreshCollationVersion => Ok(alter(AlterAction::DatabaseRefreshCollation { name: db })),
         AlterDatabaseAction::ResetAll => Ok(alter(AlterAction::DatabaseResetAll { name: db })),
         AlterDatabaseAction::RenameTo(id) => {
             let new_name = b.ident(id);

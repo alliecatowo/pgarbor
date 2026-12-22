@@ -199,7 +199,7 @@ fn prepare_items(exprs: &[BoundExpr], width: usize) -> Result<Vec<ProjItem>> {
                 let idx = width + calls.len();
                 let ty = node.ty;
                 calls.push(node);
-                Ok((BoundExpr { kind: ExprKind::InputRef(idx as u32), ty }, false))
+                Ok((BoundExpr { kind: ExprKind::InputRef(idx as u32), ty, collation: 0 }, false))
             } else {
                 let stop = matches!(&node.kind, ExprKind::SubPlan(_));
                 Ok((node, !stop))
@@ -395,11 +395,11 @@ mod tests {
     const UNNEST_ANYARRAY: u32 = 2331;
 
     fn int4(v: i32) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4 }
+        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4, collation: 0 }
     }
 
     fn null_of(ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Null), ty }
+        BoundExpr { kind: ExprKind::Const(Datum::Null), ty, collation: 0 }
     }
 
     fn srf(oid: u32, name: &str, args: Vec<BoundExpr>, ty: TypeId) -> BoundExpr {
@@ -419,6 +419,7 @@ mod tests {
                 packed_arg: false,
             })),
             ty,
+            collation: 0,
         }
     }
 

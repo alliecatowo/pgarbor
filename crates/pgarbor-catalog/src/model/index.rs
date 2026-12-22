@@ -90,6 +90,10 @@ pub struct IndexKey {
     /// `attstattarget` of an expression key (None = default).
     #[serde(default)]
     pub stat_target: Option<i16>,
+    /// The ICU collation that orders the text in the entries (`ddl::index::entry_collation`). 0 = code point
+    /// order, which also holds for the entries of indexes made before this field, whatever their `collation`.
+    #[serde(default)]
+    pub entry_collation: Oid,
 }
 
 impl IndexKey {

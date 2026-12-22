@@ -21,7 +21,7 @@
 //! `rescan(params)` restarts both children and clears state.
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
 use pgarbor_types::{Datum, TypeId};
 
@@ -33,12 +33,13 @@ use crate::sortutil::row_key_bytes;
 /// Keys are compared with `row_key_bytes`, so equal bytes <=> NULLs-equal SQL equality.
 struct KeySpec {
     types: Vec<TypeId>,
+    collations: Vec<Oid>,
     slots: Vec<usize>,
 }
 
 impl KeySpec {
     fn key(&self, ex: &Executor, row: &[Datum]) -> Result<Vec<u8>> {
-        row_key_bytes(ex, &self.types, &self.slots, row)
+        row_key_bytes(ex, &self.types, &self.collations, &self.slots, row)
     }
 }
 
@@ -191,7 +192,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
     Ok(Box::new(DistinctOp {
         hashed: matches!(n.strategy, DistinctStrategy::Hashed),
         input,
-        key: KeySpec { types, slots },
+        key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
         last: None,
         counter: 0,
@@ -214,7 +215,7 @@ pub fn build_setop(node: &PlanNode, n: &SetOpNode, b: &mut BuildCtx) -> Result<B
         cmd: n.cmd,
         left,
         right,
-        key: KeySpec { types, slots },
+        key: KeySpec { types, collations: n.collations.clone(), slots },
         right_counts: HashMap::new(),
         right_drained: false,
         seen: HashSet::new(),
@@ -266,7 +267,7 @@ mod tests {
     }
 
     fn key1() -> KeySpec {
-        KeySpec { types: vec![TypeId::INT4], slots: vec![0] }
+        KeySpec { types: vec![TypeId::INT4], collations: Vec::new(), slots: vec![0] }
     }
 
     fn setop(cmd: SetOpCmd, left: Vec<Row>, right: Vec<Row>) -> SetOpOp {

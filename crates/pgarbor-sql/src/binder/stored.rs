@@ -61,7 +61,11 @@ use crate::parser::parse_expr_text;
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
-    with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
+    with_relation_scope(b, rel_oid, |b| {
+        let mut bound = bind_text_in_scope(b, &stored.sql, ec)?;
+        super::collation::assign_in_scope(b, &mut bound)?;
+        Ok(bound)
+    })
 }
 
 /// [`bind_stored_expr`] for a DEFAULT or generation expression, then the assignment coercion to the column type
@@ -674,6 +678,7 @@ mod tests {
                     name: "===".to_string(),
                     volatility: Volatility::Immutable,
                     strict: true,
+                    collation: 0,
                 },
                 args: vec![func(16390, "f", vec![col.clone()]), func(16390, "f", vec![col])],
             })),

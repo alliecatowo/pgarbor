@@ -19,12 +19,12 @@
 //! * `UnionAll` -> `Append(children)`; children are planned independently; type/width equality asserted.
 //! * Distinct over Append -> `Distinct { Hashed }` unless the caller needs sorted output (ORDER BY on all
 //!   columns) -> `Sort`+`Distinct{Sorted}` (`sort_limit::plan_distinct` decides).
-//! * `Intersect`/`Except`: `SetOpNode { cmd, left, right }` (executor hashes both sides).
+//! * `Intersect`/`Except`: `SetOpNode { cmd, left, right, collations: s.collations.clone() }` (executor hashes both sides).
 //! * Estimates: Append sums; INTERSECT min; EXCEPT left.
 //! * EXPLAIN naming: `Append`, `HashAggregate` (union distinct), `HashSetOp Intersect`, `HashSetOp
 //!   Except All`.
-use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{SetOpBody, SetOpKind};
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_sql::ir::{BoundExpr, SetOpBody, SetOpKind};
 use pgarbor_types::TypeId;
 
 use crate::build;
@@ -40,7 +40,7 @@ const CPU_TUPLE_COST: f64 = 0.01;
 pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPlan> {
     let left = build::build_query(st, &body.left)?;
     let right = build::build_query(st, &body.right)?;
-    wrap_setop(body.op, body.all, &body.types, left, right)
+    wrap_setop(body.op, body.all, &body.types, &body.collations, left, right)
 }
 
 /// Physical plan of a `LogicalSetOp`.
@@ -57,7 +57,7 @@ pub fn plan_setop(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
 
 /// Wrap two already-built children into the logical plan of the set operation (module docs).
 /// `types` are the common result types; names come from the left child.
-fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], left: LogicalPlan, right: LogicalPlan) -> Result<LogicalPlan> {
+fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], left: LogicalPlan, right: LogicalPlan) -> Result<LogicalPlan> {
     let width = types.len();
     if left.width() != width || right.width() != width || left.out.len() != width {
         return Err(PgError::internal(format!(
@@ -73,13 +73,14 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], left: LogicalPlan, rig
         .zip(types.iter())
         .map(|(c, ty)| OutCol { name: c.name.clone(), ty: *ty })
         .collect();
-    let vars = left.vars.clone();
+    let vars = collated(left.vars.clone(), collations);
     let level = left.level;
+    let collations = collations.to_vec();
 
     let node = match op {
         SetOpKind::Union => {
             let union_all = LogicalPlan {
-                node: LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::UnionAll, left, right })),
+                node: LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::UnionAll, left, right, collations })),
                 vars: vars.clone(),
                 out: out.clone(),
                 rels: Vec::new(),
@@ -93,11 +94,11 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], left: LogicalPlan, rig
         }
         SetOpKind::Intersect => {
             let cmd = if all { SetOpCmd::IntersectAll } else { SetOpCmd::Intersect };
-            LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::Setop(cmd), left, right }))
+            LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::Setop(cmd), left, right, collations }))
         }
         SetOpKind::Except => {
             let cmd = if all { SetOpCmd::ExceptAll } else { SetOpCmd::Except };
-            LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::Setop(cmd), left, right }))
+            LogicalNode::SetOp(Box::new(LogicalSetOp { kind: LogicalSetKind::Setop(cmd), left, right, collations }))
         }
     };
     Ok(LogicalPlan { node, vars, out, rels: Vec::new(), level })
@@ -121,7 +122,7 @@ fn plan_append(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
         check_same_row_shape(first, child)?;
     }
     let out = first.out.clone();
-    let vars = first.vars.clone();
+    let vars = collated(first.vars.clone(), &s.collations);
     let est = append_estimate(&children)?;
 
     let mut node = st.new_node(NodeKind::Append(AppendNode { children }), out);
@@ -132,6 +133,12 @@ fn plan_append(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
 
 /// Append a planned child to `children`, splicing in the children of an `Append` (the only node kind
 /// that a UNION ALL produces, so the flattening is exact).
+/// The output columns of a set operation: those of its left input under the common collations.
+fn collated(vars: Vec<BoundExpr>, collations: &[Oid]) -> Vec<BoundExpr> {
+    let collations = collations.iter().copied().chain(std::iter::repeat(0));
+    vars.into_iter().zip(collations).map(|(v, c)| v.collated(c)).collect()
+}
+
 fn push_flat(children: &mut Vec<PlanNode>, node: PlanNode) {
     if matches!(node.kind, NodeKind::Append(_)) {
         if let NodeKind::Append(a) = node.kind {
@@ -151,9 +158,9 @@ fn plan_hashed_setop(st: &mut PlannerState, cmd: SetOpCmd, s: &LogicalSetOp) -> 
 
     let est = setop_estimate(cmd, &left.est, &right.est, left.est.width);
     let out = left.out.clone();
-    let vars = left.vars.clone();
+    let vars = collated(left.vars.clone(), &s.collations);
 
-    let mut node = st.new_node(NodeKind::SetOp(Box::new(SetOpNode { cmd, left, right })), out);
+    let mut node = st.new_node(NodeKind::SetOp(Box::new(SetOpNode { cmd, left, right, collations: s.collations.clone() })), out);
     node.vars = vars;
     node.est = est;
     Ok(node)
@@ -220,7 +227,7 @@ mod tests {
     use crate::plan::ResultNode;
 
     fn konst(ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Null), ty }
+        BoundExpr { kind: ExprKind::Const(Datum::Null), ty, collation: 0 }
     }
 
     fn leaf_plan(names: &[&str], types: &[TypeId]) -> LogicalPlan {
@@ -270,7 +277,7 @@ mod tests {
     fn union_all_wraps_setop_with_left_names() -> Result<()> {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::TEXT]);
         let r = leaf_plan(&["x", "y"], &[TypeId::INT4, TypeId::TEXT]);
-        let p = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::TEXT], l, r)?;
+        let p = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::TEXT], &[0; 2], l, r)?;
         assert_eq!(setop_kind(&p), Some(LogicalSetKind::UnionAll));
         let names: Vec<&str> = p.out.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
@@ -283,7 +290,7 @@ mod tests {
     fn union_distinct_wraps_distinct_over_union_all() -> Result<()> {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::TEXT]);
         let r = leaf_plan(&["x", "y"], &[TypeId::INT4, TypeId::TEXT]);
-        let p = wrap_setop(SetOpKind::Union, false, &[TypeId::INT4, TypeId::TEXT], l, r)?;
+        let p = wrap_setop(SetOpKind::Union, false, &[TypeId::INT4, TypeId::TEXT], &[0; 2], l, r)?;
         match &p.node {
             LogicalNode::Distinct(d) => {
                 assert_eq!(d.key_slots, vec![0u32, 1u32]);
@@ -307,7 +314,7 @@ mod tests {
         for (op, all, cmd) in cases {
             let l = leaf_plan(&["a"], &types);
             let r = leaf_plan(&["a"], &types);
-            let p = wrap_setop(op, all, &types, l, r)?;
+            let p = wrap_setop(op, all, &types, &[], l, r)?;
             assert_eq!(setop_kind(&p), Some(LogicalSetKind::Setop(cmd)));
         }
         Ok(())
@@ -317,7 +324,7 @@ mod tests {
     fn mismatched_child_width_is_internal_error() {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::INT4]);
         let r = leaf_plan(&["a"], &[TypeId::INT4]);
-        let res = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::INT4], l, r);
+        let res = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::INT4], &[0; 2], l, r);
         assert!(res.is_err());
     }
 
@@ -379,8 +386,8 @@ mod tests {
         let a = leaf_plan(&["a"], &[TypeId::INT4]);
         let b = leaf_plan(&["b"], &[TypeId::INT4]);
         let c = leaf_plan(&["c"], &[TypeId::INT4]);
-        let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], a, b)?;
-        let outer = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], inner, c)?;
+        let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], a, b)?;
+        let outer = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], inner, c)?;
         match &outer.node {
             LogicalNode::SetOp(s) => {
                 let node = plan_setop(&mut st, s)?;

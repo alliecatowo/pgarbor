@@ -9,38 +9,6 @@ use crate::partition::{self, PartitionBound, ResolvedBound};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::format_type;
-use pgarbor_types::TypeEnv;
-
-/// Default operator class of `ty` for access method `am` (403 btree, 405 hash), following domains
-/// and the string / enum / array pseudo families.
-pub(crate) fn has_default_opclass(env: &dyn TypeEnv, ty: Oid, am: Oid) -> bool {
-    let am_s = am.to_string();
-    let lookup = |t: Oid| {
-        let key = t.to_string();
-        crate::builtin::OPCLASSES.rows.iter().any(|r| {
-            r.get(1).copied().flatten() == Some(am_s.as_str())
-                && r.get(6).copied().flatten() == Some(key.as_str())
-                && r.get(7).copied().flatten() == Some("t")
-        })
-    };
-    if lookup(ty) {
-        return true;
-    }
-    let Some(info) = env.type_info(ty) else { return false };
-    if info.basetype != 0 && info.basetype != ty {
-        return has_default_opclass(env, info.basetype, am);
-    }
-    match info.category {
-        b'S' => lookup(25),
-        b'E' => lookup(3500),
-        b'A' => lookup(2277),
-        b'R' => lookup(3831),
-        b'C' => lookup(2249),
-        // cidr is binary-coercible to inet.
-        _ if ty == 650 => lookup(869),
-        _ => false,
-    }
-}
 
 impl<'a> CatalogTxn<'a> {
     /// Temporary relations may be created in the session's temp schema only.
@@ -98,8 +66,9 @@ impl<'a> CatalogTxn<'a> {
                     item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT)
                 }
             };
-            let (am, am_name) = if key.strategy == b'h' { (405, "hash") } else { (403, "btree") };
-            if item.opclass.is_none() && !has_default_opclass(&env, ty.oid, am) {
+            let (am, am_name) =
+                if key.strategy == b'h' { (IndexMethod::Hash, "hash") } else { (IndexMethod::Btree, "btree") };
+            if item.opclass.is_none() && crate::index_am::default_opclass(&env, ty.oid, am).is_none() {
                 let t = format_type(&env, ty.oid, -1)?;
                 return Err(PgError::new(
                     SqlState::UNDEFINED_OBJECT,

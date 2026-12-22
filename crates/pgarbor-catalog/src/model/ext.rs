@@ -329,6 +329,9 @@ pub enum ExtObject {
     RoleSetting(RoleSetting),
     // Appended after RoleSetting (persisted encoding).
     BuiltinRoutineAcl(BuiltinRoutineAcl),
+    // Appended after BuiltinRoutineAcl (persisted encoding).
+    /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
+    DroppedBuiltin(Oid),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -366,6 +369,7 @@ impl ExtObject {
             ExtObject::DefaultAcl(d) => d.oid,
             ExtObject::RoleSetting(s) => s.oid,
             ExtObject::BuiltinRoutineAcl(a) => a.oid,
+            ExtObject::DroppedBuiltin(oid) => *oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

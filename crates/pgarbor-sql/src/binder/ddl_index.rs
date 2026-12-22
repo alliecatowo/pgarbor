@@ -247,7 +247,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         }
         let key_type: Option<Oid> = col.map(|c| c.type_id.oid);
         let collation_oid = match collation {
-            Some(c) => Some(resolve_collation(b, c)?),
+            Some(c) => Some(resolve_collation(b, c, method)?),
             None => None,
         };
         let opclass = match &ic.operator_class {
@@ -267,20 +267,66 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         });
     }
 
-    // Expression key: the COLLATE (if any) is part of the bound expression.
-    let _ = collation;
     let names = |a: i16| column_name_for_attnum(rel, a);
     let mut refs: Vec<i16> = Vec::new();
-    if let Expr::Subquery(_) = &ic.column.expr {
+    if let Expr::Subquery(_) = base {
         // PG's index_elem takes an a_expr, which cannot start with a sub-select: the key is a syntax
         // error at the query's first keyword.
-        let (word, at) = subquery_key_keyword(b, &ic.column.expr);
+        let (word, at) = subquery_key_keyword(b, base);
         return Err(diag::syntax_error_near(&word, at));
     }
-    reject_system_expr(b, &ic.column.expr, ExprCtx::index_expr())?;
-    let (bound, stored_expr) =
-        stored::bind_ddl_expr(b, &ic.column.expr, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
+    reject_system_expr(b, base, ExprCtx::index_expr())?;
+    let (mut bound, mut stored_expr) =
+        stored::bind_ddl_expr(b, base, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
     ensure_immutable(b, &bound, "index expression")?;
+    let mut key_collation = match collation {
+        Some(c) => Some(resolve_collation(b, c, method)?),
+        None => None,
+    };
+    // PG `ComputeIndexAttrs` takes the COLLATE clauses off: `((x COLLATE y))` is the key `x COLLATE y`.
+    let mut inner = base;
+    while let ExprKind::Collate(c) = bound.kind {
+        key_collation = key_collation.or(Some(c.collation));
+        bound = c.arg;
+        while let Expr::Nested(e) = inner {
+            inner = e;
+        }
+        let Expr::Collate { expr, .. } = inner else {
+            return Err(PgError::internal("a COLLATE clause without its syntax"));
+        };
+        inner = expr;
+        while let Expr::Nested(e) = inner {
+            inner = e;
+        }
+        if !matches!(inner, Expr::Collate { .. }) {
+            refs.clear();
+            stored_expr =
+                stored::bind_ddl_expr(b, inner, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?.1;
+        }
+    }
+    let key_collation = key_collation.or(Some(bound.collation).filter(|c| *c != 0));
+    if let Some(c) = key_collation {
+        check_key_collation(b, c, method, None)?;
+    }
+    if let ExprKind::Column(c) = &bound.kind {
+        if let Some(name) = column_name_for_attnum(rel, c.attnum).filter(|_| c.levels_up == 0) {
+            let opclass = match &ic.operator_class {
+                Some(n) => Some(resolve_opclass(b, n, Some(bound.ty.oid), method)?),
+                None => None,
+            };
+            check_sort_options(&ic.column, method)?;
+            return Ok(IndexKeySpec {
+                column: Some(name),
+                expr: None,
+                expr_func_name: None,
+                expr_type: None,
+                opclass,
+                collation: key_collation,
+                descending,
+                nulls_first,
+            });
+        }
+    }
 
     let func_name = match &bound.kind {
         ExprKind::FuncCall(f) if !f.is_cast_call => Some(f.name.clone()),
@@ -298,7 +344,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         expr_func_name: func_name,
         expr_type: Some(expr_type),
         opclass,
-        collation: None,
+        collation: key_collation,
         descending,
         nulls_first,
     })
@@ -332,15 +378,22 @@ fn check_sort_options(oe: &OrderByExpr, method: IndexMethod) -> Result<()> {
 }
 
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).
-fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
+fn resolve_collation(b: &mut Binder, n: &ObjectName, method: IndexMethod) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
     // A key column's COLLATE is looked up by ComputeIndexAttrs without a parse state, so an unknown
     // collation carries no position (only the expression form `(x COLLATE c)` is parsed in context).
     let oid = b.env.collation_oid(qn.schema_str(), &qn.name)?;
-    if b.env.collation_info(oid).is_some_and(|c| !c.deterministic) {
-        return Err(at(PgError::unimplemented("SQL-32", "indexes with a nondeterministic collation"), qn.pos));
-    }
+    check_key_collation(b, oid, method, qn.pos)?;
     Ok(oid)
+}
+
+/// Only btree entries are written under the collation of their key.
+fn check_key_collation(b: &Binder, collation: Oid, method: IndexMethod, pos: Option<u32>) -> Result<()> {
+    if method != IndexMethod::Btree && b.env.collation_info(collation).is_some_and(|c| !c.deterministic) {
+        let what = "indexes other than btree with a nondeterministic collation";
+        return Err(at(PgError::unimplemented("SQL-32", what), pos));
+    }
+    Ok(())
 }
 
 /// Operator class of `method` by name among the builtin opclasses (module docs). `key_type` (when
@@ -355,11 +408,12 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method
     let Some(oid) = user else {
         return resolve_builtin_opclass(b, n, key_type, method);
     };
-    // A user class is usable only when the index would behave exactly as with a builtin one.
-    let builtin = equivalent_btree_opclass(env, oid).and_then(builtin_opclass).ok_or_else(|| {
-        PgError::unimplemented("CAT-13", "index on a user-defined operator class")
-    })?;
-    check_opclass_type(b, &qn, key_type, builtin.input_type)?;
+    // `require_key_rule` refuses the classes an index cannot be built with.
+    let input_type = match equivalent_btree_opclass(env, oid).and_then(builtin_opclass) {
+        Some(builtin) => builtin.input_type,
+        None => env.opclass_info(oid).map_or(0, |c| c.input_type),
+    };
+    check_opclass_type(b, &qn, key_type, input_type)?;
     Ok(oid)
 }
 

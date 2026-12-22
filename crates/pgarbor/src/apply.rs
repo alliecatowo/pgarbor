@@ -721,10 +721,11 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     let mut unaddressed = BTreeSet::new();
     for oid in differing(&a.ext, &b.ext) {
         let Some(object) = b.ext.get(&oid).or_else(|| a.ext.get(&oid)) else { continue };
-        // These two have no object address of their own, so they are named here.
+        // These have no object address of their own, so they are named here.
         match object {
             ExtObject::DefaultAcl(_) => unaddressed.insert(format!("default privileges with OID {oid}")),
             ExtObject::RoleSetting(_) => unaddressed.insert(format!("role setting with OID {oid}")),
+            ExtObject::DroppedBuiltin(_) => unaddressed.insert(format!("dropped built-in object with OID {oid}")),
             _ => {
                 changed.extend(ext_address(object));
                 false
@@ -781,7 +782,7 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::Transform(_) => ObjClass::Transform,
         ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
         ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
-        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) => return None,
+        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
     };
     Some(ObjectAddress::new(class, object.oid()))
 }

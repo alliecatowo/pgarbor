@@ -881,7 +881,7 @@ mod tests {
     use pgarbor_types::TypeId;
 
     fn bool_expr(v: bool) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Bool(v)), ty: TypeId::of(16) }
+        BoundExpr { kind: ExprKind::Const(Datum::Bool(v)), ty: TypeId::of(16), collation: 0 }
     }
 
     fn seq_scan(filter: Option<BoundExpr>, with_rowid: bool) -> PlanNode {

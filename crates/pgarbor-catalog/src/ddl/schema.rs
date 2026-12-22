@@ -54,7 +54,7 @@ pub fn check_new_schema(snap: &CatalogSnapshot, database: Oid, current: Oid, own
     Ok(())
 }
 
-fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
+pub(super) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
     if has_privilege(graph, role, db.owner, &acl, acl_mode::CREATE)? {
@@ -500,6 +500,15 @@ impl<'a> CatalogTxn<'a> {
             d.superuser_config.retain(kept);
             Ok(())
         })
+    }
+
+    /// `ALTER DATABASE name REFRESH COLLATION VERSION`: the version of a database's collation is that of the
+    /// builtin provider, which never changes.
+    // CONTRACT
+    pub fn refresh_database_collation(&mut self, name: &str) -> Result<()> {
+        self.database_config_target(name, "ALTER DATABASE REFRESH COLLATION VERSION")?;
+        self.notice(PgError::notice("version has not changed"));
+        Ok(())
     }
 
     /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
