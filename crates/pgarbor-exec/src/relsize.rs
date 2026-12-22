@@ -196,6 +196,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         None => return Err(PgError::internal("missing database argument")),
     };
+    pgarbor_catalog::ddl::schema::check_database_size_access(&snap, db.oid, ex.cx.se.env.current_user())?;
     if db.oid != ex.cx.se.env.database() {
         return Err(PgError::unimplemented("CAT-49", "size of a database other than the current one"));
     }
