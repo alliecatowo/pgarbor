@@ -1624,6 +1624,9 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         ));
     }
 
+    if let Some(rel) = b.env.snapshot().relation(oid) {
+        super::ddl_table::remember_identity_table(b, rel.namespace, &qn.name);
+    }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
     let mut cmds: Vec<AlterTableCmd> = Vec::new();
     for op in &at.operations {

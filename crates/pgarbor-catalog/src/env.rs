@@ -18,6 +18,8 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
+    check_function_bodies: bool,
     /// Set while re-binding stored query text (`stored_names`).
     pub(crate) stored: Option<crate::stored_names::Frames>,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
@@ -42,6 +44,7 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            check_function_bodies: true,
             stored: None,
             committed: None,
         }
@@ -89,6 +92,17 @@ impl CatalogEnv {
         self.session_user = session_user;
         self.database = database;
         self
+    }
+
+    /// Same env with the `check_function_bodies` setting.
+    pub fn with_check_function_bodies(mut self, on: bool) -> CatalogEnv {
+        self.check_function_bodies = on;
+        self
+    }
+
+    /// The `check_function_bodies` GUC as of statement start.
+    pub fn check_function_bodies(&self) -> bool {
+        self.check_function_bodies
     }
 
     /// Same env with the `row_security` setting.
