@@ -53,6 +53,7 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
 use crate::oids;
 use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
+use crate::text::encoding::{server_bytes, server_length, server_text, unicode_to_server, UTF8};
 use crate::text::io::{bpchar_trimmed, truncate_name};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -270,8 +271,8 @@ fn char_count_i32(s: &str) -> Result<i32> {
     i32::try_from(s.chars().count()).map_err(|_| int4_overflow())
 }
 
-fn byte_count_i32(s: &str) -> Result<i32> {
-    i32::try_from(s.len()).map_err(|_| int4_overflow())
+fn byte_count_i32(ctx: &FuncCtx, s: &str) -> Result<i32> {
+    i32::try_from(server_length(ctx.env.database_text().encoding, s)).map_err(|_| int4_overflow())
 }
 
 /// Slice starting after `skip` characters and holding at most `take` characters (the whole remainder
@@ -323,6 +324,7 @@ fn cmp_args(a: &[Datum], ctx: &FuncCtx, how: Compare) -> Result<i32> {
         TextOrder::Icu(_) | TextOrder::Indeterminate if matches!(how, Compare::Text | Compare::Bpchar) => {
             Ok(ctx.env.text_order().compare(x, y)? as i32)
         }
+        TextOrder::Bytes(encoding) => Ok(str_cmp(&server_bytes(encoding, x), &server_bytes(encoding, y))),
         _ => Ok(str_cmp(x.as_bytes(), y.as_bytes())),
     }
 }
@@ -436,22 +438,22 @@ text_cmp_int!(btbpchar_pattern_cmp, Compare::BpcharPattern);
 // Hashing (PG hash_bytes / hash_uint32 ports live in crate::compare)
 // ---------------------------------------------------------------------------------------------
 
-fn hashtext(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(text_arg(a, 0)?.as_bytes())? as i32))
+fn hashtext(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(text_arg(a, 0)?))? as i32))
 }
 
-fn hashtextextended(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn hashtextextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(text_arg(a, 0)?.as_bytes(), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(text_arg(a, 0)?), seed)? as i64))
 }
 
-fn hashbpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(bpchar_trimmed(text_arg(a, 0)?).as_bytes())? as i32))
+fn hashbpchar(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)))? as i32))
 }
 
-fn hashbpcharextended(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn hashbpcharextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(bpchar_trimmed(text_arg(a, 0)?).as_bytes(), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)), seed)? as i64))
 }
 
 /// `hashchar`: `hash_uint32((int32) PG_GETARG_CHAR(0))`, where `char` is signed in the C ABI.
@@ -487,9 +489,9 @@ fn name_bpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `text_char`: first byte of the string, or 0 for ''.
-fn text_char(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_char(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
-    Ok(Datum::Char(s.as_bytes().first().copied().unwrap_or(0)))
+    Ok(Datum::Char(ctx.server_bytes(s).first().copied().unwrap_or(0)))
 }
 
 /// A `"char"` byte as text. Bytes >= 0x80 are not valid UTF-8 on their own, so they are rejected.
@@ -551,17 +553,18 @@ fn bpcharlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(char_count_i32(bpchar_trimmed(text_arg(a, 0)?))?))
 }
 
-fn textoctetlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(byte_count_i32(text_arg(a, 0)?)?))
+fn textoctetlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(byte_count_i32(ctx, text_arg(a, 0)?)?))
 }
 
-fn bpcharoctetlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(byte_count_i32(text_arg(a, 0)?)?))
+fn bpcharoctetlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(byte_count_i32(ctx, text_arg(a, 0)?)?))
 }
 
 /// SQL-language `bit_length(text)` (oid 1811): `octet_length(s) * 8`.
-fn bit_length(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let bits = text_arg(a, 0)?.len().checked_mul(8).ok_or_else(int4_overflow)?;
+fn bit_length(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let bytes = server_length(ctx.env.database_text().encoding, text_arg(a, 0)?);
+    let bits = bytes.checked_mul(8).ok_or_else(int4_overflow)?;
     Ok(Datum::Int4(i32::try_from(bits).map_err(|_| int4_overflow())?))
 }
 
@@ -920,11 +923,16 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(take_chars(s, skip, None).to_string()))
 }
 
-fn ascii(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(text_arg(a, 0)?.chars().next().map(|c| c as i32).unwrap_or(0)))
+fn ascii(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let first = text_arg(a, 0)?.chars().next();
+    if ctx.env.database_text().encoding != UTF8 {
+        let byte = first.and_then(|c| ctx.server_bytes(c.encode_utf8(&mut [0; 4])).first().copied());
+        return Ok(Datum::Int4(byte.unwrap_or(0).into()));
+    }
+    Ok(Datum::Int4(first.map(|c| c as i32).unwrap_or(0)))
 }
 
-fn chr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn chr(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let n = int4_arg(a, 0)?;
     if n < 0 {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "character number must be positive"));
@@ -933,11 +941,15 @@ fn chr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "null character not permitted"));
     }
     let cv = n as u32;
-    if cv > 0x10_FFFF {
+    let encoding = ctx.env.database_text().encoding;
+    if cv > if encoding == UTF8 { 0x10_FFFF } else { 0xFF } {
         return Err(PgError::new(
             SqlState::PROGRAM_LIMIT_EXCEEDED,
             format!("requested character too large for encoding: {cv}"),
         ));
+    }
+    if encoding != UTF8 {
+        return Ok(Datum::Text(server_text(encoding, &[cv as u8])?.into_owned()));
     }
     if (0xD800..=0xDFFF).contains(&cv) {
         return Err(PgError::new(
@@ -1002,14 +1014,14 @@ fn is_utf16_second(c: u32) -> bool {
     (0xDC00..=0xDFFF).contains(&c)
 }
 
-fn push_code_point(out: &mut String, cp: u32) -> Result<()> {
+fn push_code_point(encoding: i32, out: &mut String, cp: u32) -> Result<()> {
     if cp == 0 {
         // Text values never hold U+0000 (TYP-13 rule), so the NUL escape is rejected.
         return Err(invalid_utf8_byte(0));
     }
     match char::from_u32(cp) {
         Some(c) => {
-            out.push(c);
+            out.push(unicode_to_server(encoding, c)?);
             Ok(())
         }
         None => Err(invalid_surrogate_pair()),
@@ -1018,7 +1030,7 @@ fn push_code_point(out: &mut String, cp: u32) -> Result<()> {
 
 /// PG `unistr` (varlena.c): `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX` and `\\`, with UTF-16
 /// surrogate pairs combined.
-fn unistr_impl(s: &str) -> Result<String> {
+fn unistr_impl(encoding: i32, s: &str) -> Result<String> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(b.len());
     let mut pair_first: u32 = 0;
@@ -1057,7 +1069,7 @@ fn unistr_impl(s: &str) -> Result<String> {
             if is_utf16_first(cp) {
                 pair_first = cp;
             } else {
-                push_code_point(&mut out, cp)?;
+                push_code_point(encoding, &mut out, cp)?;
             }
             i += width;
         } else {
@@ -1078,8 +1090,8 @@ fn unistr_impl(s: &str) -> Result<String> {
     Ok(out)
 }
 
-fn unistr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(unistr_impl(text_arg(a, 0)?)?))
+fn unistr(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Text(unistr_impl(ctx.env.database_text().encoding, text_arg(a, 0)?)?))
 }
 
 /// `$n::text` as the SQL bodies of `textanycat`/`anytextcat` do: the output function, except that

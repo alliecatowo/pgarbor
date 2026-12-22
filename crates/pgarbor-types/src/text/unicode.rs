@@ -63,16 +63,27 @@ fn normalize_str(s: &str, form: Form) -> String {
     out
 }
 
-pub(super) fn normalize(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// Error for `what` in a database whose encoding is not UTF8.
+fn require_utf8(ctx: &FuncCtx, what: &str, state: SqlState) -> Result<()> {
+    if ctx.env.database_text().encoding == super::encoding::UTF8 {
+        return Ok(());
+    }
+    Err(PgError::new(state, format!("Unicode {what} can only be performed if server encoding is UTF8")))
+}
+
+pub(super) fn normalize(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "normalization", SqlState::SYNTAX_ERROR)?;
     Ok(Datum::Text(normalize_str(text(args, 0)?, form(text(args, 1)?)?)))
 }
 
-pub(super) fn is_normalized(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+pub(super) fn is_normalized(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "normalization", SqlState::SYNTAX_ERROR)?;
     let s = text(args, 0)?;
     Ok(Datum::Bool(normalize_str(s, form(text(args, 1)?)?) == s))
 }
 
-pub(super) fn assigned(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+pub(super) fn assigned(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "categorization", SqlState::INTERNAL_ERROR)?;
     Ok(Datum::Bool(text(args, 0)?.chars().all(is_assigned)))
 }
 
@@ -85,6 +96,7 @@ fn fold(c: char) -> char {
 }
 
 pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "case folding", SqlState::SYNTAX_ERROR)?;
     super::funcs::check_case_collation(ctx.collation, "lower")?;
     let s = text(args, 0)?;
     Ok(Datum::Text(match (ctx.env.text_order(), ctx.ctype()) {

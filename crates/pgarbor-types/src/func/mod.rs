@@ -103,7 +103,13 @@ impl FuncHandle {
             return Ok(Datum::Null);
         }
         match self.imp {
-            FuncImpl::Scalar(f) => f(args, ctx),
+            FuncImpl::Scalar(f) => {
+                let result = f(args, ctx)?;
+                if matches!(result, Datum::Text(_) | Datum::Json(_) | Datum::Jsonb(_)) {
+                    text::encoding::check_result(ctx.env, &result)?;
+                }
+                Ok(result)
+            }
             FuncImpl::External if !self.proc.retset => ctx.session.call_external(self.proc, args),
             other => Err(PgError::internal(format!(
                 "function {} ({:?}) cannot be called as a scalar function",

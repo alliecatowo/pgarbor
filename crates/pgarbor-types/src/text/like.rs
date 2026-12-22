@@ -394,7 +394,7 @@ fn collated_ilike(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     match ctx.env.text_order() {
         TextOrder::Icu(c) => like(&c.lower(s)?, &c.lower(p)?),
         TextOrder::Indeterminate => Err(indeterminate_for("ILIKE")),
-        TextOrder::CodePoint => match ctx.ctype() {
+        TextOrder::CodePoint | TextOrder::Bytes(_) => match ctx.ctype() {
             Ctype::Unicode => ilike(s, p),
             ctype => like(&ctype.lower(s), &ctype.lower(p)),
         },

@@ -271,6 +271,8 @@ pub struct IoConfig {
     pub xml_option_document: bool,
     /// `xmlbinary = hex` (true) or `base64` (false, the default).
     pub xml_binary_hex: bool,
+    /// `client_encoding` as `pg_enc` number.
+    pub client_encoding: i32,
 }
 
 impl Default for IoConfig {
@@ -284,6 +286,7 @@ impl Default for IoConfig {
             time_zone: TimeZoneSetting::Utc,
             xml_option_document: false,
             xml_binary_hex: false,
+            client_encoding: crate::text::encoding::UTF8,
         }
     }
 }
@@ -330,6 +333,10 @@ impl<'a> FuncCtx<'a> {
     /// The I/O context derived from this call context.
     pub fn io_ctx(&self) -> IoCtx<'a> {
         IoCtx { env: self.env, config: self.io, now: Some(self.session.transaction_timestamp()) }
+    }
+    /// The bytes PostgreSQL stores for `text` in the session's database.
+    pub fn server_bytes<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, [u8]> {
+        crate::text::encoding::server_bytes(self.env.database_text().encoding, text)
     }
     /// How the input collation classifies and case-maps characters.
     pub fn ctype(&self) -> crate::text::locale::Ctype {

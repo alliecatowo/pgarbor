@@ -17,6 +17,7 @@ use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
+use super::encoding::server_bytes;
 use super::like::escape_end_error;
 use crate::catalog_data::{BuiltinCast, Volatility};
 use crate::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
@@ -29,6 +30,8 @@ use crate::registry::TypeInfo;
 pub enum TextOrder<'a> {
     /// By code point: the `builtin` and `libc` collations, whose locale is `C` or `C.UTF-8`.
     CodePoint,
+    /// By the bytes of a database encoding, where that is not the order of the code points.
+    Bytes(i32),
     Icu(&'a TextCollation),
     /// The inputs' implicit collations conflict: comparing two strings is an error.
     Indeterminate,
@@ -38,6 +41,7 @@ impl TextOrder<'_> {
     pub fn compare(self, a: &str, b: &str) -> Result<Ordering> {
         match self {
             TextOrder::CodePoint => Ok(a.as_bytes().cmp(b.as_bytes())),
+            TextOrder::Bytes(encoding) => Ok(server_bytes(encoding, a).cmp(&server_bytes(encoding, b))),
             TextOrder::Icu(c) => Ok(c.compare(a, b)),
             TextOrder::Indeterminate => Err(indeterminate("comparison")),
         }
@@ -185,7 +189,7 @@ pub(super) fn full_fold(s: &str, simple: fn(char) -> char) -> String {
 pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollation>> {
     match env.text_order() {
         TextOrder::Icu(c) if !c.deterministic => Ok(Some(c)),
-        TextOrder::Icu(_) | TextOrder::CodePoint => Ok(None),
+        TextOrder::Icu(_) | TextOrder::CodePoint | TextOrder::Bytes(_) => Ok(None),
         TextOrder::Indeterminate => Err(indeterminate("comparison")),
     }
 }
