@@ -135,3 +135,20 @@ fn truncate_sizes_follow_the_transaction() {
     execute(&mut s, "ROLLBACK");
     assert_eq!(sizes(&mut s, "sz"), "sz 5 1000");
 }
+
+/// PostgreSQL 18.6 resets the indexes of a table that was never counted too.
+#[test]
+fn truncate_resets_the_indexes_of_an_unanalyzed_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE nv (a int PRIMARY KEY)");
+    execute(&mut s, "CREATE INDEX nv_h ON nv (a)");
+    assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 1 0, nv_pkey 1 0");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "TRUNCATE nv");
+    assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 0 -1, nv_pkey 0 -1");
+    execute(&mut s, "ROLLBACK");
+    assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 1 0, nv_pkey 1 0");
+    execute(&mut s, "TRUNCATE nv");
+    assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 0 -1, nv_pkey 0 -1");
+}
