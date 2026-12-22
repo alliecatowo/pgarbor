@@ -226,9 +226,9 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
     Ok(BoundExpr::new(ExprKind::Xml(Box::new(XmlExpr { op, args: bound })), ty))
 }
 
-/// `left IS [NOT] DOCUMENT`, which the parser writes as `IS DISTINCT FROM` a marker.
-pub(super) fn bind_is_document(b: &mut Binder, left: &Expr, right: &Expr, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    let Expr::Identifier(id) = right else { return Ok(None) };
+/// `x IS [NOT] DOCUMENT`, which the parser writes as `x IS NULL IN (marker)`.
+pub(super) fn bind_is_document(b: &mut Binder, tested: &Expr, list: &[Expr], ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    let (Expr::IsNull(left), [Expr::Identifier(id)]) = (tested, list) else { return Ok(None) };
     let Some(rest) = id.value.strip_prefix(IS_DOCUMENT_MARKER) else { return Ok(None) };
     let negated = rest.trim() == "1";
     let value = typed(b, left, oids::XML, "IS DOCUMENT", ec)?;

@@ -1029,3 +1029,14 @@ fn xmltable_is_the_first_source_of_delete_using_and_merge_using() {
     execute(&mut s,"MERGE INTO t USING XMLTABLE('/r' PASSING xml '<r><id>1</id></r>' COLUMNS id int) AS x ON t.id = x.id WHEN MATCHED THEN DELETE");
     assert_eq!(rows(&mut s,"SELECT id FROM t"),vec![vec![Datum::Int4(3)]]);
 }
+
+#[test]
+fn is_document_is_a_complete_predicate_for_what_follows_it() {
+    let (_db,mut s)=setup();
+    let t=|v:&str| Datum::Text(v.into());
+    assert_eq!(rows(&mut s,"SELECT xml '<r/>' IS DOCUMENT::text, xml '<r/>' IS NOT DOCUMENT::int, xml '<r/>' IS DOCUMENT::text || 'x'"),vec![vec![t("true"),Datum::Int4(0),t("truex")]]);
+    assert_eq!(rows(&mut s,"SELECT xml '<r/>' IS DOCUMENT AND false, xml '<r/>' IS DOCUMENT OR false, xml '<r/>' IS DOCUMENT = false, xml '<r/>' IS DOCUMENT IN (true), xml '<r/>' IS DOCUMENT IS TRUE, 'a<r/>'::xml IS DOCUMENT"),
+        vec![vec![Datum::Bool(false),Datum::Bool(true),Datum::Bool(false),Datum::Bool(true),Datum::Bool(true),Datum::Bool(false)]]);
+    execute(&mut s,"CREATE VIEW v AS SELECT (xml '<r/>' IS NOT DOCUMENT)::text AS c");
+    assert_eq!(rows(&mut s,"SELECT c FROM v"),vec![vec![t("false")]]);
+}

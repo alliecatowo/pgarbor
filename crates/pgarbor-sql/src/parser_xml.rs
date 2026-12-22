@@ -2,7 +2,7 @@
 //!
 //! Each construct becomes a call `"\0xml"('<spec>', args..)`, where `<spec>` is the construct name and
 //! its keywords and labels written by [`encode_spec`]; `binder::expr_xml` reads it back.
-//! `x IS [NOT] DOCUMENT` becomes `x IS DISTINCT FROM "\0isdocument <not>"`, `XMLSERIALIZE` a cast of the
+//! `x IS [NOT] DOCUMENT` becomes `x IS NULL IN ("\0isdocument <not>")`, `XMLSERIALIZE` a cast of the
 //! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
 //! function.
 use std::cell::RefCell;
@@ -302,11 +302,14 @@ impl Rewriter<'_> {
                 let negated = toks.get(i + 1).and_then(word).as_deref() == Some("NOT");
                 let at = i + 1 + usize::from(negated);
                 if let Some(document) = toks.get(at).filter(|d| word(d).as_deref() == Some("DOCUMENT")) {
-                    out.push(t.clone());
-                    out.push(keyword("DISTINCT", t));
-                    out.push(keyword("FROM", t));
+                    // Both halves are postfix, so what follows applies to the whole predicate.
                     let marker = format!("{IS_DOCUMENT_MARKER} {}", u8::from(negated));
+                    out.push(t.clone());
+                    out.push(keyword("NULL", t));
+                    out.push(keyword("IN", t));
+                    out.push(synth(Token::LParen, document));
                     out.push(quoted(&marker, document));
+                    out.push(synth(Token::RParen, document));
                     i = at + 1;
                     continue;
                 }
