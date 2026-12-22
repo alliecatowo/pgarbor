@@ -149,6 +149,12 @@ pub(crate) fn next_transaction(cx: &mut ExecContext, commit: bool) -> Result<()>
     reload_catalog(cx)
 }
 
+/// Read what is committed now, after a wait at the start of a transaction.
+pub(crate) fn refresh(cx: &mut ExecContext) -> Result<()> {
+    cx.txn.refresh_snapshot()?;
+    reload_catalog(cx)
+}
+
 /// Take the catalog from the transaction's snapshot. Other sessions have changed it since the command
 /// was bound.
 fn reload_catalog(cx: &mut ExecContext) -> Result<()> {
@@ -166,10 +172,7 @@ pub(crate) fn change_catalog<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Catalo
             Ok(()) => return run_ddl(cx, f).map(|(value, _)| value),
             // Another session has changed the catalog since the snapshot. With the lock in hand that
             // cannot happen again.
-            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction => {
-                cx.txn.refresh_snapshot()?;
-                reload_catalog(cx)?;
-            }
+            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction => refresh(cx)?,
             Err(e) => return Err(e),
         }
     }
@@ -179,8 +182,7 @@ pub(crate) fn change_catalog<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Catalo
 /// must not have done anything yet.
 fn wait_for_lockers(cx: &mut ExecContext, table: Oid, mode: LockMode) -> Result<()> {
     cx.txn.wait_for_lockers(&[table], mode)?;
-    cx.txn.refresh_snapshot()?;
-    reload_catalog(cx)
+    refresh(cx)
 }
 
 /// Whether other builds can ignore the snapshots of this one: nothing but the table is read under them
@@ -225,8 +227,7 @@ fn fill(cx: &mut ExecContext, table: Oid, indexes: &[Oid], origin: Origin) -> Re
         next_transaction(cx, true)?;
         if let Some(checked) = checked {
             cx.txn.wait_for_older_snapshots(&checked)?;
-            cx.txn.refresh_snapshot()?;
-            reload_catalog(cx)?;
+            refresh(cx)?;
         }
     }
     Ok(())

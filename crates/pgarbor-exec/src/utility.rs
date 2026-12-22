@@ -912,12 +912,16 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
 }
 
 /// The indexes of `item` REINDEX CONCURRENTLY can rebuild; the others are skipped with a warning, unless
-/// the command names them.
-fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<Vec<Oid>> {
+/// the command names them. `skip_dropped`: those that are gone are skipped too.
+fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid], skip_dropped: bool) -> Result<Vec<Oid>> {
     let snap = cx.se.env.snapshot().clone();
     let mut kept = Vec::with_capacity(item.indexes.len());
     for &oid in &item.indexes {
-        let index = snap.index(oid).ok_or_else(|| error::relation_vanished(oid))?;
+        let index = match snap.index(oid) {
+            Some(index) => index,
+            None if skip_dropped => continue,
+            None => return Err(error::relation_vanished(oid)),
+        };
         let named = targets.contains(&oid);
         let schema = snap.namespace(index.namespace).map(|n| n.name.as_str()).unwrap_or_default();
         let warning = if !index.valid && !named {
@@ -945,11 +949,19 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid])
 /// REINDEX CONCURRENTLY of one table: see `concurrent_index`. Returns whether there was an index to rebuild.
 fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<bool> {
     // The table before this one is done with.
-    if cx.stmt.ended_transaction {
+    let later = cx.stmt.ended_transaction;
+    if later {
         concurrent_index::next_transaction(cx, true)?;
     }
     crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
-    let indexes = concurrent_indexes(cx, item, targets)?;
+    if later {
+        // Other sessions may have dropped the table or some of its indexes since the command was planned.
+        concurrent_index::refresh(cx)?;
+        if cx.se.env.snapshot().relation(item.table).is_none() {
+            return Ok(true);
+        }
+    }
+    let indexes = concurrent_indexes(cx, item, targets, later)?;
     if indexes.is_empty() {
         return Ok(false);
     }
