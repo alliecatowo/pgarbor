@@ -682,7 +682,7 @@ mod tests {
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::catalog_data::PROCS;
-    use pgarbor_types::{Array, IoConfig};
+    use pgarbor_types::{oids, Array, IoConfig};
 
     fn proc_named(name: &str) -> &'static BuiltinProc {
         PROCS.iter().find(|p| p.name == name).expect("proc is in PROCS")
@@ -720,6 +720,28 @@ mod tests {
         assert!(matches!(&rows[1], Datum::Record(f) if matches!(
             &f[..], [Datum::Text(n), Datum::Null] if n == "b"
         )));
+    }
+
+    #[test]
+    fn aclexplode_lists_each_privilege_with_grant_option() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io_config = IoConfig::default();
+        let ctx = CatalogCallCtx { env: &env, session: &NullSessionInfo, io_config: &io_config };
+        let items = Datum::Array(Box::new(Array::from_vec(
+            oids::ACLITEM,
+            vec![Datum::text("=r*w/postgres")],
+        )));
+        let rows = call_set(&ctx, proc_named("aclexplode"), &[items])?;
+        let bootstrap = 10;
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0], Datum::Record(f) if matches!(
+            &f[..], [Datum::Oid(g), Datum::Oid(0), Datum::Text(p), Datum::Bool(true)]
+                if *g == bootstrap && p == "SELECT"
+        )));
+        assert!(matches!(&rows[1], Datum::Record(f) if matches!(
+            &f[..], [Datum::Oid(_), Datum::Oid(0), Datum::Text(p), Datum::Bool(false)] if p == "UPDATE"
+        )));
+        Ok(())
     }
 
     #[test]
