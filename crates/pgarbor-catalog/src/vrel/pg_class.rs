@@ -23,10 +23,10 @@
 //! | relam | tables/matviews 2 (heap); indexes `IndexMethod::am_oid` (system indexes 403); views, composite types, sequences 0 |
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
 //! | reltablespace | 0 |
-//! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0; sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
+//! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | 0 (PGArbor has no TOAST tables: documented divergence; PG shows non-zero for tables with varlena columns) |
-//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables/matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
+//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
 //! | relkind | `RelKind::as_char` (r i S v m c f p I t) |
@@ -34,20 +34,20 @@
 //! | relchecks | number of `ConstraintKind::Check` constraints of the table (NOT NULL constraints excluded) |
 //! | relhasrules | true for views and matviews (their `_RETURN` rule), else false |
 //! | relhastriggers | true when user triggers exist |
-//! | relhassubclass | false |
+//! | relhassubclass | true for an inheritance parent, and for a partitioned table or index with partitions |
 //! | relrowsecurity / relforcerowsecurity | `Relation` fields |
 //! | relispopulated | `ViewDef::populated` for matviews, true otherwise |
 //! | relreplident | `ReplicaIdentity::as_char` for tables/matviews ('d' default); 'n' for views, indexes, sequences, composite types (oracle) |
-//! | relispartition / relrewrite | true for partitions / 0 |
+//! | relispartition / relrewrite | true for partitions (tables and indexes) / 0 |
 //! | relfrozenxid | `Oid(3)` for tables and matviews (FirstNormalTransactionId; PG shows the real xid), `Oid(0)` otherwise |
 //! | relminmxid | `Oid(1)` for tables and matviews, `Oid(0)` otherwise |
 //! | relacl | `d::acl_array(acl)` |
 //! | reloptions | `d::text_array` of `options`, NULL when empty |
-//! | relpartbound | NULL (`partition_of.1` text when partitioned later) |
+//! | relpartbound | the bound's `FOR VALUES ...` text for a partition, NULL otherwise |
 //!
 //! ## pg_inherits
 //! `Relation::inherits[i]` -> `(inhrelid = rel, inhparent = parent, inhseqno = i + 1, false)`;
-//! `partition_of = Some((parent, _))` -> `(rel, parent, 1, false)`. Empty in v1.
+//! `partition_of = Some((parent, _))` and `Index::parent` -> `(rel, parent, 1, false)`.
 //!
 //! ## pg_sequence
 //! One row per `Sequence`: `seqrelid, seqtypid = type_oid, seqstart, seqincrement, seqmax, seqmin,
@@ -506,16 +506,18 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
 
 /// Columns of a user index (`relkind` 'i', relnatts = all index columns including INCLUDE).
 fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
-    let partitioned = snap.relation(idx.table).is_some_and(|t| t.kind == RelKind::PartitionedTable);
+    let partitioned = snap.is_partitioned(idx.oid);
     let kind = if partitioned { RelKind::PartitionedIndex } else { RelKind::Index };
     let mut c = ClassCols::new(idx.oid, &idx.name, idx.namespace, idx.owner, kind.as_char());
     c.relispartition = idx.parent != 0;
-    c.relhassubclass = partitioned && !snap.inheritance_children(idx.table).is_empty();
+    // An index created ON ONLY the partitioned table has no partitions of its own.
+    c.relhassubclass = partitioned && !snap.partition_children(idx.oid).is_empty();
     c.relam = idx.method.am_oid();
-    c.relfilenode = idx.oid;
-    c.relpages = 1;
+    // A partitioned index has no storage.
+    c.relfilenode = if partitioned { 0 } else { idx.oid };
+    c.relpages = i32::from(!partitioned);
     c.reltuples = 0.0;
-    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
+    if let Some(stats) = snap.relation_stats(idx.table).filter(|_| !partitioned).and_then(|t| t.index(idx.oid)) {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
     }

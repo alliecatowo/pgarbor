@@ -250,11 +250,32 @@ impl CatalogSnapshot {
             _ => children,
         }
     }
-    /// Ancestors of `rel` (parent first), following the first parent of each level.
+    /// The partitioned table or index `rel` is a partition of.
+    pub fn partition_parent(&self, rel: Oid) -> Option<Oid> {
+        match self.index(rel) {
+            Some(index) => (index.parent != 0).then_some(index.parent),
+            None => self.relation(rel)?.partition_of.as_ref().map(|(parent, _)| *parent),
+        }
+    }
+    /// Direct partitions of a partitioned table or index in OID order (PG
+    /// `find_inheritance_children`).
+    pub fn partition_children(&self, parent: Oid) -> Vec<Oid> {
+        if self.index(parent).is_some() {
+            return self.inner.data.indexes.values().filter(|i| i.parent == parent).map(|i| i.oid).collect();
+        }
+        let is_partition = |r: &&Relation| r.partition_of.as_ref().is_some_and(|(p, _)| *p == parent);
+        self.inner.data.relations.values().filter(is_partition).map(|r| r.oid).collect()
+    }
+    /// Whether `rel` is a partitioned table, or an index of one.
+    pub fn is_partitioned(&self, rel: Oid) -> bool {
+        let table = self.index(rel).map_or(rel, |i| i.table);
+        self.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable)
+    }
+    /// Ancestors of `rel`, a table or an index (parent first).
     pub fn partition_ancestors(&self, rel: Oid) -> Vec<Oid> {
         let mut out = Vec::new();
         let mut cur = rel;
-        while let Some(p) = self.relation(cur).and_then(|r| r.partition_of.as_ref().map(|(p, _)| *p)) {
+        while let Some(p) = self.partition_parent(cur) {
             if out.contains(&p) {
                 break;
             }
