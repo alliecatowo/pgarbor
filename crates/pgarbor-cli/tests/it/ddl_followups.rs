@@ -57,3 +57,11 @@ fn cascading_a_partition_key_type_drops_the_partitioned_table() {
     ));
     assert_eq!(c.rows("main", "SELECT count(*) FROM pg_class WHERE relname IN ('t', 't1')"), json!([[0]]));
 }
+
+#[test]
+fn retyping_a_column_reports_why_its_check_no_longer_parses() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(g int CHECK (abs(g) < 1000))"));
+    sqlstate(c.sql("main", "ALTER TABLE t ALTER COLUMN g TYPE varchar(20)"), "42883");
+}
