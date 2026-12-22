@@ -65,7 +65,7 @@ use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall,
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
-    ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
+    ArgMode as SqlArgMode, ColumnDef, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionBehavior, FunctionCalledOnNull, FunctionDefinitionSetParam, FunctionParallel,
     FunctionReturnType, FunctionSecurity, FunctionSetValue, Ident, ObjectName, ObjectNamePart,
     OperateFunctionArg, ProcedureParam, Statement, Value,
@@ -181,6 +181,23 @@ fn arg_type(b: &mut Binder<'_>, dt: &DataType) -> Result<Oid> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// `RETURNS TABLE (name type, ...)` (PG `table_func_column_list`): each column is a TABLE parameter that
+/// follows the declared parameters. The grammar takes no column options, so any option is a syntax error.
+fn table_return_specs<'a>(b: &mut Binder<'_>, cols: &[ColumnDef]) -> Result<Vec<ParamSpec<'a>>> {
+    let mut specs = Vec::with_capacity(cols.len());
+    for c in cols {
+        if let Some(opt) = c.options.first() {
+            let word = opt.option.to_string();
+            let first = word.split_whitespace().next().unwrap_or_default().to_string();
+            return Err(syntax_error_near(&first, None));
+        }
+        let name = b.ident(&c.name);
+        let type_oid = arg_type(b, &c.data_type)?;
+        specs.push(ParamSpec { name, mode: ArgMode::Table, type_oid, pos: None, default: None });
+    }
+    Ok(specs)
 }
 
 /// One declared parameter, normalized from `OperateFunctionArg` or `ProcedureParam`.
@@ -1659,6 +1676,21 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     for a in cf.args.as_deref().unwrap_or(&[]) {
         specs.push(operate_arg_spec(b, a)?);
     }
+    // RETURNS TABLE: the columns are TABLE parameters and the function returns a set.
+    let table_cols = match &cf.return_type {
+        Some(FunctionReturnType::DataType(DataType::Table(Some(cols)))) => Some(cols.as_slice()),
+        _ => None,
+    };
+    let returns_table = table_cols.is_some();
+    if let Some(cols) = table_cols {
+        specs.extend(table_return_specs(b, cols)?);
+        if let Some(p) = specs.iter().find(|p| matches!(p.mode, ArgMode::Out | ArgMode::InOut)) {
+            return Err(at(
+                invalid_fn_def("OUT and INOUT arguments aren't allowed in TABLE functions"),
+                p.pos,
+            ));
+        }
+    }
     let required = check_param_list(&specs, is_procedure, &|oid: Oid| is_array_type(env, oid))?;
 
     // LANGUAGE (RETURN bodies default to SQL).
@@ -1678,7 +1710,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
 
     // Result type: RETURNS, else the OUT parameters' type.
     let declared_ret: Option<(Oid, bool)> = match &cf.return_type {
-        None => None,
+        None | Some(FunctionReturnType::DataType(DataType::Table(Some(_)))) => None,
         Some(FunctionReturnType::DataType(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, false)),
         Some(FunctionReturnType::SetOf(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, true)),
     };
@@ -1692,7 +1724,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
             }
             (r, set)
         }
-        (Some(req), None) => (req, false),
+        (Some(req), None) => (req, returns_table),
         (None, Some((r, set))) => (r, set),
         (None, None) if is_procedure => (oids::VOID, false),
         (None, None) => return Err(invalid_fn_def("function result type must be specified")),
