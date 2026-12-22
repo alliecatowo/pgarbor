@@ -267,6 +267,16 @@ impl Session {
         };
         let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
         notices.extend(bind_notices);
+        if let BoundStatement::Explain(explain) = &statement {
+            if let Some((n, position)) = explain.options.unbound_param {
+                if n as usize > params.values.len() {
+                    let mut error =
+                        PgError::new(SqlState::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"));
+                    error.position = position;
+                    return Err(error);
+                }
+            }
+        }
         self.lock_views(&views)?;
 
         if let BoundStatement::Drop(drop) = &statement {
@@ -304,6 +314,10 @@ impl Session {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
+                self.prevent_in_transaction_block(command)?
+            }
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }, .. } => {
+                let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
                 self.prevent_in_transaction_block(command)?
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets, .. } => {
@@ -576,7 +590,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }

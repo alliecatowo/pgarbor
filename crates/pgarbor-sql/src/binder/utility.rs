@@ -512,6 +512,8 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     if memory {
         return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
     }
+    // Marker read (and cleared) by `bind_explain`.
+    o.unbound_param = generic_plan.then_some((0, None));
     Ok(o)
 }
 
@@ -593,7 +595,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         let pos = b.pos(inner).or(body_pos);
         return Err(syntax_error_at(b, pos));
     }
-    let explain_options = match options {
+    let mut explain_options = match options {
         Some(list) => parse_explain_options(b, list)?,
         None => {
             // Legacy `EXPLAIN [ANALYZE] [VERBOSE] stmt`: the same defaults as the option list.
@@ -608,6 +610,12 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
     };
     let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
     let bound = super::rule_rewrite::rewrite(b, levels)?;
+    if explain_options.unbound_param.is_some() {
+        // GENERIC_PLAN: unbound parameters are what it is for.
+        explain_options.unbound_param = None;
+    } else {
+        explain_options.unbound_param = b.first_param_ref;
+    }
     Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
 }
 
@@ -1033,7 +1041,9 @@ fn bind_reindex(
                 .collect();
             tables.sort_unstable();
             if tables.is_empty() {
-                return Ok(BoundStatement::Noop { tag: "REINDEX".to_string(), notices: Vec::new() });
+                // Still a REINDEX SCHEMA: the transaction-block check precedes the schema scan.
+                let kind = MaintenanceKind::ReindexEmptySchema { concurrently };
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new() });
             }
             tables
         }

@@ -242,6 +242,7 @@ pub fn exec_maintenance(
         }
         MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false),
         MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
+        MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
     }
 }
 
