@@ -349,3 +349,17 @@ fn a_write_fails_when_the_comparison_function_rejects_the_key() {
     }
     assert_eq!(column(&mut s, "SELECT v FROM n"), "NULL 1");
 }
+
+/// A column that is a key twice is compared by the class of each key. Results from PostgreSQL 18.6.
+#[test]
+fn a_repeated_column_is_matched_by_the_class_of_each_key() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION rev_cmp(int4, int4) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp($2, $1)';
+        CREATE OPERATOR CLASS rev_ops FOR TYPE int4 USING btree AS
+            OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 rev_cmp(int4, int4);
+        CREATE TABLE r (a int4); INSERT INTO r VALUES (5), (10); CREATE INDEX ON r (a, a rev_ops);
+        SET enable_seqscan = off; SET enable_bitmapscan = off");
+    assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 5 AND a < 10"), "5");
+    assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 10 AND a > 5"), "10");
+}

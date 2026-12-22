@@ -600,13 +600,13 @@ fn build_match(
         let rel = env.snapshot().relation(idx.table)?;
         rel.columns.get(usize::try_from(attnum - 1).ok()?).map(|c| c.collation)
     };
-    let infos: Vec<(Cmp, QualInfo)> = infos
-        .into_iter()
-        .filter_map(|q| {
-            let k = ids.iter().position(|id| *id == q.key)?;
-            key_cmp(env, &q, &keys[k], column_collation(q.key)).map(|cmp| (cmp, q))
-        })
-        .collect();
+    // What each qual on the column of key `k` means to that key's operator class: a column that is a key
+    // twice can have two classes.
+    let infos_of = |k: usize| {
+        let identity = ids[k];
+        let of_key = infos.iter().filter(move |q| q.key == identity);
+        of_key.filter_map(move |q| key_cmp(env, q, &keys[k], column_collation(q.key)).map(|cmp| (cmp, q)))
+    };
     let prefix_of = |k: usize| {
         let identity = ids[k];
         match &usable.exprs[k] {
@@ -624,10 +624,10 @@ fn build_match(
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for (k, (&identity, key)) in ids.iter().zip(keys).enumerate() {
+    for (k, key) in keys.iter().enumerate() {
         let mut hit: Option<(usize, KeyEq)> = None;
-        for (cmp, q) in &infos {
-            if q.key != identity || used.contains(&q.pos) {
+        for (cmp, q) in infos_of(k) {
+            if used.contains(&q.pos) {
                 continue;
             }
             match cmp {
@@ -669,22 +669,22 @@ fn build_match(
 
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
-    if let Some(&identity) = ids.get(eq.len()) {
-        for (cmp, q) in &infos {
-            if q.key != identity || used.contains(&q.pos) {
+    if eq.len() < ids.len() {
+        for (cmp, q) in infos_of(eq.len()) {
+            if used.contains(&q.pos) {
                 continue;
             }
             match cmp {
                 Cmp::Gt | Cmp::Ge if lower.is_none() => {
                     if let Some(v) = range_value(env, q) {
                         used.push(q.pos);
-                        lower = Some(RangeEnd { value: v, inclusive: *cmp == Cmp::Ge });
+                        lower = Some(RangeEnd { value: v, inclusive: cmp == Cmp::Ge });
                     }
                 }
                 Cmp::Lt | Cmp::Le if upper.is_none() => {
                     if let Some(v) = range_value(env, q) {
                         used.push(q.pos);
-                        upper = Some(RangeEnd { value: v, inclusive: *cmp == Cmp::Le });
+                        upper = Some(RangeEnd { value: v, inclusive: cmp == Cmp::Le });
                     }
                 }
                 _ => {}
