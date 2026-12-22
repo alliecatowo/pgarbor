@@ -979,21 +979,24 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let (compare_op, right, op_pos) = match (compare_op, right) {
-        (BinaryOperator::PGRegexMatch, Expr::Tuple(items))
-            if matches!(items.first(), Some(Expr::Identifier(id))
-                if id.value == crate::parser::QUANTIFIED_MULTIPLY_MARKER) =>
-        {
-            match items.as_slice() {
-                [marker, operand] => (&BinaryOperator::Multiply, operand, b.pos(marker).or(op_pos)),
-                _ => return Err(diag::syntax_error_near(",", op_pos)),
-            }
-        }
-        _ => (compare_op, right, op_pos),
+    // The parser carries an operator sqlparser cannot quantify in a marked tuple.
+    let marked = match (compare_op, right) {
+        (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) => match items.first() {
+            Some(marker @ Expr::Identifier(id)) => id
+                .value
+                .strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)
+                .map(|name| (name, marker, items.as_slice())),
+            _ => None,
+        },
+        _ => None,
     };
-    let name = match binary_op_name(compare_op) {
-        Some(n) => n,
-        None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
+    let (name, right, op_pos) = match marked {
+        Some((name, marker, [_, operand])) => (name, operand, b.pos(marker).or(op_pos)),
+        Some(_) => return Err(diag::syntax_error_near(",", op_pos)),
+        None => match binary_op_name(compare_op) {
+            Some(name) => (name, right, op_pos),
+            None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
+        },
     };
     let l = bind_operand(b, left, ec)?;
     let r = bind_operand(b, right, ec)?;

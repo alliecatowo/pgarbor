@@ -83,9 +83,9 @@ impl KeyRule {
             // The recheck evaluates the operator itself, so every search operator of the family works.
             KeyRule::Scan => true,
             KeyRule::GinArray => (1..=4).contains(&strategy),
-            // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
-            KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
-            KeyRule::GinJsonbPath => strategy == 7,
+            // `@>`, `?`, `?|`, `?&`, `@?`, `@@`.
+            KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11 | 15 | 16),
+            KeyRule::GinJsonbPath => matches!(strategy, 7 | 15 | 16),
             KeyRule::TsVector => matches!(strategy, 1 | 2),
         }
     }

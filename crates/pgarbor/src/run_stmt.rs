@@ -139,28 +139,8 @@ impl Session {
 
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
-        let rank = |name: &str| match name {
-            "debug5" => 1,
-            "debug4" => 2,
-            "debug3" => 3,
-            "debug2" => 4,
-            "debug1" => 5,
-            "log" => 6,
-            "notice" => 7,
-            "warning" => 8,
-            _ => 9,
-        };
-        let min = rank(self.guc.show("client_min_messages").unwrap_or_default().as_str());
-        notices.retain(|n| {
-            let r = match n.severity {
-                pgarbor_common::Severity::Info => return true,
-                pgarbor_common::Severity::Debug => 5,
-                pgarbor_common::Severity::Log => 6,
-                pgarbor_common::Severity::Notice => 7,
-                _ => 8,
-            };
-            r >= min
-        });
+        let min = self.guc.show("client_min_messages").unwrap_or_default();
+        notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &min));
     }
 
     /// Bind `raw` against the current env with `declared` parameter types (module docs step 4).
@@ -203,9 +183,12 @@ impl Session {
 
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
+        let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
             notices.clear();
+            self.pending_notices.truncate(queued);
             match self.run_attempt(raw, params, &mut notices) {
                 Ok(result) => break result,
                 Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
@@ -344,13 +327,23 @@ impl Session {
             .clone()
             .ok_or_else(|| PgError::internal("statement executed without a catalog environment"))?;
         let command = command_name(&statement);
+        // COPY sends data while it runs, so it also gets the notices that come before that data.
+        let mut earlier: Vec<PgError> = Vec::new();
+        if matches!(statement, BoundStatement::Copy(_)) {
+            earlier.append(notices);
+            earlier.append(&mut self.pending_notices);
+        }
         let mut channel = self.copy_channel.take();
-        let executed = self.with_exec(command, &env, values, types.clone(), |cx| match channel.as_deref_mut() {
-            Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
-            None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+        let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
+            cx.se.notices.borrow_mut().append(&mut earlier);
+            match channel.as_deref_mut() {
+                Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
+                None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+            }
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
+        notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
 

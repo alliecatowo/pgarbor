@@ -4346,18 +4346,34 @@ fn opens_expression(tok: &Token) -> bool {
     }
 }
 
-pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
+/// Prefix of the marker identifier; the rest of it is the operator's name.
+pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator ";
 
-/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects multiplication.
+/// Whether `tok` is an operator that sqlparser's `op ANY (array)` parser rejects (`?`, `@>`, `&&`, `*`, ...).
+/// It takes only the comparison, regular-expression and LIKE operators.
+fn needs_quantified_marker(tok: &Token) -> bool {
+    if matches!(tok, Token::Word(_) | Token::Whitespace(_)) {
+        return false;
+    }
+    let op = tok.to_string();
+    !op.is_empty()
+        && op.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c))
+        && !matches!(
+            op.as_str(),
+            "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*"
+        )
+}
+
+/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects all other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
 /// the scalar-array binder in a marked tuple.
-fn mark_quantified_multiply(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_quantified_operator(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
     let mut marked_paren = None;
     for (i, t) in toks.iter().enumerate() {
         match t.token {
-            Token::Mul => {
+            ref op if needs_quantified_marker(op) => {
                 if let Some(paren) = next_significant(toks, i + 1)
                     .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
                     .and_then(|j| next_significant(toks, j + 1))
@@ -4372,20 +4388,19 @@ fn mark_quantified_multiply(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                         !matches!(toks[j].token, Token::RParen | Token::EOF)
                             && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
                     }) {
-                        marked_paren = Some((paren, t.span));
+                        marked_paren = Some((paren, t.span, op.to_string()));
                         out.push(TokenWithSpan::new(Token::Tilde, t.span));
                         continue;
                     }
                 }
             }
             Token::LParen => {
-                let marker_span = marked_paren.filter(|&(paren, _)| paren == i).map(|(_, span)| span);
-                open.push(marker_span.is_some());
-                if let Some(span) = marker_span {
-                    marked_paren = None;
+                let marker = marked_paren.take_if(|(paren, _, _)| *paren == i);
+                open.push(marker.is_some());
+                if let Some((_, span, op)) = marker {
                     out.push(t.clone());
                     out.push(TokenWithSpan::new(Token::LParen, t.span));
-                    out.push(marker_word(QUANTIFIED_MULTIPLY_MARKER, span));
+                    out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{op}"), span));
                     out.push(TokenWithSpan::new(Token::Comma, t.span));
                     continue;
                 }
@@ -5767,7 +5782,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
-    let toks = mark_quantified_multiply(&toks);
+    let toks = mark_quantified_operator(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
     reject_table_command_clauses(&toks, src)?;
@@ -5881,7 +5896,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_multiply(&tokens);
+    let tokens = mark_quantified_operator(&tokens);
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);

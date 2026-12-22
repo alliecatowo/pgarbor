@@ -149,6 +149,10 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// Take the write lock of the shared catalogs (`pgarbor_catalog::shared_ddl_lock_key()`), which
+    /// every database of the branch contends for. Same outcome as [`ExecTxn::lock_ddl`]. Taken after
+    /// it, so the two locks are always acquired in one order.
+    fn lock_shared_ddl(&mut self) -> Result<()>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
     /// `pg_advisory_*` family (core `locks::advisory`). `wait = false` = the `pg_try_*` forms.
@@ -226,6 +230,16 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
+}
+
+/// Lock a catalog version key for the rest of the transaction; a version committed after this
+/// statement's snapshot makes the statement start again.
+fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8]) -> Result<()> {
+    match kv.txn_mut().lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)? {
+        LockOutcome::Unchanged => Ok(()),
+        LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
+        LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
+    }
 }
 
 impl ExecTxn for TxnKv<'_> {
@@ -351,7 +365,10 @@ impl ExecTxn for TxnKv<'_> {
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let stale_writer = mode == LockMode::RowExclusive
-            && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?;
+            && !self.txn().snapshot_matches_head(Some(&[
+                &pgarbor_catalog::ddl_lock_key(),
+                &pgarbor_catalog::shared_ddl_lock_key(),
+            ]))?;
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
@@ -364,12 +381,12 @@ impl ExecTxn for TxnKv<'_> {
 
     fn lock_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
-        let key = pgarbor_catalog::ddl_lock_key();
-        match self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::Block)? {
-            LockOutcome::Unchanged => Ok(()),
-            LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
-            LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
-        }
+        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key())
+    }
+
+    fn lock_shared_ddl(&mut self) -> Result<()> {
+        self.txn().check_not_failed()?;
+        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key())
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
@@ -428,11 +445,33 @@ impl ExecTxn for TxnKv<'_> {
 // CONTRACT
 pub struct ExecCatalogStore<'a> {
     pub txn: &'a mut dyn ExecTxn,
+    /// This store holds the lock of the shared catalogs.
+    shared_locked: bool,
+    /// This store has written a row.
+    wrote: bool,
 }
 
 impl<'a> ExecCatalogStore<'a> {
     pub fn new(txn: &'a mut dyn ExecTxn) -> ExecCatalogStore<'a> {
-        ExecCatalogStore { txn }
+        ExecCatalogStore { txn, shared_locked: false, wrote: false }
+    }
+
+    /// Take the shared-catalog lock before the first shared row is written. A statement that must
+    /// start again does so only while it has written nothing: the retry does not undo rows. One that
+    /// writes local rows first locks up front (`ddl_driver::run_shared_ddl`).
+    fn before_write(&mut self, key: &[u8]) -> Result<()> {
+        if !self.shared_locked && pgarbor_common::shared_keys::is_shared_key(key) {
+            self.txn.lock_shared_ddl().map_err(|e| {
+                if self.wrote && crate::error::is_catalog_retry(&e) {
+                    PgError::internal("tuple concurrently updated")
+                } else {
+                    e
+                }
+            })?;
+            self.shared_locked = true;
+        }
+        self.wrote = true;
+        Ok(())
     }
 }
 
@@ -447,9 +486,11 @@ impl KvRead for ExecCatalogStore<'_> {
 
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.before_write(key)?;
         self.txn.put(key, value)
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
+        self.before_write(key)?;
         self.txn.delete(key)
     }
 }

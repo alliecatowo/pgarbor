@@ -112,6 +112,7 @@ const HELP: &[&str] = &[
     "\\conninfo            display connection information",
     "\\d [NAME]            describe relations or one relation",
     "\\dn                  list schemas",
+    "\\dt [PATTERN]        list tables",
     "\\di [PATTERN]        list indexes",
     "\\ds [PATTERN]        list sequences",
     "\\dv [PATTERN]        list views",
@@ -189,7 +190,18 @@ fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, settings:
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_command, pattern_to_regex, unknown_command_message};
+    use super::{parse_command, pattern_to_regex, unknown_command_message, HELP};
+
+    #[test]
+    fn help_lists_every_supported_command_once() {
+        let mut listed: Vec<&str> = HELP.iter().filter_map(|row| row.split_whitespace().next()).collect();
+        listed.sort_unstable();
+        let mut expected = vec![
+            "\\?", "\\branch", "\\conninfo", "\\d", "\\di", "\\dn", "\\ds", "\\dt", "\\dv", "\\echo", "\\l", "\\q", "\\timing", "\\x",
+        ];
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+    }
 
     #[test]
     fn pattern_conversion_escapes_regex_syntax() {
