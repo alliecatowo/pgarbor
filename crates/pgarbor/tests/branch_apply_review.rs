@@ -1,6 +1,6 @@
 mod support;
 
-use pgarbor::{Database, OpenOptions};
+use pgarbor::{Database, OpenOptions, SessionOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -334,4 +334,23 @@ fn deletes_run_before_the_set_default_of_each_other_rewrites_their_keys() {
         assert_eq!(parents[0], vec![Datum::Int4(2)], "{on_branch}");
         assert_eq!(parents.len(), if on_branch.is_empty() { 1 } else { 2 }, "{on_branch}");
     }
+}
+
+#[test]
+fn apply_runs_as_the_bootstrap_superuser_under_any_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE ROLE admin SUPERUSER LOGIN; CREATE TABLE t(id int PRIMARY KEY); ALTER TABLE t OWNER TO admin");
+    let options = SessionOptions { user: "admin".into(), ..SessionOptions::default() };
+    let mut admin = db.session("main", options.clone()).unwrap();
+    drop(main);
+    execute(&mut admin, "ALTER ROLE postgres RENAME TO boss");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut db.session("feat", options.clone()).unwrap(), "INSERT INTO t VALUES(1)");
+    // The parent renames it again, so the two branches know it under different names.
+    execute(&mut admin, "ALTER ROLE boss RENAME TO chief");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!(rows(&mut admin, "SELECT id FROM t"), vec![vec![Datum::Int4(1)]]);
 }

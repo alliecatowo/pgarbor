@@ -364,7 +364,7 @@ fn open(db: &Database, branch: &BranchRef) -> Result<Session> {
         guc("extra_float_digits", "1"),
         guc("bytea_output", "hex"),
     ];
-    crate::bootstrap::connect_internal(
+    crate::bootstrap::connect_internal_as(
         db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() },
         pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER,
     )

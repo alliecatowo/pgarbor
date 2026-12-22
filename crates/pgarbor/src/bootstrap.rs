@@ -68,24 +68,44 @@ fn bootstrap_branch_of(db: &Database, branch: &BranchRef) -> Result<bool> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
-    attach(db, &BranchRef::name(branch), opts, None)
+    attach(db, &BranchRef::name(branch), opts, Login::Client)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
 pub(crate) fn connect_internal(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
-    attach(db, branch, opts, Some(expected_role))
+    attach(db, branch, opts, Login::Named(expected_role))
 }
 
-fn attach(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Option<Oid>) -> Result<Session> {
-    let internal = expected_role.is_some();
+/// A session for the engine's own work (`apply_branch`) as the role with this OID, whatever the
+/// branch has renamed it to; `opts.user` is ignored. Like [`connect_internal`] otherwise.
+pub(crate) fn connect_internal_as(db: &Database, branch: &BranchRef, opts: SessionOptions, role: Oid) -> Result<Session> {
+    attach(db, branch, opts, Login::Oid(role))
+}
+
+/// Who [`attach`] connects as.
+enum Login {
+    /// A client logging in as `opts.user`.
+    Client,
+    /// An internal session as `opts.user`, which must still be the role with this OID.
+    Named(Oid),
+    /// An internal session as the role with this OID.
+    Oid(Oid),
+}
+
+fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<Session> {
+    let internal = !matches!(login, Login::Client);
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
     let (branch_id, snapshot) = read_catalog_of(db, branch, POSTGRES_DATABASE_OID)?;
 
     // 3: role.
+    if let Login::Oid(oid) = login {
+        let role = snapshot.role(oid);
+        opts.user = role.ok_or_else(|| PgError::internal(format!("role {oid} is missing on branch \"{branch}\"")))?.name.clone();
+    }
     let resolved = snapshot.role_by_name(&opts.user);
-    if expected_role.is_some_and(|expected| resolved.is_none_or(|r| r.oid != expected)) {
+    if matches!(login, Login::Named(expected) if resolved.is_none_or(|r| r.oid != expected)) {
         return Err(PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("role \"{}\" does not exist on branch \"{branch}\"", opts.user),
