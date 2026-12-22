@@ -96,6 +96,8 @@ pub struct SnapshotIndexes {
     /// Builtin + persisted databases.
     pub databases: HashMap<Oid, Database>,
     pub database_by_name: HashMap<String, Oid>,
+    /// Builtin + persisted tablespaces.
+    pub tablespaces: std::collections::BTreeMap<Oid, Tablespace>,
     /// pg_enum label OID → enum type OID.
     pub enum_label_owner: HashMap<Oid, Oid>,
     /// pg_attrdef OID → (relation, attnum).
@@ -418,6 +420,23 @@ impl CatalogSnapshot {
     }
     pub fn database_by_name(&self, name: &str) -> Option<&Database> {
         self.inner.idx.database_by_name.get(name).and_then(|o| self.database(*o))
+    }
+
+    // ----------------------------------------------------------- tablespaces
+
+    pub fn tablespace(&self, oid: Oid) -> Option<&Tablespace> {
+        self.inner.idx.tablespaces.get(&oid)
+    }
+    pub fn tablespace_by_name(&self, name: &str) -> Option<&Tablespace> {
+        self.tablespaces().find(|t| t.name == name)
+    }
+    /// All tablespaces, by OID.
+    pub fn tablespaces(&self) -> impl Iterator<Item = &Tablespace> + '_ {
+        self.inner.idx.tablespaces.values()
+    }
+    /// PG `MyDatabaseTableSpace` of database `database`.
+    pub fn default_tablespace_of(&self, database: Oid) -> Oid {
+        self.database(database).map_or(crate::builtin::DEFAULT_TABLESPACE, |d| d.tablespace)
     }
 
     // ----------------------------------------------------------- descriptions

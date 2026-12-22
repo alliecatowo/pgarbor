@@ -229,6 +229,9 @@ impl<'a> CatalogTxn<'a> {
         wanted.owner = crel.owner;
         wanted.persistence = crel.persistence;
         wanted.parent = parent_index;
+        // PG `generateClonedIndexStmt` names the parent's tablespace, unless it is the default one.
+        let partitioned = crel.kind == RelKind::PartitionedTable;
+        wanted.tablespace = self.place_relation(None, pidx.tablespace, crel.persistence, partitioned)?;
         wanted.valid = true;
         wanted.clustered = false;
         wanted.replident = false;

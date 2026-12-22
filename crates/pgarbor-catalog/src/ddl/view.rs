@@ -339,6 +339,12 @@ impl<'a> CatalogTxn<'a> {
         if spec.materialized {
             self.require_view_column_types(spec)?;
         }
+        // PG `DefineRelation` looks at the settings for a view too, though it keeps no tablespace.
+        let persistence = match env.path().temp_namespace {
+            Some(temp) if temp == spec.namespace => Persistence::Temp,
+            _ => Persistence::Permanent,
+        };
+        let tablespace = self.place_relation(spec.tablespace.as_deref(), 0, persistence, false)?;
         let columns = view_columns(&env, &spec.columns)?;
         let (options, check_option) = view_options(spec)?;
         if !spec.materialized && !self.check_new_relation_name(spec.namespace, &spec.name, spec.if_not_exists)? {
@@ -363,11 +369,7 @@ impl<'a> CatalogTxn<'a> {
             namespace: spec.namespace,
             kind,
             owner: spec.owner,
-            persistence: if self.env()?.path().temp_namespace == Some(spec.namespace) {
-                Persistence::Temp
-            } else {
-                Persistence::Permanent
-            },
+            persistence,
             on_commit: Default::default(),
             columns,
             rowtype,
@@ -395,6 +397,7 @@ impl<'a> CatalogTxn<'a> {
                 None => 0,
             },
             inherits: Vec::new(),
+            tablespace: if spec.materialized { tablespace } else { 0 },
         };
         self.put(CatalogObject::Relation(relation))?;
         self.ensure_toast(oid)?;
@@ -551,6 +554,7 @@ mod tests {
 
     fn view_spec(name: &str, columns: Vec<ColumnSpec>, or_replace: bool) -> ViewSpec {
         ViewSpec {
+            tablespace: None,
             namespace: PUBLIC_NAMESPACE,
             name: name.to_string(),
             owner: BOOTSTRAP_SUPERUSER,

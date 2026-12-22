@@ -204,6 +204,21 @@ impl<'a> CatalogTxn<'a> {
         if !self.check_new_relation_name(spec.namespace, &spec.name, spec.if_not_exists)? {
             return Ok(None);
         }
+        // A statement that starts again because of a concurrent change must not have written anything.
+        let settings = &self.tablespaces;
+        if !settings.default.is_empty()
+            || !settings.temporary.is_empty()
+            || spec.constraints.iter().any(|c| c.index_tablespace.is_some())
+        {
+            self.store.lock_shared()?;
+        }
+        let parent = spec.extra.partition_of.as_ref().and_then(|p| self.data.relations.get(&p.parent));
+        let inherited = parent.map_or(0, |p| p.tablespace);
+        let partitioned = spec.kind == RelKind::PartitionedTable;
+        let tablespace =
+            self.place_relation(spec.extra.tablespace.as_deref(), inherited, spec.persistence, partitioned)?;
+        // Foreign tables have no storage here.
+        let tablespace = if spec.kind == RelKind::ForeignTable { 0 } else { tablespace };
         // Inheritance / PARTITION OF: merge the parents' columns (inherit.rs).
         let merged = if Self::create_parents(spec).is_empty() { None } else { Some(self.merge_attributes(spec)?) };
         let merged_spec;
@@ -366,6 +381,7 @@ impl<'a> CatalogTxn<'a> {
             of_type: spec.extra.of_type,
             access_method: access_method,
             inherits: Vec::new(),
+            tablespace,
         }))?;
         self.record_created(ObjectAddress::relation(table_oid));
         if let Some(foreign) = &spec.extra.foreign {

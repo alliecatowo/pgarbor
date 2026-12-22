@@ -119,6 +119,7 @@ mod store_space;
 pub mod spi;
 pub mod temp;
 pub mod subplan;
+pub mod tablespace;
 pub mod tabledesc;
 pub mod txn;
 pub mod utility;

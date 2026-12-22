@@ -144,6 +144,7 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
         AlterTableCmd::SetOptions { .. }
         | AlterTableCmd::SetLogged(_)
         | AlterTableCmd::SetAccessMethod(_)
+        | AlterTableCmd::SetTablespace(_)
         | AlterTableCmd::ReplicaIdentity(_)
         | AlterTableCmd::Inherit { .. }
         | AlterTableCmd::AttachPartition { .. }

@@ -132,6 +132,11 @@ pub fn is_bootstrapped(kv: &dyn KvRead) -> Result<bool> {
 /// same branch and must return OIDs >= `FIRST_NORMAL_OID`.
 // CONTRACT
 pub trait OidSource {
+    /// Keep the shared objects (tablespaces) as they are until the statement's transaction ends, before a local
+    /// object refers to one. A store that only one writer uses has nothing to do.
+    fn lock_shared(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn next_oid(&mut self) -> Result<Oid>;
 }
 
@@ -178,6 +183,9 @@ impl KvWrite for WithOids<'_> {
 }
 
 impl OidSource for WithOids<'_> {
+    fn lock_shared(&mut self) -> Result<()> {
+        self.oids.lock_shared()
+    }
     fn next_oid(&mut self) -> Result<Oid> {
         self.oids.next_oid()
     }
@@ -342,6 +350,7 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             superuser_config: Vec::new(),
             icu_rules: db.icu_rules.map(str::to_string),
             coll_version: db.coll_version.map(str::to_string),
+            tablespace: db.tablespace,
         }),
     )?;
 

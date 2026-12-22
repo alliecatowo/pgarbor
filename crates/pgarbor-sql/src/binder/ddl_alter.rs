@@ -52,8 +52,8 @@
 //! ## ALTER VIEW / ALTER INDEX
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
-//! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
-use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER};
+//! `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
@@ -89,6 +89,7 @@ use crate::ir::{
     CoercionForm, ExprKind,
 };
 use crate::names::QualName;
+use crate::table_layout::TableElement;
 
 use super::inline_volatility::inlined_volatility;
 use super::coerce::try_coerce;
@@ -96,7 +97,7 @@ use super::target_table::type_default;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
-use super::ddl_table::identity_option_list;
+use super::ddl_table::{identity_option_list, place_constraint_index};
 use super::expr::bind_expr;
 use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_row_scope};
 use super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
@@ -152,6 +153,8 @@ struct Evolving {
     oid: Oid,
     rel_name: String,
     cols: Vec<EvCol>,
+    /// What the AST lacks of the ADD subcommand being bound.
+    added: Option<TableElement>,
 }
 
 impl Evolving {
@@ -188,6 +191,7 @@ impl Evolving {
             oid,
             rel_name: rel_name.to_string(),
             cols,
+            added: None,
         }
     }
 
@@ -420,6 +424,7 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
             "SET ACCESS METHOD"
         }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER) => "SET TABLESPACE",
         AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
         AlterTableOperation::AlterColumn { op, .. } => match op {
             AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN TYPE",
@@ -452,7 +457,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
 /// `ATSimplePermissions`: the action word when `kind` does not support `op`, `None` when it does.
 /// Renames and owner changes are allowed on every non-composite relation.
 fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
+    let moves = matches!(op, AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER));
     match kind {
+        RelKind::MatView | RelKind::Index | RelKind::PartitionedIndex if moves => None,
         RelKind::Table | RelKind::PartitionedTable | RelKind::Toast => None,
         // The catalog decides which forms of ALTER COLUMN a foreign table takes.
         RelKind::ForeignTable if matches!(
@@ -795,7 +802,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
     let mut is_identity = false;
     let mut is_generated = false;
 
-    for od in &cd.options {
+    for (at, od) in cd.options.iter().enumerate() {
         let option = &od.option;
         match option {
             ColumnOption::NotNull => {
@@ -934,9 +941,11 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     columns: with_new_column(&base_cols, name.as_str(), type_id),
                     schema: None,
                 };
-                if let Some(c) =
+                if let Some(mut c) =
                     bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx)?
                 {
+                    let clauses = ev.added.as_ref().map(|e| e.clauses.as_slice()).unwrap_or_default();
+                    place_constraint_index(&mut c, clauses.get(at).filter(|_| clauses.len() == cd.options.len()));
                     constraints.push(c);
                 }
             }
@@ -1611,6 +1620,7 @@ fn bind_op(
         } => {
             let tctx = ev.constraint_ctx(None);
             let mut spec = bind_table_constraint(b, constraint, &tctx)?;
+            place_constraint_index(&mut spec, ev.added.as_ref().and_then(|e| e.clauses.first()));
             if *not_valid {
                 spec.not_valid = true;
             }
@@ -1647,6 +1657,13 @@ fn bind_op(
             }
             let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
             out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER) => {
+            if out.iter().any(|c| matches!(c, AlterTableCmd::SetTablespace(_))) {
+                return Err(multiple_set_tablespace());
+            }
+            out.push(AlterTableCmd::SetTablespace(name.value[SET_TABLESPACE_MARKER.len()..].to_string()));
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(crate::parser::CLUSTER_MARKER) => {
@@ -2052,7 +2069,19 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
     }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
     let mut cmds: Vec<AlterTableCmd> = Vec::new();
+    let is_add = |op: &AlterTableOperation| {
+        matches!(op, AlterTableOperation::AddColumn { .. } | AlterTableOperation::AddConstraint { .. })
+    };
+    let added = b.table_layout.take().unwrap_or_default().elements;
+    let index_clauses = added.iter().flat_map(|e| &e.clauses).any(|c| !c.index_options.is_empty() || c.index_tablespace.is_some());
+    if index_clauses && added.len() != at.operations.iter().filter(|op| is_add(op)).count() {
+        return Err(not_implemented("ALTER TABLE ADD of an index constraint with options next to this other ADD"));
+    }
+    let mut added = added.into_iter();
     for op in &at.operations {
+        if is_add(op) {
+            ev.added = added.next();
+        }
         match op {
             AlterTableOperation::RenameTable { table_name } => {
                 let new_name = match table_name {
@@ -2199,24 +2228,13 @@ pub fn bind_alter_index_rename(
     })))
 }
 
-/// Tablespace named by `SET TABLESPACE` on an index. The engine has only `pg_default` (the database
-/// default, where every user index lives) and `pg_global` (shared relations only: 22023 for a user
-/// index). Any other name does not exist (42704).
-fn check_index_tablespace(b: &mut Binder, id: &Ident) -> Result<()> {
-    let name = b.ident(id);
-    check_tablespace_name(&name)
+pub(super) fn system_relations_stay() -> PgError {
+    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "cannot move system relations, skipping all")
+        .with_severity(pgarbor_common::Severity::Warning)
 }
 
-/// The tablespace check of `check_index_tablespace`, for a name already read (also used by REINDEX TABLESPACE).
-pub(super) fn check_tablespace_name(name: &str) -> Result<()> {
-    match name {
-        "pg_default" => Ok(()),
-        "pg_global" => Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "only shared relations can be placed in pg_global tablespace",
-        )),
-        _ => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))),
-    }
+pub(super) fn multiple_set_tablespace() -> PgError {
+    PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET TABLESPACE subcommands")
 }
 
 /// `ExtraStatement::AlterIndexColumnOptions`: `ALTER INDEX [IF EXISTS] i ALTER COLUMN c SET (..)` /
@@ -2292,6 +2310,7 @@ pub fn bind_alter_index_options(
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
+    let mut tablespace: Option<String> = None;
     let mut reset: Vec<String> = Vec::new();
     for action in actions {
         match action {
@@ -2305,10 +2324,23 @@ pub fn bind_alter_index_options(
                 }
                 reset.extend(names.iter().cloned());
             }
-            RelOptionAction::SetTablespace(id) => check_index_tablespace(b, id)?,
+            RelOptionAction::SetTablespace(id) => {
+                if tablespace.is_some() {
+                    return Err(multiple_set_tablespace());
+                }
+                tablespace = Some(b.ident(id));
+            }
         }
     }
-    Ok(BoundStatement::Alter(Box::new(AlterAction::IndexOptions { index: oid, set, reset })))
+    let Some(tablespace) = tablespace else {
+        return Ok(BoundStatement::Alter(Box::new(AlterAction::IndexOptions { index: oid, set, reset })));
+    };
+    let mut commands = vec![AlterTableCmd::SetTablespace(tablespace)];
+    if !(set.is_empty() && reset.is_empty()) {
+        commands.push(AlterTableCmd::SetOptions { set, reset });
+    }
+    let keyword = AlterRelKeyword::Index;
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable { relation: oid, keyword, commands, only: false })))
 }
 
 /// `ExtraStatement::AlterTableOptions`: `ALTER TABLE [IF EXISTS] t RESET (..)` (optionally followed by more
@@ -2540,19 +2572,6 @@ pub fn bind_detach_partition(
     })))
 }
 
-/// `ExtraStatement::AlterIndexAllInTablespace`. An index can only live in `pg_default` here, so moving
-/// the indexes of `from` (either existing tablespace) to `to` moves nothing once both names are
-/// valid: the names are checked (42704 for an unknown source, then the target rules) and the
-/// statement is a no-op with tag `ALTER INDEX`.
-pub fn bind_alter_index_all_tablespace(b: &mut Binder, from: &Ident, to: &Ident) -> Result<BoundStatement> {
-    let source = b.ident(from);
-    if source != "pg_default" && source != "pg_global" {
-        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{source}\" does not exist")));
-    }
-    check_index_tablespace(b, to)?;
-    Ok(BoundStatement::Noop { tag: "ALTER INDEX".to_string(), notices: Vec::new() })
-}
-
 /// `ExtraStatement::AlterView`: `ALTER VIEW [IF EXISTS] v SET (..) | RESET (..)`, comma-separated.
 /// `SET (check_option = ..)` requires an automatically updatable view (checked by
 /// `ddl_view::check_alter_view_check_option`, before the catalog applies the change).
@@ -2588,7 +2607,9 @@ pub fn bind_alter_view_options(
                 }
                 reset.extend(names.iter().cloned());
             }
-            RelOptionAction::SetTablespace(_) => return Err(diag::syntax_error_near("TABLESPACE", None)),
+            RelOptionAction::SetTablespace(_) => {
+                return Err(errors::alter_action_not_supported("SET TABLESPACE", &qn.name, kind_plural(RelKind::View)));
+            }
         }
     }
     check_alter_view_check_option(b, oid, &set)?;

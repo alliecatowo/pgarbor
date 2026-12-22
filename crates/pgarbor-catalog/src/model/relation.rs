@@ -430,6 +430,7 @@ impl Relation {
             options: Vec::new(),
             persistence: self.persistence,
             parent: 0,
+            tablespace: self.tablespace,
         };
         let table = Relation {
             oid: toast.table,
@@ -460,6 +461,7 @@ impl Relation {
             rules: Vec::new(),
             foreign: None,
             toast: None,
+            tablespace: self.tablespace,
         };
         Some((table, index))
     }
@@ -542,6 +544,13 @@ pub struct Relation {
     pub had_subclass: bool,
     #[serde(default)]
     pub had_index: bool,
+    /// `reltablespace`, of its TOAST table too; 0 = the default tablespace of the database.
+    #[serde(default, skip_serializing_if = "no_tablespace")]
+    pub tablespace: Oid,
+}
+
+pub(crate) fn no_tablespace(oid: &Oid) -> bool {
+    *oid == 0
 }
 
 /// What a foreign table has beyond a table.

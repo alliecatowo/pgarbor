@@ -1684,6 +1684,7 @@ mod tests {
                 include: Vec::new(),
                 predicate: None,
                 options: Vec::new(),
+                tablespace: None,
                 if_not_exists: false,
                 concurrently: false,
                 only: false,

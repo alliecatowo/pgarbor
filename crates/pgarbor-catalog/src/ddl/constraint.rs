@@ -643,6 +643,7 @@ impl<'a> CatalogTxn<'a> {
             if_not_exists: false,
             concurrently: false,
             only: false,
+            tablespace: spec.index_tablespace.clone(),
         };
         // The trigger of a deferrable key follows its constraint, also in OID.
         let triggers = if spec.deferrable { vec![self.new_oid()?] } else { Vec::new() };
@@ -771,6 +772,7 @@ impl<'a> CatalogTxn<'a> {
             if_not_exists: false,
             concurrently: false,
             only: false,
+            tablespace: spec.index_tablespace.clone(),
         };
         let index = self.create_index_internal(&ispec, Some(coid), false, !spec.deferrable)?;
         let mut idx = self
@@ -1985,6 +1987,7 @@ mod tests {
             entry_collation: 0,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index {
+            tablespace: 0,
             oid,
             name: format!("i{oid}"),
             namespace: PUBLIC,

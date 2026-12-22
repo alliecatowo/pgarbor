@@ -81,6 +81,7 @@ enum ObjType {
     LargeObject,
     ForeignDataWrapper,
     ForeignServer,
+    Tablespace,
 }
 
 impl ObjType {
@@ -94,6 +95,7 @@ impl ObjType {
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
             ObjType::Language => acl_mode::ALL_LANGUAGE,
             ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
+            ObjType::Tablespace => acl_mode::CREATE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
@@ -111,6 +113,7 @@ impl ObjType {
             ObjType::Language => "language",
             ObjType::ForeignDataWrapper => "foreign-data wrapper",
             ObjType::ForeignServer => "foreign server",
+            ObjType::Tablespace => "tablespace",
             ObjType::Type => "type",
             ObjType::Domain => "domain",
             ObjType::LargeObject => "large object",
@@ -601,6 +604,7 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         ObjType::LargeObject => "LARGE OBJECT",
         ObjType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
         ObjType::ForeignServer => "FOREIGN SERVER",
+        ObjType::Tablespace => "TABLESPACE",
     };
     Ok(BoundStatement::Grant { specs, revoke: input.revoke, objects })
 }
@@ -769,6 +773,16 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                 out.push(Resolved { target: GrantTarget::Object(addr), name, is_sequence: false, relation: None });
             }
             if wrapper { ObjType::ForeignDataWrapper } else { ObjType::ForeignServer }
+        }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("tablespace") => {
+            for name in names {
+                let name = single_name(b, name)?;
+                let space = env.snapshot().tablespace_by_name(&name).map(|t| t.oid);
+                let space = space.ok_or_else(|| cat_errors::tablespace_does_not_exist(&name))?;
+                let target = GrantTarget::Object(ObjectAddress::new(ObjClass::Tablespace, space));
+                out.push(Resolved { target, name, is_sequence: false, relation: None });
+            }
+            ObjType::Tablespace
         }
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
             for name in names {

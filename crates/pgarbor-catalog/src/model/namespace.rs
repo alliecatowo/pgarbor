@@ -67,6 +67,22 @@ pub struct RoleMembership {
     pub set_option: bool,
 }
 
+/// A tablespace (`pg_tablespace`). `pg_default` (1663) and `pg_global` (1664) are compiled in and stored
+/// only once a statement changes them. All data lives in the one database file, so a tablespace is a name
+/// that relations and databases point to, always an in-place one (amendment pgarbor-catalog-tablespaces).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tablespace {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    #[serde(default)]
+    pub acl: Option<Acl>,
+    /// `spcoptions`, `name=value` strings.
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// A database (`pg_database`). `template1` (1) and `template0` (4) are compiled in; `postgres` (5) and
 /// the databases made by `CREATE DATABASE` are stored rows.
 // CONTRACT
@@ -103,4 +119,11 @@ pub struct Database {
     /// have none.
     #[serde(default)]
     pub coll_version: Option<String>,
+    /// `dattablespace`: where relations that name no tablespace are.
+    #[serde(default = "default_tablespace")]
+    pub tablespace: Oid,
+}
+
+fn default_tablespace() -> Oid {
+    crate::builtin::DEFAULT_TABLESPACE
 }

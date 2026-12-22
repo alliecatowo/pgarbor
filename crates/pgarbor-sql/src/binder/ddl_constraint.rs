@@ -9,7 +9,7 @@
 //! * **PRIMARY KEY / UNIQUE** (`TableConstraint::PrimaryKey(PrimaryKeyConstraint)`,
 //!   `Unique(UniqueConstraint)`, column-level `ColumnOption::PrimaryKey/Unique`): `columns` = folded names
 //!   (column-level: the single column), `include` (`INCLUDE (..)`), `NULLS NOT DISTINCT` (unique only),
-//!   `USING INDEX TABLESPACE` ignored, `WITH (fillfactor=..)` -> `index_options`, `CONSTRAINT name`.
+//!   `WITH (fillfactor=..)` and `USING INDEX TABLESPACE` (`table_layout`), `CONSTRAINT name`.
 //!   Duplicate column in the list: 42701 `column "a" appears twice in primary key constraint` /
 //!   `... in unique constraint`. Column existence/type checks are the catalog's (42703 `column "x"
 //!   named in key does not exist`; 42704 `data type X has no default operator class for access method

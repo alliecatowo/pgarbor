@@ -138,6 +138,8 @@ fn dispatch(
         S::AlterTable(a) => ddl_table::exec_alter_table(cx, a),
         S::Alter(a) => ddl_alter::exec_alter(cx, a),
         S::Drop(d) => ddl_drop::exec_drop(cx, d),
+        S::CreateTablespace(t) => crate::tablespace::exec_create_tablespace(cx, t),
+        S::DropTablespace { name, if_exists } => crate::tablespace::exec_drop_tablespace(cx, name, *if_exists),
         S::DropDatabase { name, if_exists, force } => ddl_drop::exec_drop_database(cx, name, *if_exists, *force),
         S::Comment { addr, text } => ddl_objects::exec_comment(cx, addr, text.as_deref()),
         S::LargeObject { oid, change } => crate::large_object::exec_ddl(cx, *oid, change),
@@ -159,7 +161,7 @@ fn dispatch(
             ddl_objects::exec_refresh_matview(cx, *view, *with_data, *concurrently)
         }
         S::Vacuum(v) => crate::analyze::exec_vacuum(cx, v),
-        S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
+        S::Maintenance { kind, targets, tablespace } => utility::exec_maintenance(cx, *kind, targets, tablespace.as_deref()),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::SetConstraints(set) => {
             crate::after::set_constraints(cx, set)?;
