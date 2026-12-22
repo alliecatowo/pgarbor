@@ -148,7 +148,7 @@ impl ExecTxn for MemTxn {
         self.put(key, value)
     }
 
-    fn lock_and_read_latest(&mut self, key: &[u8], _mode: LockMode, _policy: WaitPolicy) -> Result<LatestRead> {
+    fn lock_current(&mut self, key: &[u8], _mode: LockMode, _policy: WaitPolicy) -> Result<LatestRead> {
         self.lock_reads += 1;
         let value = self.kv.get(key)?;
         Ok(LatestRead::Locked { value, changed: false })
@@ -250,9 +250,9 @@ impl ExecTxn for MemTxn {
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
         self.last_val.get(&relid).copied().ok_or_else(|| seqstate::currval_undefined(name))
     }
-    fn seq_lastval(&self) -> Result<i64> {
+    fn seq_lastval(&self) -> Result<(RelId, i64)> {
         self.last_seq
-            .and_then(|r| self.last_val.get(&r).copied())
+            .and_then(|r| self.last_val.get(&r).map(|v| (r, *v)))
             .ok_or_else(seqstate::lastval_undefined)
     }
     fn seq_state(&self, relid: RelId) -> Result<SequenceState> {

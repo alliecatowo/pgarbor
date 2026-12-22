@@ -33,7 +33,6 @@ use crate::context::{FuncCtx, IoCtx, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
-use crate::keycodec::has_comparison;
 use crate::names;
 use crate::oids;
 use crate::tuple;

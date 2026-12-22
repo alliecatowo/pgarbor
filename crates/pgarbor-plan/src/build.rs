@@ -159,6 +159,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if pulled.is_empty() {
             note_columns_only_tested(st, &mut plan, sel)?;
         }
+    } else {
+        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;

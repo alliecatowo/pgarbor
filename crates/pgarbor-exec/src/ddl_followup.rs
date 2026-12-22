@@ -32,6 +32,7 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use pgarbor_core::later::StorageChange;
 use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
@@ -359,6 +360,9 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
 
+    for relid in std::iter::once(table).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
+        ex.txn().note_storage_change(relid, StorageChange::Emptied);
+    }
     index_maint::rebuild_all(ex, &td)
 }
 

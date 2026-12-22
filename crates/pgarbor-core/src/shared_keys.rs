@@ -47,7 +47,7 @@ fn shared_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// `[lower, upper)`-style intersection of the caller's bounds with `[low, high)`; None when empty.
-fn clip<'k>(
+pub(crate) fn clip<'k>(
     lower: Bound<&'k [u8]>,
     upper: Bound<&'k [u8]>,
     low: &'k [u8],

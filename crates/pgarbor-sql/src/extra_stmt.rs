@@ -15,13 +15,13 @@
 //! `CREATE FOREIGN TABLE`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `CREATE STATISTICS`,
 //! `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
 //! `CREATE USER MAPPING`, `CREATE AGGREGATE`, `CREATE CONVERSION`,
-//! `SECURITY LABEL`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `LOAD`,
+//! `SECURITY LABEL`, `LOAD`,
 //! `START`-less `DECLARE`...) become [`ExtraStatement::Unsupported`] so the binder reports 0A000
 //! instead of a bogus 42601.
 use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg};
 use sqlparser::tokenizer::Span;
 
-use crate::ir::stmt::Overriding;
+use crate::ir::stmt::{Overriding, TransactionStmt};
 use pgarbor_catalog::ddl::tablespace::MovedKind;
 use crate::parser::Parsed;
 
@@ -374,6 +374,8 @@ pub enum ExtraStatement {
     Cluster { table: Option<ObjectName>, index: Option<Ident>, verbose: bool },
     /// `CHECKPOINT`.
     Checkpoint,
+    /// `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED`.
+    TwoPhase(TransactionStmt),
     /// Every form of `VACUUM` (`vacuum` true) and `ANALYZE`. Legacy keywords become options without a
     /// value, as PG's grammar does. No targets = every table.
     Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, targets: Vec<MaintenanceTarget> },

@@ -241,9 +241,9 @@ pub const CATALOG_RETRY_MESSAGE: &str = "could not serialize access due to concu
 
 /// 40001 `could not serialize access due to concurrent catalog change`: raised by the DDL driver
 /// when another transaction changed the catalog after this statement's snapshot (contract
-/// `pgarbor-catalog.md`, "Transactions, concurrency and invalidation" step 2). Under READ COMMITTED
-/// the embedding session MUST treat it as "re-take the snapshot, re-bind and re-run the statement"
-/// (see [`is_catalog_retry`]); under REPEATABLE READ / SERIALIZABLE it is the final error.
+/// `pgarbor-catalog.md`, "Transactions, concurrency and invalidation" step 2). The embedding session MUST
+/// treat it as "begin the statement again, re-bind and re-run it" (see [`is_catalog_retry`]): that renews the
+/// snapshot under READ COMMITTED, and the catalog at every isolation level.
 pub fn catalog_retry() -> PgError {
     PgError::new(SqlState::SERIALIZATION_FAILURE, CATALOG_RETRY_MESSAGE)
 }

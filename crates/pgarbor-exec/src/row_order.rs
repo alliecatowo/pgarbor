@@ -160,18 +160,19 @@ pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Re
 }
 
 /// Forget the places of all rows of `relid`, whose storage is replaced.
-pub(crate) fn forget(cx: &mut ExecContext, relid: Oid) -> Result<()> {
-    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)))
+pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<()> {
+    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)
 }
 
 /// Delete the keys of a range in batches.
-pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> Result<()> {
+pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>, latest: bool) -> Result<()> {
     loop {
         cx.txn.check_interrupts()?;
         let (from, to) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));
         let batch = kv_scan_vec(&*cx.txn, from, to, SCAN_BATCH)?;
         for (key, _) in &batch {
-            cx.txn.delete(key)?;
+            // As of the latest commit means that nobody else can write to the relation.
+            if latest { cx.txn.delete_fresh(key)? } else { cx.txn.delete(key).map(|_| ())? }
         }
         match batch.into_iter().last() {
             Some((key, _)) => lower = Bound::Excluded(key),

@@ -29,6 +29,7 @@ use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
 use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_core::later::StorageChange;
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
@@ -137,8 +138,12 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
     let mut ex = Executor::new(&mut rt, &mut *cx);
     for &oid in rels {
         delete_relation_data(&mut ex, oid)?;
+        ex.txn().note_storage_change(oid, StorageChange::Emptied);
         for idx in snap.indexes_of(oid) {
+            // The table's lock came first, so nothing can have changed below it.
+            ex.txn().lock_more(idx.oid, LockMode::AccessExclusive)?;
             delete_relation_data(&mut ex, idx.oid)?;
+            ex.txn().note_storage_change(idx.oid, StorageChange::Emptied);
             // An empty BRIN index still knows the size of its ranges.
             if idx.method == IndexMethod::Brin && idx.valid {
                 let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;

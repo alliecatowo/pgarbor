@@ -69,6 +69,9 @@ pub struct Session {
     pub(crate) cursor_backward: bool,
     /// The query of the cursor being declared, if it locks rows.
     pub(crate) cursor_unfetched: Option<pgarbor_exec::cursors::Unfetched>,
+    /// Set while a statement of a simple Query message runs: the results of the SELECTs that rules
+    /// added to it. The extended protocol does not send those.
+    pub(crate) rule_results: Option<Vec<crate::types::StatementResult>>,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
     pub(crate) rng: Cell<u128>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment

@@ -73,10 +73,8 @@ pub fn insert_or_resolve(
     // from a non-arbiter index, or from a row that was not visible to the probe. It is a real violation,
     // so it propagates and the statement aborts. Retrying would find the entries this attempt already
     // wrote to the heap and to the other indexes, and would turn them into phantom rows.
-    // DO NOTHING only needs to know that the row is there. Under REPEATABLE READ and SERIALIZABLE the
-    // row lock is what raises 40001 for a row another transaction changed.
-    let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing)
-        || matches!(ex.txn().isolation(), IsolationLevel::RepeatableRead | IsolationLevel::Serializable);
+    // DO NOTHING only needs to know that the row is there.
+    let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing);
     // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
     dml_insert::check_new_row(ex, td, &full_row)?;
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {

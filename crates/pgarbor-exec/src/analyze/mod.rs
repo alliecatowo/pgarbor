@@ -647,7 +647,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         }
         SpaceChange::Rewritten(indexes) => {
             for relation in std::iter::once(oid).chain(indexes) {
-                crate::heap_space::forget(cx, relation)?;
+                crate::heap_space::forget(cx, relation, false)?;
             }
         }
     }
