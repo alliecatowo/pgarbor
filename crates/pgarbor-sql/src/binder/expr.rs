@@ -665,9 +665,13 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             _ => 0,
         }
     }
+    // A typed literal (`point '(1,2)'`) has a span that starts at its string, so the type name written
+    // before that string (one or two words, e.g. `double precision`) is stepped over as well.
+    let typed = matches!(operand, Expr::TypedString { .. });
     let bytes = src.text().as_bytes();
     let mut own = leading_casts(operand);
     let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut type_words = if typed { 2 } else { 0 };
     loop {
         while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
             i -= 1;
@@ -677,12 +681,20 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             i -= 1;
         }
         let word = src.text().get(i..end)?;
+        if word.is_empty() {
+            return None;
+        }
         if word.eq_ignore_ascii_case("CAST") {
             if own == 0 {
                 return Some(src.pos_of_byte(i));
             }
             own -= 1;
-        } else if !word.eq_ignore_ascii_case("ROW") {
+            type_words = 0;
+        } else if word.eq_ignore_ascii_case("ROW") {
+            type_words = 0;
+        } else if type_words > 0 {
+            type_words -= 1;
+        } else {
             return None;
         }
     }

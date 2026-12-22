@@ -623,6 +623,17 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
 }
 
+/// Position of the `substr` keyword of a `substr(...)` call. sqlparser spans a `Substring` from its
+/// first argument, so the keyword is found by stepping back over the `(` (and any blanks) before it.
+fn substr_keyword_pos(b: &Binder, e: &Expr) -> Option<u32> {
+    let Expr::Substring { expr, .. } = e else { return None };
+    let start = b.src.byte_offset(sqlparser::ast::Spanned::span(&**expr).start)?;
+    let head = b.src.text().get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    let kw = head.len().checked_sub("substr".len())?;
+    let tok = head.get(kw..)?;
+    tok.eq_ignore_ascii_case("substr").then(|| b.src.pos_of_byte(kw))
+}
+
 /// `Extract`, `Substring`, `Position`, `Overlay`, `Trim`, `Ceil`, `Floor` forms (module docs
 /// "Special syntax"). `e` is the whole `Expr`; only those variants are passed.
 pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
@@ -661,7 +672,9 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            pg_call(b, name, args, pos, ec)
+            // The `SUBSTR(...)` spelling is a plain function call in PG: its errors point at the name.
+            let name_pos = if *shorthand { substr_keyword_pos(b, e).or(pos) } else { pos };
+            pg_call(b, name, args, name_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
@@ -1055,7 +1068,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(name);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(name.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1065,7 +1078,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(id);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);

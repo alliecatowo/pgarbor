@@ -169,6 +169,11 @@ fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
     src.text().get(start..end.checked_add(1)?)
 }
 
+/// Body of a `U&'..'` token between its quotes (the parser decodes `UESCAPE` forms itself).
+pub(crate) fn unicode_string_body<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
+    quoted_body(raw_token(src, span)?, 2)
+}
+
 /// The body of a quoted literal such as `'...'` preceded by `prefix_len` bytes of prefix
 /// (`E` -> 1, `U&` -> 2). `None` if the raw token does not have that shape.
 fn quoted_body(raw: &str, prefix_len: usize) -> Option<&str> {
@@ -536,26 +541,27 @@ fn decode_e_body(body: &str) -> Result<String> {
 // `str_udeescape`)
 // ---------------------------------------------------------------------------------------------
 
-/// Decode a `U&'..'` body. Forms: `\XXXX`, `\+XXXXXX`, `\\` (one backslash), `''` (one quote).
-fn decode_u_body(body: &str) -> Result<String> {
-    let bytes = body.as_bytes();
+/// Decode a `U&'..'` body. Forms: `\XXXX`, `\+XXXXXX`, the escape character doubled for itself, and
+/// `''` (one quote). `escape` is `\` unless the literal names another one with `UESCAPE`.
+pub(crate) fn decode_u_body(body: &str, escape: char) -> Result<String> {
+    let chars: Vec<char> = body.chars().collect();
     let mut out = String::with_capacity(body.len());
     let mut pending: Option<u32> = None;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\\') {
+    while i < chars.len() {
+        let c = chars[i];
+        if c == escape {
+            if chars.get(i + 1) == Some(&escape) {
                 if pending.is_some() {
                     return Err(surrogate_pair_error());
                 }
-                out.push('\\');
+                out.push(escape);
                 i += 2;
                 continue;
             }
-            let plus = bytes.get(i + 1) == Some(&b'+');
+            let plus = chars.get(i + 1) == Some(&'+');
             let (start, ndig) = if plus { (i + 2, 6) } else { (i + 1, 4) };
-            let cp = match read_hex(bytes, start, ndig) {
+            let cp = match read_hex_chars(&chars, start, ndig) {
                 Some(v) => v,
                 None => return Err(invalid_unicode_escape()),
             };
@@ -575,7 +581,7 @@ fn decode_u_body(body: &str) -> Result<String> {
             } else {
                 out.push(char_of(cp)?);
             }
-        } else if c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+        } else if c == '\'' && chars.get(i + 1) == Some(&'\'') {
             if pending.is_some() {
                 return Err(surrogate_pair_error());
             }
@@ -585,12 +591,8 @@ fn decode_u_body(body: &str) -> Result<String> {
             if pending.is_some() {
                 return Err(surrogate_pair_error());
             }
-            let ch = match body.get(i..).and_then(|s| s.chars().next()) {
-                Some(ch) => ch,
-                None => break,
-            };
-            out.push(ch);
-            i += ch.len_utf8();
+            out.push(c);
+            i += 1;
         }
     }
     if pending.is_some() {
@@ -599,13 +601,23 @@ fn decode_u_body(body: &str) -> Result<String> {
     Ok(out)
 }
 
+/// `read_hex` over decoded characters (a non-hex character anywhere in the run yields `None`).
+fn read_hex_chars(chars: &[char], start: usize, n: usize) -> Option<u32> {
+    let mut val: u32 = 0;
+    for k in 0..n {
+        let d = chars.get(start + k)?.to_digit(16)?;
+        val = val * 16 + d;
+    }
+    Some(val)
+}
+
 fn surrogate_pair_error() -> PgError {
     PgError::new(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair")
 }
 
 /// Decode a `U&'..'` body with position.
 fn decode_uescape_string(body: &str, pos: Option<u32>) -> Result<String> {
-    decode_u_body(body).map_err(|e| diag::with_position(e, pos))
+    decode_u_body(body, '\\').map_err(|e| diag::with_position(e, pos))
 }
 
 #[cfg(test)]
@@ -712,11 +724,13 @@ mod tests {
 
     #[test]
     fn unicode_string_escapes() {
-        assert_eq!(decode_u_body(r"\0041").expect("decode"), "A");
-        assert_eq!(decode_u_body(r"\+01F600").expect("decode"), "\u{1F600}");
-        assert_eq!(decode_u_body(r"\\").expect("decode"), "\\");
-        assert_eq!(decode_u_body(r"\d83d\de00").expect("decode"), "\u{1F600}");
-        assert!(decode_u_body(r"\d83d").is_err());
-        assert!(decode_u_body(r"\zz").is_err());
+        assert_eq!(decode_u_body(r"\0041", '\\').expect("decode"), "A");
+        assert_eq!(decode_u_body(r"\+01F600", '\\').expect("decode"), "\u{1F600}");
+        assert_eq!(decode_u_body(r"\\", '\\').expect("decode"), "\\");
+        assert_eq!(decode_u_body(r"\d83d\de00", '\\').expect("decode"), "\u{1F600}");
+        assert!(decode_u_body(r"\d83d", '\\').is_err());
+        assert!(decode_u_body(r"\zz", '\\').is_err());
+        assert_eq!(decode_u_body("a!!b", '!').expect("decode"), "a!b");
+        assert_eq!(decode_u_body(r"\0041", '!').expect("decode"), "\\0041");
     }
 }

@@ -250,6 +250,7 @@ pub(crate) fn stage_statement(
     toks.push(TokenWithSpan::new(Token::EOF, eof_span));
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escaped_identifiers(toks, src)?;
+    let toks = unicode_escaped_strings(toks, src)?;
     let toks = merge_operator_names(toks, src)?;
     let toks = spell_operator_runs(toks, src)?;
     let toks = prefix_qualified_operators(toks, src);
@@ -1602,17 +1603,12 @@ fn unicode_escaped_identifiers(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Res
             if bare_word(&toks[k].token).as_deref() == Some("UESCAPE") {
                 if let Some(q) = next_significant(&toks, k + 1) {
                     if let Token::SingleQuotedString(e) = &toks[q].token {
-                        let mut chars = e.chars();
-                        match (chars.next(), chars.next()) {
-                            (Some(c), None) if !c.is_ascii_hexdigit() && !c.is_whitespace() && !matches!(c, '+' | '\'' | '"') => {
-                                escape = c;
-                                last = q;
-                            }
-                            _ => {
-                                let at = src.char_pos(toks[q].span.start);
-                                return Err(diag::syntax("invalid Unicode escape character", at));
-                            }
-                        }
+                        let Some(c) = uescape_char(e) else {
+                            let at = src.char_pos(toks[q].span.start);
+                            return Err(diag::syntax("invalid Unicode escape character", at));
+                        };
+                        escape = c;
+                        last = q;
                     }
                 }
             }
@@ -1626,6 +1622,52 @@ fn unicode_escaped_identifiers(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Res
         i = last + 1;
     }
     out.extend(toks[i..].iter().cloned());
+    Ok(out)
+}
+
+/// The escape character named by `UESCAPE 'c'`: one character that is not a hex digit, a blank, or `+`,
+/// `'` or `"` (PG `check_uescapechar`).
+fn uescape_char(e: &str) -> Option<char> {
+    let mut chars = e.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_ascii_hexdigit() && !c.is_whitespace() && !matches!(c, '+' | '\'' | '"') => Some(c),
+        _ => None,
+    }
+}
+
+/// `U&'..' UESCAPE 'c'` (scan.l `xus`): the string body is decoded here with the named escape character,
+/// since the binder only knows the default `\`. The result is an ordinary string constant.
+fn unicode_escaped_strings(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let Token::UnicodeStringLiteral(_) = &toks[i].token else {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        };
+        let uescape = next_significant(&toks, i + 1).filter(|&k| bare_word(&toks[k].token).as_deref() == Some("UESCAPE"));
+        let Some(q) = uescape.and_then(|k| next_significant(&toks, k + 1)) else {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        };
+        let Token::SingleQuotedString(e) = &toks[q].token else {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        };
+        let at = src.char_pos(toks[q].span.start);
+        let Some(escape) = uescape_char(e) else {
+            return Err(diag::syntax("invalid Unicode escape character", at));
+        };
+        let pos = src.char_pos(toks[i].span.start);
+        let body = crate::binder::literal::unicode_string_body(src, &toks[i].span)
+            .ok_or_else(|| PgError::internal("unicode string token without a quoted body"))?;
+        let decoded = crate::binder::literal::decode_u_body(body, escape).map_err(|err| diag::with_position(err, pos))?;
+        out.push(TokenWithSpan::new(Token::SingleQuotedString(decoded), Span::new(toks[i].span.start, toks[q].span.end)));
+        i = q + 1;
+    }
     Ok(out)
 }
 
