@@ -299,7 +299,11 @@ impl<'a> CatalogTxn<'a> {
         self.require_schema_create(f.namespace)?;
         let cur_user = self.current_user();
         match f.language {
-            LANG_SQL | LANG_PLPGSQL => {}
+            LANG_SQL | LANG_PLPGSQL => {
+                if let Some(lang) = self.snapshot()?.language(f.language) {
+                    self.require_language_usage(cur_user, &lang)?;
+                }
+            }
             LANG_INTERNAL => {
                 if !self.is_superuser(cur_user)? {
                     return Err(errors::permission_denied_for("language", "internal"));

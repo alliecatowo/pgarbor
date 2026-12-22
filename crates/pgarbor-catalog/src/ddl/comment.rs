@@ -591,6 +591,10 @@ impl<'a> CatalogTxn<'a> {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
             }
+            ObjClass::Language => {
+                let l = snap.language(addr.oid)?;
+                (l.owner, AclObject::Language, l.name, l.acl)
+            }
             ObjClass::ParameterAcl => {
                 let p = d.parameter_acls.get(&addr.oid)?;
                 (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
@@ -639,6 +643,12 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::Language => {
+                let language = self.snapshot()?.language(addr.oid);
+                let mut language = language.ok_or_else(|| errors::cache_lookup_failed("language", addr.oid))?;
+                language.acl = acl;
+                self.put_ext(ExtObject::Language(language))
+            }
             ObjClass::ParameterAcl => {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;

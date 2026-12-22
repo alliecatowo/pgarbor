@@ -308,8 +308,8 @@ impl<'a> CatalogTxn<'a> {
             }
             ObjClass::Language => match self.ext_object(oid) {
                 Some(ExtObject::Language(l)) => Ok(Found::Language(l)),
-                // `sql` and `plpgsql` rows are built in, so their ACL has nowhere to be stored yet.
-                _ => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on built-in languages")),
+                // A built-in language is stored as a whole row once it is granted on.
+                _ => snap.language(oid).map(Found::Language).ok_or_else(|| errors::cache_lookup_failed("language", oid)),
             },
             ObjClass::ForeignDataWrapper => match self.ext_object(oid) {
                 Some(ExtObject::ForeignDataWrapper(w)) => Ok(Found::ForeignDataWrapper(w)),

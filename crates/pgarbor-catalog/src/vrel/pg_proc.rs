@@ -45,7 +45,7 @@
 //!
 //! ## pg_language
 //! `builtin::LANGUAGES` (internal 12, c 13, sql 14, plpgsql 13647): `oid, lanname, lanowner,
-//! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
+//! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl`.
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
@@ -191,7 +191,7 @@ impl VirtualRelation for PgLanguage {
                 .set("lanplcallfoid", d::oid(l.call_handler))
                 .set("laninline", d::oid(l.inline_handler))
                 .set("lanvalidator", d::oid(l.validator))
-                .set("lanacl", Datum::Null);
+                .set("lanacl", d::acl_array(l.acl.as_ref()));
             rows.push(b.finish()?);
         }
         Ok(rows)
