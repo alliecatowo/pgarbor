@@ -137,6 +137,16 @@ impl Order {
         })
     }
 
+    /// The C function behind the `=` operator of the type.
+    pub fn equality_symbol(self) -> &'static str {
+        match self {
+            Order::Citext => "citext_eq",
+            Order::Cube => "cube_eq",
+            Order::Hstore => "hstore_eq",
+            Order::Ltree => "ltree_eq",
+        }
+    }
+
     /// citext orders by the collation `env` carries.
     pub fn compare(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
         Ok(match self {

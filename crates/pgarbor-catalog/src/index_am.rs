@@ -254,12 +254,25 @@ fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
             });
             order.filter(|o| o.has_sort_key() && compares_as_type).map(|_| KeyRule::Ordered)
         }
-        // Values are equal exactly when their keys are.
-        405 => order.map(|_| KeyRule::Hash),
+        // Values are equal exactly when their keys are, which holds for the type's own equality only.
+        405 => order.filter(|o| equality_is_own(env, class.family, class.input_type, *o)).map(|_| KeyRule::Hash),
         // Every row is read and the operator itself is rechecked, whatever the support functions do.
         783 | 2742 | 4000 => Some(KeyRule::Scan),
         _ => None,
     }
+}
+
+/// Whether the equality of the hash family `family` on `ty` is the one the keys of `order` follow. The
+/// index stores the encoded value, not what the family's hash function returns, so a probe under another
+/// equality would miss rows.
+fn equality_is_own(env: &CatalogEnv, family: Oid, ty: Oid, order: contrib::Order) -> bool {
+    let equality = env.snapshot().user_opfamily(family).and_then(|family| {
+        family.operators.iter().find(|o| o.strategy == 1 && o.lefttype == ty && o.righttype == ty)
+    });
+    let symbol = equality
+        .and_then(|o| env.operator_info(o.operator))
+        .and_then(|o| env.snapshot().function(o.proc));
+    symbol.is_some_and(|f| f.body == order.equality_symbol())
 }
 
 /// Whether `opclass` orders its keys by an extension type's own comparison. Such an index is kept up
@@ -291,7 +304,12 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
                 r.name,
                 builtin::ACCESS_METHODS.iter().find(|a| a.oid == r.method).map(|a| a.name).unwrap_or("?")
             ),
-            None => match env.type_order(opclass_input_type(env, opclass).unwrap_or(0)) {
+            None => match env
+                .snapshot()
+                .user_opclass(opclass)
+                .filter(|c| c.method == IndexMethod::Btree.am_oid())
+                .and_then(|c| env.type_order(c.input_type))
+            {
                 Some(_) => format!("btree index on type {}", pgarbor_types::names::display_name(env, ty.oid)),
                 None => "index on a user-defined operator class".to_string(),
             },

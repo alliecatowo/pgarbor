@@ -370,3 +370,25 @@ fn btree_indexes_on_nondeterministic_citext_are_refused() {
     }
     execute(&mut s, "CREATE INDEX ON c(d); CREATE INDEX ON c(t); CREATE INDEX ON c(k COLLATE ui); CREATE INDEX ON c USING hash(k)");
 }
+
+#[test]
+fn a_hash_class_with_an_equality_of_its_own_is_refused() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE EXTENSION citext;
+         CREATE TABLE c(k citext);
+         CREATE FUNCTION same_length(citext, citext) RETURNS bool LANGUAGE sql IMMUTABLE
+             AS 'SELECT length($1::text) = length($2::text)';
+         CREATE FUNCTION hash_length(citext) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT length($1::text)';
+         CREATE OPERATOR === (LEFTARG = citext, RIGHTARG = citext, FUNCTION = same_length, HASHES);
+         CREATE OPERATOR CLASS by_length FOR TYPE citext USING hash
+             AS OPERATOR 1 ===, FUNCTION 1 hash_length(citext);
+         CREATE OPERATOR CLASS as_citext FOR TYPE citext USING hash
+             AS OPERATOR 1 =, FUNCTION 1 citext_hash(citext)",
+    );
+    let refused = s.simple_query("CREATE INDEX ON c USING hash (k by_length)");
+    assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"));
+    execute(&mut s, "CREATE INDEX ON c USING hash (k as_citext)");
+}
