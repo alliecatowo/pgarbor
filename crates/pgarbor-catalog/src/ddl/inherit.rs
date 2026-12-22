@@ -771,7 +771,11 @@ impl<'a> CatalogTxn<'a> {
                     return Err(PgError::new(
                         SqlState::DATATYPE_MISMATCH,
                         format!("column \"{}\" inherits from generated column of different kind", pc.name),
-                    ))
+                    )
+                    .with_detail({
+                        let word = |k| if k == GeneratedKind::Stored { "STORED" } else { "VIRTUAL" };
+                        format!("Parent column is {}, child column is {}.", word(a), word(b))
+                    }))
                 }
                 _ => {}
             }

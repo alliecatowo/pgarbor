@@ -49,7 +49,9 @@ fn concurrent_update() -> PgError {
 
 /// Lock and read a member row; `None` when it is gone.
 fn lock_member(ex: &mut Executor, mtd: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
-    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
+    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+        .map_err(|e| rowstore::wait_context(e, mtd, rowid, "updating"))?
+    {
         RowLock::Gone => Ok(None),
         RowLock::Current(img) => Ok(Some(img)),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
@@ -90,6 +92,8 @@ pub fn update_member(
             }
         }
     }
+    // The member's own generation expressions apply, not those of the statement's target.
+    crate::triggers::recompute_stored(ex.cx, &mtd, &mut new_member)?;
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
     let updated = dml_update::updated_columns(&modified, &mtd.stored_generated, has_trigger);

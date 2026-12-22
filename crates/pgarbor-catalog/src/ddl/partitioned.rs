@@ -292,6 +292,11 @@ impl<'a> CatalogTxn<'a> {
                 (false, true) => {
                     return Err(mismatch(format!("column \"{}\" in child table must not be a generated column", p.name)))
                 }
+                _ if p.generated != c.generated => {
+                    let word = |g| if g == Some(crate::model::GeneratedKind::Stored) { "STORED" } else { "VIRTUAL" };
+                    return Err(mismatch(format!("column \"{}\" inherits from generated column of different kind", p.name))
+                        .with_detail(format!("Parent column is {}, child column is {}.", word(p.generated), word(c.generated))))
+                }
                 _ => {}
             }
         }
