@@ -206,15 +206,10 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE `parent` ATTACH PARTITION `child` (PG `ATExecAttachPartition`).
     pub fn attach_partition(&mut self, parent: Oid, child: Oid, of: &PartitionOfSpec) -> Result<()> {
         let snap = self.snapshot()?;
-        let prel = snap.relation(parent).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
+        let prel = self.partition_cmd_relation(parent, "ATTACH PARTITION", &[RelKind::PartitionedTable])?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
-        for (rel, allowed) in [
-            (&prel, &[RelKind::PartitionedTable][..]),
-            (&crel, &[RelKind::Table, RelKind::PartitionedTable][..]),
-        ] {
-            if !allowed.contains(&rel.kind) {
-                return Err(errors::alter_action_not_supported("ATTACH PARTITION", &rel.name, kind_plural(rel.kind)));
-            }
+        if !matches!(crel.kind, RelKind::Table | RelKind::PartitionedTable) {
+            return Err(errors::alter_action_not_supported("ATTACH PARTITION", &crel.name, kind_plural(crel.kind)));
         }
         self.require_owner(&ObjectAddress::relation(child))?;
         let wrong = |message: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, message);
@@ -509,6 +504,42 @@ mod tests {
             let err = attach_error(&mut kv, &env, parent, child);
             assert_eq!(err.sqlstate.code(), "42809");
             assert_eq!(err.message, format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{name}\""));
+        }
+    }
+
+    #[test]
+    fn attach_partition_needs_ownership_of_the_parent() {
+        let (mut kv, env, [par, plain, _]) = setup();
+        let role = CreateRoleSpec {
+            name: "u".into(),
+            superuser: false,
+            inherit: true,
+            create_role: false,
+            create_db: false,
+            can_login: false,
+            replication: false,
+            bypass_rls: false,
+            conn_limit: -1,
+            password: None,
+            valid_until: None,
+            in_roles: Vec::new(),
+            members: Vec::new(),
+            admins: Vec::new(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let user = t.create_role(&role)?;
+            let mut child = table("child", RelKind::Table);
+            child.owner = user;
+            t.create_table(&child).map(|_| ())
+        })
+        .unwrap();
+        let child = env.snapshot().user_relations().find(|r| r.name == "child").unwrap();
+        let (child, user) = (child.oid, child.owner);
+        let env = env.with_current_user(user, &Default::default()).unwrap();
+        for (parent, name) in [(par, "par"), (plain, "plain")] {
+            let err = attach_error(&mut kv, &env, parent, child);
+            assert_eq!(err.sqlstate.code(), "42501");
+            assert_eq!(err.message, format!("must be owner of table {name}"));
         }
     }
 }
