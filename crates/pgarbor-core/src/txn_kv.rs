@@ -147,12 +147,8 @@ fn ssi_read(txn: &Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<()> {
     txn.engine().ssi().on_read(txn, lower, upper)
 }
 
-/// SSI write hook (ssi.rs), called before the overlay write. Sequence state is non-transactional
-/// (sequence/store.rs) and never takes part in rw-conflicts.
+/// SSI write hook (ssi.rs), called before the overlay write.
 fn ssi_write(txn: &Txn, key: &[u8]) -> Result<()> {
-    if key.starts_with(&SpaceId::SEQUENCES.prefix()) {
-        return Ok(());
-    }
     txn.engine().ssi().on_write(txn, key)
 }
 

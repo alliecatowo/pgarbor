@@ -185,7 +185,7 @@ impl CatalogEnv {
             self.check_ts_schema_usage(ns)?;
             return Ok(self.ts_config_in_namespace(ns, &name.name));
         }
-        for ns in &self.path().effective {
+        for ns in &self.session_path().effective {
             if self.has_ts_schema_usage(*ns)? {
                 if let Some(config) = self.ts_config_in_namespace(*ns, &name.name) {
                     return Ok(Some(config));
@@ -224,7 +224,7 @@ impl CatalogEnv {
             self.check_ts_schema_usage(ns)?;
             return Ok(self.ts_dict_in_namespace(ns, &name.name));
         }
-        for ns in &self.path().effective {
+        for ns in &self.session_path().effective {
             if self.has_ts_schema_usage(*ns)? {
                 if let Some(dict) = self.ts_dict_in_namespace(*ns, &name.name) {
                     return Ok(Some(dict));

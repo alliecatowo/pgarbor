@@ -63,7 +63,7 @@ impl<'r> Hierarchy<'r> {
     }
 }
 
-fn at(e: PgError, pos: Option<u32>) -> PgError {
+pub(super) fn at(e: PgError, pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
 }
 

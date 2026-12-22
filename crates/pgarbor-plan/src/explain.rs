@@ -202,7 +202,10 @@ fn join_word(join_type: JoinType) -> Option<&'static str> {
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Result(_) => "Result".to_string(),
-        NodeKind::SeqScan(s) => format!("Seq Scan on {}", rel_display(&s.table, verbose)?),
+        NodeKind::SeqScan(s) => {
+            let kind = if s.sample.is_some() { "Sample Scan" } else { "Seq Scan" };
+            format!("{kind} on {}", rel_display(&s.table, verbose)?)
+        }
         NodeKind::IndexScan(s) => {
             let head = match s.direction {
                 ScanDirection::Forward => "Index Scan",
@@ -921,7 +924,16 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             }
             push_filter(st, &mut props, "Filter", None, &pend_var, sc_up)?;
         }
-        NodeKind::SeqScan(s) => push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::SeqScan(s) => {
+            if let Some(sample) = &s.sample {
+                let mut text = format!("{} ({})", sample.method.name(), render_one(st, &sample.percent, sc_scan)?);
+                if let Some(seed) = &sample.repeatable {
+                    text.push_str(&format!(" REPEATABLE ({})", render_one(st, seed, sc_scan)?));
+                }
+                props.push(prop_text("Sampling", text));
+            }
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
         NodeKind::IndexScan(s) => {
             if !s.index_cond.is_empty() {
                 let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
@@ -1076,7 +1088,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true] };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true], sample: None, };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 
@@ -1206,7 +1218,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43 (deparse_expr)"]
     fn annotate_constant_scan_filter() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let options = PlanOptions { for_explain: true, ..PlanOptions::default() };

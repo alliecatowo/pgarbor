@@ -98,6 +98,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
         _ => return Err(PgError::internal(format!("stored definition of view \"{}\" is not a query", rel.name))),
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+    let _names = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
     let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, &query, &names);
@@ -143,6 +144,9 @@ fn query_detail(q: &BoundQuery) -> Option<&'static str> {
     }
     if sel.from.len() != 1 || !matches!(sel.from[0], FromItem::Range(_)) {
         return Some("Views that do not select from a single table or view are not automatically updatable.");
+    }
+    if sel.range_table.iter().any(|e| matches!(e.kind, RangeKind::Relation { sample: Some(_), .. })) {
+        return Some("Views containing TABLESAMPLE are not automatically updatable.");
     }
     None
 }

@@ -132,14 +132,19 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
             && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
     let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
+    let mut cte_events = Vec::new();
     if modify_ctes {
         let outer = cx.stmt.view.clone();
         cx.stmt.view = view.clone().or_else(|| outer.clone());
+        // Their row events are this statement's: they fire with the main plan's, when it ends.
+        let caller_events = std::mem::take(&mut cx.stmt.after);
         let ran = node_cte::run_modify_ctes(&mut Executor::new(&mut rt, cx));
+        cte_events = std::mem::replace(&mut cx.stmt.after, caller_events);
         cx.stmt.view = outer;
         ran?;
     }
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
+    stream.after = cte_events;
     Ok(stream)
 }

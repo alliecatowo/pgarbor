@@ -83,6 +83,7 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
         Some(Statement::Query(q)) => &**q,
         _ => return Err(PgError::internal("stored definition of a view is not a query")),
     };
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let mark = b.deps.len();
     let bound = bind_subselect(b, query, &[]);
@@ -479,6 +480,7 @@ fn auto_updatable_error(q: &BoundQuery) -> Option<&'static str> {
         None => return Some(NOT_SINGLE_TABLE),
     };
     match &entry.kind {
+        RangeKind::Relation { sample: Some(_), .. } => return Some("Views containing TABLESAMPLE are not automatically updatable."),
         RangeKind::Relation { rel_kind, .. } => {
             if !matches!(
                 rel_kind,
@@ -566,13 +568,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn view_parameter_is_42p02() {
         assert_eq!(error_state("create view v as select $1"), Some(SqlState::UNDEFINED_PARAMETER));
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn view_column_list_renames_and_checks_count() {
         match bind_sql("create view v(x, y) as select 1, 2") {
             Ok(BoundStatement::CreateView(v)) => {
@@ -595,7 +595,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 (query binding) and SQL-44 (view deparse)"]
     fn unknown_output_column_resolves_to_text() {
         match bind_sql("create view v as select 'a'") {
             Ok(BoundStatement::CreateView(v)) => {

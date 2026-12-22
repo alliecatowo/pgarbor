@@ -11,6 +11,8 @@
 //! failure: exit 4 with the OS error; `{"ok":false,...}` response: `CliError::new(Exit(exit), error)`
 //! (unknown branch -> exit 5); malformed response: exit 1 `invalid response from serve control socket`.
 //! Non-unix targets: exit 8 unsupported.
+use pgarbor_common::BranchId;
+
 use crate::ctx::CliError;
 use crate::exit::Exit;
 use crate::reports::ServeInfo;
@@ -27,7 +29,7 @@ pub struct ListenLease {
 }
 
 /// Ask the serving process for a listener on `branch` (module docs).
-pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, CliError> {
+pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Option<BranchId>) -> Result<ListenLease, CliError> {
     #[cfg(unix)]
     {
         use std::io::{BufRead, BufReader, Write};
@@ -53,7 +55,7 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not set control socket timeout: {error}")))?;
 
-        let request = serde_json::json!({"op": "listen", "branch": branch});
+        let request = serde_json::json!({"op": "listen", "branch": branch, "branch_id": branch_id.map(|id| id.to_hyphenated())});
         writeln!(stream, "{request}")
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
 
@@ -63,17 +65,17 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
             reader.read_line(&mut response_line)
         };
         read_result.map_err(|_| invalid_response())?;
-        parse_listener_response(&response_line).map(|(host, port, on_demand)| ListenLease {
-            host,
-            port,
-            branch: branch.to_owned(),
-            on_demand,
-            _conn: Box::new(stream),
-        })
+        let (host, port, on_demand) = parse_listener_response(&response_line)?;
+        // The reply carries the branch's current name.
+        let branch = serde_json::from_str::<serde_json::Value>(&response_line)
+            .ok()
+            .and_then(|v| v.get("branch").and_then(serde_json::Value::as_str).map(str::to_owned))
+            .ok_or_else(invalid_response)?;
+        Ok(ListenLease { host, port, branch, on_demand, _conn: Box::new(stream) })
     }
     #[cfg(not(unix))]
     {
-        let _ = (info, branch);
+        let _ = (info, branch, branch_id);
         Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
     }
 }

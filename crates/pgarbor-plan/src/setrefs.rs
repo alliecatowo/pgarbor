@@ -424,7 +424,12 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
             each_opt(&mut n.one_time_filter, Scope::NoRow, f)?;
         }
-        NodeKind::SeqScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
+        NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                f(e, Scope::NoRow)?;
+            }
+            each_opt(&mut n.filter, Scope::Own, f)?;
+        }
         NodeKind::IndexScan(n) => {
             for k in n.bounds.eq.iter_mut() {
                 match k {
@@ -598,7 +603,10 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
             out.extend(n.exprs.iter());
             out.extend(n.one_time_filter.iter());
         }
-        NodeKind::SeqScan(n) => out.extend(n.filter.iter()),
+        NodeKind::SeqScan(n) => {
+            out.extend(n.sample.iter().flat_map(|s| s.exprs()));
+            out.extend(n.filter.iter());
+        }
         NodeKind::IndexScan(n) => {
             for k in &n.bounds.eq {
                 match k {
@@ -994,7 +1002,7 @@ mod tests {
             col_types: vec![TypeId::INT4; ncols as usize],
         };
         let mut node = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: vec![true; ncols as usize] }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: vec![true; ncols as usize], sample: None }),
             outs(ncols as usize),
         );
         node.vars = (1..=ncols).map(|i| col(rt, i as i16)).collect();

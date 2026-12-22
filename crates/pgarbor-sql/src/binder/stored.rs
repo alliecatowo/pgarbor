@@ -47,6 +47,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
+use crate::deparse::query::{reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
 use crate::parser::parse_expr_text;
@@ -56,6 +57,7 @@ use crate::parser::parse_expr_text;
 /// text with `ec`, pops the scope. The caller applies the final coercion to the column type
 /// (`coerce::coerce_assignment`).
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
+    let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
@@ -104,6 +106,7 @@ fn with_relation_scope<T>(b: &mut Binder, rel_oid: Oid, f: impl FnOnce(&mut Bind
             rel_kind: rel.kind.clone(),
             only: false,
             pseudo: None,
+            sample: None,
         };
         (rel.name.clone(), kind, columns)
     };
@@ -161,6 +164,7 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
         rel_kind: RelKind::Table,
         only: false,
         pseudo: None,
+        sample: None,
     };
     push_table_scope(b, table_name, kind, cols)
 }
@@ -250,7 +254,7 @@ pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Re
     // Classification depends only on the bound tree and OIDs, not on the catalog snapshot.
     let _ = b;
     let mut out: Vec<ObjectAddress> = Vec::new();
-    visit_deps(e, table, &mut out);
+    visit_deps(e, table, &mut out)?;
     Ok(out)
 }
 
@@ -404,7 +408,7 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 
 /// Pre-order visit: the node's own dependencies first, then its children left to right, so the
 /// resulting order is first occurrence.
-fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
+fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
     match &e.kind {
         ExprKind::Column(c) => {
@@ -418,9 +422,10 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => {
-            if e.ty.oid == pgarbor_types::oids::REGCLASS && user(*o) {
-                push_dep(out, ObjectAddress::relation(*o));
+        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o)),
+        ExprKind::SubLink(sl) => {
+            for dep in sublink_dependencies(&sl.subquery, table)? {
+                push_dep(out, dep);
             }
         }
         ExprKind::FuncCall(f) => {
@@ -463,7 +468,13 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
     if !matches!(e.kind, ExprKind::Column(_)) && user(e.ty.oid) {
         push_dep(out, ObjectAddress::type_(e.ty.oid));
     }
-    e.for_each_child(&mut |c| visit_deps(c, table, out));
+    let mut failure = None;
+    e.for_each_child(&mut |c| {
+        if failure.is_none() {
+            failure = visit_deps(c, table, out).err();
+        }
+    });
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -557,7 +568,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01 (parse_expr_text), SQL-05 (scope), SQL-10 (bind_expr), SQL-43 (deparse)"]
     fn check_a_gt_0_text_and_columns() -> Result<()> {
         let env = test_binder_env()?;
         let ctx = BindContext {
@@ -580,7 +590,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10, SQL-43 and a sequence created through pgarbor_catalog::testing::run"]
     fn default_nextval_stores_regclass_text_and_sequence_dependency() -> Result<()> {
         // Expected: `nextval('s'::regclass)` with depends_on == [ObjectAddress::relation(seq_oid)].
         // The sequence fixture must be created by the catalog testing helpers before binding.
@@ -588,7 +597,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10 and a relation fixture (bind_stored_expr opens it by OID)"]
     fn rebind_round_trip_matches_original_bind() -> Result<()> {
         // bind("a > 0") -> store -> bind_stored_expr(store.sql) must yield an equal BoundExpr tree.
         Ok(())
@@ -608,7 +616,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-05, SQL-10"]
     fn subquery_in_check_is_rejected() -> Result<()> {
         let env = test_binder_env()?;
         let ctx = BindContext {

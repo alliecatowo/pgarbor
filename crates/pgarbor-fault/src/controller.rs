@@ -139,7 +139,7 @@ impl FaultController {
             None
         };
         // 3-6. Crash point, scheduled faults, random faults, then Proceed.
-        let decision = decide_locked(&mut *st, kind, len, mutating_index);
+        let decision = decide_locked(&mut st, kind, len, mutating_index);
         if st.plan.record_log {
             st.log.push(OpRecord {
                 index,

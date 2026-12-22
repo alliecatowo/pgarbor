@@ -244,7 +244,7 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         let name = b.ident(part);
         names.push(name);
     }
-    match names.len() {
+    let resolved = match names.len() {
         1 => resolve_name(b, &names[..0], &names[0], pos),
         2 => resolve_name(b, &names[..1], &names[1], pos),
         3 => resolve_name(b, &names[..2], &names[2], pos),
@@ -259,6 +259,30 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             format!("improper qualified name (too many dotted names): {}", names.join(".")),
             pos,
         )),
+    };
+    resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// A system column reference in a CHECK constraint or a generation expression is rejected by PG
+/// (`transformColumnRef` / `checkExprClause`) with 42P10 before any value is needed. The scope lookup
+/// raises the generic 0A000 for system columns PGArbor does not read yet; this replaces that error
+/// only for those two clauses. Any other error, and `tableoid` (supported), pass through unchanged.
+fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: Option<u32>) -> PgError {
+    let Some(name) = name else { return e };
+    if e.sqlstate != SqlState::FEATURE_NOT_SUPPORTED || e.message != format!("system column \"{name}\" is not supported by PGArbor yet") {
+        return e;
+    }
+    // The CHECK error carries the column position; the generation-expression error carries none
+    // (recorded from PostgreSQL 18.6).
+    match ec.clause {
+        ExprClause::CheckConstraint => diag::with_position(
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("system column \"{name}\" reference in check constraint is invalid")),
+            pos,
+        ),
+        ExprClause::GeneratedColumn => {
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression"))
+        }
+        _ => e,
     }
 }
 
@@ -678,6 +702,22 @@ mod tests {
     }
 
     #[test]
+    fn system_column_clause_errors_match_pg() {
+        let unsupported = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system column \"xmin\" is not supported by PGArbor yet");
+        let check = clause_system_column_error(ExprCtx::check(), Some("xmin"), unsupported(), Some(32));
+        assert!(check.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
+        assert_eq!(check.message, "system column \"xmin\" reference in check constraint is invalid");
+        assert_eq!(check.position, Some(32));
+        let generated = clause_system_column_error(ExprCtx::generated(), Some("xmin"), unsupported(), Some(54));
+        assert!(generated.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
+        assert_eq!(generated.message, "cannot use system column \"xmin\" in column generation expression");
+        assert_eq!(generated.position, None);
+        let select = clause_system_column_error(ExprCtx::where_(), Some("xmin"), unsupported(), Some(8));
+        assert!(select.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(select.message, "system column \"xmin\" is not supported by PGArbor yet");
+    }
+
+    #[test]
     fn column_reference_in_default_is_rejected() {
         with_binder("a", |b, _| {
             let parts = [Ident::new("a")];
@@ -735,7 +775,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-08 (literal binding)"]
     fn nested_literal_is_int4() {
         with_binder("(1)", |b, e| {
             let out = bind_expr(b, e, ExprCtx::select_list()).expect("binds");
@@ -744,7 +783,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-08 (literal binding) and SQL-09 (coercion)"]
     fn unknown_literal_cast_to_bigint() {
         with_binder("('1')::bigint", |b, e| {
             let out = bind_expr(b, e, ExprCtx::select_list()).expect("binds");
@@ -753,7 +791,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07 (type resolution)"]
     fn unknown_cast_type_is_42704() {
         with_binder("1::notatype", |b, e| {
             let err = bind_expr(b, e, ExprCtx::select_list()).err().expect("rejected");
@@ -762,11 +799,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05 (column resolution)"]
     fn three_part_name_without_relation_is_42p01() {
-        with_binder("a.b.c", |b, e| {
-            let err = bind_expr(b, e, ExprCtx::select_list()).err().expect("rejected");
-            assert!(err.sqlstate == SqlState::UNDEFINED_TABLE);
-        });
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let statement = crate::parser::parse_one("select a.b.c").expect("parses");
+        let err = crate::binder::dispatch::bind_statement(&statement, &ctx).err().expect("rejected");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_TABLE);
+        assert_eq!(err.message, "missing FROM-clause entry for table \"b\"");
     }
 }

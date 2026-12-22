@@ -487,13 +487,12 @@ pub fn from_binary(buf: &[u8]) -> Result<Numeric> {
     }
     // value = text * 10^e
     let e = 4 * (weight - (nd as i64 - 1));
-    let scale: i64;
-    if e >= 0 {
+    let scale = if e >= 0 {
         text.extend(std::iter::repeat('0').take(e as usize));
-        scale = 0;
+        0
     } else {
-        scale = -e;
-    }
+        -e
+    };
     let mut v = BigInt::parse_bytes(text.as_bytes(), 10)
         .ok_or_else(|| bad_binary("invalid digit in external \"numeric\" value"))?;
     if sign == SIGN_NEG {

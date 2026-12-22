@@ -665,7 +665,12 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                RangeKind::Relation { .. } | RangeKind::Cte { .. } => {}
+                RangeKind::Relation { sample, .. } => {
+                    for e in sample.iter().flat_map(|s| s.exprs()) {
+                        self.expr(e, d)?;
+                    }
+                }
+                RangeKind::Cte { .. } => {}
             }
         }
         for item in &sel.from {
@@ -822,7 +827,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-04, SQL-10, SQL-16"]
     fn group_by_position_out_of_range_is_42p10() {
         match bind_query_sql("select 1 group by 5") {
             Err(e) => assert_eq!(e.message, "GROUP BY position 5 is not in select list"),
@@ -831,13 +835,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-04, SQL-10, SQL-16"]
     fn aggregate_in_group_by_ordinal_is_42803() {
         assert!(bind_query_sql("select count(*) group by 1").is_err());
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-04, SQL-10, SQL-16"]
     fn empty_grouping_set_is_single_empty_set() -> Result<()> {
         let q = bind_query_sql("select 1 group by ()")?;
         match &q.body {
@@ -851,7 +853,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01, SQL-04, SQL-10, SQL-16"]
     fn rollup_ordinals_expand_to_prefix_sets() -> Result<()> {
         let q = bind_query_sql("select 1, 2 group by rollup(1, 2)")?;
         match &q.body {

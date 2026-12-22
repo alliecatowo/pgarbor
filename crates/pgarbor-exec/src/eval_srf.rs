@@ -211,7 +211,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn generate_series_yields_rows() {
         with_executor(|ex| {
             let call = func_call(GENERATE_SERIES_INT4, "generate_series", vec![int4(1), int4(3)], true);
@@ -222,7 +221,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn generate_series_is_lazy() {
         with_executor(|ex| {
             let call = func_call(GENERATE_SERIES_INT4, "generate_series", vec![int4(1), int4(1_000_000_000)], true);
@@ -233,7 +231,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn generate_series_null_argument_yields_no_rows() {
         with_executor(|ex| {
             let null_arg = BoundExpr::null(TypeId::INT4);
@@ -245,7 +242,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-06"]
     fn unnest_array_yields_elements() {
         with_executor(|ex| {
             let arr = Array::from_vec(oids::INT4, vec![Datum::Int4(1), Datum::Int4(2)]);

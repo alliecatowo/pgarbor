@@ -24,7 +24,7 @@ use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
     CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
 };
-use pgarbor_common::{BranchId, PgError, Result};
+use pgarbor_common::{BranchId, Result};
 use pgarbor_core::BranchAdminOptions;
 use pgarbor_storage::CompactOptions;
 
@@ -311,7 +311,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn create_and_list_feature_branch() {
         let db = Database::in_memory().unwrap();
         let created = db.create_branch("feature", "main").unwrap();
@@ -322,7 +321,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn deleting_default_branch_fails() {
         let db = Database::in_memory().unwrap();
         assert!(db.delete_branch("main", false).is_err());

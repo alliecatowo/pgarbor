@@ -365,7 +365,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-13"]
     fn plan_union_all_of_three_selects_is_one_append() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {

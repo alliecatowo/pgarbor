@@ -965,7 +965,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-34"]
     fn jsonb_order() {
         let a = Datum::Jsonb(Jsonb::Null);
         let b = Datum::Jsonb(Jsonb::Bool(false));
@@ -973,7 +972,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-41"]
     fn enum_order_needs_labels() {
         // BuiltinTypeEnv has no user enums; exercised centrally with a catalog-backed env.
         assert!(is_orderable(env(), TypeId::BOOL).unwrap());

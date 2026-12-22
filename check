@@ -27,7 +27,7 @@ else
   export CARGO_TARGET_DIR="$dest"
 fi
 bash scripts/clean-builds.sh 2>/dev/null || true
-"${build[@]}" build --quiet --locked --offline -p pgarbor-cli --example embedded_case
+"${build[@]}" build --quiet --locked --offline -p pgarbor-cli --example embedded_case --bin pgarbor
 mkdir -p target/checks
 out=$(mktemp -d "$PWD/target/checks/run.XXXXXXXX")
 echo "Results in $out"

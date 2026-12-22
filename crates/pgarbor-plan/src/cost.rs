@@ -60,6 +60,7 @@ fn sane_rows(x: f64) -> f64 {
 pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
     let opts = &st.ctx.options;
     match &scan.source {
+        ScanSource::Sample { table, .. } => Ok(st.ctx.table_rows.get(&table.oid).copied().filter(|h| h.is_finite() && *h >= 0.0).unwrap_or(st.ctx.options.default_table_rows)),
         ScanSource::Table { table, is_virtual } => {
             if let Some(hint) = st.ctx.table_rows.get(&table.oid) {
                 if hint.is_finite() && *hint >= 0.0 {

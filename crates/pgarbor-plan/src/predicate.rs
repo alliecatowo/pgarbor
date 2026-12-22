@@ -1,0 +1,85 @@
+//! Proof that a scan's conditions imply a partial index predicate (PG `predtest.c`, the common
+//! forms). The answer is conservative: `false` means "not proven". Only constants take part in the
+//! proof, never parameter values, so the result holds for every execution of a generic plan.
+
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
+use pgarbor_types::Datum;
+
+use crate::index::strip_relabel;
+
+/// Whether every row passing all of `quals` also passes `clause`.
+pub(crate) fn implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+    if quals.contains(clause) {
+        return true;
+    }
+    if let ExprKind::Bool(b) = &clause.kind {
+        match b.op {
+            BoolOp::And => return b.args.iter().all(|a| implied_by(quals, a)),
+            BoolOp::Or if b.args.iter().any(|a| implied_by(quals, a)) => return true,
+            _ => {}
+        }
+    }
+    quals.iter().any(|q| match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::And => implied_by(&b.args, clause),
+        // Every arm of the OR must imply the clause on its own.
+        ExprKind::Bool(b) if b.op == BoolOp::Or => {
+            b.args.iter().all(|a| implied_by(std::slice::from_ref(a), clause))
+        }
+        _ => atom_implies(q, clause),
+    })
+}
+
+/// One indivisible condition implying another.
+fn atom_implies(qual: &BoundExpr, clause: &BoundExpr) -> bool {
+    match &clause.kind {
+        // A strict condition on x is never true when x is null.
+        ExprKind::NullTest(t) if !t.is_null && !t.row_semantics => {
+            let x = strip_relabel(&t.arg);
+            match &qual.kind {
+                ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strip_relabel(a) == x),
+                ExprKind::ScalarArrayOp(s) => s.use_or && s.op.strict && strip_relabel(&s.left) == x,
+                _ => false,
+            }
+        }
+        _ => match (int_comparison(qual), int_comparison(clause)) {
+            (Some((x, qop, q)), Some((y, cop, c))) if x == y => match (qop, cop) {
+                ("=", "=") => q == c,
+                ("=", "<>") => q != c,
+                ("=", "<") => q < c,
+                ("=", "<=") => q <= c,
+                ("=", ">") => q > c,
+                ("=", ">=") => q >= c,
+                (">", ">") | (">", ">=") | (">=", ">=") => q >= c,
+                (">=", ">") => q > c,
+                ("<", "<") | ("<", "<=") | ("<=", "<=") => q <= c,
+                ("<=", "<") => q < c,
+                _ => false,
+            },
+            _ => false,
+        },
+    }
+}
+
+/// `(x, operator, constant)` for a comparison of `x` with an integer constant.
+fn int_comparison(e: &BoundExpr) -> Option<(&BoundExpr, &str, i64)> {
+    let ExprKind::Op(o) = &e.kind else { return None };
+    let [l, r] = o.args.as_slice() else { return None };
+    let constant = |e: &BoundExpr| match &e.kind {
+        ExprKind::Const(Datum::Int2(v)) => Some(i64::from(*v)),
+        ExprKind::Const(Datum::Int4(v)) => Some(i64::from(*v)),
+        ExprKind::Const(Datum::Int8(v)) => Some(*v),
+        _ => None,
+    };
+    let name = o.op.name.as_str();
+    if let Some(c) = constant(r) {
+        return Some((strip_relabel(l), name, c));
+    }
+    let commuted = match name {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        other => other,
+    };
+    Some((strip_relabel(r), commuted, constant(l)?))
+}

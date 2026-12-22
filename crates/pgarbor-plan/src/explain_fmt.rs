@@ -406,6 +406,12 @@ impl<'a> Builder<'a> {
         let verbose = self.opts.verbose;
         let (name, extra): (&str, Vec<(&'static str, Val)>) = match &node.kind {
             NodeKind::Result(_) => ("Result", Vec::new()),
+            NodeKind::SeqScan(s) if s.sample.is_some() => {
+                if self.opts.format != ExplainFormat::Text {
+                    return Err(PgError::unimplemented("SQL-23", "EXPLAIN of TABLESAMPLE in a non-text format"));
+                }
+                ("Sample Scan", table_extra(&s.table, verbose))
+            }
             NodeKind::SeqScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::IndexScan(s) => {
                 let dir = match s.direction {
@@ -529,7 +535,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.exprs.iter());
             v.extend(n.one_time_filter.iter());
         }
-        NodeKind::SeqScan(n) => v.extend(n.filter.iter()),
+        NodeKind::SeqScan(n) => {
+            v.extend(n.sample.iter().flat_map(|s| s.exprs()));
+            v.extend(n.filter.iter());
+        }
         NodeKind::IndexScan(n) => {
             for k in &n.bounds.eq {
                 match k {
@@ -956,7 +965,7 @@ mod tests {
             col_types: Vec::new(),
         };
         let mut root = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: Vec::new() }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: Vec::new(), sample: None }),
             Vec::new(),
         );
         root.props.push(Prop { key: "Filter".to_string(), value: PropValue::Text("(a = 5)".to_string()) });
@@ -1142,7 +1151,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-15"]
     fn text_seq_scan_from_plan_uses_node_label() {
         let lines = render(&seq_scan_plan(), &opts(false)).expect("render");
         assert_eq!(lines, vec!["Seq Scan on t".to_string(), "  Filter: (a = 5)".to_string()]);

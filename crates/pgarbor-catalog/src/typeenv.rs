@@ -144,7 +144,7 @@ fn invalid_name_syntax() -> PgError {
     PgError::new(SqlState::INVALID_NAME, "invalid name syntax")
 }
 
-fn parse_names(s: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_names(s: &str) -> Result<Vec<String>> {
     split_qualified(s).ok_or_else(invalid_name_syntax)
 }
 

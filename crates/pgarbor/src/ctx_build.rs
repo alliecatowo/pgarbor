@@ -115,7 +115,8 @@ impl Session {
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_session(self.session_user_oid, self.database_oid)
                 .with_row_security(guc_derive::row_security(&self.guc)?)
-                .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?);
+                .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+                .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid));
             self.env = Some(env.clone());
             return Ok(env);
         }
@@ -161,7 +162,8 @@ impl Session {
                 if candidate.search_path() == old.search_path()
                     && candidate.creation_namespace().ok() == old.creation_namespace().ok()
                 {
-                    return Ok(old.clone().with_committed(Some(committed)));
+                    let catalogs = crate::table_at::catalogs(&self.db, &sp, user);
+                    return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
                 }
             }
         }
@@ -175,7 +177,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed));
+        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid));
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -386,7 +388,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-05"]
     fn refresh_env_without_transaction_fails_xx000() {
         let db = Database::in_memory().expect("in-memory database");
         let mut s = db.session("main", SessionOptions::default()).expect("session");

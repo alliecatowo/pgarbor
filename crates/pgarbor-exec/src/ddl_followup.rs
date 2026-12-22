@@ -88,6 +88,7 @@ pub fn run_followups(
                 }
                 rewritten.push(*table);
                 let rw: &[ColumnRewrite] = if rewrite_table_oid == Some(*table) { rewrites } else { &[] };
+                crate::event_trigger::table_rewrite(&mut *cx)?;
                 rewrite_table(&mut *cx, *table, rw)?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,

@@ -484,7 +484,7 @@ mod tests {
             }
             PageKind::Internal => {
                 let v = InternalView::parse(page, &pg.payload).unwrap();
-                assert!(v.len() >= 1, "internal node without separators");
+                assert!(!v.is_empty(), "internal node without separators");
                 let mut level = None;
                 for c in 0..v.num_children() {
                     let clo = if c == 0 { lo } else { Some(v.key(c - 1)) };
