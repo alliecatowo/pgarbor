@@ -269,6 +269,7 @@ fn stage_statement(
         strict_check::check(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
+        let toks = crate::parser_returning::mark_returning_options(toks, src)?;
         let toks = rewrite_like_clauses(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = comment_dollar_text(toks);
@@ -4925,35 +4926,6 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
     Ok(())
 }
 
-/// `RETURNING WITH (OLD [AS] a, NEW [AS] b)` (gram.y `returning_with_clause`) is PostgreSQL 18 grammar that
-/// sqlparser 0.63 does not read; the binder has no OLD/NEW row versions yet (lease SQL-28), so it fails here
-/// with that 0A000 at the `WITH` instead of a syntax error.
-fn reject_returning_with_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
-    for i in 0..toks.len() {
-        if !word(i, "RETURNING") {
-            continue;
-        }
-        let Some(with) = next_significant(toks, i + 1) else { continue };
-        if !word(with, "WITH") {
-            continue;
-        }
-        let Some(open) = next_significant(toks, with + 1) else { continue };
-        if !matches!(toks[open].token, Token::LParen) {
-            continue;
-        }
-        let Some(first) = next_significant(toks, open + 1) else { continue };
-        if word(first, "OLD") || word(first, "NEW") {
-            let err = PgError::unimplemented("SQL-01", "RETURNING WITH (OLD AS ..., NEW AS ...)");
-            return Err(match src.char_pos(toks[with].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// `expr IS [NOT] DOCUMENT` and `XMLPARSE ( DOCUMENT|CONTENT expr [PRESERVE|STRIP WHITESPACE] )` (gram.y
 /// `a_expr IS DOCUMENT_P`, `XMLPARSE '(' document_or_content a_expr xml_whitespace_option ')'`). sqlparser has
 /// neither form, and the xml type has no implementation yet (TYP-42), so both are 0A000 at the keyword instead of
@@ -5601,7 +5573,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
-    reject_returning_with_alias(&toks, src)?;
     reject_using_alias(&toks, src)?;
     reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
@@ -6359,9 +6330,10 @@ mod tests {
 
 
     #[test]
-    fn returning_with_old_new_alias_is_leased_unimplemented() {
-        let r = parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
+    fn returning_with_old_new_alias_parses() {
+        assert!(parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a").is_ok());
+        let r = parse("DELETE FROM t RETURNING WITH (OLD o) o.a");
+        assert!(matches!(r, Err(ref e) if e.message == "syntax error at or near \"o\""));
     }
 
 

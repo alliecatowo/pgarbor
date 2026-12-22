@@ -527,8 +527,17 @@ fn bind_column_defs(b: &mut Binder, defs: &[ColumnDef], partition_parent: Option
             columns.push(column);
             continue;
         }
-        let pos = b.pos_span(def.name.span.clone());
-        let resolved = types::resolve_data_type(b, &def.data_type, pos)?;
+        // Type errors (42704, typmod 22023) point at the type name (PG's `typeName->location`), which
+        // is the first token after the column name.
+        let type_pos = b.src.byte_offset(def.name.span.end).map(|start| {
+            let bytes = b.src.text().as_bytes();
+            let mut i = start;
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            b.src.pos_of_byte(i)
+        });
+        let resolved = types::resolve_data_type(b, &def.data_type, type_pos)?;
         if types::is_pseudo_type(resolved.id.oid) {
             let tn = b.type_name(resolved.id.clone());
             return Err(PgError::new(

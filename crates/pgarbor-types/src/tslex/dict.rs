@@ -1,0 +1,415 @@
+//! Dictionary templates: option handling and single-token lexization (`dict_simple.c`,
+//! `dict_snowball.c`, `dict_synonym.c`, `dict_ispell.c`, `dict_thesaurus.c`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pgarbor_common::{PgError, Result, SqlState};
+
+use super::files;
+use super::ispell::Ispell;
+use super::thesaurus::Thesaurus;
+
+/// Longest token a Snowball stemmer is applied to, in bytes.
+const MAX_STEMMED_BYTES: usize = 1000;
+
+/// One lexeme produced by a dictionary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lexeme {
+    pub text: String,
+    /// Alternative readings of one token are numbered; 0 when there is only one.
+    pub variant: u16,
+    /// Match as a prefix in a query (`supernov:*`).
+    pub prefix: bool,
+    /// This lexeme starts at the position after the previous one.
+    pub add_position: bool,
+}
+
+impl Lexeme {
+    pub(super) fn new(text: impl Into<String>) -> Self {
+        Lexeme { text: text.into(), variant: 0, prefix: false, add_position: false }
+    }
+}
+
+/// Value of a dictionary option. Numbers are stored unquoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Text(String),
+    Number(String),
+}
+
+/// One `name [= value]` option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DictOption {
+    pub name: String,
+    pub value: Option<OptionValue>,
+}
+
+impl DictOption {
+    fn string(&self) -> Result<&str> {
+        match &self.value {
+            Some(OptionValue::Text(s) | OptionValue::Number(s)) => Ok(s),
+            None => Err(requires(&self.name, "parameter")),
+        }
+    }
+
+    /// `defGetBoolean`.
+    fn boolean(&self) -> Result<bool> {
+        match &self.value {
+            None => Ok(true),
+            Some(OptionValue::Number(n)) if n == "0" => Ok(false),
+            Some(OptionValue::Number(n)) if n == "1" => Ok(true),
+            Some(OptionValue::Text(s)) if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") => Ok(true),
+            Some(OptionValue::Text(s)) if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") => Ok(false),
+            _ => Err(requires(&self.name, "Boolean value")),
+        }
+    }
+}
+
+fn requires(name: &str, what: &str) -> PgError {
+    PgError::new(SqlState::SYNTAX_ERROR, format!("{name} requires a {what}"))
+}
+
+fn invalid(message: impl Into<String>) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, message)
+}
+
+fn once<T>(slot: &mut Option<T>, label: &str, value: impl FnOnce() -> Result<T>) -> Result<()> {
+    if slot.is_some() {
+        return Err(invalid(format!("multiple {label} parameters")));
+    }
+    *slot = Some(value()?);
+    Ok(())
+}
+
+/// The `dictinitoption` text of `pg_ts_dict`. `quote` is `quote_identifier`.
+pub fn serialize_options(options: &[DictOption], quote: impl Fn(&str) -> Result<String>) -> Result<Option<String>> {
+    let mut out = Vec::with_capacity(options.len());
+    for option in options {
+        let value = match &option.value {
+            Some(OptionValue::Number(n)) => n.clone(),
+            _ => {
+                let s = option.string()?;
+                let escape = if s.contains('\\') { "E" } else { "" };
+                format!("{escape}'{}'", s.replace('\'', "''").replace('\\', "\\\\"))
+            }
+        };
+        out.push(format!("{} = {value}", quote(&option.name)?));
+    }
+    Ok((!out.is_empty()).then(|| out.join(", ")))
+}
+
+/// Inverse of [`serialize_options`].
+pub fn deserialize_options(text: &str) -> Result<Vec<DictOption>> {
+    let corrupt = || PgError::internal(format!("invalid dictionary option list: \"{text}\""));
+    let mut rest = text.trim_start();
+    let mut out = Vec::new();
+    // Read a quoted run, where a doubled quote stands for itself.
+    fn quoted(rest: &mut &str, quote: char, backslashes: bool) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = rest.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c == quote || (backslashes && c == '\\') {
+                if chars.peek().is_some_and(|&(_, next)| next == c) {
+                    out.push(c);
+                    chars.next();
+                    continue;
+                }
+                if c == quote {
+                    *rest = &rest[i + c.len_utf8()..];
+                    return Some(out);
+                }
+            }
+            out.push(c);
+        }
+        None
+    }
+    while !rest.is_empty() {
+        let name = if let Some(after) = rest.strip_prefix('"') {
+            rest = after;
+            quoted(&mut rest, '"', false).ok_or_else(corrupt)?
+        } else {
+            let end = rest.find(|c: char| c == '=' || c.is_whitespace()).ok_or_else(corrupt)?;
+            let name = rest[..end].to_owned();
+            rest = &rest[end..];
+            name
+        };
+        rest = rest.trim_start().strip_prefix('=').ok_or_else(corrupt)?.trim_start();
+        let value = if let Some(after) = rest.strip_prefix("E'") {
+            rest = after;
+            OptionValue::Text(quoted(&mut rest, '\'', true).ok_or_else(corrupt)?)
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            rest = after;
+            OptionValue::Text(quoted(&mut rest, '\'', false).ok_or_else(corrupt)?)
+        } else {
+            let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
+            let value = rest[..end].to_owned();
+            rest = &rest[end..];
+            OptionValue::Number(value)
+        };
+        out.push(DictOption { name, value: Some(value) });
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+    }
+    Ok(out)
+}
+
+/// The builtin dictionary templates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Template {
+    Simple,
+    Synonym,
+    Ispell,
+    Thesaurus,
+    Snowball,
+}
+
+/// Lower case as the builtin `C.UTF-8` locale maps it (one character to one character).
+pub(super) fn lower(text: &str) -> String {
+    text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
+fn stop_words(name: &str) -> Result<BTreeSet<String>> {
+    let text = files::read(name, "stop", "stop-word")?;
+    Ok(text.lines().filter_map(|line| line.split_whitespace().next()).map(lower).collect())
+}
+
+/// The stemming algorithm of a `language`. PostgreSQL 18 carries Snowball of the 2.2 era.
+/// `rust-stemmers` reproduces it exactly for the languages Snowball has revised since; `frostem`
+/// (current Snowball) covers the rest, with [`stem`] undoing its revisions.
+#[derive(Clone, Copy)]
+pub enum Algorithm {
+    Old(rust_stemmers::Algorithm),
+    New(frostem::Algorithm),
+}
+
+impl std::fmt::Debug for Algorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Algorithm")
+    }
+}
+
+fn algorithm(language: &str) -> Option<Algorithm> {
+    use frostem::Algorithm as N;
+    use rust_stemmers::Algorithm as O;
+    use Algorithm::{New, Old};
+    const LANGUAGES: &[(&str, Algorithm)] = &[
+        ("arabic", Old(O::Arabic)),
+        ("armenian", New(N::Armenian)),
+        ("basque", New(N::Basque)),
+        ("catalan", New(N::Catalan)),
+        ("danish", Old(O::Danish)),
+        // PostgreSQL 18's "dutch" is the Porter-style stemmer upstream has since renamed.
+        ("dutch", New(N::DutchPorter)),
+        ("english", Old(O::English)),
+        ("estonian", New(N::Estonian)),
+        ("finnish", Old(O::Finnish)),
+        ("french", New(N::French)),
+        ("german", New(N::German)),
+        ("greek", Old(O::Greek)),
+        ("hindi", New(N::Hindi)),
+        ("hungarian", New(N::Hungarian)),
+        ("indonesian", New(N::Indonesian)),
+        ("irish", New(N::Irish)),
+        ("italian", New(N::Italian)),
+        ("lithuanian", New(N::Lithuanian)),
+        ("nepali", New(N::Nepali)),
+        ("norwegian", Old(O::Norwegian)),
+        ("porter", New(N::Porter)),
+        ("portuguese", New(N::Portuguese)),
+        ("romanian", New(N::Romanian)),
+        ("russian", New(N::Russian)),
+        ("serbian", New(N::Serbian)),
+        ("spanish", New(N::Spanish)),
+        ("swedish", Old(O::Swedish)),
+        ("tamil", Old(O::Tamil)),
+        ("turkish", New(N::Turkish)),
+        ("yiddish", New(N::Yiddish)),
+    ];
+    LANGUAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)).map(|(_, a)| *a)
+}
+
+/// Stem a lower-cased word. An empty stem leaves the word as it was.
+fn stem(algorithm: Algorithm, word: &str) -> String {
+    let stemmed = match algorithm {
+        Algorithm::Old(old) => rust_stemmers::Stemmer::create(old).stem(word).into_owned(),
+        Algorithm::New(new) => {
+            let stemmer = frostem::Stemmer::new(new);
+            match new {
+                // Newer German removes an "et" ending. A trailing "q" matches no suffix, so
+                // stemming with it applies only the spelling normalization.
+                frostem::Algorithm::German if word.ends_with("et") => {
+                    let mut out = stemmer.stem(&format!("{word}q")).into_owned();
+                    out.pop();
+                    out
+                }
+                // PostgreSQL drops an apostrophe and what follows before stemming, and leaves
+                // a word that starts with one alone.
+                frostem::Algorithm::Turkish if word.contains('\'') => match word.split_once('\'') {
+                    Some((head, _)) if !head.is_empty() => stemmer.stem(head).into_owned(),
+                    _ => String::new(),
+                },
+                _ => stemmer.stem(word).into_owned(),
+            }
+        }
+    };
+    if stemmed.is_empty() {
+        word.to_owned()
+    } else {
+        stemmed
+    }
+}
+
+/// An initialized dictionary.
+#[derive(Debug)]
+pub enum Dictionary {
+    Simple { stop: BTreeSet<String>, accept: bool },
+    Snowball { algorithm: Algorithm, stop: BTreeSet<String> },
+    Synonym { words: BTreeMap<String, (String, bool)>, case_sensitive: bool },
+    Ispell { ispell: Box<Ispell>, stop: BTreeSet<String> },
+    Thesaurus(Box<Thesaurus>),
+}
+
+impl Dictionary {
+    /// The template's init function. `subdictionary` resolves the `Dictionary` option of a
+    /// thesaurus.
+    pub fn build(
+        template: Template,
+        options: &[DictOption],
+        subdictionary: &dyn Fn(&str) -> Result<Dictionary>,
+    ) -> Result<Dictionary> {
+        match template {
+            Template::Simple => {
+                let (mut stop, mut accept) = (None, None);
+                for option in options {
+                    match option.name.as_str() {
+                        "stopwords" => once(&mut stop, "StopWords", || stop_words(option.string()?))?,
+                        "accept" => once(&mut accept, "Accept", || option.boolean())?,
+                        other => return Err(invalid(format!("unrecognized simple dictionary parameter: \"{other}\""))),
+                    }
+                }
+                Ok(Dictionary::Simple { stop: stop.unwrap_or_default(), accept: accept.unwrap_or(true) })
+            }
+            Template::Snowball => {
+                let (mut stop, mut language) = (None, None);
+                for option in options {
+                    match option.name.as_str() {
+                        "stopwords" => once(&mut stop, "StopWords", || stop_words(option.string()?))?,
+                        "language" => once(&mut language, "Language", || {
+                            let name = option.string()?;
+                            algorithm(name).ok_or_else(|| {
+                                PgError::new(
+                                    SqlState::UNDEFINED_OBJECT,
+                                    format!("no Snowball stemmer available for language \"{name}\" and encoding \"UTF8\""),
+                                )
+                            })
+                        })?,
+                        other => return Err(invalid(format!("unrecognized Snowball parameter: \"{other}\""))),
+                    }
+                }
+                let algorithm = language.ok_or_else(|| invalid("missing Language parameter"))?;
+                Ok(Dictionary::Snowball { algorithm, stop: stop.unwrap_or_default() })
+            }
+            Template::Synonym => {
+                let (mut file, mut case_sensitive) = (None, false);
+                for option in options {
+                    match option.name.as_str() {
+                        "synonyms" => file = Some(option.string()?),
+                        "casesensitive" => case_sensitive = option.boolean()?,
+                        other => return Err(invalid(format!("unrecognized synonym parameter: \"{other}\""))),
+                    }
+                }
+                let file = file.ok_or_else(|| invalid("missing Synonyms parameter"))?;
+                let mut words = BTreeMap::new();
+                for line in files::read(file, "syn", "synonym")?.lines() {
+                    let mut fields = line.split_whitespace();
+                    let (Some(word), Some(replacement)) = (fields.next(), fields.next()) else {
+                        continue;
+                    };
+                    let (replacement, prefix) = match replacement.strip_suffix('*') {
+                        Some(stem) => (stem, true),
+                        None => (replacement, false),
+                    };
+                    let fold = |s: &str| if case_sensitive { s.to_owned() } else { lower(s) };
+                    words.insert(fold(word), (fold(replacement), prefix));
+                }
+                Ok(Dictionary::Synonym { words, case_sensitive })
+            }
+            Template::Ispell => {
+                let (mut dict, mut affix, mut stop) = (None, None, None);
+                for option in options {
+                    match option.name.as_str() {
+                        "dictfile" => once(&mut dict, "DictFile", || {
+                            files::read(option.string()?, "dict", "dictionary")
+                        })?,
+                        "afffile" => once(&mut affix, "AffFile", || {
+                            files::read(option.string()?, "affix", "affix")
+                        })?,
+                        "stopwords" => once(&mut stop, "StopWords", || stop_words(option.string()?))?,
+                        other => return Err(invalid(format!("unrecognized Ispell parameter: \"{other}\""))),
+                    }
+                }
+                let affix = affix.ok_or_else(|| invalid("missing AffFile parameter"))?;
+                let dict = dict.ok_or_else(|| invalid("missing DictFile parameter"))?;
+                Ok(Dictionary::Ispell {
+                    ispell: Box::new(Ispell::load(dict, affix)?),
+                    stop: stop.unwrap_or_default(),
+                })
+            }
+            Template::Thesaurus => {
+                let (mut file, mut sub) = (None, None);
+                for option in options {
+                    match option.name.as_str() {
+                        "dictfile" => once(&mut file, "DictFile", || {
+                            files::read(option.string()?, "ths", "thesaurus")
+                        })?,
+                        "dictionary" => once(&mut sub, "Dictionary", || option.string())?,
+                        other => return Err(invalid(format!("unrecognized Thesaurus parameter: \"{other}\""))),
+                    }
+                }
+                let file = file.ok_or_else(|| invalid("missing DictFile parameter"))?;
+                let sub = sub.ok_or_else(|| invalid("missing Dictionary parameter"))?;
+                Ok(Dictionary::Thesaurus(Box::new(Thesaurus::load(file, subdictionary(sub)?)?)))
+            }
+        }
+    }
+
+    /// What `ts_lexize` reports for one token: `None` when the token is not recognized, an empty
+    /// list for a stop word.
+    pub fn lexize(&self, token: &str) -> Option<Vec<Lexeme>> {
+        match self {
+            Dictionary::Simple { stop, accept } => {
+                let word = lower(token);
+                if word.is_empty() || stop.contains(&word) {
+                    Some(Vec::new())
+                } else {
+                    accept.then(|| vec![Lexeme::new(word)])
+                }
+            }
+            Dictionary::Snowball { algorithm, stop } => {
+                let word = lower(token);
+                if token.len() > MAX_STEMMED_BYTES {
+                    Some(vec![Lexeme::new(word)])
+                } else if word.is_empty() || stop.contains(&word) {
+                    Some(Vec::new())
+                } else {
+                    Some(vec![Lexeme::new(stem(*algorithm, &word))])
+                }
+            }
+            Dictionary::Synonym { words, case_sensitive } => {
+                let found = if *case_sensitive { words.get(token) } else { words.get(&lower(token)) };
+                found.map(|(text, prefix)| vec![Lexeme { prefix: *prefix, ..Lexeme::new(text.clone()) }])
+            }
+            Dictionary::Ispell { ispell, stop } => {
+                if token.is_empty() {
+                    return None;
+                }
+                let mut found = ispell.normalize(&lower(token));
+                if found.is_empty() {
+                    return None;
+                }
+                found.retain(|lexeme| !stop.contains(&lexeme.text));
+                Some(found)
+            }
+            Dictionary::Thesaurus(thesaurus) => thesaurus.lexize(token),
+        }
+    }
+}

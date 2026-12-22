@@ -21,7 +21,7 @@ use sqlparser::ast::{Ident, Statement};
 
 use super::context::Binder;
 use super::from::relation_range_entry;
-use super::scope::{add_range_entry, NsColumn, NsItem};
+use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
@@ -361,6 +361,7 @@ pub fn open_view_target(
         cols_visible: true,
         lateral_only: false,
         lateral_ok: false,
+        view: Some(ViewRow { oid: rel.oid, rowtype: rel.rowtype }),
     });
     let target = build_target_table(b, rel, bind_defaults)?;
     Ok((target, rt))

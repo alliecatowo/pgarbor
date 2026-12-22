@@ -6,7 +6,7 @@
 //!   40001 `could not serialize access due to concurrent update`; else quals must still hold on `latest`).
 //!   Then [`apply_delete`] and return the DELETED image (the RETURNING input).
 //! * [`apply_delete`] (also used by FK cascades): `rowstore::delete_heap` + `index_maint::delete_entries`
-//!   (entries are recomputed from `old_row`, which must be the exact stored image) + `fk::after_delete`
+//!   (entries are recomputed from `old_row`, which must be the exact stored image) + `after::queue_row_events`
 //!   (parent-side actions: NO ACTION/RESTRICT checks, CASCADE, SET NULL/DEFAULT). Returns whether the
 //!   heap key existed.
 use pgarbor_common::{PgError, Result, SqlState};
@@ -18,7 +18,7 @@ use pgarbor_types::Datum;
 use crate::dml_update::EpqPolicy;
 use crate::error;
 use crate::eval;
-use crate::fk;
+use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::Executor;
@@ -80,7 +80,7 @@ pub fn delete_one(
     Ok(Some(old))
 }
 
-/// Remove a heap row, its index entries and run the parent-side foreign-key actions (module docs).
+/// Remove a heap row and its index entries and queue its AFTER events (module docs).
 /// `old_row` must be the exact stored image of row `rowid` (index entries are recomputed from it).
 /// Returns `false` (and does nothing else) when the heap key does not exist in the transaction view.
 pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<bool> {
@@ -95,7 +95,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
         return Ok(false);
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
-    fk::after_delete(ex, td, old_row)?;
+    after::queue_row_events(ex, td, rowid, Some(old_row), None, &[])?;
     Ok(true)
 }
 

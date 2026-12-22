@@ -449,6 +449,12 @@ impl Session {
                 };
                 self.set_session_auth_impl(user.as_deref(), scope)?;
             }
+            "default_text_search_config" if values.is_some() => {
+                // The value names a catalog object; it is stored schema-qualified.
+                let values = values.unwrap_or_default();
+                let value = self.refresh_env()?.ts_config_setting(&single_value(name, &values)?)?;
+                self.guc.set_internal(name, &value, scope)?;
+            }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
             _ => match values {
