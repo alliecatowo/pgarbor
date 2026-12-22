@@ -284,3 +284,21 @@ fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
     fails(s, "ALTER TABLE a ADD PRIMARY KEY USING INDEX a_i", "42P16", "primary keys cannot use NULLS NOT DISTINCT indexes");
     execute(s, "ALTER TABLE a ADD UNIQUE USING INDEX a_i");
 }
+
+#[test]
+fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TEMP TABLE tp (i int)");
+    execute(s, "CREATE TEMP TABLE tc (i int)");
+    execute(s, "CREATE TABLE permanent (i int)");
+    execute(s, "CREATE UNLOGGED TABLE unlogged (i int)");
+    for child in ["permanent", "unlogged"] {
+        let sql = format!("ALTER TABLE {child} INHERIT tp");
+        fails(s, &sql, "42809", "cannot inherit from temporary relation \"tp\"");
+    }
+    execute(s, "ALTER TABLE tc INHERIT tp");
+    execute(s, "ALTER TABLE tc NO INHERIT tp");
+    execute(s, "ALTER TABLE tc INHERIT permanent");
+}
