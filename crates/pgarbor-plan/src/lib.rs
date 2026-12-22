@@ -15,7 +15,7 @@
 //! | data | [`plan`] (physical plan, the exec contract), [`logical`], [`context`] |
 //! | logical build | [`build`], [`build_dml`], [`cte`] |
 //! | rewrites | [`simplify`], [`pushdown`], [`subplan`] |
-//! | physical choices | [`planner`], [`index`], [`join`], [`agg`], [`window`], [`sort_limit`], [`setop`], [`cost`] |
+//! | physical choices | [`planner`], [`index`], [`join`], [`agg`], [`window`], [`sort_limit`], [`setop`], [`cost`], [`wanted`] |
 //! | finalization | [`setrefs`] |
 //! | EXPLAIN | [`explain`], [`explain_fmt`] |
 #![allow(clippy::too_many_arguments)]
@@ -37,6 +37,7 @@ pub mod inherit;
 pub mod inline;
 pub mod join;
 pub mod logical;
+mod minmax;
 pub mod plan;
 pub mod planner;
 mod relstats;
@@ -48,6 +49,7 @@ pub mod simplify;
 pub mod sort_limit;
 pub mod subplan;
 mod tid;
+pub mod wanted;
 pub mod window;
 
 pub use context::{PlanContext, PlanOptions};

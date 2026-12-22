@@ -246,7 +246,9 @@ impl Session {
     ) -> Result<PlanContext<'a>> {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
-        options.fast_start = self.cursor_positions.is_some();
+        if self.cursor_positions.is_some() {
+            options.cursor_fraction = guc_derive::cursor_fraction(&self.guc)?;
+        }
         Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default(), functions: FunctionInlining::new(move || self.bind_context(env, Vec::new()).map(Into::into)) })
     }
 

@@ -720,6 +720,10 @@ fn try_bitmap_nested_loop(st: &mut PlannerState, j: &LogicalJoin, residual: &[Bo
         let Some(lookup) = bitmap_lookup(st, inner, residual)? else { continue };
         let outer = planner::plan_logical(st, outer)?;
         let mut inner = planner::plan_logical(st, &lookup.inner)?;
+        if !matches!(inner.kind, NodeKind::BitmapHeapScan(_)) {
+            // The table is so small that reading all of it is cheaper than the index.
+            continue;
+        }
         let mut params: Vec<BoundExpr> = Vec::new();
         map_exprs_in_node(&mut inner, &mut |x: BoundExpr| {
             let ExprKind::Column(c) = &x.kind else { return Ok(x) };

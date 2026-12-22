@@ -23,6 +23,7 @@ use crate::logical::{LogicalPlan, LogicalScan, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
 use crate::planner::rowid_slot;
 use crate::subplan;
+use crate::wanted::Wanted;
 
 /// Parent attnum -> member attnum (by column name), `None` for dropped parent columns.
 pub fn attribute_map(parent: &Relation, member: &Relation) -> Vec<Option<i16>> {
@@ -112,7 +113,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                 None => None,
             },
         };
-        let mut node = index::choose_scan(st, &mscan, None, false)?;
+        let mut node = index::choose_scan(st, &mscan, &Wanted::default())?;
         node.vars = mrel
             .columns
             .iter()

@@ -45,7 +45,7 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 
 use crate::agg;
@@ -61,6 +61,7 @@ use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
+use crate::wanted::{Share, Wanted};
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
@@ -93,7 +94,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     let mut st = PlannerState::new(ctx);
     let (mut root, kind, output) = match stmt {
         BoundStatement::Query(q) => {
-            let root = plan_query_node(&mut st, q)?;
+            let root = plan_query_share(&mut st, q, ctx.options.cursor_fraction)?;
             (root, PlanKind::Select, output_columns(q))
         }
         BoundStatement::Insert(_)
@@ -137,8 +138,19 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
 /// Plan a query (SELECT) into its physical root node (steps 3 of the module docs, without
 /// finalization). Also used for sub-plans, CTAS sources and INSERT ... SELECT sources.
 pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode> {
-    let lp = build::build_query(st, q)?;
-    plan_logical(st, &lp)
+    plan_query_share(st, q, 0.0)
+}
+
+/// [`plan_query_node`] for a query of which only the share `fraction` is read (`Share::fraction`).
+pub(crate) fn plan_query_share(st: &mut PlannerState, q: &BoundQuery, fraction: f64) -> Result<PlanNode> {
+    // An expression of a node that has not planned its input yet may hold the query.
+    let outer = st.wanted.take();
+    let planned = build::build_query(st, q).and_then(|lp| {
+        st.wanted = Some(Wanted::some(Share { fraction, ..Share::default() }));
+        plan_logical(st, &lp)
+    });
+    st.wanted = outer;
+    planned
 }
 
 /// Physical conversion of a logical plan (module docs).
@@ -257,6 +269,19 @@ fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
 // ---------------------------------------------------------------------------------------------
 
 fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
+    let wanted = st.wanted.take();
+    let passes_on = match &lp.node {
+        LogicalNode::Project(p) => !p.has_srf,
+        LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
+        LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
+    };
+    if passes_on {
+        st.wanted = wanted;
+    } else if let Some(Wanted { keys, .. }) = wanted.filter(|_| matches!(lp.node, LogicalNode::Project(_))) {
+        // How many rows a set-returning function makes of one is not known.
+        st.wanted = Some(Wanted { keys, ..Wanted::default() });
+    }
     match &lp.node {
         LogicalNode::Scan(scan) => plan_scan(st, lp, scan),
         LogicalNode::Join(j) => {
@@ -285,7 +310,8 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::Sort(s) => {
-            let mut node = sort_limit::plan_sort(st, s, None)?;
+            let share = st.wanted.take().map_or_else(Share::default, |w| w.share());
+            let mut node = sort_limit::plan_sort(st, s, share, None)?;
             fill_layout(&mut node, lp);
             Ok(node)
         }
@@ -310,6 +336,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
 
 /// Leaf scans (module docs, `Scan`).
 fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Result<PlanNode> {
+    let wanted = st.wanted.take().unwrap_or_default();
     let processed;
     let source = match &scan.source {
         ScanSource::Sample { table, sample } => {
@@ -338,7 +365,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual {
                 st.note_relation(table.oid)?;
             }
-            let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+            let mut quals = scan.quals.clone();
+            drop_null_tests(st, scan, &mut quals);
+            let quals = subplan::process_sublinks_in(st, quals)?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
@@ -348,12 +377,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 reads: scan.reads.clone(),
             };
             let never = is_const_false(&scan_with_quals.quals);
-            let wanted = st
-                .wanted_order
-                .as_ref()
-                .filter(|(level, rt, _)| (*level, *rt) == (lp.level, scan.rt_index))
-                .map(|(.., keys)| keys.clone());
-            let mut node = index::choose_scan(st, &scan_with_quals, wanted.as_deref(), wanted.is_some())?;
+            let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
@@ -533,6 +557,34 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 }
 
 /// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
+/// Decide the tests for NULL among the conditions of a table scan that ask about a column that cannot be NULL
+/// (PG `restriction_is_always_true`, `restriction_is_always_false`).
+pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut Vec<BoundExpr>) {
+    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return };
+    let Some(rel) = st.ctx.env.snapshot().relation(table.oid) else { return };
+    let never_null = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index => {
+            c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+        }
+        _ => false,
+    };
+    // What the condition is in every row, if that is known.
+    let decided = |q: &BoundExpr| match &q.kind {
+        ExprKind::NullTest(t) if !t.row_semantics && never_null(&t.arg) => Some(!t.is_null),
+        _ => None,
+    };
+    let any = |q: &BoundExpr, value: bool| match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::Or && value => b.args.iter().any(|a| decided(a) == Some(true)),
+        ExprKind::Bool(b) if b.op == BoolOp::Or => b.args.iter().all(|a| decided(a) == Some(false)),
+        _ => decided(q) == Some(value),
+    };
+    if quals.iter().any(|q| any(q, false)) {
+        *quals = vec![BoundExpr::bool_const(false)];
+    } else {
+        quals.retain(|q| !any(q, true));
+    }
+}
+
 fn is_const_false(quals: &[BoundExpr]) -> bool {
     matches!(quals, [q] if q.is_false_const() || q.is_null_const())
 }

@@ -101,6 +101,7 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         enable_hashagg: bool_setting(g, "enable_hashagg")?,
         enable_sort: bool_setting(g, "enable_sort")?,
         enable_material: bool_setting(g, "enable_material")?,
+        work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
         ..PlanOptions::default()
     })
 }
@@ -155,6 +156,12 @@ pub(crate) fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
 /// `transform_null_equals`: whether `expr = NULL` means `expr IS NULL` (binder).
 pub fn transform_null_equals(g: &GucTable) -> Result<bool> {
     bool_setting(g, "transform_null_equals")
+}
+
+/// `cursor_tuple_fraction`.
+pub(crate) fn cursor_fraction(g: &GucTable) -> Result<f64> {
+    let text = g.show("cursor_tuple_fraction")?;
+    text.parse().map_err(|_| stored_error("cursor_tuple_fraction", &text))
 }
 
 /// Boolean parameter; the stored form is `on` / `off`.

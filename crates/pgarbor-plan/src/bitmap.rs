@@ -11,10 +11,8 @@
 //! `key OP ANY (array)` is one search per element. Only BRIN takes the array as a whole, so with the other
 //! methods it is left to the filter when the index also answers a condition with a single value.
 //!
-//! `a OR b` uses an index when every arm does: the arms become the children of a `BitmapOr`.
-//!
-//! Choice among several matching indexes (there are no statistics): entries per value (GIN, hash) beat
-//! range summaries (BRIN), then more conditions beat fewer, then the first index by OID.
+//! `crate::bitmap_paths` compares the costs of the searches found here, and combines them with each other and with
+//! those of btree indexes.
 use crate::index::strip_collate;
 use std::ops::Range;
 
@@ -26,7 +24,6 @@ use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr, OpRef, ScalarArrayOp};
 use pgarbor_sql::source::SourceMap;
-use pgarbor_types::catalog_data::{builtin_operator, Volatility};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
@@ -34,11 +31,10 @@ use crate::context::PlannerState;
 use crate::cost;
 use pgarbor_sql::predicate::implied_by;
 use crate::index::{coerce_value, index_ref, value_ok};
-use crate::logical::LogicalScan;
 use crate::plan::{
-    BitmapHeapScan, BitmapIndexScan, Estimate, IndexProbe, NodeKind, OutCol, PlanNode, ProbeTest, TableRef,
+    BitmapIndexScan, Estimate, IndexProbe, NodeKind, OutCol, PlanNode, ProbeTest, TableRef,
 };
-use crate::simplify::{make_and, simplify_expr, split_conjuncts};
+use crate::simplify::{simplify_expr, split_conjuncts};
 
 /// One key column of a candidate index.
 struct Key {
@@ -72,93 +68,39 @@ struct Match {
     used: Vec<usize>,
 }
 
-/// The bitmap scan of `scan`, or `None` when no index method other than btree answers a qual.
-pub(crate) fn bitmap_scan(
-    st: &mut PlannerState,
-    scan: &LogicalScan,
-    table: &TableRef,
-    out: &[OutCol],
-    vars: &[BoundExpr],
-    base: f64,
-) -> Result<Option<PlanNode>> {
-    let candidates = candidates(st, table, scan.rt_index, &scan.quals)?;
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let quals = &scan.quals;
-    let env: &CatalogEnv = st.ctx.env;
-    let rt = scan.rt_index;
-    let (source, recheck, rest) = match best_match(env, &candidates, quals, rt) {
-        Some(m) => {
-            let rest = unused(quals, &m.used);
-            let recheck = m.recheck.clone();
-            (index_node(st, &candidates, m, table, vars), recheck, rest)
-        }
-        None => match or_match(env, &candidates, quals, rt) {
-            Some((pos, arms, exact)) => {
-                let recheck = BoundExpr::or_all(arms.iter().map(|m| BoundExpr::and_all(m.recheck.clone())).collect());
-                let inputs: Vec<PlanNode> =
-                    arms.into_iter().map(|m| index_node(st, &candidates, m, table, vars)).collect();
-                let mut node = st.new_node(NodeKind::BitmapOr(inputs), bitmap_out());
-                node.est = combined(&node);
-                // An arm with a condition the index does not know leaves the whole OR in the filter.
-                let rest = if exact { unused(quals, &[pos]) } else { quals.clone() };
-                (node, vec![recheck], rest)
-            }
-            None => return Ok(None),
-        },
-    };
-    // A row that passes the recheck passes every condition the recheck implies.
-    let rest: Vec<BoundExpr> =
-        rest.into_iter().filter(|q| q.volatility() != Volatility::Immutable || !implied_by(&recheck, q)).collect();
-    let width = cost::output_width(out);
-    let rows = cost::estimate_scan_rows(st, scan)?;
-    let fetched = source.est.rows.min(base).max(1.0);
-    let pages = (base * f64::from(width) / 8192.0).max(1.0).min(fetched);
-    let startup = source.est.total_cost;
-    let cpu = cost::CPU_TUPLE_COST + (recheck.len() + rest.len()) as f64 * cost::CPU_OPERATOR_COST;
-    let node = BitmapHeapScan {
-        table: table.clone(),
-        source,
-        recheck,
-        filter: make_and(rest),
-        with_rowid: scan.with_rowid,
-        system: scan.system.clone(),
-        needed: vec![true; out.len()],
-    };
-    let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out.to_vec());
-    n.vars = vars.to_vec();
-    n.est = Estimate {
-        startup_cost: startup,
-        total_cost: startup + pages * cost::RANDOM_PAGE_COST + fetched * cpu,
-        rows,
-        width,
-    };
-    Ok(Some(n))
-}
-
 /// A search of an index of another method than btree.
-pub(crate) struct Searched {
+pub(crate) struct Searched<'c> {
+    pub index: &'c Index,
     pub node: PlanNode,
+    /// The conditions as the index has them.
+    pub conds: Vec<BoundExpr>,
+    /// Conjuncts of the predicate of a partial index.
+    pub predicate: Vec<BoundExpr>,
     /// The conditions it answers.
     pub matched: Vec<BoundExpr>,
     /// The same, then the parts of a partial index predicate they do not imply.
     pub recheck: Vec<BoundExpr>,
 }
 
-/// The best search for rows that pass `quals`, if an index of another method than btree answers one of them.
-pub(crate) fn search_for(
-    st: &mut PlannerState,
+/// The search of each index of another method than btree that answers one of `quals`.
+pub(crate) fn searches<'c>(
+    st: &mut PlannerState<'c>,
     table: &TableRef,
     rt: u32,
     quals: &[BoundExpr],
     vars: &[BoundExpr],
-) -> Result<Option<Searched>> {
-    let candidates = candidates(st, table, rt, quals)?;
-    let Some(m) = best_match(st.ctx.env, &candidates, quals, rt) else { return Ok(None) };
-    let matched = m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect();
-    let recheck = m.recheck.clone();
-    Ok(Some(Searched { node: index_node(st, &candidates, m, table, vars), matched, recheck }))
+) -> Result<Vec<Searched<'c>>> {
+    let env: &'c CatalogEnv = st.ctx.env;
+    let mut out = Vec::new();
+    for c in candidates(st, table, rt, quals)? {
+        let one = std::slice::from_ref(&c);
+        let Some(m) = best_match(env, one, quals, rt) else { continue };
+        let matched = m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect();
+        let (recheck, conds) = (m.recheck.clone(), m.conds.clone());
+        let node = index_node(st, one, m, table, vars);
+        out.push(Searched { index: c.index, node, conds, predicate: c.predicate, matched, recheck });
+    }
+    Ok(out)
 }
 
 /// Whether a search reads little more than the entries of matching rows. The other methods read an entry of
@@ -188,24 +130,12 @@ pub(crate) fn answers_any(
     })
 }
 
-fn unused(quals: &[BoundExpr], used: &[usize]) -> Vec<BoundExpr> {
-    quals.iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, q)| q.clone()).collect()
-}
-
 /// Slots of a bitmap node (`plan::BitmapIndexScan`).
 pub(crate) fn bitmap_out() -> Vec<OutCol> {
     [("first", TypeId::INT8), ("last", TypeId::INT8), ("recheck", TypeId::BOOL)]
         .into_iter()
         .map(|(name, ty)| OutCol { name: name.to_string(), ty })
         .collect()
-}
-
-fn combined(node: &PlanNode) -> Estimate {
-    node.children().iter().fold(Estimate { startup_cost: 0.0, total_cost: 0.0, rows: 0.0, width: 0 }, |mut e, c| {
-        e.total_cost += c.est.total_cost;
-        e.rows += c.est.rows;
-        e
-    })
 }
 
 fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, vars: &[BoundExpr]) -> PlanNode {
@@ -305,7 +235,8 @@ pub(crate) fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, r
 
 // -------------------------------------------------------------------------------------- matching
 
-/// Best index for an AND-ed list of conditions (module docs, "Choice").
+/// Best index for an AND-ed list of conditions: entries per value (GIN, hash) beat range summaries (BRIN), then more
+/// conditions beat fewer, then the first index by OID.
 fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32) -> Option<Match> {
     let mut best: Option<((bool, usize), Match)> = None;
     for (candidate, c) in all.iter().enumerate() {

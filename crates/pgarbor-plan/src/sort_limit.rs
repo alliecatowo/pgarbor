@@ -25,27 +25,30 @@
 //! same). Plain DISTINCT without ORDER BY and all DISTINCT ON forms keep the order above.
 //!
 //! ## Physical
-//! * `plan_sort`: skip the `Sort` if the child's `ordering` satisfies the requested keys
+//! * `plan_sort`: keys that say nothing new, because an equality ties them to a constant or to an earlier key, are
+//!   dropped ([`Equal`]). Skip the `Sort` if the child's `ordering` satisfies the others
 //!   ([`ordering_satisfies`]: requested keys are a PREFIX of the child's ordering, comparing structurally
-//!   equal expressions, same direction and NULLS placement; keys constrained to a single constant by
-//!   equality quals may be ignored - optional). Otherwise `Sort`; if the parent is a `Limit` with a
+//!   equal expressions, same direction and NULLS placement). Otherwise `Sort`; if the parent is a `Limit` with a
 //!   constant count (and no ties) set `SortNode::limit = count + offset` (top-N).
+//! * Each of the three tells the scan below through `PlannerState::wanted` what becomes of its rows, and the scan
+//!   takes an index in that order where that is cheaper.
 //! * `plan_limit`: `LimitNode` with expressions simplified; `Limit 0` constants may be replaced by a `Result`
-//!   with `one_time_filter = false`; a LIMIT over an `IndexScan` that provides the order lets the
-//!   planner have asked `index::choose_scan` with `want_ordered_scan_for_limit`.
+//!   with `one_time_filter = false`.
 //! * `plan_distinct`: `Hashed` (HashAggregate-like, `enable_hashagg`, hashable types) for plain DISTINCT
 //!   without an ORDER BY requirement; `Sorted` when the child is ordered by the key slots (sort
 //!   added otherwise) or for DISTINCT ON; EXPLAIN labels: Hashed -> `HashAggregate` with `Group Key:`,
 //!   Sorted -> `Unique`.
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundSelect, DistinctSpec, SortKey};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::context::PlannerState;
 use crate::logical::{LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalProject, LogicalSort};
-use crate::plan::{DistinctNode, DistinctStrategy, LimitNode, NodeKind, PlanNode, SortKeySpec, SortNode};
+use crate::plan::{DistinctNode, DistinctStrategy, Estimate, LimitNode, NodeKind, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
 use crate::pushdown::is_volatile;
+use crate::scan_cost::{Cost, SortSize};
+use crate::wanted::{gives, Equal, Grouping, RowCount, Share, Then, Wanted};
 
 /// A locking SELECT sorts before it locks (PG: `Limit -> LockRows -> Sort`), so that LIMIT locks
 /// only the rows it pulls. A sort key that cannot be evaluated a second time, by the projection
@@ -158,47 +161,35 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
     if want.len() > have.len() {
         return Ok(false);
     }
-    Ok(want.iter().zip(have.iter()).all(|(w, h)| {
-        h.orders(&w.expr) && h.descending == w.descending && h.nulls_first == w.nulls_first && h.using_op == w.using_op
-    }))
+    Ok(want.iter().zip(have.iter()).all(|(w, h)| gives(h, w)))
 }
 
-/// Physical `Sort` (or the child itself when already ordered).
-pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, top_n: Option<u64>) -> Result<PlanNode> {
-    let wanted = if st.ctx.options.fast_start && top_n.is_none() { scan_order(s) } else { None };
-    let outer = std::mem::replace(&mut st.wanted_order, wanted);
-    let child = plan_logical(st, &s.input);
-    st.wanted_order = outer;
-    let child = child?;
-    if ordering_satisfies(&child.ordering, &s.keys)? {
+/// Physical `Sort` (or the child itself when already ordered). `share` of the sorted rows is read.
+pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, share: Share, top_n: Option<u64>) -> Result<PlanNode> {
+    let keys = Equal::in_rows_of(&s.input).needed(&s.keys);
+    st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Read(share) });
+    let child = plan_logical(st, &s.input)?;
+    if ordering_satisfies(&child.ordering, &keys)? {
         return Ok(child);
     }
-    Ok(sort_node(st, child, s.keys.clone(), top_n, s.input.level))
-}
-
-/// The order to ask of the one table scan under `s`, when nothing but a projection is between.
-fn scan_order(s: &LogicalSort) -> Option<(u32, u32, Vec<SortKeySpec>)> {
-    let input = match &s.input.node {
-        LogicalNode::Project(p) => &p.input,
-        _ => &s.input,
-    };
-    match &input.node {
-        LogicalNode::Scan(scan) => Some((input.level, scan.rt_index, s.keys.clone())),
-        _ => None,
-    }
+    Ok(sort_node(st, child, keys, top_n, s.input.level))
 }
 
 /// Physical `Limit`.
 pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
+    let fraction = st.wanted.take().map_or(0.0, |w| w.share().fraction);
+    let share = Share::of_limit(l.count.as_ref(), l.offset.as_ref(), st.ctx.param_values.as_deref(), fraction);
     let top_n = top_n_for(l.with_ties, l.count.as_ref(), l.offset.as_ref());
+    st.wanted = Some(Wanted::some(share));
     let child = match (&l.input.node, top_n) {
-        (LogicalNode::Sort(s), Some(_)) => plan_sort(st, s, top_n)?,
+        (LogicalNode::Sort(s), Some(_)) => plan_sort(st, s, share, top_n)?,
         _ => plan_logical(st, &l.input)?,
     };
     let out = child.out.clone();
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
-    let est = child.est;
+    let (cost, rows) = share.limited(Cost { startup: child.est.startup_cost, total: child.est.total_cost }, child.est.rows);
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: child.est.width };
     let kind = NodeKind::Limit(Box::new(LimitNode {
         input: child,
         count: l.count.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?,
@@ -216,26 +207,49 @@ pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
 
 /// Physical `Distinct`.
 pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanNode> {
-    let child = plan_logical(st, &d.input)?;
+    let share = st.wanted.take().map_or_else(Share::default, |w| w.share());
+    let equal = Equal::in_rows_of(&d.input);
     // The columns of a set operation have collations of their own.
     let collation = |slot: u32| d.input.vars.get(slot as usize).map_or(0, |v| v.collation);
-    let mut key_exprs: Vec<BoundExpr> = Vec::with_capacity(d.key_slots.len());
-    for &slot in &d.key_slots {
-        match child.vars.get(slot as usize) {
-            Some(e) => key_exprs.push(e.clone().collated(collation(slot))),
-            None => return Err(PgError::internal(format!("DISTINCT key slot {slot} does not exist"))),
-        }
-    }
-    let level = d.input.level;
+    let keys_in = |vars: &[BoundExpr]| -> Result<Vec<BoundExpr>> {
+        let key = |&slot: &u32| {
+            let var = vars.get(slot as usize).map(|e| e.clone().collated(collation(slot)));
+            var.ok_or_else(|| PgError::internal(format!("DISTINCT key slot {slot} does not exist")))
+        };
+        d.key_slots.iter().map(key).collect()
+    };
     // PG has no hashing for anonymous records: they are deduplicated by comparison alone, so a
     // field type without a comparison raises only if two rows get as far as that field.
-    let hashable = key_exprs.iter().all(|e| e.ty.oid != pgarbor_types::oids::RECORD);
-    let (input, strategy) = if ordering_covers_set(&child.ordering, &key_exprs) {
+    let hashable = |keys: &[BoundExpr]| !d.on && keys.iter().all(|e| e.ty.oid != pgarbor_types::oids::RECORD);
+    if !matches!(d.input.node, LogicalNode::Sort(_)) {
+        let exprs = keys_in(&d.input.vars)?;
+        let keys: Vec<SortKeySpec> = equal.distinct(&exprs).into_iter().cloned().map(asc_key).collect();
+        let grouping = Grouping {
+            attnums: columns_of(&exprs),
+            transitions: 0.0,
+            aggregates: false,
+            hashes: hashable(&exprs),
+            hash_disabled: !st.ctx.options.enable_hashagg,
+            order: Vec::new(),
+            share,
+        };
+        st.wanted = Some(Wanted { keys, then: Then::Group(grouping) });
+    } else {
+        st.wanted = Some(Wanted::some(Share { fraction: share.fraction, ..Share::default() }));
+    }
+    let child = plan_logical(st, &d.input)?;
+    let key_exprs = keys_in(&child.vars)?;
+    let level = d.input.level;
+    let needed: Vec<BoundExpr> = equal.distinct(&key_exprs).into_iter().cloned().collect();
+    if needed.is_empty() && !key_exprs.is_empty() {
+        return Ok(first_row(st, child, level));
+    }
+    let (input, strategy) = if ordering_covers_set(&child.ordering, &needed) {
         (child, DistinctStrategy::Sorted)
-    } else if !d.on && hashable && st.ctx.options.enable_hashagg {
+    } else if hashable(&key_exprs) && st.ctx.options.enable_hashagg {
         (child, DistinctStrategy::Hashed)
     } else {
-        let keys: Vec<SortKeySpec> = key_exprs.into_iter().map(asc_key).collect();
+        let keys: Vec<SortKeySpec> = needed.into_iter().map(asc_key).collect();
         (sort_node(st, child, keys, None, level), DistinctStrategy::Sorted)
     };
     let ordering = if strategy == DistinctStrategy::Sorted { input.ordering.clone() } else { Vec::new() };
@@ -256,9 +270,37 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
     Ok(node)
 }
 
+/// All rows of `child` are duplicates: its first one is the result (PG `create_final_distinct_paths`).
+fn first_row(st: &PlannerState, child: PlanNode, level: u32) -> PlanNode {
+    let (out, vars, ordering) = (child.out.clone(), child.vars.clone(), child.ordering.clone());
+    let one = Share { limit: Some(RowCount::Known(1.0)), ..Share::default() };
+    let (cost, rows) = one.limited(Cost { startup: child.est.startup_cost, total: child.est.total_cost }, child.est.rows);
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: child.est.width };
+    let count = Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8));
+    let limit = LimitNode { input: child, count, offset: None, with_ties: false, ties_keys: Vec::new() };
+    let mut node = st.new_node(NodeKind::Limit(Box::new(limit)), out);
+    node.vars = vars;
+    node.ordering = ordering;
+    node.est = est;
+    node.level = level;
+    node
+}
+
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Numbers of the columns `exprs` read, each once.
+pub(crate) fn columns_of(exprs: &[BoundExpr]) -> Vec<i16> {
+    let mut cols = Vec::new();
+    for e in exprs {
+        e.collect_columns(0, &mut cols);
+    }
+    let mut attnums: Vec<i16> = cols.iter().map(|c| c.attnum).collect();
+    attnums.sort_unstable();
+    attnums.dedup();
+    attnums
+}
 
 /// Ascending, NULLS LAST key on `expr` (PG default for sort/distinct keys without explicit clauses).
 fn asc_key(expr: BoundExpr) -> SortKeySpec {
@@ -321,7 +363,10 @@ fn top_n_for(with_ties: bool, count: Option<&BoundExpr>, offset: Option<&BoundEx
 fn sort_node(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>, limit: Option<u64>, level: u32) -> PlanNode {
     let out = child.out.clone();
     let vars = child.vars.clone();
-    let est = child.est;
+    let input = child.est;
+    let size = SortSize { rows: input.rows, width: f64::from(input.width), kept: limit.map(|n| n as f64), memory: st.ctx.options.work_mem };
+    let cost = Cost { startup: input.startup_cost, total: input.total_cost }.sorted(size);
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..input };
     let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit })), out);
     node.vars = vars;
     node.est = est;

@@ -8,13 +8,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pgarbor_catalog::model::stats::{
-    ColumnStats, RelationStats, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCV,
+    ColumnStats, RelationStats, index_pages, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCELEM, KIND_MCV,
 };
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
-use pgarbor_types::physical::{btree_pages, rows_of_width, rows_per_page, typical_width};
+use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
 use crate::context::PlannerState;
@@ -114,7 +114,7 @@ impl<'a> RelEstimate<'a> {
         let live = self.entries.map(|e| e * selected);
         let needed = |entries: f64| {
             let key: usize = idx.keys.iter().map(|k| typical_width(self.env, k.type_id)).sum();
-            f64::from(btree_pages(entries as u64, key))
+            index_pages(idx.method, entries as u64, key) as f64
         };
         let pages = match (recorded, live) {
             (Some((pages, counted)), Some(live)) if live > counted => pages.max(needed(live)),
@@ -146,6 +146,19 @@ impl<'a> RelEstimate<'a> {
         let distinct = distinct.min(tuples).max(1.0);
         let missed = ((tuples - rows).max(0.0) / tuples).powf(tuples / distinct);
         clamp_rows((distinct * (1.0 - missed)).ceil()).min(rows.max(1.0))
+    }
+
+    /// Bytes of a row of the columns `attnums`, `None` for all of them.
+    pub fn width(&self, attnums: Option<&[i16]>) -> f64 {
+        let Some(rel) = self.env.snapshot().relation(self.table) else { return 0.0 };
+        let read = |attnum: i16| attnums.is_none_or(|a| a.contains(&attnum) || a.contains(&0));
+        let columns = rel.columns.iter().filter(|c| c.is_visible() && read(c.attnum));
+        columns
+            .map(|c| match self.column(c.attnum) {
+                Some(s) if s.width > 0 => f64::from(s.width),
+                _ => typical_width(self.env, c.type_id) as f64,
+            })
+            .sum()
     }
 
     /// Correlation of a column's order with the row order; 0 when unknown.
@@ -229,17 +242,67 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            _ => match column_test(e) {
-                Some(t) if t.op == "=" => self.equal(t.attnum, self.value(t.value)),
-                Some(t) if t.op == "<>" => {
-                    let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                    1.0 - self.equal(t.attnum, self.value(t.value)) - nulls
-                }
-                Some(t) => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
-                None => cost::sel_of(e),
+            _ => match self.contained(e) {
+                Some(sel) => sel,
+                None => self.comparison(e),
             },
         };
         sel.clamp(0.0, 1.0)
+    }
+
+    /// Selectivity of `column @> array` and `column && array` by the frequency of the elements (`arraycontsel`).
+    fn contained(&self, e: &BoundExpr) -> Option<f64> {
+        const DEFAULT_CONTAIN_SEL: f64 = 0.005;
+        let ExprKind::Op(o) = &e.kind else { return None };
+        let [l, r] = o.args.as_slice() else { return None };
+        let (l, r) = (strip_relabel(l), strip_relabel(r));
+        let (column, value, all) = match (&l.kind, &r.kind, o.op.name.as_str()) {
+            (ExprKind::Column(c), _, "@>") => (c, r, true),
+            (_, ExprKind::Column(c), "<@") => (c, l, true),
+            (ExprKind::Column(c), _, "&&") => (c, r, false),
+            (_, ExprKind::Column(c), "&&") => (c, l, false),
+            _ => return None,
+        };
+        let elements: Vec<&Datum> = match (&value.kind, self.value(value)) {
+            (_, Some(Datum::Array(a))) => a.items.iter().collect(),
+            (ExprKind::Array(a), _) => a.elements.iter().map(|v| self.value(v)).collect::<Option<_>>()?,
+            _ => return None,
+        };
+        if all && elements.iter().any(|v| v.is_null()) {
+            return Some(0.0);
+        }
+        let stats = self.column(column.attnum);
+        let known = stats.and_then(|s| s.slot(KIND_MCELEM));
+        // The list of frequencies ends with the least and the greatest of them.
+        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
+        let frequency = |v: &Datum| {
+            let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
+            at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
+        };
+        let mut distinct: Vec<&Datum> = Vec::new();
+        for v in elements.into_iter().filter(|v| !v.is_null()) {
+            if !distinct.contains(&v) {
+                distinct.push(v);
+            }
+        }
+        let sel = if all {
+            distinct.into_iter().map(frequency).product::<f64>()
+        } else {
+            1.0 - distinct.into_iter().map(|v| 1.0 - frequency(v)).product::<f64>()
+        };
+        Some(sel * (1.0 - stats.map_or(0.0, |s| f64::from(s.null_frac))))
+    }
+
+    fn comparison(&self, e: &BoundExpr) -> f64 {
+        match column_test(e) {
+            Some(t) if t.op == "=" => self.equal(t.attnum, self.value(t.value)),
+            Some(t) if t.op == "<>" => {
+                let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
+                1.0 - self.equal(t.attnum, self.value(t.value)) - nulls
+            }
+            Some(t) => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
+            None => cost::sel_of(e),
+        }
     }
 
     /// The value of a constant or of a parameter known at planning time.
