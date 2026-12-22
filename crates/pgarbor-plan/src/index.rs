@@ -51,7 +51,7 @@
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind};
+use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, SubLinkKind};
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{CastContext, Volatility};
 use pgarbor_types::registry::element_type_of;
@@ -173,9 +173,22 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 }
 
 /// A value usable by an index bound: no same-level columns (other than the scanned relation when
-/// `allow_other_rels` is false: nothing at level 0 at all), no volatile functions and no sub-plans
-/// or aggregate-like nodes. Stable and immutable expressions, parameters and outer references pass.
+/// `allow_other_rels` is false: nothing at level 0 at all), no volatile functions, no correlated
+/// sub-plans and no aggregate-like nodes. Stable and immutable expressions, parameters, outer
+/// references and the results of init-plans (run once per execution) pass.
 pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
+    // An init-plan's output is a parameter to the scan, whatever its sub-query calls.
+    let params = e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
+        Ok(match &n.kind {
+            ExprKind::SubPlan(sp)
+                if matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array) && sp.args.is_empty() =>
+            {
+                BoundExpr::null(n.ty)
+            }
+            _ => n,
+        })
+    });
+    let Ok(e) = params else { return false };
     if e.volatility() == Volatility::Volatile {
         return false;
     }
@@ -1105,6 +1118,24 @@ mod tests {
         assert_eq!(s.bounds.eq, vec![KeyEq::Value(int4(1))]);
         assert_eq!(s.bounds.lower, Some(RangeEnd { value: int4(2), inclusive: false }));
         Ok(())
+    }
+
+    #[test]
+    fn init_plan_output_is_an_index_value_but_a_correlated_sub_plan_is_not() {
+        let sub = |args: Vec<BoundExpr>| {
+            let sub = pgarbor_sql::ir::SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Scalar,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args,
+                use_hash: false,
+            };
+            BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), TypeId::INT4)
+        };
+        assert!(value_ok(&sub(Vec::new()), 1, false));
+        assert!(!value_ok(&sub(vec![int4(1)]), 1, false));
     }
 
     #[test]
