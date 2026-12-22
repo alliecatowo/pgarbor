@@ -1822,7 +1822,7 @@ mod tests {
     #[test]
     fn a_condition_behind_the_first_key_column_is_tested_on_the_entries() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
+        let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let second = op("=", col(3, TypeId::INT4), int4(2));
         let node = choose_scan(&mut st, &table_scan(tbl, vec![second.clone()]), None, false)?;
