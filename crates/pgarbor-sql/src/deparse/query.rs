@@ -1062,7 +1062,7 @@ impl<'e> Printer<'e> {
         }
         match &entry.kind {
             RangeKind::Relation {
-                oid, name, only, ..
+                oid, name, only, sample, ..
             } => {
                 if *only {
                     self.buf.push_str("ONLY ");
@@ -1075,6 +1075,14 @@ impl<'e> Printer<'e> {
                 self.buf.push_str(&rel);
                 if &refname != name {
                     self.push_alias(&refname)?;
+                }
+                if let Some(s) = sample {
+                    let percent = self.expr(scope, &s.percent)?;
+                    self.buf.push_str(&format!(" TABLESAMPLE {} ({percent})", s.method.name()));
+                    if let Some(seed) = &s.repeatable {
+                        let seed = self.expr(scope, seed)?;
+                        self.buf.push_str(&format!(" REPEATABLE ({seed})"));
+                    }
                 }
             }
             RangeKind::Subquery { query } if self.expanded_view(query).is_some() => {
@@ -1765,7 +1773,10 @@ fn collect_select<'q>(
 ) -> Result<()> {
     for entry in &s.range_table {
         match &entry.kind {
-            RangeKind::Relation { oid, .. } => {
+            RangeKind::Relation { oid, sample, .. } => {
+                for e in sample.iter().flat_map(|s| s.exprs()) {
+                    collect_expr(e, stack, d)?;
+                }
                 // Pinned (pre-16384) catalog relations are never recorded, as in PG's pg_depend.
                 if *oid >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Relation, *oid));
@@ -1963,6 +1974,7 @@ mod tests {
                 rel_kind: RelKind::Table,
                 only: false,
                 pseudo: None,
+                sample: None,
             },
             alias: name.to_string(),
             columns: cols

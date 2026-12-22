@@ -78,6 +78,8 @@ impl SqlState {
     pub const UNDEFINED_FUNCTION: SqlState = SqlState(*b"42883");
     pub const UNDEFINED_TABLE: SqlState = SqlState(*b"42P01");
     pub const UNDEFINED_PARAMETER: SqlState = SqlState(*b"42P02");
+    pub const INVALID_TABLESAMPLE_REPEAT: SqlState = SqlState(*b"2202G");
+    pub const INVALID_TABLESAMPLE_ARGUMENT: SqlState = SqlState(*b"2202H");
     pub const UNDEFINED_OBJECT: SqlState = SqlState(*b"42704");
     pub const DUPLICATE_COLUMN: SqlState = SqlState(*b"42701");
     pub const DUPLICATE_DATABASE: SqlState = SqlState(*b"42P04");

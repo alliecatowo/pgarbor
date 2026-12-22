@@ -665,7 +665,12 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                RangeKind::Relation { .. } | RangeKind::Cte { .. } => {}
+                RangeKind::Relation { sample, .. } => {
+                    for e in sample.iter().flat_map(|s| s.exprs()) {
+                        self.expr(e, d)?;
+                    }
+                }
+                RangeKind::Cte { .. } => {}
             }
         }
         for item in &sel.from {
