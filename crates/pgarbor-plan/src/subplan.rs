@@ -49,7 +49,7 @@ use pgarbor_types::{oids, TypeId};
 
 use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::logical::LogicalPlan;
-use crate::plan::{ConflictPlanAction, KeyEq, NodeKind, PlanNode, SubPlanDef};
+use crate::plan::{ConflictPlanAction, KeyEq, NodeKind, OutCol, PlanNode, ProjectNode, SubPlanDef};
 use crate::planner;
 
 /// Replace every `SubLink` inside `e` by a `SubPlan` (module docs, steps 1-4).
@@ -63,6 +63,55 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
             other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })
+}
+
+/// Does `e` hold a sub-select that is not a sub-plan yet?
+pub(crate) fn has_sublink(e: &BoundExpr) -> bool {
+    e.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_)))
+}
+
+/// [`process_sublinks`] for an expression over rows with the columns `vars`. Those are known by the expressions they are
+/// the values of, so what is one of them stays as it is: `max((select x.a)) + 1` reads the result of the aggregate.
+pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr) -> Result<BoundExpr> {
+    pgarbor_common::stack::check()?;
+    if !has_sublink(&e) || vars.contains(&e) {
+        return Ok(e);
+    }
+    let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
+    match kind {
+        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty),
+        kind => Ok(BoundExpr { kind, ty, collation }),
+    }
+}
+
+/// [`process_sublinks_over`] for the operands of `e`, a call that is evaluated here whatever its input has.
+pub fn process_parts_over(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr) -> Result<BoundExpr> {
+    e.map_children(&mut |part| process_sublinks_over(st, vars, part))
+}
+
+/// `child` with a column more for each of `keys` that holds a sub-select: rows are sorted, grouped and partitioned by
+/// values their input has computed.
+pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Iterator<Item = &'k BoundExpr>) -> Result<PlanNode> {
+    let mut vars = child.vars.clone();
+    for key in keys {
+        if has_sublink(key) && !vars.contains(key) {
+            vars.push(key.clone());
+        }
+    }
+    if vars.len() == child.vars.len() {
+        return Ok(child);
+    }
+    let mut exprs = Vec::with_capacity(vars.len());
+    for var in &vars {
+        exprs.push(process_sublinks_over(st, &child.vars, var.clone())?);
+    }
+    let mut out = child.out.clone();
+    out.extend(vars[child.vars.len()..].iter().map(|v| OutCol { name: "?column?".to_string(), ty: v.ty }));
+    let (mut est, ordering, level) = (child.est, child.ordering.clone(), child.level);
+    est.total_cost += crate::cost::projection_cost(st, &exprs, est.rows);
+    let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), out);
+    (node.vars, node.est, node.ordering, node.level) = (vars, est, ordering, level);
+    Ok(node)
 }
 
 /// Process all sub-links of a list of expressions (target list, quals, join conditions...).
@@ -92,6 +141,36 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 
 /// Plan one sub-link (`sl`, already processed for its `test`) into a `SubPlan` expression of type `ty`.
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+    if !st.ctx.options.for_explain {
+        return plan_sublink(st, sl, ty);
+    }
+    let written = BoundExpr::new(ExprKind::SubLink(Box::new(sl.clone())), ty);
+    let planned = plan_sublink(st, sl, ty)?;
+    st.converted.push((st.cur_level, written, planned.clone()));
+    Ok(planned)
+}
+
+/// What the input of a node has computed keeps its sub-links as written, which is how it is found
+/// ([`process_sublinks_over`]). EXPLAIN shows the sub-plans that they became: put those in all expressions of `node`.
+pub(crate) fn name_subplans(converted: &[(u32, BoundExpr, BoundExpr)], node: &mut PlanNode) -> Result<()> {
+    let level = node.level;
+    let own = &mut |e: &mut BoundExpr| -> Result<()> {
+        if !has_sublink(e) {
+            return Ok(());
+        }
+        let taken = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = taken.transform(&mut |x| {
+            let known = converted.iter().find(|(l, written, _)| *l == level && *written == x);
+            Ok(known.map(|(_, _, planned)| planned.clone()).unwrap_or(x))
+        })?;
+        Ok(())
+    };
+    visit_kind_exprs_mut(&mut node.kind, own)?;
+    visit_vec(&mut node.vars, own)?;
+    node.ordering.iter_mut().try_for_each(|k| own(&mut k.expr))
+}
+
+fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     // One row answers EXISTS; ANY and ALL are expected to read half of them.

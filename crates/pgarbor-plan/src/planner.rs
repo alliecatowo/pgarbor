@@ -190,10 +190,11 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         if let Some(slot) = child.vars.iter().position(|v| v == e) {
             simplified.push(BoundExpr::input_ref(slot as u32, e.ty));
         } else {
-            simplified.push(simplify::simplify_expr(st, e.clone())?);
+            let e = simplify::simplify_expr(st, e.clone())?;
+            simplified.push(subplan::process_sublinks_over(st, &child.vars, e)?);
         }
     }
-    let exprs = subplan::process_sublinks_in(st, simplified)?;
+    let exprs = simplified;
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
@@ -546,7 +547,10 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
+    let mut quals = Vec::with_capacity(f.quals.len());
+    for q in &f.quals {
+        quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
+    }
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),

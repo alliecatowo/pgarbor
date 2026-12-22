@@ -1161,6 +1161,14 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
 
 /// Annotate a whole finished (but not yet finalized) plan: root, every `SubPlanDef::plan`, every CTE body.
 pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    let converted = std::mem::take(&mut st.converted);
+    let mut named = Ok(());
+    each_node(st, root, &mut |node| {
+        if named.is_ok() {
+            named = crate::subplan::name_subplans(&converted, node);
+        }
+    });
+    named?;
     name_scans(st, root);
     annotate_all(st, root)
 }

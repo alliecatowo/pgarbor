@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::BoundCte;
+use pgarbor_sql::ir::{BoundCte, BoundExpr};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::plan::{CteBind, CteDef, SubPlanDef};
@@ -122,6 +122,8 @@ pub struct PlannerState<'a> {
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
+    /// For EXPLAIN: `(level, sub-link, sub-plan)` of every conversion (`subplan::name_subplans`).
+    pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
     pub cte_binds: Vec<CteBind>,
@@ -171,6 +173,7 @@ impl<'a> PlannerState<'a> {
             subplans: Vec::new(),
             ctes: Vec::new(),
             cte_binds: Vec::new(),
+            converted: Vec::new(),
             wanted: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
