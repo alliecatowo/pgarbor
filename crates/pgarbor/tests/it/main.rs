@@ -179,3 +179,4 @@ mod secured_system_columns;
 mod lock_sub_selects;
 mod joined_whole_rows;
 mod multi_session;
+mod barrier_views;
