@@ -67,3 +67,13 @@ fn using_expressions_are_not_from_items() {
     execute(&mut s, "DELETE FROM u USING coalesce(7) c WHERE u.a = c");
     assert_eq!(rows(&mut s, "SELECT a FROM u"), Vec::<Vec<Datum>>::new());
 }
+
+#[test]
+fn common_subexpressions_are_rows_from_members() {
+    let (_db, mut s) = setup();
+    let t = |v: &str| Datum::Text(v.into());
+    assert_eq!(
+        rows(&mut s, "SELECT int4, btrim, coalesce FROM ROWS FROM (cast(1 AS int), trim(' a '), coalesce(NULL, 2))"),
+        vec![vec![Datum::Int4(1), t("a"), Datum::Int4(2)]]
+    );
+}
