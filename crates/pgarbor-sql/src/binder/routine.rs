@@ -513,20 +513,19 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
 
 // ---------------------------------------------------------------- CREATE
 
-/// `builtin::LANGUAGES` lookup by (folded) name: 42704 `language "x" does not exist`.
-pub(super) fn find_language(name: &str) -> Result<&'static BuiltinLanguage> {
+/// The language the catalog calls `name`, which ALTER LANGUAGE may have changed: 42704
+/// `language "x" does not exist`. The result is the built-in implementation behind it; nothing runs
+/// routines in a language made with `CREATE LANGUAGE` yet.
+pub(super) fn find_language(b: &Binder<'_>, name: &str) -> Result<&'static BuiltinLanguage> {
+    let lang = b
+        .env
+        .snapshot()
+        .language_by_name(name)
+        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))?;
     builtin::LANGUAGES
         .iter()
-        .find(|l| l.name == name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
-}
-
-/// A language made with `CREATE LANGUAGE` exists, but nothing runs routines in it yet.
-pub(super) fn reject_user_language(b: &Binder<'_>, name: &str) -> Result<()> {
-    if find_language(name).is_err() && b.env.snapshot().language_by_name(name).is_some() {
-        return Err(PgError::unimplemented("SQL-37", "functions in user-defined languages"));
-    }
-    Ok(())
+        .find(|l| l.oid == lang.oid)
+        .ok_or_else(|| PgError::unimplemented("SQL-37", "functions in user-defined languages"))
 }
 
 /// Planner trust in a LEAKPROOF function is a superuser's decision.
@@ -565,8 +564,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         None if cr.body.is_some() => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    reject_user_language(b, &lang_name)?;
-    let lang = find_language(&lang_name)?;
+    let lang = find_language(b, &lang_name)?;
     let leakproof = attrs.leakproof.unwrap_or(false);
     if leakproof {
         require_leakproof_right(b)?;

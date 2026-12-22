@@ -80,6 +80,8 @@ pub struct TargetTable {
     /// version must satisfy (amendment pgarbor-sql-rewrite-rls-merge). Expressions over the target's own columns
     /// (`Column{rt_index: 1, ..}`).
     pub wco: Vec<TargetWco>,
+    /// As [`crate::ir::AccessNeeded::check_as`], for the write itself.
+    pub check_as: Option<Oid>,
 }
 
 /// Kind of a [`TargetWco`] (PG `WCOKind`).
@@ -258,6 +260,19 @@ pub struct BoundRewritten {
     /// The query whose rows and count the client sees; `None` reports `default_tag`.
     pub tag_query: Option<usize>,
     pub default_tag: &'static str,
+    /// Privileges the replaced statements need on their own targets, which the queries that replace
+    /// them may not touch.
+    pub requires: Vec<RulePrivilege>,
+}
+
+/// A relation privilege (`acl_mode` bits, over `columns`) that a rewritten statement requires.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RulePrivilege {
+    pub table: Oid,
+    pub mode: u32,
+    pub columns: Vec<i16>,
+    pub check_as: Option<Oid>,
 }
 
 /// Bound UPDATE. `range_table[target_rt - 1]` is the target; FROM items follow.

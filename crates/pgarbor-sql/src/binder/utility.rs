@@ -211,6 +211,8 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
 /// Bind the statement inside PREPARE and finalize its parameter types.
 fn bind_prepared_inner(b: &mut Binder, inner: &Statement) -> Result<(BoundStatement, Vec<TypeId>)> {
     let bound = dispatch::bind_inner_statement(b, inner, false)?;
+    // PG rewrites a prepared statement by the rules of its target like any other.
+    let bound = super::rule_rewrite::rewrite(b, bound)?;
     let final_types = params::finalize(b)?;
     Ok((bound, final_types))
 }
