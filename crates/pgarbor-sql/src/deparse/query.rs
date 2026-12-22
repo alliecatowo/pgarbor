@@ -140,7 +140,7 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::deparse_expr;
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{
+use crate::ir::{XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -386,6 +386,19 @@ impl Drop for InlinePop {
         INLINE_FRAMES.with(|f| {
             f.borrow_mut().pop();
         });
+    }
+}
+
+/// For a table function written as syntax, the name its range entry has without an alias and the
+/// column names it declares.
+fn table_syntax(e: &BoundExpr) -> Option<(&'static str, Vec<String>)> {
+    match &e.kind {
+        ExprKind::JsonTable(table) => Some(("json_table", super::json::column_names(&table.root))),
+        ExprKind::Xml(x) => match &x.op {
+            XmlOp::Table { columns, .. } => Some(("xmltable", columns.iter().map(|c| c.name.clone()).collect())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -932,10 +945,11 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
-        let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
-            if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
-        if entry.lateral && !uncorrelated_json_table {
+        // `JSON_TABLE` and `XMLTABLE` are implicitly lateral; PG prints the keyword only when they
+        // read an earlier item.
+        let uncorrelated_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if funcs.first().is_some_and(|f| table_syntax(&f.expr).is_some() && !reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_table {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
@@ -1029,12 +1043,11 @@ impl<'e> Printer<'e> {
                 if *with_ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                if let Some(ExprKind::JsonTable(table)) = funcs.first().map(|f| &f.expr.kind) {
-                    let declared = super::json::column_names(&table.root);
+                if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
                     let names: Vec<String> =
                         funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
                     // A column list can only follow an alias, whatever the alias is called.
-                    if refname != "json_table" || declared != names {
+                    if refname != default_name || declared != names {
                         self.push_alias(&refname)?;
                     }
                     if declared != names {

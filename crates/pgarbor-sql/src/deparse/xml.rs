@@ -1,11 +1,12 @@
 //! Deparse of the SQL/XML constructs (PG `get_rule_expr`, `T_XmlExpr`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::datum::TypeId;
+use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::xml::{unmap_name, Standalone};
 
-use super::expr::expr;
+use super::expr::{expr, expr_showing_cast, type_display_name};
 use super::DeparseCtx;
-use crate::ir::{BoundExpr, XmlExpr, XmlOp};
+use crate::ir::{BoundExpr, XmlColumn, XmlExpr, XmlOp};
 
 fn list(ctx: &DeparseCtx, args: &[BoundExpr], labels: &[String], out: &mut String) -> Result<()> {
     for (i, a) in args.iter().enumerate() {
@@ -24,6 +25,62 @@ fn list(ctx: &DeparseCtx, args: &[BoundExpr], labels: &[String], out: &mut Strin
 /// The SQL labels of XML names the binder mapped, so that rebinding does not escape them twice.
 fn sql_names(names: &[String]) -> Vec<String> {
     names.iter().map(|name| unmap_name(name)).collect()
+}
+
+/// `XMLTABLE` (PG `get_xmltable`), up to the closing parenthesis. `args` are laid out as
+/// [`XmlOp::Table`] describes.
+fn table(ctx: &DeparseCtx, namespaces: &[String], columns: &[XmlColumn], args: &[BoundExpr], out: &mut String) -> Result<()> {
+    let mut args = args.iter();
+    let mut next = |out: &mut String| {
+        let arg = args.next().ok_or_else(|| PgError::internal("XMLTABLE argument missing"))?;
+        expr_showing_cast(ctx, arg, out)
+    };
+    out.push_str("XMLTABLE(");
+    for (i, name) in namespaces.iter().enumerate() {
+        out.push_str(if i == 0 { "XMLNAMESPACES (" } else { ", " });
+        next(out)?;
+        out.push_str(" AS ");
+        out.push_str(&quote_identifier(name)?);
+    }
+    if !namespaces.is_empty() {
+        out.push_str("), ");
+    }
+    out.push('(');
+    next(out)?;
+    out.push_str(") PASSING (");
+    next(out)?;
+    out.push_str(") COLUMNS ");
+    for (i, column) in columns.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&quote_identifier(&column.name)?);
+        if column.ordinality {
+            out.push_str(" FOR ORDINALITY");
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&type_display_name(ctx, column.ty)?);
+        // The path precedes the default in `args`, but PG prints it after.
+        let mut path = String::new();
+        if column.has_path {
+            next(&mut path)?;
+        }
+        if column.has_default {
+            out.push_str(" DEFAULT (");
+            next(out)?;
+            out.push(')');
+        }
+        if column.has_path {
+            out.push_str(" PATH (");
+            out.push_str(&path);
+            out.push(')');
+        }
+        if column.not_null {
+            out.push_str(" NOT NULL");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut String) -> Result<()> {
@@ -93,7 +150,7 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             list(ctx, &x.args, &[], out)?;
             out.push_str(if *negated { " IS NOT DOCUMENT" } else { " IS DOCUMENT" });
         }
-        XmlOp::Table { .. } => return Err(PgError::unimplemented("TYP-42", "deparse of XMLTABLE")),
+        XmlOp::Table { namespaces, columns } => table(ctx, namespaces, columns, &x.args, out)?,
     }
     out.push(')');
     Ok(())

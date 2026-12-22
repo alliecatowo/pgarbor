@@ -130,7 +130,9 @@ pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec
         }
         if has_default {
             let value = bind_arg(b, args.next().ok_or_else(broken)?, ec)?;
-            bound.push(coerce::coerce_to_specific(b, &value, ty, "XMLTABLE")?);
+            // PG `coerce_to_specific_type_typmod`: a value already of the column's type keeps its own
+            // typmod; only one of another type is coerced, to the column's typmod too.
+            bound.push(if value.ty().oid == ty.oid { value.expr } else { coerce::coerce_to_specific(b, &value, ty, "XMLTABLE")? });
         }
         let not_null = letters.contains('n');
         columns.push(XmlColumn { name: name.to_string(), ty, ordinality, not_null, has_path, has_default });
