@@ -1115,7 +1115,13 @@ fn bind_reindex(
             }
         }
     }
-    let kind = if concurrently { MaintenanceKind::ReindexConcurrently } else { MaintenanceKind::Reindex };
+    let kind = match kind {
+        _ if concurrently => MaintenanceKind::ReindexConcurrently,
+        ReindexKind::Schema => MaintenanceKind::ReindexMultiple("REINDEX SCHEMA"),
+        ReindexKind::Database => MaintenanceKind::ReindexMultiple("REINDEX DATABASE"),
+        ReindexKind::System => MaintenanceKind::ReindexMultiple("REINDEX SYSTEM"),
+        ReindexKind::Index | ReindexKind::Table => MaintenanceKind::Reindex,
+    };
     Ok(BoundStatement::Maintenance { kind, targets })
 }
 

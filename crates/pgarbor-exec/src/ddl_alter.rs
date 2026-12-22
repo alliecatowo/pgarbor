@@ -59,8 +59,9 @@ fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
         AlterAction::RenameRelation { rel, .. }
         | AlterAction::SetRelationSchema { rel, .. }
         | AlterAction::RelationOwner { rel, .. } => (*rel, LockMode::AccessExclusive),
-        AlterAction::IndexOptions { index, .. } => (*index, LockMode::ShareUpdateExclusive),
-        AlterAction::AttachIndexPartition { parent, .. } => (*parent, LockMode::AccessExclusive),
+        AlterAction::IndexOptions { index, .. } | AlterAction::IndexStatistics { index, .. } => {
+            (*index, LockMode::ShareUpdateExclusive)
+        }
         AlterAction::ViewOptions { view, .. } => (*view, LockMode::AccessExclusive),
         AlterAction::Sequence { sequence, .. } => (*sequence, LockMode::ShareRowExclusive),
         _ => return Ok(()),
@@ -93,13 +94,13 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), rel, "ALTER TABLE")?;
             run_plain(cx, |d| d.alter_relation_owner(rel, new_owner))?;
         }
-        AlterAction::AttachIndexPartition { parent, child } => {
-            let (parent, child) = (*parent, *child);
-            run_plain(cx, |d| d.attach_partition_index(parent, child))?;
-        }
         AlterAction::IndexOptions { index, set, reset } => {
             let index = *index;
             run_plain(cx, |d| d.alter_index_options(index, set, reset))?;
+        }
+        AlterAction::IndexStatistics { index, column, target } => {
+            let (index, target) = (*index, *target);
+            run_plain(cx, |d| d.set_index_statistics(index, column, target))?;
         }
         AlterAction::ViewOptions { view, set, reset } => {
             let view = *view;
@@ -112,7 +113,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
         AlterAction::RenameSchema { old, new } => {
-            run_plain(cx, |d| d.rename_schema(old, new, &SqlExprRewriter))?;
+            run_plain(cx, |d| d.rename_schema(old, new, &rw))?;
         }
         AlterAction::SchemaOwner { name, new_owner } => {
             let new_owner = *new_owner;
@@ -144,10 +145,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let default = default.clone();
             run_plain(cx, |d| d.alter_domain_default(domain, default))?;
         }
-        AlterAction::DomainNotNull { domain, set } => {
+        AlterAction::DomainNotNull { domain, set, name } => {
             let domain = *domain;
             let set = *set;
-            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set))?;
+            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set, name.as_deref()))?;
             if set {
                 validate_domain_not_null(cx, &cols)?;
             }

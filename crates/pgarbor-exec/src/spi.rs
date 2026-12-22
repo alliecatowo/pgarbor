@@ -309,6 +309,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
+        S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexMultiple(command), .. } => Err(PgError::new(
+            SqlState::ACTIVE_SQL_TRANSACTION,
+            format!("{command} cannot be executed from a function"),
+        )),
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
         }

@@ -8,5 +8,4 @@
 - Function and operator lookup skip the temporary namespace (`ResolvedSearchPath::routine_path`).
 - Temporary objects are dropped by `DISCARD TEMP`, `DISCARD ALL` and session end. A session also
   removes, when it starts, what a dead process left under its backend id on its branch.
-- Known limits: cleanup covers only the session's current branch; a read-only transaction cannot
-  write to temporary tables (PostgreSQL can).
+- Known limits: cleanup covers only the session's current branch.

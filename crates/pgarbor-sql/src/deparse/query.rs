@@ -1042,15 +1042,24 @@ impl<'e> Printer<'e> {
                     Some(ExprKind::FuncCall(fc)) => fc.name.clone(),
                     _ => String::new(),
                 };
-                let col_names: Vec<String> = funcs
+                let mut col_names: Vec<String> = funcs
                     .iter()
                     .flat_map(|f| f.columns.iter().map(|c| c.name.clone()))
                     .collect();
-                let need_list = match col_names.len() {
-                    0 => false,
-                    1 => col_names[0] != refname && col_names[0] != fname,
-                    _ => col_names[0] != fname,
-                };
+                // The ordinality column can be renamed by the list too.
+                let mut ordinality_renamed = false;
+                if *with_ordinality {
+                    if let Some(c) = entry.columns.last() {
+                        ordinality_renamed = c.name != "ordinality";
+                        col_names.push(c.name.clone());
+                    }
+                }
+                let need_list = ordinality_renamed
+                    || match col_names.len() {
+                        0 => false,
+                        1 => col_names[0] != refname && col_names[0] != fname,
+                        _ => col_names[0] != fname,
+                    };
                 if need_list {
                     self.push_col_list(&col_names)?;
                 }

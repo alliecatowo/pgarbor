@@ -419,6 +419,10 @@ pub struct BoundTruncate {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableCmd {
+    /// ATTACH PARTITION: `child` becomes the partition of the altered table described by `of`.
+    AttachPartition { child: Oid, of: Box<pgarbor_catalog::ddl::spec::PartitionOfSpec> },
+    /// ALTER INDEX ... ATTACH PARTITION: `index` becomes a partition of the altered index.
+    AttachIndexPartition { index: Oid },
     /// `add_column(table, &spec, if_not_exists)`.
     AddColumn { spec: ColumnSpec, if_not_exists: bool },
     /// `drop_column(table, name, behavior, missing_ok)`.
@@ -473,6 +477,10 @@ pub enum AlterTableCmd {
     SetLogged(bool),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
+    /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
+    Inherit { parent: Oid, inherit: bool },
+    /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
+    DetachPartition { partition: Oid },
     /// `set_row_security(table, enable, force)`.
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.
@@ -533,8 +541,6 @@ pub enum AlterRelKeyword {
 pub enum AlterAction {
     /// `rename_relation(rel, new_name, rewriter)` (table/view/matview/sequence/index/composite).
     RenameRelation { rel: Oid, new_name: String, keyword: AlterRelKeyword },
-    /// `ALTER INDEX parent ATTACH PARTITION child`.
-    AttachIndexPartition { parent: Oid, child: Oid },
     /// `rename_index` is used instead for indexes when the executor needs constraint renames:
     /// the executor chooses by `keyword == Index`.
     /// `set_relation_schema(rel, new_schema, rewriter)`.
@@ -543,6 +549,8 @@ pub enum AlterAction {
     RelationOwner { rel: Oid, new_owner: Oid, keyword: AlterRelKeyword },
     /// `alter_index_options(index, set, reset)`.
     IndexOptions { index: Oid, set: Vec<String>, reset: Vec<String> },
+    /// `ALTER INDEX ... ALTER COLUMN ... SET STATISTICS`.
+    IndexStatistics { index: Oid, column: pgarbor_catalog::ddl::spec::IndexColumnSpec, target: i32 },
     /// `set_view_options(view, set, reset)`.
     ViewOptions { view: Oid, set: Vec<String>, reset: Vec<String> },
     /// `alter_sequence(seq, &options, owned_by)`.
@@ -567,7 +575,7 @@ pub enum AlterAction {
     /// `alter_domain_default(domain, default)`.
     DomainDefault { domain: Oid, default: Option<StoredExpr> },
     /// `alter_domain_not_null(domain, set)`; the executor validates the returned columns.
-    DomainNotNull { domain: Oid, set: bool },
+    DomainNotNull { domain: Oid, set: bool, name: Option<String> },
     /// `add_domain_constraint(domain, &spec)`.
     AddDomainConstraint { domain: Oid, spec: DomainConstraintSpec },
     /// `drop_domain_constraint(domain, name, missing_ok, behavior)`.
@@ -633,7 +641,7 @@ impl AlterAction {
             AlterAction::RenameRelation { keyword, .. }
             | AlterAction::SetRelationSchema { keyword, .. }
             | AlterAction::RelationOwner { keyword, .. } => kw(keyword),
-            AlterAction::IndexOptions { .. } | AlterAction::AttachIndexPartition { .. } => "ALTER INDEX",
+            AlterAction::IndexOptions { .. } | AlterAction::IndexStatistics { .. } => "ALTER INDEX",
             AlterAction::ViewOptions { .. } => "ALTER VIEW",
             AlterAction::Sequence { .. } => "ALTER SEQUENCE",
             AlterAction::RenameSchema { .. } | AlterAction::SchemaOwner { .. } => "ALTER SCHEMA",
@@ -754,6 +762,8 @@ pub enum TransactionStmt {
     RollbackToSavepoint(String),
     /// `SET TRANSACTION ...` (current transaction).
     SetTransaction(TxnModes),
+    /// `SET TRANSACTION SNAPSHOT 'id'`.
+    ImportSnapshot(String),
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
     SetSessionCharacteristics(TxnModes),
 }
@@ -1036,6 +1046,9 @@ pub enum MaintenanceKind {
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
     ReindexConcurrently,
+    /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
+    /// block under the given command name.
+    ReindexMultiple(&'static str),
     Cluster,
     Checkpoint,
 }
@@ -1240,7 +1253,9 @@ impl BoundStatement {
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
             BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
+                MaintenanceKind::Reindex
+                | MaintenanceKind::ReindexConcurrently
+                | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
             }
@@ -1252,7 +1267,9 @@ impl BoundStatement {
                 TransactionStmt::Savepoint(_) => "SAVEPOINT".into(),
                 TransactionStmt::ReleaseSavepoint(_) => "RELEASE".into(),
                 TransactionStmt::RollbackToSavepoint(_) => "ROLLBACK".into(),
-                TransactionStmt::SetTransaction(_) | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
+                TransactionStmt::SetTransaction(_)
+                | TransactionStmt::ImportSnapshot(_)
+                | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
             },
             BoundStatement::Set(_) | BoundStatement::SetRole { .. } | BoundStatement::SetSessionAuthorization { .. } => {
                 "SET".into()

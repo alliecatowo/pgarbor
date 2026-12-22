@@ -144,7 +144,7 @@ pub enum ReplicaIdentitySetting {
 // ---------------------------------------------------------------------------------------------
 
 /// Plural used by `ALTER action ... cannot be performed on relation` DETAIL lines.
-fn kind_plural(kind: RelKind) -> &'static str {
+pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
         RelKind::PartitionedTable => "partitioned tables",

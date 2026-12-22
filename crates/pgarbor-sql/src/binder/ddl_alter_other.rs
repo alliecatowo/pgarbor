@@ -289,8 +289,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
             Ok(alter(AlterAction::DomainDefault { domain: ty, default: Some(stored_default) }))
         }
         AlterDomainAction::DropDefault => Ok(alter(AlterAction::DomainDefault { domain: ty, default: None })),
-        AlterDomainAction::SetNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true })),
-        AlterDomainAction::DropNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: false })),
+        AlterDomainAction::SetNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true, name: None })),
+        AlterDomainAction::AddNotNull { name } => {
+            let name = name.as_ref().map(|n| b.ident(n));
+            Ok(alter(AlterAction::DomainNotNull { domain: ty, set: true, name }))
+        }
+        AlterDomainAction::DropNotNull => Ok(alter(AlterAction::DomainNotNull { domain: ty, set: false, name: None })),
         AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let check_name = cname.as_ref().map(|id| b.ident(id));
             // Like CREATE DOMAIN, ADD CHECK is cooked without source text: no error position.

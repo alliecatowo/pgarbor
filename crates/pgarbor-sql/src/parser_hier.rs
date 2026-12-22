@@ -56,7 +56,9 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     if matches!(first.as_deref(), Some("ALTER" | "TRUNCATE" | "LOCK")) {
         return toks;
     }
-    let index_statement = sig.iter().take(3).any(|&i| bare(&toks[i].token).as_deref() == Some("INDEX"));
+    // `CREATE [UNIQUE] INDEX ... ON ONLY table`.
+    let create_index = first.as_deref() == Some("CREATE")
+        && sig.iter().skip(1).take(2).any(|&i| bare(&toks[i].token).as_deref() == Some("INDEX"));
     let mut remove = vec![false; toks.len()];
     // token index -> tokens to insert before it
     let mut insert_before: Vec<(usize, Vec<TokenWithSpan>)> = Vec::new();
@@ -80,11 +82,11 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let cur_clause = clause.last().cloned().flatten();
         let relation_position = |prev_word: &Option<String>, prev: Option<&Token>| -> bool {
             matches!(prev_word.as_deref(), Some("FROM" | "JOIN" | "UPDATE" | "USING"))
-                // `CREATE INDEX .. ON ONLY t`
-                || (first.as_deref() == Some("CREATE") && index_statement && prev_word.as_deref() == Some("ON"))
                 || (matches!(prev, Some(Token::Comma)) && from_like(cur_clause.as_deref()))
         };
-        if w.as_deref() == Some("ONLY") && relation_position(&prev_word, prev) {
+        if w.as_deref() == Some("ONLY")
+            && (relation_position(&prev_word, prev) || (create_index && prev_word.as_deref() == Some("ON")))
+        {
             // Name start: a word, or `(` name `)`.
             let next = sig.get(k + 1).copied();
             let (name_start, paren) = match next.map(|n| &toks[n].token) {

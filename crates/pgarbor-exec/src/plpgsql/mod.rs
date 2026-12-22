@@ -415,7 +415,9 @@ fn run_trigger_function(
         // AFTER triggers: a non-volatile function reads as the calling statement did.
         cx.stmt.view = cx.stmt.trigger_view.clone();
     }
+    let temp_writes = cx.txn.set_temp_writes(false);
     let result = at_trigger_depth(|| interp.run_block_top(cx, &ast.block));
+    cx.txn.set_temp_writes(temp_writes);
     cx.stmt.view = caller_view;
     interp.close_local_cursors();
     result?;

@@ -51,6 +51,7 @@
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
 use super::common::system_column_attnum;
 use super::spec::*;
+use crate::partition;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -205,6 +206,53 @@ impl<'a> CatalogTxn<'a> {
     /// between "10" and "100".`), `deduplicate_items` (bool), `vacuum_cleanup_index_scale_factor`
     /// (accepted). `reset` removes the named options.
     // CONTRACT
+    pub fn set_index_statistics(&mut self, index: Oid, column: &IndexColumnSpec, target: i32) -> Result<()> {
+        let env = self.env()?;
+        let idx = index_of(&env, index)?;
+        self.require_owner(&ObjectAddress::relation(index))?;
+        let (stored, warning) = crate::ddl::statistics::check_statistics_target(target)?;
+        if let Some(w) = warning {
+            self.notice(w);
+        }
+        let position = match column {
+            IndexColumnSpec::Number(n) => {
+                usize::try_from(*n - 1).ok().filter(|p| *p < idx.keys.len()).ok_or_else(|| {
+                    PgError::new(
+                        SqlState::UNDEFINED_COLUMN,
+                        format!("column number {n} of relation \"{}\" does not exist", idx.name),
+                    )
+                })?
+            }
+            IndexColumnSpec::Name(name) => idx.keys.iter().position(|k| &k.name == name).ok_or_else(|| {
+                PgError::new(
+                    SqlState::UNDEFINED_COLUMN,
+                    format!("column \"{name}\" of relation \"{}\" does not exist", idx.name),
+                )
+            })?,
+        };
+        let key = &idx.keys[position];
+        let refusal = if position >= usize::from(idx.n_key_columns) {
+            Some("included")
+        } else if key.column.is_some() {
+            Some("non-expression")
+        } else {
+            None
+        };
+        if let Some(kind) = refusal {
+            let e = PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("cannot alter statistics on {kind} column \"{}\" of index \"{}\"", key.name, idx.name),
+            );
+            return Err(if kind == "included" { e } else { e.with_hint("Alter statistics on table column instead.") });
+        }
+        self.update_index(index, |i| {
+            if let Some(k) = i.keys.get_mut(position) {
+                k.stat_target = stored;
+            }
+            Ok(())
+        })
+    }
+
     pub fn alter_index_options(&mut self, index: Oid, set: &[String], reset: &[String]) -> Result<()> {
         let env = self.env()?;
         let idx = index_of(&env, index)?;
@@ -492,6 +540,7 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             opclass: p.opclass,
             descending: p.descending,
             nulls_first: p.nulls_first,
+            stat_target: None,
         })
         .collect();
     Ok((keys, n_key))
