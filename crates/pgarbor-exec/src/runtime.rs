@@ -21,8 +21,9 @@
 //!   next batch (see `rowstore`).
 //! * **Parameters (`OuterRef`)**: a rescanning parent calls child operators inside
 //!   [`Executor::with_outer`]`(params, |ex| child.next(ex))`; `ExprKind::OuterRef{levels_up, index}`
-//!   reads `rt.outer[len - 1 - levels_up][index]`. `with_outer` increments `epoch`, which tells
-//!   buffering operators ("Materialize", hash build, sort) that their input may have changed.
+//!   reads `rt.outer[len - 1 - levels_up][index]`. `with_outer` gives the frame a new `epoch`, which
+//!   tells buffering operators ("Materialize", hash build, sort) that their input may have changed. A parent that goes on
+//!   with the same frame uses `with_frame` and the epoch it had.
 //! * Errors abort the whole statement; operators need no cleanup (all state is owned and dropped).
 //!
 //! ## Writing signatures
@@ -51,6 +52,7 @@ use pgarbor_types::func::FuncHandle;
 use pgarbor_types::Datum;
 
 use crate::context::{ExecContext, SessionEnv};
+use crate::store_space::SharedStore;
 use crate::trigger_stats::TriggerStats;
 use crate::txn::ExecTxn;
 
@@ -67,6 +69,11 @@ pub trait RowSource {
     /// Called once on the body of a data-modifying CTE, before its first row: a `ModifyTable` then
     /// changes one row per `next` (PG pulls it that way). Wrappers pass it on.
     fn stream_rows(&mut self) {}
+    /// The parent reads at most `bound` rows of this pass, or all for `None` (PG `ExecSetTupleBound`). A sort then keeps
+    /// no more; operators that return their input row by row pass it on.
+    fn set_tuple_bound(&mut self, _ex: &mut Executor, _bound: Option<u64>) -> Result<()> {
+        Ok(())
+    }
     /// Rows affected, for `ModifyTable` operators only (command tag counts). `None` otherwise.
     fn affected_rows(&self) -> Option<u64> {
         None
@@ -188,6 +195,20 @@ pub struct CteRt {
     /// Progress of a recursive CTE that is evaluated one iteration at a time (so that a consumer
     /// such as `LIMIT` can stop an infinite recursion).
     pub stream: RecStream,
+    /// [`Runtime::epoch`] as the operators of the body see it.
+    pub epoch: u64,
+    /// With statistics: the store PostgreSQL's scans of it share.
+    pub(crate) store: Option<SharedStore>,
+    /// With statistics: the `Recursive Union` node.
+    pub(crate) union: Option<UnionStats>,
+}
+
+/// What a `Recursive Union` counts for EXPLAIN ANALYZE.
+pub(crate) struct UnionStats {
+    pub node: usize,
+    /// Its working table and the one it fills for the next iteration.
+    pub working: SharedStore,
+    pub next: SharedStore,
 }
 
 /// Iteration state of a recursive CTE (see `node_cte`).
@@ -206,9 +227,11 @@ pub struct RecStream {
 pub struct Runtime {
     /// Parameter frames for `OuterRef` (module docs), innermost last.
     pub outer: Vec<Rc<Vec<Datum>>>,
-    /// Incremented by every `with_outer`; buffering operators compare it to decide whether a cached
-    /// input is still valid.
+    /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
+    /// operators compare it to decide whether a cached input is still valid.
     pub epoch: u64,
+    /// The last epoch given out.
+    pub epochs: u64,
     /// Resolved function handles by `pg_proc` OID (filled lazily by the evaluator).
     pub funcs: HashMap<Oid, FuncHandle>,
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
@@ -217,6 +240,8 @@ pub struct Runtime {
     pub ctes: Vec<CteRt>,
     /// EXPLAIN ANALYZE actuals by pre-order node index (see [`Instrumented`]).
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
+    /// Stores whose space the nodes report, by node index. Several nodes can share one.
+    pub(crate) stores: crate::store_space::NodeStores,
     /// Bound domain constraints by domain OID (filled lazily by `eval_cast`).
     pub domains: HashMap<Oid, Rc<DomainRt>>,
     /// Values of the enclosing simple-form `CASE x WHEN ...` operands (innermost last), read by
@@ -248,11 +273,29 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
         params: Rc<Vec<Datum>>,
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
+        let epoch = self.new_epoch();
+        self.with_frame(params, epoch, f)
+    }
+
+    /// [`Executor::with_outer`] for more work with a frame that had this epoch before: what was buffered then is still good.
+    pub fn with_frame<T>(
+        &mut self,
+        params: Rc<Vec<Datum>>,
+        epoch: u64,
+        f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
+    ) -> Result<T> {
         self.rt.outer.push(params);
-        self.rt.epoch += 1;
+        let outside = std::mem::replace(&mut self.rt.epoch, epoch);
         let r = f(self);
+        self.rt.epoch = outside;
         self.rt.outer.pop();
         r
+    }
+
+    /// An epoch no frame has had.
+    pub fn new_epoch(&mut self) -> u64 {
+        self.rt.epochs += 1;
+        self.rt.epochs
     }
 
     /// Value of `OuterRef { levels_up, index }`. Missing frame/slot = XX000.
@@ -349,6 +392,9 @@ impl RowSource for Instrumented {
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.started = false;
         self.inner.rescan(ex, params)
+    }
+    fn set_tuple_bound(&mut self, ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        self.inner.set_tuple_bound(ex, bound)
     }
     fn affected_rows(&self) -> Option<u64> {
         self.inner.affected_rows()
@@ -564,6 +610,12 @@ impl PlanStream {
 
     /// EXPLAIN ANALYZE actuals gathered so far (None unless `collect_stats` was on at open).
     pub fn actuals(&self) -> Option<Vec<NodeActual>> {
-        self.rt.stats.as_ref().map(|s| s.borrow().clone())
+        let mut actuals = self.rt.stats.as_ref()?.borrow().clone();
+        for (node, stores) in &self.rt.stores {
+            if let Some(actual) = actuals.get_mut(*node) {
+                actual.scan.storage = crate::store_space::report(stores);
+            }
+        }
+        Some(actuals)
     }
 }

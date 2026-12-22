@@ -158,6 +158,14 @@ pub struct NodeActual {
     pub scan: ScanCounters,
 }
 
+impl NodeActual {
+    /// Rows and times of an average loop, which is what a node shows.
+    fn per_loop(self) -> NodeActual {
+        let loops = self.loops.max(1) as f64;
+        NodeActual { rows: self.rows / loops, startup_ms: self.startup_ms / loops, total_ms: self.total_ms / loops, ..self }
+    }
+}
+
 /// Work of a scan over all loops. `None` where the node does not do such work, so no line is shown.
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -166,6 +174,8 @@ pub struct ScanCounters {
     pub index_searches: Option<u64>,
     /// Rows the recheck of an index condition removed (`Rows Removed by Index Recheck`).
     pub removed_by_recheck: Option<u64>,
+    /// Pairs of rows the `Join Filter` of a join removed (`Rows Removed by Join Filter`).
+    pub removed_by_join_filter: Option<u64>,
     /// Heap pages a bitmap scan visits (`Heap Blocks: exact`), by PostgreSQL's page layout.
     pub heap_blocks: Option<u64>,
     /// Row ids a bitmap producer found; its output rows are ranges of them.
@@ -176,6 +186,133 @@ pub struct ScanCounters {
     /// Kilobytes PostgreSQL's hash table takes for the groups of hashed grouping (`Memory Usage`). There is always one
     /// batch: nothing is written to disk.
     pub hash_kilobytes: Option<u64>,
+    /// How a sort was done (`Sort Method`).
+    pub sort: Option<SortReport>,
+    /// The table of a hash join, which stands under its `Hash` node (`Buckets`).
+    pub hash_table: Option<HashTableReport>,
+    /// Rows a node keeps to return them again, or until they are needed (`Storage`).
+    pub storage: Option<Space>,
+}
+
+/// Space PostgreSQL takes for the rows a node keeps.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Space {
+    pub disk: bool,
+    pub kilobytes: u64,
+}
+
+impl Space {
+    fn name(self) -> &'static str {
+        if self.disk { "Disk" } else { "Memory" }
+    }
+}
+
+/// PG `TuplesortMethod`.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SortMethod {
+    InProgress,
+    TopN,
+    Quicksort,
+    ExternalSort,
+    ExternalMerge,
+}
+
+impl SortMethod {
+    fn name(self) -> &'static str {
+        match self {
+            SortMethod::InProgress => "still in progress",
+            SortMethod::TopN => "top-N heapsort",
+            SortMethod::Quicksort => "quicksort",
+            SortMethod::ExternalSort => "external sort",
+            SortMethod::ExternalMerge => "external merge",
+        }
+    }
+}
+
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SortReport {
+    pub method: SortMethod,
+    pub space: Space,
+}
+
+/// PG `HashInstrumentation`: the most of each over all builds. `first_*`: as planned.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HashTableReport {
+    pub buckets: u64,
+    pub first_buckets: u64,
+    pub batches: u64,
+    pub first_batches: u64,
+    pub kilobytes: u64,
+    /// Rows put into it, over all builds.
+    pub rows: u64,
+    pub builds: u64,
+}
+
+impl HashTableReport {
+    /// With the next build of the same join.
+    pub fn and(self, next: HashTableReport) -> HashTableReport {
+        HashTableReport {
+            buckets: self.buckets.max(next.buckets),
+            first_buckets: self.first_buckets.max(next.first_buckets),
+            batches: self.batches.max(next.batches),
+            first_batches: self.first_batches.max(next.first_batches),
+            kilobytes: self.kilobytes.max(next.kilobytes),
+            rows: self.rows + next.rows,
+            builds: self.builds + next.builds,
+        }
+    }
+
+    fn props(self, text: bool) -> Vec<Prop> {
+        if !text {
+            return vec![
+                int_prop("Hash Buckets", self.buckets),
+                int_prop("Original Hash Buckets", self.first_buckets),
+                int_prop("Hash Batches", self.batches),
+                int_prop("Original Hash Batches", self.first_batches),
+                int_prop("Peak Memory Usage", self.kilobytes),
+            ];
+        }
+        let HashTableReport { buckets, first_buckets, batches, first_batches, kilobytes, .. } = self;
+        let grown = buckets != first_buckets || batches != first_batches;
+        let was = |n: u64| if grown { format!(" (originally {n})") } else { String::new() };
+        let (buckets, batches) = (format!("{buckets}{}", was(first_buckets)), format!("{batches}{}", was(first_batches)));
+        vec![text_prop("Buckets", format!("{buckets}  Batches: {batches}  Memory Usage: {kilobytes}kB"))]
+    }
+}
+
+fn int_prop(key: &str, n: u64) -> Prop {
+    Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) }
+}
+
+fn text_prop(key: &str, value: String) -> Prop {
+    Prop { key: key.to_string(), value: PropValue::Text(value) }
+}
+
+/// `Sort Method` and `Storage`, which stand behind everything else.
+fn space_props(scan: &ScanCounters, text: bool) -> Vec<Prop> {
+    let mut props = Vec::new();
+    if let Some(SortReport { method, space }) = scan.sort {
+        if text {
+            props.push(text_prop("Sort Method", format!("{}  {}: {}kB", method.name(), space.name(), space.kilobytes)));
+        } else {
+            props.push(text_prop("Sort Method", method.name().to_string()));
+            props.push(int_prop("Sort Space Used", space.kilobytes));
+            props.push(text_prop("Sort Space Type", space.name().to_string()));
+        }
+    }
+    if let Some(space) = scan.storage {
+        if text {
+            props.push(text_prop("Storage", format!("{}  Maximum Storage: {}kB", space.name(), space.kilobytes)));
+        } else {
+            props.push(text_prop("Storage", space.name().to_string()));
+            props.push(int_prop("Maximum Storage", space.kilobytes));
+        }
+    }
+    props
 }
 
 /// What the rendering shows of the session besides the plan itself.
@@ -267,6 +404,7 @@ fn build_and_emit(
         actual,
         want_labels: options.format == ExplainFormat::Text,
         next_index: 0,
+        hidden: None,
         printed: vec![false; plan.subplans.len()],
     };
     let root = builder.build_root()?;
@@ -364,6 +502,26 @@ fn top_entries(
 // Building the tree
 // ---------------------------------------------------------------------------------------------
 
+/// Actuals of `Project` and `Filter` nodes, which are shown as part of the node below them.
+#[derive(Clone, Copy)]
+struct Hidden {
+    /// Of the uppermost one.
+    result: NodeActual,
+    filters: bool,
+}
+
+impl Hidden {
+    /// The actuals of the node below, which returns what the hidden nodes do.
+    fn over(self, node: NodeActual) -> NodeActual {
+        let NodeActual { rows, loops, startup_ms, total_ms, .. } = self.result;
+        let removed_by_filter = match node.removed_by_filter {
+            removed if self.filters => Some(removed.unwrap_or(0.0) + (node.rows - rows).max(0.0)),
+            removed => removed,
+        };
+        NodeActual { rows, loops, startup_ms, total_ms, removed_by_filter, scan: node.scan }
+    }
+}
+
 struct Builder<'a> {
     plan: &'a Plan,
     opts: &'a ExplainOptions,
@@ -371,8 +529,10 @@ struct Builder<'a> {
     actual: Option<&'a ActualStats>,
     /// Labels come from `node_label` only for the text format.
     want_labels: bool,
-    /// Pre-order index of the next node of the MAIN tree (sub-plan and CTE bodies are not counted).
+    /// Index of the next node in the actuals: pre-order over the main tree, each sub-plan and each CTE.
     next_index: usize,
+    /// The nodes right above the next one that are not shown.
+    hidden: Option<Hidden>,
     /// Sub-plans already rendered (each is printed once, under the first node that owns it).
     printed: Vec<bool>,
 }
@@ -381,7 +541,7 @@ impl<'a> Builder<'a> {
     /// Root node, the CTE blocks, and every sub-plan no node of the tree references (so nothing is lost).
     fn build_root(&mut self) -> Result<TNode> {
         let plan = self.plan;
-        let mut root = self.build_node(&plan.root, "", None, true)?;
+        let mut root = self.build_node(&plan.root, "", None)?;
         let mut root_inits = Vec::new();
         let mut arrows = Vec::new();
         let mut root_subs = Vec::new();
@@ -394,15 +554,19 @@ impl<'a> Builder<'a> {
             }
         }
         let mut cte_blocks = Vec::new();
+        // The nodes of the main tree come first in the actuals, then those of the sub-plans, then the CTEs.
+        self.next_index = self.first_node(plan.subplans.len());
         for cte in &plan.ctes {
             let heading = format!("CTE {}", cte.name);
             let block = match &cte.body {
                 CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => {
-                    self.build_node(n, "InitPlan", Some(heading), false)?
+                    self.build_node(n, "InitPlan", Some(heading))?
                 }
                 CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                    let first = self.build_node(non_recursive, "Outer", None, false)?;
-                    let second = self.build_node(recursive, "Inner", None, false)?;
+                    let actual = self.next_actual();
+                    let first = self.build_node(non_recursive, "Outer", None)?;
+                    let second = self.build_node(recursive, "Inner", None)?;
+                    let text = self.opts.format == ExplainFormat::Text;
                     TNode {
                         label: "Recursive Union".to_string(),
                         node_type: "Recursive Union".to_string(),
@@ -410,9 +574,9 @@ impl<'a> Builder<'a> {
                         rel: "InitPlan",
                         heading: Some(heading),
                         cost: first.cost,
-                        actual: None,
+                        actual: actual.map(NodeActual::per_loop),
                         disabled: false,
-                        props: Vec::new(),
+                        props: actual.map(|a| space_props(&a.scan, text)).unwrap_or_default(),
                         children: vec![first, second],
                     }
                 }
@@ -450,12 +614,29 @@ impl<'a> Builder<'a> {
             return Ok(None);
         }
         self.printed[id] = true;
+        let first = self.first_node(id);
+        let next = std::mem::replace(&mut self.next_index, first);
         let block = if body.is_initplan {
-            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)), false)?
+            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)))
         } else {
-            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)), false)?
+            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)))
         };
-        Ok(Some(block))
+        self.next_index = next;
+        block.map(Some)
+    }
+
+    /// Index in the actuals of the first node of sub-plan `id`.
+    fn first_node(&self, id: usize) -> usize {
+        fn nodes(node: &PlanNode) -> usize {
+            1 + node.children().into_iter().map(nodes).sum::<usize>()
+        }
+        nodes(&self.plan.root) + self.plan.subplans.iter().take(id).map(|s| nodes(&s.plan)).sum::<usize>()
+    }
+
+    /// The actuals of the node that comes next in their order.
+    fn next_actual(&mut self) -> Option<NodeActual> {
+        self.next_index += 1;
+        self.actual.and_then(|stats| stats.nodes.get(self.next_index - 1).copied())
     }
 
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
@@ -474,19 +655,19 @@ impl<'a> Builder<'a> {
         Ok((inits, subs))
     }
 
-    fn build_node(&mut self, node: &PlanNode, rel: &'static str, heading: Option<String>, track: bool) -> Result<TNode> {
-        let index = if track {
-            let i = self.next_index;
-            self.next_index += 1;
-            Some(i)
-        } else {
-            None
-        };
+    fn build_node(&mut self, node: &PlanNode, rel: &'static str, heading: Option<String>) -> Result<TNode> {
+        let above = self.hidden.take();
+        let own = self.next_actual();
         let (init_blocks, sub_blocks) = self.owned_blocks(node)?;
         if let Some(input) = hidden_input(&node.kind) {
             // Project / Filter are not shown: their child is rendered in their place and their
             // sub-plan blocks move onto the child.
-            let mut inner = self.build_node(input, rel, heading, track)?;
+            let filters = matches!(node.kind, NodeKind::Filter(_));
+            self.hidden = match above {
+                Some(hidden) => Some(Hidden { filters: hidden.filters || filters, ..hidden }),
+                None => own.map(|result| Hidden { result, filters }),
+            };
+            let mut inner = self.build_node(input, rel, heading)?;
             // The visible node represents the output of the folded operation.
             // Keep the projection width and post-filter cardinality.
             inner.cost = Some(node.est);
@@ -503,9 +684,9 @@ impl<'a> Builder<'a> {
             NodeKind::WorkTableScan(s) => self.cte_label("WorkTable Scan", s.cte_id, &s.alias)?,
             _ => node_label(node, self.opts.verbose)?,
         };
-        let actual = match (index, self.actual) {
-            (Some(i), Some(stats)) => stats.nodes.get(i).copied(),
-            _ => None,
+        let actual = match (own, above) {
+            (Some(own), Some(hidden)) => Some(hidden.over(own)),
+            (own, _) => own,
         };
         let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_));
         let is_binary = matches!(
@@ -517,8 +698,21 @@ impl<'a> Builder<'a> {
         for (i, kid) in node.children().into_iter().enumerate() {
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
-                let inner = self.build_node(kid, "Outer", None, track)?;
+                let inner = self.build_node(kid, "Outer", None)?;
                 let cost = inner.cost;
+                // The join knows the table; the node ran as long as its input, once for each build.
+                let table = actual.and_then(|a| a.scan.hash_table);
+                let filled = inner.actual.map(|input| match table {
+                    Some(t) if t.builds > 0 => NodeActual {
+                        rows: t.rows as f64 / t.builds as f64,
+                        loops: t.builds,
+                        startup_ms: input.total_ms,
+                        total_ms: input.total_ms,
+                        ..NodeActual::default()
+                    },
+                    _ => NodeActual::default(),
+                });
+                let text = self.opts.format == ExplainFormat::Text;
                 children.push(TNode {
                     label: "Hash".to_string(),
                     node_type: "Hash".to_string(),
@@ -526,9 +720,9 @@ impl<'a> Builder<'a> {
                     rel: "Inner",
                     heading: None,
                     cost,
-                    actual: None,
+                    actual: filled,
                     disabled: false,
-                    props: Vec::new(),
+                    props: table.map(|t| t.props(text)).unwrap_or_default(),
                     children: vec![inner],
                 });
             } else {
@@ -539,7 +733,7 @@ impl<'a> Builder<'a> {
                 } else {
                     "Outer"
                 };
-                children.push(self.build_node(kid, child_rel, None, track)?);
+                children.push(self.build_node(kid, child_rel, None)?);
             }
         }
         children.extend(sub_blocks);
@@ -550,7 +744,7 @@ impl<'a> Builder<'a> {
             rel,
             heading,
             cost: Some(node.est),
-            actual,
+            actual: actual.map(NodeActual::per_loop),
             disabled: is_disabled(&node.kind, &self.session.planner),
             props: self.runtime_props(node, actual),
             children,
@@ -561,7 +755,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
-        let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+        let int = int_prop;
         let hashed = match &node.kind {
             NodeKind::Aggregate(a) => a.strategy == AggStrategy::Hashed,
             NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed),
@@ -581,6 +775,7 @@ impl<'a> Builder<'a> {
         }
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
         props.splice(at..at, hash);
+        props.extend(actual.iter().flat_map(|a| space_props(&a.scan, text)));
         props
     }
 
@@ -978,11 +1173,17 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool
         );
     }
     let Some(actual) = actual else { return out };
-    let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+    let int = int_prop;
     if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0) {
         if let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
             let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
             out.insert(pos + 1, int("Rows Removed by Index Recheck", per_loop));
+        }
+    }
+    if let Some(total) = actual.scan.removed_by_join_filter.filter(|n| !text || *n > 0) {
+        if let Some(pos) = out.iter().position(|p| p.key == "Join Filter") {
+            let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
+            out.insert(pos + 1, int("Rows Removed by Join Filter", per_loop));
         }
     }
     if let Some(n) = actual.scan.heap_blocks {

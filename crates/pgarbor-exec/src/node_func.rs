@@ -31,6 +31,7 @@ use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
 use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
 use crate::runtime::{Executor, Row, RowSource};
+use crate::store_space::SharedStore;
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
 struct FunctionScanOp {
@@ -45,6 +46,8 @@ struct FunctionScanOp {
     /// Rows produced before the filter (the ordinality counter).
     ordinal: i64,
     ticks: u32,
+    /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
+    store: Option<SharedStore>,
 }
 
 impl FunctionScanOp {
@@ -130,6 +133,10 @@ impl FunctionScanOp {
             row.push(Datum::Int8(self.ordinal));
         }
         self.iters = Some(iters);
+        if let Some(store) = &self.store {
+            store.borrow_mut().open();
+            store.borrow_mut().add(ex.cx, &row);
+        }
         Ok(Some(row))
     }
 }
@@ -157,6 +164,9 @@ impl RowSource for FunctionScanOp {
         self.iters = None;
         self.done = false;
         self.ordinal = 0;
+        if let Some(store) = &self.store {
+            store.borrow_mut().renew();
+        }
         Ok(())
     }
 }
@@ -341,8 +351,12 @@ impl RowSource for ProjectSetOp {
 
 pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // A leaf: no children to build (and no node numbering beyond this node's own).
-    let _ = node;
-    let _ = b;
+    let table = matches!(n.funcs.as_slice(), [f] if match &f.expr.kind {
+        ExprKind::JsonTable(_) => true,
+        ExprKind::Xml(xml) => matches!(xml.op, XmlOp::Table { .. }),
+        _ => false,
+    });
+    let store = if table { b.store(node.out_types()) } else { None };
     // PG keeps a function scan's rows and replays them on rescan unless a parameter it reads changed,
     // so volatile functions do not run again. Other functions give the same rows when re-run, so
     // they are not buffered.
@@ -358,8 +372,9 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
         done: false,
         ordinal: 0,
         ticks: 0,
+        store,
     });
-    Ok(if volatile { crate::node_basic::materialize(scan, param_free) } else { scan })
+    Ok(if volatile { crate::node_basic::materialize(scan, param_free, None) } else { scan })
 }
 
 pub fn build_project_set(node: &PlanNode, n: &ProjectSetNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -467,7 +482,7 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            ticks: 0,
+            store: None, ticks: 0,
         }
     }
 

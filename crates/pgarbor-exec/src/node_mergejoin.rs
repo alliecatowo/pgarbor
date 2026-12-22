@@ -26,6 +26,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use pgarbor_common::{PgError, Result};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{JoinType, MergeJoinNode, MergeKey, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::compare;
@@ -66,6 +67,8 @@ struct MergeJoinOp {
     /// Pending output rows.
     queue: VecDeque<Row>,
     ticks: u32,
+    /// Pairs the qualification rejected.
+    removed: u64,
 }
 
 /// `a ++ b` as a new row.
@@ -204,6 +207,7 @@ impl MergeJoinOp {
         for i in 0..self.group.len() {
             let combined = concat_rows(lrow, &self.group[i].row);
             if !eval::eval_opt_qual(ex, &self.qual, &combined)? {
+                self.removed += 1;
                 continue;
             }
             matched = true;
@@ -310,6 +314,10 @@ impl RowSource for MergeJoinOp {
         }
     }
 
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { removed_by_join_filter: self.qual.as_ref().map(|_| self.removed), ..ScanCounters::default() }
+    }
+
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.left.rescan(ex, params)?;
         self.right.rescan(ex, params)?;
@@ -336,7 +344,7 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         }
     }
     let left = b.child(&n.left)?;
-    let right = b.child(&n.right)?;
+    let right = b.rewound_child(&n.right)?;
     Ok(Box::new(MergeJoinOp {
         join: n.join_type,
         left,
@@ -355,6 +363,7 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         done: false,
         queue: VecDeque::new(),
         ticks: 0,
+        removed: 0,
     }))
 }
 

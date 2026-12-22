@@ -102,6 +102,7 @@ mod plpgsql_call_targets;
 mod plpgsql_results_and_plans;
 mod combined_bitmaps;
 mod explain_triggers;
+mod explain_space;
 mod hash_memory;
 mod inlined_functions;
 mod tid_scan;
