@@ -22,6 +22,15 @@ fn well_formed(args: &[Datum], document: bool) -> Result<Datum> {
 
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let function: ScalarFn = match proc.prosrc {
+        // text::xml: XMLPARSE under `xmloption`, keeping whitespace.
+        "texttoxml" => |args, ctx| {
+            let value = text(args, 0)?;
+            let parsed = super::parse_value(value, ctx.io.xml_option_document, false)?;
+            if let Some(message) = parsed.doc.version_warning {
+                ctx.session.notice(super::warning(message));
+            }
+            Ok(Datum::Text(value.to_string()))
+        },
         "xmlcomment" => |args, _| comment(text(args, 0)?).map(Datum::Text),
         "xmltext" => |args, _| Ok(Datum::Text(escape_text(text(args, 0)?))),
         "xmlconcat2" => |args, _| match args {

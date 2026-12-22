@@ -61,6 +61,7 @@ mod database_locale;
 mod shared_catalog_ddl;
 mod sql_analyze_statistics;
 mod window_user_aggregate;
+mod p16_types_c;
 mod sql_branch_admin;
 mod sql_branch_contract;
 mod sql_branch_listing;

@@ -264,6 +264,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         return Some(found);
     }
     let function: ScalarFn = match proc.prosrc {
+        "record_out" => |args, ctx| pg_io::output(&ctx.io_ctx(), TypeId::new(oids::RECORD, -1), &args[0]).map(Datum::Text),
         "biteq" => |args, _| bit_compare(args, |o| o.is_eq()),
         "bitne" => |args, _| bit_compare(args, |o| o.is_ne()),
         "bitlt" => |args, _| bit_compare(args, |o| o.is_lt()),
