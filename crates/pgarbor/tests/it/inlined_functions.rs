@@ -125,3 +125,82 @@ fn a_kept_plan_follows_a_new_body_and_a_lost_privilege() {
     let e = s.simple_query("SELECT i1(a) FROM it").expect_err("no EXECUTE");
     assert_eq!(e.message, "permission denied for function i1");
 }
+
+const RANGE_SETUP: &str = "
+    CREATE TABLE fi(a int PRIMARY KEY, t text) WITH (autovacuum_enabled = off);
+    INSERT INTO fi SELECT g, 'v' || g FROM generate_series(1, 1000) g;
+    ANALYZE fi;
+    CREATE FUNCTION f1() RETURNS SETOF fi LANGUAGE sql STABLE AS 'select * from fi where a > 990';
+    CREATE FUNCTION f2(int) RETURNS SETOF fi LANGUAGE sql STABLE AS 'select * from fi where a = $1';
+    CREATE FUNCTION f3(int) RETURNS TABLE(k int, v text) LANGUAGE sql STABLE AS 'select a, t from fi where a > $1 order by a limit 2';
+    CREATE FUNCTION f4(int) RETURNS SETOF int LANGUAGE sql AS 'select a from fi where a = $1';
+    CREATE FUNCTION f5(int) RETURNS SETOF int LANGUAGE sql STABLE STRICT AS 'select a from fi where a = $1';
+    CREATE FUNCTION f6(int) RETURNS int LANGUAGE sql STABLE AS 'select a from fi where a = $1';
+    CREATE FUNCTION f7(p int, OUT k int, OUT v text) RETURNS SETOF record LANGUAGE sql STABLE AS 'select a, t from fi where a = p';
+    CREATE FUNCTION f8(int) RETURNS SETOF bigint LANGUAGE sql STABLE AS 'select a from fi where t = ''v'' || $1';
+    CREATE FUNCTION f10(int) RETURNS SETOF record LANGUAGE sql STABLE AS 'select a, t from fi where a = $1';
+    CREATE FUNCTION f11() RETURNS SETOF fi LANGUAGE sql STABLE AS 'select fi from fi where a = 1';
+    CREATE FUNCTION f12(int) RETURNS SETOF fi LANGUAGE sql STABLE SECURITY DEFINER AS 'select * from fi where a = $1';
+    CREATE FUNCTION f13(int) RETURNS SETOF fi LANGUAGE sql STABLE SET work_mem = '1MB' AS 'select * from fi where a = $1';
+    CREATE FUNCTION f15(anyelement) RETURNS SETOF anyelement LANGUAGE sql STABLE AS 'select $1';
+    CREATE FUNCTION f16(int) RETURNS SETOF int LANGUAGE sql STABLE AS 'select a from fi where a in (select x.a from fi x where x.a = $1)';
+    SET check_function_bodies = off;
+    CREATE FUNCTION f18(int) RETURNS SETOF int LANGUAGE sql STABLE AS 'select nope from fi';
+";
+
+#[test]
+fn a_call_in_from_is_replaced_by_the_query() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(RANGE_SETUP).expect("setup");
+    let scan = |cond: &str| vec!["Index Scan using fi_pkey on fi".to_string(), format!("  Index Cond: {cond}")];
+    for sql in ["f2(3) q", "f7(3) z", "f10(3) z(a int, b text)", "f10(3) z(a bigint, b text)"] {
+        assert_eq!(plan(&mut s, "", &format!("SELECT * FROM {sql}")), scan("(a = 3)"), "{sql}");
+    }
+    let mut expected = scan("(a > 990)");
+    assert_eq!(plan(&mut s, "", "SELECT * FROM f1()"), expected);
+    expected.push("  Filter: (t = 'x'::text)".to_string());
+    assert_eq!(plan(&mut s, "", "SELECT * FROM f1() s WHERE s.t = 'x'"), expected);
+    assert_eq!(plan(&mut s, "", "SELECT * FROM f15('a'::text)"), ["Result"]);
+
+    // Volatile, strict, one row, a whole row as one column, SECURITY DEFINER, SET, a volatile argument.
+    for (sql, name) in [
+        ("f4(1)", "f4"),
+        ("f5(1)", "f5"),
+        ("f6(1)", "f6"),
+        ("f11()", "f11"),
+        ("f12(1)", "f12"),
+        ("f13(1)", "f13"),
+        ("f2((random() * 5)::int) q", "f2 q"),
+        ("f7(1) WITH ORDINALITY", "f7"),
+        ("ROWS FROM (f7(1), f8(2))", "f7"),
+    ] {
+        assert_eq!(plan(&mut s, "", &format!("SELECT * FROM {sql}"))[0], format!("Function Scan on {name}"), "{sql}");
+    }
+
+    let text = |t: &str| Datum::text(t.to_string());
+    let lateral = "SELECT fi.a, q.t FROM fi, f2(fi.a + 1) q WHERE fi.a < 3 ORDER BY 1";
+    assert!(plan(&mut s, "", lateral).iter().all(|l| !l.contains("Function Scan")));
+    assert_eq!(rows(&mut s, lateral), [[Datum::Int4(1), text("v2")], [Datum::Int4(2), text("v3")]]);
+    let nested = "SELECT (SELECT count(*) FROM f3(fi.a) WHERE k > fi.a) FROM fi WHERE a IN (1, 999, 1000) ORDER BY a";
+    assert_eq!(rows(&mut s, nested), [[Datum::Int8(2)], [Datum::Int8(1)], [Datum::Int8(0)]]);
+    assert_eq!(rows(&mut s, "SELECT * FROM f3(5)"), [[Datum::Int4(6), text("v6")], [Datum::Int4(7), text("v7")]]);
+    assert_eq!(rows(&mut s, "SELECT * FROM f8(4)"), [[Datum::Int8(4)]]);
+    assert_eq!(rows(&mut s, "SELECT * FROM f16(4)"), [[Datum::Int4(4)]]);
+
+    let e = s.simple_query("SELECT * FROM f18(1)").expect_err("no such column");
+    let context = Some("SQL function \"f18\" during inlining");
+    assert_eq!((e.message.as_str(), e.context.as_deref()), ("column \"nope\" does not exist", context));
+}
+
+#[test]
+fn a_kept_plan_follows_a_new_query_in_from() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(RANGE_SETUP).expect("setup");
+    s.simple_query("SET plan_cache_mode = force_generic_plan; PREPARE q(int) AS SELECT a FROM f2($1)").expect("prepare");
+    assert_eq!(rows(&mut s, "EXECUTE q(3)"), [[Datum::Int4(3)]]);
+    s.simple_query("CREATE OR REPLACE FUNCTION f2(int) RETURNS SETOF fi LANGUAGE sql STABLE AS 'select * from fi where a = $1 + 1'")
+        .expect("replace");
+    assert_eq!(rows(&mut s, "EXECUTE q(3)"), [[Datum::Int4(4)]]);
+}

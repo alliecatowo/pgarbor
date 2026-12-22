@@ -1,18 +1,21 @@
 //! Calls of SQL functions replaced by the function's body (PG `inline_function`, called by `simplify_function`).
+//! A call in FROM is replaced by the query of the body (PG `inline_set_returning_function`).
 //! What the body may be is decided where it is analyzed, in `pgarbor_sql::binder::inline`; here are the rules on the
 //! arguments.
 use std::cell::RefCell;
 
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
-use pgarbor_sql::binder::inline::{body_error, inlined_body, Purpose};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr};
+use pgarbor_sql::binder::inline::{body_error, inlined_body, inlined_query, Purpose};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeFunction};
 use pgarbor_sql::binder::context::BindSession;
 use pgarbor_sql::BindContext;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{oids, Datum, TypeId};
 
-use crate::context::PlanContext;
+use crate::build::build_query;
+use crate::context::{PlanContext, PlannerState};
+use crate::logical::LogicalPlan;
 use crate::scan_cost::array_length;
 use crate::simplify::simplify_node;
 
@@ -73,6 +76,50 @@ pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: Type
     inline(ctx, call, result, Purpose::Inline)
 }
 
+fn bind_context<'c>(ctx: &'c PlanContext, settings: BodySettings) -> BindContext<'c> {
+    BindContext {
+        env: ctx.env,
+        session: settings.session,
+        io_config: settings.io_config,
+        statement_timestamp: settings.statement_timestamp,
+        declared_params: Vec::new(),
+        transform_null_equals: settings.transform_null_equals,
+    }
+}
+
+/// The query that takes the place of `funcs` in FROM, planned (PG `inline_set_returning_function`). `None` if they are
+/// called.
+pub(crate) fn plan_range_function(st: &mut PlannerState, funcs: &[RangeFunction]) -> Result<Option<LogicalPlan>> {
+    let [RangeFunction { expr: BoundExpr { kind: ExprKind::FuncCall(call), .. }, columns }] = funcs else { return Ok(None) };
+    let ctx = st.ctx;
+    let functions = &ctx.functions;
+    let Some(settings) = functions.settings.as_ref().filter(|_| call.func >= FIRST_NORMAL_OID && call.retset) else {
+        return Ok(None);
+    };
+    if functions.active.borrow().contains(&call.func) {
+        return Ok(None);
+    }
+    let Some(f) = ctx.env.snapshot().function(call.func) else { return Ok(None) };
+    let mut call = call.clone();
+    for arg in &mut call.args {
+        *arg = simplify_node(ctx, arg.clone())?;
+        // It would be computed for each row, or more than once.
+        if arg.volatility() == Volatility::Volatile || arg.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))) {
+            return Ok(None);
+        }
+    }
+    let Some(body) = inlined_query(&bind_context(ctx, settings()?), f, &call, columns)? else { return Ok(None) };
+    ctx.notices.borrow_mut().extend(body.notices);
+    functions.active.borrow_mut().push(call.func);
+    let planned = build_query(st, &body.query);
+    functions.active.borrow_mut().pop();
+    let mut used = functions.used.borrow_mut();
+    if !used.contains(&call.func) {
+        used.push(call.func);
+    }
+    planned.map(Some)
+}
+
 fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpose) -> Result<Option<BoundExpr>> {
     let Some(settings) = &ctx.functions.settings else { return Ok(None) };
     if ctx.functions.recursive.borrow().contains(call) {
@@ -83,15 +130,7 @@ fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpo
         return Ok(None);
     }
     let Some(f) = ctx.env.snapshot().function(call.func) else { return Ok(None) };
-    let settings = settings()?;
-    let bind = BindContext {
-        env: ctx.env,
-        session: settings.session,
-        io_config: settings.io_config,
-        statement_timestamp: settings.statement_timestamp,
-        declared_params: Vec::new(),
-        transform_null_equals: settings.transform_null_equals,
-    };
+    let bind = bind_context(ctx, settings()?);
     let Some(body) = inlined_body(&bind, f, call, result, purpose)? else { return Ok(None) };
     if !arguments_fit(ctx, &body.value, &call.args) {
         return Ok(None);
