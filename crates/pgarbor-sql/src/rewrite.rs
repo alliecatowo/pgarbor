@@ -112,7 +112,7 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
-    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone() })
+    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), null_const: expr.null_const })
 }
 
 // ---------------------------------------------------------------------------------------------
