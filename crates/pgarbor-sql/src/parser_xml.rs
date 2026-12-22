@@ -5,6 +5,9 @@
 //! `x IS [NOT] DOCUMENT` becomes `x IS DISTINCT FROM "\0isdocument <not>"`, `XMLSERIALIZE` a cast of the
 //! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
 //! function.
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use pgarbor_common::{PgError, Result};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
@@ -52,7 +55,7 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src }.expand(&sig, 0).map(Some)
+    Rewriter { src, rewritten: RefCell::default() }.expand(&sig, 0).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -224,6 +227,10 @@ fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
 
 struct Rewriter<'a> {
     src: &'a SourceMap,
+    /// What each construct became, keyed by the address of its name in the statement's tokens.
+    /// Finding where an operand ends expands it before its clause does, so without this the work
+    /// would double at every level of nesting. Every expanded slice borrows from those tokens.
+    rewritten: RefCell<HashMap<*const TokenWithSpan, Result<Vec<TokenWithSpan>>>>,
 }
 
 /// A rewritten construct: the spec fields and the argument expressions.
@@ -268,7 +275,15 @@ impl Rewriter<'_> {
             if let (Some(name), false, true) = (name, after_dot, open && !name_position(toks, i)) {
                 if let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
-                    self.construct(&name, t, &toks[close], body, depth, &mut out)?;
+                    let key = std::ptr::from_ref(t);
+                    let done = self.rewritten.borrow().get(&key).cloned();
+                    let rewritten = done.unwrap_or_else(|| {
+                        let mut call = Vec::new();
+                        let result = self.construct(&name, t, &toks[close], body, depth, &mut call).map(|()| call);
+                        self.rewritten.borrow_mut().insert(key, result.clone());
+                        result
+                    });
+                    out.extend(rewritten?);
                     i = close + 1;
                     continue;
                 }
@@ -548,19 +563,18 @@ impl Rewriter<'_> {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
                 && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
         };
-        let strip = |mut document: &[TokenWithSpan]| {
+        fn strip<'t>(mut document: &'t [TokenWithSpan], mechanism: &dyn Fn(&[TokenWithSpan]) -> bool) -> &'t [TokenWithSpan] {
             if document.len() > 2 && mechanism(&document[..2]) {
                 document = &document[2..];
             }
             if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
                 document = &document[..document.len() - 2];
             }
-            document.to_vec()
-        };
-        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(&strip(prefix), close, depth);
+            document
+        }
+        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(strip(prefix, &mechanism), close, depth);
         let columns = Self::clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
-        let document = strip(&rest[..columns]);
-        call.args.push(self.expr(&document, close, depth)?);
+        call.args.push(self.expr(strip(&rest[..columns], &mechanism), close, depth)?);
         for column in split_commas(&rest[columns + 1..]) {
             self.table_column(column, close, depth, call)?;
         }
@@ -678,5 +692,23 @@ impl Rewriter<'_> {
         out.extend(self.expr(document, close, depth)?);
         out.push(synth(Token::RParen, close));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each level is the operand of two `XMLEXISTS`, so expanding an operand again after finding
+    /// `PASSING` would double the work per level and never finish here.
+    #[test]
+    fn nested_xmlexists_paths_expand_each_operand_once() {
+        let mut path = "'/r'".to_string();
+        for _ in 0..24 {
+            path = format!("(CASE WHEN XMLEXISTS({path} PASSING ('<r/>'::xml)) THEN '/r' ELSE '/x' END)");
+        }
+        let sql = format!("SELECT XMLEXISTS({path} PASSING BY REF ('<r/>'::xml) BY VALUE)");
+        // Parsing expressions this deep needs more than a test thread's stack in a debug build.
+        let parse = move || crate::parser::parse(&sql).map(|statements| statements.len());
+        let parsed = std::thread::Builder::new().stack_size(64 << 20).spawn(parse).expect("thread").join();
+        assert_eq!(parsed.expect("no panic").expect("valid SQL"), 1);
     }
 }
