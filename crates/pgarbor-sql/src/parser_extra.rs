@@ -3467,6 +3467,20 @@ mod tests {
 
     #[test]
     fn alter_default_privileges_parses_every_clause() {
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP readers",
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP readers",
+        ] {
+            assert!(matches!(ok(sql), ExtraStatement::AlterDefaultPrivileges(ref s)
+                if s.grantees == vec![ident("readers")]));
+        }
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES FOR ROLE a FOR USER b GRANT SELECT ON TABLES TO r",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA a IN SCHEMA b GRANT SELECT ON TABLES TO r",
+        ] {
+            assert_eq!(err(sql).message, "conflicting or redundant options");
+        }
+
         assert!(matches!(
             ok("ALTER DEFAULT PRIVILEGES FOR ROLE a, b IN SCHEMA s GRANT ALL ON TABLES TO r WITH GRANT OPTION"),
             ExtraStatement::AlterDefaultPrivileges(ref s)

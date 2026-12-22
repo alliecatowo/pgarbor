@@ -230,3 +230,22 @@ fn copy_query_rule_requires_original_relation_privileges() {
     assert!(messages[0].1.windows(5).any(|w| w == b"42501"));
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn copy_generates_tableoid_of_storage_partition() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table p(a int, gen oid generated always as (tableoid) stored) partition by range(a);
+        create table p1 partition of p for values from (0) to (10)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy p(a) from stdin")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"3\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    let read = client.simple_query("select gen=tableoid from p").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"t"[..]));
+    server.shutdown().expect("shutdown");
+}

@@ -59,7 +59,7 @@
 use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::{acl_mode, GeneratedKind};
+use pgarbor_catalog::model::acl_mode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{InsertSpec, Plan};
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
@@ -1062,7 +1062,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         return Err(crate::error::relation_lock_not_available(&table.name));
     }
 
-    let spec = build_spec(table, &attnums)?;
+    let spec = build_spec(table, &td, &attnums)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {
         Some(w) => Some(columns_to_input_refs(w.clone())?),
         None => None,
@@ -1101,17 +1101,13 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
 
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.
 /// Columns without a default stay NULL (`dml_insert::assemble_row`).
-fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
+fn build_spec(table: &TargetTable, td: &TableDesc, attnums: &[i16]) -> Result<InsertSpec> {
     let mut defaults = Vec::new();
-    let mut generated = Vec::new();
     for tc in table.columns.iter() {
         if tc.dropped {
             continue;
         }
-        if let Some((kind, expr)) = &tc.generated {
-            if matches!(kind, GeneratedKind::Stored) {
-                generated.push((tc.attnum, columns_to_input_refs(expr.clone())?));
-            }
+        if tc.generated.is_some() {
             continue;
         }
         if attnums.contains(&tc.attnum) {
@@ -1121,7 +1117,7 @@ fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
             defaults.push((tc.attnum, columns_to_input_refs(expr.clone())?));
         }
     }
-    Ok(InsertSpec { columns: attnums.to_vec(), defaults, generated, on_conflict: None })
+    Ok(InsertSpec { columns: attnums.to_vec(), defaults, generated: td.stored_generated.clone(), on_conflict: None })
 }
 
 /// Is this field NULL (the null string, unless the FORCE options say otherwise)?

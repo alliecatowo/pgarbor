@@ -253,10 +253,3 @@ fn qualified_whole_row_preserves_visible_relation() {
     assert!(s.simple_query("SELECT (public.t.*) IS NULL FROM public.t AS alias").is_err());
 }
 
-#[test]
-fn default_privileges_accept_group_grantees() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE ROLE readers; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP readers;
-        ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP readers");
-}
