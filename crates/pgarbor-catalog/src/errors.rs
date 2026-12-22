@@ -654,6 +654,12 @@ pub fn not_a_domain(name: &str) -> PgError {
     PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{name} is not a domain"))
 }
 
+/// 42809 `"x" is not a domain` for DROP DOMAIN: PG quotes the name as written (`NameListToString`,
+/// schema-qualified when the statement qualified it).
+pub fn drop_not_a_domain(written_name: &str) -> PgError {
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{written_name}\" is not a domain"))
+}
+
 /// 42809 `"t" is not an enum` (ALTER TYPE ADD VALUE on a non-enum).
 pub fn not_an_enum(name: &str) -> PgError {
     PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{name}\" is not an enum"))
