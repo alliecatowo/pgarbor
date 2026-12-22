@@ -273,6 +273,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::DatabaseResetAll { name } => {
             run_plain(cx, |d| d.reset_database_config_all(name))?;
         }
+        AlterAction::DatabaseRefreshCollation { name } => {
+            run_plain(cx, |d| d.refresh_database_collation(name))?;
+        }
         AlterAction::DatabaseTablespace { name, .. } => {
             run_plain(cx, |d| d.alter_database_tablespace(name))?;
         }

@@ -495,6 +495,15 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// `ALTER DATABASE name REFRESH COLLATION VERSION`: the version of a database's collation is that of the
+    /// builtin provider, which never changes.
+    // CONTRACT
+    pub fn refresh_database_collation(&mut self, name: &str) -> Result<()> {
+        self.database_config_target(name, "ALTER DATABASE REFRESH COLLATION VERSION")?;
+        self.notice(PgError::notice("version has not changed"));
+        Ok(())
+    }
+
     /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
     /// 3D000, builtin template 0A000, not owner 42501. Returns the database oid.
     fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {

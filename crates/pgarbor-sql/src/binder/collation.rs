@@ -9,7 +9,7 @@
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
-use pgarbor_types::{oids, TypeEnv};
+use pgarbor_types::{oids, Datum, TypeEnv};
 
 use super::context::Binder;
 use crate::ir::{
@@ -94,6 +94,15 @@ pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<()> {
     Ok(())
 }
 
+/// Assign the collations of an expression whose only columns are those of `relation`.
+pub(super) fn assign_over_relation(b: &Binder, relation: Oid, e: &mut BoundExpr) -> Result<()> {
+    let mut assign = Assign { b, levels: Vec::new(), case_operands: Vec::new() };
+    let ranges = vec![assign.relation_columns(relation)];
+    assign.levels.push(Level { ranges, ctes: Vec::new() });
+    assign.expr(e)?;
+    Ok(())
+}
+
 impl Assign<'_, '_> {
     /// PG `merge_collation_state`.
     fn merge(&self, a: State, b: State) -> Result<State> {
@@ -172,6 +181,20 @@ impl Assign<'_, '_> {
     /// PG `assign_collations_walker`.
     fn expr(&mut self, e: &mut BoundExpr) -> Result<State> {
         let own = self.type_collation(e.ty.oid);
+        if let ExprKind::FuncCall(f) = &mut e.kind {
+            if f.func == super::expr_misc::PG_COLLATION_FOR {
+                let inputs = self.all(&mut f.args)?;
+                *e = match inputs.collation() {
+                    0 | oids::INDETERMINATE_COLLATION => BoundExpr::null(e.ty),
+                    c => {
+                        let name = self.b.env.format_collation(c);
+                        let name = name.ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {c}")))?;
+                        BoundExpr::constant(Datum::Text(name), e.ty)
+                    }
+                };
+                return Ok(inputs.result(own));
+            }
+        }
         let state = match &mut e.kind {
             ExprKind::Const(_)
             | ExprKind::Param(_)

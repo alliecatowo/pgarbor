@@ -528,11 +528,30 @@ pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> 
     Ok(BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: arg.expr, collation: oid })), arg_ty))
 }
 
+/// `pg_collation_for("any")`.
+pub(super) const PG_COLLATION_FOR: Oid = 3162;
+
+fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
+    crate::ir::FuncCallExpr {
+        func: PG_COLLATION_FOR,
+        name: "pg_collation_for".to_string(),
+        args: vec![arg],
+        variadic: false,
+        retset: false,
+        volatility: pgarbor_types::catalog_data::Volatility::Stable,
+        strict: false,
+        is_cast_call: false,
+        sql_extract: false,
+        sql_normalize: false,
+        input_collation: 0,
+    }
+}
+
 /// `COLLATION FOR (expr)` and `pg_collation_for(expr)` (PG `transformCollationFor`): the name of the collation
 /// of `expr`, as text. The argument's type must be collatable (42804 otherwise). An argument written
 /// `x COLLATE c` gives `c`. An expression with no collation-bearing node has the default collation, named
-/// `default` for a text expression. An untyped literal has no collation. Column
-/// collations and collations inside larger expressions are not tracked here.
+/// `default` for a text expression. An untyped literal has no collation. For a
+/// column or an expression over one, the collation pass replaces the call this returns.
 pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
     let arg_ty = arg.ty();
@@ -547,7 +566,8 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
         _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_))) => {
-            return Err(PgError::unimplemented("SQL-14", "COLLATION FOR of a column or of an expression with a collation"));
+            // Known once the whole statement is bound (`collation.rs`).
+            return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(collation_for_call(arg.expr))), TypeId::TEXT));
         }
         _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };

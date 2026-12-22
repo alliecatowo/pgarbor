@@ -2123,7 +2123,9 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         };
         AlterDatabaseAction::Set { name: guc, value: None, reset: true }
     } else if cx.word("REFRESH") {
-        return Ok(unsupported("ALTER DATABASE REFRESH COLLATION VERSION"));
+        cx.expect_word("COLLATION")?;
+        cx.expect_word("VERSION")?;
+        AlterDatabaseAction::RefreshCollationVersion
     } else {
         match alterdb_options(cx)? {
             Parsed::Value(a) => a,
