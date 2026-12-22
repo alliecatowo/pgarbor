@@ -147,3 +147,14 @@ fn phrase_distance_limit_is_enforced_before_storage() {
     assert_eq!(error.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     assert!(out.is_empty());
 }
+
+#[test]
+fn a_long_first_part_of_a_hyphenated_word_is_scanned_once() {
+    // Rescanning the digit-heavy first part for each of the later parts takes billions of steps.
+    let parts = 50_000;
+    let input = format!("{}a{}", "1".repeat(parts), "-b".repeat(parts));
+    let tokens = parse(&input);
+    // The whole word, then each part, with a blank before every part after the first.
+    assert_eq!(tokens.len(), 1 + (parts + 1) + parts);
+    assert_eq!(tokens[0].text, input);
+}

@@ -423,7 +423,9 @@ fn token<'a>(t: &Text<'_>, input: &'a str, i: usize, out: &mut Vec<Token<'a>>) -
         let has_letter = |from: usize, to: usize| input[from..to].chars().any(|c| !is_digit(c));
         let mut parts = vec![(i, end)];
         let mut last = end;
-        while has_letter(i, end) && t.at(last) == b'-' {
+        // Checked once: rescanning a long first part for every later part would be quadratic.
+        let hyphenable = has_letter(i, end);
+        while hyphenable && t.at(last) == b'-' {
             let next = t.word_end(last + 1);
             if next == last + 1 || !has_letter(last + 1, next) {
                 break;
