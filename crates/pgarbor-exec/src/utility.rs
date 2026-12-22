@@ -75,12 +75,27 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
+        if !still_meant(cx, oid)? {
+            cx.txn.unlock_relation(oid, core_mode)?;
+            return Err(error::catalog_retry());
+        }
         if l.recursive.contains(&oid) {
             lock_descendants(cx, oid, core_mode, policy)?;
         }
         lock_view_sources(cx, oid, l, core_mode, policy, mask)?;
     }
     Ok(ExecResult::command("LOCK TABLE"))
+}
+
+/// Whether the relation just locked is still what the statement's name stands for (PG
+/// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it.
+fn still_meant(cx: &ExecContext, oid: Oid) -> Result<bool> {
+    if !cx.txn.catalog_moved_on()? {
+        return Ok(true);
+    }
+    let latest = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+    let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.relation(oid)) else { return Ok(false) };
+    Ok((&bound.name, bound.namespace, &bound.view) == (&now.name, now.namespace, &now.view))
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.

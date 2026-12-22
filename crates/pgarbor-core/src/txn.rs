@@ -203,6 +203,8 @@ pub struct Txn {
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
+    /// `snapshot` is only this statement's ([`Txn::begin_passing_statement`]).
+    pub(crate) passing: bool,
     /// Data snapshot a utility statement took before it waited for locks ([`Txn::pin_snapshot`]).
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
@@ -278,6 +280,7 @@ impl Txn {
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
+            passing: false,
             pinned_snapshot: None,
             statements: 0,
             database_ops: Vec::new(),
@@ -537,6 +540,35 @@ impl Txn {
         self.versions.end_command()?;
         self.statements += 1;
         Ok(())
+    }
+
+    /// Start of a statement that needs no transaction snapshot (PG `LOCK TABLE`): it reads what is committed
+    /// now, whatever the isolation level. [`Txn::end_passing_statement`] ends it. A transaction that has
+    /// its snapshot already goes on with it.
+    pub fn begin_passing_statement(&mut self) -> Result<()> {
+        if self.snapshot.is_some() && !self.passing {
+            return self.begin_statement();
+        }
+        self.check_not_failed()?;
+        let head = fresh_head(self)?;
+        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() });
+        self.passing = true;
+        self.versions.end_command()?;
+        self.statements += 1;
+        Ok(())
+    }
+
+    /// The statement [`Txn::begin_passing_statement`] started is over: the transaction has no snapshot
+    /// again, so the next statement takes it and `SET TRANSACTION` stays allowed.
+    pub fn end_passing_statement(&mut self) {
+        if std::mem::take(&mut self.passing) {
+            self.snapshot = None;
+        }
+    }
+
+    /// Whether the running statement can start again on a newer snapshot.
+    pub fn can_restart_statement(&self) -> bool {
+        self.isolation.uses_statement_snapshot() || self.passing
     }
 
     /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility

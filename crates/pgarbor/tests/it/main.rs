@@ -41,6 +41,7 @@ mod inheritance_not_null;
 mod large_objects;
 mod explain_plan_shapes;
 mod explain_settings;
+mod lock_table_snapshot;
 mod locking_cursor;
 mod conflict_concurrency;
 mod index_only_scan;

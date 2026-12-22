@@ -310,6 +310,11 @@ pub trait ExecTxn: KvWrite {
     fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
+    /// Whether catalog changes were committed since the statement read the catalog, and it can start again
+    /// (`error::catalog_retry`).
+    fn catalog_moved_on(&self) -> Result<bool> {
+        Ok(false)
+    }
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
     fn pin_snapshot(&mut self) {}
     fn exchange_pinned_snapshot(&mut self) -> bool {
@@ -699,6 +704,11 @@ impl ExecTxn for TxnKv<'_> {
 
     fn ensure_rewrite_snapshot(&self) -> Result<()> {
         if self.txn().snapshot_matches_head(None)? { Ok(()) } else { Err(crate::error::catalog_retry()) }
+    }
+
+    fn catalog_moved_on(&self) -> Result<bool> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        Ok(self.txn().can_restart_statement() && !self.txn().snapshot_matches_head(Some(&keys))?)
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
