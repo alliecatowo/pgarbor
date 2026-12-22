@@ -90,7 +90,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_alter_generated_expr, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -781,7 +781,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     let ty = type_id;
                     let col_names = |attnum: i16| scope_col_name(&base_cols, attnum);
                     let (bound, stored) = with_table_scope(b, &table, &base_cols, |b| {
-                        bind_ddl_expr(
+                        bind_alter_generated_expr(
                             b,
                             gexpr,
                             ExprCtx::generated(),
@@ -1209,6 +1209,23 @@ fn cmd_alter_column(
         AlterColumnOperation::SetDataType {
             data_type, using, ..
         } => {
+            // tablecmds.c ATPrepAlterColumnType: an inherited column cannot be retyped from the child;
+            // the error points at the column name.
+            let inherited = b
+                .env
+                .snapshot()
+                .relation(ev.oid)
+                .and_then(|r| r.column_by_name(&col))
+                .is_some_and(|c| c.inh_count > 0);
+            if inherited {
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::INVALID_TABLE_DEFINITION,
+                        format!("cannot alter inherited column \"{col}\""),
+                    ),
+                    b.pos_span(column.span),
+                ));
+            }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
         }
@@ -1334,7 +1351,7 @@ fn cmd_alter_expression(
             let scope = ev.scope_cols();
             let col_names = |attnum: i16| scope_col_name(&scope, attnum);
             let (bound, stored) = with_table_scope(b, &ev.rel_name, &scope, |b| {
-                bind_ddl_expr(
+                bind_alter_generated_expr(
                     b,
                     value,
                     ExprCtx::generated(),

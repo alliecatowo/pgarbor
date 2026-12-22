@@ -142,7 +142,7 @@ pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q
 
 /// Position of the `(` that opens a parenthesized sub-select whose query starts at `pos` (PG
 /// `SubLink.location` is the opening parenthesis). Falls back to `pos` when no `(` precedes it.
-fn open_paren_pos(b: &Binder, pos: Option<u32>) -> Option<u32> {
+pub(super) fn open_paren_pos(b: &Binder, pos: Option<u32>) -> Option<u32> {
     let start = pos?;
     let chars: Vec<char> = b.src.text().chars().collect();
     // `start` is a 1-based character position: the character before the query is at index `start - 2`.
