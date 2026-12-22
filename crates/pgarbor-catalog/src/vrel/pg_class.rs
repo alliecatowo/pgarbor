@@ -25,7 +25,7 @@
 //! | reltablespace | 0 |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
-//! | reltoastrelid | 0 (PGArbor has no TOAST tables: documented divergence; PG shows non-zero for tables with varlena columns) |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
@@ -64,7 +64,7 @@ use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, SYSTEM_RELS};
 use crate::model::constraint::ConstraintKind;
 use crate::model::index::{Index, IndexMethod};
-use crate::model::relation::{RelKind, Relation};
+use crate::model::relation::{RelKind, Relation, TOAST_OPTION};
 use crate::model::sequence::Sequence;
 use crate::model::stats::index_pages;
 use crate::snapshot::CatalogSnapshot;
@@ -287,13 +287,14 @@ fn class_entries<'a>(snap: &'a CatalogSnapshot, req: &ScanRequest) -> Vec<ClassE
         Some(oid) => {
             out.extend(builtin::system_rel(oid).map(ClassEntry::System));
             out.extend(data.relations.get(&oid).map(ClassEntry::Relation));
-            out.extend(data.indexes.get(&oid).map(ClassEntry::Index));
+            out.extend(snap.relation(oid).filter(|r| r.kind == RelKind::Toast).map(ClassEntry::Relation));
+            out.extend(snap.index(oid).map(ClassEntry::Index));
             out.extend(data.sequences.get(&oid).map(ClassEntry::Sequence));
         }
         None => {
             out.extend(SYSTEM_RELS.iter().map(ClassEntry::System));
-            out.extend(snap.user_relations().map(ClassEntry::Relation));
-            out.extend(data.indexes.values().map(ClassEntry::Index));
+            out.extend(snap.user_relations().chain(snap.toast_tables()).map(ClassEntry::Relation));
+            out.extend(data.indexes.values().chain(snap.toast_indexes()).map(ClassEntry::Index));
             out.extend(data.sequences.values().map(ClassEntry::Sequence));
         }
     }
@@ -451,7 +452,7 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
 
 /// Columns of a user `Relation` (table, view, matview, composite type, ...).
 fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
-    let storage = matches!(rel.kind, RelKind::Table | RelKind::MatView);
+    let storage = matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::Toast);
     let mut c = ClassCols::new(rel.oid, &rel.name, rel.namespace, rel.owner, rel.kind.as_char());
     c.reltype = rel.rowtype;
     c.relam = match rel.access_method {
@@ -490,7 +491,9 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relminmxid = FIRST_MULTIXACT_ID;
     }
     c.relacl = d::acl_array(rel.acl.as_ref());
-    c.reloptions = text_or_null(&rel.options);
+    let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
+    c.reloptions = text_or_null(&own);
+    c.reltoastrelid = rel.toast.map_or(0, |t| t.table);
     c.reloftype = rel.of_type.unwrap_or(0);
     c.relpartbound = match &rel.partition_of {
         Some((_, bound)) => d::text(bound),
@@ -507,7 +510,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relispartition = idx.parent != 0;
     // An index created ON ONLY the partitioned table has no partitions of its own.
     c.relhassubclass = partitioned && !snap.partition_children(idx.oid).is_empty();
-    c.relam = idx.method.am_oid();
+    c.relam = idx.am_oid();
     // A partitioned index has no storage.
     c.relfilenode = if partitioned { 0 } else { idx.oid };
     // An index created on an empty table has its first pages.
@@ -731,8 +734,10 @@ mod tests {
             replica_identity: ReplicaIdentity::Default,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
@@ -783,6 +788,7 @@ mod tests {
             table: 16384,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: vec![IndexKey {
                 column: Some(1),
                 expr: None,

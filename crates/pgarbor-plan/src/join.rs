@@ -436,7 +436,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
         // its range entries) and the rest, keeping each side's physical order.
         let in_left = |v: &BoundExpr| {
             j.left.vars.contains(v)
-                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == -1 && j.left.rels.contains(&c.rt_index))
+                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::planner::ROWID_ATTNUM && j.left.rels.contains(&c.rt_index))
         };
         let (mut lv, mut lo, mut rv, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (v, o) in node.vars.iter().zip(node.out.iter()) {
@@ -690,10 +690,16 @@ fn try_index_nested_loop(
     qual_parts.extend(residual.iter().cloned());
     let nother = residual.len();
     let qual = simplify::make_and(qual_parts);
-    // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
+    // Keep the trailing slots `planner` gives a plain scan. A MERGE target can be the inner side.
     if scan.with_rowid {
-        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::TID));
-        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+        let (var, col) = crate::planner::rowid_slot(scan.rt_index);
+        inner.vars.push(var);
+        inner.out.push(col);
+    }
+    for attnum in &scan.system {
+        let (name, ty) = crate::planner::system_column(*attnum);
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, *attnum, ty));
+        inner.out.push(OutCol { name: name.to_string(), ty });
     }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
@@ -803,7 +809,7 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
     let left = planner::plan_logical(st, &j.left)?;
     let mut right = planner::plan_logical(st, &j.right)?;
     let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
-    rewrite_lateral_tree(&mut right, j.right.level, &st.level_parents, &j.left.rels, &mut params)?;
+    rewrite_lateral_tree(st, &mut right, j.right.level, &j.left.rels, &mut params)?;
     let param_exprs: Vec<BoundExpr> = params
         .iter()
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
@@ -817,12 +823,12 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
 
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
 /// Only references to the owning FROM level are parameters of this nested loop.
-fn rewrite_lateral_tree(node: &mut PlanNode, owner: u32, parents: &[Option<u32>], rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> Result<()> {
+fn rewrite_lateral_tree(st: &PlannerState, node: &mut PlanNode, owner: u32, rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> Result<()> {
     let level = node.level;
     {
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
             match &x.kind {
-                ExprKind::Column(c) if column_owner(level, c.levels_up, parents) == Some(owner) && rels.contains(&c.rt_index) => {
+                ExprKind::Column(c) if st.level_above(level, c.levels_up) == Some(owner) && rels.contains(&c.rt_index) => {
                     let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
                     Ok(lateral_rewrite(local, rels, params))
                 }
@@ -832,13 +838,8 @@ fn rewrite_lateral_tree(node: &mut PlanNode, owner: u32, parents: &[Option<u32>]
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
-    for c in node.children_mut() { rewrite_lateral_tree(c, owner, parents, rels, params)?; }
+    for c in node.children_mut() { rewrite_lateral_tree(st, c, owner, rels, params)?; }
     Ok(())
-}
-
-fn column_owner(mut level: u32, levels_up: u32, parents: &[Option<u32>]) -> Option<u32> {
-    for _ in 0..levels_up { level = parents.get(level as usize).copied().flatten()?; }
-    Some(level)
 }
 
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
@@ -1062,7 +1063,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false,
+                with_rowid: false, system: Vec::new(),
             })),
             vars: Vec::new(),
             out: Vec::new(),
@@ -1088,7 +1089,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Table { table, is_virtual: false },
                 quals: Vec::new(),
-                with_rowid: false,
+                with_rowid: false, system: Vec::new(),
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
             out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),

@@ -21,6 +21,7 @@
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
 //! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | `services.cancel_backend(pid, terminate)`. |
 //! | `pg_reload_conf()` | `services.reload_config()`, then true. |
+//! | `pg_rotate_logfile()` | A WARNING, then false: no log collector runs. |
 //! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | 0A000. |
 //! Privileges (`perm::require_sequence_privilege`): nextval USAGE|UPDATE, currval SELECT|USAGE, setval UPDATE;
 //! failure 42501 `permission denied for sequence s`.
@@ -79,6 +80,7 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_notification_queue_usage",
     "pg_cancel_backend",
     "pg_reload_conf",
+    "pg_rotate_logfile",
     "pg_terminate_backend",
     "pg_trigger_depth",
     "pg_export_snapshot",
@@ -503,6 +505,14 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             }
             ex.cx.se.services.reload_config()?;
             Ok(Datum::Bool(true))
+        }
+        // No log collector runs, whatever logging_collector says.
+        "pg_rotate_logfile" => {
+            ex.se().notice(crate::error::warning(
+                SqlState::WARNING,
+                "rotation not possible because log collection not active".to_string(),
+            ));
+            Ok(Datum::Bool(false))
         }
         "pg_cancel_backend" => {
             let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;

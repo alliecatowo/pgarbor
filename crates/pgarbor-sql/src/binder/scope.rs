@@ -47,7 +47,7 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
 use super::stored::virtual_generation_exprs;
 use crate::diag;
 use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
@@ -155,6 +155,13 @@ pub struct QueryScope {
     /// A sub-select in this level's FROM clause is being bound: an aggregate of this level met there
     /// is misplaced.
     pub in_from_subquery: bool,
+    /// While a sub-select inside an expression of this level is being bound: the context of that
+    /// expression and `Binder::agg_depth` there. An aggregate of this level written in the sub-select
+    /// is placed by them (PG reads the owning `ParseState`'s `p_expr_kind`).
+    pub sublink_ctx: Option<(ExprCtx, u32)>,
+    /// `ScopeKind::TableExpr` over a table being created or altered (`stored::table_row_scope`): the type
+    /// of the table's whole row, `record` while the table does not exist yet.
+    pub row_type: Option<TypeId>,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -180,6 +187,8 @@ impl QueryScope {
             aggs_allowed_here: false,
             from_depth: 0,
             in_from_subquery: false,
+            sublink_ctx: None,
+            row_type: None,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }
@@ -438,7 +447,10 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
 pub(super) const TABLEOID_ATTNUM: i16 = -6;
-pub(super) const CTID_ATTNUM: i16 = -1;
+const CTID_ATTNUM: i16 = -1;
+/// The row identity slot of an UPDATE or DELETE target, which `CURRENT OF` compares. It is not a system
+/// column of PostgreSQL, whose `ctid` changes with every update of the row.
+pub(super) const ROWID_ATTNUM: i16 = -7;
 
 /// Attach a position when one is known.
 fn at(e: PgError, pos: Option<u32>) -> PgError {
@@ -533,6 +545,21 @@ pub(super) fn system_attnum(name: &str) -> Option<i16> {
     }
 }
 
+/// The type of a system column (PG `SystemAttributeDefinition`).
+fn system_type(attnum: i16) -> TypeId {
+    match system_name(attnum) {
+        Some("ctid") => TypeId::TID,
+        Some("xmin" | "xmax") => TypeId::of(pgarbor_types::oids::XID),
+        Some("cmin" | "cmax") => TypeId::of(pgarbor_types::oids::CID),
+        _ => TypeId::OID,
+    }
+}
+
+/// The name of a system column of `attnum`.
+pub(super) fn system_name(attnum: i16) -> Option<&'static str> {
+    ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"].into_iter().find(|n| system_attnum(n) == Some(attnum))
+}
+
 /// Column references (level 0) inside an expression.
 fn collect_refs(expr: &BoundExpr) -> Vec<ColumnRef> {
     let mut out = Vec::new();
@@ -613,15 +640,12 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     }
     // System columns exist only for plain relations (PG `scanRTEForColumn`, RTE_RELATION).
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
-        let is_relation = entry_at(scope, rt).map(|e| matches!(e.kind, RangeKind::Relation { .. })).unwrap_or(false);
+        // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
+        let is_relation = entry_at(scope, rt).is_some_and(|e| {
+            matches!(e.kind, RangeKind::Relation { pseudo, .. } if pseudo != Some(PseudoRelation::Excluded))
+        });
         if is_relation {
-            if attnum != TABLEOID_ATTNUM && attnum != CTID_ATTNUM {
-                return Err(at(
-                    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("system column \"{name}\" is not supported by PGArbor yet")),
-                    pos,
-                ));
-            }
-            let ty = if attnum == CTID_ATTNUM { TypeId::TID } else { TypeId::OID };
+            let ty = system_type(attnum);
             let expr = BoundExpr::column(0, rt, attnum, ty);
             let refs = collect_refs(&expr);
             return Ok(Some(Found { level, expr, refs, display: (alias, name.to_string()) }));
@@ -732,7 +756,7 @@ fn qualified_column(
 pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
-fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     match &entry.kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.
@@ -740,6 +764,7 @@ fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<Ty
             PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
                 .with_detail("USING expression contains a whole-row table reference."),
         ),
+        RangeKind::Relation { oid: 0, .. } if scope.row_type.is_some() => Ok(scope.row_type.unwrap_or(TypeId::RECORD)),
         RangeKind::Relation { oid: 0, .. } => {
             Err(crate::diag::unsupported_construct("a whole-row reference in a table constraint expression", pos))
         }
@@ -806,7 +831,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = match item.view {
             Some(view) => TypeId::of(view.rowtype),
-            None => whole_row_type(b, entry, pos)?,
+            None => whole_row_type(b, scope, entry, pos)?,
         };
         let (expr, origin) = match &entry.kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),

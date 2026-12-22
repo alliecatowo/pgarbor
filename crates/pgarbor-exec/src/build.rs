@@ -164,7 +164,8 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (dml
             && (!(plan.subplans.is_empty() && plan.ctes.is_empty())
                 || cx.se.env.snapshot().has_non_volatile_functions()))
-        || nested_writes_possible(plan, cx);
+        || nested_writes_possible(plan, cx)
+        || plan.deps.functions.iter().any(|f| crate::large_object::writes(*f));
     // A STABLE or IMMUTABLE trigger function reads the data as it was before the statement. The
     // writes can reach other tables (partitions, referential actions), so any such trigger counts.
     let stable_triggers = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge) && {

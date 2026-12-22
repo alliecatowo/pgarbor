@@ -115,7 +115,9 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::CurrentOf(args) => {
             let at = crate::cursors::current_row(ex, args)?;
             let here = args.get(2).map(|a| eval(ex, a, row)).transpose()?;
-            Ok(Datum::Bool(matches!((at, here), (Some(at), Some(Datum::Int8(id))) if at == id as u64)))
+            // The row identity slot of the scan.
+            let here = here.filter(|d| !matches!(d, Datum::Null)).map(|d| pgarbor_types::tid::to_rowid(&d)).transpose()?;
+            Ok(Datum::Bool(at.is_some() && at == here))
         }
         ExprKind::JsonTable(_) => Err(PgError::internal("JSON_TABLE outside a FROM item")),
     }
@@ -174,10 +176,16 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
     } else {
         match &v {
             Datum::Record(fields) => {
+                // A table's whole row keeps a NULL slot for each dropped column, which the test skips.
+                let dropped = |i: usize| match &n.arg.kind {
+                    ExprKind::Row(r) => r.names.get(i).is_some_and(|name| name.starts_with("........pg.dropped.")),
+                    _ => false,
+                };
+                let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
                 if n.is_null {
-                    fields.iter().all(|f| f.is_null())
+                    live.all(|f| f.is_null())
                 } else {
-                    fields.iter().all(|f| !f.is_null())
+                    live.all(|f| !f.is_null())
                 }
             }
             Datum::Null => n.is_null,

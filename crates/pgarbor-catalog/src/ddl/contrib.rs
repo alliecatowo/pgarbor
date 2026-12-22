@@ -710,6 +710,7 @@ impl<'a> CatalogTxn<'a> {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         };
         let oid = self.store_function(&function, false)?;
         x.members.push(ObjectAddress::proc(oid));

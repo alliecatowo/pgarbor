@@ -363,6 +363,9 @@ impl<'a> CatalogTxn<'a> {
         if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
             return Err(errors::system_catalog_permission("pg_class"));
         }
+        if namespace == crate::builtin::PG_TOAST_NAMESPACE {
+            return Err(errors::system_catalog_permission(&t.name));
+        }
         Ok(Some(addr))
     }
 

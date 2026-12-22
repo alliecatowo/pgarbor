@@ -179,6 +179,27 @@ const RECOVERY_PROCS: &[&str] = &[
     "pg_promote",
 ];
 
+/// The functions over the server's data and log directories; `pgarbor_catalog::sysfuncs::server_files`
+/// implements them.
+pub const SERVER_FILE_PROCS: &[&str] = &[
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_stat_file",
+    "pg_ls_dir",
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_summariesdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_replslotdir",
+    "pg_current_logfile",
+];
+
+/// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
+const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile"];
+
 /// Large-object functions need the transaction, so the executor implements them. `lo_import` and
 /// `lo_export` (server files) are not supported.
 /// The SQL/XML mapping functions, which run queries and so belong to the executor.
@@ -251,6 +272,8 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))

@@ -35,17 +35,18 @@
 //!   commit, `notify.rs`); tags `LISTEN`, `UNLISTEN`, `NOTIFY`. `LISTEN` in a failed block: 25P02 (generic).
 use crate::guc::GucTable;
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::{CatalogEnv, SearchPath};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, SearchPath};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::sequence::SessionSequences;
 use pgarbor_core::types::IsolationLevel;
+use pgarbor_exec::context::{GucAccess, ParameterRights};
 use pgarbor_exec::ExecTxn;
 use pgarbor_sql::ir::{BoundStatement, DiscardKind, SetScope, SetStmt, SetValue};
 use pgarbor_sql::RawStatement;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::guc::GucScope;
-use crate::guc_def;
+use crate::guc_def::{self, GucContext};
 use crate::notify::ListenOp;
 use crate::session::Session;
 use crate::txn_block::BlockState;
@@ -110,8 +111,38 @@ fn scope_of(local: bool) -> GucScope {
 fn single_value(name: &str, values: &[String]) -> Result<String> {
     match values {
         [one] => Ok(one.clone()),
-        _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("SET {name} takes only one argument"))),
+        _ => Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("SET {name} takes only one argument"))),
     }
+}
+
+/// PG `check_role`: the role must exist and `session_user` must be allowed to set it.
+pub(crate) fn settable_role(snapshot: &CatalogSnapshot, graph: &RoleGraph, session_user: Oid, name: &str) -> Result<Oid> {
+    let role = snapshot.role_by_name(name).ok_or_else(|| no_such_role(name))?.oid;
+    if graph.can_set_role(session_user, role)? {
+        return Ok(role);
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set role \"{name}\"")))
+}
+
+/// PG `check_session_authorization`: the target must be the user who connected, or that user a superuser.
+pub(crate) fn settable_session_user(
+    snapshot: &CatalogSnapshot,
+    graph: &RoleGraph,
+    authenticated: Oid,
+    name: &str,
+) -> Result<Oid> {
+    let role = snapshot.role_by_name(name).ok_or_else(|| no_such_role(name))?.oid;
+    if role == authenticated || graph.is_superuser(authenticated) {
+        return Ok(role);
+    }
+    Err(PgError::new(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        format!("permission denied to set session authorization \"{name}\""),
+    ))
+}
+
+fn no_such_role(name: &str) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{name}\" does not exist"))
 }
 
 /// `SET ROLE` argument: `none` (exact, as PG `check_role` compares with strcmp) means no role.
@@ -309,24 +340,7 @@ impl Session {
         let session_user = self.session_user_oid;
         let (target, text) = match role {
             None => (session_user, "none".to_string()),
-            Some(name) => {
-                let oid = match env.snapshot().role_by_name(name) {
-                    Some(r) => r.oid,
-                    None => {
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("role \"{name}\" does not exist"),
-                        ))
-                    }
-                };
-                if !graph.can_set_role(session_user, oid)? {
-                    return Err(PgError::new(
-                        SqlState::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied to set role \"{name}\""),
-                    ));
-                }
-                (oid, name.to_string())
-            }
+            Some(name) => (settable_role(env.snapshot(), &graph, session_user, name)?, name.to_string()),
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("role", &[text], scope)?;
@@ -337,38 +351,31 @@ impl Session {
         self.rebuild_env(&env, target, session_user)
     }
 
+    /// `RESET ROLE` core: back to the role the connection started with (a stored or startup `role` setting).
+    fn reset_role(&mut self, scope: GucScope) -> Result<()> {
+        self.guc.reset_internal("role", scope)?;
+        self.guc.reset_internal("role_oid", scope)?;
+        self.sync_identity()
+    }
+
     /// `SET SESSION AUTHORIZATION name | DEFAULT` core (the caller ran `ensure_txn`). PG
     /// `check_session_authorization`: the target must be the authenticated user, or the authenticated
-    /// user must be a superuser. Also resets the current role to none.
+    /// user must be a superuser. A name also sets the current role to none, and DEFAULT resets it.
     fn set_session_auth_impl(&mut self, user: Option<&str>, scope: GucScope) -> Result<()> {
         let env = self.refresh_env()?;
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let authenticated = self.connection_user_oid(&env)?;
         let (target, name) = match user {
             None => (authenticated, self.opts.user.clone()),
-            Some(name) => {
-                let oid = match env.snapshot().role_by_name(name) {
-                    Some(r) => r.oid,
-                    None => {
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("role \"{name}\" does not exist"),
-                        ))
-                    }
-                };
-                if oid != authenticated && !graph.is_superuser(authenticated) {
-                    return Err(PgError::new(
-                        SqlState::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied to set session authorization \"{name}\""),
-                    ));
-                }
-                (oid, name.to_string())
-            }
+            Some(name) => (settable_session_user(env.snapshot(), &graph, authenticated, name)?, name.to_string()),
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("session_authorization", &[name], scope)?;
-        self.guc.set("role", &["none".to_string()], scope)?;
         self.guc.set_internal("session_authorization_oid", &target.to_string(), scope)?;
+        if user.is_none() {
+            return self.reset_role(scope);
+        }
+        self.guc.set("role", &["none".to_string()], scope)?;
         self.guc.set_internal("role_oid", "0", scope)?;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.session_user_oid = target;
@@ -444,11 +451,10 @@ impl Session {
         }
         match name {
             "role" => {
-                let role = match values {
-                    None => None,
-                    Some(v) => role_arg(&v)?,
-                };
-                self.set_role_impl(role.as_deref(), scope)?;
+                match values {
+                    None => self.reset_role(scope)?,
+                    Some(v) => self.set_role_impl(role_arg(&v)?.as_deref(), scope)?,
+                }
             }
             "session_authorization" => {
                 let user = match values {
@@ -465,16 +471,24 @@ impl Session {
             }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
-            _ => match values {
-                None => {
-                    self.guc.reset(name, scope)?;
-                }
-                Some(v) => {
-                    self.guc.set(name, &v, scope)?;
-                }
-            },
+            _ => {
+                self.sync_parameter_rights(name)?;
+                match values {
+                    None => self.guc.reset(name, scope)?,
+                    Some(v) => self.guc.set(name, &v, scope)?,
+                };
+            }
         }
         self.warn_local_outside_block(scope);
+        Ok(())
+    }
+
+    /// Tell the parameter table what the current user may set, when setting `name` depends on it.
+    fn sync_parameter_rights(&mut self, name: &str) -> Result<()> {
+        if crate::guc_def::find_def(name).is_some_and(|d| d.context == GucContext::Superuser) {
+            let rights = ParameterRights::of(&self.refresh_env()?)?;
+            GucAccess::set_parameter_rights(&self.guc, rights);
+        }
         Ok(())
     }
 

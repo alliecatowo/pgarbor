@@ -187,6 +187,15 @@ impl<'a> CatalogTxn<'a> {
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> Result<()> {
+        // The ACL of a relation's row type goes with the relation.
+        let rowtype = match kind {
+            ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),
+            _ => None,
+        };
+        if let Some(ExtObject::TypeAcl(a)) = rowtype.and_then(|t| self.data.ext.get(&t)) {
+            let acl = a.oid;
+            self.remove(ObjKind::Ext, acl)?;
+        }
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
@@ -227,6 +236,13 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Modify a persisted relation in place (clone, mutate, write back).
+    /// Whether an existing pg_class entry is built in or belongs to a TOAST table (PG `IsSystemClass`): the
+    /// working data holds every other one.
+    pub(crate) fn is_system_class(&self, oid: Oid) -> bool {
+        let d = &self.data;
+        !(d.relations.contains_key(&oid) || d.indexes.contains_key(&oid) || d.sequences.contains_key(&oid))
+    }
+
     pub fn update_relation(&mut self, oid: Oid, f: impl FnOnce(&mut Relation) -> Result<()>) -> Result<()> {
         let mut r = self
             .data

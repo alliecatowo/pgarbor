@@ -108,6 +108,8 @@ pub struct LogicalScan {
     pub quals: Vec<BoundExpr>,
     /// The scan needs the rowid slot (UPDATE/DELETE target, FOR UPDATE).
     pub with_rowid: bool,
+    /// System columns the statement reads (`attnum` -1..-5), appended after the row identity slot.
+    pub system: Vec<i16>,
 }
 
 /// A join of two logical inputs.

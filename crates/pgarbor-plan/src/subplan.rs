@@ -41,13 +41,13 @@
 //!   reference to two levels out must become a parameter of the nested sub-plan (its `args`), which the
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
-use crate::context::PlannerState;
+use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::logical::LogicalPlan;
 use crate::plan::{ConflictPlanAction, KeyEq, NodeKind, PlanNode, SubPlanDef};
 use crate::planner;
@@ -95,7 +95,19 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     let mut root = planner::plan_query_node(&mut *st, &subquery)?;
-    let corr = correlate_body(&mut root)?;
+    let root_level = root.level;
+    // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
+    let mut corr = correlate_body(&mut root, &|level| st.levels_below(level, root_level).unwrap_or(0))?;
+    // An aggregate this level evaluates for the sub-query is a result of its Aggregate node.
+    for arg in &mut corr.args {
+        let ExprKind::Column(c) = &arg.kind else { continue };
+        let Some(index) = c.rt_index.checked_sub(OUTER_AGG_RT).filter(|_| c.levels_up == 0) else { continue };
+        *arg = st
+            .outer_aggs
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| PgError::internal("aggregate of an enclosing query was not collected"))?;
+    }
     let n_params = corr.args.len() as u32;
     let is_initplan = n_params == 0;
     let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
@@ -157,13 +169,15 @@ struct Correlation {
 }
 
 /// Rewrite every outer `Column` of the sub-plan tree `root` into a parameter (module docs, step 2).
-fn correlate_body(root: &mut PlanNode) -> Result<Correlation> {
+/// `below` tells how many query levels a node's level is under the root's.
+fn correlate_body(root: &mut PlanNode, below: &dyn Fn(u32) -> u32) -> Result<Correlation> {
     let mut keys: Vec<(u32, u32, i16)> = Vec::new();
     let mut args: Vec<BoundExpr> = Vec::new();
     let mut volatility = Volatility::Immutable;
-    visit_node_exprs_mut(root, &mut |x: &mut BoundExpr| -> Result<()> {
+    visit_node_exprs_mut(root, &mut |x: &mut BoundExpr, level: u32| -> Result<()> {
+        let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, &mut keys, &mut args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, &mut keys, &mut args) })?;
         let v = rewritten.volatility();
         if v > volatility {
             volatility = v;
@@ -174,22 +188,23 @@ fn correlate_body(root: &mut PlanNode) -> Result<Correlation> {
     Ok(Correlation { args, volatility })
 }
 
-/// Replace one outer column reference by a parameter reference (other expressions are returned as is).
-fn correlate_column(n: BoundExpr, keys: &mut Vec<(u32, u32, i16)>, args: &mut Vec<BoundExpr>) -> Result<BoundExpr> {
+/// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
+/// are returned as is). The expression sits `below` levels under the sub-query's own.
+fn correlate_column(n: BoundExpr, below: u32, keys: &mut Vec<(u32, u32, i16)>, args: &mut Vec<BoundExpr>) -> Result<BoundExpr> {
     let col = match &n.kind {
-        ExprKind::Column(c) if c.levels_up >= 1 => Some(*c),
+        ExprKind::Column(c) if c.levels_up > below => Some(*c),
         _ => None,
     };
     let c = match col {
         Some(c) => c,
         None => return Ok(n),
     };
-    let key = (c.levels_up, c.rt_index, c.attnum);
+    let key = (c.levels_up - below, c.rt_index, c.attnum);
     let index = match keys.iter().position(|k| *k == key) {
         Some(i) => i,
         None => {
             keys.push(key);
-            args.push(BoundExpr::column(c.levels_up - 1, c.rt_index, c.attnum, n.ty));
+            args.push(BoundExpr::column(key.0 - 1, c.rt_index, c.attnum, n.ty));
             keys.len() - 1
         }
     };
@@ -203,12 +218,14 @@ fn correlate_column(n: BoundExpr, keys: &mut Vec<(u32, u32, i16)>, args: &mut Ve
 // ---------------------------------------------------------------------------------------------
 
 /// Apply `f` to every expression stored in `node` (and its descendants): node fields, planner scratch
-/// `vars` and `ordering`.
-fn visit_node_exprs_mut(node: &mut PlanNode, f: &mut dyn FnMut(&mut BoundExpr) -> Result<()>) -> Result<()> {
-    visit_kind_exprs_mut(&mut node.kind, f)?;
-    visit_vec(&mut node.vars, f)?;
+/// `vars` and `ordering`. `f` also gets the query level of the node.
+fn visit_node_exprs_mut(node: &mut PlanNode, f: &mut dyn FnMut(&mut BoundExpr, u32) -> Result<()>) -> Result<()> {
+    let level = node.level;
+    let own = &mut |e: &mut BoundExpr| f(e, level);
+    visit_kind_exprs_mut(&mut node.kind, own)?;
+    visit_vec(&mut node.vars, own)?;
     for k in node.ordering.iter_mut() {
-        f(&mut k.expr)?;
+        own(&mut k.expr)?;
     }
     for child in node.children_mut() {
         visit_node_exprs_mut(child, f)?;
@@ -459,7 +476,7 @@ mod tests {
     #[test]
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
-        let corr = correlate_body(&mut root)?;
+        let corr = correlate_body(&mut root, &|_| 0)?;
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -487,7 +504,7 @@ mod tests {
             TypeId::BOOL,
         );
         let mut root = result_node(vec![nested]);
-        let corr = correlate_body(&mut root)?;
+        let corr = correlate_body(&mut root, &|_| 0)?;
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -502,7 +519,7 @@ mod tests {
     #[test]
     fn plain_expressions_are_untouched() -> PgResult<()> {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
-        let corr = correlate_body(&mut root)?;
+        let corr = correlate_body(&mut root, &|_| 0)?;
         assert!(corr.args.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())

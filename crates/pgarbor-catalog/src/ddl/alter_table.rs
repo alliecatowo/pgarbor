@@ -112,7 +112,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::TypeId;
 
 /// Plural kind word used in `This operation is not supported for <plural>.`
-fn kind_plural(kind: RelKind) -> &'static str {
+pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
         RelKind::Index | RelKind::PartitionedIndex => "indexes",
@@ -745,6 +745,7 @@ impl<'a> CatalogTxn<'a> {
         if in_partition_key(&rel, attnum) {
             return Err(errors::column_in_partition_key("alter", column, &rel.name));
         }
+        self.require_type_usage(new_type.oid)?;
         let old_col = rel.columns[(attnum - 1) as usize].clone();
         let addr = ObjectAddress::column(table, attnum);
         let snap = self.snapshot()?;
@@ -867,13 +868,14 @@ impl<'a> CatalogTxn<'a> {
             let Some(ix) = snap.index(*ix_oid) else { continue };
             for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                 let Some(key) = ix.keys.get(p) else { continue };
-                let was_default = Some(key.opclass) == self.default_key_opclass(&env, old_col.type_id.oid, ix.method)?;
+                let was_default = Some(key.opclass) == index_am::default_opclass_of(&env, old_col.type_id.oid, ix.am_oid());
                 let opclass = if was_default {
-                    match self.default_key_opclass(&env, new_type.oid, ix.method)? {
+                    match index_am::default_opclass_of(&env, new_type.oid, ix.am_oid()) {
                         Some(o) => o,
                         None => {
                             let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
-                            return Err(errors::no_default_opclass(&tn, ix.method.name()));
+                            let am = env.access_method_display_name(ix.am_oid()).unwrap_or_default();
+                            return Err(errors::no_default_opclass(&tn, &am));
                         }
                     }
                 } else {

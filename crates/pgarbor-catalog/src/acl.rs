@@ -74,6 +74,10 @@ pub enum AclObject {
     Type,
     Tablespace,
     LargeObject,
+    ForeignDataWrapper,
+    ForeignServer,
+    /// A configuration parameter (`pg_parameter_acl`).
+    Parameter,
 }
 
 impl AclObject {
@@ -93,6 +97,8 @@ impl AclObject {
             AclObject::Type => ALL_TYPE,
             AclObject::Tablespace => CREATE,
             AclObject::LargeObject => SELECT | UPDATE,
+            AclObject::ForeignDataWrapper | AclObject::ForeignServer => USAGE,
+            AclObject::Parameter => SET | ALTER_SYSTEM,
         }
     }
     /// Words for error messages (`permission denied for table t`): `table`, `sequence`, `column`,
@@ -109,6 +115,9 @@ impl AclObject {
             AclObject::Type => "type",
             AclObject::Tablespace => "tablespace",
             AclObject::LargeObject => "large object",
+            AclObject::ForeignDataWrapper => "foreign-data wrapper",
+            AclObject::ForeignServer => "foreign server",
+            AclObject::Parameter => "parameter",
         }
     }
 }
@@ -153,6 +162,29 @@ pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: 
     }
 }
 
+/// The name `pg_parameter_acl` keeps for a parameter (PG `convert_GUC_name_for_parameter_acl`): old spellings
+/// become the current name, and ASCII letters are folded to lower case.
+pub fn parameter_acl_name(name: &str) -> String {
+    const OLD_NAMES: [(&str, &str); 3] =
+        [("sort_mem", "work_mem"), ("vacuum_mem", "maintenance_work_mem"), ("ssl_ecdh_curve", "ssl_groups")];
+    match OLD_NAMES.iter().find(|(old, _)| name.eq_ignore_ascii_case(old)) {
+        Some((_, new)) => new.to_string(),
+        None => name.to_ascii_lowercase(),
+    }
+}
+
+/// PG `pg_parameter_aclcheck`: whether `role` holds one of the `mode` privileges (`SET`, `ALTER SYSTEM`) on the
+/// parameter `name`. Without a `pg_parameter_acl` row only superusers do.
+pub fn has_parameter_privilege(snap: &CatalogSnapshot, graph: &RoleGraph, role: Oid, name: &str, mode: u32) -> Result<bool> {
+    if graph.is_superuser(role) {
+        return Ok(true);
+    }
+    match snap.parameter_acl(&parameter_acl_name(name)) {
+        Some(p) => has_privilege(graph, role, crate::builtin::BOOTSTRAP_SUPERUSER, &p.acl, mode),
+        None => Ok(false),
+    }
+}
+
 /// PG `acldefault` (module docs table).
 // CONTRACT
 pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {
@@ -173,6 +205,8 @@ fn default_acl(kind: AclObject, owner: Oid) -> Acl {
         AclObject::Type => (USAGE, ALL_TYPE),
         AclObject::Tablespace => (0, CREATE),
         AclObject::LargeObject => (0, SELECT | UPDATE),
+        AclObject::ForeignDataWrapper | AclObject::ForeignServer => (0, USAGE),
+        AclObject::Parameter => (0, SET | ALTER_SYSTEM),
     };
     let mut acl: Acl = Vec::with_capacity(2);
     if public != 0 {
@@ -501,7 +535,14 @@ pub fn merge_default_acl(
         };
         acl = aclupdate(graph, &acl, &m, chg, role, cascade)?;
     }
+    sort_items(&mut acl);
     Ok(acl)
+}
+
+/// PG `aclitemsort`: by grantee (PUBLIC first), then grantor, then privileges. PostgreSQL sorts the ACLs it
+/// makes from default privileges, and leaves them in that order.
+fn sort_items(acl: &mut Acl) {
+    acl.sort_by_key(|i| (i.grantee, i.grantor, u64::from(i.privileges) | (u64::from(i.grant_options) << 32)));
 }
 
 /// The explicit ACL a new object starts with (PG `get_user_default_acl`): the global entry (or the
@@ -521,6 +562,7 @@ pub fn user_default_acl(
     for item in schema.into_iter().flatten() {
         acl = aclupdate(graph, &acl, item, ModeChg::Add, owner, false)?;
     }
+    sort_items(&mut acl);
     Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
 }
 

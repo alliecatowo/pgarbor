@@ -48,6 +48,7 @@ use pgarbor_sql::ir::MergeMatchKind;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
 use crate::rowstore::{self, RowLock};
+use crate::rowver::Version;
 
 use crate::build::BuildCtx;
 use crate::dml_conflict::ConflictState;
@@ -73,6 +74,8 @@ struct ModifyTableOp {
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<u32>,
     returning_versions: bool,
+    /// System columns after each `tableoid` of the RETURNING input.
+    returning_system: Vec<i16>,
     merge: Option<MergeSpec>,
     policy: EpqPolicy,
     /// The first `next` call has started the statement.
@@ -169,12 +172,13 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         b.cx.txn.check_writable(command)?;
     }
     let input = b.child(&n.input)?;
-    let policy = match n.op {
+    let mut policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
         // MERGE re-checks its target row itself (`run_merge`, EvalPlanQual).
-        ModifyOp::Merge => EpqPolicy { quals: None, merge: true },
+        ModifyOp::Merge => EpqPolicy { merge: true, ..EpqPolicy::default() },
     };
+    policy.system.clone_from(&n.target_system);
     Ok(Box::new(ModifyTableOp {
         op: n.op,
         target: n.target.clone(),
@@ -186,6 +190,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         returning: n.returning.clone(),
         returning_extra_from: n.returning_extra_from,
         returning_versions: n.returning_versions,
+        returning_system: n.returning_system.clone(),
         merge: n.merge.clone(),
         policy,
         started: false,
@@ -253,6 +258,8 @@ impl ModifyTableOp {
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     /// Lock, fire the BEFORE STATEMENT triggers and read the input. MERGE also runs here.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
+        // PG takes the command id when the statement starts, before its triggers.
+        ex.output_command()?;
         let oid = self.target.table.oid;
         let locked = ex.txn().lock_relation(oid, LockMode::RowExclusive, WaitPolicy::Block)?;
         if !locked {
@@ -286,7 +293,7 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            p.count = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            p.count = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
             self.finish(ex, &p)?;
             for row in &kept {
                 ex.tick(&mut p.ticks)?;
@@ -302,6 +309,7 @@ impl ModifyTableOp {
 
     /// Apply one input row; `Some` is the input of its RETURNING row.
     fn apply(&self, ex: &mut Executor, p: &mut Progress, input_row: &Row) -> Result<Option<Row>> {
+        ex.rt.versions.next_change();
         let oid = self.target.table.oid;
         let want_returning = !self.returning.is_empty();
         let extra_from = self.returning_extra_from.map(|v| v as usize);
@@ -328,12 +336,9 @@ impl ModifyTableOp {
                         if want_returning {
                             let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
-                            r.push(Datum::Oid(inserted.table));
-                            if self.returning_versions {
-                                let old = inserted.old.as_deref().map(|row| (row, inserted.table));
-                                push_version(&mut r, old, p.td.ncols());
-                                push_version(&mut r, Some((&image, inserted.table)), p.td.ncols());
-                            }
+                            let old = inserted.old.as_deref().map(|row| (row, inserted.table));
+                            let new = Some((image.as_slice(), inserted.table));
+                            self.finish_returning(ex, &mut r, inserted.table, Version::New, old, new)?;
                             return Ok(Some(r));
                         }
                     }
@@ -366,11 +371,8 @@ impl ModifyTableOp {
                         if want_returning {
                             let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
                             let mut r = returning_input(new_row, input_row, extra_from);
-                            r.push(Datum::Oid(stored_in));
-                            if self.returning_versions {
-                                push_version(&mut r, Some((&old_row, was_in)), p.td.ncols());
-                                push_version(&mut r, Some((&image, stored_in)), p.td.ncols());
-                            }
+                            let (old, new) = (Some((old_row.as_slice(), was_in)), Some((image.as_slice(), stored_in)));
+                            self.finish_returning(ex, &mut r, stored_in, Version::New, old, new)?;
                             return Ok(Some(r));
                         }
                     }
@@ -396,17 +398,37 @@ impl ModifyTableOp {
                         if want_returning {
                             let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
                             let mut r = returning_input(deleted, input_row, extra_from);
-                            r.push(Datum::Oid(stored_in));
-                            if self.returning_versions {
-                                push_version(&mut r, Some((&image, stored_in)), p.td.ncols());
-                                push_version(&mut r, None, p.td.ncols());
-                            }
+                            let old = Some((image.as_slice(), stored_in));
+                            self.finish_returning(ex, &mut r, stored_in, Version::Old, old, None)?;
                             return Ok(Some(r));
                         }
                     }
                 Ok(None)
             }
         }
+    }
+
+    /// The end of a RETURNING input row (`ModifyTableNode::returning_versions`): the changed row's relation
+    /// and system columns, then the rows before and after the change if they are asked for.
+    fn finish_returning(
+        &self,
+        ex: &Executor,
+        r: &mut Row,
+        table: pgarbor_common::Oid,
+        shown: Version,
+        old: Option<(&[Datum], pgarbor_common::Oid)>,
+        new: Option<(&[Datum], pgarbor_common::Oid)>,
+    ) -> Result<()> {
+        r.push(Datum::Oid(table));
+        ex.push_changed_columns(r, shown, &self.returning_system)?;
+        if self.returning_versions {
+            let ncols = self.target.table.ncols as usize;
+            push_version(r, old, ncols);
+            ex.push_changed_columns(r, Version::Old, &self.returning_system)?;
+            push_version(r, new, ncols);
+            ex.push_changed_columns(r, Version::New, &self.returning_system)?;
+        }
+        Ok(())
     }
 
     /// UPDATE or DELETE of one row of a view, which its INSTEAD OF triggers carry out (PG
@@ -433,11 +455,8 @@ impl ModifyTableOp {
             return Ok(None);
         }
         let mut r = returning_input(image.clone(), input_row, self.returning_extra_from.map(|v| v as usize));
-        r.push(Datum::Oid(view));
-        if self.returning_versions {
-            push_version(&mut r, Some((&old, view)), td.ncols());
-            push_version(&mut r, updates.then_some((image.as_slice(), view)), td.ncols());
-        }
+        let new = updates.then_some((image.as_slice(), view));
+        self.finish_returning(ex, &mut r, view, Version::New, Some((&old, view)), new)?;
         Ok(Some(r))
     }
 
@@ -520,6 +539,7 @@ fn run_merge(
     target: &ModifyTarget,
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
+    (target_system, returning_system): (&[(u32, i16)], &[i16]),
     input_rows: &[Row],
     want_returning: bool,
     kept: &mut Vec<Row>,
@@ -543,8 +563,16 @@ fn run_merge(
         }
         r
     };
+    // RETURNING also ends with the system columns of the row shown, of the old and of the new one.
+    let with_system = |ex: &Executor, mut r: Row| -> Result<Row> {
+        for which in [ex.shown_version(), Version::Old, Version::New] {
+            ex.push_changed_columns(&mut r, which, returning_system)?;
+        }
+        Ok(r)
+    };
     for source_row in input_rows {
         ex.tick(ticks)?;
+        ex.rt.versions.next_change();
         // Set when EvalPlanQual restarts this input row with the latest target image.
         let mut restarted: Option<Row> = None;
         // The latest target image once this input row's target row has been locked by a restart path,
@@ -590,7 +618,7 @@ fn run_merge(
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
-                                    kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in));
+                                    kept.push(with_system(ex, ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in))?);
                                 }
                             }
                             break 'row;
@@ -599,7 +627,7 @@ fn run_merge(
                         let change = if crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
                         rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
                         let mode = dml_update::update_lock_mode(ex, td, u);
-                        let old = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, mode, &mut pinned)? {
+                        let old = match lock_merge_target(ex, td, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {
                                 restarted = Some(next);
@@ -618,7 +646,7 @@ fn run_merge(
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&stored), Some(&new_row));
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
-                                kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid));
+                                kept.push(with_system(ex, ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid))?);
                             }
                         }
                     }
@@ -634,13 +662,13 @@ fn run_merge(
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
-                                    kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE", member));
+                                    kept.push(with_system(ex, ret_row(&old, &old, &nulls, input_row, "DELETE", member))?);
                                 }
                             }
                             break 'row;
                         }
                         dml_delete::check_before_delete(ex, td, rowid, "updated or deleted")?;
-                        let existing = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                        let existing = match lock_merge_target(ex, td, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {
                                 restarted = Some(next);
@@ -659,7 +687,7 @@ fn run_merge(
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&existing), None);
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
-                                kept.push(ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid));
+                                kept.push(with_system(ex, ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid))?);
                             }
                         }
                     }
@@ -669,7 +697,7 @@ fn run_merge(
                             count += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                             if want_returning {
-                                kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", td.oid));
+                                kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", td.oid))?);
                             }
                         }
                     }
@@ -681,7 +709,7 @@ fn run_merge(
         // PG `ExecMerge`: after the target row's NOT MATCHED BY SOURCE action, the source row is
         // NOT MATCHED BY TARGET.
         if unjoined {
-            let input_row = null_target(spec, rowid_slot, restarted.as_deref().unwrap_or(source_row))?;
+            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
                 if let Some(c) = &a.condition {
                     if !eval::eval_qual(ex, c, &input_row)? {
@@ -724,6 +752,7 @@ fn lock_merge_target(
     td: &TableDesc,
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
+    target_system: &[(u32, i16)],
     input_row: &[Datum],
     rowid: u64,
     has_source: bool,
@@ -738,7 +767,7 @@ fn lock_merge_target(
         RowLock::NotAvailable => Err(error::row_lock_not_available(&td.name)),
         // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
         RowLock::Gone => {
-            Ok(TargetLock::Restart(null_target(spec, rowid_slot, input_row)?))
+            Ok(TargetLock::Restart(null_target(spec, rowid_slot, target_system, input_row)?))
         }
         RowLock::Changed(latest) => {
             if latest.len() != td.ncols() {
@@ -755,6 +784,8 @@ fn lock_merge_target(
                     *input_slot_mut(&mut row, *slot)? = latest[attnum].clone();
                 }
             }
+            rowstore::mark_locked(ex, td.oid, rowid, mode)?;
+            ex.refresh_system_columns(&mut row, td.oid, rowid, target_system)?;
             // A matched source row must still join the latest version; an absent source has no join to re-check.
             if has_source {
                 if let Some(on) = &spec.on_condition {
@@ -771,9 +802,10 @@ fn lock_merge_target(
 }
 
 /// `input_row` without its target row: what a source row NOT MATCHED BY TARGET looks like.
-fn null_target(spec: &MergeSpec, rowid_slot: Option<u32>, input_row: &[Datum]) -> Result<Row> {
+fn null_target(spec: &MergeSpec, rowid_slot: Option<u32>, target_system: &[(u32, i16)], input_row: &[Datum]) -> Result<Row> {
     let mut row = input_row.to_vec();
-    for slot in rowid_slot.iter().chain(spec.target_slots.iter().flatten()) {
+    let system = target_system.iter().map(|(slot, _)| slot);
+    for slot in rowid_slot.iter().chain(spec.target_slots.iter().flatten()).chain(system) {
         *input_slot_mut(&mut row, *slot)? = Datum::Null;
     }
     Ok(row)
@@ -832,35 +864,35 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
             }
             NodeKind::SeqScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None, merge: false });
+                    return Ok(EpqPolicy::default());
                 }
                 let mut quals: Vec<BoundExpr> = Vec::new();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
             }
             NodeKind::BitmapHeapScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None, merge: false });
+                    return Ok(EpqPolicy::default());
                 }
                 let mut quals: Vec<BoundExpr> = s.recheck.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
             }
             NodeKind::IndexScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None, merge: false });
+                    return Ok(EpqPolicy::default());
                 }
                 let mut quals: Vec<BoundExpr> = s.index_cond.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), ..EpqPolicy::default() });
             }
-            _ => return Ok(EpqPolicy { quals: None, merge: false }),
+            _ => return Ok(EpqPolicy::default()),
         }
     }
 }
@@ -897,7 +929,7 @@ mod tests {
             col_types: vec![TypeId::of(23)],
         };
         let out = vec![OutCol { name: "a".to_string(), ty: TypeId::of(23) }];
-        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true], sample: None }), out)
+        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, system: Vec::new(), needed: vec![true], sample: None }), out)
     }
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {

@@ -11,7 +11,7 @@ use crate::stored_names::{ambiguous, NameUse};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::*;
-use crate::snapshot::CatalogSnapshot;
+use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext, CastMethod, OprKind};
 use pgarbor_types::names::display_name;
@@ -506,6 +506,11 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// The `pg_parameter_acl` row of a configuration parameter, by its [`crate::acl::parameter_acl_name`].
+    pub fn parameter_acl(&self, name: &str) -> Option<&crate::model::ParameterAcl> {
+        self.data().parameter_acls.values().find(|p| p.name == name)
+    }
+
     /// `ALTER DEFAULT PRIVILEGES` entries.
     pub fn default_acls(&self) -> impl Iterator<Item = &crate::model::ext::DefaultAcl> {
         self.ext_objects().filter_map(|e| match e {
@@ -563,6 +568,54 @@ impl CatalogSnapshot {
             Some(ExtObject::BuiltinRoutineAcl(a)) => a.acl.clone(),
             _ => builtin::proc_acl::builtin_proc_acl(oid),
         }
+    }
+    /// `typacl` of a built-in type or of a relation's row type (None = the default).
+    pub fn unstored_type_acl(&self, oid: Oid) -> Option<&Acl> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::TypeAcl(a)) => Some(&a.acl),
+            _ => None,
+        }
+    }
+    /// The type whose privileges govern the use of `oid` (PG `pg_type_aclmask`): an array's element type and a
+    /// multirange's range type, else the type itself.
+    pub fn privilege_type(&self, oid: Oid) -> Oid {
+        let oid = match self.user_type(oid) {
+            Some(UserTypeRef::TypeArray(elem)) => elem,
+            Some(UserTypeRef::RowTypeArray(rel)) => self.relation(rel).map_or(oid, |r| r.rowtype),
+            Some(_) => oid,
+            None => match catalog_data::builtin_type(oid) {
+                Some(t) if t.category == b'A' && t.elem != 0 => t.elem,
+                _ => oid,
+            },
+        };
+        match self.type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Multirange { range, .. }) => *range,
+            Some(_) => oid,
+            None => pgarbor_types::range::builtin_range_of_multirange(oid).unwrap_or(oid),
+        }
+    }
+    /// `typname` of a type that is not an array.
+    pub fn type_name(&self, oid: Oid) -> Option<String> {
+        if let Some(t) = self.type_obj(oid) {
+            return Some(t.name.clone());
+        }
+        match self.user_type(oid) {
+            Some(UserTypeRef::RowType(rel)) => self.relation(rel).map(|r| r.name.clone()),
+            Some(_) => None,
+            None => catalog_data::builtin_type(oid).map(|t| t.name.to_string()),
+        }
+    }
+    /// Owner and ACL (None = the default) of a type, or `None` when there is no such type.
+    pub fn type_owner_acl(&self, oid: Oid) -> Option<(Oid, Option<&Acl>)> {
+        if let Some(t) = self.type_obj(oid) {
+            return Some((t.owner, t.acl.as_ref()));
+        }
+        let owner = match self.user_type(oid) {
+            Some(UserTypeRef::RowType(rel) | UserTypeRef::RowTypeArray(rel)) => self.relation(rel)?.owner,
+            Some(UserTypeRef::TypeArray(elem) | UserTypeRef::Type(elem)) => self.type_obj(elem)?.owner,
+            None => catalog_data::builtin_type(oid).map(|_| builtin::BOOTSTRAP_SUPERUSER)?,
+        };
+        Some((owner, self.unstored_type_acl(oid)))
     }
     /// Built-in collations whose compiled-in row is current. ALTER COLLATION stores a changed one under its own
     /// OID, and it is then one of [`Self::user_collations`].
@@ -1331,6 +1384,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         },
         ObjClass::Statistic => env.format_statistic(oid)?.map(|n| format!("statistics object {n}")),
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
+        ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|w| format!("foreign-data wrapper {}", w.name)),
+        ObjClass::ForeignServer => env.snapshot().foreign_server(oid).map(|s| format!("server {}", s.name)),
+        ObjClass::UserMapping => user_mapping_identity(env, oid).map(|(user, server)| format!("user mapping for {user} on server {server}")),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
                 "transform for {} language {}",
@@ -1342,6 +1398,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         _ => return Ok(None),
     };
     Ok(Some(s))
+}
+
+/// The role and server names of a user mapping.
+pub fn user_mapping_identity(env: &CatalogEnv, oid: Oid) -> Option<(String, String)> {
+    let snap = env.snapshot();
+    let mapping = snap.user_mappings().find(|m| m.oid == oid)?;
+    let server = snap.foreign_server(mapping.server)?;
+    Some((snap.mapping_user_name(mapping.user), server.name.clone()))
 }
 
 /// `pg_identify_object(...).type` words for the classes of [`describe_ext`].
@@ -1363,6 +1427,9 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
+        ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|_| "foreign-data wrapper"),
+        ObjClass::ForeignServer => env.snapshot().foreign_server(oid).map(|_| "server"),
+        ObjClass::UserMapping => user_mapping_identity(env, oid).map(|_| "user mapping"),
         _ => return None,
     })
 }
@@ -1395,6 +1462,10 @@ impl CatalogEnv {
             }
             ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
+            ObjClass::ForeignDataWrapper => {
+                self.snapshot().foreign_wrapper(oid).map(|w| (w.owner, "foreign-data wrapper", w.name.clone()))
+            }
+            ObjClass::ForeignServer => self.snapshot().foreign_server(oid).map(|s| (s.owner, "foreign server", s.name.clone())),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),
                 None => self.snapshot().builtin_extensions().find(|e| e.oid == oid).map(|e| (e.owner, "extension", e.name.to_string())),

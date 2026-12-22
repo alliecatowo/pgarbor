@@ -29,7 +29,7 @@
 use crate::record::{BranchRecord, ForkStatus};
 use crate::{directory, history};
 use crate::options::{BranchRef, CompareOptions};
-use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result, RowHeader, SqlState};
 use pgarbor_storage::btree::node::{decode_node, InternalNode, LeafNode, LeafValue, LeafValueRef, Node};
 use pgarbor_storage::btree::read::materialize;
 use pgarbor_storage::gc::trace::trace;
@@ -410,6 +410,10 @@ struct Acc<'v> {
 impl Acc<'_> {
     /// Count one difference; `false` means the limit was hit and the walk must stop.
     fn record(&mut self, key: &[u8], change: Change) -> bool {
+        // Not content, like the headers whose slots it numbers.
+        if pgarbor_common::rowver::is_slot_counter_key(key) {
+            return true;
+        }
         if self.total >= self.max {
             self.truncated = true;
             return false;
@@ -454,6 +458,20 @@ fn value_ref(v: &LeafValue) -> LeafValueRef<'_> {
         LeafValue::Inline(b) => LeafValueRef::Inline(b.as_slice()),
         LeafValue::Overflow { first, len } => LeafValueRef::Overflow { first: *first, len: *len },
     }
+}
+
+/// True when two values of `key` hold the same content. Rows of relations differ by their tuple only: the
+/// version header (`pgarbor_common::RowHeader`) says who wrote a row and where it was, not what it is.
+fn same_content(snap: &Snapshot, key: &[u8], a: &LeafValue, b: &LeafValue) -> Result<bool> {
+    if values_equal(snap, a, b)? {
+        return Ok(true);
+    }
+    let versioned = matches!(SpaceKind::of_key(key), SpaceKind::Relation(_));
+    if !versioned || a.value_len().abs_diff(b.value_len()) > pgarbor_common::rowver::MAX_HEADER as _ {
+        return Ok(false);
+    }
+    let (a, b) = (materialize(snap, value_ref(a))?, materialize(snap, value_ref(b))?);
+    Ok(RowHeader::content(&a)? == RowHeader::content(&b)?)
 }
 
 /// Logical value equality; shared overflow chains compare equal without being read.
@@ -558,7 +576,7 @@ fn walk_diff(
                 Ordering::Less => Act::EmitA,
                 Ordering::Greater => Act::EmitB,
                 Ordering::Equal => {
-                    if values_equal(snap, va, vb)? {
+                    if same_content(snap, ka, va, vb)? {
                         Act::Same
                     } else {
                         Act::Differ
@@ -814,6 +832,41 @@ mod tests {
         let (s, _) = diff_trees(&snap, base, f, &CompareOptions::default()).unwrap();
         assert_eq!(as_counts(&s), naive(&snap, base, f));
         assert_eq!(s[0].changed, 2);
+    }
+
+    #[test]
+    fn rows_compare_by_content_and_not_by_version() {
+        let c = container();
+        let row = |xmin: u64, slot: u64, tuple: &[u8]| {
+            let mut value = Vec::new();
+            RowHeader { xmin, cid: 1, xmax: 0, slot }.encode(1, &mut value);
+            value.extend_from_slice(tuple);
+            value
+        };
+        let big = |last: u8| [vec![1u8; 20_000], vec![last]].concat();
+        let counter = pgarbor_common::rowver::slot_counter_key(16384);
+        let base = build(&c, &[
+            (counter.clone(), 2000u64.to_be_bytes().to_vec()),
+            // A row from before headers existed.
+            (key(16384, 1), b"\x01same".to_vec()),
+            (key(16384, 2), row(5, 2, b"\x01old")),
+            (key(16384, 3), row(5, 3, &big(1))),
+            (key(16384, 4), row(5, 4, &big(1))),
+        ]);
+        let mut txn = c.begin_write().unwrap();
+        let mut f = txn.put(base, &counter, &3000u64.to_be_bytes()).unwrap().root;
+        for (n, value) in [
+            (1, row(900, 77, b"\x01same")),
+            (2, row(5, 2, b"\x01new")),
+            (3, row(1 << 40, 1 << 30, &big(1))),
+            (4, row(900, 78, &big(2))),
+        ] {
+            f = txn.put(f, &key(16384, n), &value).unwrap().root;
+        }
+        txn.commit().unwrap();
+        let (s, _) = diff_trees(&c.snapshot(), base, f, &CompareOptions::default()).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].space, s[0].changed), (SpaceKind::Relation(16384), 2));
     }
 
     #[test]

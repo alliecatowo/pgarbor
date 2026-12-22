@@ -6,7 +6,7 @@
 //! proceeds concurrently. PG's OID counter and heap TIDs are likewise non-transactional.
 //!
 //! Design: in-memory monotonic counters, seeded lazily from the LATEST committed head, never
-//! persisted. Safe because (a) every id handed out in this process comes from the counter, so no
+//! persisted (except the slot counter of tables with updated rows, `slot_key`). Safe because (a) every id handed out in this process comes from the counter, so no
 //! in-flight overlay holds an id above it; (b) after a restart, ids of uncommitted work are gone, so
 //! "max committed + 1" never collides; (c) gaps are allowed (as in PG). Counters are per
 //! (branch, database[, relid]); different branches have independent keyspaces.
@@ -22,18 +22,36 @@
 //!   documented gap).
 use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
-use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::ops::{Bound, Range};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 // CONTRACT
 #[derive(Debug, Default)]
 pub struct IdAllocator {
-    /// (branch, database, relid) → next row id to hand out.
-    pub(crate) rowids: Mutex<HashMap<(BranchId, Oid, RelId), u64>>,
+    /// (branch, database, relid) → next row id and slot to hand out.
+    pub(crate) rows: Mutex<HashMap<TableKey, RowCounters>>,
     /// (branch, database) → next OID to hand out.
     pub(crate) oids: Mutex<HashMap<(BranchId, Oid), Oid>>,
+    /// Last storage id handed out ([`crate::rowmarks::StorageKey`]).
+    storages: AtomicU64,
+}
+
+pub(crate) type TableKey = (BranchId, Oid, RelId);
+
+/// Counters of one table. The slot is the position of a row version (`ctid`); it runs ahead of the row
+/// ids once rows are updated, because the new version of a row keeps the row id.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowCounters {
+    rowid: u64,
+    slot: u64,
+    /// Counter stored in the branch's tree ([`slot_key`]): every slot below it may be taken. Without
+    /// one, no row has a slot above the largest row id.
+    saved: Option<u64>,
+    storage: u64,
 }
 
 impl IdAllocator {
@@ -43,8 +61,45 @@ impl IdAllocator {
 
     /// Forget every counter of `branch` (after reset/delete/restore).
     pub fn forget_branch(&self, branch: &BranchId) {
-        self.rowids.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
+        self.tables().retain(|k, _| k.0 != *branch);
         self.oids.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
+    }
+
+    fn tables(&self) -> MutexGuard<'_, HashMap<TableKey, RowCounters>> {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn storage_of(&self, table: &TableKey) -> u64 {
+        self.tables().get(table).map_or(0, |c| c.storage)
+    }
+
+    pub(crate) fn new_storage_id(&self) -> u64 {
+        self.storages.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The table's next slot, unless the stored counter covers it.
+    pub(crate) fn unsaved_slots(&self, table: &TableKey) -> Option<u64> {
+        self.tables().get(table).filter(|c| c.saved.is_none_or(|s| s < c.slot)).map(|c| c.slot)
+    }
+
+    pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
+        if let Some(c) = self.tables().get_mut(table) {
+            c.saved = Some(next);
+        }
+    }
+
+    /// The table's rows are in storage `id` now, with `slot` the next one free. Returns the id of the
+    /// storage it replaces.
+    pub(crate) fn install_storage(&self, table: &TableKey, id: u64, slot: u64) -> u64 {
+        match self.tables().get_mut(table) {
+            Some(c) => {
+                c.slot = slot;
+                c.saved = None;
+                std::mem::replace(&mut c.storage, id)
+            }
+            // Read from the tree on first use.
+            None => 0,
+        }
     }
 }
 
@@ -59,27 +114,39 @@ pub fn next_rowids(txn: &Txn, relid: RelId, n: u64) -> Result<Range<u64>> {
     if n == 0 {
         return Ok(0..0);
     }
-    let engine = txn.engine();
-    let ids = engine.ids();
-    let key = (txn.branch(), txn.database(), relid);
-    // The mutex is held while seeding so two sessions never seed the same counter twice.
-    let mut map = ids.rowids.lock().unwrap_or_else(|e| e.into_inner());
-    let start = match map.get(&key) {
-        Some(v) => *v,
-        None => {
-            let head = engine.branch_head(&key.0, key.1)?;
-            match max_rowid(&head.tree, relid)? {
-                None => 1,
-                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
-            }
-        }
-    };
-    let end = start.checked_add(n).ok_or_else(|| exhausted_rowids(relid))?;
-    map.insert(key, end);
-    Ok(start..end)
+    Ok(next_rows(txn, relid, n, n)?.0)
 }
 
-fn exhausted_rowids(relid: RelId) -> PgError {
+/// `rowids` row ids and `slots` slots, both consecutive, and whether the tree stores a slot counter
+/// for the table.
+pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Result<(Range<u64>, Range<u64>, bool)> {
+    let engine = txn.engine();
+    let key = (txn.branch(), txn.database(), relid);
+    // The mutex is held while seeding so two sessions never seed the same counter twice.
+    let mut map = engine.ids().tables();
+    let c = match map.entry(key) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let head = engine.branch_head(&key.0, key.1)?;
+            let rowid = match max_rowid(&head.tree, relid)? {
+                None => 1,
+                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+            };
+            let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, storage: 0 })
+        }
+    };
+    let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
+    let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
+    (c.rowid, c.slot) = (rowids.end, slots.end);
+    Ok((rowids, slots, c.saved.is_some()))
+}
+
+fn decode_slots(value: &[u8]) -> Result<u64> {
+    value.try_into().map(u64::from_be_bytes).map_err(|_| PgError::corruption("invalid slot counter of a table"))
+}
+
+pub(crate) fn exhausted_rowids(relid: RelId) -> PgError {
     PgError::new(
         SqlState::PROGRAM_LIMIT_EXCEEDED,
         format!("row id space of relation {relid} is exhausted"),
@@ -219,11 +286,12 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        a.rowids.lock().unwrap().insert((b1, 1, 16384), 7);
-        a.rowids.lock().unwrap().insert((b2, 1, 16384), 9);
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, storage: 0 };
+        a.tables().insert((b1, 1, 16384), counters(7));
+        a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);
         a.forget_branch(&b1);
-        assert_eq!(a.rowids.lock().unwrap().len(), 1);
+        assert_eq!(a.tables().len(), 1);
         assert!(a.oids.lock().unwrap().is_empty());
     }
 }

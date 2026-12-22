@@ -254,7 +254,13 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
                 return Err(diag::syntax_error_near("RESTRICT", None));
             }
             // A multi-name `DROP DOMAIN` arrives as `DROP TYPE` (see `parser::drop_domain_list_as_type`).
-            let kind = if b.scratch.contains_key(DROP_DOMAIN_KEY) { DropKind::Domain } else { drop_kind_of(object_type)? };
+            let kind = if b.scratch.contains_key(DROP_DOMAIN_KEY) {
+                DropKind::Domain
+            } else if b.scratch.contains_key(super::dispatch::DROP_FOREIGN_TABLE_KEY) {
+                DropKind::ForeignTable
+            } else {
+                drop_kind_of(object_type)?
+            };
             let targets = drop_targets(b, kind, names)?;
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
@@ -292,8 +298,7 @@ fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::ForeignTable => {
-            // PGArbor has no foreign data wrappers, so no FDW supports TRUNCATE.
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)));
+            return Err(pgarbor_catalog::ddl::foreign::no_access(env.snapshot(), oid));
         }
         _ => return Err(errors::not_a(&q.name, "table")),
     }
@@ -521,7 +526,7 @@ fn comment_type(b: &mut Binder, name: &ObjectName, domain: bool, if_exists: bool
     if domain {
         let is_domain = env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain());
         if !is_domain {
-            return Err(at(errors::not_a_domain(&q.display()), q.pos));
+            return Err(errors::drop_not_a_domain(&q.display()));
         }
     }
     Ok(Resolved::Addr(ObjectAddress::type_(oid)))
@@ -757,7 +762,7 @@ pub fn bind_comment_constraint(
             .lookup_type(q.schema.as_deref(), &q.name)?
             .ok_or_else(|| errors::type_does_not_exist(&q.display()))?;
         if !env.snapshot().type_obj(type_oid).is_some_and(|t| t.is_domain()) {
-            return Err(errors::not_a_domain(&q.display()));
+            return Err(errors::drop_not_a_domain(&q.display()));
         }
         let con_name = b.ident(name);
         let Some(con) = env.snapshot().domain_constraints(type_oid).into_iter().find(|c| c.name == con_name) else {

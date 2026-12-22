@@ -759,6 +759,11 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
             names.insert(format!("membership of role {} in role {}", role(m.member), role(m.role)));
         }
     }
+    for oid in differing(&a.parameter_acls, &b.parameter_acls) {
+        if let Some(p) = b.parameter_acls.get(&oid).or_else(|| a.parameter_acls.get(&oid)) {
+            names.insert(format!("privileges for parameter {}", p.name));
+        }
+    }
     Ok(names)
 }
 
@@ -769,6 +774,7 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::Aggregate(_) => ObjClass::Proc,
         // Keyed by the OID of the built-in routine whose ACL it replaces.
         ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
+        ExtObject::TypeAcl(_) => ObjClass::Type,
         ExtObject::OpFamily(_) => ObjClass::OpFamily,
         ExtObject::OpClass(_) => ObjClass::OpClass,
         ExtObject::Cast(_) => ObjClass::Cast,
@@ -782,6 +788,9 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::Transform(_) => ObjClass::Transform,
         ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
         ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+        ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
+        ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
+        ExtObject::UserMapping(_) => ObjClass::UserMapping,
         ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
     };
     Some(ObjectAddress::new(class, object.oid()))

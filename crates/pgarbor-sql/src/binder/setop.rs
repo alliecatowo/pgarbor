@@ -34,6 +34,7 @@ use sqlparser::ast::{Query, SetExpr, SetOperator, SetQuantifier};
 use super::coerce;
 use super::context::{Binder, BoundArg, SET_OPERATION_FRAME};
 use super::order;
+use super::scope::ScopeKind;
 use super::select::{self, QueryCtx};
 use super::values;
 use crate::diag;
@@ -138,7 +139,7 @@ fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
             Ok(plain_query(QueryBody::Select(Box::new(block.select)), block.output))
         }
         SetExpr::Values(v) => {
-            let bound = values::bind_values_body(b, v, None)?;
+            let bound = select::with_scope(b, ScopeKind::Empty, |b| values::bind_values_body(b, v, None))?;
             let output = values::values_output_columns(&bound, &[]);
             Ok(plain_query(QueryBody::Values(bound), output))
         }

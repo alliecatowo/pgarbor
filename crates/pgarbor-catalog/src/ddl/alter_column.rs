@@ -423,7 +423,7 @@ impl<'a> CatalogTxn<'a> {
             None => return Err(errors::cache_lookup_failed("relation", oid)),
         };
         self.require_owner(&ObjectAddress::relation(oid))?;
-        if oid < FIRST_NORMAL_OID {
+        if self.is_system_class(oid) {
             return Err(errors::system_catalog_permission(&name));
         }
         if !allowed.contains(&kind) {
@@ -1006,7 +1006,8 @@ impl<'a> CatalogTxn<'a> {
                 self.update_relation(table, |r| {
                     r.columns[idx].storage = new_storage;
                     Ok(())
-                })
+                })?;
+                self.ensure_toast(table)
             }
             ColumnAttribute::Compression(c) => {
                 let idx = find_column(&rel, column)?;
@@ -1066,12 +1067,12 @@ impl<'a> CatalogTxn<'a> {
             Some((n, s, k)) => (n, s.to_string(), k),
             None => return Err(errors::cache_lookup_failed("relation", rel)),
         };
-        if matches!(kind, RelKind::Index | RelKind::PartitionedIndex) && rel >= FIRST_NORMAL_OID {
+        if matches!(kind, RelKind::Index | RelKind::PartitionedIndex) && !self.is_system_class(rel) {
             // Index rename also renames the owning constraint (`ddl::index`).
             return self.rename_index(rel, new_name);
         }
         self.require_owner(&ObjectAddress::relation(rel))?;
-        if rel < FIRST_NORMAL_OID {
+        if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&old_name));
         }
         if kind == RelKind::Toast {
@@ -1149,7 +1150,7 @@ impl<'a> CatalogTxn<'a> {
             None => return Err(errors::cache_lookup_failed("relation", rel)),
         };
         self.require_owner(&ObjectAddress::relation(rel))?;
-        if rel < FIRST_NORMAL_OID {
+        if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&name));
         }
         match kind {
@@ -1319,7 +1320,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::cache_lookup_failed("role", new_owner));
         }
         self.require_owner(&ObjectAddress::relation(rel))?;
-        if rel < FIRST_NORMAL_OID {
+        if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&name));
         }
         let old_owner = match kind {
@@ -1427,6 +1428,11 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => Some(acl::aclnewowner(&a, old_owner, new_owner)?),
             None => None,
         };
+        let rowtype = snap.relation(rel).map_or(0, |r| r.rowtype);
+        let type_acl = match snap.unstored_type_acl(rowtype) {
+            Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
+            None => None,
+        };
         let mut col_acls: Vec<Option<Acl>> = Vec::new();
         if let Some(r) = snap.relation(rel) {
             for c in &r.columns {
@@ -1453,6 +1459,9 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        if type_acl.is_some() {
+            self.store_type_acl(rowtype, type_acl)?;
+        }
         for oid in idx_oids {
             self.update_index(oid, |i| {
                 i.owner = new_owner;
