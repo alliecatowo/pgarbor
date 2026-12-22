@@ -230,7 +230,7 @@ pub fn spell_out_row<'c>(
                     })
                     .collect();
                 let names = columns.clone().map(|(name, ..)| name.to_string()).collect();
-                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty))
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), x.ty))
             }
             _ => Ok(x),
         }

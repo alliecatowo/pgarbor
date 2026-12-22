@@ -231,7 +231,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         owner: b.env.current_user(),
         columns,
         query: StoredExpr {
-            xml_names: query_xml_names(&bq)?,
+            xml_names: query_xml_names(b.env, &bq)?,
             ..StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?)
         },
         or_replace: cv.or_replace,

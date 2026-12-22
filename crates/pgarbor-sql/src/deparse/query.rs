@@ -1770,6 +1770,7 @@ pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundSta
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        xml: Vec::new(),
         stored: false,
     };
     let written = match stmt {
@@ -1801,8 +1802,8 @@ pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<
 }
 
 /// The XML name lists a stored query must record (`StoredExpr::xml_names`).
-pub fn query_xml_names(q: &BoundQuery) -> Result<Vec<Vec<String>>> {
-    xml_name_record(&collect_references(q, &[])?.xml)
+pub fn query_xml_names(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<Vec<String>>> {
+    xml_name_record(&collect_references(env, q, &[])?.xml)
 }
 
 /// The names of an `XMLFOREST` or `XMLATTRIBUTES` list.

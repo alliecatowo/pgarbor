@@ -78,7 +78,7 @@ pub fn insert_or_resolve(
     let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing)
         || matches!(ex.txn().isolation(), IsolationLevel::RepeatableRead | IsolationLevel::Serializable);
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {
-        return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
+        return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
     }
     let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
     state.touched.insert((td.oid, rowid));
