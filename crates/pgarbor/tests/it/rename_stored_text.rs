@@ -61,6 +61,20 @@ fn column_rename_rewrites_every_stored_expression() {
 }
 
 #[test]
+fn policy_sublink_rewrite_survives_from_inside_the_table_name() {
+    let (_db, mut s) = renamed();
+    execute(&mut s, "CREATE TABLE \"a FROM b\"(id int)");
+    execute(&mut s, "CREATE TABLE other(k int)");
+    execute(&mut s, "CREATE POLICY p ON \"a FROM b\" USING (id > 0 AND EXISTS (SELECT 1 FROM other WHERE other.k = \"a FROM b\".id))");
+    execute(&mut s, "ALTER TABLE other RENAME TO other2");
+    let qual = rows(&mut s, "SELECT qual FROM pg_policies WHERE policyname = 'p'");
+    let Datum::Text(qual) = &qual[0][0] else { panic!("expected policy text") };
+    assert!(qual.contains("other2") && qual.contains("id > 0"), "{qual}");
+    assert!(!qual.contains("FROM \"a"), "{qual}");
+    execute(&mut s, "INSERT INTO \"a FROM b\" VALUES (1)");
+}
+
+#[test]
 fn domain_check_survives_a_function_rename() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
