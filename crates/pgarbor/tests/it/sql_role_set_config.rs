@@ -158,3 +158,13 @@ fn a_refresh_may_not_change_the_role() {
     execute(&mut admin, "SELECT r()");
     assert_eq!(text(&mut admin, WHO), "mem mem");
 }
+
+#[test]
+fn a_superuser_only_setting_stored_for_a_role_does_not_block_its_login() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "ALTER ROLE low SET log_min_duration_statement = 100");
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, "SELECT current_setting('log_min_duration_statement')"), "100ms");
+    assert_eq!(code(&mut s, "ALTER ROLE low SET log_statement = 'all'"), "42501");
+    assert_eq!(code(&mut s, "ALTER ROLE low RESET log_min_duration_statement"), "42501");
+}

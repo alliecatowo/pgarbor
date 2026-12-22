@@ -142,14 +142,20 @@ impl<'a> CatalogTxn<'a> {
             self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)?;
         }
         // Constraints written by this CREATE TABLE precede the partition key: check them now.
+        self.check_partitioned_indexes(table)?;
+        if let Some(p) = &spec.extra.partition_of {
+            self.clone_parent_indexes(p.parent, table, true)?;
+        }
+        Ok(())
+    }
+
+    /// `check_partitioned_unique` for every index of `table`.
+    pub(crate) fn check_partitioned_indexes(&mut self, table: Oid) -> Result<()> {
         let snap = self.snapshot()?;
         if let Some(rel) = snap.relation(table) {
             for index in snap.indexes_of(table) {
                 self.check_partitioned_unique(rel, index)?;
             }
-        }
-        if let Some(p) = &spec.extra.partition_of {
-            self.clone_parent_indexes(p.parent, table, true)?;
         }
         Ok(())
     }

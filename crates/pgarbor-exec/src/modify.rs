@@ -164,7 +164,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
         // MERGE re-checks its target row itself (`run_merge`, EvalPlanQual).
-        ModifyOp::Merge => EpqPolicy::default(),
+        ModifyOp::Merge => EpqPolicy { quals: None, merge: true },
     };
     Ok(Box::new(ModifyTableOp {
         op: n.op,
@@ -310,6 +310,10 @@ impl ModifyTableOp {
                         dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
                     {
                         p.count += 1;
+                        if inserted.old.is_some() {
+                            // Another part of the statement must not write the updated row again.
+                            ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
+                        }
                         if want_returning {
                             let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
@@ -546,6 +550,9 @@ fn run_merge(
                             }
                             break 'row;
                         }
+                        // PG `GetTupleForTrigger` always says "updated".
+                        let change = if crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
+                        rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
                         let mode = dml_update::update_lock_mode(ex, td, u);
                         let old = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, mode, &mut pinned)? {
                             TargetLock::Current(img) => img,
@@ -557,7 +564,7 @@ fn run_merge(
                         };
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
-                        if let Some((_, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone())? {
+                        if let Some((_, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
                             count += 1;
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
@@ -582,6 +589,7 @@ fn run_merge(
                             }
                             break 'row;
                         }
+                        dml_delete::check_before_delete(ex, td, rowid, "updated or deleted")?;
                         let existing = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {
@@ -592,7 +600,7 @@ fn run_merge(
                         };
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
-                        if dml_delete::apply_delete(ex, td, rowid, &existing)? {
+                        if dml_delete::apply_delete(ex, td, rowid, &existing, "updated or deleted")? {
                             count += 1;
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
@@ -742,35 +750,35 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
             }
             NodeKind::SeqScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = Vec::new();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::BitmapHeapScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.recheck.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::IndexScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.index_cond.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
-            _ => return Ok(EpqPolicy { quals: None }),
+            _ => return Ok(EpqPolicy { quals: None, merge: false }),
         }
     }
 }

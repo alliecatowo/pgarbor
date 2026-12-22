@@ -63,7 +63,7 @@ fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Visit<'
     Ok(())
 }
 
-fn walk_select(s: &mut BoundSelect, depth: u32, f: &mut Visit<'_>) -> Result<()> {
+pub fn walk_select(s: &mut BoundSelect, depth: u32, f: &mut Visit<'_>) -> Result<()> {
     walk_range(&mut s.range_table, depth, f)?;
     for item in &mut s.from {
         walk_from(item, depth, f)?;

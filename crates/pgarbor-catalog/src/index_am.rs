@@ -277,6 +277,41 @@ pub fn search_strategy(opclass: Oid, operator: Oid) -> Option<i16> {
     builtin::ext_rows::AMOPS.iter().find(|r| r.1 == family && r.6 == operator && r.5 == b's').map(|r| r.4)
 }
 
+/// `opcfamily` of a builtin or user operator class.
+pub fn opclass_family(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
+    builtin_opclass(opclass)
+        .map(|c| c.family)
+        .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.family))
+}
+
+/// The equality operator of a btree or hash operator class over its input type
+/// (PG `get_opfamily_member_for_cmptype` with `COMPARE_EQ`).
+pub fn equality_operator(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
+    let (method, input) = match builtin_opclass(opclass) {
+        Some(c) => (c.method, c.input_type),
+        None => env.snapshot().user_opclass(opclass).map(|c| (c.method, c.input_type))?,
+    };
+    let strategy = if method == IndexMethod::Btree.am_oid() {
+        3
+    } else if method == IndexMethod::Hash.am_oid() {
+        1
+    } else {
+        return None;
+    };
+    let family = opclass_family(env, opclass)?;
+    let builtin = builtin::ext_rows::AMOPS
+        .iter()
+        .find(|r| r.1 == family && r.2 == input && r.3 == input && r.4 == strategy && r.5 == b's')
+        .map(|r| r.6);
+    builtin.or_else(|| {
+        let entries = &env.snapshot().user_opfamily(family)?.operators;
+        entries
+            .iter()
+            .find(|o| o.lefttype == input && o.righttype == input && o.strategy == strategy)
+            .map(|o| o.operator)
+    })
+}
+
 // ---------------------------------------------------------------------------------- reloptions
 
 /// Value domain of a storage parameter (`reloptions.c`).

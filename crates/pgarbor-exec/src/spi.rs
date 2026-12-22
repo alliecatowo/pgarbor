@@ -276,6 +276,11 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
+        S::SetRole { role, local } => {
+            set_setting(cx, "role", role.as_deref().unwrap_or("none"), *local)?;
+            let tag = stmt.tag().into();
+            Ok(Some(SpiResult { tag, ..SpiResult::default() }))
+        }
         S::Show(Some(name)) => {
             let value = cx.se.guc.get(name).ok_or_else(|| {
                 PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{name}\""))
@@ -307,7 +312,6 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::Reset(_)
         | S::Show(None)
-        | S::SetRole { .. }
         | S::SetSessionAuthorization { .. }
         | S::Prepare(_)
         | S::Execute(_)
