@@ -364,20 +364,20 @@ pub fn bind_set_operation(
 }
 
 /// Combine an already bound non-recursive term with the recursive term for `WITH RECURSIVE`
-/// (module docs item 6). `cte_name` is used in the error messages. `rec_pos` gives the source
-/// position of each recursive-term output column (see [`column_positions`]).
+/// (module docs item 6). `cte_name` is used in the error messages.
 pub fn bind_recursive_union(
     b: &mut Binder,
     cte_name: &str,
     non_recursive: BoundQuery,
     recursive: BoundQuery,
+    recursive_ast: &SetExpr,
     all: bool,
-    rec_pos: &[Option<u32>],
 ) -> Result<BoundQuery> {
     let width = non_recursive.width();
     if width != recursive.width() {
-        return Err(diag::setop_column_count("UNION", None));
+        return Err(diag::setop_column_count("UNION", first_column_pos(b, recursive_ast)));
     }
+    let positions = column_positions(b, recursive_ast, width);
     let nonrec = non_recursive;
     let mut rec = wrap_set_operation(recursive);
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
@@ -388,10 +388,7 @@ pub fn bind_recursive_union(
             .map(|col| col.ty)
             .ok_or_else(|| PgError::internal("recursive union: missing non-recursive column"))?;
         let rrep = column_rep(&mut rec, i)?;
-        let args = vec![
-            BoundArg::new(BoundExpr::null(ntype), None),
-            BoundArg::new(rrep, rec_pos.get(i).copied().flatten()),
-        ];
+        let args = vec![BoundArg::new(BoundExpr::null(ntype), None), BoundArg::new(rrep, positions.get(i).copied().flatten())];
         let (mut exprs, common) = coerce::coerce_to_common(b, args, "UNION")?;
         if common.oid != ntype.oid {
             return Err(PgError::new(

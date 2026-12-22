@@ -853,9 +853,40 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
 
 /// `ROW(..)`: like [`plain_exprs`], but `t.*` arguments expand to the columns of `t`
 /// (PG `transformExpressionList` expands `A_Star` references for a row constructor).
-fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx, keep_unknown: bool) -> Result<BoundExpr> {
+fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    let fields = bind_row_call_fields(b, f, pos, ec)?;
+    expr_misc::row_from_args(b, fields)
+}
+
+/// Fields of a row constructor written as `(a, b)` or `ROW(...)`; `None` for any other expression.
+pub(super) fn bind_row_fields(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Option<Vec<BoundArg>>> {
+    match e {
+        Expr::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(bind_arg(b, item, ec)?);
+            }
+            Ok(Some(out))
+        }
+        Expr::Function(f) if is_row_keyword(f) => {
+            let pos = b.pos(e);
+            bind_row_call_fields(b, f, pos, ec).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Is `f` the `ROW(...)` constructor (the unquoted keyword, not a function named "row")?
+pub(super) fn is_row_keyword(f: &Function) -> bool {
+    match f.name.0.as_slice() {
+        [sqlparser::ast::ObjectNamePart::Identifier(id)] => id.quote_style.is_none() && id.value.eq_ignore_ascii_case("row"),
+        _ => false,
+    }
+}
+
+fn bind_row_call_fields(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<Vec<BoundArg>> {
     let list = match &f.args {
-        FunctionArguments::None => return row_value(b, Vec::new(), keep_unknown),
+        FunctionArguments::None => return Ok(Vec::new()),
         FunctionArguments::Subquery(_) => return Err(diag::syntax("syntax error", pos)),
         FunctionArguments::List(list) => list,
     };
@@ -876,37 +907,7 @@ fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx, ke
             _ => return Err(diag::syntax("syntax error", pos)),
         }
     }
-    row_value(b, out, keep_unknown)
-}
-
-/// The value of a `ROW(..)` call: unknown-typed fields resolve to text unless `keep_unknown`
-/// (comparison operands, see [`bind_row_cmp_operand`]).
-fn row_value(b: &mut Binder, args: Vec<BoundArg>, keep_unknown: bool) -> Result<BoundExpr> {
-    if keep_unknown {
-        Ok(expr_misc::row_keep_unknown(args.into_iter().map(|a| a.expr).collect()))
-    } else {
-        expr_misc::row_from_args(b, args)
-    }
-}
-
-/// A `ROW(..)` call used as an operand of a row-wise comparison (`=`, `<`, `IS DISTINCT FROM`, ...).
-/// PG's `transformRowExpr` leaves the unknown literals of the row unresolved, so the operator
-/// resolves each field pair against the other row (`ROW(1, NULL) = ROW(1, 2)`). `Ok(None)` when
-/// `e` is not a `ROW(..)` call.
-pub fn bind_row_cmp_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    let Expr::Function(f) = e else {
-        return Ok(None);
-    };
-    if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
-        return Ok(None);
-    }
-    let qn = b.qual(&f.name)?;
-    let special_schema = qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG);
-    if qn.catalog.is_some() || !special_schema || qn.name != "row" {
-        return Ok(None);
-    }
-    let pos = qn.pos;
-    bind_row_call(b, f, pos, ec, true).map(Some)
+    Ok(out)
 }
 
 /// Special names handled without function lookup (module docs step 2). `None` when `name` is an
@@ -967,9 +968,9 @@ fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u
         }
         "grouping" => expr_agg::bind_grouping(b, f, ec)?,
         "merge_action" => super::merge::bind_merge_action(b, f, pos)?,
-        "row" => bind_row_call(b, f, pos, ec, false)?,
+        "row" => bind_row_call(b, f, pos, ec)?,
         "array" => match &f.args {
-            FunctionArguments::Subquery(q) => expr_sublink::bind_array_subquery(b, q, ec)?,
+            FunctionArguments::Subquery(q) => expr_sublink::bind_array_subquery(b, q, pos, ec)?,
             _ => return Ok(None),
         },
         _ => return Ok(None),

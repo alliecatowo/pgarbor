@@ -71,6 +71,15 @@ pub fn try_coerce(
     if arg.is_unknown() {
         return coerce_unknown(b, arg, target, cctx, form);
     }
+    // PG `coerce_type`: a composite value (or a domain over one) already is a `record`; the node is
+    // returned as it is, keeping the descriptor that functions such as `record_eq` read.
+    if target.oid == oids::RECORD {
+        let env: &dyn TypeEnv = b.env;
+        let base = if is_domain(env, arg.ty().oid) { domain_base(env, arg.ty()) } else { arg.ty() };
+        if env.type_info(base.oid).is_some_and(|t| t.typtype == b'c') {
+            return Ok(Some(arg.expr.clone()));
+        }
+    }
     check_row_arity(b, arg, target)?;
     if arg.ty().oid == oids::RECORD {
         if let ExprKind::Row(row) = &arg.expr.kind {
@@ -193,21 +202,24 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = match select_common_type(env, &oids_in, context) {
-        Ok(common) => common,
-        Err(e) => return Err(common_type_error_at(e, env, &args, &oids_in, context)),
-    };
+    let common = select_common_type(env, &oids_in, context)
+        .map_err(|e| diag::with_position(e, first_mismatch_pos(env, &args, context)))?;
     let typmod = select_common_typmod(&types_in, common)?;
-    verify_common_type(env, &oids_in, common, context)?;
+    for arg in &args {
+        verify_common_type(env, &[arg.ty().oid], common, context).map_err(|e| diag::with_position(e, arg.pos))?;
+    }
     let target = TypeId::new(common, typmod);
     let mut out = Vec::with_capacity(args.len());
     for arg in &args {
         match try_coerce(b, arg, target, CastContext::Implicit, CoercionForm::Implicit)? {
             Some(e) => out.push(e),
             None => {
-                return Err(PgError::new(
-                    SqlState::CANNOT_COERCE,
-                    format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::CANNOT_COERCE,
+                        format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                    ),
+                    arg.pos,
                 ))
             }
         }
@@ -215,26 +227,17 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     Ok((out, target))
 }
 
-/// Attach the position to a 42804 common-type mismatch. PG's `select_common_type` walks the arguments
-/// in order and reports the first one that cannot join the candidate type, at that argument's location;
-/// the first prefix that fails names that argument. Other errors pass through unchanged.
-fn common_type_error_at(
-    mut err: PgError,
-    env: &dyn TypeEnv,
-    args: &[BoundArg],
-    oids: &[Oid],
-    context: &str,
-) -> PgError {
-    if err.sqlstate != SqlState::DATATYPE_MISMATCH {
-        return err;
-    }
-    for k in 1..oids.len() {
-        if select_common_type(env, &oids[..=k], context).is_err() {
-            err.position = args.get(k).and_then(|a| a.pos);
-            break;
+/// Position of the argument at which `select_common_type` gives up: the last one of the shortest
+/// failing prefix (PG scans the list left to right and reports the first argument that cannot match).
+fn first_mismatch_pos(env: &dyn TypeEnv, args: &[BoundArg], context: &str) -> Option<u32> {
+    let mut seen: Vec<Oid> = Vec::with_capacity(args.len());
+    for arg in args {
+        seen.push(arg.ty().oid);
+        if select_common_type(env, &seen, context).is_err() {
+            return arg.pos;
         }
     }
-    err
+    None
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare

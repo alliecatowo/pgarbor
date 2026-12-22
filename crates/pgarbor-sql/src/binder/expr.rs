@@ -151,7 +151,8 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::InList { expr, list, negated } => expr_ops::bind_in_list(b, expr, list, *negated, ec),
         Expr::InSubquery { expr, subquery, negated } => {
             check_sublink(ec, in_keyword_pos(b.src, expr, *negated).or(pos))?;
-            expr_sublink::bind_in_subquery(b, expr, subquery, *negated, ec)
+            let op_pos = binary_op_pos(b.src, expr);
+            expr_sublink::bind_in_subquery(b, expr, subquery, *negated, op_pos, ec)
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
@@ -431,7 +432,6 @@ fn bind_any_all(
 ) -> Result<BoundExpr> {
     let op_pos = binary_op_pos(b.src, left);
     if let Expr::Subquery(q) = right {
-        check_sublink(ec, b.pos(right))?;
         return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
@@ -522,7 +522,7 @@ fn check_nonassoc_comparison(
 }
 
 /// Position of a binary operator token: the first token after the left operand's text.
-fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
+pub(super) fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
     binary_op_byte(src, left).map(|i| src.pos_of_byte(i))
 }
 
@@ -544,6 +544,9 @@ fn binary_op_byte(src: &SourceMap, left: &Expr) -> Option<usize> {
         let mut depth = 0i32;
         while i < bytes.len() {
             let c = bytes[i];
+            if depth <= 0 && keyword_operator_at(text, i) {
+                break;
+            }
             match c {
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth -= 1,
@@ -559,6 +562,19 @@ fn binary_op_byte(src: &SourceMap, left: &Expr) -> Option<usize> {
         }
     }
     Some(i)
+}
+
+/// Does a word that can only be an operator (never part of a type name) start at byte `i`?
+fn keyword_operator_at(text: &str, i: usize) -> bool {
+    const WORDS: [&str; 12] =
+        ["IN", "NOT", "LIKE", "ILIKE", "SIMILAR", "BETWEEN", "IS", "ISNULL", "NOTNULL", "AND", "OR", "OPERATOR"];
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'"' | b'.') || c >= 0x80;
+    let bytes = text.as_bytes();
+    if i == 0 || is_word(bytes[i - 1]) {
+        return false;
+    }
+    let len = bytes[i..].iter().take_while(|&&c| is_word(c)).count();
+    text.get(i..i + len).is_some_and(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
 }
 
 /// Position of the `IN` keyword of `left IN (subquery)` (PG `SubLink.location` for IN is the keyword;
