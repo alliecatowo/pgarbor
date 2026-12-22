@@ -11,7 +11,8 @@
 //!   (`ExecCrossPartitionUpdate`); otherwise 23514 `new row for relation "p" violates partition
 //!   constraint`;
 //! * to the foreign keys referencing the target, a moved row is updated, not deleted (`fk::queue_moved_actions`);
-//! * RETURNING images are converted back to the target's layout.
+//! * RETURNING images are converted back to the target's layout;
+//! * a row another transaction changed meanwhile is tested again in its latest version ([`changed_input`]).
 use std::rc::Rc;
 
 use pgarbor_catalog::model::RelKind;
@@ -24,8 +25,9 @@ use pgarbor_types::{tid, Datum};
 
 use crate::dml_delete;
 use crate::dml_insert;
-use crate::dml_update;
+use crate::dml_update::{self, EpqPolicy};
 use crate::error;
+use crate::eval::eval_qual;
 use crate::partition;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::Executor;
@@ -51,15 +53,65 @@ fn concurrent_update() -> PgError {
     PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
 }
 
-/// Lock and read a member row; `None` when it is gone.
-fn lock_member(ex: &mut Executor, mtd: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
+/// READ COMMITTED EvalPlanQual for a row of `mtd`, a member of the target `td`, that was just locked in the
+/// later version `latest`: the statement's input row over again for that version, or `None` when it no longer
+/// meets the statement's conditions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn changed_input(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    policy: &EpqPolicy,
+    latest: &[Datum],
+    input: &[Datum],
+    rowid: u64,
+    mode: LockMode,
+) -> Result<Option<Vec<Datum>>> {
+    let quals = policy.member(mtd.oid).ok_or_else(concurrent_update)?;
+    rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+    let mut scanned = latest.to_vec();
+    scanned.push(tid::from_rowid(rowid)?);
+    let first = scanned.len() as u32;
+    scanned.resize(scanned.len() + quals.system.len(), Datum::Null);
+    let system: Vec<(u32, i16)> = (first..).zip(quals.system.iter().copied()).collect();
+    ex.refresh_system_columns(&mut scanned, mtd.oid, rowid, &system)?;
+    for qual in &quals.scan {
+        if !eval_qual(ex, qual, &scanned)? {
+            return Ok(None);
+        }
+    }
+    let mut row = partition::convert_row(mtd, td, latest);
+    row.extend_from_slice(input.get(td.ncols()..).unwrap_or_default());
+    ex.refresh_system_columns(&mut row, mtd.oid, rowid, &policy.system)?;
+    for qual in &quals.above {
+        if !eval_qual(ex, qual, &row)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(row))
+}
+
+/// Lock and read a member row; `None` when it is gone or, changed meanwhile, no longer meets the statement's
+/// conditions. The second value is the input row over again for a changed row ([`changed_input`]).
+#[allow(clippy::type_complexity)]
+fn lock_member(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    policy: &EpqPolicy,
+    input: &[Datum],
+    rowid: u64,
+) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
     match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(e, mtd, rowid, "updating"))?
     {
         RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
-        RowLock::Current(img) => Ok(Some(img)),
+        RowLock::Current(img) => Ok(Some((img, None))),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
-        RowLock::Changed(_) => Err(concurrent_update()),
+        RowLock::Changed(latest) => {
+            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, LockMode::ForUpdate)?;
+            Ok(again.map(|row| (latest, Some(row))))
+        }
     }
 }
 
@@ -71,15 +123,32 @@ pub fn update_member(
     td: &TableDesc,
     target: &ModifyTarget,
     spec: &UpdateSpec,
+    policy: &EpqPolicy,
     input: &[Datum],
     member: Oid,
     rowid: u64,
-    old_policy: Option<WcoKind>,
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
-    let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
-    let old_parent = partition::convert_row(&mtd, td, &old_member);
+    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    update_locked_member(ex, td, target, spec, changed.as_deref().unwrap_or(input), &mtd, rowid, old_member, None)
+}
+
+/// [`update_member`] for a row of `mtd` that is locked: `old_member` is its latest version, and `input` the
+/// input row for that version.
+#[allow(clippy::too_many_arguments)]
+pub fn update_locked_member(
+    ex: &mut Executor,
+    td: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    input: &[Datum],
+    mtd: &TableDesc,
+    rowid: u64,
+    old_member: Vec<Datum>,
+    old_policy: Option<WcoKind>,
+) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
+    let old_parent = partition::convert_row(mtd, td, &old_member);
     let new_parent = dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?;
     // As in PostgreSQL, before the row triggers: one that skips the row must not hide a denial.
     if let Some(kind) = old_policy {
@@ -101,14 +170,14 @@ pub fn update_member(
             }
         }
     }
-    let Some((leaf, stored)) = update_or_move(ex, td, &mtd, rowid, &old_member, new_member, &modified)? else {
+    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified)? else {
         return Ok(None);
     };
     let (after, row) = match &leaf {
         Some(leaf) => (leaf.oid, partition::convert_row(leaf, td, &stored)),
-        None => (member, partition::convert_row(&mtd, td, &stored)),
+        None => (mtd.oid, partition::convert_row(mtd, td, &stored)),
     };
-    Ok(Some((member, old_parent, after, row)))
+    Ok(Some((mtd.oid, old_parent, after, row)))
 }
 
 /// UPDATE the row `rowid` of `mtd`, which belongs to the statement's (or the foreign key's) table
@@ -162,19 +231,32 @@ pub(crate) fn update_or_move(
 pub fn delete_member(
     ex: &mut Executor,
     td: &TableDesc,
+    policy: &EpqPolicy,
+    input: &[Datum],
     member: Oid,
     rowid: u64,
-    old_policy: Option<WcoKind>,
 ) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-    let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
-    let old_parent = partition::convert_row(&mtd, td, &old_member);
+    let Some((old_member, _)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    delete_locked_member(ex, td, &mtd, rowid, &old_member, None)
+}
+
+/// [`delete_member`] for a row of `mtd` that is locked: `old_member` is its latest version.
+pub fn delete_locked_member(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    rowid: u64,
+    old_member: &[Datum],
+    old_policy: Option<WcoKind>,
+) -> Result<Option<(Oid, Vec<Datum>)>> {
+    let old_parent = partition::convert_row(mtd, td, old_member);
     if let Some(kind) = old_policy {
         crate::constraints::check_rls_wco(ex, td, &old_parent, kind)?;
     }
-    if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
+    if !dml_delete::apply_delete(ex, mtd, rowid, old_member, "deleted")? {
         return Ok(None);
     }
-    Ok(Some((member, old_parent)))
+    Ok(Some((mtd.oid, old_parent)))
 }

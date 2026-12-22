@@ -68,12 +68,19 @@ pub fn delete_one(
         RowLock::Current(img) => img,
         RowLock::Changed(latest) => {
             // READ COMMITTED EvalPlanQual: every qual must still hold on the latest version.
-            let quals = epq_quals(policy)?;
-            rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
-            let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
-            for q in quals {
-                if !eval::eval_qual(ex, q, &row)? {
+            if policy.member(td.oid).is_some() {
+                let mode = LockMode::ForUpdate;
+                if crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
                     return Ok(None);
+                }
+            } else {
+                let quals = epq_quals(policy)?;
+                rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+                let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                for q in quals {
+                    if !eval::eval_qual(ex, q, &row)? {
+                        return Ok(None);
+                    }
                 }
             }
             latest

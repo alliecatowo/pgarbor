@@ -55,6 +55,25 @@ pub struct EpqPolicy {
     pub merge: bool,
     /// Input slots of the target's system columns, with their `attnum`.
     pub system: Vec<(u32, i16)>,
+    /// Instead of `quals` for a target whose rows are read from several tables: the conditions on the rows
+    /// of each, by table. A table that is not listed is one EPQ does not support.
+    pub members: Vec<(pgarbor_common::Oid, MemberQuals)>,
+}
+
+/// The conditions of a scan of one inheritance member (or of the target itself, among its members).
+#[derive(Clone, Debug, Default)]
+pub struct MemberQuals {
+    /// Over what the scan returns: the member's row, its `ctid` and the system columns `system`.
+    pub scan: Vec<BoundExpr>,
+    pub system: Vec<i16>,
+    /// Over the ModifyTable input row, which has the target's layout.
+    pub above: Vec<BoundExpr>,
+}
+
+impl EpqPolicy {
+    pub fn member(&self, table: pgarbor_common::Oid) -> Option<&MemberQuals> {
+        self.members.iter().find(|(oid, _)| *oid == table).map(|(_, quals)| quals)
+    }
 }
 
 /// The row-lock mode an UPDATE of `spec` takes on its target row: `ForUpdate` when a BEFORE ROW trigger
@@ -95,6 +114,11 @@ pub fn update_one(
             RowLock::Current(img) => (img, None),
             RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
             RowLock::Changed(latest) => {
+                if policy.member(td.oid).is_some() {
+                    let again = crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?;
+                    let Some(rebuilt) = again else { return Ok(None) };
+                    return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
+                }
                 let quals = match &policy.quals {
                     Some(q) => q,
                     None => return Err(serialization_failure()),
