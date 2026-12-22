@@ -59,7 +59,7 @@ pub struct Session {
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
-    pub(crate) rng: Cell<u64>,
+    pub(crate) rng: Cell<u128>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,

@@ -778,7 +778,7 @@ mod tests {
         Ok((oid, next))
     }
 
-    fn session<'a>(env: CatalogEnv, guc: &'a NoGuc, services: &'a NoServices, rng: &'a Cell<u64>) -> SessionEnv<'a> {
+    fn session<'a>(env: CatalogEnv, guc: &'a NoGuc, services: &'a NoServices, rng: &'a Cell<u128>) -> SessionEnv<'a> {
         SessionEnv::new(env, IoConfig::default(), guc, services, rng, 0, 0)
     }
 

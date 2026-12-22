@@ -71,8 +71,11 @@ impl SessionContext for ExecSessionContext<'_, '_> {
     fn random_f64(&self) -> f64 {
         self.se.next_random()
     }
+    fn random_through(&self, max: u64) -> u64 {
+        pgarbor_types::prng::next_through(self.se.rng, max)
+    }
     fn set_seed(&self, seed: f64) {
-        self.se.rng.set((((seed + 1.0) * 1e15) as u64) | 1);
+        self.se.rng.set(pgarbor_types::prng::seeded_from_f64(seed));
     }
     fn notice(&self, notice: PgError) {
         self.se.notice(notice);

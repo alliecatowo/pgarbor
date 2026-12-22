@@ -11,7 +11,7 @@
 //! - bitwise: `int{2,4,8}{and,or,xor,not,shl,shr}`;
 //! - casts: `i2toi4`, `i4toi2`, `int48` (int4→int8), `int84` (int8→int4), `int28`, `int82`;
 //! - `int4gcd`, `int8gcd`, `int4lcm`, `int8lcm`; `int4random`/`int8random` (random(min,max) via
-//!   `ctx.session.random_f64()`, uniform inclusive; error if min > max: 22023
+//!   `ctx.session.random_through`, uniform inclusive; error if min > max: 22023
 //!   `lower bound must be less than or equal to upper bound`);
 //! - `in_range_int{2,4,8}_int{2,4,8}` (window RANGE offsets; `in_range(val, base, offset, sub, less)`,
 //!   negative offset → 22013 `invalid preceding or following size in window function`);
@@ -479,16 +479,8 @@ fn random_in_range(ctx: &FuncCtx, lo: i64, hi: i64) -> Result<i64> {
             "lower bound must be less than or equal to upper bound",
         ));
     }
-    let span = i128::from(hi) - i128::from(lo) + 1;
-    let r = ctx.session.random_f64();
-    let mut off = (r * span as f64) as i128;
-    if off < 0 {
-        off = 0;
-    }
-    if off >= span {
-        off = span - 1;
-    }
-    Ok((i128::from(lo) + off) as i64)
+    let offset = ctx.session.random_through(hi.wrapping_sub(lo) as u64);
+    Ok(lo.wrapping_add(offset as i64))
 }
 
 fn op_random4(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {

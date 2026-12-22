@@ -144,6 +144,8 @@ pub trait SessionContext {
     fn fill_random(&self, buf: &mut [u8]);
     /// Session PRNG for `random()` & friends: uniform in [0, 1).
     fn random_f64(&self) -> f64;
+    /// Uniform integer in [0, max] from the session PRNG.
+    fn random_through(&self, max: u64) -> u64;
     /// `setseed(seed)`: reseed the session PRNG (`seed` already validated to [-1, 1]).
     fn set_seed(&self, seed: f64);
     /// Emit a NOTICE/WARNING (PgError with severity Notice/Warning).
@@ -307,24 +309,13 @@ impl<'a> FuncCtx<'a> {
 #[derive(Debug)]
 pub struct TestSession {
     pub now: i64,
-    pub rng_state: Cell<u64>,
+    pub rng_state: Cell<u128>,
     pub notices: RefCell<Vec<PgError>>,
 }
 
 impl Default for TestSession {
     fn default() -> TestSession {
-        TestSession { now: 0, rng_state: Cell::new(0x9E37_79B9_7F4A_7C15), notices: RefCell::new(Vec::new()) }
-    }
-}
-
-impl TestSession {
-    fn next_u64(&self) -> u64 {
-        let mut x = self.rng_state.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng_state.set(x);
-        x
+        TestSession { now: 0, rng_state: Cell::new(crate::prng::seeded(0)), notices: RefCell::new(Vec::new()) }
     }
 }
 
@@ -340,16 +331,18 @@ impl SessionContext for TestSession {
     }
     fn fill_random(&self, buf: &mut [u8]) {
         for chunk in buf.chunks_mut(8) {
-            let v = self.next_u64().to_le_bytes();
+            let v = crate::prng::next_u64(&self.rng_state).to_le_bytes();
             chunk.copy_from_slice(&v[..chunk.len()]);
         }
     }
     fn random_f64(&self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        crate::prng::next_f64(&self.rng_state)
+    }
+    fn random_through(&self, max: u64) -> u64 {
+        crate::prng::next_through(&self.rng_state, max)
     }
     fn set_seed(&self, seed: f64) {
-        let bits = ((seed + 1.0) * 1e15) as u64;
-        self.rng_state.set(bits | 1);
+        self.rng_state.set(crate::prng::seeded_from_f64(seed));
     }
     fn notice(&self, notice: PgError) {
         self.notices.borrow_mut().push(notice);

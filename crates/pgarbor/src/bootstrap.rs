@@ -194,7 +194,7 @@ fn build_session(
         record_shapes: Default::default(),
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
-        rng: Cell::new(seed),
+        rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
