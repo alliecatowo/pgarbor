@@ -332,6 +332,82 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     Ok(())
 }
 
+/// After DETACH PARTITION: fail on a row of `table` whose key left with `departed` (PG
+/// `RI_PartitionRemove_Check`). A row that already had no referenced row (the key is NOT VALID)
+/// does not point into the departed partition and passes.
+pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, departed: Oid) -> Result<()> {
+    let fk_td = table_desc(&*ex.cx, table)?;
+    if fk_td.kind == RelKind::PartitionedTable {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
+            check_partition_removal(ex, leaf, constraint, departed)?;
+        }
+        return Ok(());
+    }
+    let (fk_td, fk) = find_fk(ex, table, constraint)?;
+    let departed_td = table_desc(&*ex.cx, departed)?;
+    let holders = if departed_td.kind == RelKind::PartitionedTable {
+        leaf_partitions(ex.cx.se.env.snapshot(), departed)?
+    } else {
+        vec![departed]
+    };
+    let mut cursor = HeapCursor::new(fk_td.oid);
+    while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
+        // A NULL never matches a key of the departed partition.
+        if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
+            continue;
+        }
+        let Err(err) = check_row(ex, &fk_td, &fk, &row) else { continue };
+        if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION || holds_key(ex, &holders, &fk_td, &fk, &row)? {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// One of the detached tables `holders` has the row that `row` references.
+fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -> Result<bool> {
+    let fk_types = col_types(fk_td, &fk.cols)?;
+    let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
+    let ref_types = col_types(&ref_td, &fk.ref_cols)?;
+    let key = key_vals(row, &fk.cols)?;
+    let probe = cast_all(ex, &key, &fk_types, &ref_types)?;
+    let names = col_names(&ref_td, &fk.ref_cols)?;
+    for &holder in holders {
+        let td = table_desc(&*ex.cx, holder)?;
+        // The holder's columns and unique index no longer link to the referenced table's: match by name.
+        let mut there = fk.clone();
+        there.ref_cols = names
+            .iter()
+            .map(|n| td.cols.iter().find(|c| c.name == *n).map(|c| c.attnum))
+            .collect::<Option<_>>()
+            .ok_or_else(|| PgError::internal(format!("relation {holder} lacks a referenced column")))?;
+        there.ref_index = td
+            .indexes
+            .iter()
+            .find(|i| i.unique && i.keys.len() == there.ref_cols.len() && index_order(i, &there.ref_cols).is_ok())
+            .map(|i| i.oid)
+            .ok_or_else(|| PgError::internal(format!("relation {holder} lacks the referenced unique index")))?;
+        if referenced_row_exists(ex, &td, &there, &ref_types, &probe)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// After DETACH PARTITION, a referencing row that lost its parent pointed into the departed
+/// partition: report it as PostgreSQL's removal check does. Other errors pass through.
+pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str) -> PgError {
+    if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION {
+        return err;
+    }
+    let referencing = err.table.clone().unwrap_or_default();
+    let key = err.detail.as_deref().and_then(|d| d.rsplit_once(" is not present in table ")).map(|(k, _)| k);
+    err.detail = key.map(|k| format!("{k} is still referenced from table \"{referencing}\"."));
+    err.message = format!("removing partition \"{partition}\" violates foreign key constraint \"{name}\"");
+    err.constraint = Some(name.to_string());
+    err
+}
+
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------------------------
