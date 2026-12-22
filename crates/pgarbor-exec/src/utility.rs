@@ -890,8 +890,32 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
     if indexes.is_empty() {
         return Ok(false);
     }
+    // ShareUpdateExclusive keeps out DROP, ALTER and a second rebuild. The session holds it too, on the
+    // table and every index, so that nothing can take one away between the commit and the rebuild.
+    crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
     lock_for_reindex(cx, item)?;
+    let mut held = Vec::with_capacity(1 + 2 * indexes.len());
+    let rebuilt = rebuild_concurrently(cx, item, &indexes, &mut held);
+    let released = held
+        .into_iter()
+        .try_for_each(|oid| cx.txn.unlock_relation_session(oid, CoreLockMode::ShareUpdateExclusive));
+    rebuilt.and(released).map(|()| true)
+}
+
+/// The two transactions of `reindex_concurrently`. `held` collects the session locks taken.
+fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid], held: &mut Vec<Oid>) -> Result<()> {
+    let mut hold = |cx: &mut ExecContext, oid: Oid| -> Result<()> {
+        cx.txn.lock_relation_session(oid, CoreLockMode::ShareUpdateExclusive)?;
+        held.push(oid);
+        Ok(())
+    };
+    for &oid in [item.table].iter().chain(indexes) {
+        hold(cx, oid)?;
+    }
     let (copies, _) = crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().map(|i| ddl.copy_index(*i)).collect::<Result<Vec<Oid>>>())?;
+    for &copy in &copies {
+        hold(cx, copy)?;
+    }
     procedure_txn_control(cx, true, false)?;
 
     lock_for_reindex(cx, item)?;
@@ -904,12 +928,12 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
     {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, &mut *cx);
-        for index in &indexes {
+        for index in indexes {
             rowstore::delete_relation_data(&mut ex, *index)?;
         }
     }
     sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -822,6 +822,19 @@ impl Txn {
         Ok(())
     }
 
+    /// `lock_relation` owned by the session, so it outlives commits (PG `LockRelationIdForSession`).
+    /// The caller gives it back with `unlock_relation_session`, on failure too.
+    pub fn lock_relation_session(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<AcquireResult> {
+        let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+        self.engine.locks().acquire(&self.session, LockScope::Session, &tag, mode, policy, &self.limits)
+    }
+
+    pub fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+        self.engine.locks().release_one(self.session.id, LockScope::Session, &tag, mode)?;
+        Ok(())
+    }
+
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):
     /// `release_all()`, mark finished, session activity `xact_start_ms = None`, `txn = None`,
     /// `backend_xid = None`. Sequence state is not touched (non-transactional).
