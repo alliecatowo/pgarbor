@@ -105,3 +105,102 @@ fn partition_tree_lists_siblings_by_oid_not_by_bound() {
         ["p", "p_high", "p_low"]
     );
 }
+
+#[test]
+fn partition_key_collations_and_operator_classes() {
+    let (_db, mut s) = setup(&[
+        "CREATE TABLE c1(a varchar(10), b text COLLATE \"POSIX\", c text)
+         PARTITION BY RANGE (b COLLATE \"C\", c text_pattern_ops, a, (a || c) COLLATE \"C\")",
+        "CREATE TABLE c2(b text) PARTITION BY LIST ((b COLLATE \"C\"))",
+        "CREATE TABLE c2a PARTITION OF c2 FOR VALUES IN ('q', 'r')",
+        "CREATE TABLE c3(b char(4), i inet, n cidr) PARTITION BY RANGE (b bpchar_pattern_ops, i, n)",
+        "CREATE TABLE c3a PARTITION OF c3 FOR VALUES FROM ('q', '1.1.1.1', '1.1.1.1') TO ('r', '1.1.1.1', MAXVALUE)",
+        "CREATE TABLE c4(b varchar) PARTITION BY HASH (b varchar_pattern_ops)",
+        "CREATE TABLE c5(b varchar) PARTITION BY LIST (b COLLATE \"C\" varchar_ops)",
+        "CREATE TABLE c5a PARTITION OF c5 FOR VALUES IN ('1')",
+        "CREATE DOMAIN di AS int",
+        "CREATE TABLE c6(a di) PARTITION BY RANGE (a)",
+        "CREATE TABLE c6a PARTITION OF c6 FOR VALUES FROM (1) TO (5)",
+        "CREATE TABLE c7(b text COLLATE \"POSIX\") PARTITION BY LIST (b)",
+        "CREATE TABLE c7a PARTITION OF c7 FOR VALUES IN ('x')",
+    ]);
+    assert_eq!(
+        lines(
+            &mut s,
+            "SELECT concat_ws('|', partrelid::regclass, partstrat, partnatts, partattrs, partclass, partcollation,
+                              pg_get_partkeydef(partrelid))
+             FROM pg_partitioned_table ORDER BY partrelid::regclass::text"
+        ),
+        [
+            "c1|r|4|2 3 1 0|3126 4217 3126 3126|950 100 100 950|\
+             RANGE (b COLLATE \"C\", c text_pattern_ops, a, (((a)::text || c)) COLLATE \"C\")",
+            "c2|l|1|1|3126|950|LIST (b COLLATE \"C\")",
+            "c3|r|3|1 2 3|4219 10015 10015|100 0 0|RANGE (b bpchar_pattern_ops, i, n)",
+            "c4|h|1|1|10057|100|HASH (b varchar_pattern_ops)",
+            "c5|l|1|1|10044|950|LIST (b COLLATE \"C\" varchar_ops)",
+            "c6|r|1|1|1978|0|RANGE (a)",
+            "c7|l|1|1|3126|951|LIST (b)",
+        ]
+    );
+    assert_eq!(
+        lines(
+            &mut s,
+            "SELECT concat_ws('|', relname, pg_get_partition_constraintdef(oid))
+             FROM pg_class WHERE relispartition ORDER BY relname"
+        ),
+        [
+            "c2a|((b IS NOT NULL) AND ((b)::text = ANY (ARRAY['q'::text COLLATE \"C\", 'r'::text COLLATE \"C\"])))",
+            "c3a|((b IS NOT NULL) AND (i IS NOT NULL) AND (n IS NOT NULL) AND ((b ~>~ 'q   '::character(4)) \
+             OR ((b = 'q   '::character(4)) AND (i > '1.1.1.1'::inet)) OR ((b = 'q   '::character(4)) \
+             AND (i = '1.1.1.1'::inet) AND ((n)::inet >= '1.1.1.1/32'::cidr))) AND ((b ~<~ 'r   '::character(4)) \
+             OR ((b = 'r   '::character(4)) AND (i <= '1.1.1.1'::inet))))",
+            "c5a|((b IS NOT NULL) AND ((b)::text = '1'::character varying COLLATE \"C\"))",
+            "c6a|((a IS NOT NULL) AND ((a)::integer >= '1'::di) AND ((a)::integer < '5'::di))",
+            "c7a|((b IS NOT NULL) AND (b = 'x'::text COLLATE \"POSIX\"))",
+        ]
+    );
+}
+
+#[test]
+fn partition_key_collation_and_operator_class_errors() {
+    let (_db, mut s) = setup(&[]);
+    for (sql, state, message) in [
+        (
+            "CREATE TABLE x(a int) PARTITION BY RANGE (a COLLATE \"C\")",
+            "42804",
+            "collations are not supported by type integer",
+        ),
+        (
+            "CREATE TABLE x(b text) PARTITION BY RANGE (b COLLATE \"nope\")",
+            "42704",
+            "collation \"nope\" for encoding \"UTF8\" does not exist",
+        ),
+        (
+            "CREATE TABLE x(a text COLLATE \"C\", b text COLLATE \"POSIX\") PARTITION BY RANGE ((a || b))",
+            "42P16",
+            "no collation was derived for partition key column 1 with collatable type text",
+        ),
+        (
+            "CREATE TABLE x(a int) PARTITION BY RANGE (a text_pattern_ops)",
+            "42804",
+            "operator class \"text_pattern_ops\" does not accept data type integer",
+        ),
+        (
+            "CREATE TABLE x(a text) PARTITION BY RANGE (a nope_ops)",
+            "42704",
+            "operator class \"nope_ops\" does not exist for access method \"btree\"",
+        ),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.code(), error.message.as_str(), error.position), (state, message, None), "{sql}");
+    }
+}
+
+#[test]
+fn unique_index_must_use_the_partition_key_collation() {
+    let (_db, mut s) = setup(&["CREATE TABLE x(a text) PARTITION BY RANGE (a COLLATE \"C\")"]);
+    let error = s.simple_query("CREATE UNIQUE INDEX ON x(a)").expect_err("default collation");
+    assert_eq!(error.sqlstate.code(), "0A000");
+    assert_eq!(error.message, "unique constraint on partitioned table must include all partitioning columns");
+    execute(&mut s, "CREATE UNIQUE INDEX ON x(a COLLATE \"C\")");
+}
