@@ -922,6 +922,7 @@ mod tests {
                 volatility: Volatility::Stable,
                 strict: true,
                 is_cast_call: false,
+                packed_arg: false,
             })),
             TypeId::of(1184),
         );

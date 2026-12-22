@@ -2018,6 +2018,7 @@ mod tests {
                 volatility: Volatility::Immutable,
                 strict: false,
                 is_cast_call: false,
+                packed_arg: false,
             })),
             TypeId::TEXT,
         );

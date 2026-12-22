@@ -160,6 +160,9 @@ pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open non-SELECT query as cursor"));
     }
     let types = merged_types(&[], &bound.param_types);
+    for notice in bound.notices {
+        cx.notice(notice);
+    }
     let plan = plan(cx, &bound.statement, &types)?;
     let result = execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?;
     Ok((result.columns.iter().map(|c| c.type_id.oid).collect(), result.rows))

@@ -342,6 +342,7 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         volatility: Volatility::Volatile,
         strict: proc.strict,
         is_cast_call: false,
+        packed_arg: false,
     };
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(proc.ret)))
 }

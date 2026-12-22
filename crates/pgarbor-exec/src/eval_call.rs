@@ -139,8 +139,11 @@ fn invoke_collated(
         return Ok(Datum::Null);
     }
     if funcs::takes_query(proc) {
-        let (types, rows) = crate::spi::query_rows(ex.cx, text_arg(args, 1)?)?;
         let base = args.first().ok_or_else(|| PgError::internal("ts_rewrite without a query"))?;
+        if matches!(base, Datum::TsQuery(query) if query.is_empty()) {
+            return Ok(base.clone());
+        }
+        let (types, rows) = crate::spi::query_rows(ex.cx, text_arg(args, 1)?)?;
         return funcs::ts_rewrite_rows(base, &types, &rows);
     }
     if let FuncImpl::External = handle.imp {
@@ -194,6 +197,12 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
+    if f.func == 1269 && f.packed_arg {
+        if let (Some(value @ (Datum::Text(_) | Datum::Bytea(_))), Some(ty)) = (args.first(), arg_types.first()) {
+            let size = pgarbor_types::physical::stored_size(&ex.se().env, ty.oid, value)?;
+            return Ok(Datum::Int4(i32::try_from(size).unwrap_or(i32::MAX)));
+        }
+    }
     if f.variadic && handle.proc.variadic == pgarbor_types::oids::ANY {
         // `f(VARIADIC arr)` on a `VARIADIC "any"` proc: PG hands the array over with funcvariadic set
         // and the proc unpacks it. The builtins here take the elements one by one, so unpack first.

@@ -34,6 +34,7 @@ fn algorithm(language: &str) -> Option<Algorithm> {
         "danish" => Algorithm::Danish,
         "dutch" => Algorithm::Dutch,
         "english" => Algorithm::English,
+        "finnish" => Algorithm::Finnish,
         "french" => Algorithm::French,
         "german" => Algorithm::German,
         "greek" => Algorithm::Greek,
@@ -79,13 +80,16 @@ pub fn lexize(dictionary: &DictDef, word: &str) -> TsResult<Option<Vec<String>>>
         return Err(PgError::unimplemented(LEASE, "this text search dictionary template"));
     }
     let lowered = lower(word);
+    if lowered.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
     if dictionary.template == SNOWBALL_TEMPLATE && lowered.len() > 1000 {
         return Ok(Some(vec![lowered]));
     }
     if let Some(list) = option("stopwords") {
         let list = stopword_list(list)
             .ok_or_else(|| PgError::unimplemented(LEASE, format!("stop word file \"{list}\"")))?;
-        if lowered.is_empty() || list.lines().any(|l| l.trim_end() == lowered) {
+        if list.lines().any(|l| l.trim_end() == lowered) {
             return Ok(Some(Vec::new()));
         }
     }
@@ -259,11 +263,17 @@ impl Morph<'_, '_> {
         let mut tree: Option<Draft> = None;
         let mut last = 0;
         let mut group: Option<Draft> = None;
-        let push = |tree: &mut Option<Draft>, next: Draft| {
+        let mut previous = 0;
+        let mut push = |tree: &mut Option<Draft>, next: Draft, position: u64| {
+            let op = match join {
+                Op::Phrase(_) => Op::Phrase(clamp_position(position) - clamp_position(previous)),
+                other => other,
+            };
             *tree = Some(match tree.take() {
-                Some(t) => Draft::join(join, t, next),
+                Some(t) => Draft::join(op, t, next),
                 None => next,
             });
+            previous = position;
         };
         for (word, position) in found {
             let value = Draft::Val(Operand { word, weight: operand.weight, prefix: operand.prefix });
@@ -275,16 +285,13 @@ impl Morph<'_, '_> {
                 continue;
             }
             if let Some(done) = group.take() {
-                push(&mut tree, done);
-                for _ in last + 1..position {
-                    push(&mut tree, Draft::Stop);
-                }
+                push(&mut tree, done, last);
             }
             last = position;
             group = Some(value);
         }
         if let Some(done) = group {
-            push(&mut tree, done);
+            push(&mut tree, done, last);
         }
         Ok(tree.unwrap_or(Draft::Stop))
     }

@@ -529,6 +529,7 @@ mod tests {
                 volatility: Volatility::Volatile,
                 strict: true,
                 is_cast_call: false,
+                packed_arg: false,
             })),
             TypeId::INT4,
         )

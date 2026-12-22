@@ -578,6 +578,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
+        check_settable(inner, def, true)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())

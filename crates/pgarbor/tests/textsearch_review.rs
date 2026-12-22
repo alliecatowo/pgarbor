@@ -1,0 +1,47 @@
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+#[test]
+fn textsearch_builtin_dictionary_and_phrase_gap() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(rows(&mut s, "SELECT to_tsvector('finnish'::regconfig,'kissa'::text)::text"), vec![vec![Datum::text("'kis':1")]]);
+    assert_eq!(rows(&mut s, "SELECT ts_lexize('simple','')::text"), vec![vec![Datum::text("{}")]]);
+    assert_eq!(rows(&mut s, "SELECT phraseto_tsquery('english','cat ' || repeat('the ',20000) || 'dog')::text"), vec![vec![Datum::text("'cat' <16382> 'dog'")]]);
+}
+
+#[test]
+fn ts_rewrite_empty_query_and_inner_notice() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(rows(&mut s, "SELECT ts_rewrite(''::tsquery,'SELECT x,y FROM nonexistent')::text"), vec![vec![Datum::text("")]]);
+    let out = s.simple_query("SELECT ts_rewrite('a'::tsquery, $$SELECT ''::tsquery, 'b'::tsquery$$)").unwrap();
+    assert!(out[0].notices.iter().any(|n| n.message.contains("text-search query doesn't contain lexemes")));
+}
+
+#[test]
+fn sql_rewrite_does_not_flatten_a_substitution_between_rules() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT numnode(ts_rewrite('a & x'::tsquery, $$SELECT a,b FROM (VALUES (1,'x'::tsquery,'b & c'::tsquery),(2,'a & b'::tsquery,'z'::tsquery)) v(i,a,b) ORDER BY i$$))";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(5)]]);
+}
+
+#[test]
+fn pg_column_size_distinguishes_expression_and_stored_varlena() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(rows(&mut s, "SELECT pg_column_size('abc'::text), pg_column_size('abc'::bytea)"), vec![vec![Datum::Int4(7),Datum::Int4(7)]]);
+    execute(&mut s, "CREATE TABLE t(v text,b bytea); INSERT INTO t VALUES('abc','abc')");
+    assert_eq!(rows(&mut s, "SELECT pg_column_size(v), pg_column_size(b), pg_column_size(v || '') FROM t"), vec![vec![Datum::Int4(4),Datum::Int4(4),Datum::Int4(7)]]);
+}
+
+#[test]
+fn headline_preserves_postgresql_fragment_end_behavior() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT ts_headline('simple','alpha beta+123','alpha & beta & ''+123'''::tsquery,'MaxFragments=1,MinWords=1,MaxWords=2')";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("<b>alpha</b> <b>beta</b><b>+123</b>")]]);
+}

@@ -2,13 +2,14 @@
 use super::{syntax_error, too_long, Wire};
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::hash::Hash;
 
 /// Largest phrase distance.
 pub const MAX_DISTANCE: i32 = 1 << 14;
 /// Node limit. Trees are walked recursively, so their size must stay far below the thread stack.
 pub const MAX_NODES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Operand {
     pub word: String,
     /// Allowed position weights as bits (`A` = 8 ... `D` = 1); 0 means any.
@@ -466,7 +467,6 @@ impl Parser<'_> {
 
     fn operand(&mut self) -> Result<Node> {
         self.skip_space();
-        self.count()?;
         self.depth += 1;
         if self.depth > MAX_NODES / 4 {
             return Err(too_long("tsquery is nested too deeply".into()));
@@ -479,6 +479,7 @@ impl Parser<'_> {
                 ))
             }
             Some('!') => {
+                self.count()?;
                 self.bump();
                 Node::negate(self.operand()?)
             }
@@ -492,7 +493,10 @@ impl Parser<'_> {
                 inner
             }
             Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
-            Some(_) => Node::Val(self.value()?),
+            Some(_) => {
+                self.count()?;
+                Node::Val(self.value()?)
+            }
         };
         self.depth -= 1;
         Ok(node)

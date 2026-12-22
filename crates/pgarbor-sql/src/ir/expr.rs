@@ -133,6 +133,8 @@ pub struct FuncCallExpr {
     pub strict: bool,
     /// Display form: `true` when the user wrote a cast-like call (`int4(x)`), printed `x::integer`.
     pub is_cast_call: bool,
+    /// For pg_column_size, the argument originates from a physically stored table column.
+    pub packed_arg: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.

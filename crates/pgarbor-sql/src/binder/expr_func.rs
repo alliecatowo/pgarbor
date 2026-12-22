@@ -494,6 +494,7 @@ pub fn build_call(
                 volatility: info.volatility,
                 strict: info.strict,
                 is_cast_call,
+                packed_arg: false,
             })),
             resolved.ret,
         ));
@@ -579,6 +580,16 @@ pub fn build_call(
             None => return Err(PgError::internal("binder: unfilled function argument")),
         }
     }
+    let packed_arg = if resolved.oid == 1269 {
+        use pgarbor_catalog::model::{GeneratedKind, RelKind};
+        match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
+            Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                    && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
+            }),
+            None => false,
+        }
+    } else { false };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
@@ -589,6 +600,7 @@ pub fn build_call(
             volatility: info.volatility,
             strict: info.strict,
             is_cast_call,
+            packed_arg,
         })),
         resolved.ret,
     ))

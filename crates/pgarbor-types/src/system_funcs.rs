@@ -386,12 +386,8 @@ fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if let Some(len) = ctx.env.type_info(ctx.arg_type(0).oid).map(|t| t.len).filter(|len| *len > 0) {
         return Ok(Datum::Int4(i32::from(len)));
     }
-    // Varlena values (text, bytea) report their on-disk size: a 1-byte header when the whole datum
-    // fits in 127 bytes, otherwise a 4-byte header.
-    let varlena = |data_len: usize| {
-        let header = if data_len + 1 <= 127 { 1 } else { 4 };
-        Ok(Datum::Int4((data_len + header) as i32))
-    };
+    // Computed values have the full varlena header. The executor recognizes stored arguments.
+    let varlena = |data_len: usize| Ok(Datum::Int4((data_len + 4) as i32));
     match value {
         Datum::Text(text) => return varlena(text.len()),
         Datum::Bytea(bytes) => return varlena(bytes.len()),

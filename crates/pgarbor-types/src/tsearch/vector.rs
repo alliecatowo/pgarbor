@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 /// Largest position stored; larger values are clamped to it.
 pub const MAX_POSITION: u16 = (1 << 14) - 1;
 /// Positions kept per lexeme.
-pub const MAX_POSITIONS: usize = 255;
+pub const MAX_POSITIONS: usize = 256;
 /// Largest lexeme in bytes.
 pub const MAX_LEXEME: usize = (1 << 11) - 1;
 /// Largest total of lexeme bytes and position data in one vector.
@@ -177,7 +177,11 @@ impl TsVector {
             }
             let mut positions = Vec::with_capacity(npos);
             for _ in 0..npos {
-                positions.push(r.u16()?);
+                let packed = r.u16()?;
+                if pos_of(packed) == 0 {
+                    return None;
+                }
+                positions.push(packed);
             }
             lexemes.push(Lexeme { word, positions });
         }
