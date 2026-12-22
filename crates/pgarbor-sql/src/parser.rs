@@ -1775,6 +1775,22 @@ fn deallocate_prepare_name(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// change the escape character. sqlparser tokenizes only the string form, so the identifier arrives as `U`,
 /// `&`, and a quoted word. The run becomes one quoted word, or one plain string, holding the decoded text.
 fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    // These two SET forms parse a role name as an identifier, even when the SQL spelling is a
+    // string constant. Decode its Unicode escapes here so the identifier parser receives a string.
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).take(5).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let role_name = if word(0).as_deref() == Some("SET") {
+        let scoped = word(1).as_deref() == Some("LOCAL")
+            || (word(1).as_deref() == Some("SESSION") && word(2).as_deref() != Some("AUTHORIZATION"));
+        let k = 1 + usize::from(scoped);
+        match (word(k).as_deref(), word(k + 1).as_deref()) {
+            (Some("ROLE"), _) => sig.get(k + 1).copied(),
+            (Some("SESSION"), Some("AUTHORIZATION")) => sig.get(k + 2).copied(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -1816,8 +1832,8 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
                     return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
                 }
             }
-        } else if is_string {
-            // The default escape character: the binder decodes the literal.
+        } else if is_string && role_name != Some(i) {
+            // The default escape character: the binder decodes an expression literal.
             out.push(toks[i].clone());
             i += 1;
             continue;
