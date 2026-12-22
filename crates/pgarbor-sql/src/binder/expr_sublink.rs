@@ -41,8 +41,7 @@ use sqlparser::ast::{BinaryOperator, Expr, Query};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr;
-use super::expr_ops;
+use super::expr_ops::{self, CmpOperand};
 use super::select::{self, QueryCtx};
 use crate::diag::{self, ExprClause};
 use crate::ir::{BoundExpr, BoundQuery, CoercionForm, ExprKind, OpRef, QueryBody, RowExpr, SubLink, SubLinkKind};
@@ -59,7 +58,7 @@ pub fn bind_exists(b: &mut Binder, q: &Query, negated: bool, ec: ExprCtx) -> Res
     check_sublinks_allowed(ec, pos)?;
     let sub = bind_nested_query(b, q)?;
     b.scope_mut()?.has_sublinks = true;
-    let link = sub_link_expr(SubLinkKind::Exists, None, Vec::new(), sub, TypeId::BOOL);
+    let link = sub_link_expr(SubLinkKind::Exists, sub, TypeId::BOOL);
     Ok(if negated { BoundExpr::not(link) } else { link })
 }
 
@@ -77,55 +76,49 @@ pub fn bind_scalar_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<Bo
     }
     let ty = sub.output[0].ty;
     b.scope_mut()?.has_sublinks = true;
-    Ok(sub_link_expr(SubLinkKind::Scalar, None, Vec::new(), sub, ty))
+    Ok(sub_link_expr(SubLinkKind::Scalar, sub, ty))
 }
 
-/// A sub-select written beside a row constructor in a comparison (`(1, 2) = (SELECT a, b ...)`). A
-/// multi-column sub-select becomes a `Row` over one `FieldSelect` per output column of a single
-/// `SubLink{Row}` (NULL when the sub-select returns no row, 21000 for more than one), so the caller can
-/// compare it field by field. A one-column sub-select is the scalar sub-link.
-pub fn bind_row_operand_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<BoundExpr> {
-    let pos = b.pos(q);
-    check_sublinks_allowed(ec, pos)?;
+/// The sub-select of `(1, 2) = (SELECT a, b ...)`, a row constructor of `width` fields compared with a
+/// sub-select (PG `ROWCOMPARE_SUBLINK`, located at the operator): one `FieldSelect` per output column of
+/// a single `SubLink{Row}` (NULL when the sub-select returns no row, 21000 for more than one).
+pub fn bind_row_operand_subquery(
+    b: &mut Binder,
+    q: &Query,
+    width: usize,
+    op_pos: Option<u32>,
+    ec: ExprCtx,
+) -> Result<Vec<BoundExpr>> {
+    check_sublinks_allowed(ec, op_pos)?;
     let mut sub = bind_nested_query(b, q)?;
-    let width = sub.width();
-    if width == 1 {
-        if sub.output[0].ty.oid == oids::UNKNOWN {
-            coerce_output_column(b, &mut sub, 0, TypeId::TEXT, pos)?;
-        }
-        let ty = sub.output[0].ty;
-        b.scope_mut()?.has_sublinks = true;
-        return Ok(sub_link_expr(SubLinkKind::Scalar, None, Vec::new(), sub, ty));
+    if sub.width() != width {
+        return Err(diag::subquery_column_count(width < sub.width(), op_pos));
     }
     for i in 0..width {
         if sub.output[i].ty.oid == oids::UNKNOWN {
-            coerce_output_column(b, &mut sub, i, TypeId::TEXT, pos)?;
+            coerce_output_column(b, &mut sub, i, TypeId::TEXT, op_pos)?;
         }
     }
     let tys = sub.output_types();
     b.scope_mut()?.has_sublinks = true;
-    let whole = sub_link_expr(SubLinkKind::Row, None, Vec::new(), sub, TypeId::of(oids::RECORD));
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(width);
-    let mut names: Vec<String> = Vec::with_capacity(width);
+    let whole = sub_link_expr(SubLinkKind::Row, sub, TypeId::of(oids::RECORD));
+    let mut fields: Vec<BoundExpr> = Vec::with_capacity(width);
     for (i, ty) in tys.into_iter().enumerate() {
-        let number = i16::try_from(i + 1).map_err(|_| PgError::internal("sub-select row has too many columns"))?;
-        let name = format!("f{}", i + 1);
-        let sel = crate::ir::FieldSelect { arg: whole.clone(), field: number, field_name: name.clone() };
-        args.push(BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), ty));
-        names.push(name);
+        let field = i16::try_from(i + 1).map_err(|_| PgError::internal("sub-select row has too many columns"))?;
+        let select = crate::ir::FieldSelect { arg: whole.clone(), field, field_name: format!("f{field}") };
+        fields.push(BoundExpr::new(ExprKind::FieldSelect(Box::new(select)), ty));
     }
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    Ok(fields)
 }
 
-/// `Expr::InSubquery { expr, subquery, negated }`.
-pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, ec: ExprCtx) -> Result<BoundExpr> {
-    let pos = b.pos(e);
-    check_sublinks_allowed(ec, pos)?;
+/// `Expr::InSubquery { expr, subquery, negated }`; `op_pos` is the position of `IN` (or `NOT`).
+pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    check_sublinks_allowed(ec, op_pos)?;
     let mut sub = bind_nested_query(b, q)?;
-    let (lefts, is_row) = bind_test_side(b, e, ec)?;
-    let (test, ops) = compare_to_subquery(b, lefts, is_row, "=", &mut sub, pos)?;
+    let left = bind_test_side(b, e, ec)?;
+    let test = compare_to_subquery(b, left, "=", &mut sub, op_pos)?;
     b.scope_mut()?.has_sublinks = true;
-    let link = sub_link_expr(SubLinkKind::Any, Some(test), ops, sub, TypeId::BOOL);
+    let link = quantified_link(SubLinkKind::Any, test, sub);
     Ok(if negated { BoundExpr::not(link) } else { link })
 }
 
@@ -134,11 +127,10 @@ pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q
     check_sublinks_allowed(ec, op_pos)?;
     let op_name = operator_name(op, op_pos)?;
     let mut sub = bind_nested_query(b, q)?;
-    let (lefts, is_row) = bind_test_side(b, left, ec)?;
-    let (test, ops) = compare_to_subquery(b, lefts, is_row, &op_name, &mut sub, op_pos)?;
+    let left = bind_test_side(b, left, ec)?;
+    let test = compare_to_subquery(b, left, &op_name, &mut sub, op_pos)?;
     b.scope_mut()?.has_sublinks = true;
-    let kind = if is_all { SubLinkKind::All } else { SubLinkKind::Any };
-    Ok(sub_link_expr(kind, Some(test), ops, sub, TypeId::BOOL))
+    Ok(quantified_link(if is_all { SubLinkKind::All } else { SubLinkKind::Any }, test, sub))
 }
 
 /// Position of the `(` that opens a parenthesized sub-select whose query starts at `pos` (PG
@@ -157,9 +149,8 @@ fn open_paren_pos(b: &Binder, pos: Option<u32>) -> Option<u32> {
     }
 }
 
-/// `ARRAY(select ...)`.
-pub fn bind_array_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<BoundExpr> {
-    let pos = b.pos(q);
+/// `ARRAY(select ...)`; `pos` is the position of `ARRAY`.
+pub fn bind_array_subquery(b: &mut Binder, q: &Query, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, pos)?;
     let mut sub = bind_nested_query(b, q)?;
     if sub.width() != 1 {
@@ -184,7 +175,7 @@ pub fn bind_array_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<Bou
         }
     };
     b.scope_mut()?.has_sublinks = true;
-    Ok(sub_link_expr(SubLinkKind::Array, None, Vec::new(), sub, TypeId { oid: array_oid, typmod: -1 }))
+    Ok(sub_link_expr(SubLinkKind::Array, sub, TypeId { oid: array_oid, typmod: -1 }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -192,9 +183,16 @@ pub fn bind_array_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<Bou
 // ---------------------------------------------------------------------------------------------
 
 /// Build the `SubLink` expression node.
-fn sub_link_expr(kind: SubLinkKind, test: Option<BoundExpr>, ops: Vec<OpRef>, sub: BoundQuery, ty: TypeId) -> BoundExpr {
-    let link = SubLink { kind, test: test.map(Box::new), ops, subquery: Box::new(sub) };
+fn sub_link_expr(kind: SubLinkKind, sub: BoundQuery, ty: TypeId) -> BoundExpr {
+    let link = SubLink { kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), subquery: Box::new(sub) };
     BoundExpr::new(ExprKind::SubLink(Box::new(link)), ty)
+}
+
+/// Build the node of `test op ANY/ALL (sub)`.
+fn quantified_link(kind: SubLinkKind, test: RowTest, sub: BoundQuery) -> BoundExpr {
+    let RowTest { test, ops, eq_ops } = test;
+    let link = SubLink { kind, test: Some(Box::new(test)), ops, eq_ops, subquery: Box::new(sub) };
+    BoundExpr::new(ExprKind::SubLink(Box::new(link)), TypeId::BOOL)
 }
 
 /// Reject sub-links in expression contexts that forbid them (PG `transformSubLink` switch on
@@ -285,45 +283,50 @@ fn operator_name(op: &BinaryOperator, pos: Option<u32>) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// Bind the left side of `x IN (q)` / `x op ANY (q)`. A row constructor `(a, b)` gives one
-/// argument per element and `true`; anything else is a single argument and `false`.
-fn bind_test_side(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(Vec<BoundArg>, bool)> {
-    match e {
-        Expr::Tuple(items) => {
-            let mut lefts: Vec<BoundArg> = Vec::with_capacity(items.len());
-            for item in items {
-                lefts.push(expr::bind_arg(b, item, ec)?);
-            }
-            Ok((lefts, true))
-        }
-        _ => Ok((vec![expr::bind_arg(b, e, ec)?], false)),
-    }
+/// Bind the left side of `x IN (q)` / `x op ANY (q)`: one argument per field of a row constructor
+/// (unknown literals stay unknown and take the type of the sub-select column), else a single one.
+fn bind_test_side(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Vec<BoundArg>> {
+    Ok(match expr_ops::bind_cmp_operand(b, e, ec)? {
+        CmpOperand::Row(fields, _) => fields,
+        CmpOperand::Scalar(arg) => vec![arg],
+    })
+}
+
+/// Resolved ANY/ALL/IN test: the coerced left side and the operators applied to each column.
+struct RowTest {
+    test: BoundExpr,
+    ops: Vec<OpRef>,
+    eq_ops: Vec<OpRef>,
 }
 
 /// Compare the bound left operands with the columns of the sub-select (ANY/ALL/IN test). Checks the
 /// width (PG `transformSubLink`: 42601 `subquery has too many columns` when the left side is
-/// narrower, `subquery has too few columns` when it is wider), resolves one operator per column
-/// pair, and returns the test expression (the single coerced left operand, or a `Row` of the coerced
-/// operands for a row constructor) together with the per-column operators.
+/// narrower, `subquery has too few columns` when it is wider) and resolves one operator per column
+/// pair (PG `make_row_comparison_op`: each must yield boolean, and several columns need an operator
+/// with a row meaning).
 fn compare_to_subquery(
     b: &mut Binder,
-    lefts: Vec<BoundArg>,
-    is_row: bool,
+    left: Vec<BoundArg>,
     op_name: &str,
     sub: &mut BoundQuery,
     pos: Option<u32>,
-) -> Result<(BoundExpr, Vec<OpRef>)> {
+) -> Result<RowTest> {
     let width = sub.width();
-    if lefts.len() != width {
-        return Err(diag::subquery_column_count(lefts.len() < width, pos));
+    if left.len() != width {
+        return Err(diag::subquery_column_count(left.len() < width, pos));
+    }
+    if width == 0 {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot compare rows of zero length");
+        return Err(diag::with_position(e, pos));
     }
     let mut test_args: Vec<BoundExpr> = Vec::with_capacity(width);
     let mut ops: Vec<OpRef> = Vec::with_capacity(width);
+    let mut eq_ops: Vec<OpRef> = Vec::new();
     let mut right_casts: Vec<(usize, TypeId)> = Vec::new();
-    for (i, left) in lefts.into_iter().enumerate() {
+    for (i, left) in left.into_iter().enumerate() {
         let col_ty = sub.output[i].ty;
         let probe = BoundArg::new(BoundExpr::input_ref(0, col_ty), None);
-        let resolved = expr_ops::make_op(b, op_name, Some(left), probe, pos)?;
+        let resolved = expr_ops::row_pair_op(b, op_name, left, probe, pos)?;
         let op_expr = match resolved.kind {
             ExprKind::Op(op_expr) => *op_expr,
             _ => return Err(PgError::internal("sub-link: operator resolution built no operator node")),
@@ -334,21 +337,30 @@ fn compare_to_subquery(
         if right.ty.oid != col_ty.oid {
             right_casts.push((i, right.ty));
         }
+        if width > 1 {
+            match op_expr.op.name.as_str() {
+                "=" | "<>" => {}
+                "<" | "<=" | ">" | ">=" => eq_ops.push(expr_ops::resolve_named_op(b, "=", left_arg.ty, right.ty, pos)?),
+                other => return Err(diag::row_operator_uninterpretable(other, pos)),
+            }
+        }
         test_args.push(left_arg);
         ops.push(op_expr.op);
     }
     for (index, target) in right_casts {
         coerce_output_column(b, sub, index, target, pos)?;
     }
-    let test = if is_row {
-        let names: Vec<String> = (1..=width).map(|i| format!("f{i}")).collect();
-        BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args: test_args, names })), TypeId::RECORD)
-    } else {
-        test_args
-            .pop()
-            .ok_or_else(|| PgError::internal("sub-link: missing test expression"))?
+    let test = match (width > 1, test_args.pop()) {
+        // A one-field row is compared like its field.
+        (false, Some(only)) => only,
+        (true, Some(last)) => {
+            test_args.push(last);
+            let names: Vec<String> = (1..=width).map(|i| format!("f{i}")).collect();
+            BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args: test_args, names })), TypeId::RECORD)
+        }
+        (_, None) => return Err(PgError::internal("sub-link: missing test expression")),
     };
-    Ok((test, ops))
+    Ok(RowTest { test, ops, eq_ops })
 }
 
 /// Coerce output column `index` of a sub-select to `target` by casting its target-list entry, and

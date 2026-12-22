@@ -55,6 +55,9 @@ fn no_channel() -> PgError {
 }
 
 impl CopyChannel for NoCopyChannel {
+    fn start(&mut self, _direction: pgarbor_sql::ir::CopyDirection, _binary: bool, _columns: usize) -> Result<()> {
+        Err(no_channel())
+    }
     fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         Err(no_channel())
     }
