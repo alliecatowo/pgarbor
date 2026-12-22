@@ -276,13 +276,20 @@ impl TsVector {
     pub fn concat(&self, other: &TsVector) -> Result<TsVector> {
         let shift = self.lexemes.iter().flat_map(|l| &l.positions).map(|p| pos_of(*p)).max().unwrap_or(0);
         let mut lexemes = self.lexemes.clone();
-        lexemes.extend(other.lexemes.iter().map(|l| Lexeme {
-            word: l.word.clone(),
-            positions: l
-                .positions
-                .iter()
-                .map(|p| entry(clamp_position(u64::from(pos_of(*p)) + u64::from(shift)), weight_of(*p)))
-                .collect(),
+        // A lexeme stops taking positions once it is full or holds the last representable one.
+        lexemes.extend(other.lexemes.iter().map(|l| {
+            let kept = self.find(&l.word).map_or(&[][..], |own| own.positions.as_slice());
+            let (mut count, mut last) = (kept.len(), kept.last().map(|p| pos_of(*p)));
+            let mut positions = Vec::new();
+            for p in &l.positions {
+                if count >= MAX_POSITIONS || last == Some(MAX_POSITION) {
+                    break;
+                }
+                let position = clamp_position(u64::from(pos_of(*p)) + u64::from(shift));
+                positions.push(entry(position, weight_of(*p)));
+                (count, last) = (count + 1, Some(position));
+            }
+            Lexeme { word: l.word.clone(), positions }
         }));
         TsVector::from_lexemes(lexemes)
     }

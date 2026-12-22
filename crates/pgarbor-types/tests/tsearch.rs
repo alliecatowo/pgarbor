@@ -59,3 +59,24 @@ fn repeated_rank_predicates_share_their_occurrences() {
     let vector = TsVector::parse("b:1 a:2").unwrap();
     assert_eq!(rank_cd(&DEFAULT_WEIGHTS, &vector, &negated, 0), 0.0);
 }
+
+#[test]
+fn tsvector_concat_stops_appending_at_the_limits() {
+    use pgarbor_types::tsearch::TsVector;
+    let concat = |a: &str, b: &str| {
+        let parse = |v: &str| TsVector::parse(v).unwrap();
+        parse(a).concat(&parse(b)).unwrap()
+    };
+    for (a, b, expected) in [
+        ("a:16383", "a:1A", "a:16383"),
+        ("a:16382", "a:1A,2B", "a:16382,16383A"),
+        ("a:5 b:16383", "a:1A b:3C c:2", "a:5,16383A b:16383 c:16383"),
+        ("x:16000", "y:1000A,2000", "x:16000 y:16383A"),
+        ("x:16383", "y:5A,9 z", "x:16383 y:16383A z"),
+    ] {
+        assert_eq!(concat(a, b), TsVector::parse(expected).unwrap(), "{a} || {b}");
+    }
+    let full: Vec<_> = (1..=255).map(|p| p.to_string()).collect();
+    let joined = concat(&format!("a:{}", full.join(",")), "a:1A,2,3");
+    assert_eq!(joined, TsVector::parse(&format!("a:{},256A", full.join(","))).unwrap());
+}
