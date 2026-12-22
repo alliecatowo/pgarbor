@@ -293,7 +293,9 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
-                    | ExtObject::AccessMethod(_) => return false,
+                    | ExtObject::AccessMethod(_)
+                    // REASSIGN OWNED leaves default privileges to DROP OWNED.
+                    | ExtObject::DefaultAcl(_) => return false,
                 };
                 old_roles.contains(&owner)
             })
@@ -348,6 +350,8 @@ impl<'a> CatalogTxn<'a> {
         for oid in self.large_objects_owned_by(roles)? {
             self.unlink_large_object(oid)?;
         }
+
+        self.drop_owned_default_acls(roles)?;
 
         // 1. Owned objects. Databases are never dropped (PG only removes local objects and role grants).
         let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();

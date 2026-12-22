@@ -881,6 +881,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        lines.extend(self.default_acl_role_dependencies(&snap, role));
         for oid in large_objects {
             lines.push(format!("owner of large object {oid}"));
         }

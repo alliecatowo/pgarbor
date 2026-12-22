@@ -165,6 +165,19 @@ pub struct EventTrigger {
     pub tags: Vec<String>,
 }
 
+/// `pg_default_acl` row (`ALTER DEFAULT PRIVILEGES`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultAcl {
+    pub oid: Oid,
+    /// The role whose new objects receive the privileges.
+    pub role: Oid,
+    /// 0 for the global entry.
+    pub namespace: Oid,
+    /// `defaclobjtype`: b'r' relations, b'S' sequences, b'f' functions, b'T' types, b'n' schemas.
+    pub objtype: u8,
+    pub acl: super::Acl,
+}
+
 /// `pg_conversion` row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversion {
@@ -301,6 +314,8 @@ pub enum ExtObject {
     EventTrigger(EventTrigger),
     // Appended after EventTrigger (persisted encoding).
     AccessMethod(AccessMethod),
+    // Appended after AccessMethod (persisted encoding).
+    DefaultAcl(DefaultAcl),
 }
 
 impl ExtObject {
@@ -322,6 +337,7 @@ impl ExtObject {
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
             ExtObject::AccessMethod(a) => a.oid,
+            ExtObject::DefaultAcl(d) => d.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).
