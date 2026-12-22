@@ -17,6 +17,7 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_core::later::StorageChange;
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
@@ -380,6 +381,8 @@ pub trait ExecTxn: KvWrite {
 
     /// The current subtransaction created `table`, or (`created` = false) gave it new storage.
     fn note_new_storage(&mut self, _table: RelId, _created: bool) {}
+    /// The relation has other contents for older snapshots too once this commits.
+    fn note_storage_change(&mut self, _relation: RelId, _change: StorageChange) {}
     /// Whether the current subtransaction or a committed child of it did so (core `Txn::has_new_storage`).
     fn has_new_storage(&self, _table: RelId) -> bool {
         false
@@ -711,17 +714,18 @@ impl ExecTxn for TxnKv<'_> {
         }
         // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
         // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
-        // Transaction snapshots keep their view.
+        // Transaction snapshots keep their view of the rows, but not of the catalog.
         // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
         let stale_reader = waited
             && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
-        let stale_writer = mode == LockMode::RowExclusive
-            && !self.txn().snapshot_matches_head(Some(&[
+        let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
+        let stale_writer = (mode == LockMode::RowExclusive || waited && keeps_snapshot)
+            && !self.txn().catalog_matches_head(&[
                 &pgarbor_catalog::ddl_lock_key(),
                 &pgarbor_catalog::shared_ddl_lock_key(),
-            ]))?;
+            ])?;
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
@@ -804,6 +808,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn seq_drop(&mut self, relid: RelId) -> Result<()> {
         seqstore::drop(self.txn_mut(), relid)
+    }
+    fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
+        self.txn_mut().note_storage_change(relation, change);
     }
     fn note_new_storage(&mut self, table: RelId, created: bool) {
         self.txn_mut().note_new_storage(table, created);

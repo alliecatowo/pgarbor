@@ -25,6 +25,7 @@ use crate::overlay::OverlayMark;
 use crate::txn::Txn;
 use crate::types::SubXactId;
 use crate::error;
+use crate::later::StorageChange;
 use crate::types::{TxnKind, TxnState};
 use crate::versions::Storages;
 use pgarbor_common::{RelId, Result};
@@ -74,6 +75,11 @@ impl Txn {
         tables.insert(table, subxact);
     }
 
+    /// What the relation holds for older snapshots changes when the current subtransaction commits.
+    pub fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
+        self.storage_changes.push((self.current_subxact(), relation, change));
+    }
+
     /// Whether [`Txn::note_new_storage`] holds for the current subtransaction or a committed child.
     pub fn has_new_storage(&self, table: RelId) -> bool {
         let subxact = Some(self.current_subxact());
@@ -110,6 +116,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
@@ -141,6 +148,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.storage_changes.retain(|c| c.0 < from);
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
         self.savepoints.truncate(idx + 1);
         self.last_subxact += 1;
@@ -175,6 +183,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
@@ -200,6 +209,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.storage_changes.retain(|c| c.0 < from);
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;

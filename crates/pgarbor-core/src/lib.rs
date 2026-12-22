@@ -27,6 +27,7 @@ pub mod commit;
 pub mod diag;
 pub mod engine;
 pub mod error;
+pub mod later;
 pub mod locks;
 pub mod options;
 pub mod overlay;

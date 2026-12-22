@@ -33,6 +33,9 @@ pub struct CatalogEnv {
     pub(crate) stored_casts: crate::stored_names::CastFrames,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
     committed: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_transaction_catalog`].
+    transaction_catalog: Option<CatalogSnapshot>,
+    changed_catalog: bool,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
@@ -142,6 +145,8 @@ impl CatalogEnv {
             stored_casts: Default::default(),
             pending: Default::default(),
             committed: None,
+            transaction_catalog: None,
+            changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
             reg_as_oid: false,
@@ -257,6 +262,35 @@ impl CatalogEnv {
     pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
         self.committed = committed;
         self
+    }
+
+    /// Same env for a transaction whose snapshot is older than the catalog it looks names up in: `catalog` is
+    /// the committed one as of that snapshot. `changed`: the transaction itself changed the catalog.
+    pub fn with_transaction_catalog(mut self, catalog: Option<CatalogSnapshot>, changed: bool) -> CatalogEnv {
+        self.transaction_catalog = catalog;
+        self.changed_catalog = changed;
+        self
+    }
+
+    /// The env that shows catalog tables read as tables: those follow the transaction's snapshot. A
+    /// transaction that changed the catalog sees its changes, and with them what others committed.
+    pub fn as_of_snapshot(&self) -> std::borrow::Cow<'_, CatalogEnv> {
+        match &self.transaction_catalog {
+            Some(catalog) if !self.changed_catalog => {
+                std::borrow::Cow::Owned(CatalogEnv { snapshot: catalog.clone(), ..self.clone() })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
+    /// that snapshot does not, unless its table is as new or this transaction made it.
+    pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
+        self.transaction_catalog.as_ref().is_none_or(|then| {
+            then.index(index.oid).is_some()
+                || then.relation(index.table).is_none()
+                || self.committed.as_ref().is_some_and(|now| now.index(index.oid).is_none())
+        })
     }
 
     /// The last committed catalog set by [`CatalogEnv::with_committed`].

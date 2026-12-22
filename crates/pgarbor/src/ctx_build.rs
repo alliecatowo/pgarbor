@@ -145,6 +145,16 @@ impl Session {
             self.db.inner.catalog_cache.snapshot(&kv)?
         };
 
+        // The catalog as of the transaction's snapshot, if another transaction changed it since.
+        let (then, changed) = match self.txn.as_ref().and_then(|t| t.snapshot_with_catalog()) {
+            Some(view) => {
+                let own = |key: Vec<u8>| self.txn.as_ref().is_some_and(|t| t.has_written_key(&key));
+                let changed = own(pgarbor_catalog::ddl_lock_key()) || own(pgarbor_catalog::shared_ddl_lock_key());
+                (Some(self.db.inner.catalog_cache.snapshot(&view)?).filter(|then| !then.ptr_eq(&snap)), changed)
+            }
+            None => (None, false),
+        };
+
         // Until the transaction writes, its view of the catalog is the committed one.
         let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
             crate::bootstrap::read_catalog(&self.db, &self.branch_name())?.1
@@ -172,7 +182,7 @@ impl Session {
                 && old.follows(&sp)
             {
                 let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
+                return Ok(old.clone().with_committed(Some(committed)).with_transaction_catalog(then, changed).with_branch_catalogs(catalogs));
             }
         }
 
@@ -185,7 +195,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_icu_validation_level(icu_validation).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_icu_validation_level(icu_validation).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }

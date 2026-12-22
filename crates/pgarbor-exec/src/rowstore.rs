@@ -578,7 +578,11 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
         };
         let n = batch.len();
         for (k, _) in batch {
-            if ex.txn().delete(&k)? {
+            if latest {
+                // Nobody else writes to the relation: the caller holds ACCESS EXCLUSIVE.
+                ex.txn().delete_fresh(&k)?;
+                deleted += 1;
+            } else if ex.txn().delete(&k)? {
                 deleted += 1;
             }
             last = Some(k);
