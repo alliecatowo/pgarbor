@@ -192,9 +192,20 @@ impl Session {
     /// anything else can fail.
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         let checked = if commit { self.run_deferred() } else { Ok(()) };
-        let ended = self.end_core_transaction(commit && checked.is_ok());
+        let ended = self.end_core_transaction(commit && checked.is_ok(), &[]);
         checked?;
-        ended
+        ended.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn commit_branch_apply(&mut self, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<u64> {
+        let checked = self.run_deferred();
+        let ended = self.end_core_transaction(checked.is_ok(), merges);
+        checked?;
+        let (outcome, merged) = ended?;
+        match outcome {
+            CommitOutcome::Committed { .. } => Ok(merged),
+            CommitOutcome::RolledBack => Err(PgError::internal("branch apply transaction rolled back")),
+        }
     }
 
     /// Fire the events the transaction postponed to its commit (xact.c `CommitTransaction`,
@@ -220,21 +231,21 @@ impl Session {
         }
     }
 
-    fn end_core_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
+    fn end_core_transaction(&mut self, commit: bool, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<(CommitOutcome, u64)> {
         self.block = BlockState::Idle;
         self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
                 if commit {
-                    txn.commit()
+                    txn.commit_with_sequence_merges(merges)
                 } else {
-                    txn.rollback().map(|()| CommitOutcome::RolledBack)
+                    txn.rollback().map(|()| (CommitOutcome::RolledBack, 0))
                 }
             }
-            None => Ok(CommitOutcome::RolledBack),
+            None => Ok((CommitOutcome::RolledBack, 0)),
         };
-        let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
+        let committed = matches!(result, Ok((CommitOutcome::Committed { .. }, _)));
         let cleanup = self.finish_transaction(committed, wrote);
         let outcome = result?;
         cleanup?;

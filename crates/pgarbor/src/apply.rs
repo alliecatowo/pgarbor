@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_branches::{BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind};
-use pgarbor_catalog::diff::{diff_schemas, SchemaChange};
+use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
+use pgarbor_catalog::{CatalogSnapshot, model::ObjClass};
+use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
@@ -39,7 +41,7 @@ type Rows = BTreeMap<Row, Vec<Row>>;
 
 #[derive(Clone, Debug)]
 struct Table {
-    oid: String,
+    oid: u32,
     /// `schema.name` as in the schema diff.
     name: String,
     /// Quoted and schema-qualified.
@@ -49,6 +51,8 @@ struct Table {
 #[derive(Debug)]
 struct Shape {
     columns: Vec<String>,
+    /// Whether a column can be written directly (generated columns are read but not assigned).
+    writable: Vec<bool>,
     /// Positions of the primary key columns in `columns`; empty without a primary key.
     key: Vec<usize>,
     identity: bool,
@@ -65,13 +69,6 @@ struct TableChanges {
     table: Table,
     shape: Shape,
     changes: Vec<RowChange>,
-}
-
-struct SequenceChange {
-    name: String,
-    sql: String,
-    value: i64,
-    called: bool,
 }
 
 /// Temporary branches, deleted on drop.
@@ -144,6 +141,7 @@ impl Database {
 
         let mut changed = Vec::new();
         let mut sequences = Vec::new();
+        let mut sequence_count = 0u64;
         if ours.is_empty() && report.conflicts.is_empty() {
             for table in &tables {
                 if !stored.contains(&table.oid) {
@@ -169,57 +167,66 @@ impl Database {
         for table in &locked {
             target.simple_query(&format!("LOCK TABLE ONLY {} IN EXCLUSIVE MODE", table.sql))?;
         }
+        // Keep schema changes out while validating row shapes and sequence definitions.
+        let txn = target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?;
+        let ddl_key = pgarbor_catalog::ddl_lock_key();
+        let locked_ddl = txn.lock_key(&ddl_key, pgarbor_core::locks::LockMode::ForUpdate, pgarbor_core::WaitPolicy::Block)?;
+        if !matches!(locked_ddl, pgarbor_core::LockOutcome::Unchanged) {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent schema changed during branch apply"));
+        }
         let parent_catalog = crate::bootstrap::read_catalog(self, &parent.name)?.1;
         let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
-        schema_conflicts(&ours, &theirs, &changed, &mut report.conflicts);
+        schema_conflicts(&ours, &theirs, &changed, &base_catalog, &parent_catalog, &mut report.conflicts);
 
         // Sequences have no transactional history: compare their three states.
         if ours.is_empty() {
             for seq in self::tables(&mut head_session, "'S'")? {
                 let after = sequence(&mut head_session, &seq)?;
                 let before = sequence(&mut base_session, &seq)?;
-                if before == after || theirs.iter().any(|c| c.name == seq.name) {
-                    if before != after {
-                        report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
-                    }
+                if before == after {
+                    continue;
+                }
+                if theirs.iter().any(|c| c.address.class == ObjClass::Relation && c.address.oid == seq.oid) {
+                    report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
                     continue;
                 }
                 let current = sequence(&mut target, &seq)?;
-                let (mut value, mut called) = after;
-                if current != before && current != after {
-                    // Both sides handed out values: never go back over either.
-                    let (increment, cycle) = sequence_options(&mut target, &seq)?;
-                    if cycle {
-                        report.conflicts.push(format!("cycling sequence {} advanced on both sides", seq.name));
-                        continue;
+                let params = parent_catalog.sequence(seq.oid).ok_or_else(|| PgError::internal("sequence not listed"))?;
+                let merge = SequenceMerge {
+                    relid: seq.oid,
+                    params: SequenceParams {
+                        name: seq.name.clone(), increment: params.increment, min_value: params.min,
+                        max_value: params.max, start: params.start, cache: params.cache, cycle: params.cycle,
+                    },
+                    before,
+                    after,
+                };
+                match merge.resolve(current) {
+                    Ok(next) => {
+                        sequence_count += u64::from(next.is_some());
+                        // Recompute even when the parent's state currently needs no change.
+                        sequences.push(merge);
                     }
-                    let further = if increment > 0 { current > after } else {
-                        (current.0 < after.0) || (current.0 == after.0 && current.1 && !after.1)
-                    };
-                    if further {
-                        (value, called) = current;
-                    }
-                }
-                if (value, called) != current {
-                    sequences.push(SequenceChange { name: seq.name.clone(), sql: seq.sql.clone(), value, called });
+                    Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.message),
+                    Err(e) => return Err(e),
                 }
             }
         }
 
         // Rows changed on both sides since the fork.
-        let mut expected: BTreeMap<String, (Table, Shape, Rows)> = BTreeMap::new();
+        let mut expected: BTreeMap<u32, (Table, Shape, Rows)> = BTreeMap::new();
         for table in &locked {
             let shape = shape(&mut target, table)?;
-            let rows = match theirs.iter().any(|c| on_table(c, &table.name)) {
+            let rows = match theirs.iter().any(|c| on_table(c, table.oid, &base_catalog, &parent_catalog)) {
                 // Its columns may differ; a change of the branch to it is already a conflict.
-                true if changed.iter().any(|t| t.table.name == table.name) => continue,
+                true if changed.iter().any(|t| t.table.oid == table.oid) => continue,
                 _ => read(&mut target, table, &shape)?,
             };
-            expected.insert(table.name.clone(), (table.clone(), shape, rows));
+            expected.insert(table.oid, (table.clone(), shape, rows));
         }
         for t in &changed {
-            let Some((_, _, current)) = expected.get_mut(&t.table.name) else {
-                if !theirs.iter().any(|c| on_table(c, &t.table.name)) {
+            let Some((_, _, current)) = expected.get_mut(&t.table.oid) else {
+                if !theirs.iter().any(|c| on_table(c, t.table.oid, &base_catalog, &parent_catalog)) {
                     report.conflicts.push(format!("table {} is not on the parent", t.table.name));
                 }
                 continue;
@@ -247,7 +254,7 @@ impl Database {
                 &format!(
                     "SELECT ((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = {0} AND NOT tgisinternal \
                      AND tgenabled <> 'D') + (SELECT count(*) FROM pg_catalog.pg_rewrite WHERE ev_class = {0}))::text",
-                    lookup_oid(&locked, &t.table.name)?
+                    t.table.oid
                 ),
             )?;
             if hooks != "0" {
@@ -264,6 +271,7 @@ impl Database {
         }
 
         write(&mut target, &changed, &mut report)?;
+        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
         for (table, shape, rows) in expected.values() {
             if read(&mut target, table, shape)? != *rows {
                 report.conflicts.push(format!(
@@ -272,23 +280,12 @@ impl Database {
                 ));
             }
         }
-        report.sequences = sequences.len() as u64;
+        report.sequences = sequence_count;
         if dry_run || !report.conflicts.is_empty() {
             target.simple_query("ROLLBACK")?;
             return Ok(report);
         }
-        // setval is not transactional, so it runs last.
-        for seq in &sequences {
-            target
-                .simple_query(&format!(
-                    "SELECT pg_catalog.setval({}, {}, {})",
-                    literal(&Some(seq.sql.clone())),
-                    seq.value,
-                    seq.called
-                ))
-                .map_err(|e| e.with_detail(format!("While setting sequence {}.", seq.name)))?;
-        }
-        target.simple_query("COMMIT")?;
+        report.sequences = target.commit_branch_apply(&sequences)?;
         report.applied = true;
         Ok(report)
     }
@@ -302,20 +299,20 @@ impl Database {
         session: &mut Session,
         tables: &[Table],
         conflicts: &mut Vec<String>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeSet<u32>> {
         let options = CompareOptions { max_differences: u64::MAX, samples_per_space: 0, include_pages: false };
         let report =
             self.inner.engine.branches().compare(&BranchRef::name(base), &BranchRef::name(head), &options)?;
-        let indexes: BTreeSet<String> = self::tables(session, "'i', 'I'")?.into_iter().map(|t| t.oid).collect();
+        let indexes: BTreeSet<u32> = self::tables(session, "'i', 'I'")?.into_iter().map(|t| t.oid).collect();
         let mut changed = BTreeSet::new();
         for space in report.spaces {
             match space.space {
                 SpaceKind::Sequences | SpaceKind::BranchMeta => {}
                 SpaceKind::Catalog => conflicts.push("the branch changed schema objects".to_string()),
-                SpaceKind::Relation(oid) if tables.iter().any(|t| t.oid == oid.to_string()) => {
-                    changed.insert(oid.to_string());
+                SpaceKind::Relation(oid) if tables.iter().any(|t| t.oid == oid) => {
+                    changed.insert(oid);
                 }
-                SpaceKind::Relation(oid) if indexes.contains(&oid.to_string()) => {}
+                SpaceKind::Relation(oid) if indexes.contains(&oid) => {}
                 other => conflicts.push(format!("the branch changed data that cannot be applied ({other:?})")),
             }
         }
@@ -390,7 +387,7 @@ fn tables(session: &mut Session, kinds: &str) -> Result<Vec<Table>> {
     rows.into_iter()
         .map(|row| match <[Option<String>; 3]>::try_from(row) {
             Ok([Some(oid), Some(schema), Some(name)]) => Ok(Table {
-                oid,
+                oid: oid.parse().map_err(|_| PgError::internal("invalid relation OID"))?,
                 sql: format!("{}.{}", quote(&schema), quote(&name)),
                 name: format!("{schema}.{name}"),
             }),
@@ -399,18 +396,14 @@ fn tables(session: &mut Session, kinds: &str) -> Result<Vec<Table>> {
         .collect()
 }
 
-fn lookup_oid<'a>(tables: &'a [Table], name: &str) -> Result<&'a str> {
-    tables.iter().find(|t| t.name == name).map(|t| t.oid.as_str()).ok_or_else(|| PgError::internal("table not listed"))
-}
-
-/// Stored columns (generated ones follow from the others) and the primary key of `table`.
+/// Read columns including generated keys, and identify which can be assigned directly.
 fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
     let oid = scalar(session, &format!("SELECT {}::pg_catalog.regclass::oid::text", literal(&Some(table.sql.clone()))))?;
     let attributes = query(
         session,
         &format!(
-            "SELECT attname::text, attnum::text, attidentity::text FROM pg_catalog.pg_attribute \
-             WHERE attrelid = {oid} AND attnum > 0 AND NOT attisdropped AND attgenerated = '' ORDER BY attnum"
+            "SELECT attname::text, attnum::text, attidentity::text, attgenerated::text FROM pg_catalog.pg_attribute \
+             WHERE attrelid = {oid} AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
         ),
     )?;
     let primary = query(
@@ -426,9 +419,9 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         }
         _ => Vec::new(),
     };
-    let mut shape = Shape { columns: Vec::new(), key: Vec::new(), identity: false };
+    let mut shape = Shape { columns: Vec::new(), writable: Vec::new(), key: Vec::new(), identity: false };
     for row in attributes {
-        let [Some(name), Some(number), identity] = row.as_slice() else {
+        let [Some(name), Some(number), identity, generated] = row.as_slice() else {
             return Err(PgError::internal("incomplete pg_attribute row"));
         };
         if key_numbers.contains(number) {
@@ -436,6 +429,7 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         }
         shape.identity |= identity.as_deref() == Some("a");
         shape.columns.push(quote(name));
+        shape.writable.push(generated.as_deref() == Some(""));
     }
     Ok(shape)
 }
@@ -478,14 +472,22 @@ fn describe_key(shape: &Shape, key: &Row) -> String {
 }
 
 /// Whether a schema change concerns the table `name` or something that belongs to it.
-fn on_table(change: &SchemaChange, name: &str) -> bool {
-    change.name.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+fn on_table(change: &SchemaChange, oid: u32, base: &CatalogSnapshot, parent: &CatalogSnapshot) -> bool {
+    let snap = if change.kind == ChangeKind::Removed { base } else { parent };
+    let addr = change.address;
+    match addr.class {
+        ObjClass::Relation => addr.oid == oid || snap.index(addr.oid).is_some_and(|i| i.table == oid),
+        ObjClass::Constraint => snap.constraint(addr.oid).is_some_and(|c| c.table == oid),
+        _ => false,
+    }
 }
 
 fn schema_conflicts(
     ours: &[SchemaChange],
     theirs: &[SchemaChange],
     changed: &[TableChanges],
+    base: &CatalogSnapshot,
+    parent: &CatalogSnapshot,
     conflicts: &mut Vec<String>,
 ) {
     for change in ours {
@@ -494,7 +496,7 @@ fn schema_conflicts(
         conflicts.push(format!("{} {} {what}", change.object_type, change.name));
     }
     for t in changed {
-        for change in theirs.iter().filter(|c| on_table(c, &t.table.name)) {
+        for change in theirs.iter().filter(|c| on_table(c, t.table.oid, base, parent)) {
             conflicts.push(format!(
                 "{} {} changed on the parent while the branch changed rows of table {}",
                 change.object_type, change.name, t.table.name
@@ -514,61 +516,39 @@ fn sequence(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
     }
 }
 
-/// Increment and CYCLE of a sequence.
-fn sequence_options(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
-    let row = query(
-        session,
-        &format!(
-            "SELECT seqincrement::text, seqcycle::text FROM pg_catalog.pg_sequence \
-             WHERE seqrelid = {}::pg_catalog.regclass",
-            literal(&Some(seq.sql.clone()))
-        ),
-    )?;
-    match row.first().map(Vec::as_slice) {
-        Some([Some(increment), Some(cycle)]) => Ok((
-            increment.parse().map_err(|_| PgError::internal("seqincrement is not a number"))?,
-            cycle.starts_with('t'),
-        )),
-        _ => Err(PgError::internal("sequence has no options")),
+/// INSERT rows together, so self-referencing foreign keys can see every inserted row.
+fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
+    let columns: Vec<_> = t.shape.columns.iter().zip(&t.shape.writable).filter_map(|(c, w)| w.then_some(c.as_str())).collect();
+    if columns.is_empty() {
+        return format!("INSERT INTO {} DEFAULT VALUES", t.table.sql);
     }
+    let overriding = if t.shape.identity { " OVERRIDING SYSTEM VALUE" } else { "" };
+    let values: Vec<_> = after.iter().map(|row| {
+        let values: Vec<_> = row.iter().zip(&t.shape.writable).filter_map(|(v, w)| w.then(|| literal(v))).collect();
+        format!("({})", values.join(", "))
+    }).collect();
+    format!("INSERT INTO {} ({}){overriding} VALUES {}", t.table.sql, columns.join(", "), values.join(", "))
 }
 
-/// One INSERT, UPDATE or DELETE that carries a row change to the parent.
-fn statement(t: &TableChanges, change: &RowChange) -> String {
+/// One UPDATE or DELETE carrying a change to the parent.
+fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
     let columns = &t.shape.columns;
     let matching = || {
-        let terms: Vec<String> = t
-            .shape
-            .key
-            .iter()
-            .zip(&change.key)
-            .filter_map(|(&i, v)| columns.get(i).map(|c| format!("{c} = {}", literal(v))))
-            .collect();
+        let terms: Vec<String> = t.shape.key.iter().zip(&change.key)
+            .filter_map(|(&i, v)| columns.get(i).map(|c| format!("{c} = {}", literal(v)))).collect();
         terms.join(" AND ")
     };
     match (&change.before, &change.after) {
-        (_, None) => format!("DELETE FROM ONLY {} WHERE {}", t.table.sql, matching()),
-        (None, Some(row)) => {
-            let values: Vec<String> = row.iter().map(literal).collect();
-            let overriding = if t.shape.identity { " OVERRIDING SYSTEM VALUE" } else { "" };
-            match columns.is_empty() {
-                true => format!("INSERT INTO {} DEFAULT VALUES", t.table.sql),
-                false => format!(
-                    "INSERT INTO {} ({}){overriding} VALUES ({})",
-                    t.table.sql,
-                    columns.join(", "),
-                    values.join(", ")
-                ),
-            }
-        }
+        (_, None) => Ok(format!("DELETE FROM ONLY {} WHERE {}", t.table.sql, matching())),
+        (None, Some(row)) => Ok(insert_statement(t, &[row])),
         (Some(before), Some(after)) => {
-            let set: Vec<String> = columns
-                .iter()
-                .zip(before.iter().zip(after))
-                .filter(|(_, (old, new))| old != new)
-                .map(|(c, (_, new))| format!("{c} = {}", literal(new)))
-                .collect();
-            format!("UPDATE ONLY {} SET {} WHERE {}", t.table.sql, set.join(", "), matching())
+            let set: Vec<String> = columns.iter().zip(&t.shape.writable).zip(before.iter().zip(after))
+                .filter(|((_, writable), (old, new))| **writable && old != new)
+                .map(|((c, _), (_, new))| format!("{c} = {}", literal(new))).collect();
+            if set.is_empty() {
+                return Err(PgError::internal("branch row differs with no writable column changes"));
+            }
+            Ok(format!("UPDATE ONLY {} SET {} WHERE {}", t.table.sql, set.join(", "), matching()))
         }
     }
 }
@@ -578,18 +558,25 @@ fn statement(t: &TableChanges, change: &RowChange) -> String {
 /// whole pass makes no progress.
 fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
     let mut pending = Vec::new();
-    let order: [fn(&RowChange) -> bool; 3] =
-        [|c| c.after.is_none(), |c| c.before.is_some() && c.after.is_some(), |c| c.before.is_none()];
+    let order: [fn(&RowChange) -> bool; 2] =
+        [|c| c.after.is_none(), |c| c.before.is_some() && c.after.is_some()];
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(statement(t, change));
-                match pass {
-                    0 => report.deleted += 1,
-                    1 => report.updated += 1,
-                    _ => report.inserted += 1,
-                }
+                pending.push(statement(t, change)?);
+                if pass == 0 { report.deleted += 1; } else { report.updated += 1; }
             }
+        }
+    }
+    for t in changed {
+        let inserted: Vec<_> = t.changes.iter().filter(|c| c.before.is_none()).filter_map(|c| c.after.as_ref()).collect();
+        report.inserted += inserted.len() as u64;
+        if t.shape.writable.iter().any(|w| *w) {
+            if !inserted.is_empty() {
+                pending.push(insert_statement(t, &inserted));
+            }
+        } else {
+            pending.extend(inserted.iter().map(|row| insert_statement(t, &[*row])));
         }
     }
     while !pending.is_empty() {

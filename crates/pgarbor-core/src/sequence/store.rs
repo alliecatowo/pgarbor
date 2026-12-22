@@ -64,6 +64,57 @@ use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// A branch's sequence state change, to reconcile under the sequence cache lock at row commit.
+#[derive(Clone, Debug)]
+pub struct SequenceMerge {
+    pub relid: RelId,
+    pub params: SequenceParams,
+    pub before: (i64, bool),
+    pub after: (i64, bool),
+}
+
+impl SequenceMerge {
+    pub fn resolve(&self, current: (i64, bool)) -> Result<Option<SequenceState>> {
+        if self.before == self.after || current == self.after {
+            return Ok(None);
+        }
+        if current != self.before {
+            if self.params.cycle {
+                return Err(PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE,
+                    format!("cycling sequence {} advanced on both sides", self.params.name)));
+            }
+            let further = if self.params.increment > 0 {
+                current > self.after
+            } else {
+                current.0 < self.after.0 || (current.0 == self.after.0 && current.1 && !self.after.1)
+            };
+            if further {
+                return Ok(None);
+            }
+        }
+        state::validate_setval(&self.params, self.after.0, self.after.1).map(Some)
+    }
+}
+
+/// Reconcile using the current visible value while the cache lock is held, then stage the result in
+/// the same transaction overlay as the rows. The commit owns the guard until durability.
+pub(crate) fn stage_merges(txn: &mut Txn, entries: &SeqEntries, merges: &[SequenceMerge]) -> Result<u64> {
+    let mut written = 0;
+    for merge in merges {
+        let key = SeqCacheKey { branch: txn.branch, database: txn.database, relid: merge.relid };
+        let current = match entries.get(&key) {
+            Some(entry) => entry.state,
+            None => load_from_head(&txn.engine, &key.branch, key.database, key.relid)?,
+        };
+        if let Some(next) = merge.resolve((current.last_value, current.is_called))? {
+            txn.overlay.put_unlogged(&seq_key(key.relid), &next.encode()?)?;
+            txn.wrote = true;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
 /// The cache map type guarded by `SequenceStore::entries`.
 pub type SeqEntries = HashMap<SeqCacheKey, SeqEntry>;
 
@@ -447,6 +498,39 @@ mod tests {
         let v = nextval(&mut t, REL, &params()).unwrap();
         t.commit().unwrap();
         v
+    }
+
+    #[test]
+    fn sequence_merge_rechecks_after_a_concurrent_advance() {
+        let (_vfs, engine) = setup();
+        let apply = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let other = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = engine.begin(&apply, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let plan = SequenceMerge { relid: REL, params: params(), before: (1, false), after: (2, true) };
+        for value in 1..=3 {
+            assert_eq!(next(&engine, &other), value);
+        }
+        let (outcome, merged) = txn.commit_with_sequence_merges(&[plan]).unwrap();
+        assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+        assert_eq!(merged, 0);
+        assert_eq!(next(&engine, &other), 4);
+    }
+
+    #[test]
+    fn sequence_merge_and_row_overlay_share_the_commit() {
+        let (_vfs, engine) = setup();
+        let session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = engine.begin(&session, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let key = 20001u32.to_be_bytes();
+        txn.kv("INSERT").put(&key, b"row").unwrap();
+        let plan = SequenceMerge { relid: REL, params: params(), before: (1, false), after: (2, true) };
+        assert_eq!(txn.commit_with_sequence_merges(&[plan]).unwrap().1, 1);
+        let mut read = engine.begin(&session, &TxnOptions::default()).unwrap();
+        read.begin_statement().unwrap();
+        assert_eq!(read.kv("SELECT").get(&key).unwrap(), Some(b"row".to_vec()));
+        assert_eq!(read_state(&read, REL).unwrap().last_value, 2);
     }
 
     #[test]

@@ -29,6 +29,8 @@
 use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
 use std::collections::BTreeMap;
 use crate::error;
+use crate::sequence::{self, SequenceMerge};
+use crate::sequence::store::SeqCacheKey;
 use crate::txn::Txn;
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
@@ -74,14 +76,19 @@ impl Txn {
     }
 
     /// COMMIT (module docs). Consumes the transaction.
-    pub fn commit(mut self) -> Result<CommitOutcome> {
+    pub fn commit(self) -> Result<CommitOutcome> {
+        self.commit_with_sequence_merges(&[]).map(|(outcome, _)| outcome)
+    }
+
+    /// Branch apply atomically reconciles the planned sequence changes with the row writes.
+    pub fn commit_with_sequence_merges(mut self, merges: &[SequenceMerge]) -> Result<(CommitOutcome, u64)> {
         // 1. COMMIT of an aborted block rolls back.
         if self.state == crate::types::TxnState::Failed {
             crate::ssi::finish_txn(&self, false);
             let r = self.release_all();
             self.clear_activity();
             r?;
-            return Ok(CommitOutcome::RolledBack);
+            return Ok((CommitOutcome::RolledBack, 0));
         }
         // 2. SSI hook (ssi.rs). Runs before the read-only shortcut: a read-only SERIALIZABLE
         //    transaction can still be the first committer that dooms a pivot.
@@ -91,13 +98,32 @@ impl Txn {
                 self.abandon_commit();
                 return Err(e);
             }
+        // Lock sequence keys before the cache mutex, so a transactional sequence change cannot
+        // race with these staged writes. Regular nextval/setval use the same cache mutex.
+        if !merges.is_empty() {
+            self.check_writable("branch apply")?;
+            for merge in merges {
+                self.lock_key(&sequence::seq_key(merge.relid), crate::locks::LockMode::ForUpdate, crate::WaitPolicy::Block)?;
+            }
+        }
+        let mut entries = (!merges.is_empty()).then(|| engine.sequences().lock_entries());
+        let merged = match &entries {
+            Some(guard) => match sequence::store::stage_merges(&mut self, guard, merges) {
+                Ok(count) => count,
+                Err(e) => {
+                    self.abandon_commit();
+                    return Err(e);
+                }
+            },
+            None => 0,
+        };
         // 3. Nothing to write: no storage access at all.
         if self.overlay.is_empty() {
             crate::ssi::finish_txn(&self, true);
             let r = self.release_all();
             self.clear_activity();
             r?;
-            return Ok(CommitOutcome::Committed { seq: None });
+            return Ok((CommitOutcome::Committed { seq: None }, merged));
         }
         let seq_relids = sequence_relids(self.overlay.as_map().keys());
 
@@ -124,7 +150,11 @@ impl Txn {
 
         // 5. Durable: SSI commit record, invalidate cached sequence state, then release locks.
         crate::ssi::finish_txn(&self, true);
-        if !seq_relids.is_empty() {
+        if let Some(mut guard) = entries.take() {
+            for relid in seq_relids {
+                guard.remove(&SeqCacheKey { branch: self.branch, database: self.database, relid });
+            }
+        } else if !seq_relids.is_empty() {
             engine.sequences().invalidate_keys(&self.branch, self.database, &seq_relids);
         }
         // The commit is durable; a lock-release failure cannot undo it.
@@ -132,7 +162,7 @@ impl Txn {
         // 6. Session activity.
         self.clear_activity();
         // 7.
-        Ok(CommitOutcome::Committed { seq: Some(seq) })
+        Ok((CommitOutcome::Committed { seq: Some(seq) }, merged))
     }
 }
 
