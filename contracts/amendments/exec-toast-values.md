@@ -11,7 +11,10 @@
     rewrite by ALTER TABLE makes new entries.
   * Within one row they ascend from the widest value down. PostgreSQL's follow the order of moving out, which can
     differ; `ctid` has that order.
-  * Older versions cannot read files with such rows. Rows without the marker, of older files, stay readable: they
+  * Older versions cannot read files with such rows: the first commit after one is written sets the required
+    feature bit 32 of the superblock (`FEATURE_LONG_VALUES`), so they refuse the file with `unsupported features
+    0x0000000100000000`. Compaction and export keep the bit. A file without long values has no bit and stays
+    readable by them. Rows without the marker, of older files, stay readable: they
     have PGLZ, the present storage of the column and a `chunk_id` made from row and column, counted down from 2^32 - 1.
 * A TOAST table is a `VirtualScan` over its owner's rows (`pgarbor_exec::toast`), never an index scan. `ctid` is the
   place the chunk has when the live rows are stored one after the other. `xmin`, `cmin` and `cmax` return 0A000, as

@@ -96,6 +96,7 @@ mod sql_where_current_of;
 mod sql_typed_tables;
 mod sql_user_casts;
 mod column_size_compressed;
+mod long_value_file_format;
 mod rule_action_rows;
 mod ruledef_pretty;
 mod ctas_execute_variable;

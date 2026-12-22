@@ -94,6 +94,9 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
         let lz4 = method_of(ex, td, i) == Compression::Lz4;
         values.push(LongValue { attnum, id, storage: storage_of(ex, &columns[i]), lz4 });
     }
+    if !values.is_empty() {
+        ex.txn().note_long_values();
+    }
     Ok(values)
 }
 

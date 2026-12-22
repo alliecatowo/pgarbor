@@ -253,6 +253,7 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
+            feature_flags: self.base.feature_flags | self.inner.required_features.load(std::sync::atomic::Ordering::SeqCst),
             ..self.base
         };
         let image = new_sb.encode()?;

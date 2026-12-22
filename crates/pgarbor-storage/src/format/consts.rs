@@ -42,8 +42,12 @@ pub const PAGE_HEADER_LEN: usize = 32;
 /// refuse to open the file. Bits 0..31 are "compatible" and ignored when unknown.
 pub const FEATURE_REQUIRED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 // CONTRACT
-/// Feature bits this build understands (none defined in format v1).
-pub const KNOWN_FEATURES: u64 = 0;
+/// Feature bits this build understands.
+pub const KNOWN_FEATURES: u64 = FEATURE_LONG_VALUES;
+// CONTRACT
+/// Required feature: some heap row has a header that lists its long values (amendment `exec-toast-values`).
+/// Set by the first commit after such a row was written; never cleared.
+pub const FEATURE_LONG_VALUES: u64 = 1 << 32;
 // CONTRACT
 /// Largest value length representable in a leaf cell (`vlen` is u32).
 pub const MAX_VALUE_LEN: u64 = u32::MAX as u64;

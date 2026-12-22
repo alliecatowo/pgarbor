@@ -42,6 +42,7 @@ pub mod types;
 pub mod versions;
 
 pub use alloc::IdAllocator;
+pub use pgarbor_storage::FEATURE_LONG_VALUES;
 pub use diag::{ActivityRow, LockRow};
 pub use engine::{BranchAdminOptions, BranchHead, Engine};
 pub use locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockManager, LockMode, LockTag, UnlockResult};

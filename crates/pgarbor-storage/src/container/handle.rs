@@ -62,6 +62,8 @@ pub(crate) struct ContainerInner {
     pub(crate) writer: Mutex<WriterState>,
     pub(crate) poison: Mutex<Option<String>>,
     pub(crate) pins: PinTable,
+    /// Feature bits the next commit adds to the superblock.
+    pub(crate) required_features: std::sync::atomic::AtomicU64,
     pub(crate) recovery: RecoveryReport,
 }
 
@@ -152,6 +154,7 @@ impl Container {
                 writer: Mutex::new(WriterState::default()),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
+                required_features: Default::default(),
                 recovery: rec.report,
             }),
         })
@@ -224,6 +227,10 @@ impl Container {
     }
     pub fn superblock(&self) -> Superblock {
         self.inner.current().sb
+    }
+    /// Mark the file, from its next commit on, as holding data that only builds knowing `bits` can read.
+    pub fn require_feature(&self, bits: u64) {
+        self.inner.required_features.fetch_or(bits, std::sync::atomic::Ordering::SeqCst);
     }
     /// Latest durable (acknowledged) commit.
     pub fn commit_seq(&self) -> CommitSeq {
