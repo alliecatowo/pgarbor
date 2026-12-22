@@ -27,6 +27,7 @@ use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
 use pgarbor_types::context::{RegKind, TypeEnv};
 use pgarbor_types::oids;
 use pgarbor_types::{Array, Datum};
+use pgarbor_types::scalar::oid_types::reg_numeric_input;
 
 /// Procs handled here.
 // CONTRACT
@@ -244,6 +245,10 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     let Some(name) = text_arg(args, 0)? else {
         return Ok(Datum::Null);
     };
+    if let Some(oid) = reg_numeric_input(kind, name) {
+        // A number out of range is a soft error.
+        return Ok(oid.map_or(Datum::Null, Datum::Oid));
+    }
     match ctx.env.reg_lookup_impl(kind, name) {
         Ok(Some(oid)) => Ok(Datum::Oid(oid)),
         Ok(None) => Ok(Datum::Null),
@@ -252,15 +257,15 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     }
 }
 
-/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. Only name-resolution/syntax classes
-/// (42xxx, 3F000) are swallowed; 42725 (ambiguous name), 42501 (no USAGE on the schema) and every
-/// other class propagate.
+/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. PostgreSQL reports lookup failures softly,
+/// ambiguity and malformed names included, but not improper or cross-database qualification, a syntax
+/// error inside a type name, or a missing privilege.
 fn keeps_error(e: &PgError) -> bool {
-    if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION || e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+    if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE || e.sqlstate == SqlState::SYNTAX_ERROR {
         return true;
     }
     let code = e.sqlstate.code();
-    !(code.starts_with("42") || code.starts_with("3F"))
+    !(code.starts_with("42") || code.starts_with("3F") || code == "22P02")
 }
 
 /// `regclass(text)`: relation name input, 42P01 when the relation does not exist.
@@ -423,7 +428,7 @@ mod tests {
         assert_eq!(call_named(&env, "to_regclass", &[text("public.nosuch")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("nos.x")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("\"unterminated")])?, Datum::Null);
-        assert_eq!(call_named(&env, "to_regclass", &[text("a.b.c.d")])?, Datum::Null);
+        assert!(call_named(&env, "to_regclass", &[text("a.b.c.d")]).is_err());
         assert_eq!(call_named(&env, "to_regclass", &[Datum::Null])?, Datum::Null);
         Ok(())
     }

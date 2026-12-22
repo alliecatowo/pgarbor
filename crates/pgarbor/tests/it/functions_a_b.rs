@@ -21,3 +21,23 @@ fn a_prefixed_string_literal_is_a_left_operand() {
     let sql = "SELECT E'x' ~<~ 'y'::text, E'x' ~>=~ 'y', N'x' ~<=~ 'y'::text, U&'x' ~>~ 'y'::text, $$x$$ ~<~ 'y'::text";
     assert_eq!(row(&mut s, sql), [true, false, true, false, true].map(Datum::Bool));
 }
+
+#[test]
+fn to_reg_functions_read_numbers_and_report_only_hard_errors() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    let sql = "SELECT to_regclass('123')::oid, to_regclass('-')::oid, to_regtype('23')::oid";
+    assert_eq!(row(&mut s, sql), [123, 0, 23].map(Datum::Oid));
+    let sql = "SELECT to_regtype(''), to_regtypemod(' '), to_regtype('setof int4'), to_regprocedure(''),
+                      to_regproc('abs'), to_regclass('99999999999'), to_regoper('-')";
+    assert!(row(&mut s, sql).iter().all(|d| *d == Datum::Null));
+    for (sql, state) in [
+        ("SELECT to_regclass('a.b.c.d')", "42601"),
+        ("SELECT to_regclass('x.y.z')", "0A000"),
+        ("SELECT to_regtype('int4(')", "42601"),
+        ("SELECT to_regtypemod('23')", "42601"),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), state, "{sql}");
+    }
+}

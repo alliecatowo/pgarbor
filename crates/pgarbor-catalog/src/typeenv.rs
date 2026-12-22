@@ -163,6 +163,10 @@ fn schema_and_name(names: &[String]) -> Result<(Option<&str>, &str)> {
     match names.len() {
         1 => Ok((None, names[0].as_str())),
         2 => Ok((Some(names[0].as_str()), names[1].as_str())),
+        3 => Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("cross-database references are not implemented: {}", names.join(".")),
+        )),
         _ => Err(too_many_dotted(names)),
     }
 }
@@ -584,10 +588,14 @@ impl CatalogEnv {
                         if db == Some(names[0].as_str()) {
                             (Some(names[1].as_str()), names[2].as_str())
                         } else {
-                            return Err(too_many_dotted(&names));
+                            let message = format!("cross-database references are not implemented: \"{}\"", names.join("."));
+                            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
                         }
                     }
-                    _ => return Err(too_many_dotted(&names)),
+                    _ => {
+                        let message = format!("improper relation name (too many dotted names): {}", names.join("."));
+                        return Err(PgError::new(SqlState::SYNTAX_ERROR, message));
+                    }
                 };
                 if let Some(found) = self.lookup_class(schema, rel)? {
                     return Ok(Some(found.oid()));
@@ -1074,7 +1082,7 @@ mod tests {
         let (_kv, env) = testing::bootstrapped()?;
         let e = env.reg_lookup_impl(RegKind::Class, "a.b.c.d").unwrap_err();
         assert!(e.sqlstate == SqlState::SYNTAX_ERROR);
-        assert_eq!(e.message, "improper qualified name (too many dotted names): a.b.c.d");
+        assert_eq!(e.message, "improper relation name (too many dotted names): a.b.c.d");
         Ok(())
     }
 
