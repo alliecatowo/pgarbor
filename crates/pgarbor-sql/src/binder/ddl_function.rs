@@ -12,14 +12,13 @@
 //!
 //! `bind_do(b, ..)`: `DO [LANGUAGE l] 'code'` -> `BoundStatement::Do(BoundDo{language, code})`
 //! (`language` defaults to `plpgsql`; unknown language 42704).
-use pgarbor_catalog::builtin::{self, BuiltinLanguage};
-use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
-use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, StoredExpr};
+use pgarbor_catalog::ext::LanguageEngine;
+use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
+use pgarbor_catalog::{CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{CastContext, ProcKind};
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
-use pgarbor_types::TypeEnv;
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
@@ -65,7 +64,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
-    let lang = find_language(b, &name)?;
+    let lang = find_language(b.env, &name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
         return Err(PgError::new(
@@ -73,7 +72,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
             format!("language \"{name}\" does not support inline code execution"),
         ));
     }
-    Ok(BoundStatement::Do(BoundDo { language: lang.name.to_string(), code: code.to_string() }))
+    Ok(BoundStatement::Do(BoundDo { language: name, code: code.to_string() }))
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -888,8 +887,8 @@ fn plpgsql_unterminated_comment(text: &str) -> Option<usize> {
 /// PL/pgSQL compile of a body (`check_plpgsql_compile`), after the lexical check of PG scan.l: an unterminated block
 /// comment is raised when the scanner reaches it, so only the text before it is compiled first, and the comment's
 /// `unterminated /* comment` 42601 error follows if none of those checks fail.
-pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource, lang: &BuiltinLanguage) -> Result<()> {
-    if lang.name != "plpgsql" {
+pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource, lang: &Language) -> Result<()> {
+    if lang.engine() != LanguageEngine::PlPgSql {
         return Ok(());
     }
     let text = src.text.as_str();

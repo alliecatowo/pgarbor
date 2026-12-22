@@ -27,6 +27,7 @@
 //! `schema "s" does not exist` 3F000, `sequence "s" does not exist`? -> 42P01 `relation`).
 use crate::extra_stmt::LargeObjectAction;
 use crate::ir::LargeObjectChange;
+use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
@@ -51,8 +52,8 @@ use super::stored;
 use super::types::resolve_data_type;
 use crate::diag;
 use crate::extra_stmt::{
-    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, RoleOptionAst, RoleOptionItem,
-    SequenceOptionAst,
+    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ColumnAttrAction, MatViewCmd,
+    RelOptionAction, RoleOptionAst, RoleOptionItem, SequenceOptionAst,
 };
 use crate::ir::{AlterAction, AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, BoundStatement};
 use crate::names::QualName;
@@ -595,24 +596,9 @@ pub fn bind_alter_matview(
     action: &AlterMatViewAction,
 ) -> Result<BoundStatement> {
     let env = b.env;
-    let qn = bind_name(b, name)?;
-    let schema = qn.schema_str();
-    let rel = match env.lookup_class(schema, &qn.name)? {
-        Some(ClassRef::Relation(oid)) => {
-            let r = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-            if !matches!(r.kind, RelKind::MatView) {
-                return Err(errors::not_a(&qn.name, "materialized view"));
-            }
-            oid
-        }
-        Some(_) => return Err(errors::not_a(&qn.name, "materialized view")),
-        None if if_exists => {
-            return Ok(noop(
-                "ALTER MATERIALIZED VIEW",
-                errors::kind_does_not_exist_skipping("relation", None, &qn.name),
-            ))
-        }
-        None => return Err(env.missing_relation(schema, &qn.name)),
+    let rel = match lookup_matview(b, if_exists, name)? {
+        Ok(oid) => oid,
+        Err(skipped) => return Ok(skipped),
     };
     let keyword = AlterRelKeyword::MaterializedView;
     match action {
@@ -640,6 +626,143 @@ pub fn bind_alter_matview(
             })))
         }
     }
+}
+
+/// `ExtraStatement::AlterMaterializedViewCmds`: `ALTER MATERIALIZED VIEW [IF EXISTS] m cmd [, cmd ...]`.
+/// Every command is checked against the catalog state before the statement runs, so a failing command
+/// applies none of them (the executor runs the whole `BoundAlterTable` in one catalog transaction).
+/// Storage-parameter and CLUSTER commands are the ones `ALTER TABLE` uses; PG `ATPrepCmd` allows them
+/// for materialized views, so they bind with keyword `MaterializedView`.
+pub fn bind_alter_matview_cmds(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    cmds: &[MatViewCmd],
+) -> Result<BoundStatement> {
+    let rel = match lookup_matview(b, if_exists, name)? {
+        Ok(oid) => oid,
+        Err(skipped) => return Ok(skipped),
+    };
+    let env = b.env;
+    let rel_name = bind_name(b, name)?.name;
+    let mut commands = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        match cmd {
+            MatViewCmd::Options(RelOptionAction::SetOptions(opts)) => {
+                commands.push(AlterTableCmd::SetOptions { set: opts.clone(), reset: Vec::new() });
+            }
+            MatViewCmd::Options(RelOptionAction::ResetOptions(names)) => {
+                commands.push(AlterTableCmd::SetOptions { set: Vec::new(), reset: names.clone() });
+            }
+            MatViewCmd::Options(RelOptionAction::SetTablespace(_)) => {
+                return Err(unsupported("ALTER MATERIALIZED VIEW ... SET TABLESPACE"));
+            }
+            MatViewCmd::ClusterOn(index) => {
+                let target = match index {
+                    None => None,
+                    Some(id) => {
+                        let idx_name = b.ident(id);
+                        let found = env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name);
+                        match found {
+                            Some(i) => Some(i.oid),
+                            None => {
+                                return Err(PgError::new(
+                                    SqlState::UNDEFINED_OBJECT,
+                                    format!("index \"{idx_name}\" for table \"{rel_name}\" does not exist"),
+                                ))
+                            }
+                        }
+                    }
+                };
+                commands.push(AlterTableCmd::ClusterOn { index: target });
+            }
+            MatViewCmd::Column { column, action } => {
+                let col = b.ident(column);
+                if matches!(col.as_str(), "tableoid" | "xmin" | "cmin" | "xmax" | "cmax" | "ctid") {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("cannot alter system column \"{col}\""),
+                    ));
+                }
+                let exists = env.snapshot().relation(rel).is_some_and(|r| r.column_by_name(&col).is_some());
+                if !exists {
+                    return Err(errors::column_of_relation_does_not_exist(&col, &rel_name));
+                }
+                let attr = column_attribute(b, action)?;
+                commands.push(AlterTableCmd::SetColumnAttribute { column: col, attr });
+            }
+        }
+    }
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: rel,
+        keyword: AlterRelKeyword::MaterializedView,
+        commands,
+        only: false,
+    })))
+}
+
+/// Target of an `ALTER MATERIALIZED VIEW`: the relation OID, or the `IF EXISTS` notice for a missing
+/// name (`Err` carries the no-op statement). Other kinds are 42809 `"x" is not a materialized view`.
+fn lookup_matview(b: &mut Binder, if_exists: bool, name: &ObjectName) -> Result<std::result::Result<Oid, BoundStatement>> {
+    let env = b.env;
+    let qn = bind_name(b, name)?;
+    let schema = qn.schema_str();
+    match env.lookup_class(schema, &qn.name)? {
+        Some(ClassRef::Relation(oid)) => {
+            let r = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            if !matches!(r.kind, RelKind::MatView) {
+                return Err(errors::not_a(&qn.name, "materialized view"));
+            }
+            Ok(Ok(oid))
+        }
+        Some(_) => Err(errors::not_a(&qn.name, "materialized view")),
+        None if if_exists => Ok(Err(noop(
+            "ALTER MATERIALIZED VIEW",
+            errors::kind_does_not_exist_skipping("relation", None, &qn.name),
+        ))),
+        None => Err(env.missing_relation(schema, &qn.name)),
+    }
+}
+
+/// `ColumnAttribute` of one `ALTER MATERIALIZED VIEW ... ALTER COLUMN` subcommand. STORAGE and
+/// COMPRESSION names are checked here (22023 with the written name); the catalog checks the rest.
+fn column_attribute(b: &mut Binder, action: &ColumnAttrAction) -> Result<ColumnAttribute> {
+    Ok(match action {
+        ColumnAttrAction::Statistics(n) => ColumnAttribute::Statistics(*n),
+        ColumnAttrAction::Storage(id) => {
+            let name = b.ident(id);
+            let code = match name.as_str() {
+                "plain" => b'p',
+                "external" => b'e',
+                "main" => b'm',
+                "extended" => b'x',
+                _ => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid storage type \"{name}\""),
+                    ))
+                }
+            };
+            ColumnAttribute::Storage(code)
+        }
+        ColumnAttrAction::Compression(id) => {
+            let name = b.ident(id);
+            let code = match name.as_str() {
+                "pglz" => b'p',
+                "lz4" => b'l',
+                "default" => 0,
+                _ => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid compression method \"{name}\""),
+                    ))
+                }
+            };
+            ColumnAttribute::Compression(code)
+        }
+        ColumnAttrAction::Options(opts) => ColumnAttribute::Options(opts.clone()),
+        ColumnAttrAction::ResetOptions(names) => ColumnAttribute::ResetOptions(names.clone()),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

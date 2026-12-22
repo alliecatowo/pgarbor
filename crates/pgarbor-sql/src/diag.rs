@@ -209,6 +209,19 @@ pub fn not_boolean(what: &str, actual_type: &str, pos: Option<u32>) -> PgError {
     )
 }
 
+/// 42804 `column "a" is of type integer but default expression is of type text` + the same HINT
+/// (PG `build_column_default`, for CREATE TABLE and ALTER COLUMN ... SET DEFAULT).
+pub fn default_type_mismatch(col: &str, col_type: &str, expr_type: &str, pos: Option<u32>) -> PgError {
+    at(
+        PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{col}\" is of type {col_type} but default expression is of type {expr_type}"),
+        )
+        .with_hint("You will need to rewrite or cast the expression."),
+        pos,
+    )
+}
+
 /// 42804 `column "a" is of type integer but expression is of type text` + HINT
 /// `You will need to rewrite or cast the expression.` (INSERT/UPDATE assignment mismatch).
 pub fn assignment_type_mismatch(col: &str, col_type: &str, expr_type: &str, pos: Option<u32>) -> PgError {
