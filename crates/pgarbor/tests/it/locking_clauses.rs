@@ -60,3 +60,51 @@ fn the_kind_of_a_named_item_decides() {
     let values = rows(&mut s, "SELECT * FROM (VALUES (1), (2)) x FOR UPDATE OF x");
     assert_eq!(values, [[Datum::Int4(1)], [Datum::Int4(2)]]);
 }
+
+/// A locking clause reaches the tables behind views and sub-selects, and locks only the rows the query leaves.
+#[test]
+fn rows_behind_views_and_sub_selects_are_locked() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, v int)",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 4) i",
+        "CREATE TABLE u (id int PRIMARY KEY, t int, w text)",
+        "INSERT INTO u VALUES (10, 1, 'a'), (20, 2, 'b'), (30, 3, 'c')",
+        "CREATE VIEW jobs AS SELECT id, v * 10 AS prio FROM t WHERE v < 4",
+        "CREATE VIEW joined AS SELECT j.id, u.w FROM jobs j JOIN u ON u.t = j.id",
+        "CREATE VIEW apart WITH (security_barrier) AS SELECT * FROM t WHERE v > 1",
+        "CREATE VIEW looked_up AS SELECT id, (SELECT w FROM u WHERE u.t = t.id) AS w FROM t",
+        "CREATE VIEW both_ids AS SELECT id FROM t UNION ALL SELECT id FROM u",
+    ] {
+        execute(&mut s, sql);
+    }
+    let mut other = session(&db, "main");
+    for (sql, free_t, free_u) in [
+        ("SELECT * FROM jobs ORDER BY prio LIMIT 1 FOR UPDATE SKIP LOCKED", "{2,3,4}", "{10,20,30}"),
+        ("SELECT * FROM joined WHERE id = 2 FOR UPDATE", "{1,3,4}", "{10,30}"),
+        ("SELECT * FROM joined WHERE id = 2 FOR NO KEY UPDATE OF joined", "{1,3,4}", "{10,30}"),
+        ("SELECT * FROM jobs j JOIN u ON u.t = j.id WHERE u.id = 30 FOR UPDATE OF j", "{1,2,4}", "{10,20,30}"),
+        ("SELECT * FROM jobs j JOIN u ON u.t = j.id WHERE u.id = 30 FOR UPDATE OF u", "{1,2,3,4}", "{10,20}"),
+        ("SELECT * FROM apart WHERE id = 3 FOR UPDATE", "{1,2,4}", "{10,20,30}"),
+        ("SELECT w FROM looked_up WHERE w = 'b' FOR UPDATE", "{1,3,4}", "{10,20,30}"),
+        ("SELECT s FROM (SELECT * FROM t) s WHERE id = 1 FOR UPDATE", "{2,3,4}", "{10,20,30}"),
+        ("SELECT * FROM (SELECT * FROM t WHERE id < 3 ORDER BY id DESC LIMIT 1) s FOR UPDATE", "{1,3,4}", "{10,20,30}"),
+        ("SELECT * FROM both_ids FOR SHARE", "{1,2,3,4}", "{10,20,30}"),
+    ] {
+        execute(&mut s, "BEGIN");
+        execute(&mut s, sql);
+        for (table, free) in [("t", free_t), ("u", free_u)] {
+            let query = format!(
+                "SELECT array_agg(id)::text FROM (SELECT id FROM {table} ORDER BY id FOR UPDATE SKIP LOCKED) x"
+            );
+            assert_eq!(rows(&mut other, &query), [[Datum::Text(free.into())]], "{sql}: {table}");
+        }
+        execute(&mut s, "ROLLBACK");
+    }
+    let union = "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT";
+    let arms = "SELECT * FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s FOR UPDATE";
+    is_error(&mut s, arms, "0A000", union, None);
+    let grouped = "SELECT * FROM (SELECT v FROM t GROUP BY v) s FOR UPDATE";
+    is_error(&mut s, grouped, "0A000", "FOR UPDATE is not allowed with GROUP BY clause", None);
+}

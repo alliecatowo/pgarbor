@@ -12,8 +12,8 @@
 //!    `RangeKind::Relation` -> `ScanSource::Table` (TableRef from the catalog `Relation`, `is_virtual`
 //!    if oid < 16384; note the dependency with `st.note_relation`); `Subquery` ->
 //!    `ScanSource::Subquery(build_query(sub))` (a trivial sub-select - no aggregates/limit/DISTINCT, one
-//!    FROM item - MAY be pulled up by substituting its target expressions for the outer `Column`s; skip in
-//!    v1: keep the sub-plan); `Function` -> `ScanSource::Function`; `Values` -> `ScanSource::Values`
+//!    FROM item - MAY be pulled up by substituting its target expressions for the outer `Column`s; done
+//!    only under a locking clause, see `lock_subqueries`); `Function` -> `ScanSource::Function`; `Values` -> `ScanSource::Values`
 //!    (rows after `simplify`); `Cte` -> `cte::plan_cte_reference` (inline or `ScanSource::Cte`).
 //!    `vars` = `Column{levels_up: 0, rt_index, attnum}` for every column (dropped columns too), `out` =
 //!    names/types from the `RangeEntry`.
@@ -85,6 +85,8 @@ fn internal(message: impl Into<String>) -> PgError {
 /// Build the logical plan of a complete query (module docs).
 pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     pgarbor_common::stack::check()?;
+    let locking_tables = crate::lock_subqueries::resolve(st.ctx.env, q)?;
+    let q = locking_tables.as_ref().unwrap_or(q);
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();

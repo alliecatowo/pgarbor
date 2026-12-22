@@ -342,8 +342,8 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let mut block = block;
             for (i, entry) in block.select.range_table.iter_mut().enumerate() {
                 let index = i as u32 + 1;
-                if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
-                    mark_locked(entry);
+                if let Some(lock) = locking.iter().find(|l| l.of.is_empty() || l.of.contains(&index)) {
+                    mark_locked(entry, locking::clause_name(lock.strength), false)?;
                     super::rls::add_locking_quals(b, entry)?;
                 }
             }
@@ -763,13 +763,20 @@ fn is_table_function(e: &BoundExpr) -> bool {
 }
 
 /// Record that the rows of `entry` are locked, and those of the relations a view or sub-select reads (PG
-/// `markQueryForLocking`).
-fn mark_locked(entry: &mut RangeEntry) {
+/// `markQueryForLocking`). Such a query must be one that could have the clause itself, except that a view may
+/// combine queries, whose rows are then not locked.
+fn mark_locked(entry: &mut RangeEntry, clause: &str, in_view: bool) -> Result<()> {
     entry.access.lock = true;
-    if let RangeKind::Subquery { query } = &mut entry.kind {
-        if let QueryBody::Select(sel) = &mut query.body {
-            sel.range_table.iter_mut().for_each(mark_locked);
+    let in_view = in_view || entry.access.view.is_some();
+    let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
+    match &mut query.body {
+        QueryBody::Select(sel) => {
+            let (having, srfs) = (sel.having.is_some(), sel.has_target_srfs);
+            check_select_lockable(&sel.distinct, &sel.group_by, having, sel.has_aggs, sel.has_windows, srfs, clause)?;
+            sel.range_table.iter_mut().try_for_each(|inner| mark_locked(inner, clause, in_view))
         }
+        QueryBody::SetOp(_) if !in_view => Err(diag::locking_not_allowed(clause, "UNION/INTERSECT/EXCEPT", None)),
+        QueryBody::SetOp(_) | QueryBody::Values(_) => Ok(()),
     }
 }
 

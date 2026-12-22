@@ -41,6 +41,7 @@ mod minmax;
 pub mod plan;
 pub mod planner;
 mod join_cost;
+mod lock_subqueries;
 mod qual_order;
 mod relstats;
 mod scan_cost;
