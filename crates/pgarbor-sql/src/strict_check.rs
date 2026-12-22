@@ -455,7 +455,7 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
     Ok(i + 1)
 }
 
-fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
+pub(crate) fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
     token_problem(t, src)
 }
 

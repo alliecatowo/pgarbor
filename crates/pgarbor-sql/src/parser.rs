@@ -5903,7 +5903,7 @@ pub(crate) const USING_ALIAS_MARKER: &str = "\u{1}using_alias";
 
 /// `JOIN ... USING (cols) AS alias` (PG 14 `join_using_alias`), which sqlparser cannot carry. Only a
 /// plain column-name list matches, so `MERGE ... USING (SELECT ..) AS s` is untouched.
-fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn mark_using_alias(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut i = 0;
     while i < toks.len() {
         i += 1;
@@ -5938,8 +5938,12 @@ fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(alias) = next_significant(&toks, as_at + 1) else { continue };
-        if !matches!(toks[alias].token, Token::Word(_)) {
-            continue;
+        let Token::Word(word) = &toks[alias].token else { continue };
+        // The alias is a `ColId`. The marker entry below would take any keyword, so look at it now.
+        if word.quote_style.is_none()
+            && crate::strict_check::NON_COLID_KEYWORDS.contains(&word.value.to_ascii_lowercase().as_str())
+        {
+            return Err(crate::strict_check::at_token(&toks[alias], src));
         }
         // `(a, b) AS x` becomes `(a, b, "<marker>".x)`; the binder takes the entry back out.
         let (as_span, close_span) = (toks[as_at].span, toks[close].span);
@@ -5956,7 +5960,7 @@ fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         ];
         toks.splice(close..=alias, entry);
     }
-    toks
+    Ok(toks)
 }
 
 /// `WHERE CURRENT OF cursor` (UPDATE or DELETE positioned on a cursor) is PostgreSQL grammar that
@@ -6633,7 +6637,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_truncate_identity_tail(&toks, src)?;
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
-    let toks = mark_using_alias(toks);
+    let toks = mark_using_alias(toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
     let toks = mark_alter_constraint(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
@@ -7588,6 +7592,16 @@ mod tests {
     #[test]
     fn join_using_alias_parses() {
         assert_eq!(parse("select * from a join b using (i) as x where x.i = 1").expect("parses").len(), 1);
+        // The alias is a `ColId`: a quoted or column-name keyword, not a reserved or type-function one.
+        for alias in ["\"select\"", "between"] {
+            let sql = format!("select * from a join b using (i) as {alias}");
+            assert_eq!(parse(&sql).expect(&sql).len(), 1, "{sql}");
+        }
+        for alias in ["SeLeCt", "left"] {
+            let err = parse(&format!("select * from a join b using (i) as {alias}")).expect_err(alias);
+            assert_eq!(err.message, format!("syntax error at or near \"{alias}\""));
+            assert_eq!(err.position, Some(37));
+        }
     }
 
     #[test]
