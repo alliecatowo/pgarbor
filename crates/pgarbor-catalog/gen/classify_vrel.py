@@ -17,7 +17,7 @@ for sch, name, kind, const, oid in re.findall(r"/// `(\w+)\.(\w+)` \(relkind '(\
 
 # --- producers (file stem in src/vrel) -> relation names
 PRODUCERS = {
-    "pg_class": ["pg_namespace", "pg_class", "pg_inherits", "pg_sequence", "pg_rewrite"],
+    "pg_class": ["pg_namespace", "pg_class", "pg_inherits", "pg_partitioned_table", "pg_sequence", "pg_rewrite"],
     "triggers": ["pg_trigger"],
     "pg_attribute": ["pg_attribute", "pg_attrdef"],
     "pg_type": ["pg_type", "pg_enum", "pg_range"],
@@ -65,7 +65,6 @@ EMPTY = {
     ("pg_catalog", "pg_largeobject"): "large objects are unsupported",
     ("pg_catalog", "pg_largeobject_metadata"): "large objects are unsupported",
     ("pg_catalog", "pg_parameter_acl"): "GRANT ON PARAMETER is unsupported",
-    ("pg_catalog", "pg_partitioned_table"): "partitioned tables are unsupported in v1 (Relation::partition_key is always None)",
     ("pg_catalog", "pg_publication"): "logical replication is unsupported",
     ("pg_catalog", "pg_publication_namespace"): "logical replication is unsupported",
     ("pg_catalog", "pg_publication_rel"): "logical replication is unsupported",

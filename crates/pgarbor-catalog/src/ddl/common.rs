@@ -483,8 +483,9 @@ impl<'a> CatalogTxn<'a> {
                 Some(f) => {
                     let word = match f.kind {
                         FuncKind::Procedure => "procedure",
-                        FuncKind::Aggregate => "aggregate",
-                        FuncKind::Function | FuncKind::Window => "function",
+                        // PG reports every pg_proc row that is not a procedure as OBJECT_FUNCTION
+                        // in ownership errors, aggregates included (`ALTER AGGREGATE ... RENAME`).
+                        FuncKind::Aggregate | FuncKind::Function | FuncKind::Window => "function",
                     };
                     (word, f.name.clone())
                 }

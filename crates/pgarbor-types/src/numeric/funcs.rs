@@ -134,6 +134,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             "hash_numeric_extended" => f_hash_numeric_extended,
             "numeric_fac" => f_factorial,
             "numeric_abs" => f_abs,
+            "numeric_inc" => f_inc,
             "numeric_sign" => f_sign,
             "numeric_round" => f_round,
             "numeric_trunc" => f_trunc,
@@ -296,6 +297,13 @@ num_binary!(f_log, transcendental::log);
 
 num_unary!(f_uminus, arith::neg);
 num_unary!(f_abs, arith::abs);
+
+/// `numeric_inc(x)`: `x + 1` through `add_var`, so the result keeps the scale of `x`; NaN and the
+/// infinities pass through `add` unchanged.
+fn f_inc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let a = nm(arg(args, 0)?)?;
+    Ok(Datum::Numeric(arith::add(a, &Numeric::from_i64(1))?))
+}
 num_unary!(f_sign, arith::sign);
 num_unary!(f_ceil, arith::ceil);
 num_unary!(f_floor, arith::floor);

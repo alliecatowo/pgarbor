@@ -96,7 +96,11 @@ fn not_found(env: &dyn TypeEnv, name: &str, left: Option<Oid>, right: Oid) -> Pg
         SqlState::UNDEFINED_FUNCTION,
         format!("operator does not exist: {}", op_signature(env, name, left, right)),
     )
-    .with_hint("No operator matches the given name and argument types. You might need to add explicit type casts.")
+    .with_hint(match left {
+        // PG `op_error`: a prefix operator has one argument type, so the hint is singular.
+        None => "No operator matches the given name and argument type. You might need to add an explicit type cast.",
+        Some(_) => "No operator matches the given name and argument types. You might need to add explicit type casts.",
+    })
 }
 
 fn ambiguous(env: &dyn TypeEnv, name: &str, left: Option<Oid>, right: Oid) -> PgError {

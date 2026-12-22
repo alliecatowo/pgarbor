@@ -243,6 +243,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterMaterializedView { if_exists, name, action } => {
             ddl_alter_other::bind_alter_matview(b, *if_exists, name, action)
         }
+        ExtraStatement::AlterMaterializedViewCmds { if_exists, name, cmds } => {
+            ddl_alter_other::bind_alter_matview_cmds(b, *if_exists, name, cmds)
+        }
         ExtraStatement::AlterIndex { if_exists, name, actions } => {
             ddl_alter::bind_alter_index_options(b, *if_exists, name, actions)
         }

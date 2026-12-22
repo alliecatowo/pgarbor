@@ -65,3 +65,41 @@ fn branch_subcommands_describe_themselves() {
         assert!(!about.is_empty(), "branch {name} has no description");
     }
 }
+
+fn check_args(cmd: &Command, path: &str, problems: &mut Vec<String>) {
+    for arg in cmd.get_arguments() {
+        let id = arg.get_id().as_str();
+        if id == "help" || id == "version" {
+            continue;
+        }
+        if arg.get_help().map_or(true, |h| h.to_string().trim().is_empty()) {
+            problems.push(format!("`{path}`: argument `{id}` has no description"));
+        }
+        for value in arg.get_possible_values() {
+            // Boolean flags report `true`/`false`, which need no description.
+            if matches!(value.get_name(), "true" | "false") {
+                continue;
+            }
+            if value.get_help().is_none() {
+                problems.push(format!(
+                    "`{path}`: value `{}` of `{id}` has no description",
+                    value.get_name()
+                ));
+            }
+        }
+    }
+    for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+        check_args(sub, &format!("{path} {}", sub.get_name()), problems);
+    }
+}
+
+#[test]
+fn every_option_and_value_has_a_description() {
+    let mut problems = Vec::new();
+    check_args(&Cli::command(), "pgarbor", &mut problems);
+    assert!(
+        problems.is_empty(),
+        "help descriptions are missing:\n{}",
+        problems.join("\n")
+    );
+}

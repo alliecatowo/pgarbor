@@ -11,7 +11,7 @@
 //!   hyperbolic `dsinh dcosh dtanh dasinh dacosh datanh`, `derf derfc dgamma dlgamma`;
 //! - `drandom` (`random()` = `ctx.session.random_f64()`), `drandom_normal(mean, stddev)` (Box-Muller from
 //!   two `random_f64` draws), `setseed` (arg outside [-1,1] → 22023
-//!   `setseed parameter %g is out of allowed range [-1,1]`; else `ctx.session.set_seed`, returns void = `Datum::Null`);
+//!   `setseed parameter %g is out of allowed range [-1,1]`; else `ctx.session.set_seed`, returns void = empty text, not NULL);
 //! - `width_bucket_float8`, `in_range_float{4,8}_float8`.
 //!
 //! Semantics (oracle-verified, PG `float_overflow_error` etc.):
@@ -1346,7 +1346,8 @@ fn setseed(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         ));
     }
     ctx.session.set_seed(seed);
-    Ok(Datum::Null)
+    // `void` is never SQL NULL: its output is the empty string (see `session_fns::void_result`).
+    Ok(Datum::Text(String::new()))
 }
 
 /// C `printf("%g", v)` with the default precision of 6.
@@ -1711,6 +1712,12 @@ mod tests {
             "22023",
             "setseed parameter 2 is out of allowed range [-1,1]",
         );
+    }
+
+    #[test]
+    fn setseed_returns_empty_void_not_null() {
+        // void is never SQL NULL: a non-NULL empty text renders as '' like PostgreSQL's void output.
+        assert_eq!(run(1599, &[Datum::Float8(0.5)]).unwrap(), Datum::Text(String::new()));
     }
 
     #[test]
