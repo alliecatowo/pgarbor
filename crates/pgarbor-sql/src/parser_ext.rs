@@ -1505,7 +1505,12 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
         let name = p.parse_object_name(false)?;
         if parens {
             p.expect_token(&Token::RParen)?;
-        } else {
+        }
+        // `name *` and `ONLY name` are separate productions: stop at a `*` following ONLY.
+        if only && p.peek_token().token == Token::Mul {
+            return Ok(None);
+        }
+        if !only {
             p.consume_token(&Token::Mul);
         }
         let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
@@ -1525,12 +1530,15 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
             p.expect_token(&Token::RParen)?;
         }
         match p.peek_token().token {
-            Token::Comma | Token::EOF => Ok((name, alias)),
+            Token::Comma | Token::EOF => Ok(Some((name, alias))),
             _ => p.expected("end of the relation", p.peek_token()),
         }
     });
-    if let Some((name, alias)) = cx.lift(simple)? {
-        return Ok(StatsFromAst::Relation { name, alias });
+    match cx.lift(simple)? {
+        Some(Some((name, alias))) => return Ok(StatsFromAst::Relation { name, alias }),
+        // The parser stands on the offending `*`.
+        Some(None) => return Err(cx.fail_here()),
+        None => {}
     }
     let r = cx.p.parse_table_and_joins();
     cx.lift(r)?;

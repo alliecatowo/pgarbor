@@ -208,3 +208,22 @@ fn routine_bodies_keep_returning_row_version_aliases() {
         assert_eq!(rows(&mut s,&format!("SELECT {name}()")),vec![vec![Datum::Int4(result)]], "{name}");
     }
 }
+
+#[test]
+fn create_statistics_rejects_a_star_after_only() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int,b int)");
+    for sql in [
+        "CREATE STATISTICS s ON a, b FROM ONLY t *",
+        "CREATE STATISTICS s ON a, b FROM ONLY (t) *",
+        "CREATE STATISTICS s ON a, b FROM ONLY t * AS x",
+    ] {
+        let e = s.simple_query(sql).unwrap_err();
+        assert_eq!(e.sqlstate.code(), "42601", "{sql}");
+        assert_eq!(e.message, "syntax error at or near \"*\"", "{sql}");
+        assert_eq!(e.position, Some(sql.find('*').unwrap() as u32 + 1), "{sql}");
+    }
+    execute(&mut s,"CREATE STATISTICS s1 ON a, b FROM ONLY t");
+    execute(&mut s,"CREATE STATISTICS s2 ON a, b FROM t * x");
+}
