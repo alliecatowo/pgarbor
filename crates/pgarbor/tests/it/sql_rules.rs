@@ -229,3 +229,22 @@ fn a_rule_action_reaches_domain_generated_and_argument_default_text() {
     let error = s.simple_query("INSERT INTO t VALUES (9)").expect_err("domain check");
     assert_eq!(error.sqlstate.code(), "23514", "{error:?}");
 }
+
+#[test]
+fn ddl_that_postgres_refuses_is_refused() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let code = |s: &mut pgarbor::Session, sql: &str| s.simple_query(sql).expect_err(sql).sqlstate.code().to_string();
+    execute(&mut s, "CREATE TYPE pt AS (x int, y text)");
+    execute(&mut s, "CREATE TABLE pts (p pt)");
+    execute(&mut s, "CREATE VIEW v1 AS SELECT (p).y AS yy FROM pts");
+    execute(&mut s, "CREATE VIEW v2 AS SELECT (p).* FROM pts");
+    assert_eq!(code(&mut s, "ALTER TYPE pt DROP ATTRIBUTE y"), "2BP01");
+    execute(&mut s, "ALTER TYPE pt DROP ATTRIBUTE y CASCADE");
+    assert!(rows(&mut s, "SELECT viewname FROM pg_views WHERE schemaname = 'public'").is_empty());
+    assert_eq!(code(&mut s, "CREATE FUNCTION h() RETURNS language_handler LANGUAGE sql AS 'select 1'"), "42P13");
+    execute(&mut s, "ALTER LANGUAGE plpgsql RENAME TO pl_renamed");
+    assert_eq!(code(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'begin return 1; end'"), "42704");
+    execute(&mut s, "DO $$ BEGIN NULL; END $$ LANGUAGE pl_renamed");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE pl_renamed AS 'begin return 1; end'");
+}

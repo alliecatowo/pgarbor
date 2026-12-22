@@ -54,6 +54,9 @@ use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
 
+use pgarbor_catalog::ObjectAddress;
+use pgarbor_common::Oid;
+
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_column_ref};
@@ -305,6 +308,7 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
         Some(i) => {
             let ty = attrs[i].ty;
             let number = field_number(i)?;
+            record_field_dependency(b, arg.ty.oid, number);
             Ok(BoundExpr::new(
                 ExprKind::FieldSelect(Box::new(FieldSelect { arg, field: number, field_name: name })),
                 ty,
@@ -321,6 +325,24 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
     }
 }
 
+/// A definition that selects a field depends on that column of the composite type, as PG records for
+/// a `FieldSelect`: DROP ATTRIBUTE / DROP COLUMN must see it. Inside a view expansion the view's own
+/// dependencies stand for it (from.rs).
+fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
+    if !b.expanding_views.is_empty() {
+        return;
+    }
+    let env: &dyn TypeEnv = b.env;
+    let base = registry::base_type(env, type_oid);
+    let Some(relid) = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID) else {
+        return;
+    };
+    let dep = ObjectAddress::column(relid, field);
+    if !b.deps.contains(&dep) {
+        b.deps.push(dep);
+    }
+}
+
 /// `(composite_expr).*` -> (field name, FieldSelect) pairs; used by `target`.
 pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Result<Vec<(String, BoundExpr)>> {
     let attrs = composite_attrs(b, &arg, "*", pos)?;
@@ -330,6 +352,7 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
             continue;
         }
         let number = field_number(i)?;
+        record_field_dependency(b, arg.ty.oid, number);
         let expr = BoundExpr::new(
             ExprKind::FieldSelect(Box::new(FieldSelect {
                 arg: arg.clone(),
