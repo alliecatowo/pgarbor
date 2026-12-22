@@ -8,7 +8,7 @@ use crate::btree::node::{
 use crate::btree::{delete::delete, insert::put, overflow::write_overflow};
 use crate::batch::WriteBatch;
 use crate::error;
-use crate::pager::{PageSink, PageSource};
+use crate::pager::{PageSink};
 use pgarbor_common::{PageId, PgError, Result};
 
 // CONTRACT
@@ -358,6 +358,7 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pager::PageSource;
     use crate::btree::node::decode_node;
     use crate::btree::read::{get, RangeIter};
     use crate::format::consts::{payload_capacity, PageKind};

@@ -37,7 +37,6 @@ use pgarbor_types::{Datum, TypeId};
 use crate::index_method;
 use crate::perm;
 use crate::runtime::Executor;
-use crate::txn::ExecTxn;
 
 /// Names of the procs this module implements (exact `pg_proc.proname`, all overloads).
 pub const EXEC_OWNED: &[&str] = &[
@@ -481,6 +480,7 @@ fn set_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Vec<Datum>
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use crate::txn::ExecTxn;
     use std::time::Duration;
 
     use pgarbor_catalog::ddl::spec::{CreateSequenceSpec, SequenceOptions};
@@ -738,7 +738,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-42"]
     fn nextval_requires_sequence_privilege() {
         let (mut txn, env, relid) = setup(default_opts());
         let _ = run_ex(&mut txn, env, |ex| call_named(ex, "nextval", &[Datum::Oid(relid)])).unwrap();

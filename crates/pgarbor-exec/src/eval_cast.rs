@@ -572,6 +572,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
 fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
     let sql = stored.sql.as_str();
     let env = se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let ctx = BindContext {
         env: &env,
@@ -618,7 +619,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn int4_to_int8_cast() {
         run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::INT4, TypeId::INT8, CastContext::Explicit)?;
@@ -631,7 +631,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn text_to_int4_failure_message() {
         let err = run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::TEXT, TypeId::INT4, CastContext::Explicit)?;
@@ -645,7 +644,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn array_element_and_slice() {
         run(|ex| {
             let elements = vec![int4(10), int4(20), int4(30)];
@@ -684,7 +682,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn row_field_select() {
         run(|ex| {
             let args = vec![

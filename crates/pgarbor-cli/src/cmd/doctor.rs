@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::FileArgs;
-use crate::ctx::{CliError, CliResult, Ctx};
+use crate::ctx::{CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::open_container_readonly;
 use crate::reports::{DoctorCheck, DoctorOutput};

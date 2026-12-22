@@ -48,6 +48,7 @@ pub fn run(ctx: &mut Ctx, args: &InspectArgs) -> CliResult<Exit> {
             head_seq: r.head_seq.0,
             snapshots: r.snapshots.iter().map(|s| s.label.clone()).collect(),
             space: space.map(|s| BranchSpaceRow { pages: s.pages, exclusive_pages: s.exclusive_pages, bytes: s.bytes, exclusive_bytes: s.exclusive_bytes }),
+            served: None,
         }
     }).collect::<Vec<_>>();
     let page = if let Some(n) = args.page {

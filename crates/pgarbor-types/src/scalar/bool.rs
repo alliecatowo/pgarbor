@@ -390,7 +390,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-49 (compare::pg_hash_uint32)"]
     fn hash_fixtures() {
         with_ctx(|_, fctx| {
             // hash_uint32 is PG's lookup3 port; values checked centrally against PG 18.6.

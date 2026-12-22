@@ -92,7 +92,7 @@ pub fn choose_method(
             (true, Some(_)) if scram => AuthMethod::Scram,
             (true, Some(_)) if md5 => AuthMethod::Md5,
             (true, Some(_)) => AuthMethod::Trust,
-            (false, Some(v)) if scram => AuthMethod::Scram,
+            (false, Some(_)) if scram => AuthMethod::Scram,
             (false, Some(_)) if md5 => AuthMethod::Md5,
             (false, _) => return Err(pg_hba_error(peer, user, database)),
         },

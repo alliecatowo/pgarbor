@@ -663,7 +663,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn commit_outside_block_warns_and_tags_commit() {
         let mut s = session();
         let out = s.simple_query_raw("COMMIT");
@@ -674,7 +673,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn savepoint_outside_block_is_25p01() {
         let mut s = session();
         let out = s.simple_query_raw("SAVEPOINT a");
@@ -684,7 +682,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn begin_twice_warns_25001() {
         let mut s = session();
         let out = s.simple_query_raw("BEGIN; BEGIN");
@@ -694,7 +691,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn error_in_block_fails_until_rollback() {
         let mut s = session();
         let out = s.simple_query_raw("BEGIN; SELECT 1/0; SELECT 1");
@@ -707,7 +703,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn rollback_to_savepoint_leaves_failed_state() {
         let mut s = session();
         let out = s.simple_query_raw("BEGIN; SAVEPOINT a; SELECT 1/0");

@@ -136,13 +136,11 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
-    let _copy_handle = match crate::copy::install(&mut session, &shared_io) {
-        Ok(handle) => Some(handle),
-        Err(_) => None,
-    };
+    let copy_handle = crate::copy::install(&mut session, &shared_io);
     let mut ctx = crate::session_loop::SessionCtx::new(
         std::rc::Rc::clone(&shared_io), shared, &initial_params,
     );
+    ctx.copy = Some(copy_handle);
     let outcome = catch_unwind(AssertUnwindSafe(|| crate::session_loop::run(&mut ctx, &mut session)));
     match outcome {
         Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}

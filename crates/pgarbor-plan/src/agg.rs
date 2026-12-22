@@ -650,7 +650,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-13"]
     fn plain_count_star_physical() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {
@@ -681,7 +680,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-12"]
     fn grouped_input_hashes_without_order() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {

@@ -279,28 +279,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn standalone_common_types() {
         let v = bind("values (1,'a'),(2,'b')", None).ok().expect("binds");
         assert_eq!(v.types, vec![TypeId::INT4, TypeId::TEXT]);
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn standalone_numeric_column() {
         let v = bind("values (1),(2.5)", None).ok().expect("binds");
         assert_eq!(v.types, vec![TypeId::NUMERIC]);
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg)"]
     fn standalone_length_mismatch() {
         let err = bind("values (1),(1,2)", None).err().expect("mismatch");
         assert_eq!(err.message, "VALUES lists must all be the same length");
     }
 
     #[test]
-    #[ignore = "needs SQL-10 (expr::bind_arg) and SQL-09 (coerce)"]
     fn insert_default_maps_to_set_to_default() {
         let targets = int_text_targets();
         let v = bind("values (1, default)", Some(&targets[..])).ok().expect("binds");

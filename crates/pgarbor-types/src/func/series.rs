@@ -407,14 +407,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-10"]
     fn numeric_fractional_start() {
         let rows = collect(GS_NUMERIC_2, &[Datum::Numeric(num("1.5")), Datum::Numeric(num("3"))]).unwrap();
         assert_eq!(rows, vec![Datum::Numeric(num("1.5")), Datum::Numeric(num("2.5"))]);
     }
 
     #[test]
-    #[ignore = "needs TYP-28"]
     fn timestamp_by_one_day_is_inclusive() {
         let day = 86_400 * USECS_PER_SEC;
         let rows = collect(
@@ -426,7 +424,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-28"]
     fn timestamptz_session_utc_by_one_day() {
         let day = 86_400 * USECS_PER_SEC;
         let rows = collect(
@@ -475,7 +472,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-25"]
     fn timestamptz_unknown_zone_is_22023() {
         let err = collect(
             GS_TIMESTAMPTZ_ZONE,

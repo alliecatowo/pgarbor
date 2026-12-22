@@ -454,7 +454,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn project_set_lock_step_pads_with_null() {
         with_ex(|ex| {
             let mut op = ProjectSetOp {
@@ -477,7 +476,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn project_set_repeats_non_set_expression() {
         with_ex(|ex| {
             let mut op = ProjectSetOp {
@@ -493,7 +491,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn project_set_unnest_of_null_array_yields_no_rows() {
         with_ex(|ex| {
             let arr_ty = TypeId::INT4_ARRAY;
@@ -509,7 +506,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn function_scan_rows_from_pads_with_null() {
         with_ex(|ex| {
             let mut op = func_scan(vec![item(gen_series(1, 3)), item(gen_series(1, 2))], false);
@@ -526,7 +522,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn function_scan_with_ordinality_numbers_rows() {
         with_ex(|ex| {
             let mut op = func_scan(vec![item(gen_series(1, 2))], true);
@@ -539,7 +534,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn function_scan_strict_null_argument_yields_no_rows() {
         with_ex(|ex| {
             let call = srf(GENERATE_SERIES_INT4, "generate_series", vec![null_of(TypeId::INT4), int4(3)], TypeId::INT4);
@@ -549,7 +543,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 and EXE-08"]
     fn function_scan_rescan_restarts_and_resets_ordinality() {
         with_ex(|ex| {
             let mut op = func_scan(vec![item(gen_series(1, 2))], true);

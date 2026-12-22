@@ -1218,7 +1218,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43 (deparse_expr)"]
     fn annotate_constant_scan_filter() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let options = PlanOptions { for_explain: true, ..PlanOptions::default() };

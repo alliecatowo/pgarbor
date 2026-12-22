@@ -19,14 +19,16 @@ use super::context::{Binder, ExprCtx};
 use super::expr::bind_boolean;
 use super::from::bind_from_clause;
 use super::insert;
+use super::rls::{self, RlsCmd};
 use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
-use super::update_delete::{bind_assignments, plain_table_target};
 use super::insert_target::InsertCol;
 use super::returning::{bind_returning, BoundReturning};
+use super::update_delete::{bind_assignments, over_target, plain_table_target};
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
+    WcoKind,
     AccessNeeded, BoundExpr, BoundMerge, BoundMergeWhen, BoundStatement, FromItem, MergeActionKind, MergeMatchKind,
     RangeColumn, RangeEntry, RangeKind, TargetTable,
 };
@@ -206,6 +208,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         set_visibility(b, *rt, true, true)?;
     }
 
+    let mut target = target;
+    let target_quals = apply_rls(b, &mut target, target_rt, &whens, !returning.items.is_empty())?;
+
     Ok(BoundMerge {
         target,
         target_rt,
@@ -213,13 +218,51 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         ctes: Vec::new(),
         source,
         join_condition,
-        target_quals: Vec::new(),
+        target_quals,
         whens,
         returning: returning.items,
         action_rt,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
     })
+}
+
+/// Row-level security for a MERGE table target (PG `get_row_security_policies`, CMD_MERGE): the SELECT
+/// quals filter the target rows that can match (returned); UPDATE/DELETE USING quals are error checks
+/// on the matched row; INSERT/UPDATE get WITH CHECKs. An inserted row must pass the SELECT policies
+/// only when RETURNING shows it.
+fn apply_rls(
+    b: &mut Binder,
+    target: &mut TargetTable,
+    target_rt: u32,
+    whens: &[BoundMergeWhen],
+    returns: bool,
+) -> Result<Vec<BoundExpr>> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(target.oid) else { return Ok(Vec::new()) };
+    if !rls::rls_active(b, rel)? {
+        return Ok(Vec::new());
+    }
+    let access = &entry_mut(b, target_rt)?.access;
+    let reads = access.select || !access.select_cols.is_empty();
+    let has = |f: fn(&MergeActionKind) -> bool| whens.iter().any(|w| f(&w.action));
+    if has(|a| matches!(a, MergeActionKind::Update { .. })) {
+        target.wco.extend(rls::existing_row_checks(b, rel, RlsCmd::Update, WcoKind::RlsMergeUpdate, false)?);
+        target.wco.extend(rls::target_wcos(b, rel, RlsCmd::Update, reads)?);
+    }
+    if has(|a| matches!(a, MergeActionKind::Delete)) {
+        target.wco.extend(rls::existing_row_checks(b, rel, RlsCmd::Delete, WcoKind::RlsMergeDelete, false)?);
+    }
+    if has(|a| matches!(a, MergeActionKind::Insert { .. })) {
+        target.wco.extend(rls::target_wcos(b, rel, RlsCmd::Insert, returns)?);
+    }
+    let mut quals = Vec::new();
+    if reads {
+        for q in rls::target_quals(b, rel, RlsCmd::Select, false)? {
+            quals.push(over_target(q, target_rt)?);
+        }
+    }
+    Ok(quals)
 }
 
 fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, target_rt: u32) -> Result<MergeActionKind> {
