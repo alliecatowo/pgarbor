@@ -176,7 +176,10 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    let common = select_common_type(env, &oids_in, context).map_err(|e| {
+        let at = mismatch_argument(env, &oids_in, context);
+        diag::with_position(e, args.get(at).and_then(|a| a.pos))
+    })?;
     let typmod = select_common_typmod(&types_in, common)?;
     verify_common_type(env, &oids_in, common, context)?;
     let target = TypeId::new(common, typmod);
@@ -193,6 +196,14 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
         }
     }
     Ok((out, target))
+}
+
+/// Index of the argument PostgreSQL blames for a failed common-type selection: the first one whose
+/// prefix has no common type (the loop in `select_common_type` fails when it reaches that argument).
+fn mismatch_argument(env: &dyn TypeEnv, oids: &[Oid], context: &str) -> usize {
+    (1..oids.len())
+        .find(|&i| select_common_type(env, &oids[..=i], context).is_err())
+        .unwrap_or(oids.len().saturating_sub(1))
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare
