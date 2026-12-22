@@ -128,9 +128,13 @@ pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q
     // The parser stands `~` in for operators sqlparser cannot quantify; the source has the real one.
     let written = match op {
         BinaryOperator::PGRegexMatch => op_pos.and_then(|pos| {
-            let symbol: String = b.src.text().chars().skip((pos as usize).saturating_sub(1))
+            let mut symbol: String = b.src.text().chars().skip((pos as usize).saturating_sub(1))
                 .take_while(|c| "+-*/<>=~!@#%^&|`?".contains(*c))
                 .collect();
+            // An operator ends where a comment starts (scan.l).
+            if let Some(comment) = [symbol.find("/*"), symbol.find("--")].into_iter().flatten().min() {
+                symbol.truncate(comment);
+            }
             (!symbol.is_empty() && symbol != "~").then_some(symbol)
         }),
         _ => None,
