@@ -552,6 +552,7 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
         .with_committed(cx.se.env.committed().cloned())
+        .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(cx.se.env.shared_record_shapes());
     cx.se.env = env;
     cx.stmt.tables.borrow_mut().clear();

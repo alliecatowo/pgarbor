@@ -34,7 +34,7 @@
 //! (`StoreRelCheck`, `StoreAttrDefault`), `src/backend/parser/parse_expr.c`.
 use pgarbor_catalog::model::common::ObjClass;
 use pgarbor_catalog::model::{GeneratedKind, RelKind, Relation};
-use pgarbor_catalog::{ObjectAddress, StoredCast, StoredExpr};
+use pgarbor_catalog::{CatalogEnv, ObjectAddress, StoredCast, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_types::cast::{CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_cast, CastContext, CastMethod};
@@ -518,7 +518,7 @@ fn internal_stored(e: PgError) -> PgError {
 
 /// The text of a domain CHECK, whose one column is the value being checked: PostgreSQL writes it as the
 /// keyword `VALUE`, unquoted, which folds back to the `value` scope column when the text is bound again.
-pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<String> {
+pub(crate) fn deparse_domain_check(env: &CatalogEnv, bound: &BoundExpr, opts: DeparseOptions) -> Result<String> {
     struct DomainValue;
     impl ColumnNamer for DomainValue {
         fn column(&self, col: &ColumnRef) -> Option<String> {
@@ -531,7 +531,21 @@ pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<Stri
             None
         }
     }
-    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &DomainValue, opts };
+    nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
+}
+
+/// `bound`, an expression over the columns of `rel` or, without one, over none, printed for `env`.
+pub(crate) fn print_relation_expr(
+    env: &CatalogEnv,
+    bound: &BoundExpr,
+    rel: Option<&Relation>,
+    opts: DeparseOptions,
+) -> Result<String> {
+    let names = |attnum: i16| rel.and_then(|r| r.column(attnum)).map(|c| c.name.clone());
+    let table = rel.map(|r| r.name.as_str());
+    let namer = StoredColumnNamer { table, names: &names, row: table.map(quote_identifier).transpose()? };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts };
     nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
 }
 

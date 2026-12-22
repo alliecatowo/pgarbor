@@ -325,6 +325,7 @@ pub(crate) fn with_restricted_search_path<T>(
         .with_check_function_bodies(caller.check_function_bodies())
         .with_icu_validation_level(caller.icu_validation_level())
         .with_committed(caller.committed().cloned())
+        .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.
     cx.se.guc.push_nest()?;
