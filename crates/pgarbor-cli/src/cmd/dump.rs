@@ -272,6 +272,10 @@ struct ColumnDdl {
     /// Relations that table creation has yet to make: the tables whose row types the column has,
     /// and those the generation expression names.
     needs: Vec<String>,
+    /// Other tables whose row types the generation expression uses, which needs all their fields.
+    needs_complete: Vec<String>,
+    /// The table whose row type, or array of it, is the column's type.
+    row_type: Option<String>,
     /// Columns of the same table the generation expression reads.
     reads: Vec<i32>,
     /// Oid of the column's identity sequence and the statement that creates it.
@@ -286,12 +290,15 @@ struct TableDdl {
 /// Emit table DDL so that everything a column uses exists before it. A table is created
 /// whole when possible, since only `CREATE TABLE` accepts a generated column that reads a later
 /// one. A table waiting on something that depends on its own existence is created up to such a
-/// column and completed with `ADD COLUMN`, which keeps the column order. Tables for which neither
-/// works are returned.
+/// column and completed with `ADD COLUMN`, which keeps the column order. A row type is complete
+/// once its table has every column and the row types of those columns are complete too. Tables for
+/// which neither works are returned.
 fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
     let mut created = std::collections::HashSet::<&str>::new();
-    let ready = |c: &ColumnDdl, created: &std::collections::HashSet<&str>| {
+    let mut complete = std::collections::HashSet::<&str>::new();
+    let ready = |c: &ColumnDdl, created: &std::collections::HashSet<&str>, complete: &std::collections::HashSet<&str>| {
         c.needs.iter().all(|oid| created.contains(oid.as_str()))
+            && c.needs_complete.iter().all(|oid| complete.contains(oid.as_str()))
     };
     // Number of columns of each table emitted so far; `None` until the table exists.
     let mut emitted: Vec<Option<usize>> = vec![None; tables.len()];
@@ -309,9 +316,14 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
     }
     loop {
         let mut progressed = false;
+        for (table, done) in tables.iter().zip(&emitted) {
+            if *done == Some(table.columns.len()) && table.columns.iter().all(|c| c.row_type.as_deref().is_none_or(|oid| complete.contains(oid))) {
+                progressed |= complete.insert(table.oid.as_str());
+            }
+        }
         for (table, done) in tables.iter().zip(&mut emitted) {
             match done {
-                None if table.columns.iter().all(|c| ready(c, &created)) => {
+                None if table.columns.iter().all(|c| ready(c, &created, &complete)) => {
                     create(table, table.columns.len(), text);
                     created.extend(provides(table, table.columns.len()));
                     *done = Some(table.columns.len());
@@ -319,7 +331,7 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
                 }
                 None => {}
                 Some(count) => {
-                    while let Some(column) = table.columns.get(*count).filter(|c| ready(c, &created)) {
+                    while let Some(column) = table.columns.get(*count).filter(|c| ready(c, &created, &complete)) {
                         text.push_str(&format!("ALTER TABLE {} ADD COLUMN {};\n", table.qualified, column.def));
                         if let Some((oid, ddl)) = &column.identity {
                             text.push_str(ddl);
@@ -342,7 +354,7 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
             let columns = &table.columns;
             let count = (0..columns.len()).rev().find(|&count| {
                 let (head, tail) = columns.split_at(count);
-                head.iter().all(|c| ready(c, &created) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
+                head.iter().all(|c| ready(c, &created, &complete) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
                     && tail.iter().all(|c| c.reads.iter().all(|read| *read <= c.attnum))
             })?;
             Some((index, count))
@@ -429,9 +441,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     // A table's row type, and the array of it, exist once the table does.
     let row_types=text_rows(s,"SELECT t.oid, c.oid FROM pg_type t LEFT JOIN pg_type e ON e.oid=t.typelem JOIN pg_class c ON c.reltype=COALESCE(e.oid,t.oid) WHERE c.oid>=16384 AND c.relkind='r'")?
         .iter().map(|r|Ok((required(r,0)?.to_owned(),required(r,1)?.to_owned()))).collect::<CliResult<std::collections::HashMap<_,_>>>()?;
+    // Per column default: the tables whose row types its expression uses.
+    let mut type_needs=std::collections::HashMap::<String,Vec<String>>::new();
     for row in text_rows(s,"SELECT objid, refobjid FROM pg_depend WHERE classid=2604 AND refclassid=1247")? {
         if let Some(table)=row_types.get(required(&row,1)?) {
-            relation_needs.entry(required(&row,0)?.to_owned()).or_default().push(table.clone());
+            type_needs.entry(required(&row,0)?.to_owned()).or_default().push(table.clone());
         }
     }
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
@@ -444,6 +458,12 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
         let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum, a.atttypid FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
         let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
+        let mut column_types=std::collections::HashMap::<i32,String>::new();
+        for col in &columns {
+            if let Some(table)=row_types.get(required(col,8)?) {
+                column_types.insert(required(col,7)?.parse().map_err(|_|CliError::internal("invalid column number"))?,table.clone());
+            }
+        }
         for col in columns {
             let name=required(&col,0)?.to_owned();
             let identity=match required(&col,4)? {"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
@@ -456,7 +476,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
                 def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
             } else if let Some(default)=expression {
-                if needs.is_some() {
+                if needs.is_some() || default_oid.is_some_and(|oid|type_needs.contains_key(oid)) {
                     let delayed=if default_oid.is_some_and(|oid|index_needs.contains(oid)) {&mut index_defaults} else {&mut delayed_defaults};
                     delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
@@ -481,8 +501,20 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 Some(oid)=>(needs.cloned().unwrap_or_default(),column_reads.get(oid).cloned().unwrap_or_default()),
                 None=>Default::default(),
             };
-            needs.extend(row_types.get(required(&col,8)?).cloned());
-            ddl_columns.push(ColumnDdl {def,attnum,needs,reads,identity:identity_ddl.filter(|_|!args.data_only)});
+            let row_type=column_types.get(&attnum).cloned();
+            needs.extend(row_type.clone());
+            // A generation expression may build, or take apart, the values of its own column and
+            // of those it reads. A table's own row type cannot be complete before the column is.
+            let mut needs_complete=Vec::new();
+            if let Some(default)=default_oid.filter(|_|generated.is_some()) {
+                let own=oid.to_string();
+                let used=type_needs.get(default).into_iter().flatten()
+                    .chain(std::iter::once(&attnum).chain(&reads).filter_map(|n|column_types.get(n)));
+                for table in used {
+                    if *table==own {needs.push(table.clone());} else {needs_complete.push(table.clone());}
+                }
+            }
+            ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});
         }
         let zero_columns=ddl_columns.is_empty();
         if !args.data_only {

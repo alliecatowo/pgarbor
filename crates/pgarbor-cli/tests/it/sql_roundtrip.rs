@@ -359,3 +359,32 @@ fn dump_creates_tables_before_columns_and_expressions_using_their_row_types() {
         assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
     }
 }
+
+#[test]
+fn dump_completes_row_types_before_expressions_that_use_them() {
+    let c=Cli::new();c.init();
+    for sql in [
+        // `z` names itself, so it is created before its last column, which `a`, `b` and `d` need.
+        "CREATE TABLE a(x int); CREATE TABLE b(x int); CREATE TABLE d(x int); CREATE TABLE y(n int); CREATE TABLE z(x int)",
+        "ALTER TABLE z ADD COLUMN g regclass GENERATED ALWAYS AS ('z'::regclass) STORED",
+        "ALTER TABLE y ADD COLUMN inner_z z",
+        "ALTER TABLE a ADD COLUMN r z GENERATED ALWAYS AS (ROW(x, NULL::regclass)::z) STORED",
+        "ALTER TABLE b ADD COLUMN r boolean GENERATED ALWAYS AS (ROW(x, NULL::regclass)::z IS NULL) STORED",
+        // `y` is only complete once the row type of its column is.
+        "ALTER TABLE d ADD COLUMN r y GENERATED ALWAYS AS (ROW(x, ROW(x, NULL::regclass))::y) STORED",
+        "INSERT INTO a(x) VALUES (1); INSERT INTO b(x) VALUES (2); INSERT INTO d(x) VALUES (3)",
+    ] {
+        json_ok(c.sql("main",sql));
+    }
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    let rows=|db,sql|json_ok(c.run(&["--json","exec",db,"-c",sql]))["statements"][0]["rows"].clone();
+    for sql in [
+        "SELECT a.r::text, b.r, d.r::text FROM a, b, d",
+        "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'b'::regclass, 'd'::regclass, 'y'::regclass, 'z'::regclass) AND attnum > 0 ORDER BY 1, attnum",
+    ] {
+        assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
+    }
+}
