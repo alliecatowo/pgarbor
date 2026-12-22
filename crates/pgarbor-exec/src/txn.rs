@@ -176,9 +176,18 @@ pub fn kv_scan_vec(
 }
 
 /// ROW EXCLUSIVE on a sequence being advanced (PG `init_sequence`), so ALTER SEQUENCE and DROP wait.
-/// After a wait the caller's sequence parameters may be stale: the statement starts again.
-fn lock_sequence(txn: &mut impl ExecTxn, relid: RelId) -> Result<()> {
-    txn.lock_relation(relid, LockMode::RowExclusive, WaitPolicy::Block)?;
+/// After a wait the caller's sequence parameters may be stale: the statement starts again. Unlike DML
+/// this does not look at the catalog otherwise: `nextval` keeps working in an older snapshot.
+fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
+    kv.txn().check_not_failed()?;
+    let mode = LockMode::RowExclusive;
+    if kv.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
+        return Ok(());
+    }
+    kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
+    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().snapshot_matches_head(None)? {
+        return Err(crate::error::catalog_retry());
+    }
     Ok(())
 }
 
