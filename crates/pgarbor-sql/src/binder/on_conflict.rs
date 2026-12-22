@@ -219,17 +219,17 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
             ))
         }
     };
-    if constraint.index == 0 {
-        return Err(PgError::new(
-            SqlState::WRONG_OBJECT_TYPE,
-            "constraint in ON CONFLICT clause has no associated index",
-        ));
-    }
     let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
     if super::plhook::defer_arbiter_inference(b.src) {
         // PG looks only the name up at parse analysis; `infer_arbiter_indexes` and the executor
         // check the index itself.
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
+    if constraint.index == 0 {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            "constraint in ON CONFLICT clause has no associated index",
+        ));
     }
     let idx = match snap.index(constraint.index) {
         Some(i) if i.valid => i,

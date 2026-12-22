@@ -169,3 +169,15 @@ fn paths_and_polygons_have_a_physical_size() {
         vec![vec![Datum::Int4(45)], vec![Datum::Int4(85)]]
     );
 }
+
+#[test]
+fn routine_bodies_defer_the_missing_constraint_index_until_execution() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int CONSTRAINT positive CHECK(a>0))");
+    execute(&mut s,"CREATE PROCEDURE p() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT positive DO NOTHING'");
+    execute(&mut s,"CREATE PROCEDURE q() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES(2) ON CONFLICT ON CONSTRAINT positive DO NOTHING; END");
+    for call in ["CALL p()","CALL q()","INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT positive DO NOTHING"] {
+        assert_eq!(s.simple_query(call).unwrap_err().sqlstate.code(), "42809", "{call}");
+    }
+}
