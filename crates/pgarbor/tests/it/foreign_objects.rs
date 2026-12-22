@@ -347,3 +347,25 @@ fn a_function_named_options_is_not_an_options_action() {
         expect(&mut s, sql, "42809", &format!("ALTER action {action} cannot be performed on relation \"t\""));
     }
 }
+
+#[test]
+fn drop_owned_revokes_grants_on_objects_it_does_not_drop() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ROLE g;
+         CREATE FOREIGN DATA WRAPPER w;
+         CREATE SERVER s FOREIGN DATA WRAPPER w;
+         GRANT USAGE ON FOREIGN DATA WRAPPER w TO g;
+         GRANT USAGE ON FOREIGN SERVER s TO g;
+         CREATE TRUSTED LANGUAGE l HANDLER plpgsql_call_handler;
+         GRANT USAGE ON LANGUAGE l TO g;
+         DROP OWNED BY g",
+    );
+    let left = "SELECT (SELECT count(*) FROM aclexplode((SELECT fdwacl FROM pg_foreign_data_wrapper)) WHERE grantee = 'g'::regrole) \
+                + (SELECT count(*) FROM aclexplode((SELECT srvacl FROM pg_foreign_server)) WHERE grantee = 'g'::regrole)";
+    assert_eq!(rows(&mut s, left), ["0"]);
+    // The role can go only once no ACL names it, the one of the language included.
+    run(&mut s, "DROP ROLE g");
+}
