@@ -91,7 +91,8 @@ fn command_mode(cmd: &AlterTableCmd) -> LockMode {
         }
         | AlterTableCmd::SetOptions { .. }
         | AlterTableCmd::ValidateConstraint { .. }
-        | AlterTableCmd::ClusterOn { .. } => LockMode::ShareUpdateExclusive,
+        | AlterTableCmd::ClusterOn { .. }
+        | AlterTableCmd::AttachPartition { .. } => LockMode::ShareUpdateExclusive,
         AlterTableCmd::AddConstraint(spec) if matches!(spec.kind, ConstraintSpecKind::ForeignKey { .. }) => {
             LockMode::ShareRowExclusive
         }
@@ -115,6 +116,9 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
     lock_relation(cx, table, mode)?;
     // Adding a foreign key also locks the referenced table against writers.
     for cmd in commands {
+        if let AlterTableCmd::AttachPartition { child, .. } = cmd {
+            lock_relation(cx, *child, LockMode::AccessExclusive)?;
+        }
         let AlterTableCmd::AddConstraint(spec) = cmd else { continue };
         if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
             lock_relation(cx, *ref_table, LockMode::ShareRowExclusive)?;

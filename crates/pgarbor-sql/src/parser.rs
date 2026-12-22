@@ -1292,36 +1292,6 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Name of the marker that stands for `ONLY` in `CREATE INDEX ... ON ONLY table`.
-pub const INDEX_ONLY_MARKER: &str = "\0pgarbor index only";
-
-/// sqlparser has no `ON ONLY` for CREATE INDEX: `ON ONLY t` becomes `ON "<marker>".t`, which
-/// `binder::ddl_index` unwraps.
-fn create_index_only(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> =
-        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
-    if word(0).as_deref() != Some("CREATE") || word(index_at).as_deref() != Some("INDEX") {
-        return toks;
-    }
-    let Some(on) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return toks };
-    if word(on + 1).as_deref() != Some("ONLY") || !matches!(sig.get(on + 2).map(|&i| &toks[i].token), Some(Token::Word(_))) {
-        return toks;
-    }
-    let at = sig[on + 1];
-    toks[at].token =
-        Token::Word(Word { value: INDEX_ONLY_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword });
-    let span = toks[at].span;
-    // The space after ONLY becomes the dot.
-    if let Some(next) = toks.get_mut(at + 1).filter(|t| matches!(t.token, Token::Whitespace(_))) {
-        next.token = Token::Period;
-    } else {
-        toks.insert(at + 1, TokenWithSpan::new(Token::Period, span));
-    }
-    toks
-}
-
 /// gram.y `CREATE ... RECURSIVE VIEW qualified_name '(' columnList ')' AS`: a recursive view written
 /// without its column list fails with a syntax error at the `AS` that follows the name.
 fn recursive_view_needs_columns(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
@@ -5996,7 +5966,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = notify_dollar_payload(&toks);
     let toks = table_storage_clauses(&toks)?;
     let toks = alter_column_type_collation(toks);
-    let toks = create_index_only(toks);
     let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);

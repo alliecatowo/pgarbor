@@ -273,6 +273,12 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
             ddl_alter::bind_alter_index_rename(b, *if_exists, name, new_name)
         }
+        ExtraStatement::AttachPartition { if_exists, name, partition, for_values } => {
+            ddl_alter::bind_attach_partition(b, *if_exists, name, partition, for_values)
+        }
+        ExtraStatement::AttachIndexPartition { name, partition } => {
+            ddl_alter::bind_attach_index_partition(b, name, partition)
+        }
         ExtraStatement::AlterView { if_exists, name, actions } => {
             ddl_alter::bind_alter_view_options(b, *if_exists, name, actions)
         }

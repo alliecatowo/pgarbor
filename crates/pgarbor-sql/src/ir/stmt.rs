@@ -416,6 +416,10 @@ pub struct BoundTruncate {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableCmd {
+    /// ATTACH PARTITION: `child` becomes the partition of the altered table described by `of`.
+    AttachPartition { child: Oid, of: Box<pgarbor_catalog::ddl::spec::PartitionOfSpec> },
+    /// ALTER INDEX ... ATTACH PARTITION: `index` becomes a partition of the altered index.
+    AttachIndexPartition { index: Oid },
     /// `add_column(table, &spec, if_not_exists)`.
     AddColumn { spec: ColumnSpec, if_not_exists: bool },
     /// `drop_column(table, name, behavior, missing_ok)`.

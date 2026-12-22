@@ -376,6 +376,8 @@ fn apply_command(
         AlterTableCmd::DropIdentity { column, missing_ok } => {
             ddl.drop_identity(table, column, *missing_ok)?;
         }
+        AlterTableCmd::AttachPartition { child, of } => ddl.attach_partition(table, *child, of)?,
+        AlterTableCmd::AttachIndexPartition { index } => ddl.attach_index_partition(table, *index)?,
         AlterTableCmd::SetExpression { column, expr } => {
             ddl.set_generation_expression(table, column, expr.clone())?;
             let (attnum, stored) = column_info(ddl, table, column)?;

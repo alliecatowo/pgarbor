@@ -382,6 +382,10 @@ pub enum ExtraStatement {
     AlterIndexAllInTablespace { from: Ident, to: Ident },
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (the form without `IF EXISTS` stays with sqlparser).
     AlterIndexRename { if_exists: bool, name: ObjectName, new_name: Ident },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name ATTACH PARTITION partition {FOR VALUES ... | DEFAULT}`.
+    AttachPartition { if_exists: bool, name: ObjectName, partition: ObjectName, for_values: Box<sqlparser::ast::ForValues> },
+    /// `ALTER INDEX name ATTACH PARTITION partition`.
+    AttachIndexPartition { name: ObjectName, partition: ObjectName },
     /// `ALTER VIEW [IF EXISTS] name action [, action ...]` with `SET (..)` / `RESET (..)`.
     AlterView { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
     /// `ALTER VIEW [IF EXISTS] name ALTER [COLUMN] c SET DEFAULT e | DROP DEFAULT` (PG `AT_ColumnDefault`
