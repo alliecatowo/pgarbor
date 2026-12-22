@@ -470,6 +470,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
         }
+        S::Reset(Some(name)) if name == "role" => {
+            set_setting(cx, name, "none", false)?;
+            Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
+        }
         S::Reset(_)
         | S::Show(None)
         | S::Prepare(_)
