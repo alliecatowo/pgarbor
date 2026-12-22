@@ -295,6 +295,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterTableCluster { if_exists, name, index } => {
             ddl_alter::bind_alter_table_cluster(b, *if_exists, name, index.as_ref())
         }
+        ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit } => {
+            ddl_alter::bind_alter_table_inherit(b, *if_exists, name, parent, *inherit)
+        }
         ExtraStatement::AlterTypeOwner { name, role } => ddl_alter_other::bind_alter_type_owner(b, name, role),
         ExtraStatement::AlterViewOwner { if_exists, name, role } => {
             ddl_alter_other::bind_alter_view_owner(b, *if_exists, name, role)
