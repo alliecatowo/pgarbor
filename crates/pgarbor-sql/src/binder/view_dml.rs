@@ -687,49 +687,67 @@ fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
     }
 }
 
+/// Replace every reference to a view column of range entry `rt`, at any sub-query depth, by the
+/// base-table expression behind that column.
+fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Result<()> {
+    super::rule_walk::walk_expr(expr, 0, &mut |e: &mut BoundExpr, depth: u32| -> Result<bool> {
+        let attnum = match &e.kind {
+            ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum >= 1 => c.attnum,
+            _ => return Ok(false),
+        };
+        let column = (attnum as usize).checked_sub(1).and_then(|i| info.col_exprs.get(i).cloned().flatten());
+        let Some(mut column) = column.filter(|c| !c.contains_sublink()) else {
+            return Err(PgError::unimplemented("SQL-25", "this view column in ON CONFLICT"));
+        };
+        super::rule_walk::walk_expr(&mut column, 0, &mut |inner: &mut BoundExpr, _| -> Result<bool> {
+            if let ExprKind::Column(c) = &mut inner.kind {
+                if c.levels_up == 0 {
+                    c.levels_up = depth;
+                    c.rt_index = rt;
+                }
+            }
+            Ok(false)
+        })?;
+        *e = column;
+        Ok(true)
+    })
+}
+
 /// Move `ON CONFLICT` of an INSERT through a view onto the base table (PG `rewriteTargetView`): the
 /// inference columns, the SET targets and the `excluded` references name view columns. References to the
 /// existing row are already bound to base columns.
 fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins: &mut BoundInsert) -> Result<()> {
     let Some(oc) = ins.on_conflict.as_mut() else { return Ok(()) };
     if let ArbiterSpec::Inferred { elements, predicate } = &mut oc.arbiter.spec {
+        // The inference elements and predicate were bound over the view's columns (rt 1).
         let mut attnums: Vec<i16> = Vec::with_capacity(elements.len());
+        let mut exprs: Vec<BoundExpr> = Vec::new();
         for element in elements.iter_mut() {
-            let (view_attnum, ty) = match &element.kind {
-                ExprKind::Column(c) if c.levels_up == 0 && c.attnum >= 1 && predicate.is_none() => (c.attnum, element.ty),
-                _ => {
-                    return Err(PgError::unimplemented(
-                        "SQL-25",
-                        "ON CONFLICT inference expressions and predicates on a view",
-                    ))
+            substitute_view_columns(info, element, 1)?;
+            match &element.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.attnum >= 1 => {
+                    if !attnums.contains(&c.attnum) {
+                        attnums.push(c.attnum);
+                    }
                 }
-            };
-            let Some(attnum) = info.base_attnum(view_attnum) else {
-                return Err(PgError::unimplemented("SQL-25", "ON CONFLICT inference on a computed view column"));
-            };
-            *element = BoundExpr::column(0, 1, attnum, ty);
-            if !attnums.contains(&attnum) {
-                attnums.push(attnum);
+                _ => {
+                    if !exprs.contains(element) {
+                        exprs.push(element.clone());
+                    }
+                }
             }
         }
+        if let Some(predicate) = predicate.as_mut() {
+            substitute_view_columns(info, predicate, 1)?;
+        }
         attnums.sort_unstable();
-        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &[], None)?;
+        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &exprs, predicate.as_ref())?;
     }
     let excluded_rt = oc.excluded_rt;
     let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };
-    let to_base = |e: BoundExpr| -> Result<BoundExpr> {
-        if e.contains_sublink() {
-            return Err(PgError::unimplemented("SQL-25", "sub-queries in ON CONFLICT DO UPDATE on a view"));
-        }
-        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-            match &x.kind {
-                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == excluded_rt => match info.base_attnum(c.attnum) {
-                    Some(attnum) => Ok(BoundExpr::column(0, excluded_rt, attnum, x.ty)),
-                    None => Err(PgError::unimplemented("SQL-25", "this excluded column of a view")),
-                },
-                _ => Ok(x),
-            }
-        })
+    let to_base = |mut e: BoundExpr| -> Result<BoundExpr> {
+        substitute_view_columns(info, &mut e, excluded_rt)?;
+        Ok(e)
     };
     for a in assignments.iter_mut() {
         let v = std::mem::replace(&mut a.value, BoundExpr::bool_const(false));
