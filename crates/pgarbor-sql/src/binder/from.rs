@@ -564,7 +564,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
     // `security_invoker`, which checks them as the current user even below another view.
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
     let outer = std::mem::replace(&mut b.check_as, check_as);
+    let stored = std::sync::Arc::new(crate::source::SourceMap::new(&view.query.sql));
+    let outer_src = b.stored_src.replace(stored);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    b.stored_src = outer_src;
     b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;

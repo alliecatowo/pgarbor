@@ -193,6 +193,8 @@ pub struct Binder<'a> {
     pub ctx: &'a BindContext<'a>,
     pub env: &'a CatalogEnv,
     pub src: &'a SourceMap,
+    /// Source of the stored view definition being bound, when it differs from `src`.
+    pub stored_src: Option<std::sync::Arc<SourceMap>>,
     /// NOTICEs collected for [`BindOutput::notices`].
     pub notices: Vec<PgError>,
     /// `$n` types (declared + inferred).
@@ -273,6 +275,7 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             expanding_views: Vec::new(),
+            stored_src: None,
             storing_definition: false,
             keep_virtual_columns: false,
             views: Vec::new(),
