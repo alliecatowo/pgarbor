@@ -240,8 +240,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         },
         "bitsubstr" | "bitsubstr_no_len" => |args, _| bit_substring(args),
         "bitposition" => |args, _| {
-            let needle = bit_output(&args[0])?;
-            let haystack = bit_output(&args[1])?;
+            // The binder passes (haystack, needle), as POSITION(needle IN haystack) does.
+            let haystack = bit_output(&args[0])?;
+            let needle = bit_output(&args[1])?;
             Ok(Datum::Int4(haystack.find(&needle).map_or(0, |i| i as i32 + 1)))
         },
         "bitgetbit" => |args, _| {
