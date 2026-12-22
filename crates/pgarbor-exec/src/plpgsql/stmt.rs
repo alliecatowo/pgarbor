@@ -10,6 +10,8 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_types::registry::base_type;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
@@ -1022,16 +1024,19 @@ impl Interp {
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
         }
-        if let Some(fields) = plfunc::composite_fields(cx, rt.oid) {
-            return match v {
-                Datum::Null => Ok(Datum::Null),
-                Datum::Record(vals) if t.oid == rt.oid && vals.len() == fields.len() => Ok(Datum::Record(vals)),
+        // A domain over a composite type takes a row as its base type does, then checks it.
+        let base = base_type(&cx.se.env, rt.oid);
+        if let Some(fields) = plfunc::composite_fields(cx, base) {
+            let row = match v {
+                Datum::Null => Datum::Null,
+                Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {
                     let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
-                    super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch).map(Datum::Record)
+                    Datum::Record(super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch)?)
                 }
-                _ => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
+                _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
             };
+            return plfunc::check_domain(cx, row, rt);
         }
         if rt.oid == oids::RECORD {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
@@ -1046,42 +1051,46 @@ impl Interp {
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         self.row_count = r.processed;
         self.set_found(r.processed > 0);
+        let rt = self.ret_type;
+        let base = base_type(&cx.se.env, rt.oid);
+        // Only a composite type's own columns carry type modifiers that a query must match.
+        let mut typmods = false;
         let expect: Option<Vec<(String, TypeId)>> = if self.out_vars.len() > 1 {
             Some(self.out_vars.iter().map(|&i| {
                 let v = self.var(i);
                 v.map(|v| (v.name, v.ty)).unwrap_or_else(|| (String::new(), TypeId::UNKNOWN))
             }).collect())
         } else {
-            plfunc::composite_fields(cx, self.ret_type.oid).or_else(|| self.record_desc.clone())
+            typmods = true;
+            plfunc::composite_fields(cx, base).or_else(|| self.record_desc.clone())
+        };
+        let mismatch = |detail: String| {
+            PgError::new(SqlState::DATATYPE_MISMATCH, "structure of query does not match function result type").with_detail(detail)
         };
         for row in r.rows {
             match &expect {
                 Some(fields) => {
                     if row.len() != fields.len() {
-                        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "structure of query does not match function result type")
-                            .with_detail(format!("Number of returned columns ({}) does not match expected column count ({}).", row.len(), fields.len())));
+                        return Err(mismatch(format!("Number of returned columns ({}) does not match expected column count ({}).", row.len(), fields.len())));
                     }
-                    let mut out = Vec::with_capacity(fields.len());
-                    for (k, (v, (_, ft))) in row.into_iter().zip(fields.iter()).enumerate() {
-                        let st = types[k];
-                        if st.oid != ft.oid && !pgarbor_types::cast::lookup::is_binary_coercible(&cx.se.env, st.oid, ft.oid).unwrap_or(false) {
-                            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "structure of query does not match function result type")
-                                .with_detail(format!("Returned type {} does not match expected type {} in column \"{}\" (position {}).", plfunc::type_name(cx, st), plfunc::type_name(cx, *ft), fields[k].0, k + 1)));
+                    for (k, (st, (name, ft))) in types.iter().zip(fields).enumerate() {
+                        let typmod_differs = typmods && ft.typmod >= 0 && st.typmod >= 0 && st.typmod != ft.typmod;
+                        if typmod_differs || !returns_as(cx, *st, *ft) {
+                            return Err(mismatch(column_mismatch(cx, *st, *ft, name, k + 1)?));
                         }
-                        out.push(v);
                     }
-                    self.ret_rows.push(Datum::Record(out));
+                    let record = Datum::Record(row);
+                    let record = plfunc::check_domain(cx, record, rt)?;
+                    self.ret_rows.push(record);
                 }
                 None => {
                     if row.len() != 1 {
-                        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "structure of query does not match function result type")
-                            .with_detail(format!("Number of returned columns ({}) does not match expected column count (1).", row.len())));
+                        return Err(mismatch(format!("Number of returned columns ({}) does not match expected column count (1).", row.len())));
                     }
                     let st = types[0];
-                    let rt = self.ret_type;
-                    if st.oid != rt.oid && rt.oid != oids::RECORD && !pgarbor_types::cast::lookup::is_binary_coercible(&cx.se.env, st.oid, rt.oid).unwrap_or(false) {
-                        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "structure of query does not match function result type")
-                            .with_detail(format!("Returned type {} does not match expected type {} in column \"{}\" (position 1).", plfunc::type_name(cx, st), plfunc::type_name(cx, rt), r.columns[0].name)));
+                    if rt.oid != oids::RECORD && !returns_as(cx, st, rt) {
+                        // PG describes a scalar result as one unnamed column.
+                        return Err(mismatch(column_mismatch(cx, st, rt, "", 1)?));
                     }
                     let mut row = row;
                     self.ret_rows.push(row.pop().unwrap_or(Datum::Null));
@@ -1398,6 +1407,25 @@ fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
     }
 }
 
+/// Whether RETURN QUERY may hand a column of type `from` to a result column of type `to`: PG wants
+/// the same type. A result type still polymorphic here takes what its family accepts.
+fn returns_as(cx: &ExecContext, from: TypeId, to: TypeId) -> bool {
+    let env = &cx.se.env;
+    from.oid == to.oid
+        || (from.oid == oids::UNKNOWN && to.oid == oids::TEXT)
+        || (env.type_info(to.oid).is_some_and(|t| t.typtype == b'p')
+            && pgarbor_types::cast::lookup::is_binary_coercible(env, from.oid, to.oid).unwrap_or(false))
+}
+
+fn column_mismatch(cx: &ExecContext, from: TypeId, to: TypeId, name: &str, position: usize) -> Result<String> {
+    let type_name = |t: TypeId| pgarbor_types::names::format_type(&cx.se.env, t.oid, t.typmod);
+    Ok(format!(
+        "Returned type {} does not match expected type {} in column \"{name}\" (position {position}).",
+        type_name(from)?,
+        type_name(to)?
+    ))
+}
+
 /// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
 /// type for type. An anonymous record does not carry its field types, so they are read from the
 /// values; a value that only reads as text may be of any string-like type and is compared only with
@@ -1414,11 +1442,13 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
             desc.len()
         ));
     }
-    let named = plfunc::composite_fields(cx, from.oid);
+    let named = plfunc::composite_fields(cx, from.oid)
+        .map(|f| f.into_iter().map(|(_, t)| t).collect::<Vec<_>>())
+        .or_else(|| anon_record::field_types(&cx.se.env, from).map(|t| t.to_vec()));
     let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
     for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
         let got = match named.as_ref().and_then(|f| f.get(k)) {
-            Some((_, ty)) => *ty,
+            Some(ty) => *ty,
             None if matches!(value, Datum::Null) => continue,
             None => {
                 let guess = super::state::datum_type(value);

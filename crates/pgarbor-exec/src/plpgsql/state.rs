@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::plpgsql::{PlOptions, PlTarget, VarConflict};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -300,7 +301,15 @@ impl Interp {
             // A record takes the value and its row type.
             let fields = match &value {
                 Datum::Null if from.oid == oids::RECORD || from.oid == oids::UNKNOWN => None,
-                _ => plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&value, from)),
+                // A described record keeps its declared column types; only an undescribed one is
+                // typed from its values.
+                _ => plfunc::composite_fields(cx, from.oid)
+                    .or_else(|| cx.se.env.record_shapes().named_fields(from))
+                    .or_else(|| {
+                        let types = anon_record::field_types(&cx.se.env, from)?;
+                        Some(types.iter().enumerate().map(|(i, t)| (format!("f{}", i + 1), *t)).collect())
+                    })
+                    .or_else(|| record_fields_of(&value, from)),
             };
             if !matches!(value, Datum::Record(_) | Datum::Null) {
                 return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
