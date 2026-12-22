@@ -239,6 +239,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         columns,
         checks,
         wco: Vec::new(),
+        check_as: b.check_as,
     })
 }
 
@@ -341,6 +342,7 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         volatility: Volatility::Volatile,
         strict: proc.strict,
         is_cast_call: false,
+        sql_extract: false,
     };
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(proc.ret)))
 }

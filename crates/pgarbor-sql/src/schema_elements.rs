@@ -15,6 +15,7 @@ use crate::extra_stmt::ExtraStatement;
 use crate::names::fold_ident;
 use crate::parser::{Parsed, RawStatement};
 use crate::source::SourceMap;
+use crate::trigger_stmt::TriggerStmt;
 
 fn significant(toks: &[TokenWithSpan]) -> Vec<usize> {
     (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect()
@@ -113,6 +114,7 @@ fn target_name(stmt: &mut RawStatement) -> Option<&mut ObjectName> {
             _ => None,
         },
         Parsed::Extra(ExtraStatement::CreateSequence { name, .. }) => Some(name),
+        Parsed::Extra(ExtraStatement::Trigger(TriggerStmt::Create(t))) => Some(&mut t.table),
         Parsed::Extra(_) => None,
     }
 }
@@ -121,6 +123,7 @@ fn target_name(stmt: &mut RawStatement) -> Option<&mut ObjectName> {
 fn rank(stmt: &RawStatement) -> u8 {
     match &stmt.parsed {
         Parsed::Extra(ExtraStatement::CreateSequence { .. }) => 0,
+        Parsed::Extra(ExtraStatement::Trigger(_)) => 4,
         Parsed::Extra(_) => 5,
         Parsed::Ast(ast) => match &**ast {
             Statement::CreateSequence { .. } => 0,

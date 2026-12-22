@@ -69,6 +69,9 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
                 continue;
             }
+            if !triggers_fire(ex, fk.oid, false) {
+                continue;
+            }
             let old_key = key_vals(old, &fk.ref_cols)?;
             if old_key.iter().any(Datum::is_null) {
                 continue;
@@ -83,7 +86,7 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
-        if !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+        if !triggers_fire(ex, fk.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
             continue;
         }
         if let Some(old) = old {
@@ -94,6 +97,14 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
         ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
     }
     Ok(())
+}
+
+/// Whether `ALTER TABLE .. DISABLE TRIGGER` or `session_replication_role` leaves the key's triggers
+/// on the referencing (`check`) or referenced side switched on.
+fn triggers_fire(ex: &Executor, fk: Oid, check: bool) -> bool {
+    let replica = ex.cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
+    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref());
+    found.is_none_or(|f| if check { f.check_triggers } else { f.action_triggers }.fires(replica))
 }
 
 /// Fire an [`AfterEvent::FkCheck`]: row `rowid` of the referencing table, if it still exists, must

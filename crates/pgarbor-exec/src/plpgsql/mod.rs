@@ -29,7 +29,6 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
-use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
 
 pub use state::Interp;
@@ -273,98 +272,22 @@ pub fn call_procedure(
 }
 
 
-pub(crate) fn has_before_trigger(cx: &ExecContext, relation: pgarbor_common::Oid, event: TriggerEvent) -> bool {
-    cx.se.env.snapshot().data().triggers.values().any(|t| t.relation == relation && t.events.contains(&event))
-}
-
-/// Apply BEFORE ROW triggers in name order, carrying the current NEW image between calls.
-pub(crate) fn before_row(
+/// Call a trigger function with OLD / NEW images. `None`: it returned NULL.
+pub(crate) fn call_trigger(
     cx: &mut ExecContext,
-    td: &TableDesc,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    mut row: Vec<Datum>,
-) -> Result<Option<Vec<Datum>>> {
-    let snapshot = cx.se.env.snapshot();
-    let mut triggers: Vec<_> = snapshot.data().triggers.values()
-        .filter(|t| t.relation == td.oid && t.events.contains(&event)).cloned().collect();
-    if triggers.is_empty() {
-        return Ok(Some(row));
-    }
-    // The caller leaves stored generated columns to be computed here, after the triggers.
-    if cx.se.guc.get("session_replication_role").as_deref() == Some("replica") {
-        recompute_stored(cx, td, event, &mut row)?;
-        return Ok(Some(row));
-    }
-    if td.cols.iter().any(|c| c.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual)) {
-        return Err(crate::ddl_objects::unsupported_trigger("row triggers with virtual generated columns"));
-    }
-    let rowtype = snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype;
-    triggers.sort_by(|a, b| a.name.cmp(&b.name));
-    for trigger in &triggers {
-        let f = cx.se.env.snapshot().function(trigger.function).cloned()
-            .ok_or_else(|| PgError::internal("stored trigger function not found"))?;
-        // NEW of a BEFORE trigger has no stored generated values yet (PG `plpgsql_exec_trigger`).
-        let mut visible = row.clone();
-        if event != TriggerEvent::Delete {
-            for (attnum, _) in &td.stored_generated {
-                if let Some(value) = usize::try_from(*attnum - 1).ok().and_then(|i| visible.get_mut(i)) {
-                    *value = Datum::Null;
-                }
-            }
-        }
-        let new = (event != TriggerEvent::Delete).then_some(visible.as_slice());
-        match call_trigger(cx, &f, trigger, td, TypeId::of(rowtype), event, old, new)? {
-            None => return Ok(None),
-            Some(values) if event != TriggerEvent::Delete => {
-                let live_slots = row.iter_mut().zip(&td.cols)
-                    .filter_map(|(slot, col)| (!col.dropped).then_some(slot));
-                for (slot, value) in live_slots.zip(values) {
-                    *slot = value;
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    recompute_stored(cx, td, event, &mut row)?;
-    Ok(Some(row))
-}
-
-fn recompute_stored(cx: &mut ExecContext, td: &TableDesc, event: TriggerEvent, row: &mut Vec<Datum>) -> Result<()> {
-    if event == TriggerEvent::Delete || td.stored_generated.is_empty() {
-        return Ok(());
-    }
-    let mut rt = Runtime::default();
-    crate::dml_update::recompute_stored(&mut Executor::new(&mut rt, cx), td, row)
-}
-
-fn call_trigger(
-    cx: &mut ExecContext,
-    f: &Function,
     trigger: &Trigger,
     td: &TableDesc,
-    rowtype: TypeId,
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
 ) -> Result<Option<Vec<Datum>>> {
+    let snapshot = cx.se.env.snapshot();
+    let f = &snapshot.function(trigger.function).cloned()
+        .ok_or_else(|| PgError::internal("stored trigger function not found"))?;
+    let rowtype = TypeId::of(snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype);
     crate::ddl_objects::validate_trigger_function(f)?;
     let _depth = plfunc::DepthGuard::enter()?;
     cx.check_interrupts()?;
-    plfunc::with_function_context(cx, f, |cx| run_trigger(cx, f, trigger, td, rowtype, event, old, new))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_trigger(
-    cx: &mut ExecContext,
-    f: &Function,
-    trigger: &Trigger,
-    td: &TableDesc,
-    rowtype: TypeId,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
-) -> Result<Option<Vec<Datum>>> {
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.ret_type = TypeId::of(oids::TRIGGER);
@@ -377,20 +300,28 @@ fn run_trigger(
         };
         interp.declare_var(cx, name, rowtype, value)?;
     }
-    let op = match event {
-        TriggerEvent::Insert => "INSERT",
-        TriggerEvent::Update => "UPDATE",
-        TriggerEvent::Delete => "DELETE",
-    };
-    for (name, value) in [
-        ("tg_name", trigger.name.as_str()), ("tg_when", "BEFORE"), ("tg_level", "ROW"),
-        ("tg_op", op), ("tg_table_name", &td.name), ("tg_relname", &td.name), ("tg_table_schema", &td.schema),
+    let level = if trigger.row { "ROW" } else { "STATEMENT" };
+    for (name, ty, value) in [
+        ("tg_name", oids::NAME, trigger.name.as_str()), ("tg_when", oids::TEXT, trigger.timing.sql()),
+        ("tg_level", oids::TEXT, level), ("tg_op", oids::TEXT, event.sql()), ("tg_table_name", oids::NAME, &td.name),
+        ("tg_relname", oids::NAME, &td.name), ("tg_table_schema", oids::NAME, &td.schema),
     ] {
-        interp.declare_var(cx, name, TypeId::of(match name { "tg_when" | "tg_level" | "tg_op" => oids::TEXT, _ => oids::NAME }), Datum::Text(value.into()))?;
+        interp.declare_var(cx, name, TypeId::of(ty), Datum::Text(value.into()))?;
     }
     interp.declare_var(cx, "tg_relid", TypeId::of(oids::OID), Datum::Oid(td.oid))?;
-    interp.declare_var(cx, "tg_nargs", TypeId::INT4, Datum::Int4(0))?;
-    interp.declare_var(cx, "tg_argv", TypeId::of(1009), Datum::Null)?;
+    let nargs = trigger.args.len() as i32;
+    interp.declare_var(cx, "tg_nargs", TypeId::INT4, Datum::Int4(nargs))?;
+    // TG_ARGV is numbered from 0, and NULL without arguments.
+    let argv = if trigger.args.is_empty() {
+        Datum::Null
+    } else {
+        Datum::Array(Box::new(pgarbor_types::array::Array {
+            elem: oids::TEXT,
+            dims: vec![(nargs, 0)],
+            items: trigger.args.iter().map(|a| Datum::Text(a.as_str().into())).collect(),
+        }))
+    };
+    interp.declare_var(cx, "tg_argv", TypeId::of(1009), argv)?;
     interp.declare_found(cx)?;
     let caller_view = cx.stmt.view.clone();
     if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {

@@ -545,7 +545,7 @@ impl<'a> CatalogTxn<'a> {
         for o in updated {
             self.put(o)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&hits, change, rewriter, &env)
     }
 
     /// SET DEFAULT `expr` / DROP DEFAULT (`None`). See module docs.
@@ -1425,6 +1425,30 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_persistence(&mut self, table: Oid, persistence: Persistence) -> Result<()> {
         let action = if persistence == Persistence::Unlogged { "SET UNLOGGED" } else { "SET LOGGED" };
+        if let Some(seq) = self.snapshot()?.sequence(table).cloned() {
+            // Sequences are not relation rows here; PG's ATPrepChangePersistence accepts them too
+            // (ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_SEQUENCE) and has no indexes or FKs to update.
+            self.require_owner(&ObjectAddress::relation(table))?;
+            if seq.persistence == Persistence::Temp {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("cannot change logged status of table \"{}\" because it is temporary", seq.name),
+                ));
+            }
+            if persistence == Persistence::Temp {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("cannot change table \"{}\" to temporary", seq.name),
+                ));
+            }
+            if seq.persistence == persistence {
+                return Ok(());
+            }
+            return self.update_sequence(table, |s| {
+                s.persistence = persistence;
+                Ok(())
+            });
+        }
         let rel = self.alter_target(table, &[RelKind::Table, RelKind::PartitionedTable], action)?;
         if rel.persistence == Persistence::Temp {
             return Err(PgError::new(

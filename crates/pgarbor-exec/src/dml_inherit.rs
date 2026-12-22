@@ -89,8 +89,10 @@ pub fn update_member(
             }
         }
     }
-    // BEFORE UPDATE triggers run before the partition constraint decides whether the row moves.
-    let Some((new_member, modified)) = dml_update::before_update(ex, &mtd, &old_member, new_member, Some(modified.as_slice()))? else {
+    let updated: Vec<i16> = modified.clone();
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
+    let Some(new_member) = crate::triggers::before_row(ex.cx, &mtd, event, Some(&old_member), new_member, &updated)? else {
         return Ok(None);
     };
     if partition::is_partition(&*ex.cx, member)? && !partition::check_partition_constraint(ex, &mtd, &new_member)? {
@@ -104,13 +106,12 @@ pub fn update_member(
         let root = table_desc(&*ex.cx, td.oid)?;
         let routed = partition::convert_row(&mtd, &root, &new_member);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
-        let Some(leaf_row) = crate::plpgsql::before_row(
-            ex.cx, &leaf, pgarbor_catalog::model::object::TriggerEvent::Insert, None, leaf_row,
-        )? else { return Ok(None) };
+        let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
-    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, modified.as_deref())?;
+    let hint = if has_trigger { None } else { Some(modified.as_slice()) };
+    let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated)?;
     Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
 

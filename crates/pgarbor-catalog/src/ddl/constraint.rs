@@ -799,6 +799,8 @@ impl<'a> CatalogTxn<'a> {
                 pf_eq_ops: pf_ops,
                 pp_eq_ops: pp_ops,
                 ff_eq_ops: ff_ops,
+                check_triggers: TriggerEnabled::Origin,
+                action_triggers: TriggerEnabled::Origin,
             }),
             check: None,
             parent: 0,

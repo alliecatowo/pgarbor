@@ -2,7 +2,7 @@
 //! `ExecCheckIndexConstraints`), `execIndexing.c` (`ExecCheckIndexConstraints`). Spec: plan.rs
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
-//! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
+//! ## `insert_or_resolve(ex, td, root, conflict, full_row, generated, state)`
 //! 1. Loop (at most 8 attempts; a concurrent inserter can win the race between probe and write):
 //!    `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
@@ -18,7 +18,7 @@
 //!      = the row proposed for insertion (`full_row`);
 //!    * `where_` (if any) FALSE/NULL -> `Skipped` (row neither inserted nor updated, locks kept);
 //!    * new row = existing row with `assignments` (`(attnum, expr)` evaluated over the evaluation row)
-//!      applied, then stored generated columns recomputed;
+//!      applied, then stored generated columns recomputed (`dml_update::recompute_generated`);
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
@@ -64,13 +64,14 @@ pub fn insert_or_resolve(
     root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
+    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
     let mut last_violation: Option<PgError> = None;
     for _ in 0..MAX_ATTEMPTS {
         if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
+            return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
@@ -94,6 +95,7 @@ fn resolve_conflict(
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
+    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let (assignments, where_) = match &conflict.action {
@@ -128,19 +130,25 @@ fn resolve_conflict(
         let slot = slot_index(root.ncols(), *attnum)?;
         new_row[slot] = value;
     }
+    // Stored generated columns are recomputed over the new row (PG `ExecOnConflictUpdate`).
+    dml_update::recompute_generated(ex, generated, &mut new_row)?;
     let new_row = partition::convert_row(root, td, &new_row);
-    // The assigned columns under the target's own numbering (index maintenance hint).
-    let modified: Vec<i16> = assignments
-        .iter()
-        .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
+    let modified: Vec<i16> = modified_attnums(assignments, generated)
+        .into_iter()
+        .filter_map(|attnum| root.cols.iter().find(|c| c.attnum == attnum))
         .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
         .collect();
-    // `apply_update` fires BEFORE ROW triggers and then recomputes the stored generated columns.
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
+}
+
+/// Attnums whose values the DO UPDATE may change: the SET targets, then the recomputed stored generated
+/// columns. Index maintenance uses this as its hint, so a generated column's indexes are refreshed too.
+fn modified_attnums(assignments: &[(i16, BoundExpr)], generated: &[(i16, BoundExpr)]) -> Vec<i16> {
+    assignments.iter().chain(generated.iter()).map(|(attnum, _)| *attnum).collect()
 }
 
 /// Evaluation row for DO UPDATE: `existing ++ excluded` (planner layout, plan.rs `ConflictPlanAction`).
@@ -179,6 +187,14 @@ mod tests {
         assert!(slot_index(3, 0).is_err());
         assert!(slot_index(3, -1).is_err());
         assert!(slot_index(3, 4).is_err());
+    }
+
+    #[test]
+    fn modified_attnums_include_recomputed_generated_columns() {
+        let set = vec![(1, BoundExpr::null(TypeId::INT4))];
+        let generated = vec![(3, BoundExpr::null(TypeId::INT4))];
+        assert_eq!(modified_attnums(&set, &generated), vec![1, 3]);
+        assert_eq!(modified_attnums(&set, &[]), vec![1]);
     }
 
     #[test]

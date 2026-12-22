@@ -41,6 +41,7 @@ pub mod schema_elements;
 pub mod source;
 pub mod strict_check;
 pub mod syntax_error;
+pub mod trigger_stmt;
 pub mod table_layout;
 pub mod view_trailer_opts;
 

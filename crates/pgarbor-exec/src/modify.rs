@@ -35,7 +35,7 @@
 //! directly over a `latest` image.
 use std::collections::{HashSet, VecDeque};
 
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::{acl_mode, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -84,6 +84,7 @@ struct ModifyTableOp {
 pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
     let oid = n.target.table.oid;
+    let as_user = n.target.table.check_as;
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
         ModifyOp::Insert => {
             let spec = n
@@ -106,13 +107,13 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
                 match &a.kind {
                     MergePlanActionKind::Update(u) => {
                         let cols: Vec<i16> = u.assignments.iter().map(|(attnum, _)| *attnum).collect();
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::UPDATE, &cols)?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &cols, as_user)?;
                     }
                     MergePlanActionKind::Insert { spec, .. } => {
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::INSERT, &spec.columns)?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::INSERT, &spec.columns, as_user)?;
                     }
                     MergePlanActionKind::Delete => {
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::DELETE, &[])?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::DELETE, &[], as_user)?;
                     }
                     MergePlanActionKind::DoNothing => {}
                 }
@@ -124,13 +125,13 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         return Err(PgError::internal("UPDATE/DELETE ModifyTable without a rowid slot"));
     }
     if mode != 0 {
-        perm::require_relation_privilege(&b.cx.se, oid, mode, &columns)?;
+        perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
     }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
                 let assigned: Vec<i16> = assignments.iter().map(|(attnum, _)| *attnum).collect();
-                perm::require_relation_privilege(&b.cx.se, oid, acl_mode::UPDATE, &assigned)?;
+                perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &assigned, as_user)?;
             }
         }
     }
@@ -161,6 +162,32 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 }
 
 impl ModifyTableOp {
+    /// The events whose statement triggers this command fires, in BEFORE order (AFTER is reversed),
+    /// with the columns each UPDATE assigns.
+    fn statement_events(&self, ex: &Executor, oid: pgarbor_common::Oid) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
+        Ok(match self.op {
+            ModifyOp::Insert => {
+                let mut events = vec![(TriggerEvent::Insert, Vec::new())];
+                let conflict = self.insert.as_ref().and_then(|s| s.on_conflict.as_ref());
+                if let Some(ConflictPlanAction::DoUpdate { assignments, .. }) = conflict.map(|c| &c.action) {
+                    events.push((TriggerEvent::Update, assignments.iter().map(|(a, _)| *a).collect()));
+                }
+                events
+            }
+            ModifyOp::Update => {
+                let updated = self.update.as_ref().map(dml_update::trigger_columns).transpose()?.unwrap_or_default();
+                vec![(TriggerEvent::Update, updated)]
+            }
+            ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
+            ModifyOp::Merge => {
+                if crate::triggers::has_statement_triggers(ex.cx, oid) {
+                    return Err(crate::ddl_objects::unsupported_trigger("statement triggers with MERGE"));
+                }
+                Vec::new()
+            }
+        })
+    }
+
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     fn run(&mut self, ex: &mut Executor) -> Result<()> {
         let oid = self.target.table.oid;
@@ -169,6 +196,11 @@ impl ModifyTableOp {
             return Err(error::relation_lock_not_available(&self.target.table.name));
         }
         let td = table_desc(&*ex.cx, oid)?;
+
+        let events = self.statement_events(ex, oid)?;
+        for (event, updated) in &events {
+            crate::triggers::before_statement(ex.cx, oid, *event, updated)?;
+        }
 
         // Halloween protection: nothing is written before the whole input has been read.
         let mut input_rows: Vec<Row> = Vec::new();
@@ -286,6 +318,10 @@ impl ModifyTableOp {
         if self.op == ModifyOp::Merge {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
+        }
+
+        for (event, updated) in events.iter().rev() {
+            crate::triggers::queue_after_statement(ex.cx, oid, *event, updated)?;
         }
 
         for row in &kept {
@@ -542,6 +578,7 @@ mod tests {
 
     fn seq_scan(filter: Option<BoundExpr>, with_rowid: bool) -> PlanNode {
         let table = TableRef {
+            check_as: None,
             oid: 16400,
             schema: "public".to_string(),
             name: "t".to_string(),

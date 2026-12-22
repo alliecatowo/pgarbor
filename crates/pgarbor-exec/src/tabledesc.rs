@@ -13,7 +13,7 @@
 //! * `indexes_of(oid)` -> every `valid` btree `Index` as [`IndexDesc`], PRIMARY KEY first, then unique,
 //!   then others, each group by OID. Expression keys / predicates are bound with [`bind_stored_text`]
 //!   (+ [`columns_to_input_refs`]) so they evaluate over a full table row; `label` of an expression
-//!   key is its stored SQL text (what PG prints in `Key (lower(name))=(x)`), of a column key the
+//!   key is its SQL text as PG prints it (`Key (lower(name))=(x)`, `Key ((1))=(1)`), of a column key the
 //!   column name;
 //! * `constraints_of(oid)`: `Check` (enforced, `validated` flag kept) -> [`CheckDesc`] bound the same
 //!   way; `ForeignKey` where `table == oid` -> `fks_out`; `foreign_keys_referencing(oid)` -> `fks_in`
@@ -168,9 +168,6 @@ pub struct TableDesc {
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
     pub virtual_not_null: Vec<(usize, BoundExpr)>,
-    /// STORED generated columns as (attnum, bound generation expression), in attnum order: every
-    /// path that writes a row image it did not get from the planner recomputes them.
-    pub stored_generated: Vec<(i16, BoundExpr)>,
     /// FKs where this table is the referencing side.
     pub fks_out: Vec<FkDesc>,
     /// FKs where this table is the referenced side.
@@ -274,16 +271,6 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
-    let mut stored_generated: Vec<(i16, BoundExpr)> = Vec::new();
-    for c in &rel.columns {
-        if c.dropped || c.generated != Some(GeneratedKind::Stored) {
-            continue;
-        }
-        if let Some(d) = c.default.as_ref() {
-            let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
-            stored_generated.push((c.attnum, expand_virtual_columns(se, snap, oid, g)?));
-        }
-    }
     let fks_out = if partitioned { Vec::new() } else { outgoing_fks(snap, oid)? };
     let fks_in = incoming_fks(snap, oid)?;
     Ok(TableDesc {
@@ -295,7 +282,6 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         indexes,
         checks,
         virtual_not_null,
-        stored_generated,
         fks_out,
         fks_in,
     })
@@ -527,7 +513,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), stored.sql.clone()),
+        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
         None => (None, k.name.clone()),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })

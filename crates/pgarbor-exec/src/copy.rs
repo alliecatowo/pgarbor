@@ -1068,6 +1068,7 @@ fn copy_from_rows(
 
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
+    crate::triggers::before_statement(ex.cx, td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
     let mut count = 0u64;
     let mut ticks = 0u32;
     let mut first = true;
@@ -1101,23 +1102,13 @@ fn copy_from_rows(
                 continue;
             }
         }
-        // A partitioned target fires the triggers of the leaf the row is routed to.
-        let routed = if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
-            let root = table_desc(&*ex.cx, td.oid)?;
-            Some(crate::partition::route(&mut ex, root, row.clone())?)
-        } else {
-            None
-        };
-        let (target, row) = match &routed {
-            Some((leaf, leaf_row)) => (&**leaf, leaf_row.clone()),
-            None => (td, row),
-        };
-        let Some(row) = crate::plpgsql::before_row(
-            ex.cx, target, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row,
+        let Some(row) = crate::triggers::before_row(
+            ex.cx, td, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row, &[],
         )? else { continue };
-        dml_insert::insert_row(&mut ex, target, row)?;
+        dml_insert::insert_row(&mut ex, td, row)?;
         count += 1;
     }
+    crate::triggers::queue_after_statement(ex.cx, td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
     after::finish_query(ex.cx)?;
     Ok(count)
 }

@@ -49,3 +49,18 @@ fn owned_large_objects_follow_drop_and_reassign_owned() {
     assert_eq!(text(&mut s, "SELECT count(*)::text FROM pg_largeobject"), "0");
     execute(&mut s, "DROP ROLE lo_b");
 }
+
+#[test]
+fn read_only_descriptors_ignore_later_commits_by_other_sessions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let mut other = session(&db, "main");
+    execute(&mut s, "SELECT lo_from_bytea(7002, 'old'::bytea)");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "SELECT lo_open(7002, 262144)");
+    execute(&mut other, "SELECT lo_put(7002, 0, 'newer'::bytea)");
+    // A later READ COMMITTED statement sees the commit; the descriptor does not.
+    assert_eq!(text(&mut s, "SELECT encode(lo_get(7002), 'escape')"), "newer");
+    assert_eq!(text(&mut s, "SELECT encode(loread(0, 10), 'escape')"), "old");
+    execute(&mut s, "COMMIT");
+}

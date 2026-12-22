@@ -30,8 +30,9 @@
 //! | `RenameTable { table_name }` | `BoundStatement::Alter(AlterAction::RenameRelation)` (only when it is the single operation) | |
 //! | `EnableRowLevelSecurity`/`DisableRowLevelSecurity`/`ForceRowLevelSecurity`/`NoForceRowLevelSecurity` | `RowSecurity{..}` | |
 //! | `ReplicaIdentity { .. }` | `ReplicaIdentity(..)` | |
+//! | `{Enable,EnableAlways,EnableReplica,Disable}Trigger { name }` | `EnableTrigger { which, mode }` | |
 //! | `SetOptionsParens { options }` / `SetTblProperties` | `SetOptions { set, reset }` (`RESET (..)` forms) | |
-//! | others (`AttachPartition`, `DetachPartition`, triggers, rules, `ClusterBy`, `SwapWith`, Hive/MySQL/ClickHouse/Snowflake operations, `DropPrimaryKey`, `DropForeignKey`, `DropIndex`, `ChangeColumn`, `ModifyColumn`, `Algorithm`, `Lock`, `AutoIncrement`, `AddPartitions`...) | PostgreSQL-valid ones (`ATTACH PARTITION`, `ENABLE TRIGGER`, `INHERIT`, `SET TABLESPACE`, `CLUSTER ON`): 0A000 naming them; non-PG (MySQL/Hive/...): 42601 | |
+//! | others (`AttachPartition`, `DetachPartition`, rules, `ClusterBy`, `SwapWith`, Hive/MySQL/ClickHouse/Snowflake operations, `DropPrimaryKey`, `DropForeignKey`, `DropIndex`, `ChangeColumn`, `ModifyColumn`, `Algorithm`, `Lock`, `AutoIncrement`, `AddPartitions`...) | PostgreSQL-valid ones (`ATTACH PARTITION`, `INHERIT`, `SET TABLESPACE`, `CLUSTER ON`): 0A000 naming them; non-PG (MySQL/Hive/...): 42601 | |
 //!
 //! ## `ALTER COLUMN ... TYPE new_type [COLLATE c] [USING expr]`
 //! Resolve the type (`types::resolve_data_type`). Bind `USING expr` (if present) with the table scope;
@@ -57,8 +58,9 @@ use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
     SequenceOptions as CatSeqOpts, SerialKind,
 };
+use pgarbor_catalog::ddl::trigger::TriggerSelector;
 use pgarbor_catalog::errors;
-use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr};
+use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr, TriggerEnabled};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -343,6 +345,21 @@ fn kind_plural(kind: RelKind) -> &'static str {
     }
 }
 
+fn is_keyword(name: &Ident, keyword: &str) -> bool {
+    name.quote_style.is_none() && name.value.eq_ignore_ascii_case(keyword)
+}
+
+/// `ALL`, `USER` or a trigger name.
+fn trigger_selector(b: &mut Binder, name: &Ident) -> TriggerSelector {
+    if is_keyword(name, "ALL") {
+        TriggerSelector::All
+    } else if is_keyword(name, "USER") {
+        TriggerSelector::User
+    } else {
+        TriggerSelector::Name(b.ident(name))
+    }
+}
+
 /// The action word of PG `alter_table_type_to_string`, used in `ALTER action X cannot be performed`.
 fn action_word(op: &AlterTableOperation) -> &'static str {
     match op {
@@ -369,6 +386,14 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::ForceRowLevelSecurity => "FORCE ROW LEVEL SECURITY",
         AlterTableOperation::NoForceRowLevelSecurity => "NO FORCE ROW LEVEL SECURITY",
         AlterTableOperation::SetOptionsParens { .. } => "SET",
+        AlterTableOperation::EnableTrigger { name } if is_keyword(name, "ALL") => "ENABLE TRIGGER ALL",
+        AlterTableOperation::EnableTrigger { name } if is_keyword(name, "USER") => "ENABLE TRIGGER USER",
+        AlterTableOperation::EnableTrigger { .. } => "ENABLE TRIGGER",
+        AlterTableOperation::DisableTrigger { name } if is_keyword(name, "ALL") => "DISABLE TRIGGER ALL",
+        AlterTableOperation::DisableTrigger { name } if is_keyword(name, "USER") => "DISABLE TRIGGER USER",
+        AlterTableOperation::DisableTrigger { .. } => "DISABLE TRIGGER",
+        AlterTableOperation::EnableAlwaysTrigger { .. } => "ENABLE ALWAYS TRIGGER",
+        AlterTableOperation::EnableReplicaTrigger { .. } => "ENABLE REPLICA TRIGGER",
         _ => "ALTER TABLE",
     }
 }
@@ -1323,6 +1348,18 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Statistics(target) });
             Ok(())
         }
+        (crate::parser::SET_STORAGE_MARKER, Some(value)) => {
+            // `SET STORAGE mode`; the catalog rejects a non-PLAIN mode for a non-toastable type (0A000).
+            let code = match option_value_text(value)?.as_str() {
+                "plain" => b'p',
+                "external" => b'e',
+                "extended" => b'x',
+                "main" => b'm',
+                _ => return Err(syntax_at("")),
+            };
+            out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
+            Ok(())
+        }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
@@ -1531,13 +1568,28 @@ fn bind_op(
         // PostgreSQL-valid, not implemented: 0A000 naming the operation.
         AlterTableOperation::AttachPartition { .. } => Err(not_implemented("ATTACH PARTITION")),
         AlterTableOperation::DetachPartition { .. } => Err(not_implemented("DETACH PARTITION")),
-        AlterTableOperation::EnableTrigger { .. } => Err(not_implemented("ENABLE TRIGGER")),
-        AlterTableOperation::DisableTrigger { .. } => Err(not_implemented("DISABLE TRIGGER")),
-        AlterTableOperation::EnableAlwaysTrigger { .. } => {
-            Err(not_implemented("ENABLE ALWAYS TRIGGER"))
+        AlterTableOperation::EnableTrigger { name } => {
+            let which = trigger_selector(b, name);
+            out.push(AlterTableCmd::EnableTrigger { which, mode: TriggerEnabled::Origin });
+            Ok(())
         }
-        AlterTableOperation::EnableReplicaTrigger { .. } => {
-            Err(not_implemented("ENABLE REPLICA TRIGGER"))
+        AlterTableOperation::DisableTrigger { name } => {
+            let which = trigger_selector(b, name);
+            out.push(AlterTableCmd::EnableTrigger { which, mode: TriggerEnabled::Disabled });
+            Ok(())
+        }
+        AlterTableOperation::EnableAlwaysTrigger { name } | AlterTableOperation::EnableReplicaTrigger { name } => {
+            let which = trigger_selector(b, name);
+            if !matches!(which, TriggerSelector::Name(_)) {
+                // Only a trigger name may follow these two.
+                return Err(diag::syntax_error_near(&name.value, b.pos_span(name.span)));
+            }
+            let mode = match op {
+                AlterTableOperation::EnableAlwaysTrigger { .. } => TriggerEnabled::Always,
+                _ => TriggerEnabled::Replica,
+            };
+            out.push(AlterTableCmd::EnableTrigger { which, mode });
+            Ok(())
         }
         AlterTableOperation::EnableRule { .. } => Err(not_implemented("ENABLE RULE")),
         AlterTableOperation::DisableRule { .. } => Err(not_implemented("DISABLE RULE")),
@@ -1858,7 +1910,12 @@ pub fn bind_alter_index_rename(
 /// index). Any other name does not exist (42704).
 fn check_index_tablespace(b: &mut Binder, id: &Ident) -> Result<()> {
     let name = b.ident(id);
-    match name.as_str() {
+    check_tablespace_name(&name)
+}
+
+/// The tablespace check of `check_index_tablespace`, for a name already read (also used by REINDEX TABLESPACE).
+pub(super) fn check_tablespace_name(name: &str) -> Result<()> {
+    match name {
         "pg_default" => Ok(()),
         "pg_global" => Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
