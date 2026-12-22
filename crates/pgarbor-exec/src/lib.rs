@@ -33,6 +33,7 @@ pub mod after;
 mod triggers;
 mod tsvector_trigger;
 pub mod build;
+mod collated_match;
 pub mod constraints;
 pub mod context;
 pub mod copy;
