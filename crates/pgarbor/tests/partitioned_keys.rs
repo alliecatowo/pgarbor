@@ -302,3 +302,31 @@ fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
     execute(s, "ALTER TABLE tc NO INHERIT tp");
     execute(s, "ALTER TABLE tc INHERIT permanent");
 }
+
+#[test]
+fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int CHECK (i > 0)) PARTITION BY LIST (i)");
+    for (child, constraint, what) in [
+        ("c1", "", "NOT VALID"),
+        ("c2", "CHECK (i > 0) NO INHERIT", "non-inherited"),
+        ("c3", "CHECK (i > 0) NOT ENFORCED", "NOT ENFORCED"),
+    ] {
+        execute(s, &format!("CREATE TABLE {child} (i int)"));
+        execute(s, &format!("INSERT INTO {child} VALUES (-1)"));
+        let constraint = if constraint.is_empty() { "CHECK (i > 0) NOT VALID" } else { constraint };
+        if what == "non-inherited" {
+            execute(s, &format!("DELETE FROM {child}"));
+        }
+        execute(s, &format!("ALTER TABLE {child} ADD CONSTRAINT p_i_check {constraint}"));
+        let message = format!("constraint \"p_i_check\" conflicts with {what} constraint on child table \"{child}\"");
+        fails(s, &format!("ALTER TABLE p ATTACH PARTITION {child} FOR VALUES IN (-1)"), "42P17", &message);
+    }
+    assert!(rows(s, "SELECT i FROM p").is_empty());
+    execute(s, "CREATE TABLE c4 (i int CONSTRAINT p_i_check CHECK (i > 0))");
+    execute(s, "ALTER TABLE p ATTACH PARTITION c4 FOR VALUES IN (1)");
+    let inherited = "SELECT conislocal::text || ' ' || coninhcount::text FROM pg_constraint WHERE conrelid = 'c4'::regclass";
+    assert_eq!(texts(s, inherited), [["false 1"]]);
+}
