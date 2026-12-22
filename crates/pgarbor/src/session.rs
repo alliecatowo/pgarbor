@@ -66,6 +66,8 @@ pub struct Session {
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
     pub(crate) listen: RefCell<ListenState>,
+    /// CONTEXT names of compiled functions (`EngineServices::compiled_signature`).
+    pub(crate) signatures: RefCell<std::collections::HashMap<u64, String>>,
     /// Extended protocol: an error happened and messages must be skipped until Sync (informational;
     /// the wire layer implements the skipping).
     pub(crate) error_since_sync: bool,

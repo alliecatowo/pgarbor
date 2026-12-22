@@ -354,7 +354,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let mut items = Vec::with_capacity(funcs.len());
             for f in funcs {
                 let expr = subplan::process_sublinks(st, f.expr.clone())?;
-                items.push(FunctionItem { expr, columns: f.columns.clone() });
+                items.push(FunctionItem { expr, columns: f.columns.clone(), names: f.names.clone() });
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;

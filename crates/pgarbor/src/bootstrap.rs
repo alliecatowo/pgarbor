@@ -199,6 +199,7 @@ fn build_session(
         plan_times: Default::default(),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
+        signatures: RefCell::default(),
         error_since_sync: false,
         pipelining: false,
         closed: false,

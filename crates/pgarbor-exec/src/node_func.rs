@@ -54,8 +54,9 @@ impl FunctionScanOp {
         for item in &self.funcs {
             let it: SrfIter = match &item.expr.kind {
                 ExprKind::FuncCall(call) => {
-                    let desc = (item.expr.ty.oid == pgarbor_types::oids::RECORD).then_some(item.columns.as_slice());
-                    open_srf_desc(ex, call, item.expr.ty, &[], desc)?
+                    let desc: Option<Vec<(String, pgarbor_types::TypeId)>> = (item.expr.ty.oid == pgarbor_types::oids::RECORD)
+                        .then(|| item.names.iter().cloned().zip(item.columns.iter().copied()).collect());
+                    open_srf_desc(ex, call, item.expr.ty, &[], desc.as_deref())?
                 }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
@@ -469,7 +470,7 @@ mod tests {
     }
 
     fn item(expr: BoundExpr) -> FunctionItem {
-        FunctionItem { expr, columns: vec![TypeId::INT4] }
+        FunctionItem { expr, columns: vec![TypeId::INT4], names: vec!["x".to_string()] }
     }
 
     #[test]

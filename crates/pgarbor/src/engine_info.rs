@@ -19,6 +19,7 @@
 //! * `notify(channel, payload)`: `listen.queue_notify(..)` (delivered at commit).
 //!   `listening_channels()`: `notify.listening(pid)` including channels with pending LISTEN ops.
 //! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
+use std::collections::HashMap;
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
@@ -41,6 +42,8 @@ pub struct SessionServices<'a> {
     pub shared: &'a Arc<SessionShared>,
     pub prepared: &'a PreparedStore,
     pub listen: &'a RefCell<ListenState>,
+    /// Names of the functions this session has compiled, by definition version.
+    pub signatures: &'a RefCell<HashMap<u64, String>>,
     pub database_name: String,
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
@@ -187,6 +190,9 @@ impl EngineServices for SessionServices<'_> {
         } else {
             listen.at_abort();
         }
+    }
+    fn compiled_signature(&self, version: u64, current: String) -> String {
+        self.signatures.borrow_mut().entry(version).or_insert(current).clone()
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
@@ -410,6 +416,7 @@ mod tests {
             shared: &shared,
             prepared: &s.prepared,
             listen: &s.listen,
+            signatures: &s.signatures,
             database_name: "postgres".to_string(),
             in_block: false,
             read_only: false,

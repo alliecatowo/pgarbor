@@ -105,6 +105,10 @@ pub struct NodeActual {
     /// Tuples removed by the node's own `Filter` over all loops (`Rows Removed by Filter`). `None`
     /// when the operator does not count them, so no line is shown.
     pub removed_by_filter: Option<f64>,
+    /// Bitmap heap scans: tuples the index recheck rejected over all loops.
+    pub removed_by_recheck: Option<f64>,
+    /// Bitmap heap scans: exact heap blocks read over all loops (`Heap Blocks`).
+    pub heap_blocks: Option<u64>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
@@ -428,7 +432,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual,
-            props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
+            props: with_scan_actuals(&node.props, actual, self.opts.format == ExplainFormat::Text),
             children,
         })
     }
@@ -767,6 +771,33 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
             None => text_node(out, c, Some(props_col), opts),
         }
     }
+}
+
+/// The EXPLAIN ANALYZE lines a scan adds to its properties: the removed-row counts, and for a
+/// bitmap heap scan its heap blocks (PG `show_tidbitmap_info`).
+fn with_scan_actuals(props: &[Prop], actual: Option<NodeActual>, text: bool) -> Vec<Prop> {
+    let mut out = with_removed_by_filter(props, actual, text);
+    let Some(a) = actual else { return out };
+    let int = |key: &str, value: i64| Prop { key: key.to_string(), value: PropValue::Int(value) };
+    if let (Some(total), Some(pos)) = (a.removed_by_recheck, out.iter().position(|p| p.key == "Recheck Cond")) {
+        let per_loop = if a.loops == 0 { 0.0 } else { total / a.loops as f64 };
+        if !text || per_loop > 0.0 {
+            out.insert(pos + 1, int("Rows Removed by Index Recheck", per_loop.round_ties_even() as i64));
+        }
+    }
+    if let Some(blocks) = a.heap_blocks {
+        let after = ["Recheck Cond", "Rows Removed by Index Recheck", "Filter", "Rows Removed by Filter"];
+        let pos = out.iter().rposition(|p| after.contains(&p.key.as_str())).map_or(out.len(), |i| i + 1);
+        if !text {
+            let blocks = i64::try_from(blocks).unwrap_or(i64::MAX);
+            out.insert(pos, int("Exact Heap Blocks", blocks));
+            out.insert(pos + 1, int("Lossy Heap Blocks", 0));
+        } else if blocks > 0 {
+            let value = PropValue::Text(format!("exact={blocks}"));
+            out.insert(pos, Prop { key: "Heap Blocks".to_string(), value });
+        }
+    }
+    out
 }
 
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
@@ -1167,10 +1198,10 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, ..NodeActual::default() });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, ..NodeActual::default() });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
@@ -1178,7 +1209,7 @@ mod tests {
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
             serialization: None,
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None }],
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, ..NodeActual::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,
         };
