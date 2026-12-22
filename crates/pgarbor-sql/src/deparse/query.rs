@@ -2007,10 +2007,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let q = query_of(sel, &["relname"]);
         let text = deparse_viewdef(
             &env,
@@ -2027,10 +2027,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let q = query_of(sel, &["relname"]);
         let namer = TableColumns::default();
         let ctx = DeparseCtx {
@@ -2104,18 +2104,18 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut left = BoundSelect::empty();
         left.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         left.from.push(FromItem::Range(1));
         left.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let mut right = BoundSelect::empty();
         right
             .range_table
-            .push(rel_entry(1247, "pg_type", &["typname"]));
+            .push(rel_entry(1247, "pg_type", &["oid", "typname"]));
         right.from.push(FromItem::Range(1));
         right
             .target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let body = QueryBody::SetOp(SetOpBody {
             op: SetOpKind::Union,
             all: true,
@@ -2155,10 +2155,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let mut q = query_of(sel, &["relname"]);
         q.order_by.push(SortKey {
             target_idx: 0,

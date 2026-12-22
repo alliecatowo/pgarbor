@@ -491,7 +491,7 @@ impl Session {
     }
 
     /// The live core transaction (present whenever a statement runs; `ensure_txn` made it).
-    fn live_txn(&mut self) -> Result<&mut Txn> {
+    pub(crate) fn live_txn(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(|| PgError::internal("statement started without a transaction"))
     }
 

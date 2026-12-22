@@ -385,6 +385,19 @@ fn datum_text(env: &dyn TypeEnv, ty: TypeId, d: &Datum) -> Result<String> {
     io::output(&IoCtx::new(env, &cfg), ty, d)
 }
 
+/// Whether `domain` or a domain it is based on has a CHECK or NOT NULL constraint.
+fn domain_is_constrained(env: &pgarbor_catalog::CatalogEnv, mut domain: pgarbor_common::Oid) -> bool {
+    loop {
+        if !env.snapshot().domain_constraints(domain).is_empty() {
+            return true;
+        }
+        match TypeEnv::type_info(env, domain) {
+            Some(info) if info.typtype == b'd' && info.basetype != domain => domain = info.basetype,
+            _ => return false,
+        }
+    }
+}
+
 /// One bound value coerced to the key item type (PG `transformPartitionBoundValue`). `None` = NULL.
 fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<Option<String>> {
     let pos = b.pos(e);
@@ -425,6 +438,8 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             }
             ExprKind::FuncCall(f) if f.args.len() == 1 => inner = &f.args[0],
             ExprKind::Cast(c) => inner = &c.arg,
+            // A domain without constraints only relabels; checking one here is not supported yet.
+            ExprKind::CoerceToDomain(c) if !domain_is_constrained(env, c.domain) => inner = &c.arg,
             _ => break,
         }
     }

@@ -32,7 +32,9 @@ fn revoked_execute_on_builtin_routines_is_enforced() {
     let db = Database::in_memory().expect("create");
     let mut admin = session(&db, "postgres");
     execute(&mut admin, "CREATE ROLE low LOGIN");
-    execute(&mut admin, "REVOKE EXECUTE ON FUNCTION int8inc(bigint), sum(int4), row_number(), int4pl(int4, int4) FROM PUBLIC");
+    for routine in ["int8inc(bigint)", "sum(int4)", "row_number()", "int4pl(int4, int4)"] {
+        execute(&mut admin, &format!("REVOKE EXECUTE ON FUNCTION {routine} FROM PUBLIC"));
+    }
     execute(&mut admin, "SELECT int8inc(5), 1 + 1");
 
     let mut low = session(&db, "low");

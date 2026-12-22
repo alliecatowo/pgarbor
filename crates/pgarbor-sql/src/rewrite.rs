@@ -67,6 +67,7 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
+use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::stored::{bind_stored_expr, store_expr, table_expr_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
@@ -137,7 +138,7 @@ impl ExprRewriter for SqlExprRewriter {
             .ok_or_else(|| PgError::internal(format!("relation {table} not found while rewriting a policy")))?;
         let column = |attnum: i16| rel.columns.iter().find(|c| c.attnum == attnum).map(|c| c.name.clone());
         with_binder(old, &expr.sql, |b| {
-            let bound = bind_stored_expr(b, expr, table, ExprCtx::check())?;
+            let bound = bind_stored_expr(b, expr, table, policy_ctx())?;
             with_binder(new, &expr.sql, |printer| store_expr(printer, &bound, Some(table), &column))
         })
     }

@@ -182,7 +182,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     let data = snapshot.data();
 
     let mut note = |addr: ObjectAddress, owner: Option<Oid>, acl: Option<&Acl>| {
-        if addr.is_pinned() {
+        // Built-in objects start out owned and granted by the bootstrap superuser, which pg_shdepend
+        // does not record. A later ALTER OWNER or GRANT naming another role is recorded.
+        if addr.is_pinned() && role == crate::builtin::BOOTSTRAP_SUPERUSER {
             return;
         }
         if owner == Some(role) {

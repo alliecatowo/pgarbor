@@ -149,16 +149,19 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 #[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     if ty.oid == oids::RECORD {
-        // Anonymous record (`ROW(1, 'x')`): the stored datums carry no tuple descriptor, so each field's
-        // output type is its datum's natural type; fields without one stay unsupported.
+        // Anonymous record (`ROW(1, 'x')`): each field prints as its type in the registered shape, else
+        // as its datum's natural type; fields with neither stay unsupported.
         let vals = record_values(d)?;
+        let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
         let mut parts = Vec::with_capacity(vals.len());
-        for v in vals {
+        for (i, v) in vals.iter().enumerate() {
             if v.is_null() {
                 parts.push(None);
                 continue;
             }
-            let tid = natural_type(v)
+            let declared = shape.as_ref().map(|fields| fields[i]).filter(|t| t.oid != oids::UNKNOWN);
+            let tid = declared
+                .or_else(|| natural_type(v))
                 .or_else(|| match v {
                     Datum::Array(a) => crate::registry::array_type_of(ctx.env, a.elem).map(TypeId::of),
                     _ => None,

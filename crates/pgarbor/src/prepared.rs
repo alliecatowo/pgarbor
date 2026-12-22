@@ -542,6 +542,8 @@ impl Session {
         let resolved = match (stmt, ps.raw.as_ref()) {
             (BoundStatement::CreateTableAs(ctas), Some(raw)) if ctas.execute.is_some() => {
                 let mut ctas = ctas.clone();
+                // The other statement's arguments are evaluated and its query planned before execution.
+                self.live_txn()?.begin_statement()?;
                 self.resolve_ctas_execute(&mut ctas, raw)?.map(|run_with| (BoundStatement::CreateTableAs(ctas), run_with))
             }
             _ => None,

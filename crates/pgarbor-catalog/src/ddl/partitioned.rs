@@ -36,6 +36,8 @@ pub(crate) fn has_default_opclass(env: &dyn TypeEnv, ty: Oid, am: Oid) -> bool {
         b'A' => lookup(2277),
         b'R' => lookup(3831),
         b'C' => lookup(2249),
+        // cidr is binary-coercible to inet.
+        _ if ty == 650 => lookup(869),
         _ => false,
     }
 }
