@@ -31,7 +31,7 @@ fn a_variable_named_like_a_column_does_not_disturb_a_table_expression() {
     ] {
         execute(&mut s, sql);
     }
-    assert_eq!(seen(&mut s, "SELECT c, g FROM t ORDER BY c"), "1|2,3|4,7|8");
+    assert_eq!(seen(&mut s, "SELECT c, g FROM t ORDER BY c"), "1|2; 3|4; 7|8");
     assert!(error(&mut s, "DO $$ DECLARE c int := 9; BEGIN INSERT INTO t VALUES (70); END $$").starts_with("23514 "));
 }
 

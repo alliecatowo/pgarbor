@@ -345,6 +345,11 @@ pub trait ExecTxn: KvWrite {
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// [`ExecTxn::lock_relation`] for a statement that finds out itself, with [`ExecTxn::catalog_moved_on`], whether
+    /// it still means this relation: a stale snapshot is no error here.
+    fn lock_named_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
+        self.lock_relation(relid, mode, policy)
+    }
     /// Lock an index or a child of a table that is locked already, or a table a check reads. True when it waited
     /// and others have committed since the statement's snapshot.
     fn lock_more(&mut self, _relid: RelId, _mode: LockMode) -> Result<bool> {
@@ -796,6 +801,11 @@ impl ExecTxn for TxnKv<'_> {
         }
         self.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
         Ok(self.txn().isolation().uses_statement_snapshot() && !self.txn().snapshot_matches_head(None)?)
+    }
+
+    fn lock_named_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        Ok(self.txn_mut().lock_relation(relid, mode, policy)? != pgarbor_core::AcquireResult::NotAvailable)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {

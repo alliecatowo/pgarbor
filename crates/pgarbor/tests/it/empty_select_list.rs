@@ -25,8 +25,8 @@ fn a_select_needs_no_columns() {
     assert_eq!(seen(&mut s, "SELECT 1 AS select"), "1");
     execute(&mut s, "CREATE VIEW v AS SELECT; CREATE TABLE t(a int DEFAULT 3); INSERT INTO t SELECT");
     assert_eq!(seen(&mut s, "SELECT a, (SELECT count(*) FROM v) FROM t"), "3|1");
-    let e = s.simple_query("SELECT DISTINCT").expect_err("no column to compare");
-    assert_eq!(e.message, "SELECT DISTINCT must have at least one column");
+    let e = s.simple_query("SELECT DISTINCT").expect_err("DISTINCT needs columns");
+    assert_eq!(e.message, "syntax error at end of input");
     let e = s.simple_query("SELECT 1 UNION SELECT").expect_err("widths differ");
     assert_eq!(e.message, "each UNION query must have the same number of columns");
 }

@@ -1,6 +1,6 @@
 //! FOR KEY SHARE, which foreign key checks take, does not conflict with an UPDATE that keeps the key.
 //! Expectations recorded from PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows, seen, session};
 use pgarbor::Database;
 use pgarbor_types::Datum;
 use std::time::{Duration, Instant};
@@ -86,5 +86,59 @@ fn a_lock_on_a_later_version_is_waited_for() {
             execute(&mut a, end);
             assert_eq!(reader.join().expect("reader"), expected, "{then}, {policy}, {end}");
         });
+    }
+}
+
+/// FOR KEY SHARE goes through every version up to the newest one. One that was locked FOR UPDATE before its
+/// transaction replaced it conflicts, though its key stayed, so the reader gets the newest values.
+#[test]
+fn a_later_version_replaced_under_for_update_is_a_change() {
+    let changed = "40001 could not serialize access due to concurrent update";
+    let (update, lock) = ("UPDATE t SET v = v + 1 WHERE id = 1", "SELECT 1 FROM t WHERE id = 1 FOR UPDATE");
+    for (repeatable, first, expected) in [
+        (false, vec![update, lock, update], "1|12"),
+        (false, vec![lock, update], "1|11"),
+        (false, vec![update, lock], "1|10"),
+        (false, vec![READ, update, lock, update], "1|12"),
+        (false, vec![update, "SAVEPOINT s", lock, update, "ROLLBACK TO s", update], "1|10"),
+        (false, vec![update, "SAVEPOINT s", lock, update, "RELEASE s", update], "1|13"),
+        (false, vec![update, "UPDATE t SET id = 7 WHERE id = 1", "UPDATE t SET id = 1 WHERE id = 7"], "1|11"),
+        (true, vec![update, lock, update], changed),
+        (true, vec![update, lock], "1|10"),
+        (true, vec![update, "COMMIT", "BEGIN", lock, update], changed),
+        (true, vec![update, "COMMIT", "BEGIN", update], "1|10"),
+    ] {
+        let db = Database::in_memory().expect("create");
+        table(&db);
+        let (mut a, mut watcher) = (session(&db, "main"), session(&db, "main"));
+        let (begun, wait_begun) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel();
+        let read = std::thread::scope(|scope| {
+            let db = &db;
+            let reader = scope.spawn(move || {
+                let mut b = session(db, "main");
+                if repeatable {
+                    execute(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+                    rows(&mut b, "SELECT count(*) FROM t");
+                }
+                begun.send(()).expect("begun");
+                wait_go.recv().expect("go");
+                seen(&mut b, READ)
+            });
+            wait_begun.recv().expect("reader begins");
+            execute(&mut a, "BEGIN");
+            for sql in &first {
+                execute(&mut a, sql);
+            }
+            go.send(()).expect("go");
+            let start = Instant::now();
+            while !reader.is_finished() && seen(&mut watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") == "0" {
+                assert!(start.elapsed() < Duration::from_secs(20), "{first:?}: neither waits nor ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            execute(&mut a, "COMMIT");
+            reader.join().expect("reader")
+        });
+        assert_eq!(read, expected, "{first:?}, repeatable read: {repeatable}");
     }
 }

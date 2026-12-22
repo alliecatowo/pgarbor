@@ -70,7 +70,7 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         };
         perm::require_relation_privilege(&cx.se, oid, mask, &[])?;
         cx.check_interrupts()?;
-        if !cx.txn.lock_relation(oid, core_mode, policy)? {
+        if !cx.txn.lock_named_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
         if !still_meant(cx, oid)? {

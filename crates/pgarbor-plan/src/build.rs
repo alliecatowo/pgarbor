@@ -137,6 +137,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
         note_columns_only_tested(st, &mut plan, sel)?;
+    } else {
+        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.

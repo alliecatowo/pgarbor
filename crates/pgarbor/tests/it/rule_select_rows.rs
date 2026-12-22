@@ -60,7 +60,7 @@ fn rows_of_rules_stay_out_of_returning_and_routines() {
     assert_eq!(sets(&mut s, "update t set k = k + 1 returning k"), ["k: 2 3 4 [UPDATE 3]"]);
     assert_eq!(sets(&mut s, "do $$ begin update t set k = 1; end $$"), ["DO"]);
     sets(&mut s, "create function f() returns void language sql as 'update t set k = 2'");
-    assert_eq!(sets(&mut s, "select f()"), ["f:  [SELECT 1]"]);
+    assert_eq!(sets(&mut s, "select f()"), ["f: null [SELECT 1]"]);
 }
 
 #[test]
