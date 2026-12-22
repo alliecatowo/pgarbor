@@ -95,9 +95,11 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
                 Ok(Some(info)) => info,
                 Ok(None) | Err(_) => return Err(open_err),
             };
-            branch = target.branch.clone().or_else(|| target.from_handle.as_ref().map(|h| h.branch_name_hint.clone()))
-                .ok_or_else(|| CliError::usage("a branch name is required when reusing a served database"))?;
-            let lease = crate::control_client::request_listener(&info, &branch)?;
+            if let Some(origin) = &target.from_handle { paths::check_handle_database(origin, &info.db_uuid)?; }
+            // The serving process resolves the branch: a handle goes by id, never by its name hint.
+            let id = target.from_handle.as_ref().map(|h| h.branch_id);
+            let lease = crate::control_client::request_listener(&info, target.requested_name(), id)?;
+            branch = lease.branch.clone();
             host = lease.host.clone();
             port = lease.port;
             cleanup.lease = Some(lease);

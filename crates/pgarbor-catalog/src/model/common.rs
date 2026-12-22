@@ -42,6 +42,7 @@ pub mod class_oid {
     pub const PG_STATISTIC_EXT: Oid = 3381;
     pub const PG_TS_DICT: Oid = 3600;
     pub const PG_TRANSFORM: Oid = 3576;
+    pub const PG_EVENT_TRIGGER: Oid = 3466;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -84,6 +85,7 @@ pub enum ObjClass {
     TsDictionary,
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
+    EventTrigger,
 }
 
 impl ObjClass {
@@ -117,6 +119,7 @@ impl ObjClass {
             ObjClass::Statistic => PG_STATISTIC_EXT,
             ObjClass::TsDictionary => PG_TS_DICT,
             ObjClass::Transform => PG_TRANSFORM,
+            ObjClass::EventTrigger => PG_EVENT_TRIGGER,
         }
     }
 
@@ -135,6 +138,7 @@ impl ObjClass {
             PG_COLLATION => ObjClass::Collation,
             PG_OPERATOR => ObjClass::Operator,
             PG_CAST => ObjClass::Cast,
+            PG_EVENT_TRIGGER => ObjClass::EventTrigger,
             PG_LANGUAGE => ObjClass::Language,
             PG_AM => ObjClass::AccessMethod,
             PG_EXTENSION => ObjClass::Extension,

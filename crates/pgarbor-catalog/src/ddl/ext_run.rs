@@ -58,6 +58,11 @@ impl<'a> CatalogTxn<'a> {
             DropOpClasses { if_exists, names, method, cascade } => {
                 self.drop_opclasses(false, *if_exists, names, method, *cascade)
             }
+            CreateEventTrigger { name, event, filters, function } => {
+                self.create_event_trigger(name, event, filters, function)
+            }
+            AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
+            DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
             CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
@@ -217,6 +222,11 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                 )),
             }
         }
+        ExtObjRef::EventTrigger(name) => match env.snapshot().event_triggers().find(|t| &t.name == name) {
+            Some(t) => Ok(Some(ObjectAddress::new(ObjClass::EventTrigger, t.oid))),
+            None if missing_ok => Ok(None),
+            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("event trigger \"{name}\" does not exist"))),
+        },
         ExtObjRef::Conversion(name) => match env.lookup_conversion(name.schema.as_deref(), &name.name)? {
             Some(o) => Ok(Some(ObjectAddress::new(ObjClass::Conversion, o))),
             None if missing_ok => Ok(None),

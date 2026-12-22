@@ -567,7 +567,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::AmProc
                 | ObjClass::Language
                 | ObjClass::Transform
-                | ObjClass::Conversion => self.drop_ext_object(a)?,
+                | ObjClass::Conversion
+                | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     true
