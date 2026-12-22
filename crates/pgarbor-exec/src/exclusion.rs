@@ -288,7 +288,8 @@ pub(crate) fn violation(ex: &Executor, td: &TableDesc, idx: &IndexDesc, c: &Conf
             format!("{new} conflicts with existing {old}."),
         )
     };
-    let mut e = PgError::new(SqlState::EXCLUSION_VIOLATION, message).with_detail(detail);
+    let shown = building || crate::visible::stored_key(ex, td, idx.keys.iter().map(|k| k.column))?;
+    let mut e = crate::visible::with_detail(PgError::new(SqlState::EXCLUSION_VIOLATION, message), shown.then_some(detail));
     e = e.with_table(&td.schema, &td.name).with_constraint(name);
     Ok(e)
 }

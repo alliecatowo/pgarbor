@@ -9,7 +9,7 @@ use crate::result::ExecResult;
 
 pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecResult> {
     for need in &rewritten.requires {
-        crate::perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)?;
+        crate::perm::require(&cx.se, need)?;
     }
     let mut tagged = None;
     let types = cx.se.param_types.clone();

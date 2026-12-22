@@ -79,12 +79,18 @@ struct ModifyTableOp {
     queue: VecDeque<Row>,
 }
 
+/// What the statement needs besides writing its target table: reading it, and the views it came through.
+pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
+    n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
+}
+
 /// Build the ModifyTable operator (module docs). Privilege, read-only and ON CONFLICT UPDATE privilege
 /// checks happen here; the table lock and all writes happen in the first `next`.
 pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
+    require_target(&b.cx.se, n)?;
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
         ModifyOp::Insert => {
             let spec = n
@@ -110,7 +116,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
                         perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &cols, as_user)?;
                     }
                     MergePlanActionKind::Insert { spec, .. } => {
-                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::INSERT, &spec.columns, as_user)?;
+                        perm::require_columns(&b.cx.se, oid, acl_mode::INSERT, &spec.columns, as_user)?;
                     }
                     MergePlanActionKind::Delete => {
                         perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::DELETE, &[], as_user)?;
@@ -125,7 +131,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         return Err(PgError::internal("UPDATE/DELETE ModifyTable without a rowid slot"));
     }
     if mode != 0 {
-        perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
+        perm::require_columns(&b.cx.se, oid, mode, &columns, as_user)?;
     }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
@@ -361,6 +367,33 @@ impl ModifyTableOp {
     }
 }
 
+impl ModifyTableOp {
+    /// The target columns the statement names as written (PG `ExecGetInsertedCols` and
+    /// `ExecGetUpdatedCols`).
+    fn written_columns(&self) -> Vec<i16> {
+        fn insert(spec: &InsertSpec, out: &mut Vec<i16>) {
+            out.extend(&spec.columns);
+            if let Some(ConflictPlanAction::DoUpdate { assignments, .. }) = spec.on_conflict.as_ref().map(|c| &c.action) {
+                out.extend(assignments.iter().map(|(attnum, _)| *attnum));
+            }
+        }
+        let mut out = Vec::new();
+        let mut updates: Vec<&UpdateSpec> = self.update.iter().collect();
+        if let Some(spec) = &self.insert {
+            insert(spec, &mut out);
+        }
+        for action in self.merge.iter().flat_map(|m| &m.actions) {
+            match &action.kind {
+                MergePlanActionKind::Update(u) => updates.push(u),
+                MergePlanActionKind::Insert { spec, .. } => insert(spec, &mut out),
+                _ => {}
+            }
+        }
+        out.extend(updates.iter().flat_map(|u| u.assignments.iter().map(|(attnum, _)| *attnum)));
+        out
+    }
+}
+
 impl RowSource for ModifyTableOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.started {
@@ -369,7 +402,9 @@ impl RowSource for ModifyTableOp {
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             }
+            ex.cx.stmt.written.push((self.target.table.oid, self.written_columns()));
             let result = self.run(ex);
+            ex.cx.stmt.written.pop();
             if pushed {
                 ex.cx.stmt.wco.pop();
             }
@@ -606,6 +641,8 @@ mod tests {
     fn seq_scan(filter: Option<BoundExpr>, with_rowid: bool) -> PlanNode {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
             oid: 16400,
             schema: "public".to_string(),
             name: "t".to_string(),

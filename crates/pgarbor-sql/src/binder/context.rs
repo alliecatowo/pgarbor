@@ -197,7 +197,7 @@ pub struct Binder<'a> {
     pub notices: Vec<PgError>,
     /// `$n` types (declared + inferred).
     pub params: ParamTable,
-    /// Set while binding rule text: relation privileges are checked as this role.
+    /// Set while binding a rule or view: relation privileges and row security are those of this role.
     pub check_as: Option<pgarbor_common::Oid>,
     /// Query scopes being bound, outermost first; `scopes.last()` is the innermost (`levels_up == 0`).
     pub scopes: Vec<QueryScope>,
@@ -348,5 +348,29 @@ impl<'a> Binder<'a> {
     /// Leave a nested bind call entered with the same `bytes`.
     pub fn leave(&mut self, bytes: u32) {
         self.depth = self.depth.saturating_sub(bytes);
+    }
+    /// Run `f` with relation privileges and row security of role `role` (PG `checkAsUser`), `None` for the
+    /// current user.
+    pub fn with_check_as<T>(&mut self, role: Option<Oid>, f: impl FnOnce(&mut Binder<'a>) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.check_as, role);
+        let result = f(self);
+        self.check_as = outer;
+        result
+    }
+    /// Bind text the catalog stores (a view, a policy, a default, ...) with `f`. PG substitutes the tree
+    /// it analyzed when the object was created, so such text sees no name of the statement that uses
+    /// it: no WITH query, no alias or column of an enclosing query, no variable of the calling routine.
+    pub fn in_stored_text<T>(&mut self, f: impl FnOnce(&mut Binder<'a>) -> Result<T>) -> Result<T> {
+        let _variables = super::plhook::suspend();
+        let scopes = std::mem::take(&mut self.scopes);
+        let lateral_hint_items = std::mem::take(&mut self.lateral_hint_items);
+        let cte_frames = std::mem::take(&mut self.cte_frames);
+        let agg_depth = std::mem::take(&mut self.agg_depth);
+        let result = f(self);
+        self.scopes = scopes;
+        self.lateral_hint_items = lateral_hint_items;
+        self.cte_frames = cte_frames;
+        self.agg_depth = agg_depth;
+        result
     }
 }

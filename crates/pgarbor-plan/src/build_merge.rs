@@ -48,7 +48,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     // Target scan (with rowid) and the source with its marker column.
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, true)?;
     if !m.target_quals.is_empty() {
-        scan.quals = simplify::simplify_quals(st, m.target_quals.clone())?;
+        let quals = simplify::simplify_quals(st, m.target_quals.clone())?;
+        scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
     }
     let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
     let source_lp = build::build_from_item(st, &m.range_table, &m.source, &[])?;

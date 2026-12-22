@@ -975,6 +975,8 @@ mod tests {
     fn table_plan(rt: u32, oid: Oid, ncols: u32) -> LogicalPlan {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
             oid,
             schema: "public".to_string(),
             name: format!("t{rt}"),

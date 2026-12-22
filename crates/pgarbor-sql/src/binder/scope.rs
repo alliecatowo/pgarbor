@@ -301,11 +301,12 @@ pub fn expand_star(b: &mut Binder, qualifier: Option<&QualName>, pos: Option<u32
         return Err(error_missing_rte(b, q.schema_str(), table, pos));
     };
     let depth = scope_depth(b, level);
-    let out: Vec<(String, BoundExpr)> = {
+    let (out, refs): (Vec<(String, BoundExpr)>, Vec<ColumnRef>) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
         let mut out = Vec::with_capacity(item.columns.len());
-        for col in &item.columns {
+        let mut refs = Vec::new();
+        for (i, col) in item.columns.iter().enumerate() {
             if col.dropped {
                 continue;
             }
@@ -313,14 +314,11 @@ pub fn expand_star(b: &mut Binder, qualifier: Option<&QualName>, pos: Option<u32
             if item.rt_index.is_none() && col.hidden_from_star {
                 continue;
             }
+            refs.extend(column_refs(item, i)?);
             out.push((col.name.clone(), col.expr.clone()));
         }
-        out
+        (out, refs)
     };
-    let mut refs: Vec<ColumnRef> = Vec::new();
-    for (_, expr) in &out {
-        refs.extend(collect_refs(expr));
-    }
     let scope = b.scopes.get_mut(level).ok_or_else(|| PgError::internal("binder: scope index out of range"))?;
     mark_refs(scope, &refs);
     let mut shifted = Vec::with_capacity(out.len());
@@ -344,11 +342,11 @@ fn star_all(b: &mut Binder, pos: Option<u32>) -> Result<Vec<(String, BoundExpr)>
             if !item.cols_visible || lateral_hidden(item) {
                 continue;
             }
-            for col in &item.columns {
+            for (i, col) in item.columns.iter().enumerate() {
                 if col.dropped || col.hidden_from_star {
                     continue;
                 }
-                refs.extend(collect_refs(&col.expr));
+                refs.extend(column_refs(item, i)?);
                 out.push((col.name.clone(), col.expr.clone()));
             }
         }
@@ -379,7 +377,8 @@ pub fn find_relation_alias(b: &Binder, name: &str) -> Result<Option<u32>> {
 }
 
 /// Record `ACL` needs: mark column `attnum` of `rt_index` (of the innermost scope) as read, written
-/// or inserted. `AccessNeeded` flags/columns are merged (dedup, ascending).
+/// or inserted. `AccessNeeded` flags/columns are merged (dedup, ascending). A system column has a negative
+/// `attnum`; no column grant covers it.
 pub fn mark_access(access: &mut AccessNeeded, kind: AccessKind, attnum: i16) {
     let (flag, list): (&mut bool, &mut Vec<i16>) = match kind {
         AccessKind::Select => (&mut access.select, &mut access.select_cols),
@@ -387,7 +386,7 @@ pub fn mark_access(access: &mut AccessNeeded, kind: AccessKind, attnum: i16) {
         AccessKind::Update => (&mut access.update, &mut access.update_cols),
     };
     *flag = true;
-    if attnum > 0 && !list.contains(&attnum) {
+    if attnum != 0 && !list.contains(&attnum) {
         list.push(attnum);
         list.sort_unstable();
     }
@@ -513,6 +512,35 @@ fn collect_refs(expr: &BoundExpr) -> Vec<ColumnRef> {
     out
 }
 
+/// What reading column `index` of `item` needs `SELECT` on: that column of its own range entry, whatever
+/// expression it stands for (a VIRTUAL generated column, a column of an updatable view), or the columns a
+/// join merges into it.
+fn column_refs(item: &NsItem, index: usize) -> Result<Vec<ColumnRef>> {
+    Ok(match item.rt_index {
+        Some(rt_index) => vec![ColumnRef { levels_up: 0, rt_index, attnum: attnum_of(index)?, pos: 0 }],
+        None => item.columns.get(index).map(|c| collect_refs(&c.expr)).unwrap_or_default(),
+    })
+}
+
+/// [`column_refs`] of every live column: a whole-row reference reads them all.
+fn whole_row_refs(item: &NsItem) -> Result<Vec<ColumnRef>> {
+    let mut refs = Vec::with_capacity(item.columns.len());
+    for (i, _) in item.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+        refs.extend(column_refs(item, i)?);
+    }
+    Ok(refs)
+}
+
+/// `(name).column`, which binds as `name.column`, reads the whole row of `name`.
+pub(super) fn mark_whole_row(b: &mut Binder, name: &str) -> Result<()> {
+    let Some((level, ii)) = find_rel_item(b, None, name, None)? else { return Ok(()) };
+    let refs = scope_at(b, level)?.namespace.get(ii).map(whole_row_refs).transpose()?.unwrap_or_default();
+    if let Some(scope) = b.scopes.get_mut(level) {
+        mark_refs(scope, &refs);
+    }
+    Ok(())
+}
+
 /// Record select access on the referenced columns of the innermost scope (`scope`).
 fn mark_refs(scope: &mut QueryScope, refs: &[ColumnRef]) {
     for c in refs {
@@ -560,20 +588,20 @@ fn finalize(b: &mut Binder, found: Found, pos: Option<u32>) -> Result<ResolvedCo
 
 /// Look `name` up among the columns of one namespace item. `Ok(None)` when absent.
 fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
-    let mut hit: Option<&NsColumn> = None;
-    for col in &item.columns {
+    let mut hit: Option<(usize, &NsColumn)> = None;
+    for (i, col) in item.columns.iter().enumerate() {
         if col.dropped || col.name != name {
             continue;
         }
         if hit.is_some() {
             return Err(diag::ambiguous_column(name, pos));
         }
-        hit = Some(col);
+        hit = Some((i, col));
     }
     let alias = item.alias.clone().unwrap_or_default();
-    if let Some(col) = hit {
+    if let Some((i, col)) = hit {
         let expr = col.expr.clone();
-        let refs = collect_refs(&expr);
+        let refs = column_refs(item, i)?;
         return Ok(Some(Found { level, expr, refs, display: (alias, name.to_string()) }));
     }
     // System columns exist only for plain relations (PG `scanRTEForColumn`, RTE_RELATION).
@@ -737,7 +765,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
-    let (rt, alias, expr, origin) = {
+    let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
         let rt = match item.rt_index {
@@ -769,9 +797,8 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             }
             _ => (BoundExpr::column(0, rt, 0, ty), None),
         };
-        (rt, item.alias.clone().unwrap_or_default(), expr, origin)
+        (whole_row_refs(item)?, item.alias.clone().unwrap_or_default(), expr, origin)
     };
-    let refs = vec![ColumnRef { levels_up: 0, rt_index: rt, attnum: 0, pos: 0 }];
     let found = Found { level, expr, refs, display: (alias, name.to_string()) };
     let resolved = finalize(b, found, pos)?;
     if let Some(origin) = origin {

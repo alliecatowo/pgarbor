@@ -14,7 +14,7 @@
 //!   "cannot insert into view", 0A000 "cannot insert into column"), map view attnums to base attnums,
 //!   add the view quals to UPDATE/DELETE, build the WITH CHECK OPTIONs and replace the target by the base
 //!   table (view column defaults override the base defaults).
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{acl_mode, RelKind};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{Ident, Statement};
@@ -26,7 +26,7 @@ use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
     Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, DistinctSpec,
-    ExprKind, FromItem, InsertSource, QueryBody, RangeKind, TargetTable, TargetWco, WcoKind,
+    ExprKind, FromItem, InsertSource, QueryBody, RangeEntry, RangeKind, RulePrivilege, TargetTable, TargetWco, WcoKind,
 };
 use crate::parser;
 
@@ -47,6 +47,11 @@ pub struct ViewLevel {
     pub col_names: Vec<String>,
     pub col_details: Vec<Option<&'static str>>,
     pub col_map: Vec<Option<i16>>,
+    /// Attnums of the next level that the view's query reads (PG `selectedCols`).
+    pub read_cols: Vec<i16>,
+    /// The role whose privileges apply to the relation the view selects from: its owner, or `None` (the
+    /// current user) for a `security_invoker` view.
+    pub runs_as: Option<Oid>,
     /// The view's WHERE, over the BASE table (`Column{0, 1, attnum}`).
     pub qual: Option<BoundExpr>,
 }
@@ -101,7 +106,8 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
     let _names = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
     let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
-    let bound = select::bind_subselect(b, &query, &names);
+    let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
+    let bound = b.with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, &query, &names)));
     b.expanding_views.pop();
     bound.map_err(|mut e| {
         e.position = None;
@@ -181,6 +187,8 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
             col_names,
             col_details: vec![Some("View columns that are not columns of their base relation are not updatable."); ncols],
             col_map: vec![None; ncols],
+            read_cols: Vec::new(),
+            runs_as: (!super::ddl_view::is_security_invoker(&cur)).then_some(cur.owner),
             qual: None,
         };
         if level.stmt_detail.is_some() {
@@ -202,6 +210,16 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
             .ok_or_else(|| PgError::internal("view analysis: FROM entry missing"))?;
         let inner = match &entry.kind {
             RangeKind::Relation { oid, rel_kind: RelKind::Table | RelKind::PartitionedTable, .. } => Some(Inner::Base(*oid)),
+            RangeKind::Subquery { .. } if entry.access.view.is_some() => entry.access.view.map(Inner::View),
+            // The base table under row-level security (`rls::wrap_select`). The statement applies the
+            // policies of its own command, so the ones for SELECT are left behind here.
+            RangeKind::Subquery { query } if entry.access.rls_wrapper => match &query.body {
+                QueryBody::Select(sel) => match sel.range_table.first().map(|e| &e.kind) {
+                    Some(RangeKind::Relation { oid, .. }) => Some(Inner::Base(*oid)),
+                    _ => None,
+                },
+                _ => None,
+            },
             RangeKind::Subquery { query } => {
                 // An expanded view: `from::expand_view` stamps the view as the origin of its outputs. A
                 // stored definition may also carry the inner view inlined as a sub-select aliased with
@@ -228,6 +246,7 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
             raw_exprs.push((1, vec![None; ncols]));
             break;
         };
+        level.read_cols = entry.access.select_cols.clone();
         // Columns: the non-junk target entries map to the non-dropped view columns in order.
         let mut exprs: Vec<Option<BoundExpr>> = vec![None; ncols];
         let mut live = cur.columns.iter().enumerate().filter(|(_, c)| !c.dropped).map(|(i, _)| i);
@@ -531,6 +550,38 @@ fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defa
     Ok(tt)
 }
 
+/// Privileges of a statement retargeted from a view to `tt` (PG `rewriteTargetView`): the role that runs
+/// it needs them on that view, and the owner of each view (the caller for `security_invoker`) needs the
+/// same ones on the relation below, where reading takes every column the view selects. `writes` holds the
+/// privileges for writing with the view attnums they cover; `entry` is the target's range entry.
+fn require_levels(info: &ViewInfo, tt: &mut TargetTable, entry: Option<&mut RangeEntry>, mut writes: Vec<(u32, Vec<i16>)>) -> Result<()> {
+    let entry = entry.ok_or_else(|| PgError::internal("view DML: target range entry missing"))?;
+    if entry.access.select {
+        writes.push((acl_mode::SELECT, std::mem::take(&mut entry.access.select_cols)));
+    }
+    let mut check_as = entry.access.check_as;
+    for level in &info.levels {
+        for (mode, columns) in &mut writes {
+            tt.requires.push(RulePrivilege { table: level.view_oid, mode: *mode, columns: columns.clone(), check_as });
+            *columns = if *mode == acl_mode::SELECT {
+                level.read_cols.clone()
+            } else {
+                let below = |a: &i16| usize::try_from(*a - 1).ok().and_then(|i| level.col_map.get(i).copied().flatten());
+                columns.iter().filter_map(below).collect()
+            };
+        }
+        check_as = level.runs_as;
+    }
+    entry.access.check_as = check_as;
+    entry.access.select_cols = writes.pop().filter(|_| entry.access.select).map(|(_, read)| read).unwrap_or_default();
+    tt.check_as = check_as;
+    Ok(())
+}
+
+fn range_entry(range_table: &mut [RangeEntry], rt: u32) -> Option<&mut RangeEntry> {
+    range_table.get_mut((rt as usize).wrapping_sub(1))
+}
+
 fn map_attnum(info: &ViewInfo, a: i16) -> Result<i16> {
     info.base_attnum(a).ok_or_else(|| PgError::internal("view column is not updatable"))
 }
@@ -564,6 +615,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     }
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);
+    require_levels(&info, &mut tt, ins.range_table.first_mut(), vec![(acl_mode::INSERT, ins.columns.clone())])?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
         cols.push(map_attnum(&info, *a)?);
@@ -608,6 +660,8 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
     let mut tt = base_target(b, &info, &upd.target, true)?;
     tt.wco = view_wcos(&info);
+    let entry = range_entry(&mut upd.range_table, upd.target_rt);
+    require_levels(&info, &mut tt, entry, vec![(acl_mode::UPDATE, modified)])?;
     map_assignments(&info, &mut upd.assignments)?;
     let mut parts: Vec<BoundExpr> = upd.where_.take().into_iter().collect();
     parts.extend(view_quals(&info, upd.target_rt)?);
@@ -622,7 +676,9 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let info = analyze_view(b, &view)?;
     super::rule_rewrite::check_auto_update(b, &view, &info, DmlKind::Delete)?;
     check_updatable(&info, &[DmlKind::Delete], false, &[])?;
-    let tt = base_target(b, &info, &del.target, false)?;
+    let mut tt = base_target(b, &info, &del.target, false)?;
+    let entry = range_entry(&mut del.range_table, del.target_rt);
+    require_levels(&info, &mut tt, entry, vec![(acl_mode::DELETE, Vec::new())])?;
     let mut parts: Vec<BoundExpr> = del.where_.take().into_iter().collect();
     parts.extend(view_quals(&info, del.target_rt)?);
     del.where_ = and_all(parts);
@@ -637,17 +693,24 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     let info = analyze_view(b, &view)?;
     let mut kinds: Vec<DmlKind> = Vec::new();
     let mut modified: Vec<i16> = Vec::new();
+    let mut writes: Vec<(u32, Vec<i16>)> = Vec::new();
     for w in &m.whens {
         match &w.action {
             MergeActionKind::Update { assignments } => {
                 kinds.push(DmlKind::Update);
-                modified.extend(assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)));
+                let assigned: Vec<i16> = assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
+                modified.extend(&assigned);
+                writes.push((acl_mode::UPDATE, assigned));
             }
             MergeActionKind::Insert { columns, .. } => {
                 kinds.push(DmlKind::Insert);
                 modified.extend(columns.iter().copied());
+                writes.push((acl_mode::INSERT, columns.clone()));
             }
-            MergeActionKind::Delete => kinds.push(DmlKind::Delete),
+            MergeActionKind::Delete => {
+                kinds.push(DmlKind::Delete);
+                writes.push((acl_mode::DELETE, Vec::new()));
+            }
             MergeActionKind::DoNothing => {}
         }
     }
@@ -661,6 +724,7 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     check_updatable(&info, &kinds, true, &modified)?;
     let mut tt = base_target(b, &info, &m.target, true)?;
     tt.wco = view_wcos(&info);
+    require_levels(&info, &mut tt, range_entry(&mut m.range_table, m.target_rt), writes)?;
     for w in m.whens.iter_mut() {
         match &mut w.action {
             MergeActionKind::Update { assignments } => map_assignments(&info, assignments)?,

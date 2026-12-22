@@ -103,6 +103,13 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
 
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
+    // PG checks the target before the relations in FROM.
+    if let (NodeKind::ModifyTable(n), false) = (&plan.root.kind, plan.view_access.is_empty()) {
+        modify::require_target(&cx.se, n)?;
+    }
+    for v in &plan.view_access {
+        crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
+    }
     let (root, mut rt) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;

@@ -83,6 +83,9 @@ pub struct TargetTable {
     pub wco: Vec<TargetWco>,
     /// As [`crate::ir::AccessNeeded::check_as`], for the write itself.
     pub check_as: Option<Oid>,
+    /// Privileges the statement needs besides the write: `SELECT` on the target's columns it reads, and
+    /// everything on the views it was retargeted through (amendment pgarbor-sql-view-write-privileges).
+    pub requires: Vec<RulePrivilege>,
 }
 
 /// Kind of a [`TargetWco`] (PG `WCOKind`).

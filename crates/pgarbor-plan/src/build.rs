@@ -236,6 +236,8 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                     source: ScanSource::Table {
                         table: TableRef {
                             check_as: entry.access.check_as,
+                            select_cols: entry.access.select_cols.clone(),
+                            select_acl: (entry.access.select || !entry.access.select_cols.is_empty()).then_some(*oid),
                             oid: *oid,
                             schema: schema.clone(),
                             name: name.clone(),
@@ -272,6 +274,8 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             ScanSource::Table {
                 table: TableRef {
                     check_as: entry.access.check_as,
+                            select_cols: entry.access.select_cols.clone(),
+                            select_acl: (entry.access.select || !entry.access.select_cols.is_empty()).then_some(*oid),
                     oid: *oid,
                     schema: schema.clone(),
                     name: name.clone(),
@@ -286,7 +290,22 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 _ => None,
             })
         }
-        RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => {
+            let mut query = query.clone();
+            if let QueryBody::Select(sel) = &mut query.body {
+                if let Some(table) = sel.range_table.first_mut() {
+                    table.access.select_cols = entry.access.select_cols.clone();
+                }
+            }
+            ScanSource::Subquery(build_query(st, &query)?)
+        }
+        RangeKind::Subquery { query } => {
+            if let Some(view) = entry.access.view {
+                let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+            }
+            ScanSource::Subquery(build_query(st, query)?)
+        }
         RangeKind::Function { funcs, with_ordinality } => {
             let mut items: Vec<FunctionItem> = Vec::with_capacity(funcs.len());
             for f in funcs {

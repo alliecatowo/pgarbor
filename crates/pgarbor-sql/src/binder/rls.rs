@@ -10,8 +10,8 @@
 //! * INSERT/UPDATE targets get `WITH CHECK` options ([`target_wcos`]) enforced by the executor.
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{Policy, RelKind};
-use pgarbor_catalog::Relation;
-use pgarbor_common::{PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_catalog::{CatalogEnv, Relation};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};
@@ -39,24 +39,16 @@ impl RlsCmd {
     }
 }
 
-/// PG `check_enable_rls`: true when policies apply to `rel` for the current user. With
-/// `row_security = off` a relation that would be affected raises 42501.
+/// PG `check_enable_rls`: true when policies apply to `rel` for the current user (or the role relations are
+/// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
-    if rel.oid < FIRST_NORMAL_OID || !rel.row_security || !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
-        return Ok(false);
-    }
     let env = b.env;
-    let snap = env.snapshot();
-    let user = env.current_user();
-    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
-        return Ok(false);
-    }
-    let graph = RoleGraph::build(snap, env.database())?;
-    let owner = graph.has_privs_of_role(user, rel.owner)?;
-    if owner && !rel.force_row_security {
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
+    if !enabled(env, rel, user)? {
         return Ok(false);
     }
     if !env.row_security() {
+        let owner = RoleGraph::build(env.snapshot(), env.database())?.has_privs_of_role(user, rel.owner)?;
         let mut e = PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("query would be affected by row-level security policy for table \"{}\"", rel.name),
@@ -69,11 +61,24 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether policies apply to `rel` for role `user`, whatever `row_security` says.
+pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
+    if rel.oid < FIRST_NORMAL_OID || !rel.row_security || !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
+        return Ok(false);
+    }
+    let snap = env.snapshot();
+    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    let owner = RoleGraph::build(snap, env.database())?.has_privs_of_role(user, rel.owner)?;
+    Ok(!owner || rel.force_row_security)
+}
+
 /// Policies of `rel` for `cmd` that apply to the current user, split (permissive, restrictive), each
 /// sorted by name (PG reads pg_policy through its (polrelid, polname) index).
 fn policies_for<'r>(b: &Binder, rel: &'r Relation, cmd: RlsCmd) -> Result<(Vec<&'r Policy>, Vec<&'r Policy>)> {
     let env = b.env;
-    let user = env.current_user();
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let mut perm: Vec<&Policy> = Vec::new();
     let mut restr: Vec<&Policy> = Vec::new();
@@ -250,6 +255,9 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
     inner.alias = rel.name.clone();
     inner.visible = true;
     inner.lateral = false;
+    // The columns the statement references are recorded on the wrapper as they are bound; the
+    // planner hands them to this scan. Columns only the policies read need no privilege.
+    inner.access.select_cols = Vec::new();
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(rel.columns.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(rel.columns.len());
     for (i, c) in rel.columns.iter().enumerate() {
@@ -296,6 +304,6 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         columns: entry.columns,
         lateral: entry.lateral,
         visible: entry.visible,
-        access: AccessNeeded::default(),
+        access: AccessNeeded { rls_wrapper: true, ..AccessNeeded::default() },
     })
 }
