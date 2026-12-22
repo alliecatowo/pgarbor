@@ -19,6 +19,7 @@
 //! - arrays: element-wise via the element type (`array::funcs` docs), NULL elements last.
 //! - enums: `enum_type::cmp_labels`. records/composites: field-wise with field types from
 //!   `env.composite_fields` (NULL fields last).
+//! - ranges/multiranges: see `crate::range`.
 //! - unsupported types → 0A000 via `PgError::unimplemented("TYP-49", ...)`.
 //! NULL handling: `cmp_datums` orders NULL after every non-NULL value (NULLS LAST) and NULL = NULL;
 //! `sql_eq` implements three-valued `=` (NULL operand → None); `not_distinct` implements
@@ -39,6 +40,7 @@ use crate::json::ops::compare_jsonb;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::range;
 use crate::registry;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
@@ -81,6 +83,8 @@ enum Kind {
     Enum(Oid),
     Array(Box<Kind>),
     Composite(Oid),
+    /// Range and multirange types: values name their own type.
+    Range,
     /// Anonymous `record`: field types are inferred from the runtime values.
     Record,
     Unsupported(String),
@@ -115,6 +119,7 @@ impl Kind {
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
             Kind::Composite(_) | Kind::Record => "Record",
+            Kind::Range => "Range",
             Kind::Unsupported(_) => "unsupported",
         }
     }
@@ -174,6 +179,8 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
                 Kind::Array(Box::new(classify(env, info.elem)?))
             } else if info.is_composite() {
                 Kind::Composite(oid)
+            } else if info.is_range() || info.is_multirange() {
+                Kind::Range
             } else {
                 Kind::Unsupported(info.name.into_owned())
             }
@@ -217,6 +224,7 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Oid(_) => Kind::Oid,
         Datum::Char(_) => Kind::Char,
         Datum::Record(_) => Kind::Record,
+        Datum::Range(_) | Datum::Multirange(_) => Kind::Range,
     })
 }
 
@@ -320,6 +328,8 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         (Datum::Oid(x), Datum::Oid(y)) => Ok(x.cmp(y)),
         (Datum::Char(x), Datum::Char(y)) => Ok(x.cmp(y)),
         (Datum::Record(x), Datum::Record(y)) => record_cmp(env, kind, x, y, eq),
+        (Datum::Range(x), Datum::Range(y)) => range::cmp_range(env, x, y),
+        (Datum::Multirange(x), Datum::Multirange(y)) => range::cmp_multirange(env, x, y),
         _ => Err(type_mismatch(kind.name(), a)),
     }
 }
@@ -636,6 +646,26 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             }
             _ => return Err(type_mismatch(kind.name(), d)),
         },
+        Datum::Range(r) => hash_range(env, r, state)?,
+        Datum::Multirange(m) => {
+            state.write_usize(m.ranges.len());
+            for r in &m.ranges {
+                hash_range(env, r, state)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_range(env: &dyn TypeEnv, r: &range::Range, state: &mut dyn Hasher) -> Result<()> {
+    let Some((lower, upper)) = &r.bounds else {
+        state.write_u8(0);
+        return Ok(());
+    };
+    let kind = classify(env, range::range_info(env, r.type_oid)?.subtype)?;
+    for bound in [lower, upper] {
+        state.write_u8(1 + u8::from(bound.inclusive));
+        hash_nullable(env, &kind, bound.value.as_ref().unwrap_or(&Datum::Null), state)?;
     }
     Ok(())
 }

@@ -57,7 +57,10 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
-use pgarbor_sql::ir::{ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptExpr, SubscriptItem};
+use pgarbor_sql::ir::{
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptAssignExpr, SubscriptExpr,
+    SubscriptItem,
+};
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::array::Array;
@@ -184,8 +187,51 @@ fn needs_domain_check(steps: &[CastStep]) -> bool {
 pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let _ = result_type;
     let value = eval(ex, &c.arg, row)?;
-    check_domain_value(ex, c.domain, &value)?;
+    // A literal of a container type reports the error at the literal, as PG's input function does.
+    check_value_domains(ex, c.domain, &value).map_err(|e| match c.pos {
+        Some(p) => e.with_position(p),
+        None => e,
+    })?;
     Ok(value)
+}
+
+/// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
+/// constraints, then the base type's parts), and the elements and fields of arrays and composites at
+/// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
+fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    if info.is_domain() {
+        check_domain_value(ex, ty, value)?;
+        let base = pgarbor_types::registry::base_type(&ex.se().env, ty);
+        return check_container_parts(ex, base, value);
+    }
+    check_container_parts(ex, ty, value)
+}
+
+/// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
+fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    match value {
+        Datum::Array(arr) if info.is_array() => {
+            for item in &arr.items {
+                check_value_domains(ex, info.elem, item)?;
+            }
+        }
+        Datum::Record(fields) if info.is_composite() => {
+            if let Some(cols) = ex.se().env.composite_fields(ty) {
+                for (col, field) in cols.iter().zip(fields) {
+                    if !col.dropped {
+                        check_value_domains(ex, col.type_id.oid, field)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
@@ -281,6 +327,38 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
         other => return Err(type_mismatch("array", &other)),
     };
     subscript::fetch(&*arr, &subs)
+}
+
+/// `SET c[i] = value` on a fixed-length geometric value: a NULL subscript is an error; a NULL
+/// container or value leaves the column as it was.
+pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
+    let container = eval(ex, &s.container, row)?;
+    let mut indexes = Vec::with_capacity(s.subscripts.len());
+    for subscript in &s.subscripts {
+        match eval(ex, subscript, row)? {
+            Datum::Int4(i) => indexes.push(i),
+            Datum::Null => {
+                return Err(PgError::new(
+                    SqlState::NULL_VALUE_NOT_ALLOWED,
+                    "array subscript in assignment must not be null",
+                ))
+            }
+            other => return Err(type_mismatch("integer", &other)),
+        }
+    }
+    let value = eval(ex, &s.value, row)?;
+    let mut geo = match container {
+        Datum::Geo(geo) if !value.is_null() => geo,
+        unchanged => return Ok(unchanged),
+    };
+    let out_of_range = |message: &str| PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, message);
+    let [index] = indexes.as_slice() else {
+        return Err(out_of_range("wrong number of array subscripts"));
+    };
+    if !geo.set_component(*index, &value) {
+        return Err(out_of_range("array subscript out of range"));
+    }
+    Ok(Datum::Geo(geo))
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to
@@ -385,7 +463,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
         let (base, not_null) = match snap.type_obj(cur) {
             Some(obj) => match &obj.def {
                 TypeDef::Domain { base, not_null, .. } => (*base, *not_null),
-                TypeDef::Enum { .. } => return Err(PgError::internal(format!("type {cur} is not a domain"))),
+                _ => return Err(PgError::internal(format!("type {cur} is not a domain"))),
             },
             // Builtin information_schema domains (sql_identifier, character_data, ...) live in the
             // static type table, not in the user-type catalog; they carry no enforced NOT NULL.

@@ -2,7 +2,7 @@
 //!
 //! Table rows are stored as `[relid][rowid u64 BE]` → `encode_row(values)`. The encoding is
 //! SELF-DESCRIBING (each value carries a tag), so decoding needs no catalog: dropped columns, binary-
-//! compatible type changes and ADD COLUMN all keep working. Rows containing bit strings use v2.
+//! compatible type changes and ADD COLUMN all keep working. Rows containing bit strings or ranges use v2.
 //!
 //! Layout v1 (little-endian for fixed-width fields; `varint` = unsigned LEB128 u64, minimal length):
 //! ```text
@@ -31,8 +31,14 @@
 //! jsonb_payload   := u8 jkind: 0 null | 1 false | 2 true | 3 number numeric_payload | 4 string varint(len) utf8
 //!                    | 5 array varint(n) jsonb_payload*n | 6 object varint(n) (varint(klen) key jsonb_payload)*n
 //! ```
-//! Version 2 adds tag `0x18` with a varint logical bit count followed by packed MSB-first bytes.
-//! Rows without bit strings keep the version 1 encoding.
+//! Version 2 adds these tags; rows without them keep the version 1 encoding:
+//! ```text
+//!     0x18 Bits       varint(bit count) packed MSB-first bytes
+//!     0x20 Range      varint(range type oid) u8(flags) value*(finite bounds, lower first)
+//!     0x21 Multirange varint(multirange type oid) varint(count) (0x20-tagged range)*count
+//! range flags := 0x01 empty | 0x02 lower inclusive | 0x04 upper inclusive | 0x08 lower unbounded
+//!                | 0x10 upper unbounded
+//! ```
 //!
 //! Decoding errors (truncated input, unknown tag, bad UTF-8, varint overflow, trailing bytes) →
 //! XX001 `PgError::corruption("invalid tuple encoding: <what>")`. Unknown version byte → XX001
@@ -43,12 +49,13 @@ use crate::array::{Array, MAXDIM};
 use crate::datum::{Datum, Interval};
 use crate::json::{jsonb_key_cmp, Jsonb};
 use crate::numeric::{Numeric, NUMERIC_MAX_DSCALE};
+use crate::range::{Multirange, Range};
 use bigdecimal::BigDecimal;
 use num_bigint::BigInt;
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
 
-/// Tuple format used for rows without bit strings.
+/// Tuple format used for rows without version 2 values.
 pub const TUPLE_FORMAT_V1: u8 = 0x01;
 
 /// Maximum nesting depth (records / arrays / jsonb) accepted by the encoder and decoder. Keeps
@@ -85,6 +92,8 @@ const T_BITS: u8 = 0x18;
 /// Text search values hold their length-prefixed binary wire format (amendment types-tsearch).
 const T_TSVECTOR: u8 = 0x1D;
 const T_TSQUERY: u8 = 0x1E;
+const T_RANGE: u8 = 0x20;
+const T_MULTIRANGE: u8 = 0x21;
 /// Followed by a shape byte and the shape's little-endian float8 fields (version 2 only).
 const T_GEO: u8 = 0x1C;
 const T_INET: u8 = 0x19;
@@ -321,6 +330,26 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
                 put_value(f, out, depth + 1)?;
             }
         }
+        Datum::Range(range) => put_range(range, out, depth)?,
+        Datum::Multirange(m) => {
+            out.push(T_MULTIRANGE);
+            put_varint(out, u64::from(m.type_oid));
+            put_varint(out, m.ranges.len() as u64);
+            for range in &m.ranges {
+                put_range(range, out, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn put_range(range: &Range, out: &mut Vec<u8>, depth: usize) -> Result<()> {
+    out.push(T_RANGE);
+    put_varint(out, u64::from(range.type_oid));
+    out.push(range.flags());
+    for v in range.values() {
+        put_value(v, out, depth + 1)?;
     }
     Ok(())
 }
@@ -388,7 +417,7 @@ fn read_geo(r: &mut Reader<'_>) -> Result<Geo> {
     if r.version != TUPLE_FORMAT_V2 {
         return Err(bad("geometric value requires tuple version 2"));
     }
-    r.saw_bits = true;
+    r.saw_v2 = true;
     Ok(match r.u8()? {
         0 => Geo::Point(read_point(r)?),
         1 => Geo::Line {
@@ -415,17 +444,17 @@ pub fn encode_row(values: &[Datum]) -> Result<Vec<u8>> {
     for v in values {
         put_value(v, &mut out, 0)?;
     }
-    if values.iter().any(contains_bits) {
+    if values.iter().any(needs_v2) {
         out[0] = TUPLE_FORMAT_V2;
     }
     Ok(out)
 }
 
-fn contains_bits(value: &Datum) -> bool {
+fn needs_v2(value: &Datum) -> bool {
     match value {
-        Datum::Bits(_) | Datum::Geo(_) => true,
-        Datum::Array(array) => array.items.iter().any(contains_bits),
-        Datum::Record(fields) => fields.iter().any(contains_bits),
+        Datum::Bits(_) | Datum::Geo(_) | Datum::Range(_) | Datum::Multirange(_) => true,
+        Datum::Array(array) => array.items.iter().any(needs_v2),
+        Datum::Record(fields) => fields.iter().any(needs_v2),
         _ => false,
     }
 }
@@ -449,7 +478,7 @@ struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     version: u8,
-    saw_bits: bool,
+    saw_v2: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -543,8 +572,8 @@ impl<'a> Reader<'a> {
     }
 
     fn finish(&self) -> Result<()> {
-        if self.version == TUPLE_FORMAT_V2 && !self.saw_bits {
-            return Err(bad("tuple version 2 requires a bit value"));
+        if self.version == TUPLE_FORMAT_V2 && !self.saw_v2 {
+            return Err(bad("tuple version 2 requires a version 2 value"));
         }
         if self.pos != self.buf.len() {
             return Err(bad("trailing bytes"));
@@ -555,7 +584,7 @@ impl<'a> Reader<'a> {
 
 /// Parse the version byte and column count.
 fn read_header(bytes: &[u8]) -> Result<(Reader<'_>, usize)> {
-    let mut r = Reader { buf: bytes, pos: 0, version: TUPLE_FORMAT_V1, saw_bits: false };
+    let mut r = Reader { buf: bytes, pos: 0, version: TUPLE_FORMAT_V1, saw_v2: false };
     let ver = r.u8()?;
     if !matches!(ver, TUPLE_FORMAT_V1 | TUPLE_FORMAT_V2) {
         return Err(PgError::corruption(format!("unsupported tuple format version {ver}")));
@@ -574,7 +603,7 @@ fn read_bits<'a>(r: &mut Reader<'a>) -> Result<(u32, &'a [u8])> {
     if !crate::datum::BitString::valid_packed(len, bytes) {
         return Err(bad("invalid packed bit string"));
     }
-    r.saw_bits = true;
+    r.saw_v2 = true;
     Ok((len, bytes))
 }
 
@@ -736,6 +765,8 @@ fn read_value(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
         T_JSONB => Ok(Datum::Jsonb(read_jsonb(r, depth + 1)?)),
         T_ARRAY => read_array(r, depth + 1),
         T_RECORD => read_record(r, depth + 1),
+        T_RANGE => Ok(Datum::Range(Box::new(read_range(r, depth + 1)?))),
+        T_MULTIRANGE => read_multirange(r, depth + 1),
         _ => read_leaf(r, tag),
     }
 }
@@ -826,6 +857,54 @@ fn read_record(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
     Ok(Datum::Record(fields))
 }
 
+/// Range header after the tag: type OID and flags.
+fn read_range_header(r: &mut Reader<'_>) -> Result<(u32, u8)> {
+    if r.version != TUPLE_FORMAT_V2 {
+        return Err(bad("range value requires tuple version 2"));
+    }
+    r.saw_v2 = true;
+    let type_oid = u32::try_from(r.varint()?).map_err(|_| bad("range type oid out of range"))?;
+    let flags = r.u8()?;
+    if !Range::valid_flags(flags) {
+        return Err(bad("invalid range flags"));
+    }
+    Ok((type_oid, flags))
+}
+
+fn read_multirange_header(r: &mut Reader<'_>) -> Result<(u32, usize)> {
+    if r.version != TUPLE_FORMAT_V2 {
+        return Err(bad("multirange value requires tuple version 2"));
+    }
+    r.saw_v2 = true;
+    let type_oid = u32::try_from(r.varint()?).map_err(|_| bad("multirange type oid out of range"))?;
+    Ok((type_oid, r.count()?))
+}
+
+/// The members of a multirange are written as complete range values.
+fn expect_range_tag(r: &mut Reader<'_>) -> Result<()> {
+    if r.u8()? == T_RANGE { Ok(()) } else { Err(bad("multirange member is not a range")) }
+}
+
+#[inline(never)]
+fn read_range(r: &mut Reader<'_>, depth: usize) -> Result<Range> {
+    let (type_oid, flags) = read_range_header(r)?;
+    Range::from_flags(type_oid, flags, || match read_value(r, depth)? {
+        Datum::Null => Err(bad("NULL range bound")),
+        v => Ok(v),
+    })
+}
+
+#[inline(never)]
+fn read_multirange(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
+    let (type_oid, n) = read_multirange_header(r)?;
+    let mut ranges = Vec::with_capacity(n);
+    for _ in 0..n {
+        expect_range_tag(r)?;
+        ranges.push(read_range(r, depth)?);
+    }
+    Ok(Datum::Multirange(Box::new(Multirange { type_oid, ranges })))
+}
+
 /// Advance past one value without materializing it (still bounds-checked and structure-checked).
 fn skip_value(r: &mut Reader<'_>, depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -836,6 +915,8 @@ fn skip_value(r: &mut Reader<'_>, depth: usize) -> Result<()> {
         T_JSONB => skip_jsonb(r, depth + 1),
         T_ARRAY => skip_array(r, depth + 1),
         T_RECORD => skip_record(r, depth + 1),
+        T_RANGE => skip_range(r, depth + 1),
+        T_MULTIRANGE => skip_multirange(r, depth + 1),
         _ => skip_leaf(r, tag),
     }
 }
@@ -907,6 +988,25 @@ fn skip_record(r: &mut Reader<'_>, depth: usize) -> Result<()> {
     let n = r.count()?;
     for _ in 0..n {
         skip_value(r, depth)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn skip_range(r: &mut Reader<'_>, depth: usize) -> Result<()> {
+    let (_, flags) = read_range_header(r)?;
+    for _ in 0..Range::stored_bounds(flags) {
+        skip_value(r, depth)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn skip_multirange(r: &mut Reader<'_>, depth: usize) -> Result<()> {
+    let (_, n) = read_multirange_header(r)?;
+    for _ in 0..n {
+        expect_range_tag(r)?;
+        skip_range(r, depth)?;
     }
     Ok(())
 }

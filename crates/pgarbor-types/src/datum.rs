@@ -30,6 +30,8 @@
 //! | "char" (18)                                      | `Char` (one raw byte; 0 means the empty string) |
 //! | tsvector (3614) / tsquery (3615)                 | `TsVector` / `TsQuery`              |
 //! | record (2249) and composite types                | `Record` (field values in attribute order) |
+//! | range types                                      | `Range` (see `crate::range`)        |
+//! | multirange types                                 | `Multirange` (see `crate::range`)   |
 //! | point, line, lseg, box, path, polygon, circle    | `Geo`                               |
 //!
 //! Equality: `#[derive(PartialEq)]` is STRUCTURAL equality for tests and caches only (for floats it
@@ -41,6 +43,7 @@ use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::range::{Multirange, Range};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -182,6 +185,8 @@ pub enum Datum {
     Record(Vec<Datum>),
     TsVector(Box<crate::tsearch::TsVector>),
     TsQuery(Box<crate::tsearch::TsQuery>),
+    Range(Box<Range>),
+    Multirange(Box<Multirange>),
     /// Any of the seven geometric types.
     Geo(Box<Geo>),
     /// inet and cidr (the SQL type decides which).
@@ -386,6 +391,8 @@ impl Datum {
             Datum::Record(_) => "Record",
             Datum::TsVector(_) => "TsVector",
             Datum::TsQuery(_) => "TsQuery",
+            Datum::Range(_) => "Range",
+            Datum::Multirange(_) => "Multirange",
             Datum::Geo(_) => "Geo",
             Datum::Inet(_) => "Inet",
             Datum::MacAddr(_) => "MacAddr",

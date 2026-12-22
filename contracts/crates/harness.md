@@ -1,14 +1,11 @@
-# Harness contract v1: verification harness + RightShift factory (Python)
+# Harness contract v1: verification harness (Python)
 
-Owner: harness architect. Leases: `contracts/leases/harness.json` (HAR-01..31, FAC-01..19).
-
-Seed tasks: ORACLE-01..13 and SWARM-01..15. The seed DAG lists `harness/oracle/**` and
-`harness/swarm/**` as owned paths. The code actually lives in `harness/pgarbor_harness/**` and
-`harness/pgarbor_factory/**`; see `contracts/amendments/harness-01-dag-owned-path-globs.md`.
+The code lives in `harness/pgarbor_harness/**`. The development factory that used to sit beside it was
+removed; see `contracts/amendments/harness-05-factory-removal.md`.
 
 ## 1. Purpose
 
-- **`pgarbor_harness`**: the independent, deterministic verifier (RFC 002 §2A, RFC 003 §6). It:
+- **`pgarbor_harness`**: the independent, deterministic verifier (RFC 002 §2A). It:
   - runs the pinned PostgreSQL 18.6 oracle;
   - records reference behavior;
   - runs the same cases against PGArbor over the PG wire;
@@ -16,13 +13,6 @@ Seed tasks: ORACLE-01..13 and SWARM-01..15. The seed DAG lists `harness/oracle/*
   - runs the official PG regress and isolation suites, sqllogictest and wire transcripts;
   - minimizes failures;
   - proves itself with mutants.
-- **`pgarbor_factory`**: the RightShift factory (RFC 003). It covers:
-  - the task DAG, leases and the lease ledger;
-  - worktrees, submissions and deterministic epoch assembly with path permissions;
-  - the verifier guard;
-  - a central cargo build with error clustering;
-  - full evidence campaigns, evidence packs and reports;
-  - failure clustering, repair-epoch DAGs and halt rules.
 
 An LLM never decides PASS. Only `compare.classify` (differential cases) or the suite runners
 do, on recorded PG output.
@@ -32,17 +22,16 @@ do, on recorded PG output.
 - Python ≥ 3.12, managed with uv: `harness/pyproject.toml`.
   - Dependencies: `psycopg[binary]>=3.2`, `pyyaml>=6.0`. Dev: `pytest`.
   - No other dependencies. Notably no `jsonschema`, no asyncio drivers, no podman bindings.
-- Run with `cd harness && uv run python -m pgarbor_harness ...` / `uv run python -m pgarbor_factory ...`
+- Run with `cd harness && uv run python -m pgarbor_harness ...`
   and `uv run pytest`.
 - Import rule: every module imports with the stdlib alone. PyYAML is allowed in `cases.loader`
   and `generate`. psycopg is imported lazily inside functions of `runner.session`,
-  `oracle.pool`, `oracle.fingerprint`, `runner.targets`. `pgarbor_factory` may import
-  `pgarbor_harness`; the reverse is forbidden.
+  `oracle.pool`, `oracle.fingerprint`, `runner.targets`.
 - No async: threads plus `select` only.
-- Podman is the only container tool. Psql always runs from the pinned image, so a local psql
-  is never needed.
+- The container tool is Docker or Podman (`config.container_runtime`). Psql always runs from the
+  pinned image, so a local psql is never needed.
 
-## 3. Frozen, implemented modules (never leased; changes need an amendment)
+## 3. Frozen modules (changes need an amendment)
 
 | Module | Contents |
 |---|---|
@@ -50,9 +39,6 @@ do, on recorded PG output.
 | `pgarbor_harness/model.py` | `Outcome`, `ColumnDesc`, `ErrorInfo`, `Notice`, `StatementResult`, `StepObservation`, `Transcript`, `ExpectedFile`, `ReferenceIdentity`, `Diff`, `CaseResult`, `Endpoint`, `canonical_json`, `expected_path` |
 | `pgarbor_harness/hashing.py` | sha256 helpers, `glob_match` (`**` semantics), `tree_sha256` (byte-exact algorithm) |
 | `pgarbor_harness/cases/model.py` | `Case`, `Step` (+ defaults applied by `from_dict`) |
-| `pgarbor_factory/records.py` | `locked_json`, `LeaseState` + transitions, `LeaseEntry`, `LeaseSpec`, `Submission`, `EvidencePack`, `FamilyEvidence`, `RepairTicket`, `SEVERITY_WEIGHT`, `COUNT_KEYS` |
-| `pgarbor_factory/gitutil.py` | git subprocess wrappers |
-| `pgarbor_factory/dag.py` (`find_cycle`, `validate_graph`, `validate_leases`, `main`) | original bootstrap validator. `harness/factory/dag.py` is a shim over it, and `harness/factory/test_dag.py` must keep passing. |
 | `contracts/oracle/case.schema.json` | case JSON Schema (draft 2020-12) |
 | all `__init__.py` / `__main__.py` | package structure (the analog of lib.rs/mod.rs) |
 
@@ -202,55 +188,26 @@ Only PASS passes. UNSUPPORTED, BLOCKED, FLAKY and UNRUN stay visible in every de
   and replay with documented normalizations only (BackendKeyData, ParameterStatus order,
   user OIDs, the F/L/R error fields).
 
-## 8. Factory data formats (all canonical JSON)
+## 8. Anti-reward-hacking invariants
 
-| File | Shape |
-|---|---|
-| `contracts/leases/<crate>.json` | `{"crate", "contract_version", "leases": [{lease_id, task_ids, files, model_tier, summary, spec, reads, depends_on_leases, acceptance}]}` |
-| `runs/state/leases.json` | `records` ledger `pgarbor-lease-ledger/1`: `{lease_id: LeaseEntry}`; transitions `records.LEASE_TRANSITIONS` (RFC 003 §2 state machine + REJECTED) |
-| `runs/submissions/<ID>.json` | `records.Submission` (`pgarbor-submission/1`) |
-| `runs/epoch-<NN>/assembly.json` | `assemble.AssemblyReport` |
-| `runs/<campaign>/evidence.json` | `records.EvidencePack` (`pgarbor-evidence/1`): git sha/dirty, rustc/cargo, platform, PG identity, corpus tree hashes, seeds, durations, per-family counts over `COUNT_KEYS` with three denominators, critical counts, halt decision |
-| `runs/<campaign>/repair_dag.json` | `{"tasks": [RepairTicket]}`, valid under `dag.validate_graph` |
-| `runs/state/oracle_manifest.json` | `oracle.manifest` (`pgarbor-oracle-manifest/1`) |
-| `runs/state/evidence_ledger.jsonl`, `runs/state/oracle_reviews.jsonl` | append-only ledgers |
-
-Repair scoring follows RFC 003 §7: `SEVERITY_WEIGHT[sev] × unblocked × fanout × confidence / cost`.
-CORRUPTION/CRASH tickets on storage, fault, branches or core files always sort first.
-
-## 9. Anti-reward-hacking invariants
-
-1. Feature (Rust) leases can never touch the following; `assemble.check_patch` rejects it:
-   - `contracts/**`, `harness/oracle/**`, `tests/expected/**` (protected);
-   - `harness/**`, `tests/cases/**` (verifier);
-   - Cargo.toml, lib.rs, mod.rs, `__init__.py`, `__main__.py`.
-2. Harness leases are bound to their own files only. The recorder, manifest freeze, regress
-   baseline, slt record and review records require `PGARBOR_ORACLE_REVIEW=1`, which is the
-   oracle review path, never a worker.
-3. `guard.check_campaign_preconditions` refuses a campaign when any of these holds; there is no
-   override flag:
-   - a protected, verifier, cases or expected file changed without a covering review record;
-   - the denominator shrank;
-   - a quarantine was added unreviewed;
-   - `selftest.run_offline` fails.
-4. `selftest` mutants (17 observation mutants plus one negative control, and 5 comparator
+1. Work on the engine never changes `tests/expected/**`, `tests/cases/**`, `contracts/reference/**` or the
+   comparator. The landing gate rejects a branch that does.
+2. The recorder, manifest freeze, regress baseline and slt record require `PGARBOR_ORACLE_REVIEW=1`, which is
+   the oracle review path.
+3. `selftest` mutants (17 observation mutants plus one negative control, and 5 comparator
    mutants with kill relations) must all be detected.
-5. Stub markers have the exact form `NotImplementedError("<LEASE-ID>: <what>")` and
-   `PgError::unimplemented("<LEASE-ID>", ...)`. They are counted by `inventory` and must be
-   covered 1:1 by leases (`leases.validate_catalog`). Rust cfg(test) module constructor
-   examples are excluded from production inventory (amendment harness-03).
+4. Unsupported engine behavior has the exact form `PgError::unimplemented("<FEATURE-ID>", ...)`, so a missing
+   feature is reported as UNSUPPORTED and never as a pass.
 
-## 10. How downstream uses it
+## 9. How downstream uses it
 
-- **Rust crates**: they are verified by campaigns. No Rust crate imports the harness.
+- **Rust crates**: no Rust crate imports the harness.
 - **pgarbor-cli**: must provide `pgarbor create <file>` and
   `pgarbor serve <file> --host --port --branch`, with a readiness line and SIGTERM semantics
   (amendment harness-02).
 - **pgarbor-wire**: must honor startup `options` GUCs and report `server_version`.
-- **Workers**: get their context from `python -m pgarbor_factory packet <ID>`. They commit on
-  `lease/<ID>` in `.claude/worktrees/lease-<id>` and submit.
 
-## 11. Non-goals and known gaps (v1)
+## 10. Non-goals and known gaps (v1)
 
 - No TLS/SCRAM transcripts yet: trust auth only, and secrets are redacted.
 - No libpq-level fine-grained Parse/Bind/Execute without Sync. Message-level sequences are
@@ -261,9 +218,5 @@ CORRUPTION/CRASH tickets on storage, fault, branches or core files always sort f
   `pg_isolation_test_session_is_blocked`.
 - Regress tests that need `regress.so` can at best reach differential PASS. They can never
   reach official PASS on this oracle image.
-- SSI write-skew histories (ARCHITECTURE §7 known incompatibility) show up as MISMATCH, never
-  PASS.
 - No SQLancer-style metamorphic generators yet (ORACLE-09 seeds are catalog-driven). No
   cross-platform crash rigs.
-- The psycopg `pq` method names in `runner/session.py` were written without a local psycopg
-  install. HAR-09 must verify them against the installed package.

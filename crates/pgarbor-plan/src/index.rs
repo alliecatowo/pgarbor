@@ -145,7 +145,7 @@ fn family(oid: Oid) -> Option<Family> {
 }
 
 /// Strip relabel-only casts (`CastPlan::is_noop`) around an expression.
-fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
+pub(crate) fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
     let mut cur = e;
     while let ExprKind::Cast(c) = &cur.kind {
         if !c.plan.is_noop() {
@@ -168,7 +168,7 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 /// A value usable by an index bound: no same-level columns (other than the scanned relation when
 /// `allow_other_rels` is false: nothing at level 0 at all), no volatile functions and no sub-plans
 /// or aggregate-like nodes. Stable and immutable expressions, parameters and outer references pass.
-fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
+pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
     if e.volatility() == Volatility::Volatile {
         return false;
     }
@@ -259,7 +259,7 @@ fn fits(v: i64, oid: Oid) -> bool {
 /// The value as the index key type. Same type: unchanged. Same family: a cast in the implicit
 /// direction (which cannot fail), or an assignment cast of an integer constant that fits the key
 /// type. `None` when the comparison cannot be turned into a key bound with identical semantics.
-fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) -> Option<BoundExpr> {
+pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) -> Option<BoundExpr> {
     let from = value.ty;
     if from.oid == key_ty.oid {
         return Some(value.clone());
@@ -579,6 +579,22 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     Ok(n)
 }
 
+/// Plan reference to a catalog index.
+pub(crate) fn index_ref(idx: &Index) -> IndexRef {
+    IndexRef {
+        oid: idx.oid,
+        name: idx.name.clone(),
+        unique: idx.unique,
+        primary: idx.primary,
+        nulls_not_distinct: idx.nulls_not_distinct,
+        keys: idx
+            .key_columns()
+            .iter()
+            .map(|k| IndexKeyRef { column: k.column, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first })
+            .collect(),
+    }
+}
+
 /// Index scan node over `idx` with the chosen match (or none: an ordered full index scan).
 #[allow(clippy::too_many_arguments)]
 fn index_scan_node(
@@ -595,18 +611,7 @@ fn index_scan_node(
     let direction = dir.unwrap_or(ScanDirection::Forward);
     let ncols = out.len();
     let width = cost::output_width(&out);
-    let index = IndexRef {
-        oid: idx.oid,
-        name: idx.name.clone(),
-        unique: idx.unique,
-        primary: idx.primary,
-        nulls_not_distinct: idx.nulls_not_distinct,
-        keys: idx
-            .key_columns()
-            .iter()
-            .map(|k| IndexKeyRef { column: k.column, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first })
-            .collect(),
-    };
+    let index = index_ref(idx);
     let leading_const = m
         .as_ref()
         .map_or(0, |x| x.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
@@ -636,6 +641,21 @@ fn index_scan_node(
     n.ordering = ordering;
     n.est = estimate(rows, rows * (RANDOM_PAGE_COST + CPU_INDEX_TUPLE_COST), width);
     n
+}
+
+/// Bitmap scan over an index of another method (`crate::bitmap`), unless switched off.
+fn bitmap_path(
+    st: &mut PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    out: &[OutCol],
+    vars: &[BoundExpr],
+    base: f64,
+) -> Result<Option<PlanNode>> {
+    if !st.ctx.options.enable_bitmapscan || scan.quals.is_empty() {
+        return Ok(None);
+    }
+    crate::bitmap::bitmap_scan(st, scan, table, out, vars, base)
 }
 
 /// Pick the access path for a base-table scan (module docs).
@@ -688,6 +708,9 @@ pub fn choose_scan(
     }
 
     if !st.ctx.options.enable_indexscan {
+        if let Some(n) = bitmap_path(st, scan, table, &out, &vars, base)? {
+            return Ok(n);
+        }
         return seq_scan_node(st, scan, table, out, vars, base);
     }
 
@@ -729,6 +752,12 @@ pub fn choose_scan(
         }
     }
 
+    // A btree that bounds the scan wins; one that would only provide the order does not.
+    if best.as_ref().is_none_or(|((rank, ..), ..)| *rank < 2) {
+        if let Some(n) = bitmap_path(st, scan, table, &out, &vars, base)? {
+            return Ok(n);
+        }
+    }
     match best {
         Some((_, idx, m, dir)) => Ok(index_scan_node(st, scan, table, idx, m, dir, out, vars, base)),
         None => seq_scan_node(st, scan, table, out, vars, base),

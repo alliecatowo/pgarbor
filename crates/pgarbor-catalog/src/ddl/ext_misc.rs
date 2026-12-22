@@ -11,7 +11,7 @@
 //! built in the reference container (glibc 2.41 with the C, POSIX, C.UTF-8 and en_US.UTF-8
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
-use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, resolve_tn};
+use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -131,23 +131,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let invalid = |m: &str| Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, m.to_string()));
         let (method, funcid, nargs) = if let Some(f) = func {
-            let fid = match &f.args {
-                Some(args) => {
-                    let mut types = Vec::new();
-                    for a in args {
-                        types.push(resolve_tn(&env, a)?);
-                    }
-                    lookup_func_exact(&env, &f.name, &types, false)?.unwrap_or(0)
-                }
-                None => {
-                    let cands = env.function_candidates(f.name.schema.as_deref(), &f.name.name)?;
-                    match cands.as_slice() {
-                        [] => return Err(errors::no_function_named("function", &f.name.display())),
-                        [one] => one.oid,
-                        _ => return Err(errors::function_name_not_unique(&f.name.display())),
-                    }
-                }
-            };
+            let fid = lookup_func_ref(&env, f)?;
             let (args, ret, kind, retset) = match pgarbor_types::catalog_data::builtin_proc(fid) {
                 Some(p) => (p.arg_types.to_vec(), p.ret, p.kind, p.retset),
                 None => match env.snapshot().function(fid) {

@@ -14,6 +14,9 @@
 //! * **Unique index with a NULL key column and not `nulls_not_distinct`** (NULLs are distinct in a
 //!   unique index): the rowid SUFFIX is appended so equal-looking NULL keys of different rows do not
 //!   collide. Such entries are never uniqueness conflicts.
+//! * **Unique index of a DEFERRABLE constraint**: until its recheck ran, a row whose key another row may
+//!   have too is stored with the rowid SUFFIX (`index_maint`, "Deferrable unique indexes"). Never
+//!   committed.
 //! * **Partial index**: a row gets an entry only if the predicate evaluates to TRUE.
 //! * Expression keys are evaluated over the full table row.
 //! Because keycodec bodies are prefix-free, `[oid][enc(values)]` is a PREFIX of exactly the entries
@@ -71,6 +74,15 @@ pub fn index_prefix(oid: Oid) -> [u8; 4] {
 /// Entry value for `rowid`.
 pub fn entry_value(rowid: u64) -> [u8; 8] {
     rowid.to_be_bytes()
+}
+
+/// `probe` with the suffix of row `rowid`: the entry of a row that does not own its key in a deferrable
+/// unique index (`index_maint`).
+pub fn with_rowid(probe: &[u8], rowid: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(probe.len() + 8);
+    key.extend_from_slice(probe);
+    key.extend_from_slice(&rowid.to_be_bytes());
+    key
 }
 
 /// Parse an entry value; wrong length -> XX001 `invalid index entry value`.
@@ -178,11 +190,29 @@ pub const MAX_INDEX_TUPLE_SIZE: usize = 8191;
 /// bound for compressible payloads.
 fn check_tuple_size(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum], includes: &[Datum]) -> Result<()> {
     let types: Vec<TypeId> = idx.keys.iter().chain(idx.include.iter()).map(|k| k.ty).collect();
-    let mut has_null = false;
+    let has_null = keys.iter().chain(includes).any(|v| v.is_null());
+    let data = tuple_data_size(env, &types, keys.iter().chain(includes))?;
+    let header = if has_null { align_up(8 + types.len().div_ceil(8), 8) } else { 8 };
+    let size = align_up(header + data, 8);
+    if size > MAX_INDEX_TUPLE_SIZE {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("index row requires {size} bytes, maximum size is {MAX_INDEX_TUPLE_SIZE}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Bytes the non-NULL values take in a PostgreSQL tuple, alignment padding included and the tuple
+/// header not (PG `heap_compute_data_size`).
+pub(crate) fn tuple_data_size<'a>(
+    env: &dyn TypeEnv,
+    types: &[TypeId],
+    values: impl IntoIterator<Item = &'a Datum>,
+) -> Result<usize> {
     let mut data = 0usize;
-    for (ty, v) in types.iter().zip(keys.iter().chain(includes.iter())) {
+    for (ty, v) in types.iter().zip(values) {
         if v.is_null() {
-            has_null = true;
             continue;
         }
         let info = type_info(env, ty.oid)?;
@@ -203,15 +233,7 @@ fn check_tuple_size(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum], includes
             data = align_up(data, align) + usize::try_from(info.len).unwrap_or(0);
         }
     }
-    let header = if has_null { align_up(8 + types.len().div_ceil(8), 8) } else { 8 };
-    let size = align_up(header + data, 8);
-    if size > MAX_INDEX_TUPLE_SIZE {
-        return Err(PgError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            format!("index row requires {size} bytes, maximum size is {MAX_INDEX_TUPLE_SIZE}"),
-        ));
-    }
-    Ok(())
+    Ok(data)
 }
 
 /// Round `n` up to a multiple of `to` (a power of two).
@@ -571,6 +593,7 @@ mod tests {
             name: "t_a_idx".to_string(),
             unique,
             primary: false,
+            deferrable: false,
             nulls_not_distinct,
             keys: vec![IdxKeyDesc {
                 column: Some(1),
@@ -584,6 +607,9 @@ mod tests {
             key_cols: vec![KeyColumn::asc(TypeId::INT4)],
             predicate: None,
             constraint: None,
+            method: pgarbor_catalog::model::IndexMethod::Btree,
+            rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            options: Vec::new(),
         }
     }
 

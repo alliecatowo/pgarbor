@@ -53,8 +53,8 @@ impl RootResolver for BranchRootResolver {
         Ok(())
     }
 
-    /// For `B` keys: decode, replace `data_root`, every `extra_databases[i].root` and every
-    /// `snapshots[i].root` that is not NONE with `map(root)` — but ONLY for records whose roots are
+    /// For `B` keys: decode, replace `data_root`, every `extra_databases[i].root`, every
+    /// `snapshots[i].root` and every root of a retained fork point that is not NONE with `map(root)` — but ONLY for records whose roots are
     /// live (Active, or Deleted with `roots_retained`); a dropped tombstone embeds no roots →
     /// `Ok(None)` (copied unchanged). Re-encode and return `Some(bytes)`. Other keys → `Ok(None)`.
     /// `map` must be called exactly once per live non-NONE root, in `live_roots()` order (the
@@ -73,13 +73,18 @@ impl RootResolver for BranchRootResolver {
         if !record.is_active() && !record.roots_retained {
             return Ok(None);
         }
-        // Same order as `live_roots()`: data tree, extra databases, snapshots.
+        // Same order as `live_roots()`: data tree, extra databases, snapshots, fork points.
         remap_root(&mut record.data_root, map)?;
         for d in record.extra_databases.iter_mut() {
             remap_root(&mut d.root, map)?;
         }
         for s in record.snapshots.iter_mut() {
             remap_root(&mut s.root, map)?;
+        }
+        for f in record.fork.iter_mut().chain(record.snapshots.iter_mut().filter_map(|s| s.fork.as_mut())) {
+            for root in f.roots_mut() {
+                remap_root(root, map)?;
+            }
         }
         record.encode().map(Some)
     }
@@ -89,7 +94,7 @@ impl RootResolver for BranchRootResolver {
 mod tests {
     use super::*;
     use crate::keys::{branch_key, meta_key, name_key};
-    use crate::record::{BranchState, NamedSnapshot, SnapshotKind};
+    use crate::record::{BranchState, DatabaseRoot, ForkBase, ForkPoint, NamedSnapshot, SnapshotKind};
     use pgarbor_common::CommitSeq;
 
     fn snap(label: &str, root: u64) -> NamedSnapshot {
@@ -99,6 +104,7 @@ mod tests {
             created_seq: CommitSeq(1),
             created_unix_ms: 1,
             kind: SnapshotKind::User,
+            fork: None,
         }
     }
 
@@ -153,6 +159,37 @@ mod tests {
         assert_eq!(back.snapshots[1].root, PageId::NONE);
         assert_eq!(back.name, "main");
         assert_eq!(back.id, id);
+    }
+
+    #[test]
+    fn remap_covers_every_live_root_in_live_root_order() {
+        let fork = |root: u64| ForkPoint {
+            source: BranchId([9; 16]),
+            seq: CommitSeq(1),
+            unix_ms: 1,
+            base: ForkBase::Retained {
+                root: PageId(root),
+                databases: vec![DatabaseRoot { db_oid: 16384, root: PageId(root + 1) }],
+            },
+        };
+        let id = BranchId([2; 16]);
+        let mut rec = active(id, "f", 5, vec![snap("s1", 7), snap("s2", 8)]);
+        rec.parent = Some(BranchId([9; 16]));
+        rec.extra_databases = vec![DatabaseRoot { db_oid: 16384, root: PageId(6) }];
+        rec.fork = Some(fork(20));
+        rec.snapshots[1].fork = Some(fork(30));
+        let key = branch_key(&id);
+        let v = rec.encode().unwrap();
+        let mut calls = Vec::new();
+        let mut f = |p: PageId| -> Result<PageId> {
+            calls.push(p);
+            Ok(PageId(p.0 + 100))
+        };
+        let out = BranchRootResolver.remap(&key, &v, &mut f).unwrap().expect("record remapped");
+        let before: Vec<PageId> = roots_of(&key, &v).unwrap().iter().map(|r| r.root).collect();
+        assert_eq!(calls, before, "a root that is live but not remapped is lost by compaction");
+        let after: Vec<PageId> = roots_of(&key, &out).unwrap().iter().map(|r| r.root).collect();
+        assert_eq!(after, before.iter().map(|p| PageId(p.0 + 100)).collect::<Vec<_>>());
     }
 
     #[test]

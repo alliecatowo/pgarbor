@@ -122,6 +122,35 @@ pub struct CursorRow {
     pub creation_time: i64,
 }
 
+/// One `pgarbor_branches()` row (active branches only).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct BranchRow {
+    pub name: String,
+    /// Name of the branch this one was forked from; `None` for the first branch.
+    pub parent: Option<String>,
+    /// timestamptz µs.
+    pub created: i64,
+    /// Commit sequence at which the branch was forked; `None` when it has no parent.
+    pub fork_point: Option<i64>,
+    /// Bytes of every page reachable from the branch, shared pages included.
+    pub size_bytes: i64,
+    pub is_default: bool,
+}
+
+/// A branch administration request from SQL.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchOp {
+    /// Fork `name` from `from` (the session's branch when `None`), or from a snapshot of it.
+    Create { name: String, from: Option<String>, snapshot: Option<String> },
+    Rename { name: String, new_name: String },
+    Delete { name: String },
+    /// Replace `name`'s data with its parent's head, another branch's head or one of its snapshots.
+    Reset { name: String, from: Option<String>, snapshot: Option<String> },
+    Snapshot { branch: String, label: String },
+}
+
 /// Mutable state of a sequence (`SELECT * FROM seq`, `pg_sequences.last_value`,
 /// `pg_sequence_last_value`).
 // CONTRACT
@@ -174,12 +203,25 @@ pub trait SessionInfo {
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
     }
+    /// Carry out `op`. Privileges are the caller's to check.
+    fn branch_admin(&self, op: BranchOp) -> Result<()> {
+        let _ = op;
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
+    }
     /// This session's prepared statements.
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         Ok(Vec::new())
     }
     /// This session's open cursors.
     fn cursors(&self) -> Result<Vec<CursorRow>> {
+        Ok(Vec::new())
+    }
+    /// Name of the branch this session is on, `None` when the session has no database behind it.
+    fn current_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Active branches in name order.
+    fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
     }
     /// Transaction start (timestamptz µs), for `now`/`today` input in `pg_input_*`. `None` when no

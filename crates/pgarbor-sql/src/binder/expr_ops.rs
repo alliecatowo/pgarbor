@@ -878,16 +878,17 @@ fn bind_in_items(
             .ok_or_else(|| PgError::internal("binder: IN list item missing"))?;
         return row_equality(b, name, x, it, pos);
     }
-    let mut all = Vec::with_capacity(items.len() + 1);
-    all.push(x.clone());
-    all.extend(items.iter().cloned());
-    let (_, common) = coerce::coerce_to_common(b, all, "IN")?;
-    let env: &dyn TypeEnv = b.env;
-    let n_var = items
-        .iter()
-        .filter(|it| matches!(it.expr.kind, ExprKind::Column(_)))
-        .count();
+    let is_var = |it: &BoundArg| matches!(it.expr.kind, ExprKind::Column(_));
+    let n_var = items.iter().filter(|it| is_var(it)).count();
     let n_non = items.len() - n_var;
+    // As in PG, the common type is chosen over the left side and the non-column items, and those
+    // items are coerced to it first: `varchar_col IN ($1, $2)` types the parameters as varchar even
+    // though the operator that compares them takes text.
+    let mut all = Vec::with_capacity(n_non + 1);
+    all.push(x.clone());
+    all.extend(items.iter().filter(|it| !is_var(it)).cloned());
+    let (mut coerced, common) = coerce::coerce_to_common(b, all, "IN")?;
+    let env: &dyn TypeEnv = b.env;
     if n_non >= 2
         && common.oid != oids::RECORD
         && registry::array_type_of(env, common.oid).is_some()
@@ -902,11 +903,15 @@ fn bind_in_items(
             let left_expr = coerce_operand(b, x.clone(), lt)?;
             let mut elements = Vec::with_capacity(n_non);
             let mut vars = Vec::with_capacity(n_var);
+            let mut coerced = coerced.drain(1..);
             for it in items {
-                if matches!(it.expr.kind, ExprKind::Column(_)) {
+                if is_var(&it) {
                     vars.push(it);
                 } else {
-                    elements.push(coerce_operand(b, it, resolved.right)?);
+                    let expr = coerced
+                        .next()
+                        .ok_or_else(|| PgError::internal("binder: IN list item missing"))?;
+                    elements.push(coerce_operand(b, BoundArg { expr, ..it }, resolved.right)?);
                 }
             }
             let array = BoundExpr::new(

@@ -86,6 +86,32 @@ impl Geo {
         }
     }
 
+    /// Replace one element of the fixed-length array view with a value of its element type. False
+    /// when `index` is outside the view or `value` has another type. Nothing is re-normalized: a box
+    /// keeps the corners as assigned, as PostgreSQL does.
+    pub fn set_component(&mut self, index: i32, value: &Datum) -> bool {
+        let slot = match (self, index, value) {
+            (Geo::Point(p), 0, Datum::Float8(v)) => (&mut p.x, *v),
+            (Geo::Point(p), 1, Datum::Float8(v)) => (&mut p.y, *v),
+            (Geo::Line { a, .. }, 0, Datum::Float8(v)) => (a, *v),
+            (Geo::Line { b, .. }, 1, Datum::Float8(v)) => (b, *v),
+            (Geo::Line { c, .. }, 2, Datum::Float8(v)) => (c, *v),
+            (shape, _, Datum::Geo(new)) => {
+                let Geo::Point(new) = new.as_ref() else { return false };
+                let end = match (shape, index) {
+                    (Geo::Lseg([p, _]), 0) | (Geo::Box(GeoBox { high: p, .. }), 0) => p,
+                    (Geo::Lseg([_, p]), 1) | (Geo::Box(GeoBox { low: p, .. }), 1) => p,
+                    _ => return false,
+                };
+                *end = *new;
+                return true;
+            }
+            _ => return false,
+        };
+        *slot.0 = slot.1;
+        true
+    }
+
     /// PostgreSQL's in-memory size of the value, as `pg_column_size` reports it.
     pub fn datum_size(&self) -> usize {
         match self {

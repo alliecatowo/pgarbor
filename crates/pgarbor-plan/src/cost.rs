@@ -40,11 +40,11 @@ const DEFAULT_NUM_DISTINCT: f64 = 200.0;
 pub(crate) const VIRTUAL_REL_ROWS: f64 = 100.0;
 /// Row estimate of a set-returning function (PG `prorows` default for SRFs).
 const SRF_ROWS: f64 = 1000.0;
-const CPU_TUPLE_COST: f64 = 0.01;
+pub(crate) const CPU_TUPLE_COST: f64 = 0.01;
 pub(crate) const CPU_OPERATOR_COST: f64 = 0.0025;
 const SEQ_PAGE_COST: f64 = 1.0;
-const RANDOM_PAGE_COST: f64 = 4.0;
-const CPU_INDEX_TUPLE_COST: f64 = 0.005;
+pub(crate) const RANDOM_PAGE_COST: f64 = 4.0;
+pub(crate) const CPU_INDEX_TUPLE_COST: f64 = 0.005;
 const BLCKSZ: f64 = 8192.0;
 
 /// Replace a non-finite or non-positive row estimate by 1 (PG clamps row estimates to at least one).

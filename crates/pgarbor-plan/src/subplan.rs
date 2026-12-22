@@ -268,6 +268,17 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_vec(&mut n.index_cond, f)?;
             visit_opt(&mut n.filter, f)?;
         }
+        NodeKind::BitmapHeapScan(n) => {
+            visit_vec(&mut n.recheck, f)?;
+            visit_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+                f(value)?;
+            }
+            visit_vec(&mut n.index_cond, f)?;
+        }
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e)?;

@@ -218,6 +218,8 @@ impl GucTable {
             inner.slots[idx].value = su.to_string();
             inner.slots[idx].reset_val = su.to_string();
         }
+        // What `initdb` writes into postgresql.conf for an English locale: the built-in value stays
+        // `pg_catalog.simple`, but sessions start (and RESET returns) with `english`.
         // What `initdb` writes to postgresql.conf for an English locale; `boot_val` stays `simple`.
         if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "default_text_search_config") {
             let slot = &mut inner.slots[idx];
@@ -505,6 +507,9 @@ impl pgarbor_exec::GucAccess for GucTable {
         self.set_internal("role_oid", &role_oid.to_string(), scope)?;
         // On the stack too, so an unwind inside the statement restores it with the role.
         self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
+    }
+    fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
+        self.set_internal(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)

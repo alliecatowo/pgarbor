@@ -76,7 +76,7 @@ pub struct ParamValues {
 }
 
 /// Bind/plan/execute attempts of one statement under READ COMMITTED (module docs, step 7).
-const MAX_CATALOG_ATTEMPTS: u32 = 8;
+pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 8;
 
 impl Session {
     /// Run one parsed statement end to end (module docs). Returns the output with notices and
@@ -196,7 +196,12 @@ impl Session {
             if raw.drops_index_concurrently()? {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
-            if statement_needs_snapshot(raw) {
+            let needs_snapshot = match raw.as_extra() {
+                // Changing the mode of ALL reads nothing unless postponed checks are waiting for it.
+                Some(ExtraStatement::SetConstraints { names: None, .. }) => self.deferred.has_pending(),
+                _ => statement_needs_snapshot(raw),
+            };
+            if needs_snapshot {
                 self.live_txn()?.begin_statement()?;
             }
             self.refresh_env()?;
@@ -215,6 +220,7 @@ impl Session {
 
         match &statement {
             BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
+            BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
@@ -363,7 +369,7 @@ impl Session {
 
     /// True when the live transaction is READ COMMITTED or READ UNCOMMITTED (fresh snapshot per statement,
     /// eligible for the catalog retry loop).
-    fn read_committed(&self) -> bool {
+    pub(crate) fn read_committed(&self) -> bool {
         matches!(
             self.txn.as_ref().map(|t| t.isolation()),
             Some(IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted)
@@ -372,17 +378,14 @@ impl Session {
 }
 
 /// Statements that need a statement snapshot before binding (module docs, step 3). Transaction control,
-/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), DISCARD, LISTEN/UNLISTEN/NOTIFY, DEALLOCATE and
-/// SET CONSTRAINTS take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after `SET`. Everything
+/// SET/RESET/SHOW (incl. SET ROLE, SET TRANSACTION), DISCARD, LISTEN/UNLISTEN/NOTIFY and DEALLOCATE
+/// take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after `SET`. Everything
 /// else (data, catalog, PREPARE which binds its inner statement, EXECUTE, LOCK, ...) takes one. Statements
 /// that do not classify as handled take one too, so their binder error is raised against a fresh catalog.
-fn statement_needs_snapshot(raw: &RawStatement) -> bool {
+pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
     // `TransactionModes` is BEGIN / START TRANSACTION / SET TRANSACTION parsed by the extra parser:
     // transaction control, which must not take a snapshot (SET TRANSACTION checks FirstSnapshotSet).
-    if matches!(
-        raw.as_extra(),
-        Some(ExtraStatement::SetConstraints { .. } | ExtraStatement::TransactionModes { .. })
-    ) {
+    if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. })) {
         return false;
     }
     !matches!(
@@ -436,6 +439,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Maintenance { kind, .. } => maintenance_command(kind),
         S::Copy(_) => "COPY",
         S::Lock(_) => "LOCK TABLE",
+        S::SetConstraints(_) => "SET CONSTRAINTS",
         S::Do(_) => "DO",
         S::Call(_) => "CALL",
         S::Explain(_) => "EXPLAIN",

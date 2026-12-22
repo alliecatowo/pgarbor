@@ -13,7 +13,9 @@
 //!    (`'{1,2}'` to `int4[]`); enum targets validate labels (22P02 `invalid input value for enum`);
 //!    domain targets: input of the base type, then wrap `CoerceToDomain` (constraints checked at run
 //!    time); typmod targets apply the typmod (`'abc'` -> `varchar(2)` is 22001 for explicit-or-assignment
-//!    casts, silently-truncating only for explicit; follow `enforce_typmod` rules).
+//!    casts, silently-truncating only for explicit; follow `enforce_typmod` rules). A literal of an
+//!    array or composite type with a domain inside is wrapped in `CoerceToDomain` too, so that the
+//!    executor checks every domain value it contains.
 //! 2. **Unknown Param -> concrete type**: `params::resolve_param` pins the parameter type.
 //! 3. **Typed expression -> target**: if `source == target` (same oid; typmod difference needs a
 //!    length-coercion step when `target.typmod != -1` and differs) return it unchanged. Else
@@ -37,7 +39,7 @@ use pgarbor_types::cast::plan_cast;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::io;
 use pgarbor_types::oids;
-use pgarbor_types::registry::{array_type_of, base_type_and_typmod, element_type_of, is_polymorphic};
+use pgarbor_types::registry::{base_type_and_typmod, contains_domain, is_polymorphic};
 use pgarbor_types::resolve::coerce::{select_common_type, select_common_typmod, verify_common_type};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
@@ -231,7 +233,7 @@ fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
 /// `CoerceToDomain` over `inner`; the node's type is the domain (rule 5).
 fn wrap_domain(inner: BoundExpr, domain: TypeId, form: CoercionForm) -> BoundExpr {
     BoundExpr::new(
-        ExprKind::CoerceToDomain(Box::new(CoerceToDomain { arg: inner, domain: domain.oid, form })),
+        ExprKind::CoerceToDomain(Box::new(CoerceToDomain { arg: inner, domain: domain.oid, form, pos: None })),
         domain,
     )
 }
@@ -250,9 +252,6 @@ fn coerce_unknown(
     // PG passes typmod -1 to the input function, except INTERVAL which must see its typmod (parse_coerce.c
     // `coerce_type`); the length/precision rule is then applied as a separate coercion step.
     let input_ty = if base.oid == oids::INTERVAL { base } else { TypeId::of(base.oid) };
-    // An array of domains is read as an array of the base element type; the element domain checks
-    // then run as the element `DomainCheck` steps of the array coercion (`coerce_plain`), not at bind.
-    let input_ty = unchecked_array_input(env, base).unwrap_or(input_ty);
     let node = match &arg.expr.kind {
         ExprKind::Param(n) => {
             // The parameter is pinned to the type itself, unmodified; a typmod is applied afterwards.
@@ -271,7 +270,22 @@ fn coerce_unknown(
                     b.notice(n);
                 }
             }
-            BoundExpr::constant(datum, input_ty)
+            let literal = BoundExpr::constant(datum, input_ty);
+            // `io::input` cannot evaluate constraints: a literal of an array or composite type with a
+            // domain inside carries a node that makes the executor check its parts.
+            if contains_domain(env, input_ty.oid) {
+                BoundExpr::new(
+                    ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                        arg: literal,
+                        domain: input_ty.oid,
+                        form: CoercionForm::Implicit,
+                        pos: arg.pos,
+                    })),
+                    input_ty,
+                )
+            } else {
+                literal
+            }
         }
         // PG `coerce_type` on a CollateExpr: the coercion is pushed under the COLLATE clause, so
         // `'a' COLLATE "C"` takes the target type, and the collation is reinstalled on top.
@@ -294,17 +308,6 @@ fn coerce_unknown(
         None => return Ok(None),
     };
     Ok(Some(if domain { wrap_domain(node, target, form) } else { node }))
-}
-
-/// For an array type whose element is a domain (`posint[]`), the array type of the element's base
-/// type (`int4[]`); `None` for every other type.
-fn unchecked_array_input(env: &dyn TypeEnv, array: TypeId) -> Option<TypeId> {
-    let elem = element_type_of(env, array.oid)?;
-    if !is_domain(env, elem) {
-        return None;
-    }
-    let (base_elem, _) = base_type_and_typmod(env, elem, -1);
-    array_type_of(env, base_elem).map(TypeId::of)
 }
 
 /// Coerce a typed expression to `target`, going through the base type first for domains (rule 5).

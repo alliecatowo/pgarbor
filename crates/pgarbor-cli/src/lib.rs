@@ -2,8 +2,7 @@
 //! `main.rs` is a thin wrapper around [`run_from_env`].
 //!
 //! CONTRACT: the grammar (`cli`), exit codes (`exit`), JSON schemas (`reports`) and the
-//! `// CONTRACT` items elsewhere are frozen at `contracts-v1`; see `contracts/crates/pgarbor-cli.md`
-//! and `contracts/leases/pgarbor-cli.json` (CLI-01..).
+//! `// CONTRACT` items elsewhere are frozen at `contracts-v1`; see `contracts/crates/pgarbor-cli.md`.
 //!
 //! ## Layout
 //! | area | modules |
@@ -20,6 +19,7 @@
 //! harness-02); `--help`/`--version` exit 0 and print to stdout.
 #![allow(dead_code)]
 
+pub mod branch_ops;
 pub mod cli;
 pub mod cmd;
 pub mod confirm;
