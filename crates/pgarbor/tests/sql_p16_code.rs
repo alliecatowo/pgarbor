@@ -167,3 +167,14 @@ fn every_out_parameter_needs_an_input_that_determines_its_type() {
     let e = s.simple_query(sql).expect_err(sql);
     assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P13", "cannot determine result data type"));
 }
+
+#[test]
+fn a_rule_returning_constant_keeps_its_column_name_in_pg_rules() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (k int)");
+    execute(&mut s, "CREATE TABLE lg (k int)");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO t DO INSTEAD INSERT INTO lg VALUES (old.k) RETURNING 0");
+    let found = rows(&mut s, "SELECT definition LIKE '%RETURNING 0 AS \"?column?\";' FROM pg_rules WHERE rulename = 'u'");
+    assert_eq!(found, vec![vec![pgarbor_types::Datum::Bool(true)]]);
+}
