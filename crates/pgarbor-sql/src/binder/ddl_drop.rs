@@ -389,7 +389,8 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
             }
             (Some(s.as_str()), t.as_str(), c.as_str())
         }
-        [_] => return Err(at(PgError::syntax("column name must be qualified", None), pos)),
+        // Raised by the grammar without a location (PG `makeColumnRef`), so no position.
+        [_] => return Err(PgError::syntax("column name must be qualified", None)),
         _ => {
             let dotted = parts.join(".");
             return Err(at(
