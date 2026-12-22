@@ -870,6 +870,33 @@ mod tests {
     }
 
     #[test]
+    fn extract_uses_sql_syntax() -> Result<()> {
+        with_ctx(&["logdate"], |ctx| {
+            let extract = |sql_extract: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 6199,
+                        name: "extract".into(),
+                        args: vec![
+                            BoundExpr::constant(Datum::text("year"), TypeId::TEXT),
+                            BoundExpr::column(0, 1, 1, TypeId::DATE),
+                        ],
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Immutable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract,
+                    })),
+                    TypeId::FLOAT8,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
+            assert_eq!(deparse_expr(ctx, &extract(false))?, "extract('year'::text, logdate)");
+            Ok(())
+        })
+    }
+
     fn functions_and_aggregates() -> Result<()> {
         with_ctx(&["b"], |ctx| {
             let lower = BoundExpr::new(
