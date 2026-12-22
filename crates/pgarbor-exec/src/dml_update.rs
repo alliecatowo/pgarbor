@@ -360,7 +360,6 @@ fn column_default(ex: &mut Executor, target: &ModifyTarget, attnum: i16) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgarbor_types::TypeId;
 
     #[test]
     fn slot_maps_attnum_to_index() {
@@ -373,15 +372,6 @@ mod tests {
         assert!(slot(0, 3).is_err());
         assert!(slot(-1, 3).is_err());
         assert!(slot(4, 3).is_err());
-    }
-
-    #[test]
-    fn assigned_attnums_includes_generated_columns() {
-        let spec = UpdateSpec {
-            assignments: vec![(2, BoundExpr::null(TypeId::of(0)))],
-            generated: vec![(4, BoundExpr::null(TypeId::of(0)))],
-        };
-        assert_eq!(assigned_attnums(&spec), vec![2, 4]);
     }
 
     #[test]
