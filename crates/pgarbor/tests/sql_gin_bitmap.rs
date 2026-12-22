@@ -60,6 +60,17 @@ impl Rng {
     }
 }
 
+/// The lines of `EXPLAIN (COSTS OFF)`.
+fn plan(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
+        .into_iter()
+        .map(|r| match r.into_iter().next() {
+            Some(Datum::Text(line)) => line.to_string(),
+            other => panic!("{sql}: expected a plan line, got {other:?}"),
+        })
+        .collect()
+}
+
 fn check(s: &mut Session, table: &str, qual: &str) {
     let query = format!("SELECT id FROM {table} WHERE {qual} ORDER BY id");
     s.simple_query("SET enable_bitmapscan = off").expect("set");
@@ -122,5 +133,93 @@ fn gin_scans_return_the_rows_of_a_sequential_scan() {
             let keys = rng.keys();
             check(&mut s, "docs", &format!("v {op} {keys}"));
         }
+        let key = rng.pick(&["a", "b", "c", "z"]);
+        check(&mut s, "docs", &format!("v ? ANY (ARRAY['{key}', 'b', NULL])"));
+        let other = rng.document();
+        for table in ["docs", "paths"] {
+            check(&mut s, table, &format!("v @> ANY (ARRAY[{doc}, {other}])"));
+        }
+    }
+}
+
+/// Plans of PostgreSQL 18.6 for the same tables and settings.
+#[test]
+fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(id int, a int[], b int[], d jsonb, c int);
+         CREATE INDEX t_ab ON t USING gin (a, b);
+         CREATE INDEX t_d ON t USING gin (d);
+         CREATE TABLE p(a int[], c int, k int);
+         CREATE INDEX p_a ON p USING gin (a) WHERE c = 1;
+         SET enable_seqscan = off",
+    )
+    .expect("setup");
+
+    let cases: [(&str, &[&str]); 6] = [
+        (
+            "SELECT id FROM t WHERE b && '{3}' AND a @> '{1}' AND '{2}' <@ a",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: ((a @> '{1}'::integer[]) AND ('{2}'::integer[] <@ a) AND (b && '{3}'::integer[]))",
+                "  ->  Bitmap Index Scan on t_ab",
+                "        Index Cond: ((a @> '{1}'::integer[]) AND (a @> '{2}'::integer[]) AND (b && '{3}'::integer[]))",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE '{1}' <@ a OR '{2}' <@ a",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (('{1}'::integer[] <@ a) OR ('{2}'::integer[] <@ a))",
+                "  ->  BitmapOr",
+                "        ->  Bitmap Index Scan on t_ab",
+                "              Index Cond: (a @> '{1}'::integer[])",
+                "        ->  Bitmap Index Scan on t_ab",
+                "              Index Cond: (a @> '{2}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE a IS NOT NULL AND a @> '{1}'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (a @> '{1}'::integer[])",
+                "  ->  Bitmap Index Scan on t_ab",
+                "        Index Cond: (a @> '{1}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT 1 FROM p WHERE a @> '{1}' AND c = 1 AND k = 2 AND a IS NOT NULL",
+            &[
+                "Bitmap Heap Scan on p",
+                "  Recheck Cond: ((a @> '{1}'::integer[]) AND (c = 1))",
+                "  Filter: (k = 2)",
+                "  ->  Bitmap Index Scan on p_a",
+                "        Index Cond: (a @> '{1}'::integer[])",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE d ? ANY (ARRAY['a', 'b'])",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d ? ANY ('{a,b}'::text[]))",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d ? ANY ('{a,b}'::text[]))",
+            ],
+        ),
+        // One search per element is left to the filter next to a condition that takes one search.
+        (
+            "SELECT id FROM t WHERE d @> ANY (ARRAY['{\"a\":1}']::jsonb[]) AND d ? 'x'",
+            &[
+                "Bitmap Heap Scan on t",
+                "  Recheck Cond: (d ? 'x'::text)",
+                "  Filter: (d @> ANY ('{\"{\\\"a\\\": 1}\"}'::jsonb[]))",
+                "  ->  Bitmap Index Scan on t_d",
+                "        Index Cond: (d ? 'x'::text)",
+            ],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(plan(&mut s, sql), expected, "{sql}");
     }
 }

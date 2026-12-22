@@ -366,25 +366,18 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         if found.as_ref().is_some_and(Bitmap::is_empty) {
             break;
         }
-        let query = query_of(&ex.cx.se.env, rule(idx, c.column)?, idx.key_cols[c.column].ty, &c.test)?;
-        let prefix = column_prefix(idx, c.column)?;
-        let rows = match query {
-            Query::Nothing => Bitmap::default(),
-            Query::Everything { recheck } => {
-                // Entries are in item order here, so a row comes up once per item.
-                let mut ids = Posting::open(ex, prefix)?.rest(ex)?;
-                ids.sort_unstable();
-                Bitmap::from_sorted(ids, recheck)
-            }
-            Query::Any { items, recheck } => {
-                let mut ids = Vec::new();
-                for item in &items {
-                    ids.append(&mut Posting::open(ex, [prefix.as_slice(), item].concat())?.rest(ex)?);
+        let rule = rule(idx, c.column)?;
+        let rows = match &c.test {
+            SearchTest::AnyOf(strategy, values) if rule != KeyRule::Hash => {
+                // GiST and SP-GiST read the same entries whatever the value is.
+                let values = if rule == KeyRule::Scan { values.get(..1).unwrap_or_default() } else { values };
+                let mut any = Bitmap::default();
+                for v in values {
+                    any = any.union(&search_one(ex, idx, c.column, rule, &SearchTest::Op(*strategy, v.clone()))?);
                 }
-                ids.sort_unstable();
-                Bitmap::from_sorted(ids, recheck)
+                any
             }
-            Query::All { items, recheck } => Bitmap::from_sorted(rows_with_all(ex, &prefix, &items)?, recheck),
+            test => search_one(ex, idx, c.column, rule, test)?,
         };
         found = Some(match found {
             Some(f) => f.intersect(&rows),
@@ -392,6 +385,33 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         });
     }
     Ok(found.unwrap_or_default())
+}
+
+/// Rows whose key passes one condition with a single value (or `= ANY` on a hash index).
+fn search_one(ex: &mut Executor, idx: &IndexDesc, column: usize, rule: KeyRule, test: &SearchTest) -> Result<Bitmap> {
+    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+    })?;
+    let query = query_of(&ex.cx.se.env, rule, ty, test)?;
+    let prefix = column_prefix(idx, column)?;
+    Ok(match query {
+        Query::Nothing => Bitmap::default(),
+        Query::Everything { recheck } => {
+            // Entries are in item order here, so a row comes up once per item.
+            let mut ids = Posting::open(ex, prefix)?.rest(ex)?;
+            ids.sort_unstable();
+            Bitmap::from_sorted(ids, recheck)
+        }
+        Query::Any { items, recheck } => {
+            let mut ids = Vec::new();
+            for item in &items {
+                ids.append(&mut Posting::open(ex, [prefix.as_slice(), item].concat())?.rest(ex)?);
+            }
+            ids.sort_unstable();
+            Bitmap::from_sorted(ids, recheck)
+        }
+        Query::All { items, recheck } => Bitmap::from_sorted(rows_with_all(ex, &prefix, &items)?, recheck),
+    })
 }
 
 /// Rowids that have every item, ascending. Starts from an item with few rows and looks the others up

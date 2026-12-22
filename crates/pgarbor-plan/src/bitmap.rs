@@ -6,7 +6,10 @@
 //! * the operator (or its commutator, when the key is on the right) has a search strategy in the operator
 //!   family of the key, and the key's [`KeyRule`] answers that strategy.
 //! Everything else stays in the filter, so an operator the index does not know is never lost. A partial
-//! index is used only when each conjunct of its predicate is literally one of the scan's quals.
+//! index is used only when the quals of the scan imply its predicate.
+//!
+//! `key OP ANY (array)` is one search per element. Only BRIN takes the array as a whole, so with the other
+//! methods it is left to the filter when the index also answers a condition with a single value.
 //!
 //! `a OR b` uses an index when every arm does: the arms become the children of a `BitmapOr`.
 //!
@@ -20,7 +23,7 @@ use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr, OpRef, ScalarArrayOp};
 use pgarbor_sql::source::SourceMap;
-use pgarbor_types::catalog_data::builtin_operator;
+use pgarbor_types::catalog_data::{builtin_operator, Volatility};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
@@ -48,6 +51,8 @@ struct Key {
 struct Candidate<'c> {
     index: &'c Index,
     keys: Vec<Key>,
+    /// Conjuncts of the predicate of a partial index.
+    predicate: Vec<BoundExpr>,
 }
 
 /// The conditions of a qual list that one index answers.
@@ -55,8 +60,11 @@ struct Match {
     /// Position in the candidate list.
     candidate: usize,
     probes: Vec<IndexProbe>,
-    /// The matched conditions, key on the left (`Index Cond`).
+    /// The matched conditions, key on the left (`Index Cond`), by key column.
     conds: Vec<BoundExpr>,
+    /// The matched conditions as the query wrote them, then the parts of the index predicate they do
+    /// not imply (`Recheck Cond`).
+    recheck: Vec<BoundExpr>,
     /// Positions of the matched conjuncts in the qual list.
     used: Vec<usize>,
 }
@@ -80,12 +88,12 @@ pub(crate) fn bitmap_scan(
     let (source, recheck, rest) = match best_match(env, &candidates, quals, rt) {
         Some(m) => {
             let rest = unused(quals, &m.used);
-            let recheck = m.conds.clone();
+            let recheck = m.recheck.clone();
             (index_node(st, &candidates, m, table, vars), recheck, rest)
         }
         None => match or_match(env, &candidates, quals, rt) {
             Some((pos, arms, exact)) => {
-                let recheck = BoundExpr::or_all(arms.iter().map(|m| BoundExpr::and_all(m.conds.clone())).collect());
+                let recheck = BoundExpr::or_all(arms.iter().map(|m| BoundExpr::and_all(m.recheck.clone())).collect());
                 let inputs: Vec<PlanNode> =
                     arms.into_iter().map(|m| index_node(st, &candidates, m, table, vars)).collect();
                 let mut node = st.new_node(NodeKind::BitmapOr(inputs), bitmap_out());
@@ -97,6 +105,9 @@ pub(crate) fn bitmap_scan(
             None => return Ok(None),
         },
     };
+    // A row that passes the recheck passes every condition the recheck implies.
+    let rest: Vec<BoundExpr> =
+        rest.into_iter().filter(|q| q.volatility() != Volatility::Immutable || !implied_by(&recheck, q)).collect();
     let width = cost::output_width(out);
     let rows = cost::estimate_scan_rows(st, scan)?;
     let fetched = source.est.rows.min(base).max(1.0);
@@ -167,9 +178,11 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
         if !index.valid || index.key_columns().iter().any(|k| key_rule(k.opclass).is_none_or(|r| r == KeyRule::Ordered)) {
             continue;
         }
+        let mut predicate = Vec::new();
         if let Some(pred) = &index.predicate {
             let Some(pred) = key_expr(st, pred, table.oid, rt)? else { continue };
-            if !split_conjuncts(pred).iter().all(|p| implied_by(quals, p)) {
+            predicate = split_conjuncts(pred);
+            if !predicate.iter().all(|p| implied_by(quals, p)) {
                 continue;
             }
         }
@@ -187,7 +200,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
                 keys.push(Key { column: i as u16, ty: k.type_id, opclass: k.opclass, rule, expr });
             }
         }
-        out.push(Candidate { index, keys });
+        out.push(Candidate { index, keys, predicate });
     }
     Ok(out)
 }
@@ -236,21 +249,33 @@ pub(crate) fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, r
 fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32) -> Option<Match> {
     let mut best: Option<((bool, usize), Match)> = None;
     for (candidate, c) in all.iter().enumerate() {
-        let mut m = Match { candidate, probes: Vec::new(), conds: Vec::new(), used: Vec::new() };
-        let mut by_value = false;
+        let mut hits: Vec<(&Key, usize, Hit)> = Vec::new();
         for (pos, q) in quals.iter().enumerate() {
-            let hit = c.keys.iter().find_map(|k| probe(env, k, q, rt).map(|(test, cond)| (k, test, cond)));
-            if let Some((k, test, cond)) = hit {
-                by_value |= k.rule != KeyRule::MinMax;
-                m.probes.push(IndexProbe { column: k.column, test });
-                m.conds.push(cond);
-                m.used.push(pos);
-            }
+            hits.extend(c.keys.iter().find_map(|k| probe(env, k, q, rt).map(|hit| (k, pos, hit))));
         }
-        let score = (by_value, m.used.len());
-        if !m.used.is_empty() && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, m));
+        // One search per array element costs more than it saves next to a condition that takes one search.
+        // GiST and SP-GiST read the same entries for both.
+        if hits.iter().any(|(_, _, h)| !h.per_element) {
+            hits.retain(|(k, _, h)| !h.per_element || k.rule == KeyRule::Scan);
         }
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by_key(|(k, _, _)| k.column);
+        let score = (hits.iter().any(|(k, _, _)| k.rule != KeyRule::MinMax), hits.len());
+        if best.as_ref().is_some_and(|(s, _)| score <= *s) {
+            continue;
+        }
+        let mut m = Match { candidate, probes: Vec::new(), conds: Vec::new(), recheck: Vec::new(), used: Vec::new() };
+        for (k, pos, hit) in hits {
+            m.probes.push(IndexProbe { column: k.column, test: hit.test });
+            m.conds.push(hit.cond);
+            m.recheck.push(quals[pos].clone());
+            m.used.push(pos);
+        }
+        let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied_by(&m.recheck, p)).cloned().collect();
+        m.recheck.extend(unproven);
+        best = Some((score, m));
     }
     best.map(|(_, m)| m)
 }
@@ -275,8 +300,17 @@ fn or_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32) -
     })
 }
 
-/// The search of key `k` that qual `q` asks for, and the condition with the key on the left.
-fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<(ProbeTest, BoundExpr)> {
+/// A condition an index key answers.
+struct Hit {
+    test: ProbeTest,
+    /// The condition with the key on the left.
+    cond: BoundExpr,
+    /// `key OP ANY (array)` for a method that searches one value at a time (no `amsearcharray`).
+    per_element: bool,
+}
+
+/// The search of key `k` that qual `q` asks for.
+fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
     let is_key = |e: &BoundExpr| strip_relabel(e) == strip_relabel(&k.expr);
     match &q.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
@@ -291,52 +325,62 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<(ProbeTest
             if !value_ok(value, rt, false) {
                 return None;
             }
-            let value = probe_value(env, k, value)?;
-            let cond = OpExpr { op, args: vec![key.clone(), o.args[usize::from(is_key(&o.args[0]))].clone()] };
-            Some((ProbeTest::Op { strategy, value }, BoundExpr::new(ExprKind::Op(Box::new(cond)), q.ty)))
+            let operand = probe_value(env, k, value)?;
+            let cond = OpExpr { op, args: vec![key.clone(), value.clone()] };
+            Some(Hit {
+                test: ProbeTest::Op { strategy, value: operand },
+                cond: BoundExpr::new(ExprKind::Op(Box::new(cond)), q.ty),
+                per_element: false,
+            })
         }
-        ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) => any_probe(env, k, s, rt).map(|t| (t, q.clone())),
+        ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) => any_probe(env, k, s, rt).map(|test| Hit {
+            test,
+            cond: q.clone(),
+            per_element: k.rule != KeyRule::MinMax,
+        }),
         ExprKind::NullTest(n) if !n.row_semantics && is_key(&n.arg) && k.rule.answers_null_tests() => {
-            Some((ProbeTest::Null(n.is_null), q.clone()))
+            Some(Hit { test: ProbeTest::Null(n.is_null), cond: q.clone(), per_element: false })
         }
         _ => None,
     }
 }
 
-/// `key = ANY (array)` over elements of the key's own type.
+/// `key OP ANY (array)`: a search for each element of the array.
 fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<ProbeTest> {
-    if !matches!(k.rule, KeyRule::Hash | KeyRule::MinMax) {
-        return None;
-    }
     let strategy = search_strategy(k.opclass, s.op.op).filter(|st| k.rule.answers(*st))?;
     let elem = env.type_info(registry::base_type(env, s.right.ty.oid))?.elem;
-    if !same_encoding(env, elem, k.ty.oid) || !value_ok(&s.right, rt, false) {
+    if !takes_operand(env, k, elem) || !value_ok(&s.right, rt, false) {
         return None;
     }
     Some(ProbeTest::AnyOf { strategy, values: s.right.clone() })
 }
 
-/// The operand in the form the key's search expects, `None` when the comparison has no equivalent on the
-/// type of the key.
-fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr> {
+/// Whether a search of key `k` takes operands of type `ty` as they are.
+fn takes_operand(env: &CatalogEnv, k: &Key, ty: Oid) -> bool {
     match k.rule {
-        KeyRule::Ordered => None,
-        KeyRule::Hash | KeyRule::MinMax => {
-            if same_encoding(env, value.ty.oid, k.ty.oid) {
-                Some(value.clone())
-            } else {
-                coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid)))
-            }
-        }
+        KeyRule::Ordered => false,
+        KeyRule::Hash | KeyRule::MinMax => same_encoding(env, ty, k.ty.oid),
         KeyRule::GinArray => {
             let elem = |oid: Oid| env.type_info(registry::base_type(env, oid)).map(|i| i.elem).filter(|e| *e != 0);
-            same_encoding(env, elem(value.ty.oid)?, elem(k.ty.oid)?).then(|| value.clone())
+            elem(ty).zip(elem(k.ty.oid)).is_some_and(|(v, key)| same_encoding(env, v, key))
         }
         // The search does not look at the value (Scan), or the operators of the class take fixed types
         // (jsonb, text, text[]).
-        KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => Some(value.clone()),
+        KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => true,
         // `@@` takes a tsquery on the right; any other type is left to the filter.
-        KeyRule::TsVector => (registry::base_type(env, value.ty.oid) == oids::TSQUERY).then(|| value.clone()),
+        KeyRule::TsVector => registry::base_type(env, ty) == oids::TSQUERY,
+    }
+}
+
+/// The operand in the form the key's search expects, `None` when the comparison has no equivalent on the
+/// type of the key.
+fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr> {
+    if takes_operand(env, k, value.ty.oid) {
+        return Some(value.clone());
+    }
+    match k.rule {
+        KeyRule::Hash | KeyRule::MinMax => coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid))),
+        _ => None,
     }
 }
 

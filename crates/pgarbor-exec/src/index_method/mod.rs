@@ -121,7 +121,7 @@ pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bi
 }
 
 /// The rule of key column `column`.
-fn rule(idx: &IndexDesc, column: usize) -> Result<KeyRule> {
+pub(crate) fn rule(idx: &IndexDesc, column: usize) -> Result<KeyRule> {
     idx.rules
         .get(column)
         .copied()
