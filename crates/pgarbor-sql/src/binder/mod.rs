@@ -24,6 +24,7 @@
 //! | utility | [`utility`], [`utility_session`], [`copy`] |
 pub mod coerce;
 mod collation;
+pub mod inline;
 mod inline_volatility;
 pub mod context;
 pub mod copy;

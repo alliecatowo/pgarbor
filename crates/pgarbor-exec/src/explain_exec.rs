@@ -26,6 +26,7 @@ use pgarbor_common::time::Instant;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, Serialization, TriggerReport};
 use pgarbor_plan::plan::{ColumnDesc, Plan};
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions, ExplainSerialize};
 use pgarbor_types::{io, Datum, TypeId};
@@ -106,7 +107,10 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
                 Some(sizes) => sizes.of(table, || cx.txn.rows_written(table)),
                 None => cx.txn.rows_written(table),
             })),
-            notices: Default::default()
+            notices: Default::default(),
+            functions: FunctionInlining::new(|| {
+                Ok(crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx)).into())
+            }),
         };
         let plan = pgarbor_plan::plan(stmt, &pctx)?;
         pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));

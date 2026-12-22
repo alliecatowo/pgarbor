@@ -34,6 +34,7 @@ pub mod explain_fmt;
 mod func_rows;
 pub mod index;
 pub mod inherit;
+pub mod inline;
 pub mod join;
 pub mod logical;
 pub mod plan;

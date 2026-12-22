@@ -1310,7 +1310,7 @@ mod tests {
     fn annotate_constant_scan_filter() {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let options = PlanOptions { for_explain: true, ..PlanOptions::default() };
-        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default() };
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default(), functions: Default::default() };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(vec![("t".to_string(), vec!["a".to_string()])]);
         let mut node = seq("t", "t");

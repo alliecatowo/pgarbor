@@ -23,6 +23,8 @@
 //!    `CASE WHEN true THEN a ... END` -> `a`; leading `WHEN false` arms removed; `COALESCE(NULL, x)` ->
 //!    `x`; `x IS NULL` on a non-nullable constant -> false.
 //! 3. **Casts**: `Cast` of `Const` folded; stacked relabels collapsed; identity casts removed.
+//! 4. **SQL functions**: a call is replaced by the body of the function where PostgreSQL does that
+//!    (`crate::inline`). A strict user function with a NULL constant argument is NULL.
 //!
 //! `simplify_expr` must NOT change the result type of any node or reorder side-effecting operands.
 //!
@@ -129,6 +131,11 @@ fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<Bou
     Ok(simplified)
 }
 
+/// [`simplify_expr`] of the body of a function, inside the simplification of its call.
+pub(crate) fn simplify_node(ctx: &PlanContext, e: BoundExpr) -> Result<BoundExpr> {
+    simp(ctx, e, None)
+}
+
 fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
     let BoundExpr { kind, ty, collation } = e;
     match kind {
@@ -142,6 +149,11 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
             if let Some(d) = try_fold(ctx, &e)? {
                 return Ok(BoundExpr::constant(d, ty));
+            }
+            if let ExprKind::FuncCall(call) = &e.kind {
+                if let Some(value) = crate::inline::simplify_call(ctx, call, ty)? {
+                    return Ok(value);
+                }
             }
             Ok(rewrite(e))
         }
@@ -839,7 +851,8 @@ mod tests {
             param_values: params,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         simplify_expr(&mut st, e)
@@ -1110,7 +1123,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let cmp = binop("=", col(1, TypeId::INT4), int(1), TypeId::BOOL);

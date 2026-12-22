@@ -1110,7 +1110,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let left = vec![1u32];
@@ -1140,7 +1141,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
         let quals = vec![binop("=", INT4_EQ, col(1, 1), BoundExpr::param(1, TypeId::INT4))];
@@ -1159,7 +1161,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1210,7 +1213,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: Some(Box::new(written)),
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1244,7 +1248,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {

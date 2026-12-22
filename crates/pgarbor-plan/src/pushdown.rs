@@ -693,7 +693,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         push_down_quals(&mut st, plan, quals)
@@ -707,7 +708,8 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             rows_written: None,
-            notices: Default::default()
+            notices: Default::default(),
+            functions: Default::default(),
         };
         let mut st = PlannerState::new(&ctx);
         derive_constant_quals(&mut st, quals)

@@ -86,7 +86,7 @@ pub(crate) fn operators(e: &BoundExpr) -> f64 {
     }
 }
 
-fn array_length(e: &BoundExpr) -> f64 {
+pub(crate) fn array_length(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Array(a) => a.elements.len() as f64,
         ExprKind::Const(pgarbor_types::Datum::Array(a)) => a.items.len() as f64,

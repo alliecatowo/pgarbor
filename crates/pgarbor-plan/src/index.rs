@@ -1730,7 +1730,7 @@ mod tests {
     }
 
     fn ctx_for(env: &CatalogEnv, options: PlanOptions) -> PlanContext<'_> {
-        PlanContext { env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default() }
+        PlanContext { env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default(), functions: Default::default() }
     }
 
     fn index_scan_of(node: &PlanNode) -> Result<&IndexScan> {

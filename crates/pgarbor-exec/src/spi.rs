@@ -20,6 +20,7 @@ use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
 use pgarbor_sql::ir::{TransactionStmt, BoundStatement, CopyTarget, SetValue};
@@ -109,7 +110,7 @@ impl BranchCatalogs for TrackedCatalogs {
     }
 }
 
-fn bind_context<'a>(
+pub(crate) fn bind_context<'a>(
     cx: &ExecContext,
     env: &'a CatalogEnv,
     declared: &[TypeId],
@@ -185,7 +186,8 @@ pub fn plan_custom(
         param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
         rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
-        notices: Default::default()
+        notices: Default::default(),
+        functions: FunctionInlining::new(|| Ok(bind_context(cx, &env, &[], transform_null_equals(cx)).into())),
     };
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;
     ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));

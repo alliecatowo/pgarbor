@@ -37,6 +37,7 @@ use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::{invalidation, CatalogEnv};
 use pgarbor_common::{PgError, Result};
 use pgarbor_exec::{ExecContext, SessionEnv};
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::PlanContext;
 use pgarbor_sql::{BindContext, BindSession};
@@ -243,7 +244,7 @@ impl Session {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
         options.fast_start = self.cursor_positions.is_some();
-        Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default() })
+        Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default(), functions: FunctionInlining::new(move || self.bind_context(env, Vec::new()).map(Into::into)) })
     }
 
     /// Run `f` with an `ExecContext` over the live transaction (module docs). `command` names the

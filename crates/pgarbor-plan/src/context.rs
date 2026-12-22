@@ -92,6 +92,8 @@ pub struct PlanContext<'a> {
     pub rows_written: Option<RowsWrittenFn<'a>>,
     /// Notices raised by functions folded at plan time; the caller reports them.
     pub notices: std::cell::RefCell<Vec<pgarbor_common::PgError>>,
+    /// Calls of SQL functions are replaced by the function's body.
+    pub functions: crate::inline::FunctionInlining<'a>,
 }
 
 /// First range index that stands for an aggregate of an enclosing query (see
