@@ -22,7 +22,8 @@ use super::insert;
 use super::rls::{self, RlsCmd};
 use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
-use super::update_delete::{bind_assignments, bind_returning, over_target, plain_table_target};
+use super::returning::{bind_returning, BoundReturning};
+use super::update_delete::{bind_assignments, over_target, plain_table_target};
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -166,28 +167,17 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
 
     let join_condition = bind_boolean(b, &m.on, ExprCtx::join_on(), "JOIN/ON")?;
 
-    // RETURNING: pseudo relations `old` / `new` and `merge_action()`.
+    // RETURNING with `merge_action()`.
     let action_rt = add_pseudo_entry(b, "*MERGE ACTION*", vec![RangeColumn { name: "merge_action".into(), ty: TypeId::TEXT, dropped: false }])?;
-    let target_cols: Vec<RangeColumn> = target
-        .columns
-        .iter()
-        .map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: c.dropped })
-        .collect();
-    let old_rt = add_pseudo_entry(b, "old", target_cols.clone())?;
-    let new_rt = add_pseudo_entry(b, "new", target_cols)?;
     let returning = match &m.output {
         Some(OutputClause::Returning { select_items, .. }) => {
-            add_pseudo_namespace(b, old_rt)?;
-            add_pseudo_namespace(b, new_rt)?;
             let level = b.scopes.len().saturating_sub(1);
             b.scratch.insert(MERGE_ACTION_KEY, format!("{level}:{action_rt}"));
-            let r = bind_returning(b, Some(select_items.as_slice()));
+            let r = bind_returning(b, Some(select_items.as_slice()), target_rt);
             b.scratch.remove(MERGE_ACTION_KEY);
-            remove_namespace(b, old_rt)?;
-            remove_namespace(b, new_rt)?;
             r?
         }
-        _ => Vec::new(),
+        _ => BoundReturning::default(),
     };
 
     let mut whens: Vec<BoundMergeWhen> = Vec::with_capacity(m.clauses.len());
@@ -218,7 +208,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     }
 
     let mut target = target;
-    let target_quals = apply_rls(b, &mut target, target_rt, &whens, !returning.is_empty())?;
+    let target_quals = apply_rls(b, &mut target, target_rt, &whens, !returning.items.is_empty())?;
 
     Ok(BoundMerge {
         target,
@@ -229,10 +219,10 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         join_condition,
         target_quals,
         whens,
-        returning,
+        returning: returning.items,
         action_rt,
-        old_rt,
-        new_rt,
+        old_rt: returning.old_rt,
+        new_rt: returning.new_rt,
     })
 }
 
@@ -420,12 +410,3 @@ fn add_pseudo_entry(b: &mut Binder, alias: &str, columns: Vec<RangeColumn>) -> R
     super::scope::add_range_entry(b, entry)
 }
 
-/// `old.c` / `new.c` are addressable only qualified (PG 18 `returningOldAlias`/`returningNewAlias`).
-fn add_pseudo_namespace(b: &mut Binder, rt: u32) -> Result<()> {
-    super::scope::add_namespace_for_range(b, rt, true, false)
-}
-
-fn remove_namespace(b: &mut Binder, rt: u32) -> Result<()> {
-    b.scope_mut()?.namespace.retain(|ns| ns.rt_index != Some(rt));
-    Ok(())
-}

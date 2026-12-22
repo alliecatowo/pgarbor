@@ -52,7 +52,7 @@ pub struct ConflictState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConflictOutcome {
     Inserted { rowid: u64, row: Vec<Datum> },
-    Updated { rowid: u64, row: Vec<Datum> },
+    Updated { rowid: u64, old: Vec<Datum>, row: Vec<Datum> },
     Skipped,
 }
 
@@ -134,7 +134,7 @@ fn resolve_conflict(
     }
     let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
     state.touched.insert(rowid);
-    Ok(ConflictOutcome::Updated { rowid, row: updated })
+    Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
 }
 
 /// Evaluation row for DO UPDATE: `existing ++ excluded` (planner layout, plan.rs `ConflictPlanAction`).

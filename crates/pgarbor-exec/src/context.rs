@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -45,6 +45,10 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// `set` for a value the caller has already checked against the catalog.
+    fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
+        self.set(name, value, is_local).map(|_| ())
+    }
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
@@ -120,6 +124,15 @@ pub trait EngineServices {
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         Ok(Vec::new())
+    }
+    fn current_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn branches(&self) -> Result<Vec<BranchRow>> {
+        Ok(Vec::new())
+    }
+    fn branch_admin(&self, _op: BranchOp) -> Result<()> {
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
         Ok(Vec::new())
@@ -288,8 +301,11 @@ pub struct StmtState {
     /// A maintenance operation (materialized view populate / refresh) is running (PG
     /// `SECURITY_RESTRICTED_OPERATION`).
     pub security_restricted: bool,
-    /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
-    pub pending_fk: Vec<crate::fk::PendingFkCheck>,
+    /// Row events of the running query that fire when it ends (`crate::after`).
+    pub after: Vec<crate::after::AfterEvent>,
+    /// Row events postponed to COMMIT and the `SET CONSTRAINTS` modes. The session owns them and
+    /// lends them to each statement of the transaction (`crate::after`).
+    pub deferred: crate::after::DeferredState,
     /// Rows modified by the statement so far (diagnostics).
     pub rows_modified: u64,
     /// WITH CHECK OPTIONs (view check options, row-security WITH CHECKs) of the DML targets being

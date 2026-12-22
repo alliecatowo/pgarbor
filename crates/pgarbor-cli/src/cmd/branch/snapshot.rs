@@ -13,16 +13,11 @@
 use crate::cli::DbFlag;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
-use crate::{open, paths, reports};
+use crate::branch_ops::{self, BranchOp};
+use crate::reports;
 use pgarbor::Database;
 use pgarbor_branches::{BranchRef, SnapshotKind};
 use serde::Serialize;
-use std::path::PathBuf;
-
-fn open_for_branch(db_flag: &DbFlag) -> CliResult<Database> {
-    let path: PathBuf = paths::resolve_db(None, db_flag.db.as_deref())?;
-    open::open_database(&path, &open::OpenSpec::existing())
-}
 
 fn kind_name(kind: SnapshotKind) -> &'static str {
     match kind {
@@ -39,8 +34,10 @@ struct SnapshotList<'a> {
 }
 
 pub fn create(ctx: &mut Ctx, branch: &str, label: &str, db_flag: &DbFlag) -> CliResult<Exit> {
-    let db = open_for_branch(db_flag)?;
-    let operation = (|| {
+    branch_ops::run(ctx, db_flag, BranchOp::SnapshotCreate { branch: branch.into(), label: label.into() })
+}
+
+pub(crate) fn create_on(ctx: &mut Ctx, db: &Database, branch: &str, label: &str) -> CliResult<Exit> {
         db.create_snapshot(branch, label).map_err(CliError::from)?;
         let rec = db.engine().branches().get(&BranchRef::name(branch)).map_err(CliError::from)?;
         let snapshot = rec.snapshots.iter().find(|s| s.label == label).ok_or_else(|| {
@@ -57,14 +54,13 @@ pub fn create(ctx: &mut Ctx, branch: &str, label: &str, db_flag: &DbFlag) -> Cli
             ctx.out_line(&format!("snapshot \"{label}\" created on branch \"{branch}\" at commit {}", snapshot.created_seq.0));
         }
         Ok(Exit::OK)
-    })();
-    let _ = db.close();
-    operation
 }
 
 pub fn list(ctx: &mut Ctx, branch: &str, db_flag: &DbFlag) -> CliResult<Exit> {
-    let db = open_for_branch(db_flag)?;
-    let operation = (|| {
+    branch_ops::run(ctx, db_flag, BranchOp::SnapshotList { branch: branch.into() })
+}
+
+pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, branch: &str) -> CliResult<Exit> {
         let rec = db.engine().branches().get(&BranchRef::name(branch)).map_err(CliError::from)?;
         let snapshots: Vec<reports::SnapshotRow> = rec.snapshots.iter().map(|s| reports::SnapshotRow {
             label: s.label.clone(),
@@ -81,14 +77,13 @@ pub fn list(ctx: &mut Ctx, branch: &str, db_flag: &DbFlag) -> CliResult<Exit> {
             }
         }
         Ok(Exit::OK)
-    })();
-    let _ = db.close();
-    operation
 }
 
 pub fn drop_snapshot(ctx: &mut Ctx, branch: &str, label: &str, db_flag: &DbFlag) -> CliResult<Exit> {
-    let db = open_for_branch(db_flag)?;
-    let operation = (|| {
+    branch_ops::run(ctx, db_flag, BranchOp::SnapshotDrop { branch: branch.into(), label: label.into() })
+}
+
+pub(crate) fn drop_snapshot_on(ctx: &mut Ctx, db: &Database, branch: &str, label: &str) -> CliResult<Exit> {
         db.drop_snapshot(branch, label).map_err(CliError::from)?;
         if ctx.json {
             #[derive(Serialize)]
@@ -98,9 +93,6 @@ pub fn drop_snapshot(ctx: &mut Ctx, branch: &str, label: &str, db_flag: &DbFlag)
             ctx.out_line(&format!("snapshot \"{label}\" dropped from branch \"{branch}\""));
         }
         Ok(Exit::OK)
-    })();
-    let _ = db.close();
-    operation
 }
 
 fn format_timestamp(unix_ms: u64) -> String {
