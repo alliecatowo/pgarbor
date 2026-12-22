@@ -439,6 +439,58 @@ fn exec_grant(req: &AclRequest, is_grant: bool) -> Result<AclChange> {
     Ok(AclChange { acl: stored, warnings })
 }
 
+/// The ACL that `ALTER DEFAULT PRIVILEGES` leaves in the entry of `role` after one GRANT or REVOKE
+/// on `old` (PG `merge_acl_with_grant` with `role` as grantor and owner).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_default_acl(
+    graph: &RoleGraph,
+    old: Acl,
+    role: Oid,
+    privileges: u32,
+    grantees: &[Oid],
+    is_grant: bool,
+    grant_option: bool,
+    cascade: bool,
+) -> Result<Acl> {
+    let chg = if is_grant { ModeChg::Add } else { ModeChg::Del };
+    let mut acl = old;
+    for &grantee in grantees {
+        let m = AclItem {
+            grantee,
+            grantor: role,
+            privileges: if is_grant || !grant_option { privileges } else { 0 },
+            grant_options: if !is_grant || grant_option { privileges } else { 0 },
+        };
+        acl = aclupdate(graph, &acl, &m, chg, role, cascade)?;
+    }
+    Ok(acl)
+}
+
+/// The explicit ACL a new object starts with (PG `get_user_default_acl`): the global entry (or the
+/// hardwired default) plus the per-schema entry. `None` when that equals the hardwired default.
+pub fn user_default_acl(
+    graph: &RoleGraph,
+    kind: AclObject,
+    owner: Oid,
+    global: Option<&Acl>,
+    schema: Option<&Acl>,
+) -> Result<Option<Acl>> {
+    if global.is_none() && schema.is_none() {
+        return Ok(None);
+    }
+    let default = acldefault(kind, owner)?;
+    let mut acl = global.cloned().unwrap_or_else(|| default.clone());
+    for item in schema.into_iter().flatten() {
+        acl = aclupdate(graph, &acl, item, ModeChg::Add, owner, false)?;
+    }
+    Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
+}
+
+/// Whether two ACLs hold the same items, in any order.
+pub(crate) fn same_items(a: &Acl, b: &Acl) -> bool {
+    acl_equal(a, b)
+}
+
 /// GRANT on one object (module docs).
 // CONTRACT
 pub fn grant_privileges(req: &AclRequest) -> Result<AclChange> {

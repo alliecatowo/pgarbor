@@ -91,6 +91,10 @@ pub struct CatalogTxn<'a> {
     /// A role, membership, database or one of their comments changed.
     pub(crate) changed_shared: bool,
     pub(crate) outcome: DdlOutcome,
+    /// Objects first inserted by this statement, which still need their default privileges.
+    pub(crate) created_for_acl: Vec<(ObjKind, Oid)>,
+    /// OIDs this statement removed.
+    pub(crate) removed: std::collections::BTreeSet<Oid>,
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -101,6 +105,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(crate::errors::concurrent_catalog_change());
         }
         Ok(CatalogTxn {
+            created_for_acl: Vec::new(),
+            removed: Default::default(),
             store,
             env: env.clone(),
             data: env.snapshot().data().clone(),
@@ -162,6 +168,7 @@ impl<'a> CatalogTxn<'a> {
     /// Insert or replace an object (write-through).
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
         persist::put_object(&mut *self.store, &obj)?;
+        self.note_created_for_default_acl(&obj);
         let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
         self.changed_shared |= shared;
         self.data.insert(obj);
@@ -176,6 +183,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
         persist::delete_object(&mut *self.store, kind, oid)?;
+        self.removed.insert(oid);
         self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(kind, oid));
         self.dirty = true;
         self.changed = true;
@@ -326,7 +334,8 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Finish the statement (module docs, step 5).
-    pub fn finish_statement(self, stamp: u64) -> Result<DdlResult> {
+    pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
+        self.apply_default_acls()?;
         let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;
