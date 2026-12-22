@@ -207,7 +207,62 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
         }
     };
 
+    scan_operators(tokens, src)
+}
+
+/// scan.l's `{operator}` rules, which the tokenizer does not apply: a comment opener inside a run of operator
+/// characters ends the operator there, and an operator of `NAMEDATALEN` or more characters is an error.
+fn scan_operators(mut tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if matches!(t.token, Token::Whitespace(_) | Token::EOF) {
+            i += 1;
+            continue;
+        }
+        let (start, end) = token_bytes(src, &t.span)?;
+        let text = src.slice(start, end);
+        if text.is_empty() || !text.bytes().all(|c| b"~!@#^&|`?+-*/%<>=".contains(&c)) {
+            i += 1;
+            continue;
+        }
+        let comment = [text.find("/*"), text.find("--")].into_iter().flatten().min().filter(|&k| k > 0);
+        let len = comment.unwrap_or(text.len());
+        if len >= 64 {
+            return Err(diag::unterminated("operator too long", &text[..len], Some(src.pos_of_byte(start))));
+        }
+        let Some(cut) = comment else {
+            i += 1;
+            continue;
+        };
+        // Tokenize the operator and everything after the cut again, then move the locations back.
+        let origin = t.span.start;
+        let mut tail = retokenize(&text[..cut], origin, src)?;
+        let rest = sqlparser::tokenizer::Location { line: origin.line, column: origin.column + cut as u64 };
+        tail.extend(retokenize(src.slice(start + cut, src.text().len()), rest, src)?);
+        tokens.truncate(i);
+        tokens.extend(tail);
+        // The prefix holds no comment opener, so the next pass moves past it.
+    }
     Ok(tokens)
+}
+
+/// Tokenize `sql`, a part of the query text that begins at `origin`.
+fn retokenize(sql: &str, origin: sqlparser::tokenizer::Location, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let shift = |l: sqlparser::tokenizer::Location| match l.line {
+        0 => l,
+        1 => sqlparser::tokenizer::Location { line: origin.line, column: origin.column + l.column - 1 },
+        n => sqlparser::tokenizer::Location { line: origin.line + n - 1, column: l.column },
+    };
+    match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() {
+        Ok(mut tokens) => {
+            for t in &mut tokens {
+                t.span = Span::new(shift(t.span.start), shift(t.span.end));
+            }
+            Ok(tokens)
+        }
+        Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, shift(e.location), src)?),
+    }
 }
 
 fn parse_ranges(
@@ -6748,5 +6803,18 @@ mod tablesample_tests {
             assert!(!toks.is_empty());
             assert_eq!(follows_relation(&toks), relation, "{prefix}");
         }
+    }
+}
+
+#[cfg(test)]
+mod operator_scan_tests {
+    use super::*;
+
+    #[test]
+    fn comment_opener_ends_an_operator() {
+        let sql = "select 1 ~/* x";
+        let err = tokenize_batch(sql, &SourceMap::new(sql)).unwrap_err();
+        assert_eq!(err.message, "unterminated /* comment at or near \"/* x\"");
+        assert_eq!(err.position, Some(11));
     }
 }
