@@ -338,6 +338,9 @@ impl<'a> CatalogTxn<'a> {
             self.drop_objects(&list, behavior)?;
         }
 
+        // 1b. Policies whose TO list names the roles lose them; a policy left without roles is dropped.
+        self.remove_roles_from_policies(roles)?;
+
         // 2. Privileges granted to or by the roles, on the objects that survived step 1.
         let env = self.env()?;
         let mut acl_addrs: BTreeSet<ObjectAddress> = BTreeSet::new();

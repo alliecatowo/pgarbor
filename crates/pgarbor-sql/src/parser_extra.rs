@@ -3017,6 +3017,22 @@ mod tests {
     }
 
     #[test]
+    fn comment_on_constraint_forms() {
+        let ExtraStatement::CommentConstraint { domain, comment, .. } = ok("COMMENT ON CONSTRAINT c ON t IS 'x'")
+        else {
+            panic!("COMMENT ON CONSTRAINT parses");
+        };
+        assert!(!domain);
+        assert_eq!(comment.as_deref(), Some("x"));
+        assert!(matches!(
+            ok("COMMENT ON CONSTRAINT c ON DOMAIN d IS NULL"),
+            ExtraStatement::CommentConstraint { domain: true, comment: None, .. }
+        ));
+        let e = err("COMMENT ON CONSTRAINT c t IS 'x'");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+    }
+
+    #[test]
     fn do_forms() {
         assert_eq!(
             ok("DO $$ begin end $$ LANGUAGE plpgsql"),
