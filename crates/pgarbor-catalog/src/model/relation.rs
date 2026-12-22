@@ -412,6 +412,7 @@ impl Relation {
             table: toast.table,
             owner: self.owner,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: vec![key(&columns[0], OID_OPS), key(&columns[1], INT4_OPS)],
             n_key_columns: 2,
             unique: true,
@@ -453,6 +454,7 @@ impl Relation {
             access_method: self.access_method,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             toast: None,
         };
         Some((table, index))
