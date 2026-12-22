@@ -1,5 +1,5 @@
 //! jsonpath grammar (PG `jsonpath_gram.y`), including the checks `jsonpath_in` makes afterwards.
-use super::lexer::{lex, syntax, Lexed, Tok};
+use super::lexer::{lex, near, syntax, Lexed, Tok};
 use super::{Arith, Cmp, JsonPath, Method, Node, Step};
 use crate::numeric::io::parse_numeric;
 use pgarbor_common::{PgError, Result, SqlState};

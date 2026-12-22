@@ -131,7 +131,7 @@ pub(crate) fn output(d: &Datum) -> Result<String> {
 
 /// `tidrecv`: block `u32` and offset `u16`, big-endian.
 pub(crate) fn recv(buf: &[u8]) -> Result<Datum> {
-    let &[b0, b1, b2, b3, o0, o1] = buf else { return Err(io::invalid_binary("")) };
+    let [b0, b1, b2, b3, o0, o1] = io::fixed::<6>(buf)?;
     Ok(pack(u32::from_be_bytes([b0, b1, b2, b3]), u16::from_be_bytes([o0, o1])))
 }
 

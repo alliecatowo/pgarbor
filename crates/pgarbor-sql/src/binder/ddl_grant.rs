@@ -984,7 +984,12 @@ fn resolve_routine(b: &mut Binder, name: &ObjectName, arg_types: &[DataType], wa
     let qn = qualify(b, name)?;
     let schema = qn.schema.as_deref();
     let candidates = env.function_candidates(schema, &qn.name)?;
-    let (oid, kind, arg_oids): (Oid, ProcKind, Vec<Oid>) = if arg_types.is_empty() {
+    let unspecified = arg_types.is_empty();
+    let arg_types = match arg_types {
+        [DataType::Custom(name, _)] if name.to_string().trim_matches('"') == crate::parser::NO_ARGUMENTS_TYPE => &[],
+        _ => arg_types,
+    };
+    let (oid, kind, arg_oids): (Oid, ProcKind, Vec<Oid>) = if unspecified {
         match candidates.as_slice() {
             [] => return Err(cat_errors::no_function_named(word, &qn.display())),
             [only] => (only.oid, only.kind, only.arg_types.clone()),

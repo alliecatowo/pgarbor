@@ -415,8 +415,11 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     } else {
         let env: &dyn TypeEnv = st.ctx.env;
         let mut hashable = true;
+        let mut hash_only = false;
         for g in &a.group_exprs {
-            if !compare::is_orderable(env, g.ty)? {
+            if compare::is_hash_only(env, g.ty)? {
+                hash_only = true;
+            } else if !compare::is_orderable(env, g.ty)? {
                 return Err(no_equality_error(env, g.ty));
             }
             hashable &= compare::has_equality_key(env, g.ty)?;
@@ -424,7 +427,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         // Streaming grouping delimits groups with the comparison operators, which ignore a record's
         // declared column types; hashing keys such a record by them.
         let shaped_record = a.group_exprs.iter().any(|g| g.ty.oid == oids::RECORD && has_key_shape(env, g.ty));
-        if a.grouping_sets.is_some() || shaped_record {
+        if a.grouping_sets.is_some() || shaped_record || hash_only {
             // Grouping sets are always hashed (one pass per set over the hashed input).
             (AggStrategy::Hashed, child, Vec::new())
         } else if ordering_covers(&child.ordering, &keys) {

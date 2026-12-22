@@ -21,14 +21,17 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub mod descriptions;
+pub mod object_descriptions;
 pub mod objects;
 pub mod proc_acl;
 pub mod proc_support;
 pub mod rel_acl;
 pub mod ext_rows;
+pub mod system_indexes;
 pub mod system_rels;
 
 pub use descriptions::BUILTIN_DESCRIPTIONS;
+pub use object_descriptions::OBJECT_DESCRIPTIONS;
 pub use objects::*;
 pub use system_rels::{relid, SYSTEM_RELS, SYSTEM_VIEW_DEFS};
 
@@ -378,14 +381,19 @@ pub fn builtin_collation(oid: Oid) -> Option<&'static BuiltinCollation> {
 
 /// Builtin description of (classoid, objoid), objsubid 0.
 pub fn builtin_description(classoid: Oid, objoid: Oid) -> Option<&'static str> {
-    BUILTIN_DESCRIPTIONS
-        .binary_search_by(|(c, o, _)| (*c, *o).cmp(&(classoid, objoid)))
-        .ok()
-        .map(|i| BUILTIN_DESCRIPTIONS[i].2)
+    [BUILTIN_DESCRIPTIONS, OBJECT_DESCRIPTIONS].into_iter().find_map(|table| {
+        table.binary_search_by(|(c, o, _)| (*c, *o).cmp(&(classoid, objoid))).ok().map(|i| table[i].2)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn object_descriptions_are_sorted_and_found() {
+        assert!(super::OBJECT_DESCRIPTIONS.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+        assert_eq!(super::builtin_description(2615, 11), Some("system catalog schema"));
+    }
+
     use super::*;
     #[test]
     fn system_rels_present() {

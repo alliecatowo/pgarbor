@@ -48,6 +48,7 @@
 //! grouped (single group) and ungrouped columns in HAVING/targets are errors. For grouping sets, an
 //! expression grouped in only some sets is still "grouped" for this check.
 //! Windows on grouped queries: window PARTITION/ORDER BY expressions follow the same rule.
+use crate::parser::GROUP_DISTINCT_MARKER;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{ops, TypeEnv, TypeId};
@@ -61,7 +62,6 @@ use super::expr::bind_expr;
 use super::order::sort_group_type;
 use super::scope::resolve_column;
 use crate::diag::{self, ExprClause};
-use crate::parser::GROUP_DISTINCT_MARKER;
 use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, ColumnRef, CteBody, ExprKind, FrameBound, FromItem, GroupBy, GroupingItem, QueryBody,
     RangeEntry, RangeKind, TargetEntry, WindowDef,
@@ -90,12 +90,11 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
             exprs
         }
     };
-
-    let is_distinct = |item: &Expr| matches!(item, Expr::Identifier(i) if i.value == GROUP_DISTINCT_MARKER);
     let (distinct, items) = match items.split_first() {
-        Some((first, rest)) if is_distinct(first) => (true, rest),
+        Some((Expr::Identifier(first), rest)) if first.value == GROUP_DISTINCT_MARKER => (true, rest),
         _ => (false, items.as_slice()),
     };
+
     let mut exprs: Vec<usize> = Vec::new();
     let mut has_sets = false;
     let mut alternatives: Vec<Vec<Vec<usize>>> = Vec::with_capacity(items.len());

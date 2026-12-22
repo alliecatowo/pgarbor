@@ -60,12 +60,15 @@ pub fn try_coerce(
     cctx: CastContext,
     form: CoercionForm,
 ) -> Result<Option<BoundExpr>> {
-    // Coercion to `any` (and to `unknown` itself) never changes the node.
-    if target.oid == oids::ANY || target.oid == oids::UNKNOWN {
+    // Coercion to `any` (and to `unknown` itself) never changes the node, nor does coercing a
+    // value of a polymorphic type to that type (the CASE branches of `pg_stats`).
+    let same_polymorphic = is_polymorphic(target.oid) && arg.ty().oid == target.oid;
+    if target.oid == oids::ANY || target.oid == oids::UNKNOWN || same_polymorphic {
         return Ok(Some(arg.expr.clone()));
     }
-    // Polymorphic targets are substituted by function resolution before they reach here.
-    if is_polymorphic(target.oid) {
+    // Polymorphic targets are substituted by function resolution before they reach here. A user's
+    // cast of a literal goes to the type's input function (`NULL::anyarray` in `pg_stats`).
+    if is_polymorphic(target.oid) && !(arg.is_unknown() && cctx == CastContext::Explicit) {
         return Ok(None);
     }
     if arg.is_unknown() {
@@ -219,6 +222,25 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let target = TypeId::new(common, typmod);
     let mut out = Vec::with_capacity(args.len());
     for arg in &args {
+        // A branch of a polymorphic common type (an `anyarray` catalog column) may be an unknown
+        // NULL; a literal would have to go through the pseudo-type's input function, which refuses.
+        if is_polymorphic(target.oid) && arg.ty().oid == target.oid {
+            out.push(arg.expr.clone());
+            continue;
+        }
+        if is_polymorphic(target.oid) && arg.is_unknown() {
+            match &arg.expr.kind {
+                ExprKind::Const(Datum::Null) => {
+                    out.push(BoundExpr::null(target));
+                    continue;
+                }
+                ExprKind::Const(_) => {
+                    let msg = format!("cannot accept a value of type {}", b.type_name(target));
+                    return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg), arg.pos));
+                }
+                _ => {}
+            }
+        }
         match try_coerce(b, arg, target, CastContext::Implicit, CoercionForm::Implicit)? {
             Some(e) => out.push(e),
             None => {

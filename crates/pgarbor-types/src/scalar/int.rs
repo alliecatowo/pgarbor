@@ -250,20 +250,17 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let kind = IntKind::of(ty)?;
-    if buf.len() != kind.width() {
-        return Err(invalid_binary(""));
-    }
     Ok(match kind {
         IntKind::I2 => {
-            let a: [u8; 2] = buf.try_into().map_err(|_| invalid_binary(""))?;
+            let a: [u8; 2] = crate::io::fixed(buf)?;
             Datum::Int2(i16::from_be_bytes(a))
         }
         IntKind::I4 => {
-            let a: [u8; 4] = buf.try_into().map_err(|_| invalid_binary(""))?;
+            let a: [u8; 4] = crate::io::fixed(buf)?;
             Datum::Int4(i32::from_be_bytes(a))
         }
         IntKind::I8 => {
-            let a: [u8; 8] = buf.try_into().map_err(|_| invalid_binary(""))?;
+            let a: [u8; 8] = crate::io::fixed(buf)?;
             Datum::Int8(i64::from_be_bytes(a))
         }
     })
@@ -402,12 +399,12 @@ mod tests {
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(registry::builtin_env(), &cfg);
         let e = err_of(recv(&ctx, TypeId::INT4, &[0, 0, 42]));
-        assert_eq!(e.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+        assert_eq!(e.sqlstate, SqlState::PROTOCOL_VIOLATION);
         let e = err_of(recv(&ctx, TypeId::INT4, &[0, 0, 0, 42, 0]));
         assert_eq!(e.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
         let e = err_of(recv(&ctx, TypeId::INT2, &[0, 0, 0]));
         assert_eq!(e.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
         let e = err_of(recv(&ctx, TypeId::INT8, &[0; 4]));
-        assert_eq!(e.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+        assert_eq!(e.sqlstate, SqlState::PROTOCOL_VIOLATION);
     }
 }

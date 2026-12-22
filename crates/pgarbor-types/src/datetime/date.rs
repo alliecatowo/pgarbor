@@ -244,10 +244,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `date_recv`.
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    let bytes: [u8; 4] = match <[u8; 4]>::try_from(buf) {
-        Ok(b) => b,
-        Err(_) => return Err(invalid_binary("")),
-    };
+    let bytes: [u8; 4] = crate::io::fixed(buf)?;
     let days = i32::from_be_bytes(bytes);
     if !is_not_finite(days) && !is_valid_date(days) {
         return Err(PgError::new(SqlState::DATETIME_VALUE_OUT_OF_RANGE, "date out of range"));
@@ -847,7 +844,7 @@ mod tests {
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(env, &cfg);
         let e = recv(&ctx, TypeId::DATE, &[0, 0, 1]).expect_err("short buffer");
-        assert_eq!(e.sqlstate.code(), "22P03");
+        assert_eq!(e.sqlstate.code(), "08P01");
     }
 
     #[test]

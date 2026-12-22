@@ -228,6 +228,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u
     let bound = bind_args(b, args, ec)?;
     let context = if greatest { "GREATEST" } else { "LEAST" };
     let (exprs, ty) = coerce::coerce_to_common(b, bound, context)?;
+    pgarbor_types::keycodec::require_comparison(b.env, ty.oid)?;
     Ok(BoundExpr::new(ExprKind::MinMax(Box::new(MinMaxExpr { greatest, args: exprs })), ty))
 }
 
@@ -249,7 +250,12 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
     let mut args = Vec::with_capacity(elems.len());
     let mut multidims = false;
     for e in elems {
-        let arg = match e {
+        let mut bare = e;
+        while let Expr::Nested(inner) = bare {
+            bare = inner;
+        }
+        let arg = match bare {
+            // A nested constructor, with or without the keyword, takes the same target.
             Expr::Array(inner) => {
                 let inner_pos = b.pos(e);
                 multidims = true;
@@ -257,7 +263,7 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
             }
             _ => {
                 let arg = bind_arg(b, e, ec)?;
-                multidims |= registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                multidims |= registry::stacks_in_array_constructor(b.env as &dyn TypeEnv, arg.ty().oid);
                 arg
             }
         };
@@ -369,7 +375,9 @@ pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> 
     let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
     for a in bound {
-        let expr = if a.ty().oid == oids::UNKNOWN { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
+        // A parameter stays unknown, as in PostgreSQL: only a later coercion of the row can type it.
+        let literal = a.ty().oid == oids::UNKNOWN && !matches!(a.expr.kind, ExprKind::Param(_));
+        let expr = if literal { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
@@ -705,7 +713,7 @@ fn matching_dims_error() -> PgError {
 /// Build the array node for `ARRAY[..]` once the elements are coerced to `common`.
 fn build_array(b: &mut Binder, elements: Vec<BoundExpr>, common: TypeId, pos: Option<u32>) -> Result<BoundExpr> {
     let env: &dyn TypeEnv = b.env;
-    if registry::is_array_type(env, common.oid) {
+    if registry::stacks_in_array_constructor(env, common.oid) {
         // Elements are arrays: PG builds a multidimensional array of the common array type
         // (arrays of arrays are the same type as their multidimensional form).
         let elem_type = registry::element_type_of(env, common.oid).ok_or_else(|| {
@@ -983,6 +991,8 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     let fixed_length = match base {
         oids::POINT | oids::LINE => Some(oids::FLOAT8),
         oids::LSEG | oids::BOX => Some(oids::POINT),
+        // `name` is 64 bytes of "char".
+        oids::NAME => Some(oids::CHAR),
         _ => None,
     };
     let elem = match fixed_length.or_else(|| registry::element_type_of(env, base)) {
@@ -998,7 +1008,8 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     // A slice anywhere makes every subscript a slice; a plain index then becomes [1:idx].
     let is_slice = chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. })));
     if is_slice && fixed_length.is_some() {
-        return Err(diag::unsupported_construct("slices of fixed-length arrays", pos));
+        let msg = "slices of fixed-length arrays not implemented";
+        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg), pos));
     }
     let mut items: Vec<SubscriptItem> = Vec::with_capacity(chain.len());
     for access in chain {

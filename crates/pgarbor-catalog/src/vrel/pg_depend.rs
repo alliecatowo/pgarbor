@@ -107,7 +107,7 @@ fn merged_descriptions(snapshot: &CatalogSnapshot) -> Vec<(DescriptionKey, &str)
     let persisted = &snapshot.data().descriptions;
     let mut out: Vec<(DescriptionKey, &str)> = Vec::with_capacity(persisted.len() + builtin::BUILTIN_DESCRIPTIONS.len());
     out.extend(persisted.iter().map(|(k, v)| (*k, v.as_str())));
-    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS {
+    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS.iter().chain(builtin::OBJECT_DESCRIPTIONS) {
         let key = DescriptionKey { objoid, classoid, objsubid: 0 };
         if !persisted.contains_key(&key) {
             out.push((key, text));
@@ -363,10 +363,10 @@ mod tests {
         assert!(rows.iter().all(|r| !is_shared_class(oid_at(r, 1))));
 
         let shared = shared_description_rows(&snap, &ScanRequest::all(), PgShdescription.schema()?)?;
-        assert_eq!(shared.len(), 1);
-        assert_eq!(oid_at(&shared[0], 0), POSTGRES_DATABASE);
-        assert_eq!(oid_at(&shared[0], 1), class_oid::PG_DATABASE);
-        assert_eq!(text_at(&shared[0], 2), "my db");
+        let own: Vec<&Row> = shared.iter().filter(|r| oid_at(r, 0) == POSTGRES_DATABASE).collect();
+        assert_eq!(own.len(), 1);
+        assert_eq!(oid_at(own[0], 1), class_oid::PG_DATABASE);
+        assert_eq!(text_at(own[0], 2), "my db");
         Ok(())
     }
 }
