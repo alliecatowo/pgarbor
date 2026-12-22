@@ -60,6 +60,34 @@ fn returned_rows_must_have_the_result_types_by_position() {
 }
 
 #[test]
+fn a_returned_record_must_have_the_type_modifiers_the_caller_declares() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a varchar(5))");
+    execute(&mut s, "CREATE TYPE cn AS (a varchar)");
+    let returned = "returned record type does not match expected record type";
+    let next = "wrong record type supplied in RETURN NEXT";
+    let longer = "Returned type character varying(5) does not match expected type character varying(3) in column \"a\" (position 1).";
+    let none = "Returned type character varying does not match expected type character varying(3) in column \"a\" (position 1).";
+    for (returns, body, message, detail) in [
+        ("SETOF record", "DECLARE r c; BEGIN r.a := 'x'; RETURN NEXT r; END", next, longer),
+        ("SETOF record", "DECLARE r cn; BEGIN r.a := 'x'; RETURN NEXT r; END", next, none),
+        ("SETOF record", "DECLARE r record; BEGIN SELECT 'x'::varchar(5) AS a INTO r; RETURN NEXT r; END", next, longer),
+        ("SETOF record", "DECLARE r c; BEGIN r.a := 'x'; RETURN NEXT (r); END", returned, longer),
+        ("record", "DECLARE r c; BEGIN r.a := 'x'; RETURN r; END", returned, longer),
+    ] {
+        define(&mut s, returns, body);
+        let e = failure(&mut s, "SELECT * FROM f() AS t(a varchar(3))");
+        assert_eq!((e.sqlstate, e.message.as_str(), e.detail.as_deref()), (SqlState::DATATYPE_MISMATCH, message, Some(detail)), "{body}");
+        for column in ["a varchar", "a varchar(5)"] {
+            if !body.contains(" cn;") || column == "a varchar" {
+                rows(&mut s, &format!("SELECT * FROM f() AS t({column})"));
+            }
+        }
+    }
+}
+
+#[test]
 fn domain_fields_of_a_returned_record_keep_their_type() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

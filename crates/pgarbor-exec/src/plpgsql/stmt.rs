@@ -1031,7 +1031,8 @@ impl Interp {
         }
         if rt.oid == oids::RECORD {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
-                check_record_value(cx, vals, t, desc)?;
+                let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
+                check_record_value(cx, vals, &got, desc, mismatch)?;
             }
             return Ok(v);
         }
@@ -1398,14 +1399,17 @@ fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
 }
 
 /// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
-/// type for type. The fields of an anonymous record are those registered for its type. Where none are,
-/// they are read from the values; a value that only reads as text may be of any string-like type and
+/// type for type, type modifiers included. `got` is what is known of the row's type. Where nothing is,
+/// the types are read from the values; a value that only reads as text may be of any string-like type and
 /// is compared only with types that are never text.
-fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
-    let mismatch = |detail: String| {
-        Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
-            .with_detail(detail))
-    };
+fn check_record_value(
+    cx: &ExecContext,
+    vals: &[Datum],
+    got: &super::rowmatch::RowColumns,
+    desc: &[(String, TypeId)],
+    message: &str,
+) -> Result<()> {
+    let mismatch = |detail: String| Err(PgError::new(SqlState::DATATYPE_MISMATCH, message).with_detail(detail));
     if vals.len() != desc.len() {
         return mismatch(format!(
             "Number of returned columns ({}) does not match expected column count ({}).",
@@ -1413,13 +1417,10 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
             desc.len()
         ));
     }
-    let named = plfunc::composite_fields(cx, from.oid)
-        .map(|f| f.into_iter().map(|(_, t)| t).collect::<Vec<_>>())
-        .or_else(|| anon_record::field_types(&cx.se.env, from).map(|t| t.to_vec()));
     let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
     for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
-        let got = match named.as_ref().and_then(|f| f.get(k)) {
-            Some(ty) => *ty,
+        let have = match got.column(k) {
+            Some(ty) => ty,
             None if matches!(value, Datum::Null) => continue,
             None => {
                 let guess = super::state::datum_type(value);
@@ -1429,13 +1430,8 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
                 TypeId::of(guess)
             }
         };
-        if got.oid != to.oid {
-            return mismatch(format!(
-                "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
-                plfunc::type_name(cx, got),
-                plfunc::type_name(cx, *to),
-                k + 1
-            ));
+        if have.oid != to.oid || got.typmod_differs(have, *to) {
+            return mismatch(super::rowmatch::column_mismatch(cx, have, *to, name, k + 1)?);
         }
     }
     Ok(())
