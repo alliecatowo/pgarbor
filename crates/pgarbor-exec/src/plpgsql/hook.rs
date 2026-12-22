@@ -3,7 +3,7 @@
 //! (`_SPI_error_callback`, `exec_eval_expr`).
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -47,30 +47,46 @@ pub struct VarHook {
     base: u32,
     /// Values of the variable references made so far (slot `base + i + 1`).
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
-    /// The variable each entry of `extra` refers to (same order).
-    refs: RefCell<Vec<VarRef>>,
+    /// The variable each entry of `extra` refers to and where the text names it (same order).
+    refs: RefCell<Vec<(VarRef, Option<u32>)>>,
     conflict: PlConflict,
 }
 
 impl VarHook {
-    /// The distinct variables referenced by the statement bound last, in declaration order.
+    /// The distinct variables and record fields referenced by the statement bound last: variables in
+    /// declaration order, then fields (by their field name alone, as PG names them) as written.
     pub fn referenced(&self) -> Vec<(String, TypeId, Datum)> {
         let vars = self.vars.borrow();
-        let mut out: Vec<(usize, String, TypeId, Datum)> = Vec::new();
-        for (r, (t, v)) in self.refs.borrow().iter().zip(self.extra.borrow().iter()) {
-            if let VarRef::Var(i) = r {
-                if !out.iter().any(|e| e.0 == *i) {
-                    out.push((*i, vars[*i].name.clone(), *t, v.clone()));
-                }
-            }
-        }
-        out.sort_by_key(|e| e.0);
-        out.into_iter().map(|(_, n, t, v)| (n, t, v)).collect()
+        let refs = self.refs.borrow();
+        let extra = self.extra.borrow();
+        let mut found: Vec<_> = refs.iter().zip(extra.iter()).collect();
+        // The binder does not resolve references in text order.
+        found.sort_by_key(|((r, pos), _)| match r {
+            VarRef::Var(i) => (false, *i, None),
+            VarRef::Field(..) => (true, 0, *pos),
+        });
+        let mut seen = HashSet::new();
+        found
+            .into_iter()
+            .filter(|((r, _), _)| {
+                seen.insert(match r {
+                    VarRef::Var(i) => (*i, None),
+                    VarRef::Field(i, f) => (*i, Some(f.as_str())),
+                })
+            })
+            .map(|((r, _), (t, v))| {
+                let name = match r {
+                    VarRef::Var(i) => vars[*i].name.clone(),
+                    VarRef::Field(_, f) => f.clone(),
+                };
+                (name, *t, v.clone())
+            })
+            .collect()
     }
 }
 
 impl PlVarHook for VarHook {
-    fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+    fn resolve(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
         let r = {
@@ -94,7 +110,7 @@ impl PlVarHook for VarHook {
         };
         let mut extra = self.extra.borrow_mut();
         extra.push((ty, value));
-        self.refs.borrow_mut().push(r.clone());
+        self.refs.borrow_mut().push((r.clone(), pos));
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
     }
     fn conflict(&self) -> PlConflict {
@@ -370,7 +386,7 @@ impl Interp {
             // `$1..$base` name the routine's own parameters; higher slots are the hook's variables.
             let var = match arg.kind {
                 pgarbor_sql::ir::ExprKind::Param(p) => match p.checked_sub(hook.base + 1) {
-                    Some(i) => refs.get(i as usize).cloned(),
+                    Some(i) => refs.get(i as usize).map(|(r, _)| r.clone()),
                     None => p.checked_sub(1).and_then(|i| self.param_slots.get(i as usize)).map(|&i| VarRef::Var(i)),
                 },
                 _ => None,
