@@ -611,6 +611,12 @@ fn dml_input(
     from: &[FromItem],
     where_: Option<&BoundExpr>,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
+    let view_columns: Option<Vec<OutCol>> = match (target_rt as usize).checked_sub(1).and_then(|i| entries.get(i)) {
+        Some(RangeEntry { kind: pgarbor_sql::ir::RangeKind::Subquery { query }, .. }) => {
+            Some(query.output.iter().map(|c| OutCol { name: c.name.clone(), ty: c.ty }).collect())
+        }
+        _ => None,
+    };
     let scan = build::build_range_scan(st, entries, target_rt, true)?;
     let target_lp = build::scan_to_plan(st, entries, scan)?;
     let quals = match where_ {
@@ -620,6 +626,10 @@ fn dml_input(
     if from.is_empty() {
         let lp = pushdown::push_down_quals(st, target_lp, quals)?;
         let node = planner::plan_logical(st, &lp)?;
+        let node = match view_columns {
+            Some(columns) => view_input(st, node, target_rt, columns, &[]),
+            None => node,
+        };
         return Ok((node, Vec::new()));
     }
     let mut items = Vec::with_capacity(from.len());
@@ -653,6 +663,9 @@ fn dml_input(
     };
     let lp = pushdown::push_down_quals(st, joined, quals)?;
     let node = planner::plan_logical(st, &lp)?;
+    if let Some(columns) = view_columns {
+        return Ok((view_input(st, node, target_rt, columns, &from_vars), from_vars));
+    }
     // The join planner may put the FROM side first: restore `target row ++ rowid ++ FROM columns`.
     let mut expected = target_vars;
     expected.push(BoundExpr::column(0, target_rt, -1, TypeId::INT8));
@@ -673,6 +686,35 @@ fn dml_input(
         return Ok((projected, from_vars));
     }
     Ok((node, from_vars))
+}
+
+/// The input of a change to a view's rows: `view row ++ rowid ++ FROM columns`. A view row has no
+/// rowid, so that column is NULL.
+fn view_input(
+    st: &mut PlannerState,
+    input: PlanNode,
+    target_rt: u32,
+    columns: Vec<OutCol>,
+    from_vars: &[BoundExpr],
+) -> PlanNode {
+    let mut exprs: Vec<BoundExpr> =
+        columns.iter().zip(1i16..).map(|(c, attnum)| BoundExpr::column(0, target_rt, attnum, c.ty)).collect();
+    let mut vars = exprs.clone();
+    let mut out = columns;
+    exprs.push(BoundExpr::null(TypeId::INT8));
+    vars.push(BoundExpr::column(0, target_rt, -1, TypeId::INT8));
+    out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+    for v in from_vars {
+        let found = input.vars.iter().position(|x| x == v).and_then(|i| input.out.get(i).cloned());
+        out.push(found.unwrap_or(OutCol { name: "?column?".to_string(), ty: v.ty }));
+        exprs.push(v.clone());
+        vars.push(v.clone());
+    }
+    let est = input.est;
+    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input, exprs })), out);
+    projected.vars = vars;
+    projected.est = est;
+    projected
 }
 
 // ---------------------------------------------------------------------------------------------

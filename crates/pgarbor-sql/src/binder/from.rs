@@ -468,7 +468,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
 
 /// Expand a view: re-parse its stored definition and bind it as a sub-select whose output names
 /// are the view's column names (PG `ApplyRetrieveRule`, here at bind time).
-fn expand_view(
+pub(super) fn expand_view(
     b: &mut Binder,
     rel: &Relation,
     alias_name: Option<String>,

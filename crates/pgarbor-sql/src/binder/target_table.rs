@@ -62,7 +62,7 @@ use super::from::relation_range_entry;
 use super::scope::{add_namespace_for_range, add_range_entry};
 use super::stored::{bind_stored_default, bind_stored_expr};
 use crate::diag::with_position;
-use crate::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeEntry, TargetCheck, TargetColumn, TargetTable};
+use crate::ir::{BoundExpr, ExprKind, FromItem, FuncCallExpr, RangeEntry, TargetCheck, TargetColumn, TargetTable};
 
 /// Which statement opens the target (selects the privilege flag and error wording).
 // CONTRACT
@@ -85,6 +85,28 @@ pub fn open_target_table(
     alias: Option<&Ident>,
     kind: DmlKind,
     bind_defaults: bool,
+) -> Result<(TargetTable, u32)> {
+    open_target(b, name, alias, kind, bind_defaults, false)
+}
+
+/// [`open_target_table`] for UPDATE and DELETE statements, which can scan a view and hand its rows to
+/// INSTEAD OF triggers. MERGE cannot yet.
+pub fn open_row_change_target(
+    b: &mut Binder,
+    name: &ObjectName,
+    alias: Option<&Ident>,
+    kind: DmlKind,
+) -> Result<(TargetTable, u32)> {
+    open_target(b, name, alias, kind, false, true)
+}
+
+fn open_target(
+    b: &mut Binder,
+    name: &ObjectName,
+    alias: Option<&Ident>,
+    kind: DmlKind,
+    bind_defaults: bool,
+    scan_views: bool,
 ) -> Result<(TargetTable, u32)> {
     let qn = b.qual(name)?;
     let pos = qn.pos;
@@ -119,6 +141,14 @@ pub fn open_target_table(
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::View if b.storing_definition => {}
+        RelKind::View if scan_views && super::rule_rewrite::fires_instead_of(b, rel, kind) => {
+            let alias_name: Option<String> = alias.map(|id| b.ident(id));
+            let FromItem::Range(rt) = super::from::expand_view(b, rel, alias_name, None, pos)? else {
+                return Err(PgError::internal("binder: view target is not a range entry"));
+            };
+            let target = build_target_table(b, rel, bind_defaults)?;
+            return Ok((target, rt));
+        }
         RelKind::View => {
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));

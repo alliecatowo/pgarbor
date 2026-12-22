@@ -333,6 +333,36 @@ impl ModifyTableOp {
                     .update
                     .as_ref()
                     .ok_or_else(|| PgError::internal("UPDATE ModifyTable without an update spec"))?;
+                    // A view's rows have no identity: each one the query yields goes to the triggers.
+                    if p.td.kind == pgarbor_catalog::model::RelKind::View {
+                        let old = input_row
+                            .get(..p.td.ncols())
+                            .ok_or_else(|| PgError::internal("ModifyTable: short view row"))?;
+                        let mut new = old.to_vec();
+                        for (attnum, expr) in &spec.assignments {
+                            let slot = usize::try_from(*attnum).ok().and_then(|a| a.checked_sub(1));
+                            let slot = slot
+                                .and_then(|i| new.get_mut(i))
+                                .ok_or_else(|| PgError::internal("ModifyTable: assignment out of range"))?;
+                            *slot = eval::eval(ex, expr, input_row)?;
+                        }
+                        let Some(new) = crate::triggers::instead_of_change(ex.cx, &p.td, old, Some(new))? else {
+                            return Ok(None);
+                        };
+                        p.count += 1;
+                        ex.cx.stmt.rows_modified += 1;
+                        if !want_returning {
+                            return Ok(None);
+                        }
+                        let image = if self.returning_versions { new.clone() } else { Vec::new() };
+                        let mut r = returning_input(new, input_row, extra_from);
+                        r.push(Datum::Oid(oid));
+                        if self.returning_versions {
+                            push_version(&mut r, Some((old, oid)), p.td.ncols());
+                            push_version(&mut r, Some((&image, oid)), p.td.ncols());
+                        }
+                        return Ok(Some(r));
+                    }
                     let (member, rowid) = match crate::dml_inherit::row_identity(input_row, self.rowid_slot, oid)? {
                         Some(id) => id,
                         None => return Ok(None),
@@ -365,6 +395,27 @@ impl ModifyTableOp {
                 Ok(None)
             }
             ModifyOp::Delete => {
+                    if p.td.kind == pgarbor_catalog::model::RelKind::View {
+                        let old = input_row
+                            .get(..p.td.ncols())
+                            .ok_or_else(|| PgError::internal("ModifyTable: short view row"))?;
+                        let Some(old) = crate::triggers::instead_of_change(ex.cx, &p.td, old, None)? else {
+                            return Ok(None);
+                        };
+                        p.count += 1;
+                        ex.cx.stmt.rows_modified += 1;
+                        if !want_returning {
+                            return Ok(None);
+                        }
+                        let image = if self.returning_versions { old.clone() } else { Vec::new() };
+                        let mut r = returning_input(old, input_row, extra_from);
+                        r.push(Datum::Oid(oid));
+                        if self.returning_versions {
+                            push_version(&mut r, Some((&image, oid)), p.td.ncols());
+                            push_version(&mut r, None, p.td.ncols());
+                        }
+                        return Ok(Some(r));
+                    }
                     let (member, rowid) = match crate::dml_inherit::row_identity(input_row, self.rowid_slot, oid)? {
                         Some(id) => id,
                         None => return Ok(None),

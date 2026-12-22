@@ -68,6 +68,13 @@ pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -
         || (kind == DmlKind::Insert && has_instead_of_trigger(b, rel.oid, kind))
 }
 
+/// Whether an UPDATE or DELETE naming view `rel` hands each of its rows to INSTEAD OF triggers.
+pub(super) fn fires_instead_of(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
+    matches!(kind, DmlKind::Update | DmlKind::Delete)
+        && !has_instead_rule(rel, kind)
+        && has_instead_of_trigger(b, rel.oid, kind)
+}
+
 /// Whether `view` has a row-level INSTEAD OF trigger for this kind of change.
 pub(super) fn has_instead_of_trigger(b: &Binder, view: Oid, kind: DmlKind) -> bool {
     let event = match kind {
@@ -81,9 +88,9 @@ pub(super) fn has_instead_of_trigger(b: &Binder, view: Oid, kind: DmlKind) -> bo
         .any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
 }
 
-/// The executor fires INSTEAD OF triggers only for an INSERT that names their view.
+/// The executor fires INSTEAD OF triggers only for a statement that names their view.
 pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "INSTEAD OF triggers for UPDATE, DELETE, MERGE or through an outer view")
+    PgError::unimplemented("SQL-04", "INSTEAD OF triggers for MERGE or through an outer view")
 }
 
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
