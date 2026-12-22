@@ -586,6 +586,9 @@ impl Interp {
         }
         self.pop_scope();
         let r = out?;
+        if !found {
+            self.assign_nulls(cx, targets, types, names)?;
+        }
         self.set_found(found);
         Ok(r)
     }
@@ -798,7 +801,7 @@ impl Interp {
     }
 
     /// Set INTO targets to NULLs (no row).
-    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
+    pub(super) fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
         if targets.len() == 1 {
             if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
                 let is_rec = self.vars.borrow()[i].is_record();
@@ -813,9 +816,10 @@ impl Interp {
                     vars[i].rec_fields = Some(rec_fields);
                     return Ok(());
                 }
-                let is_comp = self.vars.borrow()[i].rec_fields.is_some();
-                if is_comp {
-                    self.vars.borrow_mut()[i].value = Datum::Null;
+                // A variable of a composite type becomes a row of NULLs as well.
+                let width = self.vars.borrow()[i].rec_fields.as_ref().map(Vec::len);
+                if let Some(width) = width {
+                    self.vars.borrow_mut()[i].value = Datum::Record(vec![Datum::Null; width]);
                     return Ok(());
                 }
             }
@@ -992,6 +996,9 @@ impl Interp {
             Some(e) => {
                 let (v, t) = self.eval_expr(cx, e, None)?;
                 let var = self.returned_variable(e)?;
+                if let Some(v) = var.and_then(|i| self.var(i)).filter(|v| v.is_record() && v.rec_fields.is_none()) {
+                    return Err(super::state::not_assigned(&v.name));
+                }
                 let mismatch = if var.is_some() { "wrong record type supplied in RETURN NEXT" } else { RETURNED_RECORD_MISMATCH };
                 let fields = var.and_then(|i| self.var(i)).and_then(|v| v.rec_fields);
                 let v = self.coerce_result(cx, v, t, fields, mismatch)?;

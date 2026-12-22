@@ -18,7 +18,7 @@ use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
+use super::state::{field_of, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
 use crate::context::{ExecContext, PlAnalysis, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use crate::triggers::TransitionTables;
@@ -151,9 +151,6 @@ impl VarHook {
             match &r {
                 VarRef::Var(i) => {
                     let v = &vars[*i];
-                    if v.is_record() && v.rec_fields.is_none() && v.value.is_null() {
-                        return Err(not_assigned(&v.name));
-                    }
                     (v.value.clone(), v.ty)
                 }
                 VarRef::Field(i, f) => field_of(&vars[*i], f)?,

@@ -205,19 +205,7 @@ impl Interp {
                 self.set_found(true);
             }
             None => {
-                for t in targets {
-                    if let Some(VarRef::Var(i)) = self.resolve(&t.name) {
-                        let comp = {
-                            let v = &self.vars.borrow()[i];
-                            v.is_record() || v.rec_fields.is_some()
-                        };
-                        if comp {
-                            self.vars.borrow_mut()[i].value = Datum::Null;
-                            continue;
-                        }
-                    }
-                    self.assign_target(cx, t, Datum::Null, TypeId::UNKNOWN)?;
-                }
+                self.assign_nulls(cx, targets, &types, &names)?;
                 self.set_found(false);
             }
         }
