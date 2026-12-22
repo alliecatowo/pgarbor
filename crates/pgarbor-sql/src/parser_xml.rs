@@ -1,7 +1,7 @@
 //! SQL/XML syntax sqlparser cannot read (gram.y `func_expr_common_subexpr`, `a_expr IS DOCUMENT_P`).
 //!
 //! Each construct becomes a call `"\0xml"('<spec>', args..)`, where `<spec>` is the construct name and
-//! its keywords and labels joined by [`SPEC_SEPARATOR`]; `binder::expr_xml` reads it back.
+//! its keywords and labels written by [`encode_spec`]; `binder::expr_xml` reads it back.
 //! `x IS [NOT] DOCUMENT` becomes `x IS DISTINCT FROM "\0isdocument <not>"`, `XMLSERIALIZE` a cast of the
 //! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
 //! function.
@@ -16,7 +16,25 @@ pub const XML_MARKER: &str = "\0xml";
 /// Prefix of the identifier standing for an `IS DOCUMENT` predicate.
 pub const IS_DOCUMENT_MARKER: &str = "\0isdocument";
 /// Separates the fields of a construct's spec string.
-pub const SPEC_SEPARATOR: char = '\u{1}';
+const LENGTH_END: char = ':';
+
+/// Writes the spec fields of a marker call, each prefixed with its byte length because a quoted
+/// name may hold any character.
+pub(crate) fn encode_spec<S: AsRef<str>>(fields: &[S]) -> String {
+    fields.iter().map(|f| format!("{}{LENGTH_END}{}", f.as_ref().len(), f.as_ref())).collect()
+}
+
+/// Reads [`encode_spec`] back; `None` for text it did not write.
+pub(crate) fn decode_spec(mut spec: &str) -> Option<Vec<&str>> {
+    let mut fields = Vec::new();
+    while !spec.is_empty() {
+        let (length, rest) = spec.split_once(LENGTH_END)?;
+        let length = length.parse().ok()?;
+        fields.push(rest.get(..length)?);
+        spec = rest.get(length..)?;
+    }
+    Some(fields)
+}
 
 const MAX_NESTING: u32 = 64;
 const NAMES: [&str; 9] =
@@ -289,7 +307,7 @@ impl Rewriter<'_> {
     fn emit(&self, call: Call, head: &TokenWithSpan, close: &TokenWithSpan, out: &mut Vec<TokenWithSpan>) {
         out.push(quoted(XML_MARKER, head));
         out.push(synth(Token::LParen, head));
-        let spec = call.spec.join(&SPEC_SEPARATOR.to_string());
+        let spec = encode_spec(&call.spec);
         out.push(synth(Token::SingleQuotedString(spec), head));
         for arg in call.args {
             out.push(synth(Token::Comma, head));

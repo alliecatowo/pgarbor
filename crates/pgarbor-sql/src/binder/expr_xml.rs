@@ -11,7 +11,7 @@ use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
 use crate::ir::{BoundExpr, ExprKind, RangeColumn, XmlColumn, XmlExpr, XmlOp};
-use crate::parser_xml::{IS_DOCUMENT_MARKER, SPEC_SEPARATOR, XML_MARKER};
+use crate::parser_xml::{decode_spec, IS_DOCUMENT_MARKER, XML_MARKER};
 
 fn broken() -> PgError {
     PgError::internal("malformed XML construct")
@@ -34,13 +34,13 @@ fn call(f: &Function) -> Option<(Vec<&str>, Vec<&Expr>)> {
     }
     let Expr::Value(spec) = args.remove(0) else { return None };
     let Value::SingleQuotedString(spec) = &spec.value else { return None };
-    Some((spec.split(SPEC_SEPARATOR).collect(), args))
+    Some((decode_spec(spec)?, args))
 }
 
 /// Whether the marker call with these arguments is `XMLTABLE`.
 pub(super) fn is_table(args: &[FunctionArg]) -> bool {
     let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(spec)))) = args.first() else { return false };
-    matches!(&spec.value, Value::SingleQuotedString(s) if s.split(SPEC_SEPARATOR).next() == Some("xmltable"))
+    matches!(&spec.value, Value::SingleQuotedString(s) if decode_spec(s).is_some_and(|f| f.first() == Some(&"xmltable")))
 }
 
 /// PG `FigureColname`: the construct's name.
@@ -245,7 +245,7 @@ mod tests {
         };
         let source = SourceMap::new("");
         let mut binder = Binder::new(&ctx, &source);
-        let spec = format!("xmlelement{SPEC_SEPARATOR}r{SPEC_SEPARATOR}{}", usize::MAX);
+        let spec = crate::parser_xml::encode_spec(&["xmlelement", "r", &usize::MAX.to_string()]);
         let expr = crate::parse_expr_text(&format!("marker('{spec}')"))?;
         let Expr::Function(mut f) = expr else { panic!("function expression") };
         f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', XML_MARKER))]);
