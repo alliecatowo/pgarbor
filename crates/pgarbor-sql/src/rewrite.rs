@@ -147,6 +147,7 @@ fn reprint(
         let sql = if rel.view.is_some() {
             let query = stored_query(&stored.sql)?;
             let _casts = names.enter_stored_casts(&stored.casts);
+            b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
             deparse_viewdef(new, &bound, &names, DeparseOptions::default())?
@@ -726,6 +727,8 @@ fn bind_view_with(
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
+    // A definition names a virtual generated column; reading the view expands it.
+    b.keep_virtual_columns = true;
     let bq = bind_subselect(&mut b, &query, &[])?;
     let names: Vec<String> = if old_names.is_empty() {
         bq.output.iter().map(|c| c.name.clone()).collect()
