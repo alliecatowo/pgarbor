@@ -946,6 +946,7 @@ mod derive_tests {
                     name: "id".into(),
                     type_id: TypeId::INT4,
                     collation: 0,
+                    expr_collation: 0,
                     opclass: 1978,
                     descending: false,
                     nulls_first: false,

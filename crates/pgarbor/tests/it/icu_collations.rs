@@ -455,3 +455,37 @@ fn composite_values_compare_their_fields_under_the_declared_collations() {
         (SELECT count(DISTINCT v) FROM (VALUES (ROW('a')::ct), (ROW('A')::ct)) t(v)))";
     assert_eq!(lines(&mut s, sql), ["t|t|1|1"]);
 }
+
+#[test]
+fn an_expression_key_takes_the_collation_of_its_expression() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(
+        &mut s,
+        "CREATE COLLATION ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false);
+         CREATE TABLE e(s text COLLATE ci, r text COLLATE ai);
+         CREATE UNIQUE INDEX e_concat ON e((s || ''));
+         CREATE INDEX e_explicit ON e((s || r) COLLATE ai);
+         CREATE INDEX e_paren ON e((s));
+         INSERT INTO e VALUES ('a', 'x')",
+    );
+    let taken = s.simple_query("INSERT INTO e VALUES ('A', 'y')");
+    assert!(taken.is_err_and(|e| e.sqlstate.code() == "23505"));
+    let undecided = s.simple_query("CREATE INDEX ON e((s || r))");
+    assert!(undecided.is_err_and(|e| e.sqlstate.code() == "42P22"));
+    let collations = "SELECT string_agg(c.collname, ',' ORDER BY i.indexrelid::regclass::text)
+                        FROM pg_index i JOIN pg_collation c ON c.oid = i.indcollation[0]
+                       WHERE i.indrelid = 'e'::regclass";
+    assert_eq!(lines(&mut s, collations), ["ci,ai,ci"]);
+    let definitions = "SELECT substring(pg_get_indexdef(indexrelid) from 'USING btree (.*)$')
+                         FROM pg_index WHERE indrelid = 'e'::regclass ORDER BY indexrelid::regclass::text";
+    assert_eq!(lines(&mut s, definitions), ["(((s || ''::text)))", "(((s || r)) COLLATE ai)", "(s)"]);
+    // The expression key follows its column to another collation.
+    execute(&mut s, "DROP INDEX e_explicit; ALTER TABLE e ALTER s TYPE text COLLATE ai");
+    assert_eq!(lines(&mut s, collations), ["ai,ai"]);
+    assert_eq!(lines(&mut s, definitions), ["(((s || ''::text)))", "(s)"]);
+    let taken = s.simple_query("INSERT INTO e VALUES ('á', 'y')");
+    assert!(taken.is_err_and(|e| e.sqlstate.code() == "23505"));
+    execute(&mut s, "ALTER TABLE e ALTER s TYPE text COLLATE \"C\"; INSERT INTO e VALUES ('A', 'y')");
+}

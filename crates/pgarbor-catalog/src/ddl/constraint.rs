@@ -534,6 +534,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_type: None,
                 opclass: None,
                 collation: None,
+                expr_collation: 0,
                 descending: false,
                 nulls_first: None,
             })
@@ -1818,6 +1819,7 @@ mod tests {
             name: format!("c{col}"),
             type_id: TypeId::INT4,
             collation: 0,
+            expr_collation: 0,
             opclass: 1978,
             descending: false,
             nulls_first: false,

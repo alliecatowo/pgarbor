@@ -850,20 +850,34 @@ impl<'a> CatalogTxn<'a> {
             fk_updates.push((c.oid, pf, pp, ff));
         }
 
-        // Plain index keys on the column.
-        let mut index_updates: Vec<(Oid, Vec<usize>)> = Vec::new();
+        // Plain index keys on the column, and expression keys that derive their collation from it.
+        let mut index_updates: Vec<(Oid, Vec<usize>, Vec<usize>)> = Vec::new();
         for ix in snap.indexes_of(table) {
             let positions: Vec<usize> =
                 ix.keys.iter().enumerate().filter(|(_, k)| k.column == Some(attnum)).map(|(i, _)| i).collect();
-            if !positions.is_empty() {
-                index_updates.push((ix.oid, positions));
+            // An expression key with the column's collation takes the new one (PG builds the index again from
+            // `pg_get_indexdef`, which leaves that collation out), unless the text names one itself.
+            let follows = |k: &IndexKey| {
+                let type_collation = env.type_info(k.type_id.oid).map_or(0, |t| t.collation);
+                let derived = if k.expr_collation == 0 { type_collation } else { k.expr_collation };
+                let on_column = |e: &StoredExpr| e.depends_on.contains(&addr) && !e.sql.contains(" COLLATE ");
+                collation != 0
+                    && collation != old_col.collation
+                    && k.collation == old_col.collation
+                    && derived == old_col.collation
+                    && k.expr.as_ref().is_some_and(on_column)
+            };
+            let followers: Vec<usize> =
+                ix.keys.iter().enumerate().filter(|(_, k)| follows(k)).map(|(i, _)| i).collect();
+            if !positions.is_empty() || !followers.is_empty() {
+                index_updates.push((ix.oid, positions, followers));
             }
         }
         // Each index is rebuilt for the new type, under its own access method (PG `ResolveOpClass`
         // over the definition `pg_get_indexdef` prints, which omits a default operator class).
         let tid = TypeId::new(new_type.oid, new_type.typmod);
         let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
-        for (ix_oid, positions) in &index_updates {
+        for (ix_oid, positions, _) in &index_updates {
             let Some(ix) = snap.index(*ix_oid) else { continue };
             for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                 let Some(key) = ix.keys.get(p) else { continue };
@@ -915,7 +929,7 @@ impl<'a> CatalogTxn<'a> {
         };
 
         // ---- writes ----
-        for (ix_oid, positions) in index_updates {
+        for (ix_oid, positions, followers) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             let old_collation = old_col.collation;
@@ -928,7 +942,8 @@ impl<'a> CatalogTxn<'a> {
                 .iter()
                 .enumerate()
                 .map(|(p, (own, opclass))| {
-                    let own = if positions.contains(&p) && (*own == old_collation || collation == 0) { collation } else { *own };
+                    let follows = positions.contains(&p) && (*own == old_collation || collation == 0);
+                    let own = if follows || followers.contains(&p) { collation } else { *own };
                     let opclass = classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o);
                     super::index::entry_collation(&env, own, opclass)
                 })
@@ -949,6 +964,12 @@ impl<'a> CatalogTxn<'a> {
             self.update_index(ix_oid, move |ix| {
                 for (k, c) in ix.keys.iter_mut().zip(&entry_collations) {
                     k.entry_collation = *c;
+                }
+                for p in followers {
+                    if let Some(k) = ix.keys.get_mut(p) {
+                        k.collation = collation;
+                        k.expr_collation = collation;
+                    }
                 }
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {

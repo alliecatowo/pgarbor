@@ -469,7 +469,10 @@ fn build_indexdef(
                     buf.push_str(&index_expr_key_text(&e.sql));
                 }
                 keycoltype = key.type_id.oid;
-                keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
+                keycolcollation = match key.expr_collation {
+                    0 => env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0),
+                    derived => derived,
+                };
             }
         }
 
