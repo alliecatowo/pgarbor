@@ -453,7 +453,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
     // was checked when it was defined.
     if let Some(schema) = qn.schema.as_deref() {
-        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema") {
+        if b.expanding_views.is_empty() && b.check_as.is_none() {
             match env.namespace_for_use(schema) {
                 Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
                 _ => {}
