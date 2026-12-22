@@ -28,19 +28,19 @@ pub fn is_alter_routine(tokens: &[TokenWithSpan]) -> bool {
     at(&head, 0, "ALTER") && ["FUNCTION", "PROCEDURE", "ROUTINE"].iter().any(|w| at(&head, 1, w))
 }
 
-fn cursor<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>, src: &'a SourceMap) -> Cx<'a> {
-    Cx {
-        p: Parser::new(dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+fn cursor<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>, src: &'a SourceMap) -> Result<Cx<'a>> {
+    Ok(Cx {
+        p: nesting::parser(dialect, tokens.clone())?,
         tokens,
         src,
-    }
+    })
 }
 
 /// Parse `CREATE [OR REPLACE] FUNCTION | PROCEDURE`. `tokens` went through the lexical passes and end with
 /// EOF; `raw` is the same chunk as tokenized, from which nested statements and expressions are staged.
 pub fn parse_create_routine(tokens: Vec<TokenWithSpan>, raw: &[TokenWithSpan], src: &SourceMap) -> Result<ExtraStatement> {
     let dialect = PostgreSqlDialect {};
-    let mut cx = cursor(&dialect, pct_type_refs(tokens), src);
+    let mut cx = cursor(&dialect, pct_type_refs(tokens), src)?;
     cx.expect_word("CREATE")?;
     let or_replace = cx.word("OR");
     if or_replace {
@@ -79,7 +79,7 @@ pub fn parse_create_routine(tokens: Vec<TokenWithSpan>, raw: &[TokenWithSpan], s
 /// Parse `ALTER FUNCTION | PROCEDURE | ROUTINE name [(args)] ...`.
 pub fn parse_alter_routine(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
     let dialect = PostgreSqlDialect {};
-    let mut cx = cursor(&dialect, tokens, src);
+    let mut cx = cursor(&dialect, tokens, src)?;
     cx.expect_word("ALTER")?;
     let kind = if cx.word("FUNCTION") {
         RoutineKind::Function

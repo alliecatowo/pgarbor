@@ -27,8 +27,7 @@
 //!    `SourceMap::byte_offset(span.start)` / `span.end`), `text = slice`, `pos = char_pos(first.start)`.
 //!    Append a `Token::EOF` token (location = end of the chunk's last token) and run:
 //!    * if `parser_extra::is_extra_statement(&tokens)?` -> `Parsed::Extra(parser_extra::parse_extra(..)?)`;
-//!    * else `Parser::new(&PostgreSqlDialect {}).with_recursion_limit(RECURSION_LIMIT)
-//!      .with_tokens_with_locations(tokens).parse_statement()`. After it returns `Ok`, the next
+//!    * else `nesting::parser(&PostgreSqlDialect {}, tokens)?.parse_statement()`. After it returns `Ok`, the next
 //!      token must be `EOF`; otherwise raise a syntax error AT that token (`select 1 2`).
 //!    * a `ParserError` is translated by `syntax_error::translate_parser_error(err, &src, &tokens)`.
 //!    * `Parsed::Ast(Box<Statement>)` on success. Then run `classify::check_supported(stmt, pos)`:
@@ -72,15 +71,11 @@ use crate::identity_opts::{self, IdentityGroup};
 use crate::parser_extra;
 use crate::schema_elements;
 use crate::table_layout::{self, TableLayout};
+use crate::nesting;
 use crate::source::SourceMap;
 use crate::strict_check;
 use crate::syntax_error;
 use crate::view_trailer_opts::{self, ViewTrailer};
-
-/// Maximum expression/subquery nesting accepted by the parser (sqlparser recursion counter). PG's
-/// limit is `max_stack_depth` (54001 `stack depth limit exceeded`); sqlparser reports
-/// `RecursionLimitExceeded`, which `syntax_error` maps to 54001.
-pub const RECURSION_LIMIT: usize = 400;
 
 /// A parsed statement: a `sqlparser` AST or one of the hand-parsed extras.
 // CONTRACT
@@ -216,7 +211,8 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
             return Err(err);
         }
     };
-
+    // Before the passes over the tokens, whose work grows with the depth.
+    nesting::check_tokens(&tokens)?;
     Ok(tokens)
 }
 
@@ -2780,7 +2776,7 @@ fn unnamed_param_at(toks: &[TokenWithSpan], item: &[usize]) -> Option<usize> {
     let mut parts: Vec<TokenWithSpan> = type_toks.iter().map(|&i| toks[i].clone()).collect();
     parts.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
     let dialect = PostgreSqlDialect {};
-    let mut p = Parser::new(&dialect).with_tokens_with_locations(parts);
+    let mut p = nesting::parser(&dialect, parts).ok()?;
     let is_type_only = p.parse_data_type().is_ok() && matches!(p.peek_token().token, Token::EOF);
     if is_type_only {
         Some(first)
@@ -3871,7 +3867,7 @@ fn conflict_element(
     let dialect = PostgreSqlDialect {};
     let mut elem_toks: Vec<TokenWithSpan> = toks[first..=last].to_vec();
     elem_toks.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(elem_toks);
+    let mut parser = nesting::parser(&dialect, elem_toks)?;
     if parser.parse_expr().is_err() {
         return Ok(());
     }
@@ -6010,9 +6006,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let table_select = table_statement_as_select(&toks);
     let toks = table_select.as_deref().unwrap_or(toks.as_slice());
     let dialect = PostgreSqlDialect {};
-    let mut parser = Parser::new(&dialect)
-        .with_recursion_limit(RECURSION_LIMIT)
-        .with_tokens_with_locations(toks.to_vec());
+    let mut parser = nesting::parser(&dialect, toks.to_vec())?;
     let head: Vec<_> = toks.iter().filter_map(|t| bare_word(&t.token)).take(3).collect();
     let is_sequence = matches!(head.as_slice(), [a,b,..] if a == "CREATE" && b == "SEQUENCE")
         || matches!(head.as_slice(), [a,b,c] if a == "CREATE" && matches!(b.as_str(), "TEMP" | "TEMPORARY") && c == "SEQUENCE");
@@ -6030,6 +6024,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         let near = src.slice(s, e).to_string();
         return Err(diag::syntax_error_near(&near, src.char_pos(next.span.start)));
     }
+    nesting::limit(&mut stmt)?;
     if let Some(names) = ctas_names {
         attach_ctas_column_names(&mut stmt, names);
     }
@@ -6116,13 +6111,18 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
+    nesting::check_tokens(&tokens)?;
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
-    let expr = parser.parse_expr().map_err(|_| fail())?;
+    let mut parser = nesting::parser(&dialect, tokens)?;
+    let mut expr = parser.parse_expr().map_err(|e| match e {
+        sqlparser::parser::ParserError::RecursionLimitExceeded => pgarbor_common::stack::depth_error(),
+        _ => fail(),
+    })?;
+    nesting::limit(&mut expr)?;
     if !matches!(parser.peek_token().token, Token::EOF) {
         return Err(fail());
     }

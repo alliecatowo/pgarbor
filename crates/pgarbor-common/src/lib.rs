@@ -8,6 +8,7 @@ pub mod time;
 pub mod ids;
 pub mod kv;
 pub mod shared_keys;
+pub mod stack;
 
 pub use error::{PgError, Result, Severity, SqlState};
 pub use ids::{BranchId, CommitSeq, DatabaseUuid, Oid, PageId, RelId, TxnId, FIRST_NORMAL_OID};

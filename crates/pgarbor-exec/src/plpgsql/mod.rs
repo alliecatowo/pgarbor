@@ -271,7 +271,7 @@ pub fn check_return_values(block: &PlBlock, body: &str, query: Option<&str>, rej
 pub fn run_inline(cx: &mut ExecContext, code: &str, nonatomic: bool) -> Result<()> {
     let query = cx.se.services.current_query();
     let ast = compile(code, "inline_code_block", query.as_deref())?;
-    let _guard = plfunc::DepthGuard::enter()?;
+    let _guard = plfunc::DepthGuard::enter(plfunc::PLPGSQL_FRAME)?;
     let mut interp = Interp::new("inline_code_block".to_string(), "inline_code_block".to_string(), 0, ast.options);
     interp.ret_type = TypeId::of(oids::VOID);
     interp.is_inline = true;
@@ -343,7 +343,7 @@ pub(crate) fn call_trigger(
         .ok_or_else(|| PgError::internal("stored trigger function not found"))?;
     let rowtype = TypeId::of(snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype);
     crate::ddl_objects::validate_trigger_function(f)?;
-    let _depth = plfunc::DepthGuard::enter()?;
+    let _depth = plfunc::DepthGuard::enter(plfunc::TRIGGER_FRAME)?;
     cx.check_interrupts()?;
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
@@ -423,7 +423,7 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
     if f.language != plfunc::LANG_PLPGSQL || f.security_definer || !f.config.is_empty() {
         return Err(PgError::unimplemented("EXE-35", "event trigger function variant"));
     }
-    let _depth = plfunc::DepthGuard::enter()?;
+    let _depth = plfunc::DepthGuard::enter(plfunc::TRIGGER_FRAME)?;
     cx.check_interrupts()?;
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);

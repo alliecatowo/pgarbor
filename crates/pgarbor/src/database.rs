@@ -30,7 +30,7 @@ use std::sync::Arc;
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::persist::is_bootstrapped;
 use pgarbor_catalog::CatalogCache;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{stack, PgError, Result};
 use pgarbor_core::Engine;
 use pgarbor_sql::rewrite::qualify_stored_definitions;
 
@@ -105,30 +105,38 @@ impl Database {
     /// Create a new `.pga` file and bootstrap the catalog of the initial branch (module docs).
     /// Existing file: 58P02 (from the storage layer).
     pub fn create(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let engine = Engine::create(&path, &opts.to_engine_options())?;
-        let db = Database::from_engine(engine, opts, path);
-        let initial = db.inner.opts.initial_branch.clone();
-        bootstrap::bootstrap_branch(&db, &initial)?;
-        Ok(db)
+        stack::deep(|| {
+            let path: PathBuf = path.as_ref().to_path_buf();
+            let engine = Engine::create(&path, &opts.to_engine_options())?;
+            let db = Database::from_engine(engine, opts, path);
+            let initial = db.inner.opts.initial_branch.clone();
+            bootstrap::bootstrap_branch(&db, &initial)?;
+            Ok(db)
+        })
     }
 
     /// Open an existing `.pga` file (module docs). Missing file: 58P01. If the initial branch's
     /// catalog is not bootstrapped (crash between create and bootstrap), bootstrap it now unless
     /// the database is read-only.
     pub fn open(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let engine = Engine::open(&path, &opts.to_engine_options())?;
-        let db = Database::from_engine(engine, opts, path);
-        if !db.inner.opts.read_only {
-            bootstrap_initial_branch_if_needed(&db)?;
-        }
-        Ok(db)
+        stack::deep(|| {
+            let path: PathBuf = path.as_ref().to_path_buf();
+            let engine = Engine::open(&path, &opts.to_engine_options())?;
+            let db = Database::from_engine(engine, opts, path);
+            if !db.inner.opts.read_only {
+                bootstrap_initial_branch_if_needed(&db)?;
+            }
+            Ok(db)
+        })
     }
 
     /// Open if the file exists, else create it (module docs). Existence is checked through
     /// `opts.vfs` when set, otherwise through the OS file system.
     pub fn open_or_create(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
+        stack::deep(|| Database::open_or_create_deep(path, opts))
+    }
+
+    fn open_or_create_deep(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
         let p: &Path = path.as_ref();
         let exists = match &opts.vfs {
             Some(vfs) => vfs.exists(p).map_err(|e| PgError::io("open_or_create", &e))?,
@@ -152,13 +160,19 @@ impl Database {
 
     /// New session bound to `branch` (module docs).
     pub fn session(&self, branch: &str, opts: SessionOptions) -> Result<Session> {
-        bootstrap::connect_session(self, branch, opts)
+        stack::deep(|| {
+            bootstrap::connect_session(self, branch, opts)
+        })
     }
 
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default
     /// branch is the one set with `set_default_branch`; without one, the initial branch name of the
     /// open options is used.
     pub fn connect(&self, branch: Option<&str>, opts: SessionOptions) -> Result<Session> {
+        stack::deep(|| self.connect_deep(branch, opts))
+    }
+
+    fn connect_deep(&self, branch: Option<&str>, opts: SessionOptions) -> Result<Session> {
         match branch {
             Some(name) => self.session(name, opts),
             None => {
@@ -173,7 +187,9 @@ impl Database {
 
     /// Credentials of `user` as stored in the catalog of `branch` (module docs).
     pub fn role_auth(&self, branch: &str, user: &str) -> Result<Option<RoleAuth>> {
-        bootstrap::lookup_role_auth(self, branch, user)
+        stack::deep(|| {
+            bootstrap::lookup_role_auth(self, branch, user)
+        })
     }
 
     /// Wire CancelRequest: `Engine::cancel_request(pid, secret)`; false for an unknown pid or a
@@ -184,7 +200,9 @@ impl Database {
 
     /// Clean shutdown (module docs). Idempotent in the engine.
     pub fn close(&self) -> Result<()> {
-        self.inner.engine.close()
+        stack::deep(|| {
+            self.inner.engine.close()
+        })
     }
 }
 

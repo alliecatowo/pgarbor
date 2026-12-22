@@ -144,7 +144,7 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
 }
 
 /// `coalesce(args)`.
-pub fn bind_coalesce(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_coalesce(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.is_empty() {
         return Err(diag::syntax_error_near(")", pos));
     }
@@ -155,14 +155,14 @@ pub fn bind_coalesce(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCt
 
 /// `nullif(a, b)` (exactly two args; any other count is a grammar error, oracle `select nullif(1)`: 42601 syntax
 /// error from the grammar; use 42601 `syntax error at or near ")"`-style via `diag::syntax`).
-pub fn bind_nullif(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_nullif(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.len() != 2 {
         // PG grammar: NULLIF '(' a_expr ',' a_expr ')'. Too few args stop at ")", too many at ",".
         let token = if args.len() > 2 { "," } else { ")" };
         return Err(diag::syntax_error_near(token, pos));
     }
-    let left = bind_arg(b, &args[0], ec)?;
-    let right = bind_arg(b, &args[1], ec)?;
+    let left = bind_arg(b, args[0], ec)?;
+    let right = bind_arg(b, args[1], ec)?;
     // PG transformAExprNullIf: make_op("=") coerces both operands; the result type is the first operand's.
     let eq = make_op(b, "=", Some(left), right, pos)?;
     match eq.kind {
@@ -185,7 +185,7 @@ pub fn bind_nullif(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx)
 }
 
 /// `greatest(args)` / `least(args)`.
-pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.is_empty() {
         return Err(diag::syntax_error_near(")", pos));
     }
@@ -513,7 +513,7 @@ pub fn bind_interval(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr>
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-fn bind_args(b: &mut Binder, args: &[Expr], ec: ExprCtx) -> Result<Vec<BoundArg>> {
+fn bind_args(b: &mut Binder, args: &[&Expr], ec: ExprCtx) -> Result<Vec<BoundArg>> {
     let mut out: Vec<BoundArg> = Vec::with_capacity(args.len());
     for a in args {
         out.push(bind_arg(b, a, ec)?);

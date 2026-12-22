@@ -182,7 +182,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
         args.push(crate::eval::eval_standalone(cx, a, &[])?);
         arg_types.push(a.ty);
     }
-    let _guard = crate::plfunc::DepthGuard::enter()?;
+    let _guard = crate::plfunc::DepthGuard::enter(crate::plfunc::CALL_FRAME)?;
     let outs: Vec<(String, TypeId)> = f
         .args
         .iter()

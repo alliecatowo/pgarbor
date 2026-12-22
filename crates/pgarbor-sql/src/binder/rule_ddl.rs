@@ -24,7 +24,8 @@ use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundStatement, ExprKind, InsertSource, QueryBody, RangeEntry, RangeKind,
     RuleStmt, TargetEntry,
 };
-use crate::parser::{self, Parsed};
+use crate::nesting;
+use crate::parser::{self, parse, parse_expr_text, Parsed};
 use crate::rule_syntax::{RuleEvent, RuleSyntax};
 
 /// Range-table index of the OLD row in the level above a rule's condition and actions.
@@ -327,7 +328,7 @@ fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr) -> Result<S
         qualify: true,
     };
     let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
-    deparse_expr(&ctx, qual)
+    nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
 }
 
 /// Bind one rule command.
@@ -441,8 +442,8 @@ fn bind_create(
         stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q)?);
     }
     for action in &bound_actions {
-        stored.actions.push(deparse_rule_action(b.env, action, &row_names)?);
-        stored.exec_actions.push(deparse_rule_action(&qualified, action, &row_names)?);
+        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names)?, parse)?);
+        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names)?, parse)?);
     }
     Ok(BoundStatement::Rule(Box::new(RuleStmt::Create { table: rel.oid, rule: Box::new(stored), or_replace })))
 }
@@ -492,7 +493,7 @@ fn bind_select_rule(
     for (out, name) in bq.output.iter_mut().zip(&names) {
         out.name.clone_from(name);
     }
-    let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
+    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?, parse)?;
     let mut depends_on = query_dependencies(b.env, &bq)?;
     for dep in sub.deps.split_off(mark.min(sub.deps.len())) {
         if !depends_on.contains(&dep) {

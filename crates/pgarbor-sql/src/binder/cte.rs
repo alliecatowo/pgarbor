@@ -612,7 +612,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
     Ok(BoundCte {
         name: name.to_string(),
         columns,
-        body: CteBody::Query(Box::new(bq)),
+        body: CteBody::Query(std::sync::Arc::new(bq)),
         recursive,
         materialized,
         ref_count: 0,

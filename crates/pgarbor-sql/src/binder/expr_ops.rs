@@ -206,34 +206,6 @@ fn is_row(e: &BoundExpr) -> bool {
     matches!(e.kind, ExprKind::Row(_)) && e.ty.oid == oids::RECORD
 }
 
-/// `AND`/`OR` flattening: a flattenable left operand contributes its arguments.
-fn push_flat(args: &mut Vec<BoundExpr>, e: BoundExpr, op: BoolOp, flatten: bool) {
-    let ty = e.ty;
-    match e.kind {
-        ExprKind::Bool(be) if flatten && be.op == op => {
-            let be = *be;
-            args.extend(be.args);
-        }
-        kind => args.push(BoundExpr::new(kind, ty)),
-    }
-}
-
-/// Whether the left operand's AST is a binary connective of the same kind (`makeAndExpr` /
-/// `makeOrExpr` only flatten the RAW left-nested chain; a BETWEEN expansion is not flattened).
-fn same_connective(e: &Expr, is_and: bool) -> bool {
-    match strip_nested(e) {
-        Expr::BinaryOp {
-            op: BinaryOperator::And,
-            ..
-        } => is_and,
-        Expr::BinaryOp {
-            op: BinaryOperator::Or,
-            ..
-        } => !is_and,
-        _ => false,
-    }
-}
-
 /// Convert an operand to the resolved operand type (`try_coerce(.., Implicit)`; the no-path case is
 /// reported by `coerce_strict`).
 fn coerce_operand(b: &mut Binder, arg: BoundArg, target: Oid) -> Result<BoundExpr> {
@@ -425,8 +397,8 @@ pub fn bind_binary_op(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     match op {
-        BinaryOperator::And => bind_connective(b, left, right, true, ec),
-        BinaryOperator::Or => bind_connective(b, left, right, false, ec),
+        BinaryOperator::And => bind_connective(b, left, right, BoolOp::And, ec),
+        BinaryOperator::Or => bind_connective(b, left, right, BoolOp::Or, ec),
         BinaryOperator::Overlaps => bind_overlaps(b, left, right, op_pos, ec),
         BinaryOperator::PGCustomBinaryOperator(parts) => {
             let name = custom_operator_name(parts);
@@ -441,28 +413,42 @@ pub fn bind_binary_op(
     }
 }
 
-/// `a AND b` / `a OR b` (flattening per [`same_connective`]).
-fn bind_connective(
-    b: &mut Binder,
-    left: &Expr,
-    right: &Expr,
-    is_and: bool,
-    ec: ExprCtx,
-) -> Result<BoundExpr> {
-    let what = if is_and { "AND" } else { "OR" };
-    let op = if is_and { BoolOp::And } else { BoolOp::Or };
-    let l = bind_operand(b, left, ec)?;
-    let lb = coerce::coerce_to_boolean(b, &l, what)?;
-    let r = bind_operand(b, right, ec)?;
-    let rb = coerce::coerce_to_boolean(b, &r, what)?;
-    let flatten = same_connective(left, is_and);
-    let mut args = Vec::with_capacity(2);
-    push_flat(&mut args, lb, op, flatten);
-    args.push(rb);
-    Ok(BoundExpr::new(
-        ExprKind::Bool(Box::new(BoolExpr { op, args })),
-        TypeId::BOOL,
-    ))
+/// `a AND b AND c` / `a OR b OR c`: one node with every operand, bound and checked left to right. PG's
+/// grammar makes the same list out of the left-nested chain (`makeAndExpr` / `makeOrExpr`).
+fn bind_connective(b: &mut Binder, left: &Expr, right: &Expr, op: BoolOp, ec: ExprCtx) -> Result<BoundExpr> {
+    let what = if op == BoolOp::And { "AND" } else { "OR" };
+    let operands = connective_operands(left, right, op);
+    let mut args = Vec::with_capacity(operands.len());
+    for e in operands {
+        let arg = bind_operand(b, e, ec)?;
+        args.push(if arg.ty().oid == oids::BOOL { arg.expr } else { coerce::coerce_to_boolean(b, &arg, what)? });
+    }
+    Ok(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op, args })), TypeId::BOOL))
+}
+
+/// The operands of a chain, in order. As in PG, the first operand continues the chain if it is one of
+/// the same kind, with or without parentheses, and a later operand in parentheses is one operand.
+/// Without them a right operand of the same kind is part of a long chain as `nesting` regroups it.
+fn connective_operands<'e>(left: &'e Expr, right: &'e Expr, op: BoolOp) -> Vec<&'e Expr> {
+    let mut operands = Vec::new();
+    // Operands still to take apart, the next one last, and whether the chain starts with them.
+    let mut pending = vec![(right, false), (left, true)];
+    while let Some((e, is_first)) = pending.pop() {
+        match connective(if is_first { strip_nested(e) } else { e }) {
+            Some((kind, left, right)) if kind == op => pending.extend([(right, false), (left, is_first)]),
+            _ => operands.push(e),
+        }
+    }
+    operands
+}
+
+/// `e` as `left AND right` or `left OR right`.
+fn connective(e: &Expr) -> Option<(BoolOp, &Expr, &Expr)> {
+    match e {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => Some((BoolOp::And, left, right)),
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Some((BoolOp::Or, left, right)),
+        _ => None,
+    }
 }
 
 /// Binary operator with both operands bound; rows take the row-comparison forms.
@@ -1276,26 +1262,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn left_nested_and_flattens() {
-        let inner = BoundExpr::and_all(vec![
-            BoundExpr::bool_const(true),
-            BoundExpr::bool_const(false),
-        ]);
-        let mut args = Vec::new();
-        push_flat(&mut args, inner, BoolOp::And, true);
-        push_flat(&mut args, BoundExpr::bool_const(true), BoolOp::And, true);
-        assert_eq!(args.len(), 3);
+    /// The operands of the AND/OR chain `sql` parses to, as text.
+    fn operands(sql: &str, op: BoolOp) -> Vec<String> {
+        let e = crate::parser::parse_expr_text(sql).expect("parses");
+        let (_, left, right) = connective(&e).expect("a chain");
+        connective_operands(left, right, op).iter().map(|e| e.to_string()).collect()
     }
 
     #[test]
-    fn nested_and_is_not_flattened_when_not_requested() {
-        let inner = BoundExpr::and_all(vec![
-            BoundExpr::bool_const(true),
-            BoundExpr::bool_const(false),
-        ]);
-        let mut args = Vec::new();
-        push_flat(&mut args, inner, BoolOp::And, false);
-        assert_eq!(args.len(), 1);
+    fn chains_flatten_on_the_left_only() {
+        assert_eq!(operands("a and b and c", BoolOp::And), ["a", "b", "c"]);
+        assert_eq!(operands("((a and b)) and c", BoolOp::And), ["a", "b", "c"]);
+        assert_eq!(operands("a and (b and c)", BoolOp::And), ["a", "(b AND c)"]);
+        assert_eq!(operands("a and b or c and d or e", BoolOp::Or), ["a AND b", "c AND d", "e"]);
+    }
+
+    #[test]
+    fn long_chains_keep_their_operands_in_order() {
+        let names: Vec<String> = (0..1000).map(|i| format!("c{i}")).collect();
+        assert_eq!(operands(&names.join(" or "), BoolOp::Or), names);
+        assert_eq!(operands(&format!("({}) and x", names.join(" and ")), BoolOp::And).len(), 1001);
+        assert_eq!(operands(&format!("x and ({})", names.join(" and ")), BoolOp::And).len(), 2);
+        // An operand in parentheses stays one, wherever regrouping puts it, unless it is the first.
+        for at in [0, 1, 2, 3, 4, 31, 32, 63, 64, 98, 99] {
+            let mut names = names[..100].to_vec();
+            names[at] = "(x AND y)".into();
+            let found = operands(&names.join(" and "), BoolOp::And);
+            if at == 0 {
+                assert_eq!((found.len(), found[0].as_str(), found[1].as_str()), (101, "x", "y"));
+            } else {
+                assert_eq!(found, names, "{at}");
+            }
+        }
     }
 }

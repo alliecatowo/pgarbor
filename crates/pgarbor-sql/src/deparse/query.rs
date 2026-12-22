@@ -2265,7 +2265,7 @@ mod tests {
                 ty: TypeId::INT4,
                 origin: None,
             }],
-            body: CteBody::Query(Box::new(cte_query)),
+            body: CteBody::Query(std::sync::Arc::new(cte_query)),
             recursive: false,
             materialized: None,
             ref_count: 1,

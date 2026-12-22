@@ -184,14 +184,14 @@ pub fn bind_array_subquery(b: &mut Binder, q: &Query, pos: Option<u32>, ec: Expr
 
 /// Build the `SubLink` expression node.
 fn sub_link_expr(kind: SubLinkKind, sub: BoundQuery, ty: TypeId) -> BoundExpr {
-    let link = SubLink { kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), subquery: Box::new(sub) };
+    let link = SubLink { kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), subquery: std::sync::Arc::new(sub) };
     BoundExpr::new(ExprKind::SubLink(Box::new(link)), ty)
 }
 
 /// Build the node of `test op ANY/ALL (sub)`.
 fn quantified_link(kind: SubLinkKind, test: RowTest, sub: BoundQuery) -> BoundExpr {
     let RowTest { test, ops, eq_ops } = test;
-    let link = SubLink { kind, test: Some(Box::new(test)), ops, eq_ops, subquery: Box::new(sub) };
+    let link = SubLink { kind, test: Some(Box::new(test)), ops, eq_ops, subquery: std::sync::Arc::new(sub) };
     BoundExpr::new(ExprKind::SubLink(Box::new(link)), TypeId::BOOL)
 }
 

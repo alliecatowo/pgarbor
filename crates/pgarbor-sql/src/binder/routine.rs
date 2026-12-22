@@ -47,7 +47,8 @@ use crate::extra_stmt::{
     RoutineSetting, RoutineStmt, RoutineString,
 };
 use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
-use crate::parser::{parse, RawStatement};
+use crate::nesting;
+use crate::parser::{parse, parse_routine_body, RawStatement};
 use crate::source::SourceMap;
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -888,7 +889,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = deparse_routine_body(b.env, atomic, &stmts)?;
+    let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     for (stmt, _) in &stmts {

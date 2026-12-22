@@ -26,7 +26,7 @@
 use std::cell::{Cell, RefCell};
 
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{stack, Oid, PgError, Result};
 use pgarbor_core::{SessionHandle, Txn};
 
 use crate::database::Database;
@@ -177,6 +177,10 @@ impl Session {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        stack::deep(|| self.shutdown_deep())
+    }
+
+    fn shutdown_deep(&mut self) {
         if self.closed {
             return;
         }
@@ -190,6 +194,9 @@ impl Session {
         // that gets this backend id.
         let _ = self.remove_temp_objects();
         self.db.inner.notify.unregister(self.pid());
+        // Plans are trees: drop them here, not with the fields on the caller's stack.
+        self.prepared.clear();
+        self.deferred = Default::default();
     }
 }
 

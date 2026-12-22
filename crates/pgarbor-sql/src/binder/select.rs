@@ -5,7 +5,7 @@
 //!
 //! ## `bind_query(b, q, qctx)` algorithm (sqlparser `Query { with, body, order_by, limit_clause,
 //! fetch, locks, .. }`)
-//! 1. `b.enter()`. Reject non-PostgreSQL clauses: `for_clause`, `settings`, `format_clause`,
+//! 1. `b.enter(QUERY_FRAME)`. Reject non-PostgreSQL clauses: `for_clause`, `settings`, `format_clause`,
 //!    `pipe_operators`, `limit_by`, MySQL `LIMIT a, b` (`OffsetCommaLimit`): 42601 at their position.
 //! 2. `WITH`: `cte::bind_with(b, with, qctx.top_level)` -> `ctes` (frame popped at the end).
 //! 3. Body (`SetExpr`):
@@ -30,7 +30,7 @@
 //!    `HAVING` / `aggregate functions` / `window functions` / `set-returning functions in the target
 //!    list` / `UNION/INTERSECT/EXCEPT` / `VALUES`? (`diag::locking_not_allowed`), `relation "x" in FOR
 //!    UPDATE clause not found in FROM clause` (42P01, `diag::locking_relation_missing`).
-//! 7. Pop the CTE frame; compute `BoundQuery.output`; `b.leave()`.
+//! 7. Pop the CTE frame; compute `BoundQuery.output`; `b.leave(QUERY_FRAME)`.
 //!
 //! ## Select block ([`bind_select_block`])
 //! Order of work (matches `transformSelectStmt`, which fixes error precedence):
@@ -65,7 +65,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use super::context::{Binder, BoundArg, ExprCtx};
+use super::context::{Binder, BoundArg, ExprCtx, QUERY_FRAME};
 use super::scope::{QueryScope, ScopeKind};
 use super::{coerce, cte, ddl_table, expr, from, group, order, scope, setop, target, values, window};
 use crate::diag;
@@ -102,8 +102,17 @@ pub struct SelectBlock {
 
 /// Bind a complete query expression (module docs).
 pub fn bind_query(b: &mut Binder, q: &Query, qctx: &QueryCtx) -> Result<BoundQuery> {
-    if let Err(e) = b.enter() {
-        b.leave();
+    bind_query_framed(b, q, qctx, QUERY_FRAME)
+}
+
+/// Bind a query that is only the content of a pair of parentheses, which PG's grammar drops.
+pub(super) fn bind_query_in_parens(b: &mut Binder, q: &Query, qctx: &QueryCtx) -> Result<BoundQuery> {
+    bind_query_framed(b, q, qctx, 0)
+}
+
+fn bind_query_framed(b: &mut Binder, q: &Query, qctx: &QueryCtx, frame: u32) -> Result<BoundQuery> {
+    if let Err(e) = b.enter(frame) {
+        b.leave(frame);
         return Err(e);
     }
     let cte_base = b.cte_frames.len();
@@ -111,7 +120,7 @@ pub fn bind_query(b: &mut Binder, q: &Query, qctx: &QueryCtx) -> Result<BoundQue
     let result = bind_query_levels(b, q, qctx, cte_base);
     b.cte_frames.truncate(cte_base);
     b.scopes.truncate(scope_base);
-    b.leave();
+    b.leave(frame);
     result
 }
 
@@ -157,8 +166,8 @@ pub fn bind_query_statement(b: &mut Binder, q: &Query) -> Result<BoundStatement>
 /// on the DML statement), then the DML statement with the CTE frame visible; the CTEs go to the
 /// statement's `ctes`.
 fn bind_with_dml(b: &mut Binder, q: &Query, st: &sqlparser::ast::Statement) -> Result<BoundStatement> {
-    if let Err(e) = b.enter() {
-        b.leave();
+    if let Err(e) = b.enter(QUERY_FRAME) {
+        b.leave(QUERY_FRAME);
         return Err(e);
     }
     let cte_base = b.cte_frames.len();
@@ -166,7 +175,7 @@ fn bind_with_dml(b: &mut Binder, q: &Query, st: &sqlparser::ast::Statement) -> R
     let result = bind_with_dml_levels(b, q, st, cte_base);
     b.cte_frames.truncate(cte_base);
     b.scopes.truncate(scope_base);
-    b.leave();
+    b.leave(QUERY_FRAME);
     result
 }
 
@@ -252,10 +261,10 @@ fn bind_parenthesized(b: &mut Binder, q: &Query, inner: &Query, qctx: &QueryCtx)
     };
     let outer_tail = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !q.locks.is_empty();
     if !outer_tail {
-        return bind_query(b, inner, &child);
+        return bind_query_in_parens(b, inner, &child);
     }
     let merged = merge_parenthesized(q, inner)?;
-    bind_query(b, &merged, &child)
+    bind_query_in_parens(b, &merged, &child)
 }
 
 fn merge_parenthesized(outer: &Query, inner: &Query) -> Result<Query> {

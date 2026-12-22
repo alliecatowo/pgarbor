@@ -881,7 +881,7 @@ mod tests {
                 test: None,
                 ops: Vec::new(),
                 eq_ops: Vec::new(),
-                subquery: Box::new(query_with_where(col(1))),
+                subquery: std::sync::Arc::new(query_with_where(col(1))),
             })),
             TypeId::INT4,
         );
@@ -894,7 +894,7 @@ mod tests {
                 test: None,
                 ops: Vec::new(),
                 eq_ops: Vec::new(),
-                subquery: Box::new(query_with_where(col(2))),
+                subquery: std::sync::Arc::new(query_with_where(col(2))),
             })),
             TypeId::INT4,
         );
@@ -910,7 +910,7 @@ mod tests {
                 test: None,
                 ops: Vec::new(),
                 eq_ops: Vec::new(),
-                subquery: Box::new(query_with_where(col(0))),
+                subquery: std::sync::Arc::new(query_with_where(col(0))),
             })),
             TypeId::INT4,
         );
