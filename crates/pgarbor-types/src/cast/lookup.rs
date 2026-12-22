@@ -16,7 +16,7 @@
 //! 5. Automatic I/O conversion: target in string category ('S') and `ctx >= Assignment` → `ViaIo`;
 //!    source in string category and `ctx == Explicit` → `ViaIo`. (E.g. `int4 → text` is assignment-only:
 //!    `INSERT INTO t(textcol) VALUES (1)` works, `'1'::text + 1` does not coerce.)
-//! 6. Composite/record → record and record → composite by field-wise coercion: `RecordCoerce`.
+//! 6. Composite → record is binary-coercible (`Relabel`); record → composite by field-wise coercion: `RecordCoerce`.
 //! 7. Otherwise `None`.
 //! Unknown-type literals (`unknown`, OID 705) are NOT handled here: see `resolve::coerce`.
 //!
@@ -190,10 +190,14 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
         return Some(CastPathway::ViaIo);
     }
 
-    // record <-> composite.
+    // record <-> composite. A composite is binary-coercible to `record` (PG `is_binary_coercible`:
+    // `targetTypeId == RECORDOID && ISCOMPLEX(sourceTypeId)`): its value is already a record.
     let st = typtype_of(env, source);
     let tt = typtype_of(env, target);
-    if (source == oids::RECORD && tt == b'c') || (target == oids::RECORD && st == b'c') {
+    if target == oids::RECORD && st == b'c' {
+        return Some(CastPathway::Relabel);
+    }
+    if source == oids::RECORD && tt == b'c' {
         return Some(CastPathway::RecordCoerce);
     }
     None
