@@ -11,8 +11,9 @@
 //! | `pg_sequence_last_value(oid)`, `pg_get_sequence_data(oid)` | from `session.sequence_state` (NULL when never called) |
 //! | `pg_relation_is_updatable(oid, bool)` / `pg_column_is_updatable(oid, int2, bool)` | bitmask 28 (INSERT 4 + UPDATE 8 + DELETE 16) for ordinary tables, 0 for views/matviews/others; column variant `true` for table columns |
 //! | `pg_relation_filenode(oid)` | the relation's OID for relkinds with storage, NULL otherwise |
-//! | `pg_relation_size(oid [, text])`, `pg_table_size`, `pg_indexes_size`, `pg_total_relation_size` | `session.relation_size(oid, SizeKind)`; unknown OID -> NULL |
-//! | `pg_database_size(name\|oid)` | sum over relations via the session (or `session.relation_size` of the database); 42704-style `database "x" does not exist` for unknown name |
+//! | `pg_filenode_relation(oid, oid)` | the relation with that filenode in that tablespace, else NULL |
+//! | `aclcontains`, `aclitemeq`, `hash_aclitem` | over parsed items; `aclinsert`/`aclremove` raise 0A000 as in PostgreSQL |
+//! | `pg_relation_size` and the other size functions | implemented by the executor (`pgarbor-exec/src/relsize.rs`) |
 //! | `pg_tablespace_location(oid)` | empty string for pg_default/pg_global |
 //! | `pg_indexam_has_property(oid, text)`, `pg_index_has_property(regclass, text)`, `pg_index_column_has_property(regclass, int, text)`, `_pg_index_position(oid, int)` | btree properties as PG `amutils.c`: am: `can_order t, can_unique t, can_multi_col t, can_exclude t, can_include t`; index: `clusterable t, index_scan t, bitmap_scan t, backward_scan t`; column: `asc, desc, nulls_first, nulls_last, orderable t, distance_orderable f, returnable t, search_array t, search_nulls t`; unknown property -> NULL |
 //! | `pg_get_keywords()` (SRF) | rows `(word text, catcode "char", barelabel bool, catdesc text, baredesc text)` from `contracts/reference/pg18/pg_keywords.csv` (embed with `include_str!`); order by word |
@@ -28,7 +29,6 @@ use crate::ddl::grant::PRIV_NAMES;
 use crate::model::AclItem;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
-use crate::session::SizeKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{io, names, registry, Array, Datum, IoCtx};
@@ -42,11 +42,7 @@ pub const NAMES: &[&str] = &[
     "pg_relation_is_updatable",
     "pg_column_is_updatable",
     "pg_relation_filenode",
-    "pg_relation_size",
-    "pg_table_size",
-    "pg_indexes_size",
-    "pg_total_relation_size",
-    "pg_database_size",
+    "pg_filenode_relation",
     "pg_tablespace_location",
     "pg_indexam_has_property",
     "pg_index_has_property",
@@ -66,6 +62,11 @@ pub const NAMES: &[&str] = &[
     "aclexplode",
     "makeaclitem",
     "acldefault",
+    "aclcontains",
+    "aclitemeq",
+    "aclinsert",
+    "aclremove",
+    "hash_aclitem",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -89,13 +90,21 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_relation_is_updatable" => relation_is_updatable(ctx, args),
         "pg_column_is_updatable" => column_is_updatable(ctx, args),
         "pg_relation_filenode" => relation_filenode(ctx, args),
-        "pg_relation_size" => relation_size_fn(ctx, args),
-        "pg_table_size" => size_of_oid_arg(ctx, args, SizeKind::Table),
-        "pg_indexes_size" => size_of_oid_arg(ctx, args, SizeKind::Indexes),
-        "pg_total_relation_size" => size_of_oid_arg(ctx, args, SizeKind::Total),
+        "pg_filenode_relation" => filenode_relation(ctx, args),
         "makeaclitem" => makeaclitem(ctx, args),
         "acldefault" => acldefault_fn(ctx, args),
-        "pg_database_size" => database_size(ctx, proc, args),
+        "aclcontains" => aclcontains(ctx, args),
+        "aclitemeq" => {
+            let (Some(a), Some(b)) = (acl_item_arg(ctx, args, 0)?, acl_item_arg(ctx, args, 1)?) else {
+                return Ok(Datum::Null);
+            };
+            Ok(Datum::Bool(a == b))
+        }
+        "aclinsert" | "aclremove" => Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("{} is no longer supported", proc.name),
+        )),
+        "hash_aclitem" => hash_aclitem(ctx, args),
         "pg_tablespace_location" => tablespace_location(args),
         "pg_indexam_has_property" => indexam_has_property(args),
         "pg_index_has_property" => index_has_property(ctx, args),
@@ -172,8 +181,6 @@ const DEFAULT_COLLATION_OID: Oid = 100;
 const DEFAULT_TABLESPACE_OID: Oid = 1663;
 /// `GLOBALTABLESPACE_OID` (pg_global).
 const GLOBAL_TABLESPACE_OID: Oid = 1664;
-/// `name` type OID: selects the `pg_database_size(name)` overload.
-const NAME_TYPE_OID: Oid = 19;
 /// `pg_relation_is_updatable` bits: INSERT (4) | UPDATE (8) | DELETE (16).
 const UPDATABLE_BITS: i32 = 4 | 8 | 16;
 /// Keyword table compiled in from the PG 18 reference.
@@ -187,21 +194,6 @@ fn oid_arg(args: &[Datum], i: usize) -> Option<Oid> {
 
 fn text_arg(args: &[Datum], i: usize) -> Option<&str> {
     args.get(i).and_then(Datum::as_str)
-}
-
-/// `pg_relation_size`-style size of a class OID; NULL for an OID that is not in the catalog.
-fn size_of(ctx: &CatalogCallCtx, oid: Oid, kind: SizeKind) -> Result<Datum> {
-    if ctx.env.snapshot().class(oid).is_none() {
-        return Ok(Datum::Null);
-    }
-    Ok(Datum::Int8(ctx.session.relation_size(oid, kind)?))
-}
-
-fn size_of_oid_arg(ctx: &CatalogCallCtx, args: &[Datum], kind: SizeKind) -> Result<Datum> {
-    match oid_arg(args, 0) {
-        Some(oid) => size_of(ctx, oid, kind),
-        None => Ok(Datum::Null),
-    }
 }
 
 // ---------------------------------------------------------------- sequences
@@ -299,76 +291,16 @@ fn relation_filenode(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     }
 }
 
-/// `pg_relation_size(oid [, fork])`.
-fn relation_size_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
-    let Some(oid) = oid_arg(args, 0) else {
+/// `pg_filenode_relation(tablespace, filenode)`: the inverse of [`relation_filenode`]. Tablespace 0 is
+/// the database's own; the shared catalogs are found only in `pg_global`.
+fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(tablespace), Some(filenode)) = (oid_arg(args, 0), oid_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    // PG validates the fork name before looking at the relation.
-    let fork = match args.get(1) {
-        None => "main",
-        Some(d) => match d.as_str() {
-            Some(name) => name,
-            None => return Ok(Datum::Null),
-        },
-    };
-    match fork {
-        "main" => size_of(ctx, oid, SizeKind::Relation),
-        // PGArbor keeps only main forks, so the free-space, visibility and init forks are absent (size 0).
-        "fsm" | "vm" | "init" => {
-            if ctx.env.snapshot().class(oid).is_none() {
-                Ok(Datum::Null)
-            } else {
-                Ok(Datum::Int8(0))
-            }
-        }
-        _ => Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid fork name")
-            .with_hint("Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".")),
-    }
-}
-
-/// `pg_database_size(name | oid)`: the sum of the sizes of every storage object of the current database.
-fn database_size(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
-    let snap = ctx.env.snapshot();
-    let db_oid = if proc.arg_types.first().copied() == Some(NAME_TYPE_OID) {
-        let Some(name) = text_arg(args, 0) else {
-            return Ok(Datum::Null);
-        };
-        match snap.database_by_name(name) {
-            Some(db) => db.oid,
-            None => return Err(errors::database_does_not_exist(name)),
-        }
-    } else {
-        let Some(oid) = oid_arg(args, 0) else {
-            return Ok(Datum::Null);
-        };
-        match snap.database(oid) {
-            Some(db) => db.oid,
-            None => return Ok(Datum::Null),
-        }
-    };
-    if db_oid != ctx.env.database() {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "database size is only available for the current database",
-        ));
-    }
-    let data = snap.data();
-    let storage = data
-        .relations
-        .values()
-        .filter(|rel| rel.kind.has_storage())
-        .map(|rel| rel.oid)
-        .chain(data.indexes.keys().copied())
-        .chain(data.sequences.keys().copied());
-    let mut total: i64 = 0;
-    for oid in storage {
-        let size = ctx.session.relation_size(oid, SizeKind::Relation)?;
-        total = total
-            .checked_add(size)
-            .ok_or_else(|| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))?;
-    }
-    Ok(Datum::Int8(total))
+    let home = if crate::vrel::pg_class::SHARED_CATALOGS.contains(&filenode) { GLOBAL_TABLESPACE_OID } else { DEFAULT_TABLESPACE_OID };
+    let tablespace = if tablespace == 0 { DEFAULT_TABLESPACE_OID } else { tablespace };
+    let stored = ctx.env.snapshot().class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
+    Ok(if stored && tablespace == home { Datum::Oid(filenode) } else { Datum::Null })
 }
 
 fn tablespace_location(args: &[Datum]) -> Result<Datum> {
@@ -701,36 +633,60 @@ fn acldefault_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)))
 }
 
-/// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
-/// NULL elements are skipped (PG `untransformRelOptions`).
+/// The items of an `aclitem[]` argument (PG `check_acl`); `None` for a NULL argument.
+fn acl_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<Vec<AclItem>>> {
+    let arr = match args.get(i) {
+        None | Some(Datum::Null) => return Ok(None),
+        Some(Datum::Array(arr)) => arr,
+        Some(other) => return Err(PgError::internal(format!("expected aclitem[], got {}", other.variant_name()))),
+    };
+    if arr.ndims() != 1 {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ACL arrays must be one-dimensional"));
+    }
+    if arr.items.iter().any(Datum::is_null) {
+        return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "ACL arrays must not contain null values"));
+    }
+    arr.items.iter().map(|d| acl_item(ctx, d)).collect::<Result<Vec<_>>>().map(Some)
+}
+
+fn acl_item_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<AclItem>> {
+    args.get(i).filter(|d| !d.is_null()).map(|d| acl_item(ctx, d)).transpose()
+}
+
+/// The item behind an `aclitem` value, which is kept in its output form.
+fn acl_item(ctx: &CatalogCallCtx, d: &Datum) -> Result<AclItem> {
+    let text =
+        d.as_str().ok_or_else(|| PgError::internal(format!("expected aclitem, got {}", d.variant_name())))?;
+    // `aclitemout` prints an OID without a role as its number; read it back the same way.
+    let role_oid = |name: &str| ctx.env.role_oid(name).ok().or_else(|| name.parse().ok());
+    parse_acl_item(text, text, &role_oid)
+}
+
+/// `aclitem[] @> aclitem`: some item of the same grantee and grantor holds every privilege and grant option.
+fn aclcontains(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(acl), Some(wanted)) = (acl_arg(ctx, args, 0)?, acl_item_arg(ctx, args, 1)?) else {
+        return Ok(Datum::Null);
+    };
+    Ok(Datum::Bool(acl.iter().any(|have| {
+        have.grantee == wanted.grantee
+            && have.grantor == wanted.grantor
+            && have.privileges & wanted.privileges == wanted.privileges
+            && have.grant_options & wanted.grant_options == wanted.grant_options
+    })))
+}
+
+/// `hash_aclitem(aclitem)`: the low 32 bits of privileges (grant options in the high half) + grantee + grantor.
+fn hash_aclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    Ok(acl_item_arg(ctx, args, 0)?.map_or(Datum::Null, |item| {
+        Datum::Int4(item.privileges.wrapping_add(item.grantee).wrapping_add(item.grantor) as i32)
+    }))
+}
+
 /// `aclexplode(aclitem[])`: one row (grantor, grantee, privilege_type, is_grantable) per privilege
 /// bit of each item, items in array order and privileges in ascending acl bit (PG `aclexplode`).
 fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
-    let arr = match args.first() {
-        None | Some(Datum::Null) => return Ok(Vec::new()),
-        Some(Datum::Array(arr)) => arr,
-        Some(other) => {
-            return Err(PgError::internal(format!(
-                "aclexplode: expected aclitem[], got {}",
-                other.variant_name()
-            )))
-        }
-    };
-    // `aclitemout` prints an OID without a role as its number; read it back the same way.
-    let role_oid = |name: &str| ctx.env.role_oid(name).ok().or_else(|| name.parse().ok());
     let mut rows = Vec::new();
-    for elem in &arr.items {
-        let text = match elem {
-            Datum::Null => continue,
-            Datum::Text(s) => s.as_str(),
-            other => {
-                return Err(PgError::internal(format!(
-                    "aclexplode: expected aclitem text elements, got {}",
-                    other.variant_name()
-                )))
-            }
-        };
-        let item = parse_acl_item(text, text, &role_oid)?;
+    for item in acl_arg(ctx, args, 0)?.unwrap_or_default() {
         for (idx, name) in PRIV_NAMES.iter().enumerate() {
             let bit = 1u32 << idx;
             if item.privileges & bit != 0 {
@@ -746,6 +702,8 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     Ok(rows)
 }
 
+/// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
+/// NULL elements are skipped (PG `untransformRelOptions`).
 fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
     let arr = match args.first() {
         None | Some(Datum::Null) => return Ok(Vec::new()),
@@ -847,6 +805,35 @@ mod tests {
     }
 
     #[test]
+    fn acl_containment_compares_grantor_and_grant_options() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let acl = |items: &[&str]| {
+            Datum::array(Array::from_vec(oids::ACLITEM, items.iter().map(|i| Datum::text(*i)).collect()))
+        };
+        let holds = |item: &str| call_named(&env, "aclcontains", &[acl(&["=r*w/postgres"]), Datum::text(item)]);
+        assert_eq!(holds("=r*/postgres")?, Datum::Bool(true));
+        assert_eq!(holds("=w*/postgres")?, Datum::Bool(false));
+        assert_eq!(holds("=r/0")?, Datum::Bool(false));
+        let empty = call_named(&env, "aclcontains", &[acl(&[]), Datum::text("=r/postgres")]).unwrap_err();
+        assert_eq!(empty.message, "ACL arrays must be one-dimensional");
+        // PostgreSQL 18.6: hash_aclitem(makeaclitem(0, 10, 'SELECT,INSERT', true)) = 13
+        assert_eq!(call_named(&env, "hash_aclitem", &[Datum::text("=a*r*/postgres")])?, Datum::Int4(13));
+        Ok(())
+    }
+
+    #[test]
+    fn filenodes_are_looked_up_in_their_tablespace() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let find = |ts: Oid, node: Oid| call_named(&env, "pg_filenode_relation", &[Datum::Oid(ts), Datum::Oid(node)]);
+        assert_eq!(find(0, 2619)?, Datum::Oid(2619));
+        assert_eq!(find(1664, 2619)?, Datum::Null);
+        assert_eq!(find(1664, 1262)?, Datum::Oid(1262));
+        assert_eq!(find(0, 1262)?, Datum::Null);
+        assert_eq!(find(0, 0)?, Datum::Null);
+        Ok(())
+    }
+
+    #[test]
     fn input_validity_and_error_info() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let valid = call_named(&env, "pg_input_is_valid", &[Datum::text("42"), Datum::text("int4")]);
@@ -866,13 +853,6 @@ mod tests {
             Err(e) => assert_eq!(e.sqlstate.code(), "42704"),
             Ok(_) => panic!("unknown type must raise"),
         }
-    }
-
-    #[test]
-    fn unknown_relation_size_is_null() {
-        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
-        let v = call_named(&env, "pg_relation_size", &[Datum::Oid(999_999_999)]);
-        assert!(matches!(v, Ok(Datum::Null)));
     }
 
     #[test]

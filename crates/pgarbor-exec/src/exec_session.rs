@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
+    ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -159,9 +159,6 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
             Err(e) => return Err(e),
         };
         Ok(Some(seq_state_row(st, start_value)))
-    }
-    fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        self.se.services.relation_size(oid, kind)
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()

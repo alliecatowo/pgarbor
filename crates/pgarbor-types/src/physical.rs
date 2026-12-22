@@ -15,6 +15,7 @@ use crate::datum::{Datum, TypeId};
 use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::oids;
 use crate::range::{range_info, range_of_multirange, Range};
 use crate::tsearch::query::Node;
 use pgarbor_common::{Oid, PgError, Result};
@@ -31,6 +32,8 @@ pub const TUPLE_HEADER: usize = 23;
 const TOAST_THRESHOLD: usize = 2032;
 /// `TOAST_POINTER_SIZE`.
 const TOAST_POINTER: usize = 18;
+/// `VARHDRSZ`: a full varlena length word.
+const VARHDRSZ: usize = 4;
 /// Longest value (header excluded) that can take a 1-byte varlena header.
 const MAX_SHORT: usize = 126;
 
@@ -244,9 +247,65 @@ fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> R
     Ok(header_size(row) + data_size(&measure(env, types, row)?))
 }
 
+/// Whether a table of these columns gets a TOAST table: a row could exceed the TOAST threshold and has
+/// a column that can be stored out of line.
+pub fn needs_toast_table(env: &dyn TypeEnv, types: &[TypeId]) -> Result<bool> {
+    let mut length = 0;
+    let (mut toastable, mut unbounded) = (false, false);
+    for ty in types {
+        let s = shape(env, ty.oid)?;
+        length = align_up(length, s.align);
+        if let Ok(fixed) = usize::try_from(s.len) {
+            length += fixed;
+            continue;
+        }
+        match max_varlena_size(*ty) {
+            Some(max) => length += max,
+            None => unbounded = true,
+        }
+        toastable |= s.len == -1 && s.storage != b'p';
+    }
+    Ok(toastable && (unbounded || max_align(TUPLE_HEADER + types.len().div_ceil(8)) + max_align(length) > TOAST_THRESHOLD))
+}
+
+/// Widest value a type modifier allows, in the UTF-8 database encoding; `None` without a limit.
+fn max_varlena_size(ty: TypeId) -> Option<usize> {
+    const MAX_CHAR_BYTES: usize = 4;
+    let limit = usize::try_from(ty.typmod).ok()?;
+    match ty.oid {
+        oids::VARCHAR | oids::BPCHAR => Some(limit.checked_sub(VARHDRSZ)? * MAX_CHAR_BYTES + VARHDRSZ),
+        oids::BIT | oids::VARBIT => Some(limit.div_ceil(8) + 2 * VARHDRSZ),
+        oids::NUMERIC => {
+            // Four decimal digits per 2-byte group, with one spare group at each end, after an 8-byte header.
+            let precision = (limit.checked_sub(VARHDRSZ)? >> 16) & 0xffff;
+            Some((precision + 6) / 4 * 2 + 2 + 2 * VARHDRSZ)
+        }
+        _ => None,
+    }
+}
+
+/// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
+pub fn toast_chunks(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<u64> {
+    toast(env, types, row).map(|(_, chunks)| chunks)
+}
+
+/// Pages of a TOAST table and its index holding `chunks` chunks (four to a page).
+pub fn toast_pages(chunks: u64) -> u32 {
+    let heap = u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
+    heap.saturating_add(btree_pages(chunks, 8))
+}
+
 /// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
 pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
+    toast(env, types, row).map(|(size, _)| size)
+}
+
+/// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
+fn toast(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
+    /// `TOAST_MAX_CHUNK_SIZE`.
+    const CHUNK: usize = 1996;
+    let mut chunks = 0;
     let mut attrs = measure(env, types, row)?;
     let header = header_size(row);
     while header + data_size(&attrs) > TOAST_THRESHOLD {
@@ -256,11 +315,14 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
             .filter(|(s, size)| s.len == -1 && s.storage != b'p' && *size > max_align(TOAST_POINTER))
             .max_by_key(|(_, size)| *size);
         match widest {
-            Some((_, size)) => *size = TOAST_POINTER,
+            Some((_, size)) => {
+                chunks += size.saturating_sub(VARHDRSZ).div_ceil(CHUNK) as u64;
+                *size = TOAST_POINTER;
+            }
             None => break,
         }
     }
-    Ok(header + data_size(&attrs))
+    Ok((header + data_size(&attrs), chunks))
 }
 
 /// Assigns heap positions to rows inserted one after the other (`RelationPutHeapTuple` with the free
