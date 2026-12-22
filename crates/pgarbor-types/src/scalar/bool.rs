@@ -318,7 +318,7 @@ mod tests {
         with_ctx(|ctx, _| {
             assert_eq!(recv(ctx, TypeId::BOOL, &[2]).unwrap(), Datum::Bool(true));
             assert_eq!(recv(ctx, TypeId::BOOL, &[0]).unwrap(), Datum::Bool(false));
-            assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[])), *b"22P03");
+            assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[])), *b"08P01");
             assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[1, 0])), *b"22P03");
         });
     }

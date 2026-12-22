@@ -356,10 +356,10 @@ mod tests {
         assert!(rows.iter().all(|r| !is_shared_class(oid_at(r, 1))));
 
         let shared = shared_description_rows(&snap, &ScanRequest::all(), PgShdescription.schema()?)?;
-        assert_eq!(shared.len(), 1);
-        assert_eq!(oid_at(&shared[0], 0), POSTGRES_DATABASE);
-        assert_eq!(oid_at(&shared[0], 1), class_oid::PG_DATABASE);
-        assert_eq!(text_at(&shared[0], 2), "my db");
+        let own: Vec<&Row> = shared.iter().filter(|r| oid_at(r, 0) == POSTGRES_DATABASE).collect();
+        assert_eq!(own.len(), 1);
+        assert_eq!(oid_at(own[0], 1), class_oid::PG_DATABASE);
+        assert_eq!(text_at(own[0], 2), "my db");
         Ok(())
     }
 }

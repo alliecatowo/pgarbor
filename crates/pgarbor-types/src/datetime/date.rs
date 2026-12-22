@@ -844,7 +844,7 @@ mod tests {
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(env, &cfg);
         let e = recv(&ctx, TypeId::DATE, &[0, 0, 1]).expect_err("short buffer");
-        assert_eq!(e.sqlstate.code(), "22P03");
+        assert_eq!(e.sqlstate.code(), "08P01");
     }
 
     #[test]

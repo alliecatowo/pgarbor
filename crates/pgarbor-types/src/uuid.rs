@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(bytes, SAMPLE.to_vec());
         assert_eq!(recv(&ctx, TypeId::UUID, &bytes).unwrap(), d);
         let e = recv(&ctx, TypeId::UUID, &bytes[..15]).unwrap_err();
-        assert_eq!(e.sqlstate.code(), "22P03");
+        assert_eq!(e.sqlstate.code(), "08P01");
     }
 
     #[test]

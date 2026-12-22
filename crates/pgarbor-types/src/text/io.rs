@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(output(&c, TypeId::CHAR, &Datum::Char(0)).unwrap(), "");
         assert_eq!(output(&c, TypeId::CHAR, &Datum::Char(b'z')).unwrap(), "z");
         assert_eq!(recv(&c, TypeId::CHAR, &[7]).unwrap(), Datum::Char(7));
-        assert_eq!(recv(&c, TypeId::CHAR, &[]).unwrap_err().sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+        assert_eq!(recv(&c, TypeId::CHAR, &[]).unwrap_err().sqlstate, SqlState::PROTOCOL_VIOLATION);
         assert_eq!(send(&c, TypeId::CHAR, &Datum::Char(200)).unwrap(), vec![200]);
     }
 

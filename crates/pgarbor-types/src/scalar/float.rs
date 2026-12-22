@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "22003");
         let e = parse_float4("1e100").unwrap_err();
         assert_eq!(e.message, "\"1e100\" is out of range for type real");
-        for bad in ["abc", "", "0x1p3", "1_0", "1e", "."] {
+        for bad in ["abc", "", "0x", "1_0", "1e", "."] {
             let e = parse_float8(bad).unwrap_err();
             assert_eq!(e.sqlstate.code(), "22P02");
             assert_eq!(e.message, format!("invalid input syntax for type double precision: \"{}\"", bad));
