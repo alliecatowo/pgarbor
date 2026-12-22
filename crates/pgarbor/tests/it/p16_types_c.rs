@@ -83,3 +83,13 @@ fn binary_parameters_of_structured_types() {
     snapshot.extend([5u64, 1, 5].iter().flat_map(|v| v.to_be_bytes()));
     assert_eq!(bind(5038, snapshot), "22P03 invalid external pg_snapshot data");
 }
+
+#[test]
+fn ceil_and_position_are_named_as_the_grammar_reads_them() {
+    check(&[
+        ("SELECT ceil(true)", "42883 function ceil(boolean) does not exist"),
+        ("SELECT position('a')", "42601 syntax error at or near \")\""),
+        ("SELECT position('a', 'b')", "42601 syntax error at or near \",\""),
+        ("SELECT position('a' IN 'ba')", "2"),
+    ]);
+}
