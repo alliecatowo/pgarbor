@@ -202,6 +202,10 @@ pub fn call_function(
             out_vars.push(idx);
         }
     }
+    // PG `plpgsql_compile`: a polymorphic result without OUT parameters is also the variable `$0`.
+    if pgarbor_types::registry::is_polymorphic(f.ret) && !has_out && !f.retset {
+        interp.declare_var(cx, "$0", result_type, Datum::Null)?;
+    }
     interp.out_vars = out_vars;
     interp.declare_found(cx)?;
     let r = interp.run_block_top(cx, &ast.block);

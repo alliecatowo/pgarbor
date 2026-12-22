@@ -42,6 +42,8 @@ impl Interp {
         self.flush_notices(cx);
         match r {
             Ok(_) => Ok(()),
+            // A re-thrown error keeps the context it was caught with.
+            Err(e) if e.context.is_some() && e.context == self.rethrown_context => Err(e),
             Err(e) => Err(e.with_context_line(self.site_line())),
         }
     }
@@ -152,7 +154,7 @@ impl Interp {
                 Ok(())
             }
             PlDecl::Alias { name, target, .. } => {
-                let r = if target.len() == 1 && target[0].starts_with('$') {
+                let r = if target.len() == 1 && target[0].starts_with('$') && target[0] != "$0" {
                     let n: usize = target[0][1..].parse().unwrap_or(0);
                     self.param_slots.get(n.wrapping_sub(1)).map(|i| VarRef::Var(*i))
                 } else {
@@ -991,9 +993,8 @@ impl Interp {
         if matches!(what, RaiseWhat::Nothing) && options.is_empty() {
             return match self.handling.last() {
                 Some(e) => {
-                    let mut e = e.clone();
-                    // The re-thrown error keeps its original context.
-                    e.context = None;
+                    let e = e.clone();
+                    self.rethrown_context = e.context.clone();
                     Err(e)
                 }
                 None => Err(PgError::new(

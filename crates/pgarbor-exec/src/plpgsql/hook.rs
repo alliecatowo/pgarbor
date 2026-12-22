@@ -393,10 +393,7 @@ impl Interp {
                     BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
                 )
             {
-                bound = spi::bind(cx, raw, &[], None).map_err(decorate)?;
-                if !bound.param_types.is_empty() {
-                    return Err(decorate(PgError::new(SqlState::UNDEFINED_PARAMETER, "there is no parameter $1")));
-                }
+                bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
             check(&bound.statement).map_err(decorate)?;
             self.check_read_only(&bound.statement).map_err(decorate)?;
@@ -437,5 +434,20 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     for item in n.iter_mut().take(len).skip(from) {
         let old = std::mem::replace(item, PgError::notice(""));
         *item = old.with_context_line(line.to_string());
+    }
+}
+
+/// Binds a statement that may not refer to any `$n`: each one is 42P02 at its position.
+struct NoParams;
+
+impl PlVarHook for NoParams {
+    fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        Ok(None)
+    }
+    fn conflict(&self) -> PlConflict {
+        PlConflict::Error
+    }
+    fn param_count(&self) -> Option<u32> {
+        Some(0)
     }
 }

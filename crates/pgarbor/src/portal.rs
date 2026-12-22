@@ -757,6 +757,29 @@ impl SqlCursor {
 }
 
 impl Session {
+    /// SQL `FETCH` / `MOVE` on a portal opened by procedural code (PL/pgSQL `OPEN`).
+    fn read_procedural_cursor(&mut self, name: &str, direction: Direction, moving: bool) -> Result<StatementResult> {
+        use pgarbor_exec::cursors;
+        let missing = || cursors::missing(name);
+        let txn_id = self.txn.as_ref().ok_or_else(missing)?.id().0;
+        let (direction, count) = match direction {
+            Direction::Scan(n) => (cursors::Direction::Forward, n),
+            Direction::Relative(n) => (cursors::Direction::Relative, n),
+            Direction::Absolute(n) => (cursors::Direction::Absolute, n),
+        };
+        let count = count.max(-cursors::ALL);
+        let (columns, rows, processed) = cursors::with_portal(self.handle.id().0, txn_id, name, |portal| {
+            let (rows, processed) = portal.fetch(direction, count, !moving)?;
+            Ok((portal.columns.clone(), rows, processed))
+        })?;
+        if moving {
+            return Ok(StatementResult::Command { tag: format!("MOVE {processed}") });
+        }
+        let env = self.refresh_env()?;
+        let columns = self.column_infos(&env, &columns)?;
+        Ok(StatementResult::Rows { columns, rows, tag: format!("FETCH {processed}") })
+    }
+
     pub(crate) fn run_cursor(&mut self, stmt: &SimpleStatement) -> Result<StatementOutput> {
         use crate::txn_block::BlockState;
         if self.block == BlockState::Failed {
@@ -768,7 +791,9 @@ impl Session {
         let result = match stmt {
             SimpleStatement::Declare { name, query, hold, scroll } => {
                 if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
-                if self.portals.name_taken(name) {
+                if self.portals.name_taken(name)
+                    || self.txn.as_ref().is_some_and(|t| pgarbor_exec::cursors::exists(self.handle.id().0, t.id().0, name))
+                {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
                 let mut output = self.run_statement(query, &ParamValues::default())?;
@@ -786,14 +811,25 @@ impl Session {
                 return Ok(output);
             }
             SimpleStatement::Read { name, direction, moving } => {
-                self.portals.cursors.get_mut(name).ok_or_else(|| missing(name))?.read(*direction, *moving)?
+                match self.portals.cursors.get_mut(name) {
+                    Some(cursor) => cursor.read(*direction, *moving)?,
+                    None => self.read_procedural_cursor(name, *direction, *moving)?,
+                }
             }
             SimpleStatement::Close(Some(name)) => {
-                self.portals.cursors.remove(name).ok_or_else(|| missing(name))?;
+                if self.portals.cursors.remove(name).is_none() {
+                    let closed = self.txn.as_ref().is_some_and(|t| {
+                        pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)
+                    });
+                    if !closed {
+                        return Err(missing(name));
+                    }
+                }
                 StatementResult::Command { tag: "CLOSE CURSOR".into() }
             }
             SimpleStatement::Close(None) => {
                 self.portals.cursors.clear();
+                pgarbor_exec::cursors::close_all(self.handle.id().0);
                 StatementResult::Command { tag: "CLOSE CURSOR ALL".into() }
             }
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),

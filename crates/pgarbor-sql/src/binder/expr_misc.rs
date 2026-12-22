@@ -206,6 +206,32 @@ pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx)
     build_array(b, exprs, common, pos)
 }
 
+/// `ARRAY[..]::T[]` (PG `transformTypeCast` / `transformArrayExpr` with a target type): every element is
+/// coerced to `T` on its own instead of first finding a common type. A sub-array keeps the array type.
+pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: TypeId, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    let mut exprs = Vec::with_capacity(elems.len());
+    for e in elems {
+        let expr = match e {
+            Expr::Array(inner) if !inner.named => {
+                let inner_pos = b.pos(e);
+                bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?
+            }
+            _ => {
+                let arg = bind_arg(b, e, ec)?;
+                let is_array = arg.ty().oid != elem_type.oid
+                    && registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                let to = if is_array { target } else { elem_type };
+                match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
+                    Some(expr) => expr,
+                    None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
+                }
+            }
+        };
+        exprs.push(expr);
+    }
+    build_array(b, exprs, elem_type, pos)
+}
+
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without
 /// the keyword: sqlparser yields it as an unnamed array expression, which only an element list may hold
 /// (a bare `[` anywhere else is a syntax error, as in PG gram.y).
@@ -650,6 +676,16 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
     if base == oids::RECORD {
+        // A call of a function with several OUT parameters has their row type.
+        if let ExprKind::FuncCall(call) = &arg.kind {
+            let outs = super::from::function_out_columns(b, Some(call.func), arg);
+            if !outs.is_empty() {
+                return Ok(outs
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty: TypeId::of(ty), dropped: false })
+                    .collect());
+            }
+        }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);
