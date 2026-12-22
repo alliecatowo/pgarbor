@@ -500,7 +500,6 @@ mod tests {
 
     /// Needs PLN-13 (`planner::plan_query_node`) for the materialized body.
     #[test]
-    #[ignore = "needs PLN-13"]
     fn two_references_register_one_cte_def() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {
@@ -522,7 +521,6 @@ mod tests {
 
     /// Needs PLN-01 (`build::build_query`) for the inlined body.
     #[test]
-    #[ignore = "needs PLN-01"]
     fn single_reference_is_inlined_without_cte_def() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {

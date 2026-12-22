@@ -73,11 +73,7 @@ pub(crate) fn compact(
     };
 
     // Steps 3-5: build the compacted file. Any failure removes the temp file; not poisoned.
-    let (file, new_sb, new_dir, remapped) =
-        match build_compacted(inner, &src, &st, &tmp, resolver, opts, &ex_opts) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
+    let (file, new_sb, new_dir, remapped) = build_compacted(inner, &src, &st, &tmp, resolver, opts, &ex_opts)?;
 
     // Step 6: atomic rename; the temp handle (and its lock) becomes the container's file.
     if let Err(e) = inner.vfs.rename(&tmp, &inner.path) {

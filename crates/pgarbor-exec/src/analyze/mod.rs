@@ -43,6 +43,10 @@ pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecR
     Ok(ExecResult::command(tag))
 }
 
+fn info(cx: &mut ExecContext, message: String) {
+    cx.notice(PgError::notice(message).with_severity(Severity::Info));
+}
+
 fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
     cx.notice(PgError::new(sqlstate, message).with_severity(Severity::Warning));
 }
@@ -384,6 +388,17 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
     // VACUUM alone has nothing to do for a partitioned table: its partitions are separate items.
     if partitioned && !v.analyze {
         return Ok(());
+    }
+    if let Some(database) = &v.verbose {
+        // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
+        let schema = snap.namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
+        if v.vacuum && !partitioned {
+            info(cx, format!("vacuuming \"{database}.{schema}.{}\"", rel.name));
+        }
+        if v.analyze {
+            let tree = if partitioned { " inheritance tree" } else { "" };
+            info(cx, format!("analyzing \"{schema}.{}\"{tree}", rel.name));
+        }
     }
     let td = tabledesc::build_table_desc(&cx.se, oid)?;
     let (own, tree) = {

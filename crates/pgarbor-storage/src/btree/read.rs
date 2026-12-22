@@ -155,7 +155,7 @@ fn child_of(first_child: PageId, spans: &[InternalSpan], i: usize) -> PageId {
 #[derive(Debug)]
 pub(crate) enum Frame {
     /// Internal node: children not yet visited are `next_child..=spans.len()`.
-    Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
+    Internal { level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
     /// Leaf: entries not yet yielded are `next..spans.len()`.
     Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>>, next: usize },
 }
@@ -184,7 +184,7 @@ fn descend(
                 let idx = choose(&page, &spans);
                 id = child_of(first_child, &spans, idx);
                 expected = Some(level - 1);
-                stack.push(Frame::Internal { page, level, first_child, spans, next_child: idx + 1 });
+                stack.push(Frame::Internal { level, first_child, spans, next_child: idx + 1 });
             }
         }
     }

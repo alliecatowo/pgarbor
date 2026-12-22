@@ -29,9 +29,9 @@ use super::timestamp::timestamp_add_interval;
 use super::tz;
 use super::{
     DateTimeKind, Tm, DATETIME_MIN_JULIAN, DATE_END_JULIAN, END_TIMESTAMP, MIN_TIMESTAMP, POSTGRES_EPOCH_JDATE,
-    TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_SEC,
+    UNIX_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_SEC,
 };
-use crate::catalog_data::{BuiltinProc, ImplModule};
+use crate::catalog_data::{BuiltinProc};
 use crate::context::{FuncCtx, IoCtx, TimeZoneSetting};
 use crate::datum::{
     type_mismatch, Datum, Interval, TypeId, DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY,
@@ -46,8 +46,6 @@ use std::cmp::Ordering;
 const DATE_MIN_DAYS: i32 = DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE;
 /// Days since 2000-01-01 of the first INVALID date (`DATE_END_JULIAN`).
 const DATE_END_DAYS: i32 = DATE_END_JULIAN - POSTGRES_EPOCH_JDATE;
-/// Days since 2000-01-01 from which a midnight does not fit a timestamp (`date2timestamp` overflow).
-const TIMESTAMP_OVERFLOW_DAYS: i32 = TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE;
 
 // PG `JULIAN_*` limits (`datatype/timestamp.h`), used by `IS_VALID_JULIAN`.
 const JULIAN_MINYEAR: i32 = -4713;
@@ -536,7 +534,7 @@ fn date_add_days(d: i32, days: i32) -> Result<i32> {
     if is_not_finite(d) {
         return Ok(d);
     }
-    let r = d.checked_add(days).ok_or_else(|| date_out_of_range_plain())?;
+    let r = d.checked_add(days).ok_or_else(date_out_of_range_plain)?;
     if !is_valid_date(r) {
         return Err(date_out_of_range_plain());
     }
@@ -547,7 +545,7 @@ fn date_sub_days(d: i32, days: i32) -> Result<i32> {
     if is_not_finite(d) {
         return Ok(d);
     }
-    let r = d.checked_sub(days).ok_or_else(|| date_out_of_range_plain())?;
+    let r = d.checked_sub(days).ok_or_else(date_out_of_range_plain)?;
     if !is_valid_date(r) {
         return Err(date_out_of_range_plain());
     }
@@ -704,6 +702,7 @@ fn in_range_date_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog_data::ImplModule;
     use crate::context::{IoConfig, TestSession};
     use crate::registry;
 

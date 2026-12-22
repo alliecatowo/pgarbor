@@ -876,6 +876,8 @@ fn parse_maintenance(cx: &mut Cx<'_>, vacuum: bool) -> Result<ExtraStatement> {
         options = cx.comma_list(maintenance_option)?;
         cx.expect_token(&Token::RParen)?;
     } else {
+        // PG's grammar reads each keyword at most once and in this order: `opt_full opt_freeze opt_verbose
+        // opt_analyze`. `VACUUM ANALYZE FULL t` leaves FULL in the table position, which is a syntax error.
         let keywords: &[&str] = if vacuum { &["FULL", "FREEZE", "VERBOSE", "ANALYZE"] } else { &["VERBOSE"] };
         for kw in keywords {
             let t = cx.peek();

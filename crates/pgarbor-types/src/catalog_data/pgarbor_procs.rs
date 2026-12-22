@@ -133,6 +133,32 @@ const SNAPSHOT: BuiltinProc = BuiltinProc {
 };
 
 /// PGArbor's functions in OID order.
+/// `pgarbor_table_at(branch, table)`: the rows of one table as another branch has them. The binder
+/// infers the columns and calls [`TABLE_AT_SHAPED`].
+const TABLE_AT: BuiltinProc = BuiltinProc {
+    oid: TABLE_AT_OID,
+    name: "pgarbor_table_at",
+    ret: 2249,
+    retset: true,
+    prosrc: "pgarbor_table_at",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["branch", "table_name"],
+    ..CURRENT_BRANCH
+};
+/// The same with the column list the caller was planned against, checked at execution.
+const TABLE_AT_SHAPED: BuiltinProc = BuiltinProc {
+    oid: TABLE_AT_SHAPED_OID,
+    nargs: 3,
+    arg_types: &[25, 25, 25],
+    arg_names: &["branch", "table_name", "columns"],
+    ..TABLE_AT
+};
+pub const TABLE_AT_OID: u32 = 9911;
+pub const TABLE_AT_SHAPED_OID: u32 = 9912;
+
 pub const PGARBOR_PROCS: &[BuiltinProc] = &[
+    TABLE_AT, TABLE_AT_SHAPED,
     CURRENT_BRANCH, BRANCHES, CREATE, CREATE_FROM, CREATE_AT, RENAME, DELETE, RESET, RESET_FROM, RESET_TO, SNAPSHOT,
 ];

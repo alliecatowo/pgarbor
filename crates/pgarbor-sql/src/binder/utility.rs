@@ -731,7 +731,8 @@ const VACUUM_OPTIONS: &[&str] = &[
 /// `VACUUM` / `ANALYZE` (`ExtraStatement::Maintenance`), checked the way PG's `ExecVacuum` checks them:
 /// option names (42601), `BUFFER_USAGE_LIMIT` (22023), boolean values (42601), the combinations, then the
 /// relation names. Relation kinds, privileges and columns are checked per table when the executor reaches
-/// it. The progress lines of `VERBOSE` report buffer and WAL traffic that PGArbor does not have: 0A000.
+/// it, which also writes the `VERBOSE` line of each table (the buffer and WAL statistics PG adds after it
+/// are not produced).
 pub fn bind_vacuum(
     b: &mut Binder,
     vacuum: bool,
@@ -840,15 +841,13 @@ pub fn bind_vacuum(
         };
         bound.push(VacuumTarget { relation: oid, only: t.only, columns: t.columns.iter().map(|c| b.ident(c)).collect() });
     }
-    if verbose && !only_database_stats {
-        return Err(PgError::unimplemented("SQL-41", "VERBOSE output of VACUUM / ANALYZE"));
-    }
     Ok(BoundStatement::Vacuum(Box::new(BoundVacuum {
         vacuum,
         analyze,
         full,
         skip_locked,
         only_database_stats,
+        verbose: verbose.then(|| b.ctx.session.database.clone()),
         targets: bound,
     })))
 }
@@ -1240,7 +1239,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-04 (dispatch) and SQL-06 (params)"]
     fn prepare_declared_param_type() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = context(&env);
@@ -1255,7 +1253,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-04 (dispatch) and SQL-09 (coercion)"]
     fn execute_coerces_text_literal_to_int() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let src = SourceMap::new("execute p('1')");

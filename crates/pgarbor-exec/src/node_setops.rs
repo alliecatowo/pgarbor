@@ -316,7 +316,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn hashed_distinct_keeps_first_row_nulls_equal() -> Result<()> {
         let rows = vec![
             vec![Datum::Int4(1)],
@@ -337,7 +336,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn sorted_distinct_only_compares_adjacent_rows() -> Result<()> {
         // Sorted input: 1 1 2 2 2 3 -> 1 2 3. A repeat after a different key is emitted again,
         // which is the defined behavior of the sorted strategy on unsorted input.
@@ -355,7 +353,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn intersect_all_emits_min_counts() -> Result<()> {
         let got = run_ex(|ex| {
             let mut op = setop(SetOpCmd::IntersectAll, ints(&[1, 1, 1, 2, 3]), ints(&[1, 1, 2, 2]));
@@ -366,7 +363,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn except_all_emits_max_counts() -> Result<()> {
         let got = run_ex(|ex| {
             let mut op = setop(SetOpCmd::ExceptAll, ints(&[1, 1, 1, 2, 3]), ints(&[1, 2, 2, 4]));
@@ -377,7 +373,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn intersect_and_except_are_distinct_in_left_order() -> Result<()> {
         let got = run_ex(|ex| {
             let mut op = setop(SetOpCmd::Intersect, ints(&[3, 1, 3, 2, 1]), ints(&[1, 3, 3]));
@@ -393,7 +388,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn setop_rescan_restarts_both_inputs() -> Result<()> {
         let got = run_ex(|ex| {
             let mut op = setop(SetOpCmd::IntersectAll, ints(&[1, 2]), ints(&[1, 2]));

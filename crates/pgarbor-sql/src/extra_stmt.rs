@@ -50,6 +50,17 @@ pub struct MaintenanceOption {
     pub pos: Option<u32>,
 }
 
+/// One entry of a `VACUUM` / `ANALYZE` table list (PG `relation_expr` plus `opt_name_list`):
+/// `[ONLY] name [*] [(column, ...)]` or `ONLY (name)`. `*` (include inheritance children) is the default
+/// and is not recorded; `only` is kept because it decides which relations PG reports.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintenanceTable {
+    pub name: ObjectName,
+    pub only: bool,
+    pub columns: Vec<Ident>,
+}
+
 /// Object kind named by `COMMENT ON FUNCTION`, `PROCEDURE` or `ROUTINE`.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -482,7 +482,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-42"]
     fn lock_catalog_table_is_tagged() {
         let mut txn = MemTxn::new();
         let cell = Cell::new(1u64);

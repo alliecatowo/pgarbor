@@ -155,9 +155,7 @@ fn lex(input: &str) -> std::result::Result<Vec<Field>, DtErr> {
             lx.take_while(true, |c| c.is_ascii_alphabetic())?;
             let n = lx.peek();
             let mut is_date = false;
-            if n == b'-' || n == b'/' || n == b'.' {
-                is_date = true;
-            } else if (n == b'+' || n.is_ascii_digit()) && CORE_TOKENS.binary_search(&lx.cur.as_str()).is_err() {
+            if n == b'-' || n == b'/' || n == b'.' || ((n == b'+' || n.is_ascii_digit()) && CORE_TOKENS.binary_search(&lx.cur.as_str()).is_err()) {
                 is_date = true;
             }
             if is_date {
