@@ -483,3 +483,14 @@ fn explain_verbose_names_the_window_of_each_window_call() {
         out[0].result
     );
 }
+
+#[test]
+fn simple_query_destroys_the_unnamed_prepared_statement() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.parse("", "select 1", &[]).expect("parse");
+    s.sync().expect("sync");
+    s.simple_query("select 2").expect("query");
+    let error = s.bind("", "", &[], &[], &[]).expect_err("the statement is gone");
+    assert_eq!(error.message, "unnamed prepared statement does not exist");
+}

@@ -264,12 +264,7 @@ impl Session {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
         }
         if self.prepared.get(stmt_name).is_none() {
-            let msg = if stmt_name.is_empty() {
-                "unnamed prepared statement does not exist".to_string()
-            } else {
-                format!("prepared statement \"{stmt_name}\" does not exist")
-            };
-            return Err(PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, msg));
+            return Err(crate::prepared::missing_statement(stmt_name));
         }
         // Revalidate against catalog changes (Bind plans against the current catalog).
         let ps = self.ensure_current(stmt_name)?;

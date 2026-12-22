@@ -154,6 +154,9 @@ impl Session {
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
         emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
     ) -> SimpleQueryOutput {
+        // A Query message destroys the unnamed prepared statement and the unnamed portal (PG
+        // `drop_unnamed_stmt`, `CreatePortal("")` with duplicates allowed).
+        let _replaced = (self.prepared.remove(""), self.portals.remove(""));
         let text = self.database_text(sql);
         let started = self.set_activity(BackendState::Active, Some(text.as_deref().unwrap_or(sql)));
         let mut out = SimpleQueryOutput {

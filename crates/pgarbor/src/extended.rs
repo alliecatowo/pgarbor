@@ -47,15 +47,11 @@ use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 
 use crate::portal::PortalState;
 use crate::prepared::PreparedStatement;
+use crate::prepared::missing_statement;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, Datum, FormatCode, PortalOutput, StatementDescription, TxnStatus, TypeId};
-
-/// `prepared statement "x" does not exist` (26000).
-fn no_statement(name: &str) -> PgError {
-    PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, format!("prepared statement \"{name}\" does not exist"))
-}
 
 /// `portal "x" does not exist` (34000).
 fn no_portal(name: &str) -> PgError {
@@ -126,7 +122,7 @@ impl Session {
 
     /// The prepared statement `name` as stored (no revalidation), or 26000.
     fn statement_ref(&self, name: &str) -> Result<&PreparedStatement> {
-        self.prepared.get(name).ok_or_else(|| no_statement(name))
+        self.prepared.get(name).ok_or_else(|| missing_statement(name))
     }
 
     /// PG `exec_describe_*_message`: a failed block cannot describe a result set.
