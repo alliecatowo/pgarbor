@@ -498,6 +498,8 @@ pub struct StmtState {
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
+    /// The cursor's query, if it locks rows: it runs as they are fetched.
+    pub unfetched: Option<crate::cursors::Unfetched>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
     /// Nesting depth of running `SECURITY DEFINER` functions.

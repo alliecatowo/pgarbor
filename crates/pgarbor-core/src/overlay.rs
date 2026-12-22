@@ -65,6 +65,11 @@ impl ReadView {
         self.images.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The view keeps the snapshot it was opened under: that of an earlier statement, perhaps.
+    pub fn is_pinned(&self) -> bool {
+        self.base.is_some()
+    }
+
     /// Whether the transaction wrote `key` after this view was opened, rolled-back writes aside. A
     /// write counts even when it stored the value the key already had.
     pub fn written(&self, key: &[u8]) -> bool {

@@ -218,6 +218,14 @@ pub(crate) fn written_since_query_start(ex: &Executor, relid: Oid, rowid: u64) -
     ex.cx.stmt.view.as_ref().is_some_and(|view| view.written(&row_key(relid, rowid)))
 }
 
+/// The version of the row that the running query reads, when that can be older than the statement's
+/// snapshot: a cursor's query keeps the snapshot of the moment it was opened.
+pub(crate) fn version_at_open(ex: &Executor, relid: Oid, rowid: u64) -> Result<Option<RowHeader>> {
+    let Some(view) = ex.cx.stmt.view.as_ref().filter(|v| v.is_pinned()) else { return Ok(None) };
+    let value = ex.cx.txn.view_get(view, &row_key(relid, rowid))?;
+    value.map(|v| RowHeader::split(rowid, &v).map(|(header, _)| header)).transpose()
+}
+
 /// Refuse to write a row a nested command wrote (PG `TM_SelfModified` with a later command id): the
 /// change would be lost.
 pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, change: &str) -> Result<()> {

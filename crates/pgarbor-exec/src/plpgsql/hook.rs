@@ -276,6 +276,7 @@ impl Interp {
     fn note_positions(&mut self, cx: &mut ExecContext) {
         if std::mem::take(&mut self.opening_cursor) {
             cx.stmt.positions.clear();
+            cx.stmt.unfetched = None;
             cx.stmt.for_cursor = true;
         }
     }

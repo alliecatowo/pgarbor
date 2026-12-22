@@ -436,7 +436,7 @@ impl Session {
         if for_cursor {
             self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         }
-        let mut positions = Vec::new();
+        let (mut positions, mut unfetched) = (Vec::new(), None);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
             cx.stmt.generic_plan = generic_explain;
@@ -446,9 +446,11 @@ impl Session {
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
             positions = std::mem::take(&mut cx.stmt.positions);
+            unfetched = cx.stmt.unfetched.take();
             result
         });
         if for_cursor {
+            self.cursor_unfetched = unfetched;
             self.cursor_positions = Some(positions);
         }
         // Put the COPY channel back on success and on error alike.
