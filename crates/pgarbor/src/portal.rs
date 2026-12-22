@@ -53,6 +53,7 @@ use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
 use crate::guc_derive;
+use crate::prepared::cursor_command;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::types::{
@@ -299,7 +300,12 @@ impl Session {
                 ),
             ));
         }
-        let ncols = ps.columns.as_ref().map_or(0, |c| c.len());
+        // FETCH describes the cursor that exists now, not the one that existed at Parse.
+        let columns = match cursor_command(&ps.text)? {
+            Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(&name)?,
+            _ => ps.columns.clone(),
+        };
+        let ncols = columns.as_ref().map_or(0, |c| c.len());
         column_formats(ncols, &result_formats)?;
         let plan = self.plan_for(&ps, &params.values)?;
         let portal = Portal {
@@ -310,7 +316,7 @@ impl Session {
             plan,
             params,
             result_formats,
-            columns: ps.columns.clone(),
+            columns,
             state: PortalState::Ready,
         };
         self.portals.insert(portal);
@@ -501,22 +507,27 @@ impl Session {
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let mut parsed = parse(&portal.text)?;
-        if parsed.is_empty() {
-            return Ok((
-                PortalState::Done { tag: String::new() },
-                portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
-            ));
-        }
-        if parsed.len() != 1 {
-            return Err(PgError::internal(format!(
-                "portal \"{}\" holds {} statements, expected one",
-                portal.name,
-                parsed.len()
-            )));
-        }
-        let raw = parsed.swap_remove(0);
-        let out: StatementOutput = self.run_statement(&raw, &portal.params)?;
+        let out: StatementOutput = match cursor_command(&portal.text)? {
+            Some(command) => self.run_cursor_with(&command, &portal.params)?,
+            None => {
+                let mut parsed = parse(&portal.text)?;
+                if parsed.is_empty() {
+                    return Ok((
+                        PortalState::Done { tag: String::new() },
+                        portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
+                    ));
+                }
+                if parsed.len() != 1 {
+                    return Err(PgError::internal(format!(
+                        "portal \"{}\" holds {} statements, expected one",
+                        portal.name,
+                        parsed.len()
+                    )));
+                }
+                let raw = parsed.swap_remove(0);
+                self.run_statement(&raw, &portal.params)?
+            }
+        };
         notices.extend(out.notices);
         let param_status = out.param_status;
         match out.result {
@@ -780,7 +791,28 @@ impl Session {
         Ok(StatementResult::Rows { columns, rows, tag: format!("FETCH {processed}") })
     }
 
+    /// The row description of FETCH from the named cursor; `None` when no such cursor is open (the
+    /// statement then fails when it runs).
+    pub(crate) fn cursor_columns(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
+        if let Some(cursor) = self.portals.cursors.get(name) {
+            return Ok(Some(cursor.columns.clone()));
+        }
+        let Some(txn_id) = self.txn.as_ref().map(|t| t.id().0) else { return Ok(None) };
+        let pid = self.handle.id().0;
+        if !pgarbor_exec::cursors::exists(pid, txn_id, name) {
+            return Ok(None);
+        }
+        let columns = pgarbor_exec::cursors::with_portal(pid, txn_id, name, |portal| Ok(portal.columns.clone()))?;
+        let env = self.refresh_env()?;
+        self.column_infos(&env, &columns).map(Some)
+    }
+
     pub(crate) fn run_cursor(&mut self, stmt: &SimpleStatement) -> Result<StatementOutput> {
+        self.run_cursor_with(stmt, &ParamValues::default())
+    }
+
+    /// [`Session::run_cursor`] with the parameters bound to the cursor's query.
+    pub(crate) fn run_cursor_with(&mut self, stmt: &SimpleStatement, params: &ParamValues) -> Result<StatementOutput> {
         use crate::txn_block::BlockState;
         if self.block == BlockState::Failed {
             return Err(pgarbor_core::error::in_failed_transaction());
@@ -796,7 +828,7 @@ impl Session {
                 {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
-                let mut output = self.run_statement(query, &ParamValues::default())?;
+                let mut output = self.run_statement(query, params)?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
