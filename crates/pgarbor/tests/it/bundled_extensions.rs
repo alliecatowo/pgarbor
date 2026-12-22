@@ -155,6 +155,24 @@ fn cube_and_earthdistance() {
 }
 
 #[test]
+fn cube_values_that_are_equal_but_spelled_differently_match() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION cube");
+    execute(&mut s, "CREATE TABLE a(c cube); INSERT INTO a VALUES ('(NaN)'), ('(2)')");
+    execute(&mut s, "CREATE TABLE b(c cube); INSERT INTO b VALUES ('(1)')");
+    // A NaN coordinate compares equal to every number, so no hash of the coordinates would do.
+    for (sql, wanted) in [
+        ("SELECT count(*)::text FROM a JOIN b USING (c)", "1"),
+        ("SELECT c::text FROM a WHERE c IN (SELECT c FROM b)", "(NaN)"),
+        ("SELECT count(*)::text FROM (SELECT c FROM a UNION ALL SELECT c FROM b) x GROUP BY c", "3"),
+        ("SELECT count(*)::text FROM (SELECT c FROM b UNION ALL SELECT '(NaN)' UNION SELECT c FROM b) x", "1"),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::text(wanted)]], "{sql}");
+    }
+}
+
+#[test]
 fn ltree_paths_and_queries() {
     check(
         &[

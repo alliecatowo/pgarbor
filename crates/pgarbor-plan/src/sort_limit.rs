@@ -227,9 +227,13 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
         }
     }
     let level = d.input.level;
+    let mut hashable = true;
+    for key in &key_exprs {
+        hashable &= pgarbor_types::compare::has_equality_key(st.ctx.env, key.ty)?;
+    }
     let (input, strategy) = if ordering_covers_set(&child.ordering, &key_exprs) {
         (child, DistinctStrategy::Sorted)
-    } else if !d.on && st.ctx.options.enable_hashagg {
+    } else if !d.on && st.ctx.options.enable_hashagg && hashable {
         (child, DistinctStrategy::Hashed)
     } else {
         let keys: Vec<SortKeySpec> = key_exprs.into_iter().map(asc_key).collect();
