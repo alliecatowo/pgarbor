@@ -29,7 +29,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY")) {
         return true;
     }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
@@ -82,6 +82,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     }
     if at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
         let stmt = parse_ts_config(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
+    }
+    if at(1, "TEXT") && at(2, "SEARCH") && at(3, "DICTIONARY") {
+        let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
     }
@@ -1126,6 +1131,26 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("TEXT")?;
+    cx.expect_word("SEARCH")?;
+    cx.expect_word("DICTIONARY")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropTsDictionaries { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    let name = cx.object_name()?;
+    if create {
+        return Ok(ExtStmt::CreateTsDictionary { name, defs: definition(cx)? });
+    }
+    if matches!(cx.peek().token, Token::LParen) {
+        return Ok(ExtStmt::AlterTsDictionaryOptions { name, defs: definition(cx)? });
+    }
+    Ok(ExtStmt::AlterTsDictionary { name, action: alter_act(cx, true, true, true)? })
 }
 
 fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {

@@ -50,6 +50,7 @@ pub mod scalar;
 pub mod system_funcs;
 pub mod text;
 pub mod tuple;
+pub mod tslex;
 pub mod typmod;
 pub mod uuid;
 pub mod xml;

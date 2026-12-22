@@ -1200,7 +1200,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(e) => Some(format!("extension {}", e.name)),
             None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
         },
-        ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|c| format!("text search configuration {}", c.name)),
+        ObjClass::TsConfig => match env.ts_config_by_oid(oid) {
+            Some(c) => Some(format!("text search configuration {}", env.ts_display_name(c.namespace, &c.name, env.ts_config_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsDictionary => match env.ts_dict_by_oid(oid) {
+            Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
+            None => None,
+        },
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
@@ -1229,6 +1236,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
+        ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         _ => return None,
@@ -1255,6 +1263,7 @@ impl CatalogEnv {
             ObjClass::Conversion => self.conversion_info(oid).map(|c| (c.owner, "conversion", c.name)),
             ObjClass::Collation => self.collation_info(oid).map(|c| (c.owner, "collation", c.name)),
             ObjClass::TsConfig => self.ts_config_by_oid(oid).map(|c| (c.owner, "text search configuration", c.name)),
+            ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),

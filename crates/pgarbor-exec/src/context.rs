@@ -45,6 +45,10 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// `set` for a value the caller has already checked against the catalog.
+    fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
+        self.set(name, value, is_local).map(|_| ())
+    }
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
