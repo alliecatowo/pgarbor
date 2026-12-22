@@ -240,7 +240,9 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
     let rt = domain_rt(ex, domain)?;
     if rt.not_null && value.is_null() {
         let name = domain_name(ex, domain)?;
-        let msg = format!("domain {name} does not allow null values");
+        // PG names the domain with `format_type_be`: schema-qualified when it is not on the search_path.
+        let shown = pgarbor_types::names::display_name(&ex.se().env, domain);
+        let msg = format!("domain {shown} does not allow null values");
         let mut err = PgError::new(SqlState::NOT_NULL_VIOLATION, msg).with_datatype(name);
         err.schema = domain_schema(ex, domain);
         return Err(err);
@@ -249,7 +251,8 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
         let result = eval(ex, &check.expr, std::slice::from_ref(value))?;
         if matches!(result, Datum::Bool(false)) {
             let name = domain_name(ex, domain)?;
-            let msg = format!("value for domain {name} violates check constraint \"{}\"", check.name);
+            let shown = pgarbor_types::names::display_name(&ex.se().env, domain);
+            let msg = format!("value for domain {shown} violates check constraint \"{}\"", check.name);
             let mut err = PgError::new(SqlState::CHECK_VIOLATION, msg)
                 .with_datatype(name)
                 .with_constraint(check.name.clone());
