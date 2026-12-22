@@ -55,7 +55,7 @@ use crate::planner::{
     system_column, CTID_ATTNUM, PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM,
 };
 use pgarbor_sql::ir::{
-    BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
+    BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
 };
 use pgarbor_types::catalog_data::Volatility;
@@ -66,11 +66,13 @@ use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
 use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
+use crate::narrow;
 use crate::row_marks;
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
 use crate::setop;
+use crate::semijoin;
 use crate::simplify;
 use crate::sort_limit;
 use crate::window;
@@ -128,7 +130,25 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..select_extras(sel)? };
+    let (without, pulled) = match semijoin::pull_up(sel)?.filter(|_| q.locking.is_empty()) {
+        Some((sel, pulled)) => (Some(sel), pulled),
+        None => (None, Vec::new()),
+    };
+    let sel = without.as_ref().unwrap_or(sel);
+    if !pulled.is_empty() {
+        let level = st.current_level() as usize;
+        if let Some(names) = st.range_names.get_mut(level) {
+            *names = range_names(&sel.range_table);
+        }
+    }
+    let extras = if pulled.is_empty() {
+        select_extras(sel)?
+    } else {
+        let (mut from, mut quals) = (sel.from.clone(), sel.where_.iter().cloned().collect());
+        pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
+        select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
+    };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
@@ -136,9 +156,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if !quals.is_empty() {
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
-        note_columns_only_tested(st, &mut plan, sel)?;
+        if pulled.is_empty() {
+            note_columns_only_tested(st, &mut plan, sel)?;
+        }
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
+    plan = join_pulled(st, plan, sel, &pulled, &extras)?;
+    narrow::note_above(&mut plan, extras.columns.get(..extras.outside_conditions).unwrap_or_default().to_vec());
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -168,6 +192,33 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     project_targets(st, plan, sel)
 }
 
+/// `plan` joined with what became of `EXISTS` and `IN` conditions on its rows.
+fn join_pulled(
+    st: &mut PlannerState,
+    mut plan: LogicalPlan,
+    sel: &BoundSelect,
+    pulled: &[semijoin::PulledUp],
+    extras: &ScanExtras,
+) -> Result<LogicalPlan> {
+    for p in pulled {
+        pgarbor_common::stack::check()?;
+        let mut right = build_from_clause(st, &BoundSelect { from: p.from.clone(), ..sel.clone() }, extras)?;
+        add_table_identity(&mut right, &extras.identity, false);
+        let quals = simplify::simplify_quals(st, p.quals.clone())?;
+        let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
+            let rels = pushdown::expr_relids(q);
+            !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
+        });
+        if !own.is_empty() {
+            right = pushdown::push_down_quals(st, right, own)?;
+        }
+        right = join_pulled(st, right, sel, &p.below, extras)?;
+        let join_type = if p.anti { JoinType::Anti } else { JoinType::Semi };
+        plan = make_join(st, plan, right, join_type, joining, false);
+    }
+    Ok(plan)
+}
+
 /// What `sel` reads of its range entries. Sublinks and LATERAL items see the same rows as the level itself, so their
 /// outer references count too.
 fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
@@ -175,11 +226,32 @@ fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
     if sel.from.is_empty() {
         return Ok(extras);
     }
-    walk_select(&mut sel.clone(), 0, &mut |e, depth| {
+    let mut sel = sel.clone();
+    let mut conditions: Vec<BoundExpr> = sel.where_.take().into_iter().collect();
+    for item in &mut sel.from {
+        take_join_conditions(item, &mut conditions);
+    }
+    walk_select(&mut sel, 0, &mut |e, depth| {
         extras.note(e, depth);
         Ok(false)
     })?;
+    extras.outside_conditions = extras.columns.len();
+    for e in &mut conditions {
+        walk_expr(e, 0, &mut |e, depth| {
+            extras.note(e, depth);
+            Ok(false)
+        })?;
+    }
     Ok(extras)
+}
+
+/// Move the `ON` conditions below `item` to `out`.
+fn take_join_conditions(item: &mut FromItem, out: &mut Vec<BoundExpr>) {
+    if let FromItem::Join(j) = item {
+        take_join_conditions(&mut j.left, out);
+        take_join_conditions(&mut j.right, out);
+        out.extend(j.quals.take());
+    }
 }
 
 /// For a query of one table, all of whose conditions its scan `plan` tests: note which columns nothing
@@ -210,6 +282,8 @@ pub struct ScanExtras {
     /// All columns the statement reads. Complete if `columns_known`.
     pub columns: Vec<(u32, i16)>,
     pub columns_known: bool,
+    /// How many of `columns`, from the first, were found outside of WHERE and ON.
+    pub outside_conditions: usize,
 }
 
 impl ScanExtras {
@@ -408,6 +482,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         None => (entry, Vec::new()),
     };
     crate::unscanned::require_lock(st, entry);
+    if st.ctx.options.verbose {
+        let named = extras.columns.iter().filter(|c| c.0 == rt_index).map(|c| c.1).collect();
+        st.named_columns.insert((st.current_level(), rt_index), named);
+    }
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;
@@ -479,7 +557,8 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
-            ScanSource::Subquery(build_query(st, query)?)
+            let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
+            ScanSource::Subquery(build_query(st, read.as_ref().unwrap_or(query))?)
         }
         RangeKind::Function { funcs, with_ordinality } => {
             let body = if *with_ordinality { None } else { crate::inline::plan_range_function(st, funcs)? };
@@ -532,6 +611,34 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         },
         policies,
     })
+}
+
+/// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG
+/// `remove_unused_subquery_outputs`). `read` are the attribute numbers it reads. `None` if there are none to replace.
+fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery> {
+    let QueryBody::Select(sel) = &query.body else { return None };
+    if sel.distinct != DistinctSpec::None || read.contains(&0) {
+        return None;
+    }
+    let by_position = |i: usize| query.order_by.iter().any(|k| k.target_idx == i) || sel.group_by.exprs.contains(&i);
+    let visible = sel.target_list.iter().enumerate().filter(|(_, t)| !t.junk);
+    let unread: Vec<usize> = visible
+        .zip(1i16..)
+        .filter(|((i, t), attnum)| {
+            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !pushdown::is_volatile(&t.expr)
+        })
+        .map(|((i, _), _)| i)
+        .collect();
+    if unread.is_empty() {
+        return None;
+    }
+    let mut query = query.clone();
+    if let QueryBody::Select(sel) = &mut query.body {
+        for i in unread {
+            sel.target_list[i].expr = BoundExpr::null(sel.target_list[i].expr.ty);
+        }
+    }
+    Some(query)
 }
 
 /// The table behind the sub-select that stands for a table with row security, and its conditions, one for each
@@ -983,11 +1090,13 @@ fn make_join(
     quals: Vec<BoundExpr>,
     lateral: bool,
 ) -> LogicalPlan {
-    let rels = merge_rels(&left.rels, &right.rels);
-    let mut vars: Vec<BoundExpr> = left.vars.clone();
-    vars.extend(right.vars.iter().cloned());
-    let mut out: Vec<OutCol> = left.out.clone();
-    out.extend(right.out.iter().cloned());
+    let (mut rels, mut vars, mut out) = (left.rels.clone(), left.vars.clone(), left.out.clone());
+    // Semijoins and antijoins return the rows of their left side.
+    if !matches!(join_type, JoinType::Semi | JoinType::Anti) {
+        rels = merge_rels(&left.rels, &right.rels);
+        vars.extend(right.vars.iter().cloned());
+        out.extend(right.out.iter().cloned());
+    }
     let level = st.current_level();
     LogicalPlan {
         node: LogicalNode::Join(Box::new(LogicalJoin {
@@ -996,6 +1105,7 @@ fn make_join(
             right,
             quals,
             lateral,
+            above: None,
         })),
         vars,
         out,

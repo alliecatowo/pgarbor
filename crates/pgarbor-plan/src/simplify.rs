@@ -466,7 +466,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
 }
 
 /// Fold a call of immutable builtin `proc` whose arguments are all constants.
-fn fold_call(
+pub(crate) fn fold_call(
     ctx: &PlanContext,
     proc: Oid,
     collation: Oid,

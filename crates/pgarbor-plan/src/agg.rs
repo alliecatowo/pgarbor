@@ -43,11 +43,12 @@ use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 use crate::context::{PlannerState, FIXED_KEY_RT, OUTER_AGG_RT};
 use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
+use crate::join_size;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
-use crate::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
+use crate::plan::{AggCall, AggStrategy, AggregateNode, Estimate, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
 use crate::pushdown;
-use crate::relstats::RelEstimate;
+use crate::relstats::{clamp_rows, RelEstimate};
 use crate::scan_cost::{self, Cost, SortSize};
 use crate::sort_limit::columns_of;
 use crate::wanted::{Equal, Grouping, Share, Then, Wanted};
@@ -403,6 +404,11 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         aggs.push(agg_call(&subplan::process_parts_over(st, &child.vars, call.clone())?)?);
     }
     let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
+    // The mask of the grouping set is found by its position. It needs a term all the same, or those of the nodes that
+    // add slots to these rows would name the wrong ones.
+    if let Some(mask) = out.get(vars.len()) {
+        vars.push(BoundExpr::column(0, 0, crate::index::unread_attnum(1), mask.ty));
+    }
 
     let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {
         (AggStrategy::Plain, child, Vec::new())
@@ -433,19 +439,31 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         }
     };
 
-    let input_rows = input.est.rows;
-    let sets_count = a.grouping_sets.as_ref().map_or(1, |s| s.len().max(1)) as f64;
-    let rows = if n == 0 {
-        sets_count
-    } else {
-        let groups = cost::estimate_groups(input_rows, n)?.min(input_rows).max(0.0);
-        groups * sets_count
+    let input_rows = input.est.rows.max(1.0);
+    let expected_groups = match &a.grouping_sets {
+        None => vec![join_size::groups(st, &a.input, &a.group_exprs, input_rows)?.0],
+        Some(sets) => {
+            let mut groups = Vec::with_capacity(sets.len());
+            for set in sets {
+                let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| a.group_exprs.get(i).cloned()).collect();
+                groups.push(join_size::groups(st, &a.input, &exprs, input_rows)?.0);
+            }
+            groups
+        }
     };
-    let shape = match strategy {
-        AggStrategy::Hashed => "hashagg",
-        AggStrategy::Plain | AggStrategy::Sorted => "groupagg",
+    let mut rows = expected_groups.iter().sum::<f64>();
+    let below = Cost { startup: input.est.startup_cost, total: input.est.total_cost };
+    let work = transitions(st, a);
+    let cost = match strategy {
+        AggStrategy::Hashed => below.hashed(input_rows, rows, n, work),
+        AggStrategy::Sorted => below.grouped(input_rows, rows, n, work, !a.aggrefs.is_empty()),
+        // The one row comes after all input.
+        AggStrategy::Plain => below.hashed(input_rows, rows, 0, work),
     };
-    let est = cost::cost_node(shape, rows, input.est.width, &[input.est])?;
+    if let Some(having) = &having {
+        rows = clamp_rows(rows * cost::selectivity(having)?);
+    }
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: input.est.width };
 
     let kind = NodeKind::Aggregate(Box::new(AggregateNode {
         strategy,
@@ -453,6 +471,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
         aggs,
         grouping_sets: a.grouping_sets.clone(),
+        expected_groups,
         having,
     }));
     let mut node = st.new_node(kind, out);
@@ -622,7 +641,9 @@ fn ordering_covers(ordering: &[SortKeySpec], keys: &[SortKeySpec]) -> bool {
 fn insert_sort(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>) -> Result<PlanNode> {
     let out = child.out.clone();
     let vars = child.vars.clone();
-    let est = cost::cost_node("sort", child.est.rows, child.est.width, &[child.est])?;
+    let size = SortSize { rows: child.est.rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
+    let cost = Cost { startup: child.est.startup_cost, total: child.est.total_cost }.sorted(size);
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
     let kind = NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit: None }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;

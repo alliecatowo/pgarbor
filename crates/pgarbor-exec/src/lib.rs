@@ -92,6 +92,7 @@ pub mod node_func;
 pub mod node_hashjoin;
 pub mod node_join;
 pub mod node_lock;
+pub mod node_memoize;
 pub mod node_mergejoin;
 pub mod node_scan;
 pub mod node_setops;

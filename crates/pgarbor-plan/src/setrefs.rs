@@ -16,7 +16,7 @@
 //!   `InputRef(i)`. Scan nodes carry no rt_index: rt indexes restart in every sub-query, CTE and sub-plan
 //!   and self-joins reuse one table OID, so NEVER key anything by rt_index across nodes. Whole-row
 //!   `attnum 0` -> `Row` of the scan's column `InputRef`s; `tableoid` -> constant table OID; other system
-//!   columns 0A000. Scan `needed` masks are NOT computed in v1: leave every entry `true`.
+//!   columns 0A000. `narrow` has set the `needed` masks before.
 //! * **Project/ProjectSet/Filter/Sort/Limit/Distinct/Aggregate(input exprs)/WindowAgg/Materialize/LockRows/
 //!   ModifyTable input exprs**: each `Column` or non-trivial subtree equal (`PartialEq`, ignoring
 //!   `ColumnRef::pos`) to `child.vars[i]` becomes `InputRef(i)` (search the WHOLE subtree first, then
@@ -562,6 +562,7 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 f(&mut k.expr, Scope::Input)?;
             }
         }
+        NodeKind::Memoize(n) => each_vec(&mut n.keys, Scope::NoRow, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -774,6 +775,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 out.push(&k.expr);
             }
         }
+        NodeKind::Memoize(n) => out.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -848,7 +850,7 @@ fn frame_bound_ref<'a>(b: &'a FrameBound, out: &mut Vec<&'a BoundExpr>) {
 /// Derive the output slots of a node the planner left without them (PG `set_upper_references` builds
 /// the target list types from the expressions). Idempotent; recurses into the input only where the
 /// output of a WindowAgg is the input row followed by the window results.
-fn ensure_out(node: &mut PlanNode) -> Result<()> {
+pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
     if !node.out.is_empty() {
         return Ok(());
     }
@@ -1161,6 +1163,7 @@ mod tests {
         let qual = BoundExpr::and_all(vec![col(1, 1), col(2, 1)]);
         let mut j = PlanNode::new(
             NodeKind::NestedLoop(Box::new(NestedLoopNode {
+                inner_unique: false,
                 join_type: JoinType::Inner,
                 outer,
                 inner,
@@ -1212,6 +1215,7 @@ mod tests {
                     arg_types: vec![TypeId::INT4],
                 }],
                 grouping_sets: Some(vec![vec![0]]),
+                expected_groups: vec![1.0],
                 having: Some(agg_expr.clone()),
             })),
             outs(3),

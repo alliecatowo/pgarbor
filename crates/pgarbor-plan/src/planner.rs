@@ -62,7 +62,7 @@ use crate::plan::{
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
 use crate::wanted::{Share, Then, Wanted};
-use crate::{qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
+use crate::{narrow, qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
@@ -118,6 +118,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         }
         _ => return Err(PgError::internal("statement is not plannable")),
     };
+    narrow::cut_plan(&mut st, &mut root)?;
     if ctx.options.for_explain {
         explain::annotate_plan(&mut st, &mut root)?;
     }
@@ -394,6 +395,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             };
             let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
+            narrow::set_scan_width(st, &mut node, table.oid, &scan_with_quals)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
@@ -443,9 +445,19 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
+            let schema = match items.first().map(|item| &item.expr.kind) {
+                Some(ExprKind::FuncCall(call)) => {
+                    let snapshot = st.ctx.env.snapshot();
+                    let own = snapshot.function(call.func).and_then(|f| snapshot.namespace(f.namespace));
+                    own.map_or_else(|| "pg_catalog".to_string(), |s| s.name.clone())
+                }
+                _ => String::new(),
+            };
             let kind = NodeKind::FunctionScan(FunctionScan {
                 funcs: items,
                 with_ordinality: *with_ordinality,
+                alias: range_alias(st, scan.rt_index),
+                schema,
                 filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "function", rows)
@@ -607,9 +619,9 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     };
     let is_relation = matches!(
         child.kind,
-        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_)
+        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::Append(_)
     );
-    if is_relation && is_const_false(std::slice::from_ref(&predicate)) && !has_row_identity(&child) {
+    if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
     }
     let rows = child.est.rows * cost::selectivity(&predicate)?;
@@ -672,10 +684,6 @@ pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut
 
 fn is_const_false(quals: &[BoundExpr]) -> bool {
     matches!(quals, [q] if q.is_false_const() || q.is_null_const())
-}
-
-fn has_row_identity(node: &PlanNode) -> bool {
-    node.vars.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == ROWID_ATTNUM))
 }
 
 /// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
@@ -842,6 +850,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::Distinct(_)
         | NodeKind::LockRows(_)
         | NodeKind::BindCtes(_)
+        | NodeKind::Memoize(_)
         | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {

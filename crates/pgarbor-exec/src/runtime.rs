@@ -234,6 +234,8 @@ pub struct Runtime {
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
     /// operators compare it to decide whether a cached input is still valid.
     pub epoch: u64,
+    /// That of the frame around it.
+    pub outside_epoch: u64,
     /// The last epoch given out.
     pub epochs: u64,
     /// Resolved function handles (filled lazily by the evaluator), keyed by the role that passed the
@@ -291,8 +293,10 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     ) -> Result<T> {
         self.rt.outer.push(params);
         let outside = std::mem::replace(&mut self.rt.epoch, epoch);
+        let further_out = std::mem::replace(&mut self.rt.outside_epoch, outside);
         let r = f(self);
         self.rt.epoch = outside;
+        self.rt.outside_epoch = further_out;
         self.rt.outer.pop();
         r
     }
@@ -320,6 +324,11 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     /// Current epoch (module docs).
     pub fn epoch(&self) -> u64 {
         self.rt.epoch
+    }
+
+    /// The epoch of the frame around the innermost one.
+    pub fn outside_epoch(&self) -> u64 {
+        self.rt.outside_epoch
     }
 
     /// Poll cancel/timeout.
