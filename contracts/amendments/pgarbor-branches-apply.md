@@ -40,3 +40,6 @@ and nothing is written:
 - Table contents are read whole and held in memory.
 - A dry run does everything except `setval` and COMMIT. A dry run still creates the temporary
   branches, so it needs a writable file.
+
+Updates that block each other on a unique value (a swap) are applied as a delete of the old rows
+followed by inserts of the new ones.

@@ -139,6 +139,7 @@ pub fn bind_param(b: &mut Binder, text: &str, pos: Option<u32>) -> Result<BoundE
         return Err(no_such_param(&n.to_string(), pos));
     }
     ensure_slots(&mut b.params, n);
+    b.first_param_ref.get_or_insert((n, pos));
     if n > b.params.max_referenced {
         b.params.max_referenced = n;
     }

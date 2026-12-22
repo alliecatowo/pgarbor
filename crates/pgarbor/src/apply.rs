@@ -699,7 +699,7 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(statement(t, change));
+                pending.push((t, change.key.clone(), change.before.clone(), change.after.clone()));
                 match pass {
                     0 => report.inserted += 1,
                     1 => report.updated += 1,
@@ -708,32 +708,55 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             }
         }
     }
+    let mut first_error = None;
     while !pending.is_empty() {
         let before = pending.len();
         let mut failed = Vec::new();
-        let mut first_error = None;
-        for sql in pending {
-            target.simple_query("SAVEPOINT pgarbor_apply")?;
-            match target.simple_query(&sql) {
-                Ok(_) => {
-                    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
-                }
-                // Class 23: integrity constraint violation.
-                Err(e) if e.sqlstate.0.starts_with(b"23") => {
-                    target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_apply")?;
-                    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
-                    first_error.get_or_insert(e);
-                    failed.push(sql);
-                }
-                Err(e) => return Err(e),
+        for (t, key, old, new) in pending {
+            let change = RowChange { key, before: old, after: new };
+            if let Some(error) = attempt(target, &statement(t, &change))? {
+                first_error.get_or_insert(error);
+                failed.push((t, change.key, change.before, change.after));
             }
         }
         if failed.len() == before {
-            return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            // Updates that exchange unique values block each other. Take the old rows out and put
+            // the new ones in as inserts; a referential action this sets off is found by the
+            // comparison of the parent's rows afterwards.
+            let mut replaced = false;
+            for (t, key, old, new) in &mut failed {
+                if old.is_none() || new.is_none() {
+                    continue;
+                }
+                let removal = RowChange { key: key.clone(), before: old.take(), after: None };
+                if let Some(error) = attempt(target, &statement(t, &removal))? {
+                    return Err(first_error.unwrap_or(error));
+                }
+                replaced = true;
+            }
+            if !replaced {
+                return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            }
         }
         pending = failed;
     }
     Ok(())
+}
+
+/// Run one row change; a constraint violation is undone and returned.
+fn attempt(target: &mut Session, sql: &str) -> Result<Option<PgError>> {
+    target.simple_query("SAVEPOINT pgarbor_apply")?;
+    let violation = match target.simple_query(sql) {
+        Ok(_) => None,
+        // Class 23: integrity constraint violation.
+        Err(e) if e.sqlstate.0.starts_with(b"23") => {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_apply")?;
+            Some(e)
+        }
+        Err(e) => return Err(e),
+    };
+    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
+    Ok(violation)
 }
 
 #[cfg(test)]
@@ -758,5 +781,22 @@ mod tests {
         let again = db.apply_branch("feat", false).expect("apply again");
         assert!(!again.applied);
         assert!(!again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn applies_rows_that_exchanged_a_unique_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("swap.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE t (id int PRIMARY KEY, u text UNIQUE); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "UPDATE t SET u = 'x' WHERE id = 1");
+        run("feat", "UPDATE t SET u = 'a' WHERE id = 2");
+        run("feat", "UPDATE t SET u = 'b' WHERE id = 1");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!((report.inserted, report.updated, report.deleted), (0, 2, 0));
     }
 }
