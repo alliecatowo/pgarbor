@@ -181,6 +181,9 @@ const LARGE_OBJECT_PROCS: &[&str] = &[
 pub const TRIGGER_PROCS: &[&str] =
     &["suppress_redundant_updates_trigger", "tsvector_update_trigger", "tsvector_update_trigger_column"];
 
+/// The event trigger listings read the executor's record of the firing command.
+pub const EVENT_TRIGGER_LISTING_PROCS: &[&str] = &["pg_event_trigger_dropped_objects", "pg_event_trigger_ddl_commands"];
+
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
         ImplModule::Bool => scalar::bool::lookup(p),
@@ -219,6 +222,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p)),
     }

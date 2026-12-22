@@ -1029,6 +1029,7 @@ mod tests {
             source: ScanSource::Table {
                 table: TableRef {
                     check_as: None,
+                    select_cols: Vec::new(),
                     oid: tbl,
                     schema: "public".to_string(),
                     name: "t".to_string(),

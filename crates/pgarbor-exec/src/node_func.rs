@@ -396,6 +396,7 @@ mod tests {
                 strict: true,
                 is_cast_call: false,
                 sql_extract: false,
+                input_collation: 0,
             })),
             ty,
         }

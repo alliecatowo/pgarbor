@@ -48,8 +48,8 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; for DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
-//! column declared with the composite type (see `typedef.rs`). ADD ATTRIBUTE queues nothing.
+//! all four functions; ALTER TYPE queues `FollowUp::RequireEmptyTable` and ADD/DROP ATTRIBUTE may queue
+//! `FollowUp::ConformComposite` for each table column that stores the composite type (see `typedef.rs`).
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
 //! - unknown -> 42703 `column "x" does not exist` (note: no `of relation` here, oracle);
@@ -209,6 +209,13 @@ fn rewrite_if(
     Ok(if new != *expr { Some(new) } else { None })
 }
 
+/// "Is dropped" per attribute, in attnum order.
+fn dropped_flags(rel: &Relation) -> Vec<bool> {
+    let mut cols: Vec<_> = rel.columns.iter().filter(|c| c.attnum > 0).collect();
+    cols.sort_by_key(|c| c.attnum);
+    cols.iter().map(|c| c.dropped).collect()
+}
+
 impl<'a> CatalogTxn<'a> {
     /// Ownership, system-catalog and relkind checks shared by ADD / DROP / ALTER TYPE (PG
     /// `RangeVarCallbackForAlterRelation` + `ATSimplePermissions`). Returns a copy of the relation.
@@ -301,6 +308,29 @@ impl<'a> CatalogTxn<'a> {
         let origin_table = composite.kind != RelKind::CompositeType;
         for (table, attnum) in self.columns_storing(composite)? {
             self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype, origin_table });
+        }
+        Ok(())
+    }
+
+    /// A composite type gained or lost an attribute: rewrite the values already stored.
+    fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
+        let old_dropped = dropped_flags(before);
+        let new_dropped = match self.snapshot()?.relation(before.oid) {
+            Some(after) => dropped_flags(after),
+            None => return Err(PgError::internal(format!("composite type relation {} vanished", before.oid))),
+        };
+        // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
+        if !new_dropped.contains(&true) {
+            return Ok(());
+        }
+        for (table, attnum) in self.columns_storing(before)? {
+            self.follow_up(FollowUp::ConformComposite {
+                table,
+                attnum,
+                type_oid: before.rowtype,
+                old_dropped: old_dropped.clone(),
+                new_dropped: new_dropped.clone(),
+            });
         }
         Ok(())
     }
@@ -466,6 +496,9 @@ impl<'a> CatalogTxn<'a> {
         if !composite && (rewrite || column.fast_default.is_some()) {
             self.queue_composite_followups(&rel)?;
         }
+        if composite {
+            self.queue_composite_conform(&rel)?;
+        }
         Ok(Some(attnum))
     }
 
@@ -488,7 +521,7 @@ impl<'a> CatalogTxn<'a> {
         };
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
         if rel.kind == RelKind::CompositeType {
-            self.queue_composite_followups(&rel)?;
+            self.queue_composite_conform(&rel)?;
         }
         Ok(true)
     }

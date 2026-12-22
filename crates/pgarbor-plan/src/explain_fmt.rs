@@ -977,6 +977,7 @@ mod tests {
     fn seq_scan_plan() -> Plan {
         let table = TableRef {
             check_as: None,
+            select_cols: Vec::new(),
             oid: 0,
             schema: "public".to_string(),
             name: "t".to_string(),

@@ -574,9 +574,14 @@ fn build_array(b: &mut Binder, elements: Vec<BoundExpr>, common: TypeId, pos: Op
         let msg = format!("could not find array type for data type {}", b.type_name(common));
         diag::with_position(PgError::new(SqlState::UNDEFINED_OBJECT, msg), pos)
     })?;
+    // An array of anonymous records keeps the shape its elements share, so that its values compare
+    // by their field types (enum fields by sort order).
+    let first = elements.first().map_or(-1, |e| e.ty.typmod);
+    let shared = common.oid == oids::RECORD && elements.iter().all(|e| e.ty.oid == oids::RECORD && e.ty.typmod == first);
+    let typmod = if shared { first } else { -1 };
     Ok(BoundExpr::new(
         ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: common.oid, multidims: false })),
-        TypeId::of(array_oid),
+        TypeId::new(array_oid, typmod),
     ))
 }
 

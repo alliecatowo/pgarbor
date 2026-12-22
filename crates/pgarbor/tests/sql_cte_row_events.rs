@@ -205,3 +205,29 @@ fn unread_modifying_ctes_run_after_the_statement_last_first() {
     let order = rows(&mut s, "SELECT string_agg(v, ',' ORDER BY n) FROM log");
     assert_eq!(order, vec![vec![Datum::Text("main,b,a".to_string())]]);
 }
+
+#[test]
+fn a_modifying_cte_changes_one_row_per_read() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE log(n serial, w text)",
+        "CREATE TABLE t(a int)",
+        "CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN INSERT INTO log(w) VALUES ('trig ' || new.a); RETURN new; END$$",
+        "CREATE TRIGGER bt BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bt()",
+        "CREATE FUNCTION seen(x int) RETURNS int LANGUAGE plpgsql AS
+         $$BEGIN INSERT INTO log(w) VALUES ('read ' || x); RETURN x; END$$",
+    ] {
+        execute(&mut s, sql);
+    }
+    let read = "WITH w AS (INSERT INTO t SELECT g FROM generate_series(1,3) g RETURNING a) SELECT seen(a) FROM w";
+    assert_eq!(ints(&mut s, read), [1, 2, 3]);
+    // The rows the reader leaves are changed after it, without it.
+    let limited = "WITH w AS (INSERT INTO t SELECT g FROM generate_series(4,6) g RETURNING a) SELECT seen(a) FROM w LIMIT 1";
+    assert_eq!(ints(&mut s, limited), [4]);
+    assert_eq!(
+        rows(&mut s, "SELECT string_agg(w, ',' ORDER BY n) FROM log"),
+        [[Datum::text("trig 1,read 1,trig 2,read 2,trig 3,read 3,trig 4,read 4,trig 5,trig 6")]]
+    );
+}

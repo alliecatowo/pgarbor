@@ -61,6 +61,9 @@ pub trait RowSource {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>>;
     /// Restart for a new pass with parameter vector `params` (module docs).
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()>;
+    /// Called once on the body of a data-modifying CTE, before its first row: a `ModifyTable` then
+    /// changes one row per `next` (PG pulls it that way). Wrappers pass it on.
+    fn stream_rows(&mut self) {}
     /// Rows affected, for `ModifyTable` operators only (command tag counts). `None` otherwise.
     fn affected_rows(&self) -> Option<u64> {
         None
@@ -290,6 +293,10 @@ impl Instrumented {
 }
 
 impl RowSource for Instrumented {
+    fn stream_rows(&mut self) {
+        self.inner.stream_rows();
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let t0 = pgarbor_common::time::Instant::now();
         let r = self.inner.next(ex)?;

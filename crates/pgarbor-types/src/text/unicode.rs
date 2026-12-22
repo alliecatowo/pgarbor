@@ -83,6 +83,7 @@ fn fold(c: char) -> char {
 }
 
 pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    super::funcs::check_case_collation(ctx.collation, "lower")?;
     Ok(Datum::Text(fold_str(text(args, 0)?, ctx.collation)))
 }
 

@@ -492,6 +492,7 @@ pub fn build_call(
                 strict: info.strict,
                 is_cast_call,
                 sql_extract: false,
+                input_collation: 0,
             })),
             resolved.ret,
         ));
@@ -577,6 +578,11 @@ pub fn build_call(
             None => return Err(PgError::internal("binder: unfilled function argument")),
         }
     }
+    // `lower`, `upper`, `initcap` and `casefold` of text map case under their input collation.
+    let input_collation = match resolved.oid {
+        870 | 871 | 872 | 6412 => super::order::call_input_collation(b, &out),
+        _ => 0,
+    };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
@@ -588,6 +594,7 @@ pub fn build_call(
             strict: info.strict,
             is_cast_call,
             sql_extract: false,
+            input_collation,
         })),
         resolved.ret,
     ))

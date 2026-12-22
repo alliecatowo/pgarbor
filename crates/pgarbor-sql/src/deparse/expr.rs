@@ -894,6 +894,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract,
+                        input_collation: 0,
                     })),
                     TypeId::FLOAT8,
                 )
@@ -918,6 +919,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    input_collation: 0,
                 })),
                 TypeId::TEXT,
             );
@@ -933,6 +935,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    input_collation: 0,
                 })),
                 TypeId::new(1184, -1),
             );

@@ -56,12 +56,11 @@
 //! no defaults/constraints.
 //! `ALTER TYPE c ADD/DROP/RENAME ATTRIBUTE` and `ALTER ATTRIBUTE ... TYPE` are
 //! `alter_table::{add_column, drop_column, rename_column, alter_column_type}` on the composite's
-//! relation OID. For DROP/ALTER TYPE they additionally queue `FollowUp::RequireEmptyTable` for every
-//! table column declared with the composite type (oracle PG 18.6: `create type c as (a int, b text);
-//! create table u(c c); alter type c add attribute z int; alter type c drop attribute a; alter type c
-//! rename attribute b to bb` ALL succeed while `u` is empty; PG refuses with 0A000 `cannot alter type
-//! "c" because column "u.c" uses it` only when `u` has rows, which only the executor can see).
-//! RENAME ATTRIBUTE needs no check. `DROP TYPE c` with `u(c c)` present -> 2BP01 `cannot drop type c
+//! relation OID. ALTER TYPE additionally queues `FollowUp::RequireEmptyTable` for every table column
+//! that stores the composite type: 0A000 `cannot alter type "c" because column "u.c" uses it`, raised
+//! only when that table has rows, which only the executor can see. ADD/DROP ATTRIBUTE work with stored
+//! rows: once an attribute is dropped, `FollowUp::ConformComposite` keeps every stored value at full
+//! width. RENAME ATTRIBUTE needs no check. `DROP TYPE c` with `u(c c)` present -> 2BP01 `cannot drop type c
 //! because other objects depend on it` DETAIL `column c of table u depends on type c`.
 //!
 //! ## Renaming / moving / owner

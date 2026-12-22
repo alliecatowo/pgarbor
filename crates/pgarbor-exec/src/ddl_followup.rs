@@ -15,6 +15,7 @@
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
 //! | `PopulateMatView{relation}` | `ctas::populate_matview(cx, relation)` |
+//! | `ConformComposite{..}` | rewrite the stored values of a composite type to its new attribute list |
 //! | `RequireEmptyTable{table, attnum, type_oid, origin_table}` | if the table has any row -> `pgarbor_catalog::errors::cannot_alter_type_column_uses_it(..)` (0A000) |
 //! Validation scans run under the DDL's relation lock; they read the transaction view and take no row
 //! locks. Every loop polls `check_interrupts` per 1024 rows.
@@ -37,6 +38,8 @@ use pgarbor_catalog::FollowUp;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::range::{range_subtype_of, Range};
+use pgarbor_types::registry::base_type;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use crate::constraints;
@@ -204,6 +207,9 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::ValidatePartitionRows { table, default_update } => {
             validate_partition_rows(ex, *table, *default_update)?;
         }
+        FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
+            conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
+        }
         FollowUp::PopulateMatView { .. } | FollowUp::RewriteTable { .. } => {
             return Err(PgError::internal("follow-up must run outside an executor"));
         }
@@ -299,6 +305,113 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     }
     for idx in &td.indexes {
         index_maint::build_index(ex, &td, idx)?;
+    }
+    Ok(())
+}
+
+/// The change of one composite type's attribute list.
+struct CompositeShape<'a> {
+    type_oid: Oid,
+    old_dropped: &'a [bool],
+    new_dropped: &'a [bool],
+}
+
+impl CompositeShape<'_> {
+    /// Move `fields` to the new attribute positions, NULL in dropped and added ones.
+    fn apply(&self, fields: &mut Vec<Datum>) {
+        let live = self.old_dropped.iter().filter(|d| !**d).count();
+        // A value built at run time may carry the live attributes only.
+        if fields.len() == live && live < self.old_dropped.len() {
+            let mut values = std::mem::take(fields).into_iter();
+            *fields = self
+                .old_dropped
+                .iter()
+                .map(|dropped| if *dropped { Datum::Null } else { values.next().unwrap_or(Datum::Null) })
+                .collect();
+        }
+        fields.resize(self.new_dropped.len(), Datum::Null);
+        for (value, dropped) in fields.iter_mut().zip(self.new_dropped) {
+            if *dropped {
+                *value = Datum::Null;
+            }
+        }
+    }
+
+    /// Reshape every value of the composite inside `value`, which has type `ty`.
+    fn walk(&self, env: &dyn TypeEnv, value: &mut Datum, ty: Oid) -> Result<()> {
+        let ty = base_type(env, ty);
+        match value {
+            Datum::Record(fields) => {
+                if ty == self.type_oid {
+                    self.apply(fields);
+                }
+                if let Some(defs) = env.composite_fields(ty) {
+                    for (field, def) in fields.iter_mut().zip(defs.iter()) {
+                        if !def.dropped {
+                            self.walk(env, field, def.type_id.oid)?;
+                        }
+                    }
+                }
+            }
+            Datum::Array(array) => {
+                let elem = array.elem;
+                for item in &mut array.items {
+                    self.walk(env, item, elem)?;
+                }
+            }
+            Datum::Range(range) => self.walk_range(env, range)?,
+            Datum::Multirange(multirange) => {
+                for range in &mut multirange.ranges {
+                    self.walk_range(env, range)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn walk_range(&self, env: &dyn TypeEnv, range: &mut Range) -> Result<()> {
+        let Some(subtype) = range_subtype_of(env, range.type_oid) else {
+            return Err(PgError::internal(format!("cache lookup failed for range type {}", range.type_oid)));
+        };
+        if let Some((lower, upper)) = &mut range.bounds {
+            for bound in [lower, upper] {
+                if let Some(value) = &mut bound.value {
+                    self.walk(env, value, subtype)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write every row of `table` again with column `attnum` reshaped, then rebuild its indexes.
+fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &CompositeShape) -> Result<()> {
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    let slot = slot_index(attnum)?;
+    let Some(column) = td.col(attnum) else {
+        return Err(PgError::internal(format!("attnum {attnum} of relation {table} does not exist")));
+    };
+    let column_type = column.ty.oid;
+    let mut cursor = HeapCursor::new(table);
+    let mut counter: u32 = 0;
+    let mut changed = false;
+    while let Some((rowid, mut row)) = cursor.next(ex, &td, None)? {
+        ex.tick(&mut counter)?;
+        let Some(value) = row.get_mut(slot) else {
+            return Err(PgError::internal("row is shorter than its table"));
+        };
+        shape.walk(&ex.se().env, value, column_type)?;
+        rowstore::write_row(ex, &td, rowid, &row)?;
+        changed = true;
+    }
+    if changed {
+        for idx in &td.indexes {
+            rowstore::delete_relation_data(ex, idx.oid)?;
+        }
+        for idx in &td.indexes {
+            index_maint::build_index(ex, &td, idx)?;
+        }
     }
     Ok(())
 }
