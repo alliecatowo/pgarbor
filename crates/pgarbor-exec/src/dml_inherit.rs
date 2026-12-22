@@ -68,7 +68,7 @@ pub fn update_member(
     input: &[Datum],
     member: Oid,
     rowid: u64,
-) -> Result<Option<(Oid, Vec<Datum>)>> {
+) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
     let old_parent = partition::convert_row(&mtd, td, &old_member);
@@ -104,10 +104,10 @@ pub fn update_member(
             return Err(crate::ddl_objects::unsupported_trigger("row triggers on partition movement"));
         }
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
-        return Ok(Some((leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
+        return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
     let stored = dml_update::apply_update(ex, &mtd, rowid, &old_member, new_member, Some(modified.as_slice()))?;
-    Ok(Some((member, partition::convert_row(&mtd, td, &stored))))
+    Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.

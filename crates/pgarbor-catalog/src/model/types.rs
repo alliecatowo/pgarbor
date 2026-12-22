@@ -1,4 +1,5 @@
-//! User-defined types (`pg_type` + `pg_enum`): enums and domains (ranges later).
+//! User-defined types (`pg_type` + `pg_enum` + `pg_range`): enums, domains, ranges, base and shell
+//! types.
 //!
 //! Composite types are NOT here: `CREATE TYPE c AS (...)` creates a `Relation` of kind
 //! `CompositeType` whose `rowtype`/`array_type` are the pg_type rows, exactly like a table's rowtype.
@@ -46,6 +47,63 @@ pub enum TypeDef {
         /// `typndims` (dimensions when the base is an array).
         ndims: i32,
     },
+    /// `CREATE TYPE t`: a name to declare I/O functions with (`typisdefined` false, no array type)
+    /// until a full CREATE TYPE replaces it.
+    Shell,
+    /// `CREATE TYPE t (INPUT = f, OUTPUT = g, ...)`.
+    Base(Box<BaseTypeDef>),
+    /// `CREATE TYPE t AS RANGE (...)`.
+    Range(RangeTypeDef),
+    /// The multirange type PostgreSQL creates with a range type.
+    Multirange {
+        range: Oid,
+        /// Constructor functions; they live and die with the type.
+        constructors: Vec<Oid>,
+    },
+}
+
+/// `pg_range` row of a user range type.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RangeTypeDef {
+    pub subtype: Oid,
+    pub multirange: Oid,
+    /// `rngcollation` (0 = the subtype is not collatable).
+    pub collation: Oid,
+    pub opclass: Oid,
+    /// Procedures, 0 = none.
+    pub canonical: Oid,
+    pub subdiff: Oid,
+    /// Constructor functions; they live and die with the type.
+    pub constructors: Vec<Oid>,
+}
+
+/// A user base type. Its I/O functions are `LANGUAGE internal`, so its values are those of the
+/// builtin type that `input_symbol` belongs to.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BaseTypeDef {
+    pub input: Oid,
+    pub output: Oid,
+    /// 0 = none (also `send`, `typmod_in`, `typmod_out`, `analyze`).
+    pub receive: Oid,
+    pub send: Oid,
+    /// C symbols of the I/O functions; empty = none.
+    pub input_symbol: String,
+    pub output_symbol: String,
+    pub receive_symbol: String,
+    pub send_symbol: String,
+    pub len: i16,
+    pub byval: bool,
+    pub category: u8,
+    pub preferred: bool,
+    pub delim: u8,
+    pub elem: Oid,
+    pub align: u8,
+    pub storage: u8,
+    pub collation: Oid,
+    /// `typdefault`: text for the input function.
+    pub default: Option<String>,
 }
 
 /// A user type.
@@ -58,7 +116,7 @@ pub struct TypeObj {
     pub name: String,
     pub namespace: Oid,
     pub owner: Oid,
-    /// The array type OID (`_<name>`, truncated per PG `makeArrayTypeName`).
+    /// The array type OID (`_<name>`, truncated per PG `makeArrayTypeName`); 0 for a shell type.
     pub array_type: Oid,
     /// Array typname when not canonical (see `Relation::array_type_name`). None = canonical.
     #[serde(default)]
@@ -75,11 +133,18 @@ impl TypeObj {
     pub fn is_domain(&self) -> bool {
         matches!(self.def, TypeDef::Domain { .. })
     }
-    /// `typtype`: b'e' / b'd'.
+    pub fn is_shell(&self) -> bool {
+        matches!(self.def, TypeDef::Shell)
+    }
+    /// `typtype`.
     pub fn typtype(&self) -> u8 {
         match self.def {
             TypeDef::Enum { .. } => b'e',
             TypeDef::Domain { .. } => b'd',
+            TypeDef::Shell => b'p',
+            TypeDef::Base(_) => b'b',
+            TypeDef::Range(_) => b'r',
+            TypeDef::Multirange { .. } => b'm',
         }
     }
 }

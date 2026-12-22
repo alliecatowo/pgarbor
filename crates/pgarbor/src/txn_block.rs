@@ -63,12 +63,15 @@
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
 use pgarbor_exec::large_object;
-use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
+use pgarbor_exec::after;
+use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
 use crate::guc::{GucScope, GucTable};
 use crate::guc_derive;
+use crate::run_stmt::MAX_CATALOG_ATTEMPTS;
 use crate::session::Session;
 use crate::session_utility::identity_slots;
 use crate::types::StatementResult;
@@ -191,18 +194,46 @@ impl Session {
     }
 
     /// Commit (or roll back) the core transaction and do the per-end cleanup: portals dropped,
-    /// LISTEN/NOTIFY applied (commit) or discarded (abort), GUC level ended. The block becomes `Idle`
-    /// before anything else can fail.
+    /// LISTEN/NOTIFY applied (commit) or discarded (abort), GUC level ended. A commit first runs the
+    /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
+    /// anything else can fail.
     fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
-        // Deferred foreign keys are checked inside the committing transaction; a violation turns
-        // the commit into a rollback.
-        let checked = if commit && self.txn.is_some() { self.run_deferred_checks(true) } else { Ok(()) };
-        self.deferred = Default::default();
+        let checked = if commit { self.run_deferred() } else { Ok(()) };
+        let ended = self.end_core_transaction(commit && checked.is_ok());
+        checked?;
+        ended
+    }
+
+    /// Fire the events the transaction postponed to its commit (xact.c `CommitTransaction`,
+    /// `AfterTriggerFireDeferred`). A failed block has nothing to check: its commit is a rollback.
+    fn run_deferred(&mut self) -> Result<()> {
+        if self.block == BlockState::Failed || !self.deferred.has_pending() {
+            return Ok(());
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            self.current_txn_mut()?.begin_statement()?;
+            let env = self.refresh_env()?;
+            let fired = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), |cx| after::fire_deferred(cx, true));
+            match fired {
+                Ok(((), side)) => {
+                    self.pending_notices.extend(side.notices);
+                    return Ok(());
+                }
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn end_core_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         self.block = BlockState::Idle;
+        self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
-                if commit && checked.is_ok() {
+                if commit {
                     txn.commit()
                 } else {
                     txn.rollback().map(|()| CommitOutcome::RolledBack)
@@ -212,7 +243,6 @@ impl Session {
         };
         let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
         let cleanup = self.finish_transaction(committed, wrote);
-        checked?;
         let outcome = result?;
         cleanup?;
         Ok(outcome)
@@ -400,8 +430,8 @@ impl Session {
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
-        self.deferred.release(name);
         self.portals.unwind_cursors(name, false);
+        self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
@@ -412,34 +442,17 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
-        self.deferred.rollback_to(name);
         self.portals.unwind_cursors(name, true);
+        self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
     }
 
-    /// `SET CONSTRAINTS`: record the mode and run the checks it makes immediate.
-    pub(crate) fn exec_set_constraints(&mut self, constraints: Option<&[Oid]>, deferred: bool) -> Result<StatementResult> {
-        if self.block == BlockState::Started {
-            self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "SET CONSTRAINTS can only be used in transaction blocks");
-        }
-        self.deferred.current.set_mode(constraints, deferred);
-        if !deferred {
-            self.run_deferred_checks(false)?;
-        }
-        Ok(command("SET CONSTRAINTS"))
-    }
-
     /// `SET TRANSACTION modes` (module docs).
     fn set_transaction_statement(&mut self, modes: &TxnModes) -> Result<StatementResult> {
-        if self.block == BlockState::Started {
-            self.push_warning(
-                SqlState::NO_ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION can only be used in transaction blocks",
-            );
-        }
+        self.warn_no_transaction_block("SET TRANSACTION");
         apply_modes(self.current_txn_mut()?, modes)?;
         Ok(command("SET"))
     }
@@ -555,6 +568,17 @@ impl Session {
                 SqlState::NO_ACTIVE_SQL_TRANSACTION,
                 format!("{what} can only be used in transaction blocks"),
             )),
+        }
+    }
+
+    /// WARNING 25P01 `{what} can only be used in transaction blocks` for a statement whose effect ends
+    /// with the transaction of its own it runs in (PG `WarnNoTransactionBlock`).
+    pub(crate) fn warn_no_transaction_block(&mut self, what: &str) {
+        if self.block == BlockState::Started {
+            self.push_warning(
+                SqlState::NO_ACTIVE_SQL_TRANSACTION,
+                &format!("{what} can only be used in transaction blocks"),
+            );
         }
     }
 

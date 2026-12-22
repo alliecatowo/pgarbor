@@ -84,8 +84,6 @@ fn unique_nulls_and_mixed_integer_join() {
     s.simple_query("CREATE TABLE t(id int unique); INSERT INTO t VALUES (NULL),(NULL),(1)").expect("NULL distinct");
     let out = s.simple_query("SELECT a.id FROM t a JOIN t b ON a.id::bigint = b.id WHERE a.id IS NOT NULL").expect("cross-type join");
     assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Int4(1)]]));
-    let out = s.simple_query("SET CONSTRAINTS ALL DEFERRED").expect("accepted outside a block");
-    assert_eq!(out[0].notices[0].sqlstate.code(), "25P01");
 }
 
 #[test]
@@ -216,20 +214,6 @@ fn utility_and_transaction_control_can_be_first_on_fresh_session() {
             assert_eq!(s.simple_query("ROLLBACK").expect("rollback")[0].result.tag(), "ROLLBACK");
         }
     }
-}
-
-#[test]
-fn unsupported_security_and_deferred_constraints_fail_closed() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    s.simple_query("CREATE TABLE t(id int primary key)").expect("create");
-    // Row-level security is enforced since the RLS amendment; deferred constraints still fail closed.
-    for sql in ["CREATE TABLE d(id int UNIQUE DEFERRABLE INITIALLY DEFERRED)"] {
-        let e = s.simple_query(sql).expect_err("must reject unenforced semantics");
-        assert_eq!(e.sqlstate.code(), "0A000", "{sql}: {e:?}");
-        assert!(e.is_unimplemented());
-    }
-    s.simple_query("INSERT INTO t VALUES (1)").expect("transaction recovers");
 }
 
 #[test]

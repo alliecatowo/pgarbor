@@ -70,10 +70,24 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_opfamily_is_visible" => text_row_is_visible_fn(ctx, args, &OPFAMILIES),
         "pg_collation_is_visible" => collation_is_visible_fn(ctx, args),
         // PGArbor has no conversions, statistics objects or text-search objects.
+        "pg_ts_config_is_visible" | "pg_ts_dict_is_visible" => {
+            let Some(Datum::Oid(oid)) = args.first() else { return Ok(Datum::Null) };
+            let env = ctx.env;
+            let visible = if proc.name == "pg_ts_config_is_visible" {
+                match env.ts_config_by_oid(*oid) {
+                    Some(_) => Some(env.ts_config_is_visible(*oid)?),
+                    None => None,
+                }
+            } else {
+                match env.ts_dict_by_oid(*oid) {
+                    Some(_) => Some(env.ts_dict_is_visible(*oid)?),
+                    None => None,
+                }
+            };
+            Ok(visible.map_or(Datum::Null, Datum::Bool))
+        }
         "pg_conversion_is_visible"
         | "pg_statistics_obj_is_visible"
-        | "pg_ts_config_is_visible"
-        | "pg_ts_dict_is_visible"
         | "pg_ts_parser_is_visible"
         | "pg_ts_template_is_visible" => Ok(Datum::Null),
         "to_regclass" => soft_reg(ctx, RegKind::Class, args),

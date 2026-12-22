@@ -20,7 +20,7 @@
 //!      currently accepting connections`;
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
-//!   6. `NotifyHub::register(pid, None)`; GUC table `GucTable::new(role.superuser)`;
+//!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
 //!      startup assignments (`GucSource::Client`): `application_name`, then each `startup_gucs` entry in
 //!      order (errors fail the connection with the SET error as FATAL), then role/database settings
 //!      (`Role::config` / database config entries `name=value`, source `Database`/`User`), then
@@ -110,7 +110,8 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
     }
 
     // Connection limits (PG counts existing backends; superusers are exempt).
-    let open_sessions = engine.sessions().all();
+    // PGArbor: a branch is its own server here, so only its sessions count.
+    let open_sessions = engine.sessions().on_branch(&branch_id, None);
     if !role.superuser && role.conn_limit >= 0 {
         let open = open_sessions.iter().filter(|s| s.user == role.name).count();
         if open as i64 >= i64::from(role.conn_limit) {
@@ -146,7 +147,7 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
 
     // 6: notification mailbox; undone if the rest of the connection setup fails.
     let pid = handle.id().0;
-    db.inner.notify.register(pid, None);
+    db.inner.notify.register(pid, (branch_id, database.oid), None);
     match build_session(db, handle, opts, &snapshot, &role, &database) {
         Ok(session) => Ok(session),
         Err(e) => {
@@ -184,12 +185,12 @@ fn build_session(
         portals: PortalStore::default(),
         rng: Cell::new(seed),
         pending_notices: Vec::new(),
-        deferred: Default::default(),
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
         pipelining: false,
         closed: false,
         copy_channel: None,
+        deferred: Default::default(),
     })
 }
 

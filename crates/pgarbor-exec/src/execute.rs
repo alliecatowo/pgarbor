@@ -90,7 +90,6 @@ pub fn execute_with_channel(
             }
             Ok(ExecResult::command(tag.clone()))
         }
-        S::SetConstraints { .. } => Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS inside a function")),
         S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Merge(_) => execute_plan(need_plan(plan, &stmt.tag())?, cx),
         S::CreateTableAs(b) => ctas::exec_create_table_as(cx, b, plan),
         S::Truncate(t) => ddl_drop::exec_truncate(cx, t),
@@ -130,6 +129,10 @@ pub fn execute_with_channel(
         }
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
+        S::SetConstraints(set) => {
+            crate::after::set_constraints(cx, set)?;
+            Ok(ExecResult::Command { tag: stmt.tag() })
+        }
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),
         S::Rule(r) => crate::ddl_rewrite::exec_rule(cx, r),
         S::Rewritten(r) => crate::rewritten::execute(cx, r),

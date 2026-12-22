@@ -306,23 +306,36 @@ pub struct PlanStream {
     /// Result columns (RowDescription); empty for DML without RETURNING.
     pub desc: Vec<ColumnDesc>,
     pub(crate) done: bool,
-    /// Foreign-key checks queued by modifying CTEs, run with the main plan's.
-    pub(crate) fk_checks: Vec<crate::fk::PendingFkCheck>,
     pub(crate) returned: u64,
     pub(crate) affected: Option<u64>,
     /// The statement's read view (`build::open_plan`), installed while this stream runs.
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
+    /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
+    after: Vec<crate::after::AfterEvent>,
 }
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, fk_checks: Vec::new(), returned: 0, affected: None, view: None }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new() }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
     /// `None`. A DML plan without RETURNING returns no rows but performs all its writes on the
     /// first call. Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+        // This may be a query run by a function of another query: its events are not that one's.
+        let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
+        let mut out = self.fetch_from_view(cx, max_rows);
+        if self.done && out.is_ok() {
+            if let Err(e) = crate::after::finish_query(cx) {
+                out = Err(e);
+            }
+        }
+        self.after = std::mem::replace(&mut cx.stmt.after, outer);
+        out
+    }
+
+    fn fetch_from_view(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         // Without a view of its own a stream reads through the caller's, if any.
         let Some(view) = self.view.clone() else { return self.fetch_rows(cx, max_rows) };
         let saved = cx.stmt.view.replace(view);
@@ -340,11 +353,8 @@ impl PlanStream {
         if self.done {
             return Ok(out);
         }
-        let PlanStream { root, rt, fk_checks, .. } = self;
+        let PlanStream { root, rt, .. } = self;
         let mut ex = Executor::new(rt, cx);
-        // Checks queued below this mark belong to a calling statement.
-        let fk_mark = ex.cx.stmt.pending_fk.len();
-        ex.cx.stmt.pending_fk.append(fk_checks);
         loop {
             if let Some(m) = max_rows {
                 if out.len() >= m {
@@ -362,12 +372,6 @@ impl PlanStream {
                 }
             }
         }
-        // End-of-statement foreign-key checks, before any RETURNING row is released. They read the
-        // latest state, not the statement's view.
-        let view = ex.cx.stmt.view.take();
-        let checked = crate::fk::run_pending_from(&mut ex, fk_mark);
-        ex.cx.stmt.view = view;
-        checked?;
         self.returned += out.len() as u64;
         Ok(out)
     }

@@ -46,7 +46,7 @@
 //!
 //! ## DISCARD (`Statement::Discard { object_type }`) -> `Discard(DiscardKind::{All,Plans,Sequences,Temp})`
 //! (`DISCARD ALL` inside a transaction block is the session's 25001).
-use pgarbor_common::{SqlState, PgError, Result};
+use pgarbor_common::{PgError, Result};
 use sqlparser::ast::{
     BeginTransactionKind, ContextModifier, DiscardObject, Expr, Ident, ObjectName, ObjectNamePart, Reset,
     Set, SetSessionAuthorizationParamKind, Statement, TransactionAccessMode, TransactionIsolationLevel,
@@ -59,7 +59,7 @@ use crate::extra_stmt::TxnCommandKind;
 use crate::ir::ExprKind;
 use pgarbor_types::Datum;
 use crate::ir::{
-    BoundStatement, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
+    BoundStatement, ConstraintsSet, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
 };
 
 /// Outcome of rendering one `SET` argument: a value text, or the `DEFAULT` keyword (which PG turns
@@ -452,40 +452,10 @@ pub fn bind_transaction_modes(
     Ok(BoundStatement::Transaction(stmt))
 }
 
-/// `SET CONSTRAINTS` (from `ExtraStatement::SetConstraints`): names resolve to constraint OIDs.
-/// An unqualified name takes every match in the first search-path schema that has one (42704 if none,
-/// 3F000 for a missing schema, 42809 when DEFERRED names a constraint that is not deferrable).
+/// `SET CONSTRAINTS` (from `ExtraStatement::SetConstraints`).
 pub fn bind_set_constraints(b: &mut Binder, names: Option<&[ObjectName]>, deferred: bool) -> Result<BoundStatement> {
-    let Some(names) = names else {
-        return Ok(BoundStatement::SetConstraints { constraints: None, deferred });
-    };
-    let mut oids = Vec::new();
-    for object in names {
-        let mut parts = Vec::new();
-        for part in &object.0 {
-            match part {
-                ObjectNamePart::Identifier(id) => parts.push(b.ident(id)),
-                ObjectNamePart::Function(_) => return Err(diag::syntax("syntax error", None)),
-            }
-        }
-        let (name, schemas) = match parts.as_slice() {
-            [name] => (name, b.env.search_path().to_vec()),
-            [schema, name] => (name, vec![b.env.namespace_oid(schema)?]),
-            _ => return Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS with a database-qualified name")),
-        };
-        let snap = b.env.snapshot();
-        let found = schemas.iter().map(|&ns| snap.table_constraints_named(ns, name)).find(|v| !v.is_empty());
-        let Some(found) = found else {
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{name}\" does not exist")));
-        };
-        for constraint in found {
-            if deferred && !constraint.deferrable {
-                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("constraint \"{name}\" is not deferrable")));
-            }
-            oids.push(constraint.oid);
-        }
-    }
-    Ok(BoundStatement::SetConstraints { constraints: Some(oids), deferred })
+    let names = names.map(|names| names.iter().map(|n| b.qual(n)).collect::<Result<Vec<_>>>()).transpose()?;
+    Ok(BoundStatement::SetConstraints(ConstraintsSet { names, deferred }))
 }
 
 #[cfg(test)]
@@ -637,10 +607,18 @@ mod tests {
     }
 
     #[test]
-    fn set_constraints_all_binds_either_mode() {
-        for (sql, deferred) in [("SET CONSTRAINTS ALL IMMEDIATE", false), ("SET CONSTRAINTS ALL DEFERRED", true)] {
-            let got = with_binder(sql, |b| bind_set_constraints(b, None, deferred)).expect("context builds").expect("binds");
-            assert_eq!(got, BoundStatement::SetConstraints { constraints: None, deferred });
-        }
+    fn set_constraints_keeps_names_for_the_executor() {
+        let got = with_binder("SET CONSTRAINTS ALL DEFERRED", |b| bind_set_constraints(b, None, true))
+            .expect("context builds")
+            .expect("binds");
+        assert_eq!(got, BoundStatement::SetConstraints(ConstraintsSet { names: None, deferred: true }));
+        let name = ObjectName::from(vec![Ident::new("S"), Ident::new("c")]);
+        let got = with_binder("SET CONSTRAINTS S.c IMMEDIATE", |b| bind_set_constraints(b, Some(&[name.clone()]), false))
+            .expect("context builds")
+            .expect("binds");
+        let BoundStatement::SetConstraints(ConstraintsSet { names: Some(names), deferred: false }) = got else {
+            panic!("unexpected statement");
+        };
+        assert_eq!(names.iter().map(|n| n.display()).collect::<Vec<_>>(), ["s.c"]);
     }
 }

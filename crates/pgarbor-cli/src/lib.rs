@@ -19,6 +19,7 @@
 //! harness-02); `--help`/`--version` exit 0 and print to stdout.
 #![allow(dead_code)]
 
+pub mod branch_ops;
 pub mod cli;
 pub mod cmd;
 pub mod confirm;

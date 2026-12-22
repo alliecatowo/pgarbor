@@ -36,17 +36,19 @@
 use crate::alloc::IdAllocator;
 use crate::locks::LockManager;
 use crate::options::{EngineOptions, SessionRequest};
+use crate::sequence::store::SeqEntries;
 use crate::sequence::SequenceStore;
 use crate::session::{SessionHandle, SessionRegistry, SessionShared};
 use crate::ssi::SsiTracker;
 use crate::txn::Txn;
 use crate::types::{SessionId, TxnOptions};
 use crate::error;
+use pgarbor_branches::{history, DetachOptions, DetachReport, NamedSnapshot};
 use pgarbor_branches::{
     directory, ops, BranchManager, BranchRecord, BranchRef, CreateOptions, CreateSource, DeleteOptions, OpCtx,
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
-use pgarbor_common::{BranchId, Oid, PageId, Result, TxnId};
+use pgarbor_common::{BranchId, KvWrite, Oid, Result, TxnId};
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -268,51 +270,76 @@ impl Engine {
             CreateSource::Branch(b) => b,
             CreateSource::Snapshot { branch, .. } => branch,
         };
-        // Lock order: sequence cache BEFORE the container writer.
+        let flush = matches!(source, CreateSource::Branch(_)).then_some(source_ref);
+        let flush: Vec<&BranchRef> = flush.into_iter().collect();
         let mut seqs = self.sequences.lock_entries();
+        self.write_flushed(&mut seqs, &flush, |dir, ctx| ops::create(dir, ctx, name, source, opts))
+    }
+
+    /// One directory write that first stores the visible sequence state of the `flush` branches
+    /// (see `sequence::store`), so whatever `f` copies or retires holds exactly what a reader
+    /// sees. `seqs` is taken BEFORE the container writer. A failing `f` discards the whole write.
+    fn write_flushed<T>(
+        &self,
+        seqs: &mut SeqEntries,
+        flush: &[&BranchRef],
+        f: impl FnOnce(&mut dyn KvWrite, &OpCtx) -> Result<T>,
+    ) -> Result<T> {
         let mut w = self.container.begin_write()?;
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
-
-        if matches!(source, CreateSource::Branch(_)) {
-            let dir_root = w.directory_root();
-            let mut src = {
-                let t = w.tree(dir_root);
-                directory::resolve(&t, source_ref)?
-            };
-            // Roots before the flush, to find which databases it changed.
-            let mut before: Vec<(Oid, PageId)> = vec![(pgarbor_branches::POSTGRES_DATABASE_OID, src.data_root)];
-            before.extend(src.extra_databases.iter().map(|d| (d.db_oid, d.root)));
-            let wrote = self.sequences.flush_branch(&mut seqs, &mut w, &mut src)?;
-            if wrote > 0 {
-                for (oid, old_root) in before {
-                    let new_root = match src.database_root(oid) {
-                        Some(r) => r,
-                        None => continue,
-                    };
-                    if new_root == old_root {
-                        continue;
-                    }
-                    let dir_root = w.directory_root();
-                    let new_dir = {
-                        let mut t = w.tree(dir_root);
-                        ops::advance_head(&mut t, &ctx, &src.id, src.generation, oid, new_root)?;
-                        t.root()
-                    };
-                    w.set_directory_root(new_dir);
-                }
-            }
+        let mut flushed = Vec::new();
+        for branch in flush {
+            let dir = w.directory_root();
+            let id = directory::resolve(&w.tree(dir), branch)?.id;
+            SequenceStore::flush_branch(seqs, &mut w, &ctx, &id)?;
+            flushed.push(id);
         }
-
-        let dir_root = w.directory_root();
-        let (rec, new_dir) = {
-            let mut t = w.tree(dir_root);
-            let rec = ops::create(&mut t, &ctx, name, source, opts)?;
-            (rec, t.root())
+        let dir = w.directory_root();
+        let (value, new_dir) = {
+            let mut t = w.tree(dir);
+            let value = f(&mut t, &ctx)?;
+            (value, t.root())
         };
         w.set_directory_root(new_dir);
-        w.commit()?;
-        drop(seqs);
-        Ok(rec)
+        let committed = w.commit();
+        // After a commit attempt the cached reservations can no longer be trusted.
+        for id in &flushed {
+            SequenceStore::forget_entries(seqs, id);
+        }
+        committed?;
+        Ok(value)
+    }
+
+    /// Named snapshot of a branch head, including its visible sequence state.
+    pub fn create_snapshot(&self, branch: &BranchRef, label: &str) -> Result<NamedSnapshot> {
+        let mut seqs = self.sequences.lock_entries();
+        self.write_flushed(&mut seqs, &[branch], |dir, ctx| history::create_snapshot(dir, ctx, branch, label))
+    }
+
+    /// Store the visible sequence state of `branch` before its head is copied to another file.
+    /// A nextval racing with the copy can only make the copy skip values, never repeat one.
+    fn flush_for_copy(&self, branch: &BranchRef) -> Result<()> {
+        if self.is_read_only() {
+            return Ok(());
+        }
+        let mut seqs = self.sequences.lock_entries();
+        let id = self.branches.get(branch)?.id;
+        if !seqs.keys().any(|k| k.branch == id) {
+            return Ok(());
+        }
+        self.write_flushed(&mut seqs, &[&BranchRef::Id(id)], |_, _| Ok(()))
+    }
+
+    /// Write a branch into a standalone file, keeping the source.
+    pub fn export_branch(&self, branch: &BranchRef, dest: &Path, opts: &DetachOptions) -> Result<DetachReport> {
+        self.flush_for_copy(branch)?;
+        self.branches.export(branch, dest, opts)
+    }
+
+    /// Detach a branch into a standalone file.
+    pub fn detach_branch(&self, branch: &BranchRef, dest: &Path, opts: &DetachOptions) -> Result<DetachReport> {
+        self.flush_for_copy(branch)?;
+        self.branches.detach(branch, dest, opts)
     }
 
     /// Other sessions on `rec`'s branch that are not already terminating.
@@ -342,8 +369,8 @@ impl Engine {
         }
     }
 
-    fn forget_branch_caches(&self, id: &BranchId) {
-        self.sequences.forget_branch(id);
+    fn forget_branch_caches(&self, seqs: &mut SeqEntries, id: &BranchId) {
+        SequenceStore::forget_entries(seqs, id);
         self.alloc.forget_branch(id);
     }
 
@@ -362,9 +389,12 @@ impl Engine {
         let others = self.check_branch_idle(&rec, admin)?;
         // Terminate only after the delete succeeded, so a refused delete (e.g. the default
         // branch) does not kill anyone; commits of those sessions fail the generation guard.
-        let tomb = self.branches.delete(&BranchRef::Id(rec.id), opts)?;
+        let by_id = BranchRef::Id(rec.id);
+        // The guard is held until the caches are gone, so no nextval sees a half-deleted state.
+        let mut seqs = self.sequences.lock_entries();
+        let tomb = self.write_flushed(&mut seqs, &[&by_id], |dir, ctx| ops::delete(dir, ctx, &by_id, opts))?;
         self.terminate_sessions(&others);
-        self.forget_branch_caches(&rec.id);
+        self.forget_branch_caches(&mut seqs, &rec.id);
         Ok(tomb)
     }
 
@@ -378,16 +408,31 @@ impl Engine {
     ) -> Result<ResetReport> {
         let rec = self.branches.get(branch)?;
         let others = self.check_branch_idle(&rec, admin)?;
-        let report = self.branches.reset(&BranchRef::Id(rec.id), target, opts)?;
+        let by_id = BranchRef::Id(rec.id);
+        // Flushed: this branch (for a recovery snapshot) and a live branch being reset to.
+        let mut flush = vec![by_id.clone()];
+        match target {
+            ResetTarget::Branch(other) => flush.push(other.clone()),
+            // A missing or deleted parent is reported by the reset itself.
+            ResetTarget::Parent => {
+                if let Some(parent) = rec.parent.map(BranchRef::Id).filter(|p| self.branches.get(p).is_ok()) {
+                    flush.push(parent);
+                }
+            }
+            ResetTarget::Snapshot(_) | ResetTarget::ForkPoint => {}
+        }
+        let flush: Vec<&BranchRef> = flush.iter().collect();
+        let mut seqs = self.sequences.lock_entries();
+        let report = self.write_flushed(&mut seqs, &flush, |dir, ctx| history::reset(dir, ctx, &by_id, target, opts))?;
         self.terminate_sessions(&others);
-        self.forget_branch_caches(&rec.id);
+        self.forget_branch_caches(&mut seqs, &rec.id);
         Ok(report)
     }
 
     /// Restore a retained deleted branch, then forget caches of that id.
     pub fn restore_branch(&self, id: &BranchId, new_name: Option<&str>) -> Result<BranchRecord> {
         let rec = self.branches.restore(id, new_name)?;
-        self.forget_branch_caches(id);
+        self.forget_branch_caches(&mut self.sequences.lock_entries(), id);
         Ok(rec)
     }
 
@@ -461,6 +506,46 @@ mod tests {
         let e2 = Engine::open(p, &o).unwrap();
         assert!(e2.branches().get(&BranchRef::name("main")).is_ok());
         assert!(e2.branches().get(&BranchRef::name("feature")).is_ok());
+    }
+
+    #[test]
+    fn transaction_outliving_a_forced_reset_cannot_write_sequences() {
+        use crate::sequence::{state::SequenceParams, store};
+        let e = engine();
+        let req = SessionRequest {
+            branch: BranchRef::name("main"),
+            database_oid: DB,
+            database_name: "postgres".into(),
+            user: "postgres".into(),
+            application_name: String::new(),
+            client_addr: None,
+            client_port: None,
+            cancel_key_len: 4,
+        };
+        let session = e.attach_session(&req).unwrap();
+        let params = SequenceParams {
+            name: "s".into(),
+            increment: 1,
+            min_value: 1,
+            max_value: 10,
+            start: 1,
+            cache: 1,
+            cycle: false,
+        };
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        store::create(&mut txn, 16384, &params).unwrap();
+        txn.commit().unwrap();
+        e.create_snapshot(&BranchRef::name("main"), "new").unwrap();
+
+        let mut stale = e.begin(&session, &TxnOptions::default()).unwrap();
+        let force = BranchAdminOptions { force: true, ..Default::default() };
+        let target = ResetTarget::Snapshot("new".into());
+        e.reset_branch(&BranchRef::name("main"), &target, &ResetOptions::default(), &force).unwrap();
+        let head = |e: &Engine| e.branches().get(&BranchRef::name("main")).unwrap().data_root;
+        let before = head(&e);
+        let err = store::nextval(&mut stale, 16384, &params).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55000");
+        assert_eq!(head(&e), before);
     }
 
     #[test]
