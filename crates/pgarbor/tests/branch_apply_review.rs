@@ -255,3 +255,21 @@ fn a_child_moved_off_a_deleted_parent_survives_the_cascade() {
         }
     }
 }
+
+#[test]
+fn a_delete_waits_until_the_rows_leaving_its_cascade_have_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(id int PRIMARY KEY, u int UNIQUE); \
+        CREATE TABLE child(id int PRIMARY KEY, t_id int REFERENCES t ON DELETE CASCADE); \
+        INSERT INTO t VALUES (1, 1), (2, 2); INSERT INTO child VALUES (1, 1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM t WHERE id = 2; INSERT INTO t VALUES (3, 2); \
+        UPDATE child SET t_id = 3; DELETE FROM t WHERE id = 1");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!((report.inserted, report.updated, report.deleted), (1, 1, 2));
+    assert_eq!(rows(&mut main, "SELECT id, u FROM t"), vec![vec![Datum::Int4(3), Datum::Int4(2)]]);
+    assert_eq!(rows(&mut main, "SELECT t_id FROM child"), vec![vec![Datum::Int4(3)]]);
+}

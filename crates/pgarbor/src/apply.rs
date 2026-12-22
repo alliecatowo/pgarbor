@@ -781,7 +781,8 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
 /// Write the branch's changes to the parent and compare its rows with `expected`, adding a conflict
 /// for each table that differs. Deletes run first, freeing the values that other changes take. A
 /// delete's referential action can then remove or rewrite a row the branch had already moved away,
-/// so if that order fails, the changes are replayed with the deletes held back.
+/// so if that order fails, the changes are replayed with the deletes held back until the other
+/// changes are stuck, and then `release`d.
 fn replay(
     target: &mut Session,
     changed: &[TableChanges],
@@ -897,7 +898,7 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
         }
         if !split {
             if !held.is_empty() {
-                pending.append(&mut held);
+                release(target, &mut held, &mut pending)?;
                 continue;
             }
             let together = match replace_together(&pending) {
@@ -910,6 +911,45 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             break;
         }
     }
+    Ok(())
+}
+
+/// Let some of the `held` deletes run, as the `pending` statements are stuck. First only those
+/// whose referential actions leave every row still to be updated in place: what they free can be
+/// enough for that row to move away before the other deletes run. Without such a delete, all of the
+/// held ones join `pending`.
+fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut Vec<Pending<'a>>) -> Result<()> {
+    let mut waiting: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+    for p in pending.iter() {
+        if let Some(change) = p.old.filter(|c| c.after.is_some()) {
+            let rows = waiting.entry(p.table.table.oid).or_insert_with(|| (p.table, Vec::new()));
+            rows.1.push(matching(&p.table.shape, change));
+        }
+    }
+    let waiting: Vec<(String, String)> = waiting.values()
+        .map(|(t, rows)| {
+            let count = format!("SELECT count(*)::text FROM ONLY {} WHERE {}", t.table.sql, any_of(rows));
+            (count, rows.len().to_string())
+        })
+        .collect();
+    let before = held.len();
+    let mut kept = Vec::new();
+    for delete in std::mem::take(held) {
+        target.simple_query("SAVEPOINT pgarbor_release")?;
+        let mut safe = attempt(target, &delete.sql)?.is_ok();
+        for (count, rows) in &waiting {
+            safe = safe && scalar(target, count)? == *rows;
+        }
+        if !safe {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_release")?;
+            kept.push(delete);
+        }
+        target.simple_query("RELEASE SAVEPOINT pgarbor_release")?;
+    }
+    if kept.len() == before {
+        pending.append(&mut kept);
+    }
+    *held = kept;
     Ok(())
 }
 
