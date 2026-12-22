@@ -206,14 +206,11 @@ pub fn lookup_oper_with_args(env: &CatalogEnv, op: &OperRef, missing_ok: bool) -
     if r == 0 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "postfix operators are not supported"));
     }
-    let found = if missing_ok {
-        match env.lookup_operator(op.name.schema.as_deref(), &op.name.name, l, r) {
-            Ok(f) => f,
-            Err(e) if e.sqlstate == SqlState::INVALID_SCHEMA_NAME => None,
-            Err(e) => return Err(e),
-        }
-    } else {
-        env.lookup_operator(op.name.schema.as_deref(), &op.name.name, l, r)?
+    // A missing schema is no operator at all (42883 for both settings; IF EXISTS adds the schema NOTICE).
+    let found = match env.lookup_operator(op.name.schema.as_deref(), &op.name.name, l, r) {
+        Ok(f) => f,
+        Err(e) if e.sqlstate == SqlState::INVALID_SCHEMA_NAME => None,
+        Err(e) => return Err(e),
     };
     match found {
         Some(o) => Ok(Some(o)),

@@ -20,7 +20,7 @@ use crate::syntax_error::token_problem;
 
 /// Reserved and type_func_name keywords of PostgreSQL 18 (`src/include/parser/kwlist.h`), lower case.
 /// These are not valid unquoted `ColId`s.
-const NON_COLID_KEYWORDS: &[&str] = &[
+pub(crate) const NON_COLID_KEYWORDS: &[&str] = &[
     "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
     "binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
     "constraint", "create", "cross", "current_catalog", "current_date", "current_role",

@@ -15,6 +15,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
@@ -138,12 +139,18 @@ pub(crate) fn call_checked_function(
         if f.volatility == FuncVolatility::Volatile {
             cx.stmt.view = None;
         }
-        let out = match f.language {
-            LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
-            LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
-            LANG_INTERNAL => crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set),
-            LANG_C => Err(PgError::unimplemented("EXE-06", "C language functions")),
-            _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
+        // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
+        let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
+        let out = match engine {
+            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
+            Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            Some(LanguageEngine::Internal) => {
+                crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
+            }
+            Some(LanguageEngine::C) => Err(PgError::unimplemented("EXE-06", "C language functions")),
+            Some(LanguageEngine::Unknown) | None => {
+                Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
+            }
         };
         cx.stmt.view = caller_view;
         out
