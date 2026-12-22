@@ -218,12 +218,20 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             run_plain(cx, |d| d.rename_role(role, new_name))?;
         }
-        AlterAction::RoleConfig { role, guc, value } => {
+        AlterAction::RoleConfig { role, database, guc, value, from_current } => {
             let role = *role;
-            if let Some(v) = value {
-                cx.se.guc.check_setting(guc, v)?;
+            let mut value = value.clone();
+            if let Some(guc) = guc {
+                if *from_current {
+                    value = Some(cx.se.guc.get(guc).ok_or_else(|| {
+                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
+                    })?);
+                } else if let Some(v) = &value {
+                    cx.se.guc.check_setting(guc, v)?;
+                    cx.se.guc.define_placeholder(guc)?;
+                }
             }
-            run_plain(cx, |d| d.set_role_config(role, guc, value.as_deref()))?;
+            run_plain(cx, |d| d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref()))?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
             run_plain(cx, |d| d.rename_database(name, new_name))?;
