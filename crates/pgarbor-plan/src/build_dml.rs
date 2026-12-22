@@ -576,7 +576,7 @@ pub(crate) fn expand_whole_rows(
                 })
                 .collect();
             let names = target.columns.iter().map(|col| col.name.clone()).collect();
-            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty);
+            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), x.ty);
             if !may_be_missing {
                 return Ok(row);
             }

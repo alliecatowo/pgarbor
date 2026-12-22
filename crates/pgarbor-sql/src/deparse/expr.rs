@@ -606,6 +606,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push_str("ROW(");
             expr_list(ctx, &r.args, out)?;
             out.push(')');
+            if r.explicit_cast {
+                out.push_str("::");
+                out.push_str(&type_display_name(ctx, TypeId::new(e.ty.oid, -1))?);
+            }
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
