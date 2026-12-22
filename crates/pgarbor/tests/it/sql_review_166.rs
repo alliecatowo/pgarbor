@@ -93,3 +93,20 @@ fn xml_timestamp_separator_follows_five_digit_year() {
     let (_db,mut s)=setup();
     assert_eq!(rows(&mut s,"SELECT XMLELEMENT(NAME r, timestamp '10000-01-01 12:00:00')::text"),vec![vec![Datum::Text("<r>10000-01-01T12:00:00</r>".into())]]);
 }
+
+#[test]
+fn xmltable_checks_the_domains_of_the_values_it_reads() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE DOMAIN positive AS int CHECK (VALUE > 0)");
+    execute(&mut s,"CREATE DOMAIN required AS int NOT NULL");
+    for sql in [
+        "SELECT * FROM XMLTABLE('/r' PASSING xml '<r><n>-1</n></r>' COLUMNS n positive)",
+        "SELECT * FROM XMLTABLE('/r' PASSING xml '<r><n>{1,-1}</n></r>' COLUMNS n positive[])",
+        "SELECT * FROM XMLTABLE('/r' PASSING xml '<r/>' COLUMNS n positive DEFAULT -3)",
+    ] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"23514","{sql}");
+    }
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING xml '<r><n>7</n></r>' COLUMNS n positive)"),vec![vec![Datum::Int4(7)]]);
+    // PG 18 leaves a missing value NULL without asking the domain.
+    assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING xml '<r/>' COLUMNS n required)"),vec![vec![Datum::Null]]);
+}
