@@ -19,6 +19,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{ModifyTarget, UpdateSpec};
+use pgarbor_sql::ir::WcoKind;
 use pgarbor_types::Datum;
 
 use crate::dml_delete;
@@ -71,12 +72,17 @@ pub fn update_member(
     input: &[Datum],
     member: Oid,
     rowid: u64,
+    old_policy: Option<WcoKind>,
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
     let old_parent = partition::convert_row(&mtd, td, &old_member);
     let new_parent = dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?;
+    // As in PostgreSQL, before the row triggers: one that skips the row must not hide a denial.
+    if let Some(kind) = old_policy {
+        crate::constraints::check_rls_wco(ex, td, &old_parent, kind)?;
+    }
     let mut new_member = old_member.clone();
     let mut modified: Vec<i16> = Vec::new();
     for (i, c) in td.cols.iter().enumerate() {
@@ -148,12 +154,22 @@ pub(crate) fn update_or_move(
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.
-pub fn delete_member(ex: &mut Executor, td: &TableDesc, member: Oid, rowid: u64) -> Result<Option<(Oid, Vec<Datum>)>> {
+pub fn delete_member(
+    ex: &mut Executor,
+    td: &TableDesc,
+    member: Oid,
+    rowid: u64,
+    old_policy: Option<WcoKind>,
+) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
+    let old_parent = partition::convert_row(&mtd, td, &old_member);
+    if let Some(kind) = old_policy {
+        crate::constraints::check_rls_wco(ex, td, &old_parent, kind)?;
+    }
     if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
         return Ok(None);
     }
-    Ok(Some((member, partition::convert_row(&mtd, td, &old_member))))
+    Ok(Some((member, old_parent)))
 }
