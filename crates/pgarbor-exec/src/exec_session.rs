@@ -123,6 +123,7 @@ fn seq_state_row(st: SequenceState, start_value: i64) -> SequenceStateRow {
         start_value,
         log_cnt: st.log_cnt,
         is_called: st.is_called,
+        stored_value: st.last_value,
     }
 }
 

@@ -150,7 +150,7 @@ fn required(row: &[Option<String>], slot: usize) -> CliResult<&str> {
 fn refuse(blockers: &[String]) -> CliError {
     let plural=if blockers.len()==1 {""} else {"s"};
     CliError::from(PgError::unimplemented("CLI-26",format!("dump of {} unsupported object{plural} [{}]",blockers.len(),blockers.join("; ")))
-        .with_hint("nothing was written; drop or replace the listed objects (for example use a plain integer column instead of serial) and rerun dump, or back up the database file itself while no writer has it open"))
+        .with_hint("nothing was written; drop or replace the listed objects and rerun dump, or back up the database file itself while no writer has it open"))
 }
 fn relkind_name(kind: &str) -> &'static str {
     match kind {"r"=>"table","i"=>"index","S"=>"sequence","v"=>"view","m"=>"materialized view","c"=>"composite type","f"=>"foreign table","p"=>"partitioned table","I"=>"partitioned index",_=>"relation"}
@@ -160,6 +160,48 @@ fn typtype_name(kind: &str) -> &'static str {
 }
 fn qualified_name(schema: &str, name: &str) -> CliResult<String> {Ok(format!("{}.{}",quote_ident(schema)?,quote_ident(name)?))}
 
+/// One sequence of the dump, with its `OWNED BY` column when it has one.
+struct SequenceDef {
+    oid: String,
+    qualified: String,
+    /// `AS type` of `CREATE SEQUENCE`; identity sequences take their type from the column.
+    data_type: String,
+    /// Option clauses in pg_dump order, shared by `CREATE SEQUENCE` and `ADD ... AS IDENTITY`.
+    options: String,
+    owner: Option<SequenceOwner>,
+}
+struct SequenceOwner {
+    table_oid: String,
+    column: String,
+    /// Internal dependency: the sequence backs an identity column.
+    identity: bool,
+}
+
+fn read_sequences(s: &mut pgarbor::Session) -> CliResult<Vec<SequenceDef>> {
+    let owners=text_rows(s,"SELECT d.objid, d.refobjid, a.attname, d.deptype FROM pg_depend d JOIN pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid WHERE d.classid=1259 AND d.refclassid=1259 AND d.deptype IN ('a','i')")?;
+    let mut sequences=Vec::new();
+    for q in text_rows(s,"SELECT s.seqrelid, n.nspname, c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY s.seqrelid")? {
+        let oid=required(&q,0)?.to_owned();
+        let mut options=format!("START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} CACHE {}",required(&q,4)?,required(&q,5)?,required(&q,6)?,required(&q,7)?,required(&q,8)?);
+        if required(&q,9)?=="t" {options.push_str(" CYCLE");}
+        let owner=match owners.iter().find(|o|o.first().and_then(|v|v.as_deref())==Some(oid.as_str())) {
+            Some(o)=>Some(SequenceOwner {table_oid:required(o,1)?.to_owned(),column:required(o,2)?.to_owned(),identity:required(o,3)?=="i"}),
+            None=>None,
+        };
+        sequences.push(SequenceDef {qualified:qualified_name(required(&q,1)?,required(&q,2)?)?,data_type:required(&q,3)?.to_owned(),options,owner,oid});
+    }
+    Ok(sequences)
+}
+
+/// `setval` call restoring the position of `sequence`, including `is_called = false` states.
+fn sequence_position(s: &mut pgarbor::Session, sequence: &SequenceDef) -> CliResult<String> {
+    let oid=sequence.oid.parse::<u32>().map_err(|_|CliError::internal("invalid sequence oid"))?;
+    let state=text_rows(s,&format!("SELECT last_value, is_called FROM pg_get_sequence_data({oid}::oid::regclass)"))?;
+    let row=state.first().ok_or_else(||CliError::internal("missing sequence state"))?;
+    let is_called=if required(row,1)?=="t" {"true"} else {"false"};
+    Ok(format!("SELECT pg_catalog.setval({}, {}, {is_called});\n",quote_literal(&sequence.qualified)?,required(row,0)?))
+}
+
 // The supported inventory is deliberately checked before publishing any bytes. A database
 // containing unsupported objects gets 0A000, never a deceptively successful partial dump.
 // Blockers are collected across the whole inventory so one refusal lists all of them.
@@ -168,8 +210,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let mut blockers:Vec<String>=Vec::new();
     for r in &relations {
         let kind=required(r,3)?;let object=qualified_name(required(r,1)?,required(r,2)?)?;let what=relkind_name(kind);
-        if !matches!(kind,"r"|"i") {blockers.push(format!("{object} ({what})"));continue;}
-        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if kind=="i" {"n"} else {"d"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
+        if !matches!(kind,"r"|"i"|"S") {blockers.push(format!("{object} ({what})"));continue;}
+        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if kind=="r" {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
         if required(r,4)?=="t" || required(r,5)?=="t" || r.get(6).is_some_and(Option::is_some) {blockers.push(format!("{object} ({what}): row security or custom relation privileges"));}
     }
     for t in text_rows(s,"SELECT n.nspname, t.typname, t.typtype FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND t.typtype IN ('e','d','r','m') ORDER BY n.nspname, t.typname")? {
@@ -204,6 +246,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
+    let sequences=read_sequences(s)?;
+    // Identity sequences are created by ADD ... AS IDENTITY; all others precede the tables whose
+    // defaults call them.
+    if !args.data_only {for q in &sequences {
+        if q.owner.as_ref().is_some_and(|o|o.identity) {continue;}
+        text.push_str(&format!("CREATE SEQUENCE {} AS {} {};\n",q.qualified,q.data_type,q.options));
+    }}
     let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
         if required(r,3)?!="r" {continue;}
@@ -212,12 +261,23 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
         let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
         let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
-        let mut defs=Vec::new();let mut names=Vec::new();
+        let mut defs=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();let mut identities=Vec::new();
         for col in columns {
             let name=required(&col,0)?.to_owned();
-            if !required(&col,4)?.is_empty() || !required(&col,5)?.is_empty(){blockers.push(format!("{qualified}.{} (column): identity/generated column",quote_ident(&name)?));}
+            let identity=match required(&col,4)? {"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
+            let generated=match required(&col,5)? {"s"=>Some("STORED"),"v"=>Some("VIRTUAL"),_=>None};
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
-            if let Some(default)=col.get(3).and_then(|v|v.as_deref()){def.push_str(" DEFAULT ");def.push_str(default);}
+            let expression=col.get(3).and_then(|v|v.as_deref());
+            if let Some(kind)=generated {
+                let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
+                def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
+            } else if let Some(default)=expression {def.push_str(" DEFAULT ");def.push_str(default);}
+            if let Some(kind)=identity {
+                let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
+                    .ok_or_else(||CliError::internal("identity column without a sequence"))?;
+                identities.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options));
+                if kind=="ALWAYS" {identity_always.push(name.clone());}
+            }
             if required(&col,2)?=="t" {
                 let expected=format!("NOT NULL {}",quote_ident(&name)?);
                 let mut named=None;
@@ -225,9 +285,18 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 if let Some(constraint)=named {def.push_str(&format!(" CONSTRAINT {} NOT NULL",quote_ident(constraint)?));}
                 else {def.push_str(" NOT NULL");}
             }
-            names.push(name);defs.push(def);
+            if generated.is_none() {names.push(name);}
+            defs.push(def);
         }
-        if !args.data_only {text.push_str(&format!("CREATE TABLE {qualified} ({});\n",defs.join(", ")));}
+        if !args.data_only {
+            text.push_str(&format!("CREATE TABLE {qualified} ({});\n",defs.join(", ")));
+            for ddl in identities {text.push_str(&ddl);}
+            for q in &sequences {
+                if let Some(owner)=q.owner.as_ref().filter(|o|!o.identity && o.table_oid==oid.to_string()) {
+                    text.push_str(&format!("ALTER SEQUENCE {} OWNED BY {qualified}.{};\n",q.qualified,quote_ident(&owner.column)?));
+                }
+            }
+        }
         // Deferrable/non-enforced constraints have no faithful reload path yet.
         for c in constraint_rows {
             let contype=required(&c,5)?;
@@ -241,8 +310,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             }
         }
         for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
-        if names.is_empty() {blockers.push(format!("{qualified} (table): zero-column table"));continue;}
-        tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always:Vec::new()});
+        if names.is_empty() {
+            let what=if defs.is_empty() {"zero-column table"} else {"table with only generated columns"};
+            blockers.push(format!("{qualified} (table): {what}"));continue;
+        }
+        tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
@@ -251,6 +323,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
+    if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     // Foreign keys go last so forward, self and mutual references find their target unique index.
     if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys) {text.push_str(&ddl);}}
     Ok((text,tables.len(),rows))

@@ -206,8 +206,8 @@ fn sequence_data(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Record(vec![Datum::Null, Datum::Null]));
     };
     let (last, called) = match ctx.session.sequence_state(oid)? {
-        // A sequence that was never called reports its start value with is_called = false (PG).
-        Some(state) => (state.last_value.unwrap_or(state.start_value), state.is_called),
+        // The stored value also survives `setval(s, n, false)` and RESTART (is_called = false).
+        Some(state) => (state.stored_value, state.is_called),
         None => (seq.start, false),
     };
     Ok(Datum::Record(vec![Datum::Int8(last), Datum::Bool(called)]))
