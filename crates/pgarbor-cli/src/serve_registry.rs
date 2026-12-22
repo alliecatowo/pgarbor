@@ -124,7 +124,7 @@ mod tests {
             db_path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned(),
             db_uuid: "test-db".to_owned(),
             started_unix_ms: 1,
-            listeners: vec![ListenerInfo { branch: "main".into(), host: "127.0.0.1".into(), port: 5432, socket_dir: None, on_demand: false }],
+            listeners: vec![ListenerInfo { branch: "main".into(), branch_id: None, host: "127.0.0.1".into(), port: 5432, socket_dir: None, on_demand: false }],
             control: Some(ControlEndpoint { unix_path: "/tmp/test.sock".into() }),
         }
     }

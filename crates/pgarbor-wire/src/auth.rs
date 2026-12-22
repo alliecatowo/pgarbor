@@ -146,7 +146,7 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
-    let role = match shared.db.role_auth(&shared.config.branch, &startup.user) {
+    let role = match shared.db.role_auth_on(&shared.config.branch_ref(), &startup.user) {
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
     };

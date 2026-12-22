@@ -108,7 +108,7 @@ impl Database {
         let engine = Engine::create(&path, &opts.to_engine_options())?;
         let db = Database::from_engine(engine, opts, path);
         let initial = db.inner.opts.initial_branch.clone();
-        bootstrap::bootstrap_branch(&db, &initial)?;
+        bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
         Ok(db)
     }
 
@@ -151,6 +151,12 @@ impl Database {
 
     /// New session bound to `branch` (module docs).
     pub fn session(&self, branch: &str, opts: SessionOptions) -> Result<Session> {
+        self.session_on(&BranchRef::name(branch), opts)
+    }
+
+    /// [`Database::session`] on a branch given by name or identity. An identity still means the
+    /// same branch after a rename, even when another branch has taken over its old name.
+    pub fn session_on(&self, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
         bootstrap::connect_session(self, branch, opts)
     }
 
@@ -172,6 +178,11 @@ impl Database {
 
     /// Credentials of `user` as stored in the catalog of `branch` (module docs).
     pub fn role_auth(&self, branch: &str, user: &str) -> Result<Option<RoleAuth>> {
+        self.role_auth_on(&BranchRef::name(branch), user)
+    }
+
+    /// [`Database::role_auth`] on a branch given by name or identity.
+    pub fn role_auth_on(&self, branch: &BranchRef, user: &str) -> Result<Option<RoleAuth>> {
         bootstrap::lookup_role_auth(self, branch, user)
     }
 
@@ -205,7 +216,7 @@ fn bootstrap_initial_branch_if_needed(db: &Database) -> Result<()> {
     if is_bootstrapped(&head.tree)? {
         return Ok(());
     }
-    bootstrap::bootstrap_branch(db, &name)?;
+    bootstrap::bootstrap_branch(db, &BranchRef::id(rec.id))?;
     Ok(())
 }
 

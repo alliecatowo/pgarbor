@@ -9,7 +9,10 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use pgarbor_cli::{serve_registry, signals};
+use pgarbor_cli::exit::Exit;
+use pgarbor_cli::paths::HandleOrigin;
+use pgarbor_cli::{control_client::request_listener, serve_registry, signals};
+use pgarbor_common::BranchId;
 use pgarbor_wire::client::WireClient;
 use support::*;
 
@@ -347,4 +350,79 @@ fn served_branch_exec_follows_the_handle_identity_not_its_name() {
     assert_eq!(refused.status.code(), Some(65), "{}", String::from_utf8_lossy(&refused.stderr));
     let missing = exec(&["nope"], None, "nope", "");
     assert_eq!(missing.status.code(), Some(5), "{}", String::from_utf8_lossy(&missing.stderr));
+}
+
+/// SQL can rename a branch under a running listener. The listener stays on its branch, even when
+/// another branch takes over the name.
+#[test]
+fn listeners_stay_on_their_branch_when_sql_reuses_its_name() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE marker(val text); INSERT INTO marker VALUES ('from_main')"));
+    ok(c.run(&["branch", "create", "feature", "--from", "main", "--db", path(&c.db)]));
+    json_ok(c.sql("feature", "UPDATE marker SET val = 'original'"));
+
+    let _serve = start_serve(&c);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let info = loop {
+        match serve_registry::read_info(&c.db).expect("read serve info") {
+            Some(info) if info.control.is_some() => break info,
+            _ => assert!(Instant::now() < deadline, "serve did not publish its control socket"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let local = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+    let marker = |port: u16| query_single_text(local(port), "SELECT val FROM marker");
+    let primary = info.listeners[0].port;
+    let first = request_listener(&info, Some("feature"), None).expect("listener on feature");
+    assert_eq!(marker(first.port), "original");
+
+    let run = |sql: &str| query_single_text(local(primary), sql);
+    // `feature` becomes `old`, `main` becomes `trunk`, and both names go to new branches.
+    run("SELECT pgarbor_rename_branch('feature', 'old')");
+    run("SELECT pgarbor_create_branch('feature', 'main')");
+    run("SELECT pgarbor_rename_branch('main', 'trunk')");
+    run("SELECT pgarbor_create_branch('main', 'old')");
+
+    assert_eq!(marker(first.port), "original", "the lease moved to the new feature");
+    assert_eq!(marker(primary), "from_main", "the primary listener moved to the new main");
+
+    let old = request_listener(&info, Some("old"), None).expect("listener on old");
+    assert_eq!((old.port, old.branch.as_str()), (first.port, "old"));
+    let feature = request_listener(&info, Some("feature"), None).expect("listener on the new feature");
+    assert_ne!(feature.port, first.port);
+    assert_eq!(marker(feature.port), "from_main");
+    let default = request_listener(&info, None, None).expect("listener on the default branch");
+    assert_eq!((default.port, default.branch.as_str()), (primary, "trunk"));
+    let main = request_listener(&info, Some("main"), None).expect("listener on the new main");
+    assert_ne!(main.port, primary);
+    assert_eq!(marker(main.port), "original");
+
+    // The registry shows current names; the serving process itself checks a handle's database.
+    let info = serve_registry::read_info(&c.db).expect("read serve info").expect("serve info");
+    let name_at = |port: u16| info.listeners.iter().find(|l| l.port == port).map(|l| l.branch.as_str());
+    assert_eq!((name_at(primary), name_at(first.port)), (Some("trunk"), Some("old")), "{info:?}");
+    let id = info.listeners.iter().find(|l| l.port == first.port).and_then(|l| l.branch_id.as_deref());
+    let mut handle = HandleOrigin {
+        handle_path: "h.pgabranch".into(),
+        db_uuid: info.db_uuid.clone(),
+        branch_id: id.and_then(BranchId::parse).expect("branch id of the lease"),
+        branch_name_hint: "feature".into(),
+    };
+    assert_eq!(request_listener(&info, None, Some(&handle)).expect("listener by handle").port, first.port);
+    handle.db_uuid = BranchId::default().to_hyphenated();
+    assert_eq!(request_listener(&info, None, Some(&handle)).err().map(|e| e.exit), Some(Exit::DATA_ERR));
+    handle.db_uuid = info.db_uuid.clone();
+    handle.branch_id = BranchId::default();
+    let gone = request_listener(&info, None, Some(&handle)).err().expect("no such branch id");
+    assert_eq!((gone.exit, gone.message.as_str()), (Exit::NOT_FOUND, "branch \"feature\" no longer exists"));
+}
+
+#[test]
+fn a_listener_on_a_missing_branch_is_refused_without_a_server_too() {
+    let c = Cli::new();
+    c.init();
+    let exec = c.run(&["branch", "exec", "nope", "--db", path(&c.db), "--", "true"]);
+    code(&exec, 5);
+    code(&c.run(&["serve", path(&c.db), "--branch", "nope", "--port", "0"]), 5);
 }
