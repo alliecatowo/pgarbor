@@ -269,6 +269,7 @@ impl Engine {
         let source_ref: &BranchRef = match source {
             CreateSource::Branch(b) => b,
             CreateSource::Snapshot { branch, .. } => branch,
+            CreateSource::ForkPoint(b) => b,
         };
         let flush = matches!(source, CreateSource::Branch(_)).then_some(source_ref);
         let flush: Vec<&BranchRef> = flush.into_iter().collect();

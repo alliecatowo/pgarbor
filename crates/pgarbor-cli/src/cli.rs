@@ -351,6 +351,8 @@ pub enum BranchCommand {
     Compare(BranchCompareArgs),
     /// Show the schema changes of a branch since its fork point (table rows are not compared).
     Diff(BranchDiffArgs),
+    /// Apply a branch's row changes to the branch it was forked from, unless both changed the same.
+    Apply(BranchApplyArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     ReleaseFork(BranchReleaseForkArgs),
     /// Produce an independent standalone `.pga` for a branch (reflink when possible).
@@ -521,6 +523,17 @@ pub struct BranchResetArgs {
     pub db: DbFlag,
 }
 
+#[derive(Args, Debug)]
+pub struct BranchApplyArgs {
+    pub name: String,
+    /// Check the changes against the parent and roll them back.
+    #[arg(long)]
+    pub dry_run: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+// CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchDiffArgs {
     pub name: String,
