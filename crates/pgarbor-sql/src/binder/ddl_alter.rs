@@ -1664,6 +1664,15 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     if kind != RelKind::CompositeType {
         return Err(errors::not_a(&qn.name, "composite type"));
     }
+    let snapshot = b.env.snapshot();
+    let rowtype = snapshot.relation(oid).map(|r| r.rowtype);
+    if actions.iter().any(|a| !a.cascade) && snapshot.user_relations().any(|r| r.of_type.is_some() && r.of_type == rowtype) {
+        return Err(PgError::new(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot alter type \"{}\" because it is the type of a typed table", qn.name),
+        )
+        .with_hint("Use ALTER ... CASCADE to alter the typed tables too."));
+    }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
 
     let mut retypes: Vec<AlterTableCmd> = Vec::new();
