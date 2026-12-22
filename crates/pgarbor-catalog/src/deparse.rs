@@ -373,8 +373,8 @@ fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMet
         return Ok(());
     }
     buf.push(' ');
-    let visible = class.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&class.namespace);
-    if !visible {
+    // Being on the search path is not enough: an earlier schema may hold the same name.
+    if env.lookup_opclass(method.am_oid(), None, &class.name)? != Some(opclass) {
         buf.push_str(&quote_identifier(&namespace_name(env, class.namespace)?)?);
         buf.push('.');
     }

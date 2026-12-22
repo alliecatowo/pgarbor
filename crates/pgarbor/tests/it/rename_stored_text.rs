@@ -159,3 +159,28 @@ fn column_rename_respects_parents_outside_the_renamed_tree() {
     execute(&mut s, "ALTER TABLE g RENAME a TO b");
     execute(&mut s, "SELECT b FROM h UNION ALL SELECT b FROM i UNION ALL SELECT b FROM j");
 }
+
+#[test]
+fn indexdef_qualifies_an_operator_class_hidden_by_an_earlier_schema() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for schema in ["s1", "s2"] {
+        execute(&mut s, &format!("CREATE SCHEMA {schema}"));
+        execute(
+            &mut s,
+            &format!(
+                "CREATE OPERATOR CLASS {schema}.my_ops FOR TYPE int4 USING btree AS OPERATOR 1 <, OPERATOR 2 <=, \
+                 OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4)"
+            ),
+        );
+    }
+    execute(&mut s, "SET search_path = s1, s2");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (index, schema, printed) in [("i1", "s1", "my_ops"), ("i2", "s2", "s2.my_ops")] {
+        execute(&mut s, &format!("CREATE INDEX {index} ON t(a {schema}.my_ops)"));
+        assert_eq!(
+            rows(&mut s, &format!("SELECT pg_get_indexdef('{index}'::regclass)")),
+            [[Datum::Text(format!("CREATE INDEX {index} ON s1.t USING btree (a {printed})"))]]
+        );
+    }
+}
