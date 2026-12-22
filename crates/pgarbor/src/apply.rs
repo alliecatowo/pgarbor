@@ -67,11 +67,16 @@ struct TableChanges {
     changes: Vec<RowChange>,
 }
 
+/// `last_value` and `is_called` of a sequence.
+type Position = (i64, bool);
+
 struct SequenceChange {
     name: String,
     sql: String,
-    value: i64,
-    called: bool,
+    increment: i64,
+    /// Where the parent's sequence was when the change was worked out.
+    seen: Position,
+    target: Position,
 }
 
 /// Temporary branches, deleted on drop.
@@ -176,32 +181,29 @@ impl Database {
         // Sequences have no transactional history: compare their three states.
         if ours.is_empty() {
             for seq in self::tables(&mut head_session, "'S'")? {
-                let after = sequence(&mut head_session, &seq)?;
-                let before = sequence(&mut base_session, &seq)?;
+                let after = sequence(&mut head_session, &seq.sql)?;
+                let before = sequence(&mut base_session, &seq.sql)?;
                 if before == after || theirs.iter().any(|c| c.name == seq.name) {
                     if before != after {
                         report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
                     }
                     continue;
                 }
-                let current = sequence(&mut target, &seq)?;
-                let (mut value, mut called) = after;
-                if current != before && current != after {
+                let seen = sequence(&mut target, &seq.sql)?;
+                let (increment, cycle) = sequence_options(&mut target, &seq)?;
+                let mut position = after;
+                if seen != before && seen != after {
                     // Both sides handed out values: never go back over either.
-                    let (increment, cycle) = sequence_options(&mut target, &seq)?;
                     if cycle {
                         report.conflicts.push(format!("cycling sequence {} advanced on both sides", seq.name));
                         continue;
                     }
-                    let further = if increment > 0 { current > after } else {
-                        (current.0 < after.0) || (current.0 == after.0 && current.1 && !after.1)
-                    };
-                    if further {
-                        (value, called) = current;
+                    if further_along(increment, seen, after) {
+                        position = seen;
                     }
                 }
-                if (value, called) != current {
-                    sequences.push(SequenceChange { name: seq.name.clone(), sql: seq.sql.clone(), value, called });
+                if position != seen {
+                    sequences.push(SequenceChange { name: seq.name, sql: seq.sql, increment, seen, target: position });
                 }
             }
         }
@@ -264,6 +266,9 @@ impl Database {
         }
 
         write(&mut target, &changed, &mut report)?;
+        // Deferred constraints are checked now: a dry run has no COMMIT to report them, and a COMMIT
+        // that failed on them would leave the sequences set, because setval cannot be rolled back.
+        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
         for (table, shape, rows) in expected.values() {
             if read(&mut target, table, shape)? != *rows {
                 report.conflicts.push(format!(
@@ -279,12 +284,17 @@ impl Database {
         }
         // setval is not transactional, so it runs last.
         for seq in &sequences {
+            // nextval() does not wait for the table locks, so the parent may have moved on.
+            let now = sequence(&mut target, &seq.sql)?;
+            if now != seq.seen && further_along(seq.increment, now, seq.target) {
+                continue;
+            }
             target
                 .simple_query(&format!(
                     "SELECT pg_catalog.setval({}, {}, {})",
                     literal(&Some(seq.sql.clone())),
-                    seq.value,
-                    seq.called
+                    seq.target.0,
+                    seq.target.1
                 ))
                 .map_err(|e| e.with_detail(format!("While setting sequence {}.", seq.name)))?;
         }
@@ -500,8 +510,8 @@ fn schema_conflicts(
     }
 }
 
-fn sequence(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
-    let row = query(session, &format!("SELECT last_value::text, is_called::text FROM {}", seq.sql))?;
+fn sequence(session: &mut Session, seq: &str) -> Result<Position> {
+    let row = query(session, &format!("SELECT last_value::text, is_called::text FROM {seq}"))?;
     match row.first().map(Vec::as_slice) {
         Some([Some(value), Some(called)]) => Ok((
             value.parse().map_err(|_| PgError::internal("last_value is not a number"))?,
@@ -509,6 +519,12 @@ fn sequence(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
         )),
         _ => Err(PgError::internal("sequence returned no state")),
     }
+}
+
+/// Whether a sequence at `a` has handed out more values than one at `b`.
+fn further_along(increment: i64, a: Position, b: Position) -> bool {
+    let by_value = if increment > 0 { a.0.cmp(&b.0) } else { b.0.cmp(&a.0) };
+    by_value.then(a.1.cmp(&b.1)).is_gt()
 }
 
 /// Increment and CYCLE of a sequence.
