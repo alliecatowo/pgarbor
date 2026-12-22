@@ -9,7 +9,7 @@
 //! `ddl::partitioned`). Child expressions are bound over `local columns ++ inherited-only columns`
 //! (partitions: the parent's visible columns), see `pgarbor_catalog::ddl::inherit`.
 use pgarbor_catalog::ddl::spec::{
-    ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
+    ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec, SELF_REL,
 };
 use pgarbor_catalog::model::{RelKind, Relation};
 use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValue};
@@ -194,7 +194,7 @@ pub(super) fn bind_partition_by(b: &mut Binder, expr: &Expr, scope: &[(String, T
             continue;
         }
         let mut refs: Vec<i16> = Vec::new();
-        let (bound, stored_expr) = stored::bind_ddl_expr_with_source(b, a, partition_expr_ctx(), None, None, &mut refs, &names)?;
+        let (bound, stored_expr) = stored::bind_ddl_expr_with_source(b, a, partition_expr_ctx(), None, Some(SELF_REL), &mut refs, &names)?;
         if let ExprKind::Column(c) = &bound.kind {
             if let Some((n, _)) = scope.get((c.attnum - 1) as usize) {
                 items.push(PartitionKeyItemSpec { column: Some(n.clone()), expr: None, expr_type: None });
