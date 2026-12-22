@@ -365,7 +365,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("probin", Datum::Null)
         .set("prosqlbody", Datum::Null)
         .set("proconfig", Datum::Null)
-        .set("proacl", d::acl_array(acl.as_ref(), snap));
+        .set("proacl", d::acl_array(acl.as_ref()));
     b.finish()
 }
 
@@ -423,7 +423,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function, snap: &CatalogSnapsho
         .set("probin", Datum::Null)
         .set("prosqlbody", sqlbody)
         .set("proconfig", config)
-        .set("proacl", d::acl_array(f.acl.as_ref(), snap));
+        .set("proacl", d::acl_array(f.acl.as_ref()));
     b.finish()
 }
 

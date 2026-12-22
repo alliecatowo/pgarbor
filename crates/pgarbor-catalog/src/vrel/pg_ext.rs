@@ -323,7 +323,7 @@ impl VirtualRelation for PgDefaultAcl {
                 .set("defaclrole", d::oid(acl.role))
                 .set("defaclnamespace", d::oid(acl.namespace))
                 .set("defaclobjtype", d::char_(acl.objtype))
-                .set("defaclacl", d::acl_array(Some(&acl.acl), snap));
+                .set("defaclacl", d::acl_array(Some(&acl.acl)));
             rows.push(b.finish()?);
         }
         Ok(rows)

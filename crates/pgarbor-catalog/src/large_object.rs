@@ -154,8 +154,8 @@ pub fn put_acl(kv: &mut dyn KvWrite, oid: Oid, acl: Option<&Acl>) -> Result<()> 
 }
 
 /// `pg_largeobject_metadata.lomacl`.
-pub fn acl_datum(acl: Option<&Acl>, snapshot: &CatalogSnapshot) -> Datum {
-    crate::vrel::rowbuild::d::acl_array(acl, snapshot)
+pub fn acl_datum(acl: Option<&Acl>) -> Datum {
+    crate::vrel::rowbuild::d::acl_array(acl)
 }
 
 /// 42704 `large object N does not exist`.

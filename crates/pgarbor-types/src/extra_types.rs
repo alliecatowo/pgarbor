@@ -26,7 +26,7 @@
 //! amendment request `contracts/amendments/pgarbor-types-03-datum-variants.md`.
 use crate::array;
 use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
-use crate::context::IoCtx;
+use crate::context::{IoCtx, RegKind};
 use crate::datum::{BitString, Datum, TypeId, type_mismatch};
 use crate::network;
 use crate::func::{FuncImpl, ScalarFn};
@@ -123,7 +123,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "cidr_in" => Ok(Datum::Inet(network::parse_inet(s, true)?)),
         "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
         "macaddr8_in" => Ok(Datum::MacAddr8(network::parse_macaddr8(s)?)),
-        "aclitemin" => aclitem_in(s),
+        "aclitemin" => aclitem_in(ctx, s),
         "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
         "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
         "tidin" => crate::tid::input(s),
@@ -157,7 +157,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
             Datum::MacAddr8(v) => Ok(network::mac_text(v)),
             other => Err(type_mismatch("macaddr", other)),
         },
-        "aclitemout" => aclitem_out(d),
+        "aclitemout" => aclitem_out(ctx, d),
         "tsvectorout" => match d {
             Datum::TsVector(v) => Ok(v.output()),
             _ => Err(type_mismatch("tsvector", d)),
@@ -807,12 +807,76 @@ fn bytes_to_name(v: Vec<u8>) -> Result<String> {
     String::from_utf8(v).map_err(|_| PgError::internal("aclitem name is not valid UTF-8"))
 }
 
-/// Port of `aclitemin` (through `aclparse`), syntax only. The result is the canonical text that
-/// `aclitemout` prints, held as `Datum::Text`.
-fn aclitem_in(s: &str) -> Result<Datum> {
+/// Starts the role OID that an `aclitem` value holds in place of a role name. PostgreSQL's value
+/// holds OIDs, so it follows a rename and never denotes a later role that reuses the name.
+pub const ACL_ROLE_OID: char = '\u{1}';
+
+/// The value's form of a role: its OID, or the name itself where no role of that name is known.
+fn acl_role_value(ctx: &IoCtx, b: &[u8], i: usize) -> Result<(String, usize)> {
+    // An OID form being read back.
+    let start = skip_space(b, i);
+    if b.get(start) == Some(&(ACL_ROLE_OID as u8)) {
+        let digits = b[start + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let end = start + 1 + digits;
+        return Ok((bytes_to_name(b[start..end].to_vec())?, skip_space(b, end)));
+    }
+    let (name, j) = acl_getid(b, i)?;
+    let name = bytes_to_name(name)?;
+    if name.is_empty() {
+        return Ok((name, j));
+    }
+    let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+    Ok(match ctx.env.reg_lookup(RegKind::Role, &quoted)? {
+        Some(oid) => (format!("{ACL_ROLE_OID}{oid}"), j),
+        None => (name, j),
+    })
+}
+
+/// Append a role of an `aclitem` value as `aclitemout` prints it (PG `putid`; a dropped role
+/// prints as its OID).
+fn acl_put_role(ctx: &IoCtx, out: &mut String, role: &str) {
+    let Some(oid) = role.strip_prefix(ACL_ROLE_OID).and_then(|d| d.parse::<u32>().ok()) else {
+        out.push_str(role);
+        return;
+    };
+    match ctx.env.reg_name(RegKind::Role, oid) {
+        // `reg_name` quotes as an identifier; `putid` has its own quoting.
+        Some(n) => match n.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(inner) => acl_put_id(out, &inner.replace("\"\"", "\"")),
+            None => acl_put_id(out, &n),
+        },
+        None => out.push_str(&oid.to_string()),
+    }
+}
+
+/// Whether a value of unknown type is an `aclitem`: its grantor is a role OID.
+pub(crate) fn is_acl_value(value: &str) -> bool {
+    acl_value_parts(value).is_some_and(|(_, _, grantor)| grantor.starts_with(ACL_ROLE_OID))
+}
+
+/// Split an `aclitem` value into grantee, privileges and grantor.
+fn acl_value_parts(value: &str) -> Option<(&str, &str, &str)> {
+    // A quoted name may hold either separator.
+    let sep = |s: &str, sep: char| {
+        let mut quoted = false;
+        s.char_indices().find_map(|(i, c)| {
+            quoted ^= c == '"';
+            (c == sep && !quoted).then_some(i)
+        })
+    };
+    let (grantee, rest) = value.split_at(sep(value, '=')?);
+    let (privs, grantor) = rest[1..].split_once('/')?;
+    Some((grantee, privs, grantor))
+}
+
+/// Port of `aclitemin` (through `aclparse`). The result is held as `Datum::Text`: the canonical
+/// text `aclitemout` prints, with each known role as [`ACL_ROLE_OID`] and its OID.
+fn aclitem_in(ctx: &IoCtx, s: &str) -> Result<Datum> {
     let b = c_string_bytes(s);
-    let (mut name, mut i) = acl_getid(b, 0)?;
+    let (mut grantee, mut i) = acl_role_value(ctx, b, 0)?;
     if b.get(i) != Some(&b'=') {
+        let (name, after) = acl_getid(b, 0)?;
+        i = after;
         // A keyword ("group" / "user") precedes the name.
         if name.as_slice() != b"group" && name.as_slice() != b"user" {
             return Err(PgError::new(
@@ -821,18 +885,17 @@ fn aclitem_in(s: &str) -> Result<Datum> {
             )
             .with_hint("ACL key word must be \"group\" or \"user\"."));
         }
-        let (next_name, j) = acl_getid(b, i)?;
+        let (next_name, j) = acl_role_value(ctx, b, i)?;
         if next_name.is_empty() {
             return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "missing name")
                 .with_hint("A name must follow the \"group\" or \"user\" key word."));
         }
-        name = next_name;
+        grantee = next_name;
         i = j;
     }
     if b.get(i) != Some(&b'=') {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "missing \"=\" sign"));
     }
-    let grantee = bytes_to_name(name)?;
 
     // Privilege letters, each optionally followed by '*' (grant option for the preceding letter).
     let mut privs: u32 = 0;
@@ -863,6 +926,8 @@ fn aclitem_in(s: &str) -> Result<Datum> {
         i += 1;
     }
 
+    acl_require_role(ctx, &grantee)?;
+
     // Grantor. PG defaults a missing grantor to the bootstrap superuser with a WARNING; that name is
     // not known to this crate, so the input stays unimplemented rather than guessing it.
     let after_privs = skip_space(b, i);
@@ -875,21 +940,19 @@ fn aclitem_in(s: &str) -> Result<Datum> {
     if b[after_privs] != b'/' {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "extra garbage at the end of the ACL specification"));
     }
-    let (grantor_bytes, j) = acl_getid(b, after_privs + 1)?;
-    if grantor_bytes.is_empty() {
+    let (grantor, j) = acl_role_value(ctx, b, after_privs + 1)?;
+    if grantor.is_empty() {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "a name must follow the \"/\" sign"));
     }
-    let grantor = bytes_to_name(grantor_bytes)?;
+    acl_require_role(ctx, &grantor)?;
     if j < b.len() {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "extra garbage at the end of the ACL specification"));
     }
 
-    // Canonical text, as aclitemout prints it: PUBLIC grantee is empty; each privilege letter is
+    // Canonical form, as aclitemout prints it: PUBLIC grantee is empty; each privilege letter is
     // followed by '*' when it has a grant option.
     let mut out = String::with_capacity(grantee.len() + grantor.len() + 20);
-    if !grantee.is_empty() {
-        acl_put_id(&mut out, &grantee);
-    }
+    acl_put_value_role(&mut out, &grantee);
     out.push('=');
     for (bit, &letter) in ACL_ALL_RIGHTS.iter().enumerate() {
         let mask = 1u32 << bit;
@@ -901,16 +964,42 @@ fn aclitem_in(s: &str) -> Result<Datum> {
         }
     }
     out.push('/');
-    acl_put_id(&mut out, &grantor);
+    acl_put_value_role(&mut out, &grantor);
     Ok(Datum::Text(out))
 }
 
-/// `aclitemout`. The stored `Datum::Text` is already the canonical text, so it passes through.
-fn aclitem_out(d: &Datum) -> Result<String> {
-    match d {
-        Datum::Text(s) => Ok(s.clone()),
-        _ => Err(type_mismatch("Text", d)),
+/// PG `get_role_oid`: a role that [`acl_role_value`] left as a name was not found. PUBLIC is empty.
+fn acl_require_role(ctx: &IoCtx, role: &str) -> Result<()> {
+    if role.is_empty() || role.starts_with(ACL_ROLE_OID) || !ctx.env.knows_roles() {
+        return Ok(());
     }
+    Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{role}\" does not exist")))
+}
+
+/// Append a role to a value: an OID form as is, a name quoted, PUBLIC (empty) as nothing.
+fn acl_put_value_role(out: &mut String, role: &str) {
+    if role.starts_with(ACL_ROLE_OID) {
+        out.push_str(role);
+    } else if !role.is_empty() {
+        acl_put_id(out, role);
+    }
+}
+
+/// `aclitemout`: the value with each role OID written as the role's current name.
+fn aclitem_out(ctx: &IoCtx, d: &Datum) -> Result<String> {
+    let Datum::Text(value) = d else {
+        return Err(type_mismatch("Text", d));
+    };
+    let Some((grantee, privs, grantor)) = acl_value_parts(value) else {
+        return Err(PgError::internal("malformed aclitem value"));
+    };
+    let mut out = String::with_capacity(value.len());
+    acl_put_role(ctx, &mut out, grantee);
+    out.push('=');
+    out.push_str(privs);
+    out.push('/');
+    acl_put_role(ctx, &mut out, grantor);
+    Ok(out)
 }
 
 #[cfg(test)]

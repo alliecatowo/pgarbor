@@ -116,6 +116,11 @@ pub trait TypeEnv {
     fn user_cast_function(&self, _func: Oid) -> Option<(u8, Volatility)> {
         None
     }
+    /// Whether this env knows every role, so that [`TypeEnv::reg_lookup`] finding none means the role
+    /// does not exist. The default knows no roles.
+    fn knows_roles(&self) -> bool {
+        false
+    }
     /// Resolve a reg* input name (`'pg_class'::regclass`). `Ok(None)` = not found (the caller raises
     /// the PG error, e.g. 42P01 `relation "x" does not exist`). The default resolves nothing.
     fn reg_lookup(&self, _kind: RegKind, _name: &str) -> Result<Option<Oid>> {

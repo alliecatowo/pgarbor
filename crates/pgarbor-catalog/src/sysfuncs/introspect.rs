@@ -29,6 +29,7 @@ use crate::ddl::grant::PRIV_NAMES;
 use crate::model::AclItem;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
+use pgarbor_types::extra_types::ACL_ROLE_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{io, names, registry, Array, Datum, IoCtx};
@@ -677,7 +678,10 @@ fn acl_item(ctx: &CatalogCallCtx, d: &Datum) -> Result<AclItem> {
     let text =
         d.as_str().ok_or_else(|| PgError::internal(format!("expected aclitem, got {}", d.variant_name())))?;
     // `aclitemout` prints an OID without a role as its number; read it back the same way.
-    let role_oid = |name: &str| ctx.env.role_oid(name).ok().or_else(|| name.parse().ok());
+    let role_oid = |name: &str| match name.strip_prefix(ACL_ROLE_OID) {
+        Some(oid) => oid.parse().ok(),
+        None => ctx.env.role_oid(name).ok().or_else(|| name.parse().ok()),
+    };
     parse_acl_item(text, text, &role_oid)
 }
 

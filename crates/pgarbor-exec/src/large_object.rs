@@ -620,7 +620,7 @@ pub(crate) fn catalog_rows(
             rows.into_iter()
                 .map(|(oid, m)| {
                     let acl = lo::get_acl(txn, oid)?;
-                    Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref(), snapshot)])
+                    Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref())])
                 })
                 .collect::<Result<Vec<_>>>()?,
         ));

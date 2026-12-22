@@ -820,6 +820,9 @@ impl CatalogEnv {
 }
 
 impl TypeEnv for CatalogEnv {
+    fn knows_roles(&self) -> bool {
+        true
+    }
     fn record_shapes(&self) -> &pgarbor_types::anon_record::RecordShapes {
         &self.record_shapes
     }
