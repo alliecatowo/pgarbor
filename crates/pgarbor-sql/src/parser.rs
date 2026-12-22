@@ -208,11 +208,35 @@ fn parse_ranges(
 ) -> Result<Vec<RawStatement>> {
     // Grammar-check every chunk before checking statement support.
     let staged = ranges.into_iter()
-        .map(|(start, end)| stage_statement(&src, tokens, start, end))
+        .map(|(start, end)| {
+            stage_statement(&src, tokens, start, end)
+                .map_err(|e| at_terminator(e, token_after_chunk(tokens, end), &src))
+        })
         .collect::<Result<Vec<_>>>()?;
     staged.into_iter().enumerate()
         .map(|(index, statement)| statement.finish(&src, index))
         .collect()
+}
+
+/// The first token at or after `from` (the end of a chunk) that is not whitespace or a comment.
+fn token_after_chunk(tokens: &[TokenWithSpan], from: usize) -> Option<&TokenWithSpan> {
+    tokens[from.min(tokens.len())..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)))
+}
+
+/// A statement ended by `;` that runs out of tokens is reported at that `;`: PostgreSQL's parser
+/// reads the whole script, so the `;` is the token it cannot shift (`DROP TABLE;` is
+/// `syntax error at or near ";"`), not the end of the input.
+fn at_terminator(e: PgError, terminator: Option<&TokenWithSpan>, src: &SourceMap) -> PgError {
+    match terminator {
+        Some(t)
+            if matches!(t.token, Token::SemiColon)
+                && e.sqlstate == pgarbor_common::SqlState::SYNTAX_ERROR
+                && e.message == "syntax error at end of input" =>
+        {
+            crate::parser_extra::fail_at_token(t, src)
+        }
+        _ => e,
+    }
 }
 
 pub(crate) fn stage_statement(

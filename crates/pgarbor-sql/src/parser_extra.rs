@@ -515,7 +515,7 @@ fn is_eof(t: &TokenWithSpan) -> bool {
 }
 
 /// Syntax error at a token: `syntax error at or near "<source text>"`, or end-of-input for EOF.
-fn fail_at_token(t: &TokenWithSpan, src: &SourceMap) -> PgError {
+pub(crate) fn fail_at_token(t: &TokenWithSpan, src: &SourceMap) -> PgError {
     if is_eof(t) {
         return diag::syntax_error_eof(src.end_pos());
     }
