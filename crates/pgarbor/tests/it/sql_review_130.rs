@@ -106,6 +106,31 @@ fn restricted_catalogs_need_the_privilege() {
 }
 
 #[test]
+fn read_all_data_role_applies_to_restricted_catalogs_and_relations() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE reader; CREATE TABLE t(id int); INSERT INTO t VALUES (5); CREATE SEQUENCE s");
+    execute(&mut s, "GRANT pg_read_all_data TO reader");
+    execute(&mut s, "SET ROLE reader");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject"), vec![vec![Datum::Int8(0)]]);
+    assert_eq!(rows(&mut s, "SELECT id FROM t"), vec![vec![Datum::Int4(5)]]);
+    assert_eq!(rows(&mut s, "SELECT last_value FROM s"), vec![vec![Datum::Int8(1)]]);
+    execute(&mut s, "RESET ROLE; REVOKE pg_read_all_data FROM reader; SET ROLE reader");
+    for sql in ["SELECT count(*) FROM pg_largeobject", "SELECT id FROM t", "SELECT last_value FROM s"] {
+        assert_eq!(s.simple_query(sql).expect_err("revoked read privileges").sqlstate.code(), "42501");
+    }
+}
+
+#[test]
+fn only_case_result_arms_supply_result_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(v text); INSERT INTO t VALUES ('É')");
+    assert_eq!(rows(&mut s, "SELECT lower(CASE v COLLATE \"C\" WHEN 'x' THEN v ELSE v || '' END), lower(CASE WHEN v COLLATE \"C\" = 'x' THEN v ELSE v END), lower(CASE v WHEN 'x' THEN v COLLATE \"C\" ELSE v END) FROM t"), vec![vec![Datum::Text("é".into()), Datum::Text("é".into()), Datum::Text("É".into())]]);
+    assert_eq!(rows(&mut s, "SELECT lower(CASE WHEN false THEN 'x' COLLATE \"C\" ELSE 'É' END), lower(coalesce('É'::text, 'x' COLLATE \"C\"))"), vec![vec![Datum::Text("É".into()), Datum::Text("É".into())]]);
+}
+
+#[test]
 fn explain_shows_the_subplan_of_a_sampling_argument() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
