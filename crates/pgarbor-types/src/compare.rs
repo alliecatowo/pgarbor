@@ -864,6 +864,14 @@ fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool) -> Result<bool> {
     Ok(match kind {
         Kind::Extension(order) => order.has_sort_key(),
         Kind::Array(k) => kind_has_keys(env, k, opaque)?,
+        Kind::Row(fields) => {
+            for field in fields {
+                if !kind_has_keys(env, field, opaque)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
         Kind::Composite(oid) => {
             for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
                 if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque)? {

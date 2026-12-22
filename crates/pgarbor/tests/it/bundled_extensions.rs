@@ -197,6 +197,9 @@ fn cube_values_that_are_equal_but_spelled_differently_match() {
         ("SELECT c::text FROM a WHERE c IN (SELECT c FROM b)", "(NaN)"),
         ("SELECT count(*)::text FROM (SELECT c FROM a UNION ALL SELECT c FROM b) x GROUP BY c", "3"),
         ("SELECT count(*)::text FROM (SELECT c FROM b UNION ALL SELECT '(NaN)' UNION SELECT c FROM b) x", "1"),
+        // Nor inside an anonymous record.
+        ("SELECT count(*)::text FROM (SELECT row(c) r FROM a) x JOIN (SELECT row(c) r FROM b) y USING (r)", "1"),
+        ("SELECT count(*)::text FROM (SELECT row(c) FROM a WHERE c::text = '(NaN)' UNION SELECT row(c) FROM b) x", "1"),
     ] {
         assert_eq!(rows(&mut s, sql), vec![vec![Datum::text(wanted)]], "{sql}");
     }
