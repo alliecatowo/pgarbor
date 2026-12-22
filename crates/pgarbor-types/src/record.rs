@@ -520,9 +520,9 @@ fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
 type Shape = Arc<[TypeId]>;
 
 /// The type both operands are compared as, when their shapes do not differ column by column. When
-/// an anonymous operand's type differs from the other's, a known shape still describes both if
-/// their runtime values are alike; otherwise both are compared by those values. Either way the
-/// choice does not depend on the order of the operands.
+/// an anonymous operand's type differs from the other's, a known shape of the right width describes
+/// both: the comparison rejects the first column whose value disagrees, if it gets that far. Without
+/// one both are compared by their values.
 fn comparison_type(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<TypeId> {
     for &ty in ctx.arg_types {
         anon_record::check_shape(ty)?;
@@ -533,12 +533,11 @@ fn comparison_type(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<TypeId> {
         _ => return Ok(first),
     };
     let (x, y) = record_pair(a, b)?;
-    let alike = x.len() == y.len()
-        && x.iter().zip(y).all(|(a, b)| a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b));
-    let shaped = [first, second]
-        .into_iter()
-        .find(|&ty| anon_record::comparable_field_types(ctx.env, ty).is_some_and(|types| types.len() == x.len()));
-    Ok(shaped.filter(|_| alike).unwrap_or(TypeId::RECORD))
+    let shaped = [first, second].into_iter().find(|&ty| {
+        anon_record::comparable_field_types(ctx.env, ty)
+            .is_some_and(|types| types.len() == x.len() && types.len() == y.len())
+    });
+    Ok(shaped.unwrap_or(TypeId::RECORD))
 }
 
 /// The column types of two anonymous operands, when both are known and they are not the same or
@@ -570,6 +569,7 @@ fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Da
                 ),
             ));
         }
+        compare::require_field_operator(env, l.oid, eq)?;
         if l.oid == oids::UNKNOWN {
             let what = if eq { "an equality operator" } else { "a comparison function" };
             return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify {what} for type unknown")));

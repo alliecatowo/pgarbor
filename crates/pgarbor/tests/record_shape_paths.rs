@@ -3,7 +3,7 @@
 mod support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::{execute, rows, session};
 
 fn sqlstate(s: &mut pgarbor::Session, sql: &str) -> String {
     match s.simple_query(sql) {
@@ -89,5 +89,58 @@ fn rows_with_unknown_fields_are_not_comparable() {
     for field in ["NULL", "'x'"] {
         let sql = format!("SELECT count(*) FROM (VALUES(1),(1),(2)) t(a) GROUP BY row(a,{field})");
         assert_eq!(sqlstate(&mut s, &sql), "0A000", "{sql}");
+    }
+}
+
+#[test]
+fn operators_are_resolved_column_by_column_as_postgres_does() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let null = |ty: &str| format!("(SELECT row(NULL::{ty}) a) l, (SELECT row(NULL::{ty}) b) r");
+    for (op, ty) in [("=", "json"), ("=", "json[]"), ("<", "point"), ("<", "xid")] {
+        let sql = format!("SELECT a {op} b FROM {}", null(ty));
+        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42883", "{sql}");
+    }
+    let t = vec![vec![Datum::Bool(true)]];
+    let f = vec![vec![Datum::Bool(false)]];
+    assert_eq!(rows(&mut s, &format!("SELECT a = b FROM {}", null("xid"))), t);
+    let sql = "SELECT a = b FROM (SELECT row(1, NULL::json) a) l, (SELECT row(2, NULL::json) b) r";
+    assert_eq!(rows(&mut s, sql), f);
+    // Each element of an array constructor keeps its own shape.
+    for r in ["row('a'::bpchar)", "(SELECT row('a'::bpchar))"] {
+        let sql = format!("SELECT r = ANY(ARRAY[row('a '::text), row('b'::bpchar)]) FROM (SELECT {r} AS r) s");
+        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42804", "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT row('a'::bpchar) = ANY(ARRAY[row('a'::bpchar), row('b'::text)])"), t);
+    assert_eq!(rows(&mut s, "SELECT row(3) = ALL(ARRAY[row(1), row(2::int8)])"), f);
+    // An opaque record is checked against the known shape only up to the deciding column.
+    execute(
+        &mut s,
+        "CREATE FUNCTION opaque(v int8) RETURNS record LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN row('a'::char(2), v); END $$",
+    );
+    let sql = "SELECT row('a'::char(1), 1) = opaque(1)";
+    assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(), "42804");
+    assert_eq!(rows(&mut s, "SELECT row('b'::char(1), 1) = opaque(1)"), f);
+}
+
+#[test]
+fn whole_rows_group_by_every_supported_range_entry() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(x int, y text)");
+    execute(&mut s, "INSERT INTO t VALUES (1,'a'), (1,'a'), (2,'b')");
+    for (from, want) in [
+        ("(SELECT x FROM t ORDER BY y) w", &["(1)", "(2)"][..]),
+        ("(SELECT DISTINCT ON (x) y FROM t ORDER BY x) w", &["(a)", "(b)"]),
+        ("generate_series(1,2) w", &["1", "2"]),
+        ("generate_series(1,2) WITH ORDINALITY AS w(a,b)", &["(1,1)", "(2,2)"]),
+        ("ROWS FROM (generate_series(1,1), generate_series(1,2)) w", &["(,2)", "(1,1)"]),
+        ("unnest(ARRAY[1,2], ARRAY['a']) w", &["(1,a)", "(2,)"]),
+        ("(VALUES (1,'a'), (1,'a')) w", &["(1,a)"]),
+    ] {
+        let sql = format!("SELECT w::text FROM {from} GROUP BY w ORDER BY 1");
+        let want: Vec<_> = want.iter().map(|w| vec![Datum::Text((*w).into())]).collect();
+        assert_eq!(rows(&mut s, &sql), want, "{sql}");
     }
 }

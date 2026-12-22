@@ -41,6 +41,7 @@ use pgarbor_sql::ir::{
     ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
 use pgarbor_types::anon_record;
+use pgarbor_types::oids;
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
@@ -315,6 +316,10 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             };
             // Without multidims, array-valued elements would need dimension merging: leave those alone.
             if !a.multidims && items.iter().any(|d| matches!(d, Datum::Array(_))) {
+                return Ok(None);
+            }
+            // Records of differing shapes stay expressions: a constant array cannot say which is which.
+            if a.elem_type == oids::RECORD && a.elements.iter().any(|x| Some(x.ty) != a.elements.first().map(|f| f.ty)) {
                 return Ok(None);
             }
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;

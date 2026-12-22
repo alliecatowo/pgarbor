@@ -34,6 +34,7 @@
 use std::sync::Arc;
 
 use crate::anon_record;
+use crate::names;
 use crate::array::Array;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
@@ -384,6 +385,53 @@ fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result
     Ok(out)
 }
 
+/// 42804 when two non-NULL values in record column `i` (from 0) are of different types.
+fn check_alike(a: &Datum, b: &Datum, i: usize) -> Result<()> {
+    if a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {}",
+            value_type_name(a),
+            value_type_name(b),
+            i + 1
+        ),
+    ))
+}
+
+/// PG `record_cmp` / `record_eq` look up a column's operator before looking at its values, so a NULL
+/// column of a type without one is still 42883.
+pub(crate) fn require_field_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> Result<()> {
+    if has_operator(env, oid, eq) {
+        return Ok(());
+    }
+    let what = if eq { "an equality operator" } else { "a comparison function" };
+    Err(PgError::new(
+        SqlState::UNDEFINED_FUNCTION,
+        format!("could not identify {what} for type {}", names::display_name(env, oid)),
+    ))
+}
+
+/// Whether PG has a default equality (`eq`) or btree comparison for values of type `oid`.
+fn has_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> bool {
+    match oid {
+        oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
+        | oids::CIRCLE => false,
+        // Hashable only.
+        oids::XID | oids::CID => eq,
+        _ => match env.type_info(oid) {
+            Some(info) if info.is_domain() && info.basetype != oid => has_operator(env, info.basetype, eq),
+            Some(info) if info.is_array() => has_operator(env, info.elem, eq),
+            Some(info) if info.is_composite() => env.composite_fields(oid).is_none_or(|fields| {
+                fields.iter().filter(|f| !f.dropped).all(|f| has_operator(env, f.type_id.oid, eq))
+            }),
+            _ => true,
+        },
+    }
+}
+
 fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
@@ -404,10 +452,13 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         if types.len() != x.len() || types.len() != y.len() {
             return Err(anon_record::field_count_mismatch());
         }
-        for ((ty, a), b) in types.iter().zip(x).zip(y) {
+        for (i, ((ty, a), b)) in types.iter().zip(x).zip(y).enumerate() {
+            require_field_operator(env, ty.oid, eq)?;
             if a.is_null() && b.is_null() {
                 continue;
             }
+            // A value from a record of undeclared types can still disagree with the shape.
+            check_alike(a, b, i)?;
             let o = cmp_nullable(env, &classify_type(env, *ty)?, a, b, eq)?;
             if o != Ordering::Equal {
                 return Ok(o);
@@ -425,17 +476,7 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         if a.is_null() && b.is_null() {
             continue;
         }
-        if !a.is_null() && !b.is_null() && std::mem::discriminant(a) != std::mem::discriminant(b) {
-            return Err(PgError::new(
-                SqlState::DATATYPE_MISMATCH,
-                format!(
-                    "cannot compare dissimilar column types {} and {} at record column {}",
-                    value_type_name(a),
-                    value_type_name(b),
-                    i + 1
-                ),
-            ));
-        }
+        check_alike(a, b, i)?;
         let k = infer_kind(env, if a.is_null() { b } else { a })?;
         let o = cmp_nullable(env, &k, a, b, eq)?;
         if o != Ordering::Equal {

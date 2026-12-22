@@ -22,6 +22,15 @@ const OVERFLOW_TYPMOD: i32 = i32::MAX;
 
 static NEXT_TYPMOD: AtomicI32 = AtomicI32::new(0);
 
+/// What is true anywhere inside a shape is settled when it is interned: a nested shape can be shared
+/// by many columns, so walking it as a tree takes exponential time.
+#[derive(Debug, Clone)]
+struct Descriptor {
+    fields: Arc<[TypeId]>,
+    has_unknown: bool,
+    has_key_shape: bool,
+}
+
 /// The record descriptors of one session.
 #[derive(Debug, Default)]
 pub struct RecordShapes(RwLock<Shapes>);
@@ -29,7 +38,7 @@ pub struct RecordShapes(RwLock<Shapes>);
 #[derive(Debug, Default)]
 struct Shapes {
     ids: HashMap<Arc<[TypeId]>, i32>,
-    fields: HashMap<i32, Arc<[TypeId]>>,
+    fields: HashMap<i32, Descriptor>,
     entries: usize,
 }
 
@@ -63,7 +72,14 @@ impl RecordShapes {
         if ty.oid != oids::RECORD || ty.typmod < 0 {
             return None;
         }
-        self.0.read().ok()?.fields.get(&ty.typmod).cloned()
+        self.0.read().ok()?.fields.get(&ty.typmod).map(|d| d.fields.clone())
+    }
+
+    fn flags(&self, ty: TypeId) -> Option<(bool, bool)> {
+        if ty.oid != oids::RECORD || ty.typmod < 0 {
+            return None;
+        }
+        self.0.read().ok()?.fields.get(&ty.typmod).map(|d| (d.has_unknown, d.has_key_shape))
     }
 }
 
@@ -90,7 +106,17 @@ impl Shapes {
         let Ok(typmod) = typmod else { return Ok(overflow) };
         self.entries += fields.len() + 1;
         self.ids.insert(fields.clone(), typmod);
-        self.fields.insert(typmod, fields);
+        let nested = |ty: &TypeId| self.fields.get(&ty.typmod).filter(|_| ty.oid == oids::RECORD);
+        let descriptor = Descriptor {
+            has_unknown: fields.iter().any(|ty| ty.oid == oids::UNKNOWN || nested(ty).is_some_and(|d| d.has_unknown)),
+            has_key_shape: fields.iter().all(|ty| match ty.oid {
+                oids::RECORD => nested(ty).is_some_and(|d| d.has_key_shape),
+                oids::RECORD_ARRAY | oids::UNKNOWN => false,
+                _ => true,
+            }),
+            fields,
+        };
+        self.fields.insert(typmod, descriptor);
         Ok(TypeId::new(oids::RECORD, typmod))
     }
 }
@@ -105,11 +131,9 @@ pub fn field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[TypeId]>> {
     env.record_shapes().field_types(ty)
 }
 
-/// 54000 for a record type whose shape could not be registered: its values must not be compared or
-/// keyed as if their column types had never been declared.
 /// Whether a column anywhere in the shape is `unknown`. PG cannot compare such a column.
 pub fn has_unknown(env: &dyn TypeEnv, ty: TypeId) -> bool {
-    field_types(env, ty).is_some_and(|fields| fields.iter().any(|&f| f.oid == oids::UNKNOWN || has_unknown(env, f)))
+    env.record_shapes().flags(ty).is_some_and(|(unknown, _)| unknown)
 }
 
 /// [`field_types`] of a record whose columns can all be compared and encoded by their types;
@@ -118,6 +142,8 @@ pub fn comparable_field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[Type
     field_types(env, ty).filter(|_| !has_unknown(env, ty))
 }
 
+/// 54000 for a record type whose shape could not be registered: its values must not be compared or
+/// keyed as if their column types had never been declared.
 pub fn check_shape(ty: TypeId) -> Result<()> {
     if ty.oid == oids::RECORD && ty.typmod == OVERFLOW_TYPMOD {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct record types"));
@@ -129,7 +155,7 @@ pub fn check_shape(ty: TypeId) -> Result<()> {
 /// must name its field types, and arrays of records have none. Other types are not judged here.
 pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
     match ty.oid {
-        oids::RECORD => field_types(env, ty).is_some_and(|fields| fields.iter().all(|&f| has_key_shape(env, f))),
+        oids::RECORD => env.record_shapes().flags(ty).is_some_and(|(_, keyed)| keyed),
         oids::RECORD_ARRAY | oids::UNKNOWN => false,
         _ => true,
     }
@@ -180,6 +206,20 @@ mod tests {
         assert!(!has_key_shape(env, TypeId::RECORD));
         assert!(!has_key_shape(env, record_type(env, [TypeId::RECORD]).unwrap()));
         assert!(!has_key_shape(env, record_type(env, [TypeId::of(oids::RECORD_ARRAY)]).unwrap()));
+    }
+
+    #[test]
+    fn shared_nested_shapes_are_not_walked_as_a_tree() {
+        let env = crate::registry::builtin_env();
+        let mut known = record_type(env, [TypeId::INT4]).unwrap();
+        let mut unknown = record_type(env, [known, TypeId::of(oids::RECORD_ARRAY)]).unwrap();
+        // 2^64 paths lead to the innermost columns.
+        for _ in 0..64 {
+            known = record_type(env, [known, known]).unwrap();
+            unknown = record_type(env, [unknown, unknown]).unwrap();
+        }
+        assert!(has_key_shape(env, known) && !has_unknown(env, known));
+        assert!(!has_key_shape(env, unknown) && !has_unknown(env, unknown));
     }
 
     #[test]

@@ -400,7 +400,7 @@ fn encode_body(
                 }
             } else if info.is_composite() {
                 match d {
-                    Datum::Record(fields) => put_record(env, base, fields, out)?,
+                    Datum::Record(fields) => put_record(env, base, fields, declared_elems, out)?,
                     _ => return Err(type_mismatch("record", d)),
                 }
             } else {
@@ -436,7 +436,13 @@ fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out:
     Ok(())
 }
 
-fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
+fn put_record(
+    env: &dyn TypeEnv,
+    type_oid: Oid,
+    fields: &[Datum],
+    declared_elems: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let defs = env
         .composite_fields(type_oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {type_oid}")))?;
@@ -459,7 +465,8 @@ fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<
         if def.dropped {
             continue;
         }
-        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, true, out)?;
+        // Composite keys outside an anonymous record are persisted: their encoding must not change.
+        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)?;
     }
     Ok(())
 }
