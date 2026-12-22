@@ -562,6 +562,9 @@ impl<'a> CatalogTxn<'a> {
                         _ => ObjectAddress::constraint(*oid),
                     })
                 }
+                LikeObjectSource::Statistics { kinds, columns, exprs } => {
+                    Some(self.create_like_statistics(table, kinds, columns, exprs)?)
+                }
                 LikeObjectSource::Index(ix) => {
                     ix.table = table;
                     let sources: Vec<IndexKeySource> = ix

@@ -422,18 +422,8 @@ impl<'a> CatalogTxn<'a> {
         let columns = view_columns(env, &spec.columns)?;
         check_replace_columns(&old.columns, &columns, env)?;
 
-        // Options not given are kept (without the old check option, which is replaced).
-        let mut entries = if spec.options.is_empty() && spec.check_option.is_none() {
-            existing_entries(&old.options).into_iter().filter(|(n, _)| n.as_str() != "check_option").collect()
-        } else {
-            parse_view_options(&spec.options)?
-        };
-        if let Some(co) = &spec.check_option {
-            let (n, v) = normalize_view_option("check_option", Some(co.as_str()))?;
-            upsert(&mut entries, n, v);
-        }
-        let check_option = check_option_of(&entries);
-        let options = render_options(&entries);
+        // The new definition replaces the options as a whole (PG `DefineVirtualRelation`, `AT_ReplaceRelOptions`).
+        let (options, check_option) = view_options(spec)?;
         let populated = old.view.as_ref().map(|v| v.populated).unwrap_or(true);
         let query = Self::bind_self_deps(&spec.query, oid);
         let added: Vec<Column> = columns[old.columns.len()..].to_vec();

@@ -375,8 +375,10 @@ pub struct LikeClauseParts {
 pub enum LikeObjectSource {
     /// `IndexSpec::table` is `SELF_REL`.
     Index(IndexSpec),
-    /// CHECK, PRIMARY KEY or UNIQUE.
+    /// CHECK, PRIMARY KEY, UNIQUE or EXCLUDE.
     Constraint(ConstraintSpec),
+    /// An extended statistics object: its kinds as stored, its columns by name and its expressions.
+    Statistics { kinds: Vec<u8>, columns: Vec<String>, exprs: Vec<StoredExpr> },
 }
 
 impl LikeObject {
@@ -388,8 +390,12 @@ impl LikeObject {
             }
             LikeObjectSource::Constraint(c) => match &mut c.kind {
                 ConstraintSpecKind::Check { expr, .. } => vec![expr],
+                ConstraintSpecKind::Exclusion { keys, predicate, .. } => {
+                    keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(predicate.as_mut()).collect()
+                }
                 _ => Vec::new(),
             },
+            LikeObjectSource::Statistics { exprs, .. } => exprs.iter_mut().collect(),
         }
     }
 }

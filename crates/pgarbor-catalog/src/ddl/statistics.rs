@@ -295,6 +295,44 @@ impl CatalogTxn<'_> {
         Ok(())
     }
 
+    /// The copy of a statistics object made by `LIKE ... INCLUDING STATISTICS`, under a generated name
+    /// (PG `generateClonedExtStatsStmt`).
+    pub(crate) fn create_like_statistics(
+        &mut self,
+        table: Oid,
+        kinds: &[u8],
+        columns: &[String],
+        exprs: &[StoredExpr],
+    ) -> Result<ObjectAddress> {
+        let snap = self.snapshot()?;
+        let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+        let mut keys = Vec::with_capacity(columns.len());
+        for name in columns {
+            let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;
+            keys.push(col.attnum);
+        }
+        keys.sort_unstable();
+        let parts: Vec<String> =
+            columns.iter().cloned().chain(exprs.iter().map(|_| "expr".to_string())).collect();
+        let name = naming::choose_statistics_name(&snap, rel.namespace, &rel.name, &parts);
+        self.require_schema_create(rel.namespace)?;
+        let oid = self.new_oid()?;
+        let owner = self.current_user();
+        self.put_ext(ExtObject::Statistic(StatisticExt {
+            oid,
+            name,
+            namespace: rel.namespace,
+            owner,
+            relation: table,
+            keys,
+            kinds: kinds.to_vec(),
+            exprs: exprs.to_vec(),
+            target: None,
+        }))?;
+        self.record_created(address(oid));
+        Ok(address(oid))
+    }
+
     /// ALTER STATISTICS ... RENAME TO / OWNER TO / SET SCHEMA.
     pub fn alter_statistics(&mut self, name: &QName, action: &AlterExt) -> Result<()> {
         let oid = self.env()?.lookup_statistic(name)?.ok_or_else(|| missing(name))?;
