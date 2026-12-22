@@ -484,6 +484,7 @@ impl<'a> Builder<'a> {
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
             NodeKind::WorkTableScan(s) => ("WorkTable Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
+            NodeKind::TransitionScan(s) => ("Named Tuplestore Scan", vec![("Tuplestore Name", vstr(&s.name))]),
             NodeKind::ProjectSet(_) => ("ProjectSet", Vec::new()),
             NodeKind::NestedLoop(n) => ("Nested Loop", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::HashJoin(n) => ("Hash Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
@@ -621,6 +622,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         }
         NodeKind::CteScan(n) => v.extend(n.filter.iter()),
         NodeKind::WorkTableScan(n) => v.extend(n.filter.iter()),
+        NodeKind::TransitionScan(n) => v.extend(n.filter.iter()),
         NodeKind::Filter(n) => v.push(&n.predicate),
         NodeKind::Project(n) => v.extend(n.exprs.iter()),
         NodeKind::ProjectSet(n) => v.extend(n.exprs.iter()),

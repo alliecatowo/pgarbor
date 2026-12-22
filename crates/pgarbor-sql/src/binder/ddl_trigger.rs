@@ -14,7 +14,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors, CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::Datum;
+use pgarbor_types::{oids, Datum, TypeId};
 use sqlparser::ast::{Expr, Ident, ObjectName};
 
 use super::coerce::coerce_to_boolean;
@@ -24,6 +24,7 @@ use super::expr::{bind_arg, bind_expr};
 use super::stored::{
     collect_dependencies, store_expr_as, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW,
 };
+use super::scope::{system_attnum, NsColumn};
 use super::types::check_database;
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
@@ -352,6 +353,15 @@ fn when_context() -> ExprCtx {
 
 fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr) -> Result<StoredExpr> {
     let bound = with_transition_scope(b, rel, None, |b| {
+        // They resolve here so that `check_when_variable` can tell which ones the trigger may use.
+        for item in b.scope_mut()?.namespace.iter_mut() {
+            let Some(rt) = item.rt_index else { continue };
+            for (name, ty) in [("ctid", oids::TID), ("xmin", oids::XID), ("cmin", oids::CID), ("xmax", oids::XID), ("cmax", oids::CID)] {
+                let Some(attnum) = system_attnum(name) else { continue };
+                let expr = BoundExpr::column(0, rt, attnum, TypeId::of(ty));
+                item.columns.push(NsColumn { name: name.to_string(), expr, dropped: false, hidden_from_star: true });
+            }
+        }
         let arg = bind_arg(b, condition, when_context())?;
         coerce_to_boolean(b, &arg, "WHEN")
     })?;
@@ -363,6 +373,14 @@ fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr
     store_condition(b, rel, &bound, &column_names(rel))
 }
 
+/// PG lets the condition read the system columns of a stored row; only `tableoid` is known here.
+fn check_system_column(c: &ColumnRef) -> Result<()> {
+    match ["ctid", "xmin", "cmin", "xmax", "cmax"].iter().find(|n| system_attnum(n) == Some(c.attnum)) {
+        Some(name) => Err(PgError::unimplemented("SQL-28", &format!("system column \"{name}\" in a trigger's WHEN condition"))),
+        None => Ok(()),
+    }
+}
+
 fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Result<()> {
     let invalid = |m: &str| Err(PgError::new(INVALID_DEFINITION, m));
     if !t.row {
@@ -372,13 +390,13 @@ fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Resu
         if t.events.contains(&TriggerEvent::Insert) {
             return invalid("INSERT trigger's WHEN condition cannot reference OLD values");
         }
-        return Ok(());
+        return check_system_column(c);
     }
     if t.events.contains(&TriggerEvent::Delete) {
         return invalid("DELETE trigger's WHEN condition cannot reference NEW values");
     }
     if t.timing != TriggerTiming::Before {
-        return Ok(());
+        return check_system_column(c);
     }
     if c.attnum < 0 {
         return Err(PgError::new(NOT_SUPPORTED, "BEFORE trigger's WHEN condition cannot reference NEW system columns"));

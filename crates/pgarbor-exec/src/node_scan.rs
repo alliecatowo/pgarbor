@@ -55,7 +55,7 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
-use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, ValuesScan, VirtualScan};
+use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TransitionScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
@@ -794,6 +794,36 @@ impl RowSource for ValuesScanSource {
         self.idx = 0;
         Ok(())
     }
+}
+
+/// Scan of a transition table (PG `nodeNamedtuplestorescan.c`): the rows travel with the plan.
+struct TransitionScanOp {
+    rows: std::sync::Arc<Vec<Row>>,
+    filter: Option<BoundExpr>,
+    pos: usize,
+    skipped: u32,
+}
+
+impl RowSource for TransitionScanOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(row) = self.rows.get(self.pos) {
+            self.pos += 1;
+            if eval_opt_qual(ex, &self.filter, row)? {
+                return Ok(Some(row.clone()));
+            }
+            ex.tick(&mut self.skipped)?;
+        }
+        Ok(None)
+    }
+
+    fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+        self.pos = 0;
+        Ok(())
+    }
+}
+
+pub fn build_transition_scan(n: &TransitionScan) -> Result<Box<dyn RowSource>> {
+    Ok(Box::new(TransitionScanOp { rows: std::sync::Arc::clone(&n.table.rows), filter: n.filter.clone(), pos: 0, skipped: 0 }))
 }
 
 pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {

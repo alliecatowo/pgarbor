@@ -111,6 +111,8 @@ pub struct Interp {
     pub portal_seq: u32,
     /// Variables referenced by the last static statement bound, for `print_strict_params`.
     pub last_refs: Vec<(String, TypeId, Datum)>,
+    /// The transition tables this trigger function's own statements can read.
+    pub(crate) transition_tables: Rc<crate::triggers::TransitionTables>,
 }
 
 thread_local! {
@@ -145,6 +147,7 @@ impl Interp {
             scopes: Rc::new(RefCell::new(Vec::new())),
             param_slots: Vec::new(),
             last_refs: Vec::new(),
+            transition_tables: Rc::default(),
             out_vars: Vec::new(),
             found_var: 0,
             ret_type: TypeId::of(oids::VOID),

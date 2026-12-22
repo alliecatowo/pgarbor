@@ -578,7 +578,7 @@ fn scan_select(s: &BoundSelect, depth: u32, sc: &mut LevelScan) {
                     scan_expr(e, depth, &mut *sc);
                 }
             }
-            RangeKind::Cte { .. } => {}
+            RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
         }
     }
     for item in &s.from {

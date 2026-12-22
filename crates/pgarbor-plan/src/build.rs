@@ -328,6 +328,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let (source, _columns) = cte::plan_cte_reference(st, &entry.kind)?;
             source
         }
+        RangeKind::Transition { name, table } => ScanSource::Transition { name: name.clone(), table: table.clone() },
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });

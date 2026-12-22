@@ -88,6 +88,13 @@ pub fn open_target_table(
 ) -> Result<(TargetTable, u32)> {
     let qn = b.qual(name)?;
     let pos = qn.pos;
+    if qn.schema.is_none() && qn.catalog.is_none() && super::plhook::transition_table(b.src, &qn.name).is_some() {
+        return Err(reject(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("relation \"{}\" cannot be the target of a modifying statement", qn.name),
+            None,
+        ));
+    }
     // Copy the shared reference out of the binder so the relation borrow does not pin `b`.
     let env = b.env;
     let schema = qn.schema.as_deref();

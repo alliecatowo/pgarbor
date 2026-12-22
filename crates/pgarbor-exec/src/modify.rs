@@ -146,6 +146,11 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if mode != 0 {
         perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
     }
+    let read = &n.target.table.select_cols;
+    if !read.is_empty() {
+        let whole = read.iter().any(|a| *a <= 0);
+        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::SELECT, if whole { &[] } else { read }, as_user)?;
+    }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
@@ -253,10 +258,7 @@ impl ModifyTableOp {
 
         let events = self.statement_events(ex, oid)?;
         for (event, updated) in &events {
-            if !ex.rt.before_statement_fired.contains(&(oid, *event)) {
-                ex.rt.before_statement_fired.push((oid, *event));
-                crate::triggers::before_statement(ex.cx, oid, *event, updated)?;
-            }
+            crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
 
         // Halloween protection: nothing is written before the whole input has been read.
@@ -299,6 +301,9 @@ impl ModifyTableOp {
         let oid = self.target.table.oid;
         let want_returning = !self.returning.is_empty();
         let extra_from = self.returning_extra_from.map(|v| v as usize);
+        if p.td.kind == pgarbor_catalog::model::RelKind::View && matches!(self.op, ModifyOp::Update | ModifyOp::Delete) {
+            return self.apply_to_view(ex, p, input_row);
+        }
         match self.op {
             ModifyOp::Merge => Err(PgError::internal("MERGE runs as a whole")),
             ModifyOp::Insert => {
@@ -310,6 +315,8 @@ impl ModifyTableOp {
                         dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
                     {
                         p.count += 1;
+                        let event = if inserted.old.is_some() { TriggerEvent::Update } else { TriggerEvent::Insert };
+                        crate::triggers::record_change(ex.cx, &p.td, event, inserted.old.as_deref(), Some(&inserted.row));
                         if inserted.old.is_some() {
                             // Another part of the statement must not write the updated row again.
                             ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
@@ -350,6 +357,7 @@ impl ModifyTableOp {
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
                         p.count += 1;
+                        crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Update, Some(&old_row), Some(&new_row));
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
@@ -379,6 +387,7 @@ impl ModifyTableOp {
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
+                        crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Delete, Some(&deleted), None);
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
@@ -394,6 +403,38 @@ impl ModifyTableOp {
                 Ok(None)
             }
         }
+    }
+
+    /// UPDATE or DELETE of one row of a view, which its INSTEAD OF triggers carry out (PG
+    /// `ExecIRUpdateTriggers`, `ExecIRDeleteTriggers`). A row the join finds twice fires them twice.
+    fn apply_to_view(&self, ex: &mut Executor, p: &mut Progress, input_row: &Row) -> Result<Option<Row>> {
+        let (td, view) = (&p.td, self.target.table.oid);
+        let old = input_row
+            .get(..td.ncols())
+            .ok_or_else(|| PgError::internal("view row is narrower than the view"))?
+            .to_vec();
+        let new = match &self.update {
+            Some(spec) => Some(dml_update::build_new_row(ex, td, &self.target, spec, &old, input_row)?),
+            None => None,
+        };
+        let updates = new.is_some();
+        let Some(image) = crate::triggers::instead_of_row(ex.cx, td, Some(&old), new)? else { return Ok(None) };
+        if updates {
+            // The check options of auto-updatable views over this one.
+            crate::constraints::check_rls_wco(ex, td, &image, pgarbor_sql::ir::WcoKind::ViewCheck)?;
+        }
+        p.count += 1;
+        ex.cx.stmt.rows_modified += 1;
+        if self.returning.is_empty() {
+            return Ok(None);
+        }
+        let mut r = returning_input(image.clone(), input_row, self.returning_extra_from.map(|v| v as usize));
+        r.push(Datum::Oid(view));
+        if self.returning_versions {
+            push_version(&mut r, Some((&old, view)), td.ncols());
+            push_version(&mut r, updates.then_some((image.as_slice(), view)), td.ncols());
+        }
+        Ok(Some(r))
     }
 
     fn finish(&mut self, ex: &mut Executor, p: &Progress) -> Result<()> {
@@ -539,6 +580,7 @@ fn run_merge(
                             if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid)? {
                                 crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
                                 count += 1;
+                                crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
                                     kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in));
@@ -560,8 +602,9 @@ fn run_merge(
                         };
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
-                        if let Some((_, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
+                        if let Some((stored, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
                             count += 1;
+                            crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&stored), Some(&new_row));
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
                                 kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid));
@@ -578,6 +621,7 @@ fn run_merge(
                             if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid)? {
                                 crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                                 count += 1;
+                                crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
                                     kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE", member));
@@ -598,6 +642,7 @@ fn run_merge(
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                         if dml_delete::apply_delete(ex, td, rowid, &existing, "updated or deleted")? {
                             count += 1;
+                            crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&existing), None);
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
                                 kept.push(ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid));
@@ -608,6 +653,7 @@ fn run_merge(
                         let vals = eval::eval_exprs(ex, values, input_row)?;
                         if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
                             count += 1;
+                            crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                             if want_returning {
                                 kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", td.oid));
                             }
