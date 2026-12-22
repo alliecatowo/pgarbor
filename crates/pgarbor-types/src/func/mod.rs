@@ -197,6 +197,22 @@ pub const SERVER_FILE_PROCS: &[&str] = &[
     "pg_current_logfile",
 ];
 
+/// Functions over session and transaction state, ACL columns and sizes, matched by `prosrc` (`age` also
+/// names the datetime functions).
+pub const SESSION_STATE_SRCS: &[&str] = &[
+    "inet_client_addr",
+    "inet_client_port",
+    "inet_server_addr",
+    "inet_server_port",
+    "xid_age",
+    "mxid_age",
+    "pg_current_snapshot",
+    "pg_get_acl",
+    "pg_tablespace_size_oid",
+    "pg_tablespace_size_name",
+    "pg_database_collation_actual_version",
+];
+
 /// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
 const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile"];
 
@@ -277,6 +293,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p)),
     }

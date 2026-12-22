@@ -24,8 +24,10 @@ use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
 use crate::tabledesc::{self, TableDesc};
 
+const GLOBAL_TABLESPACE: Oid = 1664;
+
 pub(crate) const NAMES: &[&str] =
-    &["pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size"];
+    &["pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size", "pg_tablespace_size"];
 
 /// Pages of one table.
 #[derive(Clone, Default)]
@@ -50,6 +52,9 @@ impl Pages {
 pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     if name == "pg_database_size" {
         return database_size(ex, args);
+    }
+    if name == "pg_tablespace_size" {
+        return tablespace_size(ex, args);
     }
     let oid = args.first().and_then(Datum::as_oid).ok_or_else(|| PgError::internal("missing relation argument"))?;
     let main_fork = match args.get(1).and_then(Datum::as_str) {
@@ -210,6 +215,31 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
         layout.place(tuple_size(env, &types, row)?);
     }
     Ok(Pages { heap: layout.pages(), ..Pages::default() })
+}
+
+/// `pg_tablespace_size(name | oid)`. `pg_default` holds the whole database; `pg_default` and
+/// `pg_global` are the only tablespaces, and an OID that names neither gives NULL, as PG does when
+/// its directory is missing.
+fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
+    let oid = match args.first() {
+        Some(Datum::Oid(oid)) => *oid,
+        Some(d) => match d.as_str().ok_or_else(|| PgError::internal("tablespace name is not text"))? {
+            "pg_default" => builtin::DEFAULT_TABLESPACE,
+            "pg_global" => GLOBAL_TABLESPACE,
+            name => {
+                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist")))
+            }
+        },
+        None => return Err(PgError::internal("missing tablespace argument")),
+    };
+    match oid {
+        builtin::DEFAULT_TABLESPACE => {
+            let database = Datum::Oid(ex.cx.se.env.database());
+            database_size(ex, &[database])
+        }
+        GLOBAL_TABLESPACE => Err(PgError::unimplemented("CAT-49", "size of the pg_global tablespace")),
+        _ => Ok(Datum::Null),
+    }
 }
 
 /// `pg_database_size(name | oid)`: every relation of the database, catalogs included.
