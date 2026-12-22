@@ -4,6 +4,7 @@
 //! `ATPrepDropExpression`, `ATExecAddIdentity`, `renameatt_internal`). Each operation applies the
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
+use super::common::is_system_column_name;
 use super::alter_column::ColumnAttribute;
 use super::spec::ChildCheck;
 use super::inherit::{reads_whole_row, remap_expr};
@@ -441,6 +442,13 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
         let rel = self.rec_rel(table)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        // A primary key added to an existing table names a missing column as the relation's
+        // (`ATPrepAddPrimaryKey`), unlike other keys.
+        if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind {
+            if let Some(missing) = columns.iter().find(|c| rel.column_by_name(c).is_none() && !is_system_column_name(c)) {
+                return Err(crate::errors::column_of_relation_does_not_exist(missing, &rel.name));
+            }
+        }
         if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
             self.not_null_for_only_primary_key(&rel, columns)?;
         }

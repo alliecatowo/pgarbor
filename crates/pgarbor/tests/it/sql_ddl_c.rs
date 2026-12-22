@@ -36,3 +36,24 @@ fn a_partitioned_table_checks_its_keys_before_its_foreign_keys() {
         "unique constraint on partitioned table must include all partitioning columns",
     );
 }
+
+#[test]
+fn index_and_identity_errors_name_what_postgresql_names() {
+    let two = "CREATE TABLE t(a int UNIQUE); CREATE TABLE u(a int PRIMARY KEY)";
+    fails(two, "ALTER TABLE u ADD UNIQUE USING INDEX t_a_key", "55000", "index \"t_a_key\" is already associated with a constraint");
+    fails(two, "ALTER TABLE t CLUSTER ON u_pkey", "42809", "\"u_pkey\" is not an index for table \"t\"");
+    fails(two, "ALTER TABLE t CLUSTER ON u", "42809", "\"u\" is not an index");
+    fails(
+        "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)",
+        "ALTER TABLE p SET WITHOUT CLUSTER",
+        "0A000",
+        "cannot mark index clustered in partitioned table",
+    );
+    fails(
+        "CREATE TABLE t(c int GENERATED ALWAYS AS IDENTITY)",
+        "ALTER SEQUENCE t_c_seq OWNED BY NONE",
+        "0A000",
+        "cannot change ownership of identity sequence",
+    );
+    fails("CREATE TABLE t(a int)", "ALTER TABLE t ADD PRIMARY KEY (zz)", "42703", "column \"zz\" of relation \"t\" does not exist");
+}

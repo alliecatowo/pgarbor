@@ -2388,27 +2388,39 @@ pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::Catal
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
 }
 
-/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`.
+/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`. The index
+/// name is looked up in the table's namespace; a partitioned table takes no cluster mark.
 fn cluster_command(b: &mut Binder, rel: Oid, rel_name: &str, index: Option<&Ident>) -> Result<AlterTableCmd> {
+    let namespace = b.env.snapshot().relation(rel).map(|r| r.namespace);
     let target = match index {
         None => None,
         Some(id) => {
             let idx_name = b.ident(id);
-            let found = b.env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
-            match found {
-                Some(i) => {
+            let class = namespace.and_then(|ns| b.env.lookup_class_in_namespace(ns, &idx_name));
+            let Some(class) = class else {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("index \"{idx_name}\" for table \"{rel_name}\" does not exist"),
+                ));
+            };
+            match class {
+                ClassRef::Index(i) if b.env.snapshot().index(i).is_some_and(|x| x.table == rel) => {
                     check_index_is_clusterable(b.env.snapshot(), i)?;
                     Some(i)
                 }
-                None => {
+                ClassRef::Index(_) | ClassRef::SystemIndex(_) => {
                     return Err(PgError::new(
-                        SqlState::UNDEFINED_OBJECT,
-                        format!("index \"{idx_name}\" for table \"{}\" does not exist", rel_name),
+                        SqlState::WRONG_OBJECT_TYPE,
+                        format!("\"{idx_name}\" is not an index for table \"{rel_name}\""),
                     ))
                 }
+                _ => return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{idx_name}\" is not an index"))),
             }
         }
     };
+    if b.env.snapshot().relation(rel).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot mark index clustered in partitioned table"));
+    }
     Ok(AlterTableCmd::ClusterOn { index: target })
 }
 
@@ -2423,7 +2435,7 @@ pub fn bind_alter_table_cluster(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match lookup_target(b, &qn)? {
-        Some((oid, RelKind::Table)) | Some((oid, RelKind::MatView)) => oid,
+        Some((oid, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "table or materialized view")),
         None if if_exists => {
             return Ok(BoundStatement::Noop {

@@ -446,14 +446,14 @@ impl<'a> CatalogTxn<'a> {
             PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
                 .with_detail("Cannot create a primary key or unique constraint using such an index.")
         };
+        if idx.constraint.is_some() {
+            return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
+        }
         if idx.table != table {
             return Err(state_error(format!("index \"{index_name}\" does not belong to table \"{}\"", rel.name)));
         }
         if !idx.valid {
             return Err(state_error(format!("index \"{index_name}\" is not valid")));
-        }
-        if idx.constraint.is_some() {
-            return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
         }
         if !idx.unique {
             return Err(unusable(format!("\"{index_name}\" is not a unique index")));

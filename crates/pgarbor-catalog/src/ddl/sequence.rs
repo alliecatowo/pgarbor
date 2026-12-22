@@ -367,7 +367,7 @@ impl<'a> CatalogTxn<'a> {
                         errors::cannot_alter_identity_sequence("change ownership", &existing.name, &table_name)
                     }
                     None => PgError::new(
-                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        SqlState::FEATURE_NOT_SUPPORTED,
                         "cannot change ownership of identity sequence",
                     ),
                 });
