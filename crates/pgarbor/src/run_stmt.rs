@@ -233,7 +233,6 @@ impl Session {
         notices: &mut Vec<PgError>,
     ) -> Result<StatementResult> {
         // Step 2 (failed block) and steps 3-4 (snapshot, catalog refresh, bind).
-        let mut executed_args = None;
         let bound = if self.block == BlockState::Failed {
             match self.bind_statement(raw, &params.types) {
                 Ok(out) if allowed_in_failed_block(&out.statement) => out,
@@ -260,14 +259,7 @@ impl Session {
                 self.env = None;
             }
             self.refresh_env()?;
-            match raw.ctas_execute_parts() {
-                Some((call, create, named)) => {
-                    let (bound, values) = self.bind_ctas_execute(raw, call, create, named)?;
-                    executed_args = Some(values);
-                    bound
-                }
-                None => self.bind_statement(raw, &params.types)?,
-            }
+            self.bind_statement(raw, &params.types)?
         };
         let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
         notices.extend(bind_notices);
@@ -317,7 +309,7 @@ impl Session {
         }
 
         let mut statement = statement;
-        let mut values = executed_args.unwrap_or_else(|| params.values.clone());
+        let mut values = params.values.clone();
         let mut types = param_types;
 
         // EXPLAIN EXECUTE: run the prepared statement's inner statement under EXPLAIN.
@@ -441,37 +433,6 @@ impl Session {
         let mode = self.guc.show("plan_cache_mode")?;
         let generic = crate::prepared::wants_generic(&mode, prepared.custom_plans, prepared.param_types.len());
         Ok((inner, values, prepared.param_types, generic))
-    }
-
-    /// `CREATE TABLE ... AS EXECUTE`: the statement bound over the prepared statement's query, with the
-    /// evaluated `EXECUTE` arguments as its parameter values.
-    fn bind_ctas_execute(
-        &mut self,
-        raw: &RawStatement,
-        call: RawStatement,
-        create: RawStatement,
-        named: bool,
-    ) -> Result<(BindOutput, Vec<Datum>)> {
-        // PG checks the target name before it looks up the prepared statement. Binding the placeholder
-        // does that; a column list would not fit the placeholder, so it waits for the real query then.
-        if !named {
-            let early = self.bind_statement(&create, &[])?;
-            if matches!(early.statement, BoundStatement::Noop { .. }) {
-                return Ok((early, Vec::new()));
-            }
-        }
-        let BoundStatement::Execute(exe) = self.bind_statement(&call, &[])?.statement else {
-            return Err(PgError::internal("EXECUTE bound to another statement"));
-        };
-        let (inner, values, param_types, _) = self.explain_execute_parts(&exe, raw)?;
-        if !matches!(inner, BoundStatement::Query(_)) {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
-        }
-        let prepared = self.ensure_current(&exe.name)?;
-        let Some(create) = prepared.raw.as_ref().and_then(|p| create.with_query_of(p)) else {
-            return Err(PgError::unimplemented("SQL-23", "CREATE TABLE AS EXECUTE of this prepared statement"));
-        };
-        Ok((self.bind_statement(&create, &param_types)?, values))
     }
 
     /// The live core transaction (present whenever a statement runs; `ensure_txn` made it).

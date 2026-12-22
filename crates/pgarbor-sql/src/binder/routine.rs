@@ -895,7 +895,6 @@ impl RoutineStmt {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             table_layout: None,
-            ctas_execute: None,
             schema_elements: Vec::new(),
             overriding: self.overriding,
             byte_start: self.byte_start,

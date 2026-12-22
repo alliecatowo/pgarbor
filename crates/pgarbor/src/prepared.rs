@@ -246,11 +246,6 @@ impl Session {
         }
         let env = self.refresh_env()?;
         let (bound, param_types, columns, notices) = match raw.as_ref() {
-            // PG analyzes a utility statement only when it runs: nothing to bind or describe yet.
-            Some(r) if r.ctas_execute.is_some() => {
-                let placeholder = BoundStatement::Noop { tag: "CREATE TABLE AS".to_string(), notices: Vec::new() };
-                (Some(placeholder), Vec::new(), None, Vec::new())
-            }
             Some(r) => {
                 let out = {
                     let ctx = self.bind_context(&env, declared.to_vec())?;
@@ -306,8 +301,7 @@ impl Session {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
             let version_changed = ps.catalog_version != new_version;
             match ps.raw.as_ref() {
-                // CREATE TABLE AS EXECUTE binds when it runs, not before.
-                Some(raw) if raw.ctas_execute.is_none() && version_changed && needs_rebind(ps, snap) => {
+                Some(raw) if version_changed && needs_rebind(ps, snap) => {
                     let mut out = {
                         let ctx = self.bind_context(&env, ps.declared.clone())?;
                         pgarbor_sql::bind(raw, &ctx)?
