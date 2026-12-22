@@ -930,7 +930,8 @@ mod tests {
             vec![1],
         );
         let (_, env) = testing::run(&mut kv, &env, |t| t.grant_object_privileges(&spec, false))?;
-        assert_eq!(stored_acl(&env, oid)?, None);
+        // Written out from then on, although it is the default.
+        assert_eq!(stored_acl(&env, oid)?, Some(acl::acldefault(AclObject::Table, POSTGRES)?));
         let col = env
             .snapshot()
             .relation(oid)
