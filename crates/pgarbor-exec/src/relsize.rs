@@ -70,6 +70,11 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
     if !main_fork {
         return Ok(bytes(0));
     }
+    // Measuring a table reads all its rows; with no index there is nothing to add up.
+    let snapshot = ex.cx.se.env.snapshot();
+    if name == "pg_indexes_size" && builtin::system_rel(oid).is_none() && snapshot.indexes_of(oid).is_empty() {
+        return Ok(bytes(0));
+    }
     let pages = match kind {
         // Only a table has indexes; every other kind is its main fork alone.
         RelKind::Index if name != "pg_indexes_size" => index_pages(ex, oid)?,

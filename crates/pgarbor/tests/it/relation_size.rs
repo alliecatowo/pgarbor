@@ -80,3 +80,16 @@ fn sizes_without_indexes_do_not_evaluate_index_expressions() {
     let got = rows(&mut s, "SELECT pg_relation_size('h'), pg_table_size('h'), pg_relation_size('h_a')");
     assert_eq!(got, vec![vec![Datum::Int8(8192), Datum::Int8(8192), Datum::Int8(16384)]]);
 }
+
+#[test]
+fn a_table_without_indexes_has_no_index_size() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE plain(a text); CREATE TABLE empty()");
+    execute(&mut s, "INSERT INTO plain SELECT repeat('x', 1000) FROM generate_series(1, 20)");
+    let got = rows(&mut s, "SELECT pg_indexes_size('plain'), pg_indexes_size('empty')");
+    assert_eq!(got, vec![vec![Datum::Int8(0), Datum::Int8(0)]]);
+    execute(&mut s, "CREATE INDEX ON plain(a)");
+    let got = rows(&mut s, "SELECT pg_indexes_size('plain') > 0");
+    assert_eq!(got, vec![vec![Datum::Bool(true)]]);
+}
