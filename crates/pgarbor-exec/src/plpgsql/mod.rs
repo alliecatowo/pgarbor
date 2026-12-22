@@ -161,6 +161,7 @@ pub fn call_function(
     check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), rejection)?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
+    interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.retset = f.retset;
     interp.is_procedure = f.kind == FuncKind::Procedure;
     interp.ret_type = result_type;
@@ -299,6 +300,7 @@ pub fn call_procedure(
     check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), return_value_rejection(false, has_out, true, true))?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
+    interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.is_procedure = true;
     interp.ret_type = TypeId::of(oids::VOID);
     interp.atomic = !nonatomic;
@@ -353,6 +355,7 @@ pub(crate) fn call_trigger(
     cx.check_interrupts()?;
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::TRIGGER);
     interp.push_scope(Some(f.name.clone()));
     for (name, image) in [("old", old), ("new", new)] {
@@ -389,6 +392,9 @@ pub(crate) fn call_trigger(
     let caller_view = cx.stmt.view.clone();
     if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
         cx.stmt.view = None;
+    } else if cx.stmt.view.is_none() {
+        // AFTER triggers: a non-volatile function reads as the calling statement did.
+        cx.stmt.view = cx.stmt.trigger_view.clone();
     }
     TRIGGER_DEPTH.with(|depth| depth.set(depth.get() + 1));
     let result = interp.run_block_top(cx, &ast.block);
@@ -432,6 +438,7 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
     cx.check_interrupts()?;
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);
     interp.push_scope(Some(f.name.clone()));
     for (name, value) in [("tg_event", event), ("tg_tag", tag)] {

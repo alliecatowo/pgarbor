@@ -79,6 +79,8 @@ pub struct Interp {
     pub sig: String,
     pub fname: String,
     pub fn_oid: Oid,
+    /// The function is STABLE or IMMUTABLE: its statements may not write.
+    pub read_only: bool,
     pub options: PlOptions,
     pub vars: Rc<RefCell<Vec<Var>>>,
     pub scopes: Rc<RefCell<Vec<Scope>>>,
@@ -135,6 +137,7 @@ impl Interp {
             sig,
             fname,
             fn_oid,
+            read_only: false,
             options,
             vars: Rc::new(RefCell::new(Vec::new())),
             scopes: Rc::new(RefCell::new(Vec::new())),

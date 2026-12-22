@@ -347,6 +347,9 @@ pub struct StmtState {
     /// Read view of the statement being executed: query scans read through it, so they do not see
     /// the statement's own writes. `None` = read the latest writes.
     pub view: Option<pgarbor_core::overlay::ReadView>,
+    /// The read view of the statement whose AFTER triggers are firing: STABLE and IMMUTABLE trigger
+    /// functions read through it.
+    pub trigger_view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The execution context (module docs).
