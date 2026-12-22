@@ -438,6 +438,7 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
     let ctx = ExprCtx { aggs_ok: false, windows_ok: false, srf_ok: false, ..ec };
     let mut idxs: Vec<usize> = Vec::with_capacity(exprs.len());
     for e in exprs {
+        let arg_pos = b.pos(e);
         let bound = bind_expr(b, e, ctx)?;
         let scope = b.scope_mut()?;
         let found = scope.pending_grouping.iter().position(|x| *x == bound);
@@ -445,6 +446,7 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
             Some(i) => i,
             None => {
                 scope.pending_grouping.push(bound);
+                scope.pending_grouping_pos.push(arg_pos);
                 scope.pending_grouping.len() - 1
             }
         };
@@ -776,6 +778,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         Ok(crate::bind(&crate::parse_one(sql)?, &ctx)?.statement)
     }

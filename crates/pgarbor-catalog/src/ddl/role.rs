@@ -582,8 +582,10 @@ impl<'a> CatalogTxn<'a> {
         }))?;
         self.record_created(ObjectAddress::new(ObjClass::Role, oid));
 
+        // OID 0 in the clause lists is the role being created (see `CreateRoleSpec`).
+        let own = |r: Oid| if r == 0 { oid } else { r };
         // IN ROLE: the new role becomes a member of each.
-        for &r in &spec.in_roles {
+        for r in spec.in_roles.iter().map(|&r| own(r)) {
             if attrs(&self.data, r).is_none() {
                 return Err(errors::cache_lookup_failed("role", r));
             }
@@ -598,10 +600,12 @@ impl<'a> CatalogTxn<'a> {
         }
 
         if !spec.members.is_empty() {
-            add_role_mems(self, cur, oid, &spec.members, 0, GrantOpts::default())?;
+            let members: Vec<Oid> = spec.members.iter().map(|&r| own(r)).collect();
+            add_role_mems(self, cur, oid, &members, 0, GrantOpts::default())?;
         }
         if !spec.admins.is_empty() {
-            add_role_mems(self, cur, oid, &spec.admins, 0, GrantOpts { admin: Some(true), ..GrantOpts::default() })?;
+            let admins: Vec<Oid> = spec.admins.iter().map(|&r| own(r)).collect();
+            add_role_mems(self, cur, oid, &admins, 0, GrantOpts { admin: Some(true), ..GrantOpts::default() })?;
         }
         Ok(oid)
     }

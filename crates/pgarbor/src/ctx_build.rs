@@ -217,6 +217,7 @@ impl Session {
             io_config: guc_derive::io_config(&self.guc)?,
             statement_timestamp: self.txn_timestamp(),
             declared_params: declared,
+            transform_null_equals: guc_derive::transform_null_equals(&self.guc)?,
         })
     }
 

@@ -490,9 +490,9 @@ pub struct CreateRoleSpec {
     /// rejects anything else (22023 `password is not hashed`: PGArbor-specific guard).
     pub password: Option<String>,
     pub valid_until: Option<i64>,
-    /// `IN ROLE a, b` (make the new role a member of these).
+    /// `IN ROLE a, b` (make the new role a member of these). OID 0 names the role being created.
     pub in_roles: Vec<Oid>,
-    /// `ROLE a, b` (make these members of the new role).
+    /// `ROLE a, b` (make these members of the new role). OID 0 names the role being created.
     pub members: Vec<Oid>,
     /// `ADMIN a, b` (members WITH ADMIN OPTION).
     pub admins: Vec<Oid>,

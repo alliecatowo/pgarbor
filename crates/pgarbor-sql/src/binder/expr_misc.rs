@@ -778,6 +778,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let raw = crate::parse_one(
             r#"SELECT COLLATION FOR (NULL::text), COLLATION FOR ('a' COLLATE "C"), COLLATION FOR ('a')"#,

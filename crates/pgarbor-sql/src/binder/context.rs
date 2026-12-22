@@ -42,6 +42,9 @@ pub struct BindContext<'a> {
     /// is the type of `$i+1`; OID 0 (or `unknown`) = infer. May be shorter than the number of
     /// parameters the statement uses. `PREPARE name (t1, t2)` fills this too.
     pub declared_params: Vec<TypeId>,
+    /// Session `transform_null_equals`: `expr = NULL` (a bare NULL literal on either side of `=`)
+    /// binds as `expr IS NULL`. Sites without a session pass `false`.
+    pub transform_null_equals: bool,
 }
 
 /// Result of binding one statement.
