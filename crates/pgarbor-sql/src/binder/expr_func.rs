@@ -617,6 +617,17 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
 }
 
+/// Position of the `substr` keyword of a `substr(...)` call. sqlparser spans a `Substring` from its
+/// first argument, so the keyword is found by stepping back over the `(` (and any blanks) before it.
+fn substr_keyword_pos(b: &Binder, e: &Expr) -> Option<u32> {
+    let Expr::Substring { expr, .. } = e else { return None };
+    let start = b.src.byte_offset(sqlparser::ast::Spanned::span(&**expr).start)?;
+    let head = b.src.text().get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    let kw = head.len().checked_sub("substr".len())?;
+    let tok = head.get(kw..)?;
+    tok.eq_ignore_ascii_case("substr").then(|| b.src.pos_of_byte(kw))
+}
+
 /// `Extract`, `Substring`, `Position`, `Overlay`, `Trim`, `Ceil`, `Floor` forms (module docs
 /// "Special syntax"). `e` is the whole `Expr`; only those variants are passed.
 pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
@@ -655,7 +666,9 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            pg_call(b, name, args, pos, ec)
+            // The `SUBSTR(...)` spelling is a plain function call in PG: its errors point at the name.
+            let name_pos = if *shorthand { substr_keyword_pos(b, e).or(pos) } else { pos };
+            pg_call(b, name, args, name_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
@@ -816,7 +829,20 @@ fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
 
 /// `ROW(..)`: like [`plain_exprs`], but `t.*` arguments expand to the columns of `t`
 /// (PG `transformExpressionList` expands `A_Star` references for a row constructor).
-fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+/// A `ROW(...)` keyword call used as a comparison operand: its unknown-typed fields stay unresolved so
+/// the row-wise operator forms resolve them (`ROW(1,NULL) = ROW(1,2)`). `None` for any other call.
+pub(super) fn bind_row_keyword_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    let Expr::Function(f) = e else { return Ok(None) };
+    let [sqlparser::ast::ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return Ok(None) };
+    let plain = id.quote_style.is_none() && id.value.eq_ignore_ascii_case("row");
+    if !plain || f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
+        return Ok(None);
+    }
+    let pos = b.pos(e);
+    bind_row_call(b, f, pos, ec, true).map(Some)
+}
+
+fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx, keep_unknown: bool) -> Result<BoundExpr> {
     let list = match &f.args {
         FunctionArguments::None => return expr_misc::row_from_args(b, Vec::new()),
         FunctionArguments::Subquery(_) => return Err(diag::syntax("syntax error", pos)),
@@ -838,6 +864,9 @@ fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) ->
             }
             _ => return Err(diag::syntax("syntax error", pos)),
         }
+    }
+    if keep_unknown {
+        return Ok(expr_misc::row_keep_unknown(out));
     }
     expr_misc::row_from_args(b, out)
 }
@@ -900,7 +929,7 @@ fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u
         }
         "grouping" => expr_agg::bind_grouping(b, f, ec)?,
         "merge_action" => super::merge::bind_merge_action(b, f, pos)?,
-        "row" => bind_row_call(b, f, pos, ec)?,
+        "row" => bind_row_call(b, f, pos, ec, false)?,
         "array" => match &f.args {
             FunctionArguments::Subquery(q) => expr_sublink::bind_array_subquery(b, q, ec)?,
             _ => return Ok(None),

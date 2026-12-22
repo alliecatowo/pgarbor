@@ -241,6 +241,13 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
 }
 
+/// A `ROW` constructor over bound arguments whose unknown-typed fields stay unresolved.
+pub fn row_keep_unknown(bound: Vec<BoundArg>) -> BoundExpr {
+    let args: Vec<BoundExpr> = bound.into_iter().map(|a| a.expr).collect();
+    let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD))
+}
+
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
