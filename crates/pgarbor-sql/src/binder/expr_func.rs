@@ -1048,7 +1048,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(name);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(name.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1058,7 +1058,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(id);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
