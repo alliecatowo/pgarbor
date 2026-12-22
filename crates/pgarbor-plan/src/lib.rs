@@ -32,6 +32,7 @@ pub mod cte;
 pub mod explain;
 pub mod explain_fmt;
 mod func_rows;
+mod hash_side;
 pub mod index;
 pub mod inherit;
 pub mod inline;
