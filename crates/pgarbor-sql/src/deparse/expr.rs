@@ -207,11 +207,12 @@ pub(super) enum ArithRank {
     Multiplicative,
 }
 
-fn arith_rank(op: &OpExpr) -> Option<ArithRank> {
+/// The rank goes by the name as printed (PG `get_simple_binary_op_name`): `OPERATOR(s.*)` is not `*`.
+fn arith_rank(ctx: &DeparseCtx, op: &OpExpr) -> Option<ArithRank> {
     if op.args.len() != 2 {
         return None;
     }
-    match op.op.name.as_str() {
+    match op_name(ctx, &op.op).ok()?.as_str() {
         "+" | "-" => Some(ArithRank::Additive),
         "*" | "/" | "%" => Some(ArithRank::Multiplicative),
         _ => None,
@@ -230,12 +231,12 @@ fn casts_length(c: &CastExpr, target: TypeId) -> bool {
 }
 
 /// `e` reads unambiguously under `parent` without parentheses (PG `isSimpleNode`).
-fn is_simple(e: &BoundExpr, parent: Parent) -> bool {
+fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
     let under_bool = matches!(parent, Parent::Bool(_));
     match &e.kind {
         ExprKind::Op(op) => match parent {
             Parent::Op { rank: Some(outer), first } => {
-                arith_rank(op).is_some_and(|inner| inner > outer || (inner == outer && first))
+                arith_rank(ctx, op).is_some_and(|inner| inner > outer || (inner == outer && first))
             }
             _ => under_bool,
         },
@@ -248,8 +249,8 @@ fn is_simple(e: &BoundExpr, parent: Parent) -> bool {
         | ExprKind::IsJson(_) => under_bool,
         ExprKind::Bool(b) => bool_is_simple(b.op, parent),
         ExprKind::ScalarArrayOp(_) | ExprKind::RowCompare(_) | ExprKind::Collate(_) | ExprKind::SubPlan(_) => false,
-        ExprKind::Cast(c) => cast_is_call(c, e.ty) || is_simple(&c.arg, Parent::Other),
-        ExprKind::CoerceToDomain(c) => is_simple(&c.arg, Parent::Other),
+        ExprKind::Cast(c) => cast_is_call(c, e.ty) || is_simple(ctx, &c.arg, Parent::Other),
+        ExprKind::CoerceToDomain(c) => is_simple(ctx, &c.arg, Parent::Other),
         _ => true,
     }
 }
@@ -265,7 +266,7 @@ fn bool_is_simple(op: BoolOp, parent: Parent) -> bool {
 /// An operand with the parentheses `PRETTY_PAREN` needs around it; without that flag every construct
 /// brings its own. `convert` writes an implicit conversion out (see [`argument`]).
 pub(super) fn operand(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent, convert: bool, out: &mut String) -> Result<()> {
-    let parens = ctx.opts.pretty_paren && !is_simple(e, parent);
+    let parens = ctx.opts.pretty_paren && !is_simple(ctx, e, parent);
     if parens {
         out.push('(');
     }
@@ -363,7 +364,7 @@ fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, two_step: bool, o
     own_paren(ctx, '(', out);
     // A length coercion is a call of its own around the conversion, and each of the two parenthesizes
     // the operand: `((a || b))::character varying(3)`.
-    let twice = ctx.opts.pretty_paren && two_step && !is_simple(arg, Parent::Other);
+    let twice = ctx.opts.pretty_paren && two_step && !is_simple(ctx, arg, Parent::Other);
     if twice {
         out.push('(');
     }
@@ -761,7 +762,7 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
 
 fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
     let name = op_name(ctx, &op.op)?;
-    let rank = arith_rank(op);
+    let rank = arith_rank(ctx, op);
     own_paren(ctx, '(', out);
     match op.args.as_slice() {
         [l, r] => {

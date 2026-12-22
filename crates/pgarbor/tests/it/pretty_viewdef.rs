@@ -82,3 +82,19 @@ fn wrap_column_fills_lines() {
     assert_eq!(definition(&mut s, query, "0"), " SELECT n,\n    label,\n    n + 1 AS x,\n    arr\n   FROM nums;");
     assert_eq!(definition(&mut s, query, "1000"), " SELECT n, label, n + 1 AS x, arr\n   FROM nums;");
 }
+
+#[test]
+fn a_qualified_operator_is_not_arithmetic() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE SCHEMA ops");
+    execute(&mut s, "CREATE OPERATOR ops.* (leftarg = int4, rightarg = int4, function = int4pl)");
+    for expr in [
+        "(n OPERATOR(ops.*) n) + n",
+        "n OPERATOR(ops.*) (n + n)",
+        "(n + n) OPERATOR(ops.*) n",
+        "(n * n) OPERATOR(ops.*) n",
+        "(n OPERATOR(ops.*) n) OPERATOR(ops.*) n",
+    ] {
+        assert_eq!(pretty(&mut s, expr), expr);
+    }
+}
