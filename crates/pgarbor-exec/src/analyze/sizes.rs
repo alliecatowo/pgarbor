@@ -8,6 +8,7 @@
 use pgarbor_catalog::model::stats::{index_pages, IndexStats, RelationStats};
 use pgarbor_catalog::model::{IndexMethod, RelKind};
 use pgarbor_common::{Oid, Result};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::physical::value_size;
 use pgarbor_types::Datum;
 
@@ -16,7 +17,7 @@ use crate::context::ExecContext;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
-use crate::{error, eval};
+use crate::error;
 
 /// Rows read to estimate the width of an index entry.
 const WIDTH_SAMPLE: usize = 300;
@@ -39,30 +40,59 @@ pub(crate) enum Origin {
     Rebuilt,
 }
 
-/// The average width of an entry of `idx`, over the first rows of the table.
+/// Sums entry widths of one index over its first rows.
+#[derive(Default)]
+pub(crate) struct KeyWidth {
+    entries: usize,
+    bytes: usize,
+}
+
+impl KeyWidth {
+    pub(crate) fn full(&self) -> bool {
+        self.entries >= WIDTH_SAMPLE
+    }
+
+    /// Count one entry, given the values of its key columns followed by its INCLUDE columns.
+    pub(crate) fn add<'a>(&mut self, ex: &mut Executor, idx: &IndexDesc, values: impl Iterator<Item = &'a Datum>) -> Result<()> {
+        self.entries += 1;
+        for (key, value) in idx.keys.iter().chain(&idx.include).zip(values) {
+            if !value.is_null() {
+                self.bytes += value_size(&ex.se().env, key.ty.oid, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn average(&self) -> usize {
+        self.bytes / self.entries.max(1)
+    }
+}
+
+/// The average width of an entry of an index whose build does not hand over its key values. Index
+/// expressions and predicates are not run again, as their functions may have effects: an expression
+/// counts as its type's length, or PostgreSQL's 32-byte guess for a variable one.
 pub(crate) fn key_size(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<usize> {
     let mut cursor = HeapCursor::new(td.oid);
-    let (mut entries, mut bytes) = (0, 0);
-    for _ in 0..WIDTH_SAMPLE {
-        let Some((_, row)) = cursor.next(ex, td, None)? else { break };
-        if let Some(p) = &idx.predicate {
-            if eval::eval_bool3(ex, p, &row)? != Some(true) {
-                continue;
-            }
-        }
-        entries += 1;
-        for key in idx.keys.iter().chain(&idx.include) {
-            let value = match (&key.expr, key.column) {
-                (Some(e), _) => eval::eval(ex, e, &row)?,
-                (None, Some(attnum)) => slot(&row, attnum),
-                (None, None) => Datum::Null,
-            };
-            if !value.is_null() {
-                bytes += value_size(&ex.se().env, key.ty.oid, &value)?;
-            }
-        }
+    let mut width = KeyWidth::default();
+    let mut expressions = 0;
+    for key in idx.keys.iter().filter(|k| k.expr.is_some()) {
+        let len = TypeEnv::type_info(&ex.se().env, key.ty.oid).map_or(-1, |t| t.len);
+        expressions += usize::try_from(len).ok().filter(|l| *l > 0).unwrap_or(32);
     }
-    Ok(bytes / entries.max(1))
+    while !width.full() {
+        let Some((_, row)) = cursor.next(ex, td, None)? else { break };
+        let values: Vec<Datum> = idx
+            .keys
+            .iter()
+            .chain(&idx.include)
+            .map(|key| match (&key.expr, key.column) {
+                (None, Some(attnum)) => slot(&row, attnum),
+                _ => Datum::Null,
+            })
+            .collect();
+        width.add(ex, idx, values.iter())?;
+    }
+    Ok(width.average() + expressions)
 }
 
 fn put_index(stats: &mut RelationStats, index: Oid, pages: i32, tuples: f32) {
