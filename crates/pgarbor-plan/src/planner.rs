@@ -198,27 +198,10 @@ pub fn output_columns(q: &BoundQuery) -> Vec<ColumnDesc> {
 /// Result columns of a DML / CTAS statement (`Plan::output`).
 fn dml_output(stmt: &BoundStatement) -> Vec<ColumnDesc> {
     match stmt {
-        BoundStatement::Insert(ins) => returning_columns(&ins.returning, ins.target.oid, 1),
-        BoundStatement::Update(upd) => returning_columns(&upd.returning, upd.target.oid, upd.target_rt),
-        BoundStatement::Delete(del) => returning_columns(&del.returning, del.target.oid, del.target_rt),
-        BoundStatement::Merge(m) => m
-            .returning
-            .iter()
-            .filter(|e| !e.junk)
-            .map(|e| {
-                let (table_oid, column_attnum) = match &e.expr.kind {
-                    ExprKind::Column(c)
-                        if c.levels_up == 0
-                            && (c.rt_index == m.target_rt || c.rt_index == m.old_rt || c.rt_index == m.new_rt)
-                            && c.attnum > 0 =>
-                    {
-                        (m.target.oid, c.attnum)
-                    }
-                    _ => (0, 0),
-                };
-                ColumnDesc { name: e.name.clone(), type_id: e.expr.ty, table_oid, column_attnum }
-            })
-            .collect(),
+        BoundStatement::Insert(ins) => returning_columns(&ins.returning),
+        BoundStatement::Update(upd) => returning_columns(&upd.returning),
+        BoundStatement::Delete(del) => returning_columns(&del.returning),
+        BoundStatement::Merge(m) => returning_columns(&m.returning),
         BoundStatement::CreateTableAs(ctas) => ctas
             .table
             .columns
@@ -229,17 +212,16 @@ fn dml_output(stmt: &BoundStatement) -> Vec<ColumnDesc> {
     }
 }
 
-/// RETURNING columns: plain references to the target table report its OID and attnum.
-fn returning_columns(entries: &[TargetEntry], table: Oid, target_rt: u32) -> Vec<ColumnDesc> {
+/// RETURNING columns report the table column the binder traced them to, as query outputs do.
+fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
     entries
         .iter()
         .filter(|e| !e.junk)
-        .map(|e| {
-            let (table_oid, column_attnum) = match &e.expr.kind {
-                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == target_rt && c.attnum > 0 => (table, c.attnum),
-                _ => (0, 0),
-            };
-            ColumnDesc { name: e.name.clone(), type_id: e.expr.ty, table_oid, column_attnum }
+        .map(|e| ColumnDesc {
+            name: e.name.clone(),
+            type_id: e.expr.ty,
+            table_oid: e.origin.map(|o| o.table).unwrap_or(0),
+            column_attnum: e.origin.map(|o| o.attnum).unwrap_or(0),
         })
         .collect()
 }
@@ -298,18 +280,38 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
 
 /// Leaf scans (module docs, `Scan`).
 fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Result<PlanNode> {
-    match &scan.source {
-        ScanSource::Table { table, is_virtual } => {
-            if !*is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
-                return crate::inherit::plan_inherited_scan(st, lp, scan, table);
+    let processed;
+    let source = match &scan.source {
+        ScanSource::Sample { table, sample } => {
+            let mut sample = sample.clone();
+            for e in sample.exprs_mut() {
+                let folded = crate::simplify::simplify_expr(st, e.clone())?;
+                *e = subplan::process_sublinks(st, folded)?;
             }
-            if !*is_virtual {
+            processed = ScanSource::Sample { table: table.clone(), sample };
+            &processed
+        }
+        other => other,
+    };
+    match source {
+        ScanSource::Table { .. } | ScanSource::Sample { .. } => {
+            let (table, is_virtual) = match source {
+                ScanSource::Table { table, is_virtual } => (table, *is_virtual),
+                ScanSource::Sample { table, .. } => (table, false),
+                _ => return Err(PgError::internal("not a base table scan")),
+            };
+            if !is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
+                let mut inherited = scan.clone();
+                inherited.source = source.clone();
+                return crate::inherit::plan_inherited_scan(st, lp, &inherited, table);
+            }
+            if !is_virtual {
                 st.note_relation(table.oid);
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
-                source: scan.source.clone(),
+                source: source.clone(),
                 quals,
                 with_rowid: scan.with_rowid,
             };

@@ -23,8 +23,9 @@
 //! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
-use crate::session::{ActivityRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
-use pgarbor_common::{Oid, PgError, Result};
+use crate::acl::RoleGraph;
+use crate::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Array, Datum};
 
@@ -65,6 +66,14 @@ pub const NAMES: &[&str] = &[
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
     "pg_get_wal_summarizer_state",
+    "pgarbor_current_branch",
+    "pgarbor_branches",
+    "pgarbor_create_branch",
+    "pgarbor_rename_branch",
+    "pgarbor_delete_branch",
+    "pgarbor_reset_branch",
+    "pgarbor_reset_branch_to_snapshot",
+    "pgarbor_create_snapshot",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -90,12 +99,16 @@ pub const SET_NAMES: &[&str] = &[
     "pg_get_publication_tables",
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
+    "pgarbor_branches",
 ];
 
 /// Scalar dispatch on `proc.name`.
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match proc.name {
+        "pgarbor_current_branch" => Ok(ctx.session.current_branch()?.map_or(Datum::Null, Datum::text)),
+        "pgarbor_create_branch" | "pgarbor_rename_branch" | "pgarbor_delete_branch" | "pgarbor_reset_branch"
+        | "pgarbor_reset_branch_to_snapshot" | "pgarbor_create_snapshot" => branch_admin(ctx, proc.name, args),
         "current_user" | "getpgusername" => role_name(ctx, ctx.env.current_user()),
         "session_user" => role_name(ctx, ctx.env.session_user()),
         // No authentication-method name is tracked (PG prints `scram-sha-256:alice`): NULL in v1.
@@ -123,6 +136,49 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
     }
 }
 
+/// The branch administration functions: superuser or owner of the current database only. They are not
+/// transactional, so the engine also refuses them inside a transaction block.
+fn branch_admin(ctx: &CatalogCallCtx, function: &str, args: &[Datum]) -> Result<Datum> {
+    let mut texts = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            Datum::Text(t) => texts.push(t.to_string()),
+            Datum::Null => return Ok(Datum::Null),
+            _ => return Err(PgError::internal(format!("{function}: argument is not text"))),
+        }
+    }
+    let snap = ctx.env.snapshot();
+    let database = ctx.env.database();
+    let owner = snap
+        .database(database)
+        .ok_or_else(|| PgError::internal(format!("database with OID {database} does not exist")))?
+        .owner;
+    if !RoleGraph::build(snap, database)?.has_privs_of_role(ctx.env.current_user(), owner)? {
+        return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for function {function}"))
+            .with_detail("Only superusers and the owner of the current database may change branches."));
+    }
+    let mut texts = texts.into_iter();
+    let mut next = || texts.next();
+    let missing = || PgError::internal(format!("{function}: missing argument"));
+    let name = next().ok_or_else(missing)?;
+    let second = next();
+    let (op, result) = match function {
+        "pgarbor_create_branch" => (BranchOp::Create { name: name.clone(), from: second, snapshot: next() }, name),
+        "pgarbor_delete_branch" => (BranchOp::Delete { name: name.clone() }, name),
+        "pgarbor_reset_branch" => (BranchOp::Reset { name: name.clone(), from: second, snapshot: None }, name),
+        other => {
+            let second = second.ok_or_else(missing)?;
+            match other {
+                "pgarbor_rename_branch" => (BranchOp::Rename { name, new_name: second.clone() }, second),
+                "pgarbor_create_snapshot" => (BranchOp::Snapshot { branch: name, label: second.clone() }, second),
+                _ => (BranchOp::Reset { name: name.clone(), from: None, snapshot: Some(second) }, name),
+            }
+        }
+    };
+    ctx.session.branch_admin(op)?;
+    Ok(Datum::text(result))
+}
+
 /// Set-returning dispatch.
 // CONTRACT
 pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
@@ -131,6 +187,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_stat_get_activity" => activity_records(ctx, proc, arg_int4(args, 0)?),
         "pg_lock_status" => Ok(ctx.session.locks()?.iter().map(lock_record).collect()),
         "pg_cursor" => Ok(ctx.session.cursors()?.into_iter().map(cursor_record).collect()),
+        "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
         "pg_available_extensions" => extension_records(ctx, false),
         "pg_available_extension_versions" => extension_records(ctx, true),
@@ -259,6 +316,18 @@ fn lock_record(l: &LockRow) -> Datum {
         Datum::Bool(l.granted),
         Datum::Bool(l.fastpath),
         opt_ts(l.waitstart),
+    ])
+}
+
+/// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
+fn branch_record(b: BranchRow) -> Datum {
+    Datum::Record(vec![
+        Datum::text(b.name),
+        b.parent.map_or(Datum::Null, Datum::text),
+        Datum::TimestampTz(b.created),
+        b.fork_point.map_or(Datum::Null, Datum::Int8),
+        Datum::Int8(b.size_bytes),
+        Datum::Bool(b.is_default),
     ])
 }
 

@@ -99,9 +99,35 @@ pub fn unsupported_directory_format(version: u32) -> PgError {
         .with_hint("This file was written by a newer PGArbor.")
 }
 
-/// XX001 `unsupported branch record format version <v>`.
+/// XX001 `unsupported branch record format version <v>` hint `This file was written by a newer PGArbor.`
 pub fn unsupported_record_format(version: u8) -> PgError {
     PgError::corruption(format!("unsupported branch record format version {version}"))
+        .with_hint("This file was written by a newer PGArbor.")
+}
+
+/// 55000 `branch "<name>" has no fork point`: it was not created from another branch.
+pub fn no_fork_point(name: &str) -> PgError {
+    PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("branch \"{name}\" has no fork point"))
+        .with_detail("The branch was not created from another branch.")
+}
+
+/// 55000 `the fork point of branch "<name>" is not recorded`: an older PGArbor version changed the
+/// branch without keeping the state it started from.
+pub fn fork_not_recorded(name: &str) -> PgError {
+    PgError::new(
+        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("the fork point of branch \"{name}\" is not recorded"),
+    )
+    .with_detail("The branch was first changed by a PGArbor version that did not keep fork points.")
+}
+
+/// 55000 `the fork point of branch "<name>" was released`.
+pub fn fork_released(name: &str) -> PgError {
+    PgError::new(
+        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("the fork point of branch \"{name}\" was released"),
+    )
+    .with_detail("Its data was given up to free space, so changes since the fork can no longer be listed.")
 }
 
 /// 22023 `invalid branch handle file "<path>": <reason>`.

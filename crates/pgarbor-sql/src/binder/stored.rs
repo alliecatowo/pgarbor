@@ -134,6 +134,7 @@ fn relation_range(rel: &Relation) -> (RangeKind, Vec<RangeColumn>) {
         rel_kind: rel.kind.clone(),
         only: false,
         pseudo: None,
+        sample: None,
     };
     (kind, columns)
 }
@@ -186,6 +187,7 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
         rel_kind: RelKind::Table,
         only: false,
         pseudo: None,
+        sample: None,
     };
     push_table_scope(b, table_name, kind, cols)
 }

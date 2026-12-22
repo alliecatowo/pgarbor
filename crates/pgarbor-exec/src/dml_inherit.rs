@@ -68,7 +68,7 @@ pub fn update_member(
     input: &[Datum],
     member: Oid,
     rowid: u64,
-) -> Result<Option<(Oid, Vec<Datum>)>> {
+) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     let Some(old_member) = lock_member(ex, &mtd, rowid)? else { return Ok(None) };
     let old_parent = partition::convert_row(&mtd, td, &old_member);
@@ -108,11 +108,11 @@ pub fn update_member(
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
-        return Ok(Some((leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
+        return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
     let hint = if has_trigger { None } else { Some(modified.as_slice()) };
     let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated)?;
-    Ok(Some((member, partition::convert_row(&mtd, td, &stored))))
+    Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }
 
 /// DELETE one row of member `member`; returns the deleted image in the target's layout.

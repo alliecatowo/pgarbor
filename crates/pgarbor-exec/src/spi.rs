@@ -173,6 +173,11 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     if name.eq_ignore_ascii_case("session_authorization") {
         return Err(PgError::unimplemented("EXE-06", "set_config('session_authorization') or SET inside a function"));
     }
+    if name.eq_ignore_ascii_case("default_text_search_config") {
+        let value = cx.se.env.ts_config_setting(value)?;
+        cx.se.guc.set_resolved(name, &value, local)?;
+        return Ok(value);
+    }
     if !name.eq_ignore_ascii_case("role") {
         let new_value = cx.se.guc.set(name, value, local)?;
         refresh_search_path(cx, name)?;

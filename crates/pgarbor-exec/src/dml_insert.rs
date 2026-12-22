@@ -43,6 +43,8 @@ pub struct InsertedRow {
     /// Relation that stored the row (the leaf partition for a routed insert; amendment pgarbor-exec-11).
     pub table: pgarbor_common::Oid,
     pub rowid: u64,
+    /// The row `ON CONFLICT DO UPDATE` changed; `None` for an inserted row.
+    pub old: Option<Vec<Datum>>,
     /// Full stored image (`ncols` slots): the RETURNING input.
     pub row: Vec<Datum>,
 }
@@ -153,14 +155,17 @@ pub fn insert_input_row(
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(ex, &leaf, conflict, leaf_row, conflict_state)? {
-                ConflictOutcome::Inserted { rowid, row } | ConflictOutcome::Updated { rowid, row } => {
-                    Ok(Some(InsertedRow { table: leaf.oid, rowid, row: back(&row) }))
+                ConflictOutcome::Inserted { rowid, row } => {
+                    Ok(Some(InsertedRow { table: leaf.oid, rowid, old: None, row: back(&row) }))
+                }
+                ConflictOutcome::Updated { rowid, old, row } => {
+                    Ok(Some(InsertedRow { table: leaf.oid, rowid, old: Some(back(&old)), row: back(&row) }))
                 }
                 ConflictOutcome::Skipped => Ok(None),
             },
             None => {
                 let rowid = insert_row_ref(ex, &leaf, &leaf_row)?;
-                Ok(Some(InsertedRow { table: leaf.oid, rowid, row: back(&leaf_row) }))
+                Ok(Some(InsertedRow { table: leaf.oid, rowid, old: None, row: back(&leaf_row) }))
             }
         };
     }
@@ -171,14 +176,15 @@ pub fn insert_input_row(
     }
     match &spec.on_conflict {
         Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, conflict, row, conflict_state)? {
-            ConflictOutcome::Inserted { rowid, row } | ConflictOutcome::Updated { rowid, row } => {
-                Ok(Some(InsertedRow { table: td.oid, rowid, row }))
+            ConflictOutcome::Inserted { rowid, row } => Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row })),
+            ConflictOutcome::Updated { rowid, old, row } => {
+                Ok(Some(InsertedRow { table: td.oid, rowid, old: Some(old), row }))
             }
             ConflictOutcome::Skipped => Ok(None),
         },
         None => {
             let rowid = insert_row_ref(ex, td, &row)?;
-            Ok(Some(InsertedRow { table: td.oid, rowid, row }))
+            Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row }))
         }
     }
 }

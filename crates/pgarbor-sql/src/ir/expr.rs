@@ -255,12 +255,27 @@ pub struct CastExpr {
 
 /// Domain constraint enforcement after the cast to the domain's base type (PG `CoerceToDomain`).
 /// The executor looks up NOT NULL / CHECK constraints of `domain` in the catalog snapshot.
+///
+/// `domain` may also be an array or composite type with a domain somewhere inside: the node then
+/// stands for a literal of that type (`'(-1,x)'::comp`), whose parts PG checks in the input function.
+/// `arg` already has the type of the node, so nothing is printed for it when deparsing.
+///
+/// `PartialEq` IGNORES `pos`, like [`ColumnRef`].
 // CONTRACT
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct CoerceToDomain {
     pub arg: BoundExpr,
     pub domain: Oid,
     pub form: CoercionForm,
+    /// Position of the literal, for the container form only (PG reports no position for a plain
+    /// domain coercion).
+    pub pos: Option<u32>,
+}
+
+impl PartialEq for CoerceToDomain {
+    fn eq(&self, other: &CoerceToDomain) -> bool {
+        self.arg == other.arg && self.domain == other.domain && self.form == other.form
+    }
 }
 
 /// `expr COLLATE name`. v1 treats every collation as code-point order; the node is kept for

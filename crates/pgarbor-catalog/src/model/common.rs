@@ -40,6 +40,7 @@ pub mod class_oid {
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
     pub const PG_EVENT_TRIGGER: Oid = 3466;
+    pub const PG_TS_DICT: Oid = 3600;
     pub const PG_TRANSFORM: Oid = 3576;
 }
 
@@ -79,6 +80,7 @@ pub enum ObjClass {
     Conversion,
     TsConfig,
     EventTrigger,
+    TsDictionary,
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
 }
@@ -112,6 +114,7 @@ impl ObjClass {
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
             ObjClass::EventTrigger => PG_EVENT_TRIGGER,
+            ObjClass::TsDictionary => PG_TS_DICT,
             ObjClass::Transform => PG_TRANSFORM,
         }
     }
@@ -144,6 +147,7 @@ impl ObjClass {
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
             PG_EVENT_TRIGGER => ObjClass::EventTrigger,
+            PG_TS_DICT => ObjClass::TsDictionary,
             PG_TRANSFORM => ObjClass::Transform,
             _ => return None,
         })

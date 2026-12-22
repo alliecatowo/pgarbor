@@ -286,6 +286,38 @@ pub struct CreateTableExtra {
     pub partition_key: Option<PartitionKeySpec>,
     pub partition_of: Option<PartitionOfSpec>,
     pub on_commit: OnCommitAction,
+    /// What `LIKE` clauses copy that only exists once the table does (amendment pgarbor-catalog-like).
+    pub like: LikeExtras,
+}
+
+/// Parts of `CREATE TABLE ... (LIKE ...)` applied after the table is created.
+// CONTRACT
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LikeExtras {
+    /// The LIKE source relations, for the caller's privilege checks.
+    pub sources: Vec<Oid>,
+    /// Indexes that back no constraint. `table` is unused; expression dependencies on a column use
+    /// `SELF_REL` with the new table's attnums.
+    pub indexes: Vec<LikeIndex>,
+    pub comments: Vec<(LikeCommentTarget, String)>,
+}
+
+/// One copied index and its comment.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct LikeIndex {
+    pub spec: IndexSpec,
+    pub comment: Option<String>,
+}
+
+/// The new object a copied comment belongs to.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LikeCommentTarget {
+    Column(String),
+    Constraint(String),
+    /// The index backing the PRIMARY KEY / UNIQUE constraint on exactly these columns.
+    KeyIndex { primary: bool, columns: Vec<String> },
 }
 
 /// What CREATE TABLE created.

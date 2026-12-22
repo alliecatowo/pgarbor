@@ -296,14 +296,21 @@ impl<'a> CatalogTxn<'a> {
                 if !self.is_superuser(cur_user)? {
                     return Err(errors::permission_denied_for("language", lang));
                 }
-                return Err(PgError::new(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    format!("language \"{lang}\" functions cannot be loaded: PGArbor has no loadable code"),
-                ));
+                if f.language == LANG_C {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("language \"{lang}\" functions cannot be loaded: PGArbor has no loadable code"),
+                    ));
+                }
             }
             other => return Err(PgError::internal(format!("cache lookup failed for language {other}"))),
         }
+        self.store_function(f, or_replace)
+    }
 
+    /// Check and store a routine whose language the user may use (PG `ProcedureCreate`).
+    pub(super) fn store_function(&mut self, f: &Function, or_replace: bool) -> Result<Oid> {
+        let cur_user = self.current_user();
         let env = self.env()?;
         let proc_kind = f.kind == FuncKind::Procedure;
         let required = check_parameters(&env, proc_kind, &f.args)?;
@@ -333,7 +340,7 @@ impl<'a> CatalogTxn<'a> {
         };
 
         let cost = if f.cost == 0.0 {
-            100.0
+            if matches!(f.language, LANG_INTERNAL | LANG_C) { 1.0 } else { 100.0 }
         } else if f.cost > 0.0 {
             f.cost
         } else {

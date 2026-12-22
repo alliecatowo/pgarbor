@@ -68,6 +68,7 @@ struct ModifyTableOp {
     update: Option<UpdateSpec>,
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<u32>,
+    returning_versions: bool,
     merge: Option<MergeSpec>,
     policy: EpqPolicy,
     /// The first `next` call has run the whole statement.
@@ -150,6 +151,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         update: n.update.clone(),
         returning: n.returning.clone(),
         returning_extra_from: n.returning_extra_from,
+        returning_versions: n.returning_versions,
         merge: n.merge.clone(),
         policy,
         started: false,
@@ -228,8 +230,14 @@ impl ModifyTableOp {
                     {
                         count += 1;
                         if want_returning {
+                            let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
                             r.push(Datum::Oid(inserted.table));
+                            if self.returning_versions {
+                                let old = inserted.old.as_deref().map(|row| (row, inserted.table));
+                                push_version(&mut r, old, td.ncols());
+                                push_version(&mut r, Some((&image, inserted.table)), td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -252,17 +260,22 @@ impl ModifyTableOp {
                     }
                     let updated = if member == oid {
                         dml_update::update_one(ex, &td, &self.target, spec, &self.policy, input_row, rowid)?
-                            .map(|r| (oid, r))
+                            .map(|(old, new)| (oid, old, oid, new))
                     } else {
                         crate::dml_inherit::update_member(ex, &td, &self.target, spec, input_row, member, rowid)?
                     };
-                    if let Some((stored_in, new_row)) = updated
+                    if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
                         count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
+                            let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
                             let mut r = returning_input(new_row, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
+                            if self.returning_versions {
+                                push_version(&mut r, Some((&old_row, was_in)), td.ncols());
+                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -287,8 +300,13 @@ impl ModifyTableOp {
                         count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
+                            let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
                             let mut r = returning_input(deleted, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
+                            if self.returning_versions {
+                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
+                                push_version(&mut r, None, td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -372,12 +390,15 @@ fn run_merge(
     let mut count: u64 = 0;
     let nulls = vec![Datum::Null; ncols];
     let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str| -> Row {
-        let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 1);
+        let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 3);
         r.extend_from_slice(image);
         r.extend_from_slice(old);
         r.extend_from_slice(new);
         r.extend_from_slice(input);
         r.push(Datum::Text(action.to_string()));
+        for absent in [action == "INSERT", action == "DELETE"] {
+            r.push(if absent { Datum::Null } else { Datum::Oid(td.oid) });
+        }
         r
     };
     for input_row in input_rows {
@@ -409,7 +430,7 @@ fn run_merge(
                         .iter()
                         .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
                         .collect();
-                    if let Some(new_row) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
+                    if let Some((_, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
                         count += 1;
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
@@ -458,6 +479,17 @@ fn rowid_of(input: &[Datum], slot: Option<u32>) -> Result<Option<u64>> {
         Some(Datum::Null) => Ok(None),
         Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not int8")),
         None => Err(PgError::internal("ModifyTable: rowid slot out of range")),
+    }
+}
+
+/// Append one row version and its relation OID to the RETURNING input row, or NULLs when there is none.
+fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_common::Oid)>, ncols: usize) {
+    match version {
+        Some((row, table)) => {
+            out.extend_from_slice(row);
+            out.push(Datum::Oid(table));
+        }
+        None => out.resize(out.len() + ncols + 1, Datum::Null),
     }
 }
 
@@ -546,7 +578,7 @@ mod tests {
             col_types: vec![TypeId::of(23)],
         };
         let out = vec![OutCol { name: "a".to_string(), ty: TypeId::of(23) }];
-        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true] }), out)
+        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true], sample: None }), out)
     }
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {

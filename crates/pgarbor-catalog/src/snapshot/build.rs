@@ -96,7 +96,9 @@ fn validate_type_graph(data: &CatalogData, idx: &SnapshotIndexes) -> Result<()> 
                     let ty = data.types.get(t).ok_or_else(|| corrupt("type", start, "type", *t))?;
                     match &ty.def {
                         TypeDef::Domain { base, .. } => oid = base.oid,
-                        TypeDef::Enum { .. } => break,
+                        TypeDef::Range(r) => oid = r.subtype,
+                        TypeDef::Multirange { range, .. } => oid = *range,
+                        TypeDef::Enum { .. } | TypeDef::Shell | TypeDef::Base(_) => break,
                     }
                 }
                 Some(UserTypeRef::TypeArray(element)) => oid = *element,

@@ -379,7 +379,7 @@ impl Session {
 /// take none, so `SET TRANSACTION ISOLATION LEVEL` stays legal after `SET`. Everything
 /// else (data, catalog, PREPARE which binds its inner statement, EXECUTE, LOCK, ...) takes one. Statements
 /// that do not classify as handled take one too, so their binder error is raised against a fresh catalog.
-fn statement_needs_snapshot(raw: &RawStatement) -> bool {
+pub(crate) fn statement_needs_snapshot(raw: &RawStatement) -> bool {
     // `TransactionModes` is BEGIN / START TRANSACTION / SET TRANSACTION parsed by the extra parser:
     // transaction control, which must not take a snapshot (SET TRANSACTION checks FirstSnapshotSet).
     if matches!(raw.as_extra(), Some(ExtraStatement::TransactionModes { .. })) {

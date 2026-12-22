@@ -103,7 +103,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             .iter()
             .find(|a| a.oid == addr.oid)
             .map(|a| format!("access method {}", a.name))),
-        ObjClass::Extension | ObjClass::TsConfig | ObjClass::Language | ObjClass::Transform | ObjClass::EventTrigger => {
+        ObjClass::Extension | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::Transform | ObjClass::EventTrigger => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
         }
         ObjClass::Rewrite => {
@@ -171,6 +171,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Extension
         | ObjClass::TsConfig
         | ObjClass::EventTrigger
+        | ObjClass::TsDictionary
         | ObjClass::OpClass
         | ObjClass::OpFamily
         | ObjClass::AmOp
