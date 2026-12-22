@@ -214,6 +214,8 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
                         level.compared = false;
                         level.assigning = level.set_list;
                     }
+                    // `key : value` of a JSON constructor separates two expressions.
+                    Token::Colon => level.compared = false,
                     Token::Eq if level.assigning => level.assigning = false,
                     Token::Eq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::Neq => {
                         if level.compared {
@@ -360,6 +362,13 @@ mod tests {
         accepts("UPDATE t SET a = b AND c, d = e = f");
         accepts("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a = 1 DO UPDATE SET a = 1 = 1, b = 2 WHERE t.a = 3");
         accepts("SELECT CASE WHEN a = b THEN c = d ELSE e = f END FROM t JOIN u ON a = b JOIN v ON c = d");
+    }
+
+    #[test]
+    fn a_colon_separates_comparison_operands() {
+        accepts("SELECT JSON_OBJECT(1 = 1 : 2 = 2), JSON_OBJECTAGG(a < b : c > d) FROM t");
+        stops_at("SELECT JSON_OBJECT(1 = 1 : 2 = 2 = 3)", "=", 34);
+        stops_at("SELECT JSON_OBJECT(1 < 2 < 3 : 2)", "<", 26);
     }
 
     #[test]
