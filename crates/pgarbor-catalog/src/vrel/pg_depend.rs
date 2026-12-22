@@ -30,8 +30,8 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
-use crate::depend::{self, DepGraph, SharedDepKind};
-use crate::model::DepType;
+use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
+use crate::model::{DepType, ObjectAddress};
 use crate::model::{class_oid, DescriptionKey};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
@@ -118,9 +118,20 @@ fn merged_descriptions(snapshot: &CatalogSnapshot) -> Vec<(DescriptionKey, &str)
 
 fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
     let graph = DepGraph::build(snapshot)?;
+    // A TOAST table goes with its relation, and its index with the columns it is on.
+    let mut toast = Vec::new();
+    for owner in snapshot.user_relations() {
+        let Some(t) = owner.toast else { continue };
+        let mut edge = |dependent, referenced, deptype| toast.push(DepEntry { dependent, referenced, deptype });
+        edge(ObjectAddress::relation(t.table), ObjectAddress::relation(owner.oid), DepType::Internal);
+        for attnum in [1, 2] {
+            edge(ObjectAddress::relation(t.index), ObjectAddress::column(t.table, attnum), DepType::Auto);
+        }
+    }
     let mut edges: Vec<_> = graph
         .entries()
         .iter()
+        .chain(&toast)
         .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();

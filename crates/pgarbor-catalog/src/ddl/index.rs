@@ -108,6 +108,7 @@ impl<'a> CatalogTxn<'a> {
                 ));
             }
             RelKind::PartitionedTable => {}
+            RelKind::Toast => return Err(errors::system_catalog_permission(&rel.name)),
             other => {
                 return Err(errors::operation_not_supported_for(
                     &format!("cannot create index on relation \"{}\"", rel.name),

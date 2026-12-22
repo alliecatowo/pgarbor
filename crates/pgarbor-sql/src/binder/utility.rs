@@ -1071,7 +1071,7 @@ fn bind_reindex(
                 ClassRef::Relation(_) => {}
             }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?;
-            if !is_table_like(rel.kind) {
+            if !is_table_like(rel.kind) && rel.kind != RelKind::Toast {
                 return Err(not_table(&rel.name));
             }
             vec![rel.oid]

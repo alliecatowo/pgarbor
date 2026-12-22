@@ -942,6 +942,7 @@ impl<'a> CatalogTxn<'a> {
             replica_identity: ReplicaIdentity::Nothing,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
             view: None,

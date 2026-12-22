@@ -626,9 +626,18 @@ pub(crate) struct HeapSpace {
 }
 
 impl HeapSpace {
-    /// Pages of the TOAST table and its index.
-    pub(crate) fn toast_pages(&self) -> u32 {
-        self.toast.heap.saturating_add(self.toast.index)
+    /// Pages of the TOAST table, and of its index.
+    pub(crate) fn toast_pages(&self) -> (u32, u32) {
+        (self.toast.heap, self.toast.index)
+    }
+
+    pub(crate) fn has_dead_chunks(&self) -> bool {
+        self.found.chunks > self.found.live_chunks
+    }
+
+    /// TOAST chunks of the live rows.
+    pub(crate) fn toast_chunks(&self) -> u64 {
+        self.found.live_chunks
     }
 
     /// Dead row versions still on the pages.
@@ -683,6 +692,11 @@ pub(crate) struct Vacuumed {
     pub all_visible: u32,
     /// Dead line pointers left.
     pub dead_rows: u64,
+    /// Pages of the TOAST table afterwards.
+    pub toast_pages: u32,
+    /// Entries were removed from the indexes; those without any were looked at.
+    pub removed_entries: bool,
+    pub scanned_indexes: bool,
     main: bool,
     toast: bool,
     /// Dead line pointers and index entries stay.
@@ -711,12 +725,14 @@ impl HeapSpace {
             }
         }
         let old = self.map.clone().unwrap_or_default();
+        let mut toast_pages = self.toast.heap;
         let toast = if what.toast {
             let heap = if what.truncate_toast && worth_truncating(self.toast.heap, self.toast.used) {
                 self.toast.used
             } else {
                 self.toast.heap
             };
+            toast_pages = heap;
             let after = ToastSpace { heap, ..self.toast };
             // The default stands for what the live chunks need.
             if after == self.compact_toast { ToastSpace::default() } else { after }
@@ -736,6 +752,9 @@ impl HeapSpace {
             pages,
             all_visible: pages.saturating_sub(Pages::page(dead_pages)),
             dead_rows: if keep_entries { self.found.dead_entries } else { 0 },
+            toast_pages,
+            removed_entries: referenced > 0 && !keep_entries,
+            scanned_indexes: what.indexes != IndexCleanup::Off,
             main: what.main,
             toast: what.toast,
             keep_entries,

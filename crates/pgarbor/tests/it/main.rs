@@ -27,6 +27,7 @@ mod large_objects;
 mod explain_settings;
 mod pretty_viewdef;
 mod relation_size;
+mod toast_catalog;
 mod reindex_concurrently;
 mod copy_freeze;
 mod timezone_views;

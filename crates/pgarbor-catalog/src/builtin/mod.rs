@@ -292,6 +292,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     },
                     row_security: false,
                     force_row_security: false,
+                    toast: None,
                     policies: Vec::new(),
                     rules: Vec::new(),
                     view: system_view_def(r.oid).map(|d| ViewDef {

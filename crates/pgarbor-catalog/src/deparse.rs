@@ -1404,6 +1404,7 @@ mod tests {
             access_method: 0,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
             view: None,

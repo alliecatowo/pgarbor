@@ -182,6 +182,12 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast).filter(|t| snap.relation_stats(t.table).is_some()) {
+            change(cx, toast.table, |s| {
+                forget_table_size(s);
+                put_index(s, toast.index, 0, -1.0);
+            })?;
+        }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
         if !storage || snap.relation_stats(table).is_none() {
             continue;
@@ -214,5 +220,5 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         verbose: None,
         targets: Vec::new(),
     };
-    process(cx, &full, &Work { relation: table, columns: Vec::new(), inherited: false })
+    process(cx, &full, &Work { relation: table, columns: Vec::new(), inherited: false, toast: None })
 }

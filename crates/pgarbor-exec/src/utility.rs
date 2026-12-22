@@ -638,9 +638,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
         }
         return Ok(items);
     }
+    // Long values are stored with their row: a TOAST index has nothing to rebuild.
+    let toast = |table: Oid| snap.relation(table).is_some_and(|r| r.kind == RelKind::Toast);
     for &oid in targets {
         match snap.class(oid) {
             None => return Err(error::relation_vanished(oid)),
+            Some(ClassRef::Relation(table)) if toast(table) => {}
+            Some(ClassRef::Index(index)) if snap.index(index).is_some_and(|i| toast(i.table)) => {}
             Some(ClassRef::Relation(rel_oid)) => {
                 let rel = snap.relation(rel_oid).ok_or_else(|| error::relation_vanished(rel_oid))?;
                 if rel.kind == RelKind::PartitionedTable {

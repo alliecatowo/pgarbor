@@ -175,6 +175,10 @@ impl CatalogData {
             see(r.oid);
             see(r.rowtype);
             see(r.array_type);
+            if let Some(t) = r.toast {
+                see(t.table);
+                see(t.index);
+            }
             for c in &r.columns {
                 if let Some(d) = &c.default {
                     see(d.oid);
@@ -205,6 +209,7 @@ impl CatalogData {
         self.relations.values().any(|r| {
             r.rowtype == oid
                 || r.array_type == oid
+                || r.toast.is_some_and(|t| t.table == oid || t.index == oid)
                 || r.columns.iter().any(|c| c.default.as_ref().is_some_and(|d| d.oid == oid))
                 || r.policies.iter().any(|p| p.oid == oid)
                 || r.rules.iter().any(|p| p.oid == oid)

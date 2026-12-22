@@ -30,12 +30,17 @@ pub(crate) const NAMES: &[&str] =
 #[derive(Clone, Default)]
 struct Pages {
     heap: u32,
-    toast: u32,
+    /// The TOAST table and its index.
+    toast: (u32, u32),
     /// By index OID, in catalog order.
     indexes: Vec<(Oid, u32)>,
 }
 
 impl Pages {
+    fn toast_total(&self) -> u32 {
+        self.toast.0.saturating_add(self.toast.1)
+    }
+
     fn index_total(&self) -> u32 {
         self.indexes.iter().fold(0, |sum, (_, pages)| sum.saturating_add(*pages))
     }
@@ -68,9 +73,17 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let t = table_pages(ex, oid)?;
             match name {
                 "pg_relation_size" => t.heap,
-                "pg_table_size" => t.heap.saturating_add(t.toast),
+                "pg_table_size" => t.heap.saturating_add(t.toast_total()),
                 "pg_indexes_size" => t.index_total(),
-                _ => t.heap.saturating_add(t.toast).saturating_add(t.index_total()),
+                _ => t.heap.saturating_add(t.toast_total()).saturating_add(t.index_total()),
+            }
+        }
+        RelKind::Toast => {
+            let (table, index) = toast_owner_pages(ex, oid)?;
+            match name {
+                "pg_relation_size" | "pg_table_size" => table,
+                "pg_indexes_size" => index,
+                _ => table.saturating_add(index),
             }
         }
         _ => 0,
@@ -90,12 +103,22 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
         // A failed concurrent build leaves an empty file.
         return Ok(0);
     }
+    if ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::Toast) {
+        return Ok(toast_owner_pages(ex, table)?.1);
+    }
     let pages = table_pages(ex, table)?;
     pages
         .indexes
         .iter()
         .find_map(|(index, pages)| (*index == oid).then_some(*pages))
         .ok_or_else(|| PgError::internal(format!("index {oid} is missing from its table")))
+}
+
+/// Pages of the TOAST table `toast` and of its index.
+fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
+    let owner = ex.cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid);
+    let owner = owner.ok_or_else(|| PgError::internal(format!("TOAST table {toast} has no owner")))?;
+    Ok(table_pages(ex, owner)?.toast)
 }
 
 fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
@@ -105,7 +128,9 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
     let live: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
-    let has_toast = needs_toast_table(&ex.se().env, &live)?;
+    // A table made before TOAST tables were recorded, or a temporary one, still has its space.
+    let recorded = ex.se().env.snapshot().relation(oid).is_some_and(|r| r.toast.is_some());
+    let has_toast = recorded || needs_toast_table(&ex.se().env, &live)?;
     let mut survey = Survey::open(ex.cx, &td)?;
     // Entries and total key bytes of each index.
     let mut keys = vec![(0u64, 0u64); td.indexes.len()];
@@ -128,7 +153,7 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     });
     Ok(Pages {
         heap: space.pages,
-        toast: if has_toast { space.toast_pages() } else { 0 },
+        toast: if has_toast { space.toast_pages() } else { (0, 0) },
         indexes: indexes.collect::<Result<_>>()?,
     })
 }
@@ -206,7 +231,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
         let t = table_pages(ex, oid)?;
-        total += u64::from(t.heap) + u64::from(t.toast) + u64::from(t.index_total());
+        total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
     }
     Ok(bytes(total))
 }

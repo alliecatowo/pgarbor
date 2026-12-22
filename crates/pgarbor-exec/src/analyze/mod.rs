@@ -33,16 +33,36 @@ struct Work {
     columns: Vec<String>,
     /// Also collect the statistics of the whole inheritance tree.
     inherited: bool,
+    /// VACUUM of this TOAST table, whose owner is `relation`.
+    toast: Option<Oid>,
 }
 
 pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecResult> {
     let tag = if v.vacuum { "VACUUM" } else { "ANALYZE" };
     if !v.only_database_stats {
         for work in work_list(cx, v)? {
-            process(cx, v, &work)?;
+            match work.toast {
+                Some(toast) => vacuum_toast(cx, v, &work, toast)?,
+                None => process(cx, v, &work)?,
+            }
         }
     }
     Ok(ExecResult::command(tag))
+}
+
+/// VACUUM that names a TOAST table: its owner's vacuum without the main table.
+fn vacuum_toast(cx: &mut ExecContext, v: &BoundVacuum, work: &Work, toast: Oid) -> Result<()> {
+    let name = cx.se.env.snapshot().relation(toast).map(|r| r.name.clone()).unwrap_or_default();
+    if let Some(database) = &v.verbose {
+        info(cx, format!("vacuuming \"{database}.pg_toast.{name}\""));
+    }
+    let only = BoundVacuum { analyze: false, process_main: false, process_toast: true, verbose: None, ..v.clone() };
+    process(cx, &only, work)?;
+    if v.analyze {
+        let message = format!("skipping \"{name}\" --- cannot analyze non-tables or special system tables");
+        warning(cx, SqlState::WARNING, message);
+    }
+    Ok(())
 }
 
 fn info(cx: &mut ExecContext, message: String) {
@@ -77,6 +97,10 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
             warning(cx, SqlState::WARNING, format!("skipping \"{name}\" --- cannot {verb} non-tables or special system tables"));
             continue;
         };
+        if let Some(owner) = snap.toast_owner(rel.oid).filter(|_| v.vacuum) {
+            out.push(Work { relation: owner.oid, columns: Vec::new(), inherited: false, toast: Some(rel.oid) });
+            continue;
+        }
         if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
             warning(cx, SqlState::WARNING, format!("skipping \"{}\" --- cannot {verb} non-tables or special system tables", rel.name));
             continue;
@@ -101,7 +125,7 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
                 Err(e) => return Err(e),
             }
             let inherited = snap.inheritance_tree(oid).len() > 1;
-            out.push(Work { relation: oid, columns: target.columns.clone(), inherited });
+            out.push(Work { relation: oid, columns: target.columns.clone(), inherited, toast: None });
         }
     }
     Ok(out)
@@ -439,10 +463,13 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         }
         collect(cx, v, work, &snap, partitioned)
     })?;
-    let Collected { stats, dead_rows, space } = stats;
+    let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
     if v.analyze || v.process_main {
         crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats))?;
+    }
+    if let Some(toast) = toast {
+        crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
     }
     // After the catalog: taking its lock may restart the statement, which must not have written yet.
     match space {
@@ -508,6 +535,8 @@ enum SpaceChange {
 
 struct Collected {
     stats: RelationStats,
+    /// Of the TOAST table, when VACUUM cleaned it.
+    toast: Option<RelationStats>,
     dead_rows: u64,
     space: SpaceChange,
 }
@@ -533,6 +562,39 @@ fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
     }
 }
 
+/// What VACUUM records for the TOAST table of `owner`: `pages` of it and of its index, for `chunks` rows.
+/// The index is counted only when entries of `dead` chunks were removed from it.
+fn toast_stats(snap: &CatalogSnapshot, owner: Oid, pages: (u32, u32), chunks: u64, dead: bool) -> Option<RelationStats> {
+    let toast = snap.relation(owner)?.toast?;
+    let count = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+    let mut stats = snap.relation_stats(toast.table).map_or_else(|| RelationStats::new(toast.table), |s| (**s).clone());
+    stats.pages = count(pages.0);
+    stats.tuples = chunks as f32;
+    stats.all_visible = stats.pages;
+    if dead {
+        stats.indexes = vec![IndexStats { index: toast.index, pages: count(pages.1), tuples: chunks as f32, columns: Vec::new() }];
+    }
+    Some(stats)
+}
+
+/// VACUUM without ANALYZE counts an index only if its access method looked at it: btree and hash do so to
+/// remove entries, the others at every VACUUM that includes the indexes. The rest keep their record, if any.
+fn keep_uncounted(td: &TableDesc, old: &RelationStats, indexes: &mut Vec<IndexStats>, outcome: &Vacuumed) {
+    indexes.retain_mut(|stats| {
+        let counted = match td.index(stats.index).map(|i| i.method) {
+            Some(IndexMethod::Btree | IndexMethod::Hash) => outcome.removed_entries,
+            Some(IndexMethod::Brin) | None => true,
+            Some(_) => outcome.scanned_indexes,
+        };
+        if counted {
+            return true;
+        }
+        let Some(kept) = old.index(stats.index) else { return false };
+        (stats.pages, stats.tuples) = (kept.pages, kept.tuples);
+        true
+    });
+}
+
 /// Read the rows of one relation and compute what is recorded for it.
 fn collect(
     cx: &mut ExecContext,
@@ -555,6 +617,7 @@ fn collect(
     let specs = if v.analyze { column_specs(cx, &td, &work.columns, false)? } else { Vec::new() };
     let mut dead_rows = 0;
     let mut change = SpaceChange::None;
+    let mut toast = None;
     if let Some(mut own) = own {
         // Expression statistics are collected only when the whole table is analyzed.
         let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
@@ -562,6 +625,8 @@ fn collect(
         dead_rows = own.dead_rows;
         if let Some(space) = own.space.take().filter(|_| v.vacuum) {
             if v.full && v.process_main {
+                // The new TOAST table has not been counted.
+                toast = snap.relation(oid).and_then(|r| r.toast).map(|t| RelationStats::new(t.table));
                 own.pages = space.compact_pages;
                 dead_rows = 0;
                 // The new heap has no visibility map yet.
@@ -572,7 +637,14 @@ fn collect(
                 change = SpaceChange::Rewritten(index_sizes.iter().map(|s| s.0).collect());
             } else {
                 let outcome = space.vacuum(cx, oid, &cleanup(cx, v, oid))?;
+                if v.process_toast {
+                    let pages = (outcome.toast_pages, space.toast_pages().1);
+                    toast = toast_stats(snap, oid, pages, space.toast_chunks(), space.has_dead_chunks());
+                }
                 if v.process_main {
+                    if !v.analyze {
+                        keep_uncounted(&td, &stats, &mut indexes, &outcome);
+                    }
                     own.pages = outcome.pages;
                     dead_rows = outcome.dead_rows;
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
@@ -610,7 +682,7 @@ fn collect(
         columns.into_iter().for_each(|c| stats.put_column(c));
         built.into_iter().for_each(|e| stats.put_extended(e));
     }
-    Ok(Collected { stats, dead_rows, space: change })
+    Ok(Collected { stats, toast, dead_rows, space: change })
 }
 
 /// `brinvacuumcleanup`: summarizing the ranges of BRIN indexes that need it.
