@@ -470,6 +470,10 @@ pub enum AlterTableCmd {
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
     Inherit { parent: Oid, inherit: bool },
+    /// `ATTACH PARTITION`: `attach_partition(relation, partition, &spec)`.
+    AttachPartition { partition: Oid, spec: Box<pgarbor_catalog::ddl::spec::PartitionOfSpec> },
+    /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
+    DetachPartition { partition: Oid },
     /// `set_row_security(table, enable, force)`.
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.

@@ -2135,6 +2135,49 @@ pub fn bind_alter_table_inherit(
     })))
 }
 
+/// `ExtraStatement::AlterTablePartition`: ATTACH (`bound` given) or DETACH PARTITION.
+pub fn bind_alter_table_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+    bound: Option<&sqlparser::ast::ForValues>,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let oid = match lookup_target(b, &qn)? {
+        Some((oid, _)) => oid,
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, partition)?;
+    let child = match lookup_target(b, &pn)? {
+        Some((p, _)) => p,
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    let command = match bound {
+        Some(fv) => {
+            let Some(parent) = b.env.snapshot().relation(oid).cloned() else {
+                return Err(errors::not_a(&qn.name, "table"));
+            };
+            let after = super::ddl_partition::after_parent_name(b, partition);
+            let spec = super::ddl_partition::bind_partition_bound(b, &parent, fv, after)?;
+            AlterTableCmd::AttachPartition { partition: child, spec: Box::new(spec) }
+        }
+        None => AlterTableCmd::DetachPartition { partition: child },
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![command],
+        only: false,
+    })))
+}
+
 /// `ExtraStatement::AlterIndexAllInTablespace`. An index can only live in `pg_default` here, so moving
 /// the indexes of `from` (either existing tablespace) to `to` moves nothing once both names are
 /// valid: the names are checked (42704 for an unknown source, then the target rules) and the

@@ -715,6 +715,13 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+        self.merge_into_existing(&child, &par, false)
+    }
+
+    /// PG `MergeAttributesIntoExisting` + `MergeConstraintsIntoExisting`, then record `parent`.
+    /// A partition's merged columns and constraints stop being local.
+    pub(crate) fn merge_into_existing(&mut self, child: &Relation, par: &Relation, partition: bool) -> Result<()> {
+        let (table, parent) = (child.oid, par.oid);
         let constraints: Vec<Constraint> = self.snapshot()?.constraints_of(table).into_iter().cloned().collect();
         let parent_constraints: Vec<Constraint> =
             self.snapshot()?.constraints_of(parent).into_iter().cloned().collect();
@@ -829,6 +836,9 @@ impl<'a> CatalogTxn<'a> {
         for oid in merged {
             self.update_constraint(oid, |k| {
                 k.inh_count += 1;
+                if partition {
+                    k.is_local = false;
+                }
                 Ok(())
             })?;
         }
@@ -836,6 +846,9 @@ impl<'a> CatalogTxn<'a> {
             for (i, c) in r.columns.iter_mut().enumerate() {
                 if columns.contains(&((i + 1) as i16)) {
                     c.inh_count += 1;
+                    if partition {
+                        c.is_local = false;
+                    }
                 }
             }
             r.inherits.push(parent);

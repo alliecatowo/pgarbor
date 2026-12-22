@@ -415,6 +415,12 @@ fn apply_command(
                 ddl.drop_inherit(table, *parent)?;
             }
         }
+        AlterTableCmd::AttachPartition { partition, spec } => {
+            ddl.attach_partition(table, *partition, spec)?;
+        }
+        AlterTableCmd::DetachPartition { partition } => {
+            ddl.detach_partition(table, *partition)?;
+        }
         AlterTableCmd::ClusterOn { index } => {
             // cluster.c `mark_index_clustered`: the chosen index gets the flag, its siblings lose it.
             let changes: Vec<(Oid, bool)> = ddl

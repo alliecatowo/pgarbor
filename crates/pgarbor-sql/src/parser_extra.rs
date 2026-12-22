@@ -15,7 +15,7 @@
 //! function; the code is written from the grammar, not copied from it.
 use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -2618,28 +2618,54 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     if !is_index {
         cx.expect_word("TABLE")?;
     }
-    parse_if_exists(cx)?;
+    let if_exists = parse_if_exists(cx)?;
     if !is_index {
         cx.word("ONLY");
     }
-    cx.object_name()?;
+    let name = cx.object_name()?;
     let attach = cx.word("ATTACH");
     if !attach {
         cx.expect_word("DETACH")?;
     }
     cx.expect_word("PARTITION")?;
-    cx.object_name()?;
-    if attach && !is_index && !(cx.word("DEFAULT") || cx.word("FOR")) {
-        return Err(cx.fail_here());
+    let partition = cx.object_name()?;
+    if !is_index && attach {
+        let bound = parse_attach_bound(cx)?;
+        return Ok(ExtraStatement::AlterTablePartition { if_exists, name, partition, bound: Some(Box::new(bound)) });
+    }
+    if !is_index && is_eof(&cx.peek()) {
+        return Ok(ExtraStatement::AlterTablePartition { if_exists, name, partition, bound: None });
     }
     while !is_eof(&cx.peek()) {
         cx.p.next_token();
     }
     Ok(unsupported(match (is_index, attach) {
         (true, _) => "ALTER INDEX ... ATTACH PARTITION",
-        (false, true) => "ALTER TABLE ... ATTACH PARTITION",
-        (false, false) => "ALTER TABLE ... DETACH PARTITION",
+        (false, _) => "ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE",
     }))
+}
+
+/// gram.y `PartitionBoundSpec`. sqlparser only parses it inside CREATE TABLE, so the remaining tokens
+/// (with their source spans) are read as the tail of a `CREATE TABLE ... PARTITION OF`.
+fn parse_attach_bound(cx: &mut Cx<'_>) -> Result<ForValues> {
+    let start = cx.peek();
+    if !(is_word(&start, "DEFAULT") || is_word(&start, "FOR")) {
+        return Err(cx.fail_here());
+    }
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let mut tokens = sqlparser::tokenizer::Tokenizer::new(&dialect, "CREATE TABLE p PARTITION OF p ")
+        .tokenize_with_location()
+        .map_err(|e| PgError::internal(e.to_string()))?;
+    while !is_eof(&cx.peek()) {
+        tokens.push(cx.p.next_token());
+    }
+    let mut parser = sqlparser::parser::Parser::new(&dialect).with_tokens_with_locations(tokens);
+    match parser.parse_statement() {
+        Ok(sqlparser::ast::Statement::CreateTable(ct)) if parser.peek_token().token == Token::EOF => {
+            ct.for_values.ok_or_else(|| cx.fail_here())
+        }
+        _ => Err(cx.fail_here()),
+    }
 }
 
 /// One subcommand of ALTER INDEX / ALTER VIEW: `RESET (name, ...)`, `SET (name [= value], ...)`, or
@@ -2820,8 +2846,8 @@ mod tests {
             }
         );
         assert_eq!(
-            ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"),
-            ExtraStatement::Unsupported { feature: "ALTER TABLE ... ATTACH PARTITION".into() }
+            ok("ALTER TABLE p DETACH PARTITION c CONCURRENTLY"),
+            ExtraStatement::Unsupported { feature: "ALTER TABLE ... DETACH PARTITION CONCURRENTLY / FINALIZE".into() }
         );
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
