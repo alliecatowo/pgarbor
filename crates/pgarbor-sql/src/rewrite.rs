@@ -557,12 +557,19 @@ fn rewrite_with_sublinks(sql: &str, change: &NameChange, env: &CatalogEnv, owner
     let regclass = |s: &str| regclass_value(s, change, env);
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
     apply_view_rules(&sig, &scan, change, env, &mut repl)?;
-    let renamed = lx.render(&repl)?;
+    // Render only the tokens ahead of the synthetic FROM, found by its position: a quoted name may
+    // itself contain " FROM ".
+    let from = lx.starts.binary_search(&(HEAD.len() + sql.len() + 1)).ok();
+    let renamed = lx.render(from.and_then(|i| repl.get(..i)).ok_or_else(lost_wrapper)?)?;
     renamed
         .strip_prefix(HEAD)
-        .and_then(|rest| rest.rsplit_once(" FROM "))
-        .map(|(expr, _)| expr.to_string())
-        .ok_or_else(|| PgError::internal("renamed expression lost its wrapper"))
+        .and_then(|rest| rest.strip_suffix(' '))
+        .map(str::to_string)
+        .ok_or_else(lost_wrapper)
+}
+
+fn lost_wrapper() -> PgError {
+    PgError::internal("renamed expression lost its wrapper")
 }
 
 /// Column scope for the owner table: (table name, (name, type) in attnum order, names for the
