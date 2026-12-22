@@ -152,6 +152,11 @@ pub trait ExecTxn: KvWrite {
     fn announced_by_others(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
         Vec::new()
     }
+    /// This transaction and its current subtransaction, to name a lock that stands for what the
+    /// subtransaction did. A single-session implementation has nobody to tell apart.
+    fn writer_id(&self) -> (u64, u32) {
+        (0, 0)
+    }
     /// Release a lock that protects nothing read or written yet.
     fn release_key(&mut self, _key: &[u8]) -> Result<()> {
         Ok(())
@@ -337,6 +342,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
         self.txn().announced_by_others(key)
+    }
+
+    fn writer_id(&self) -> (u64, u32) {
+        (self.txn().id().0, self.txn().current_subxact().0)
     }
 
     fn release_key(&mut self, key: &[u8]) -> Result<()> {
