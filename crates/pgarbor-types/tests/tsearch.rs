@@ -38,6 +38,17 @@ fn tsvector_position_limit_and_binary_validation() {
 }
 
 #[test]
+fn tsvector_binary_input_rejects_an_empty_lexeme() {
+    use pgarbor_types::context::{IoConfig, IoCtx};
+    use pgarbor_types::{io, registry, TypeId};
+    let cfg = IoConfig::default();
+    let ctx = IoCtx::new(registry::builtin_env(), &cfg);
+    // One lexeme, the empty string, with no positions.
+    let error = io::recv(&ctx, TypeId::of(3614), &[0, 0, 0, 1, 0, 0, 0]).unwrap_err();
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("XX000", "invalid tsvector: empty lexeme"));
+}
+
+#[test]
 fn repeated_rank_predicates_share_their_occurrences() {
     use pgarbor_types::tsearch::{TsQuery, TsVector, rank::{rank_cd, DEFAULT_WEIGHTS}};
     let vector = TsVector::parse("aa:1,2,3 ab:4A,5 ac:6").unwrap();

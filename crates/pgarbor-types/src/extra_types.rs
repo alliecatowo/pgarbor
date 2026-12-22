@@ -183,9 +183,14 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
-        "tsvectorrecv" => TsVector::recv(buf)
-            .map(|v| Datum::TsVector(Box::new(v)))
-            .ok_or_else(|| pg_io::invalid_binary("")),
+        "tsvectorrecv" => {
+            let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
+            // No text form has one, so the value could not be read back.
+            if vector.lexemes().iter().any(|l| l.word.is_empty()) {
+                return Err(PgError::internal("invalid tsvector: empty lexeme"));
+            }
+            Ok(Datum::TsVector(Box::new(vector)))
+        }
         "tsqueryrecv" => TsQuery::recv(buf)
             .map(|q| Datum::TsQuery(Box::new(q)))
             .ok_or_else(|| pg_io::invalid_binary("")),
