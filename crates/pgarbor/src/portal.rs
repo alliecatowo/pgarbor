@@ -665,6 +665,7 @@ struct SqlCursor {
     position: i64,
     scroll: bool,
     hold: bool,
+    binary: bool,
     // None means WITH HOLD committed in an earlier transaction.
     depth: Option<usize>,
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
@@ -683,7 +684,7 @@ impl PortalStore {
             name: name.clone(),
             statement: c.statement.clone(),
             is_holdable: c.hold,
-            is_binary: false,
+            is_binary: c.binary,
             is_scrollable: c.scroll,
             creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
         }).collect();
@@ -766,7 +767,7 @@ impl Session {
             SqlState::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"),
         );
         let result = match stmt {
-            SimpleStatement::Declare { name, query, hold, scroll } => {
+            SimpleStatement::Declare { name, query, hold, binary, scroll } => {
                 if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
                 if self.portals.name_taken(name) {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
@@ -777,7 +778,7 @@ impl Session {
                 };
                 let shared = self.handle.shared().activity();
                 self.portals.cursors.insert(name.clone(), SqlCursor {
-                    columns, rows, position: 0, hold: *hold, scroll: *scroll,
+                    columns, rows, position: 0, hold: *hold, binary: *binary, scroll: *scroll,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
                     creation_ms: shared.query_start_ms.unwrap_or(0),
@@ -786,7 +787,12 @@ impl Session {
                 return Ok(output);
             }
             SimpleStatement::Read { name, direction, moving } => {
-                self.portals.cursors.get_mut(name).ok_or_else(|| missing(name))?.read(*direction, *moving)?
+                let cursor = self.portals.cursors.get_mut(name).ok_or_else(|| missing(name))?;
+                // FETCH from a BINARY cursor sends binary-format values, which results cannot carry yet.
+                if cursor.binary && !*moving {
+                    return Err(PgError::unimplemented("SQL-01", "FETCH from a binary SQL cursor"));
+                }
+                cursor.read(*direction, *moving)?
             }
             SimpleStatement::Close(Some(name)) => {
                 self.portals.cursors.remove(name).ok_or_else(|| missing(name))?;
@@ -818,6 +824,7 @@ mod sql_cursor_rows_tests {
                 position: 0,
                 scroll,
                 hold,
+                binary: false,
                 depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
                 creation_ms: 946_684_800_000,
