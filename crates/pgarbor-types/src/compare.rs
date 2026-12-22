@@ -92,6 +92,8 @@ enum Kind {
     Row(Vec<Kind>),
     /// An `unknown` field of an anonymous record: PG has no comparison or hash function for it.
     Unknown,
+    /// An extension's base type, compared by the extension.
+    Extension(crate::contrib::Order),
     Unsupported(String),
 }
 
@@ -126,6 +128,7 @@ impl Kind {
             Kind::Composite(_) | Kind::Record | Kind::Row(_) => "Record",
             Kind::Unknown => "unknown",
             Kind::Range => "Range",
+            Kind::Extension(_) => "Text",
             Kind::Unsupported(_) => "unsupported",
         }
     }
@@ -218,6 +221,8 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
                 Kind::Composite(oid)
             } else if info.is_range() || info.is_multirange() {
                 Kind::Range
+            } else if let Some(order) = env.type_order(oid) {
+                Kind::Extension(order)
             } else {
                 Kind::Unsupported(info.name.into_owned())
             }
@@ -315,6 +320,12 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Json => return Err(json_err(eq)),
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
         Kind::Unknown => return Err(unknown_err(eq)),
+        Kind::Extension(order) => {
+            return match (a, b) {
+                (Datum::Text(x), Datum::Text(y)) => order.compare(x, y),
+                _ => Err(PgError::internal("value of an extension type is not text")),
+            };
+        }
         _ => {}
     }
     match (a, b) {
@@ -660,6 +671,13 @@ fn hash_nullable(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hash
 fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) -> Result<()> {
     match kind {
         Kind::Json => return Err(json_err(true)),
+        Kind::Extension(order) => {
+            let Datum::Text(value) = d else {
+                return Err(PgError::internal("value of an extension type is not text"));
+            };
+            state.write(&order.key(value)?);
+            return Ok(());
+        }
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
         Kind::Unknown => return Err(unknown_hash_err()),
         _ => {}
