@@ -929,6 +929,9 @@ pub struct BoundCall {
     pub procedure: Oid,
     pub name: String,
     pub args: Vec<BoundExpr>,
+    /// The argument supplied for each OUT / INOUT parameter, in declared order, before coercion.
+    /// PL/pgSQL assigns the results only to variables, so these are what it checks and targets.
+    pub outputs: Vec<BoundExpr>,
 }
 
 /// Maintenance commands PGArbor accepts without doing physical work.

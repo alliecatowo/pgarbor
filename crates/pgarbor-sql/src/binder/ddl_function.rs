@@ -1268,6 +1268,23 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         .function(resolved.oid)
         .ok_or_else(|| PgError::internal(format!("CALL target {} is not a catalog procedure", resolved.oid)))?;
 
+    // The supplied argument of each OUT / INOUT parameter, in declared order: the argument named
+    // after it, else the one at its position (positional arguments come first).
+    let outputs: Vec<BoundExpr> = target
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
+        .map(|(d, decl)| {
+            let by_name = names.iter().position(|n| n.as_deref() == Some(decl.name.as_str()));
+            let at = by_name.or_else(|| (d < names.len() && names[d].is_none()).then_some(d));
+            match at.and_then(|j| args.get(j)) {
+                Some(a) => a.expr.clone(),
+                None => BoundExpr::null(TypeId::of(decl.type_oid)),
+            }
+        })
+        .collect();
+
     let kept: Vec<BoundArg> =
         args.into_iter().zip(drop.iter()).filter(|(_, d)| !**d).map(|(a, _)| a).collect();
 
@@ -1305,7 +1322,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             },
         }
     }
-    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args })))
+    Ok(BoundStatement::Call(Box::new(BoundCall { procedure: resolved.oid, name: qn.name, args: all_args, outputs })))
 }
 
 #[cfg(test)]
