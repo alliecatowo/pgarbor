@@ -22,3 +22,16 @@ fn create_table_as_execute_uses_the_prepared_query() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(), code, "{sql}");
     }
 }
+
+#[test]
+fn nested_create_table_as_execute_never_creates_a_placeholder_and_explain_parses() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "PREPARE q AS SELECT 7 AS a");
+    let err = s.simple_query("DO $$begin create table t as execute q; end$$").expect_err("DO");
+    assert_eq!(err.sqlstate.code(), "0A000");
+    assert_eq!(s.simple_query("SELECT * FROM t").expect_err("no table").sqlstate.code(), "42P01");
+    assert!(!rows(&mut s, "EXPLAIN (COSTS OFF) CREATE TABLE t AS EXECUTE q").is_empty());
+    execute(&mut s, "EXPLAIN ANALYZE CREATE TABLE t AS EXECUTE q");
+    assert_eq!(rows(&mut s, "SELECT a FROM t"), vec![vec![Datum::Int4(7)]]);
+}
