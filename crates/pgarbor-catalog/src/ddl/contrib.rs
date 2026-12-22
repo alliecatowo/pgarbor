@@ -257,6 +257,14 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "intarray",
+        versions: &["1.2", "1.3", "1.4", "1.5"],
+        comment: "functions, operators, and index support for 1-D arrays of integers",
+        scripts: scripts::intarray::SCRIPTS,
+        sql: super::contrib_sql::INTARRAY,
+        ..NOTHING
+    },
+    Control {
         name: "ltree",
         versions: &["1.1", "1.2", "1.3"],
         comment: "data type for hierarchical tree-like structures",
@@ -299,6 +307,7 @@ pub(crate) fn module_of(symbol: &str) -> Option<String> {
     let has = |c: &&Control| c.scripts.iter().flat_map(|s| s.functions).any(|f| !f.internal && f.symbol == symbol);
     let module = match CONTROLS.iter().find(has)?.name {
         "xml2" => "pgxml",
+        "intarray" => "_int",
         name => name,
     };
     Some(format!("$libdir/{module}"))
@@ -463,12 +472,16 @@ impl Installing {
 }
 
 /// The CREATE OPERATOR clauses of `o`.
-fn operator_definition(x: &Installing, o: &OperatorSpec) -> Vec<DefItem> {
+fn operator_definition(x: &Installing, o: &OperatorSpec, all: &Contents) -> Vec<DefItem> {
     let function = |n: &str| DefVal::Type { tn: x.type_name(o.right), setof: false, qname: Some(x.qname(n)) };
     let estimator = |n: &str| DefVal::Type {
         tn: x.type_name(o.right),
         setof: false,
-        qname: Some(QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }),
+        qname: Some(if all.functions.iter().any(|f| f.name == n) {
+            x.qname(n)
+        } else {
+            QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }
+        }),
     };
     let typed = |n: &str| DefVal::Type { tn: x.type_name(n), setof: false, qname: None };
     let mut defs = vec![def("function", function(o.function)), def("rightarg", typed(o.right))];
@@ -793,7 +806,7 @@ impl<'a> CatalogTxn<'a> {
             self.install_function(x, spec, all.parallel)?;
         }
         for o in operators {
-            let oid = self.create_operator(&x.qname(o.name), &operator_definition(x, o))?;
+            let oid = self.create_operator(&x.qname(o.name), &operator_definition(x, o, all))?;
             x.members.push(ObjectAddress::new(ObjClass::Operator, oid));
         }
         for a in &add.aggregates {
