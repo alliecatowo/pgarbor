@@ -116,9 +116,7 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
 /// ends at end of input.
 fn eof_problem(tokens: &[TokenWithSpan], src: &SourceMap) -> PgError {
     match tokens.last() {
-        Some(eof) if matches!(eof.token, Token::EOF) && eof.span.start != eof.span.end => {
-            diag::syntax_error_near(token_source(src, eof), src.char_pos(eof.span.start))
-        }
+        Some(eof) if matches!(eof.token, Token::EOF) => token_problem(eof, src),
         _ => diag::syntax_error_eof(src.end_pos()),
     }
 }
@@ -127,6 +125,8 @@ fn eof_problem(tokens: &[TokenWithSpan], src: &SourceMap) -> PgError {
 pub(crate) fn token_problem(t: &TokenWithSpan, src: &SourceMap) -> PgError {
     let pos = src.char_pos(t.span.start);
     match &t.token {
+        // A chunk closed by `;` gives its EOF the `;` span (stage_statement): report that token.
+        Token::EOF if t.span.start != t.span.end => diag::syntax_error_near(token_source(src, t), pos),
         Token::EOF => diag::syntax_error_eof(src.end_pos()),
         Token::Word(w) if w.quote_style == Some('"') && w.value.is_empty() => {
             diag::unterminated("zero-length delimited identifier", token_source(src, t), pos)
