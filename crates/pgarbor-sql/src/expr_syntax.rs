@@ -46,40 +46,79 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
         if !opens_keyword_call(sig, open) || !matches!(name, "coalesce" | "greatest" | "least" | "nullif") {
             continue;
         }
-        if open >= 2 && words[open - 2] == "into" {
-            continue;
-        }
-        if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
-            return Some(open + 1);
-        }
-        if name != "nullif" {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut commas = 0usize;
-        for (i, t) in sig.iter().enumerate().skip(open) {
-            match t.token {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        if commas == 0 {
-                            return Some(i);
-                        }
-                        break;
-                    }
-                }
-                Token::Comma if depth == 1 => {
-                    commas += 1;
-                    if commas == 2 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
+        // Looked at only for a list that would be refused, so that nested calls stay linear.
+        if let Some(stop) = wrong_arity(sig, name, open) {
+            if !names_relation(sig, words, open) {
+                return Some(stop);
             }
         }
     }
     None
+}
+
+/// The token at which the argument list opened at `open` stops being valid for `name`.
+fn wrong_arity(sig: &[&TokenWithSpan], name: &str, open: usize) -> Option<usize> {
+    if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
+        return Some(open + 1);
+    }
+    if name != "nullif" {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    for (i, t) in sig.iter().enumerate().skip(open) {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (commas == 0).then_some(i);
+                }
+            }
+            Token::Comma if depth == 1 => {
+                commas += 1;
+                if commas == 2 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Is the word before the `(` at `open` the name of a CTE, table or alias that has a column list,
+/// rather than a keyword call? These names are `ColId`s, which these keywords are.
+fn names_relation(sig: &[&TokenWithSpan], words: &[String], open: usize) -> bool {
+    // `WITH name (columns) AS [[NOT] MATERIALIZED] (`
+    if let Some(close) = closing(sig, open) {
+        let body = |i: usize| matches!(sig.get(i).map(|t| &t.token), Some(Token::LParen))
+            || words.get(i).is_some_and(|w| w == "materialized" || w == "not");
+        if words.get(close + 1).is_some_and(|w| w == "as") && body(close + 2) {
+            return true;
+        }
+    }
+    let Some(mut before) = open.checked_sub(2) else { return false };
+    if matches!(words[before].as_str(), "as" | "into") {
+        return true;
+    }
+    // An alias without `AS` follows a `)`; the only call that can is one after `DISTINCT ON (..)`.
+    if matches!(sig[before].token, Token::RParen) {
+        return !(0..before).any(|i| {
+            words[i] == "distinct" && words.get(i + 1).is_some_and(|w| w == "on") && closing(sig, i + 2) == Some(before)
+        });
+    }
+    // Or it follows a table name, itself after a word that introduces a table.
+    let is_name = |i: usize| matches!(&sig[i].token, Token::Word(w) if w.quote_style.is_some() || !is_reserved(&words[i]));
+    if !is_name(before) {
+        return false;
+    }
+    while before >= 2 && matches!(sig[before - 1].token, Token::Period) {
+        before -= 2;
+    }
+    before.checked_sub(1).is_some_and(|i| {
+        matches!(words[i].as_str(), "from" | "join" | "only" | "using" | "update") || matches!(sig[i].token, Token::Comma)
+    })
 }
 
 /// `SELECT DISTINCT [ON (..)]` needs a target list (unlike a plain `SELECT`, whose list may be empty).
@@ -255,6 +294,28 @@ mod tests {
         stops_at("SELECT NULLIF(f(1, 2), ARRAY[1, 2], 3)", ",", 35);
         accepts("SELECT NULLIF(f(1, 2), 3), coalesce(1), s.least()");
         accepts("INSERT INTO nullif(a) VALUES (1)");
+    }
+
+    #[test]
+    fn column_lists_of_names_spelled_nullif_are_not_calls() {
+        for sql in [
+            "WITH nullif(x) AS (VALUES (1)) SELECT x FROM nullif",
+            "WITH RECURSIVE nullif(x) AS (SELECT 1) SELECT x FROM nullif",
+            "WITH a AS (SELECT 1), nullif(x) AS MATERIALIZED (VALUES (1)) SELECT x FROM nullif",
+            "WITH nullif(x, y, z) AS NOT MATERIALIZED (VALUES (1, 2, 3)) SELECT x FROM nullif",
+            "SELECT * FROM (VALUES (1)) AS nullif(x)",
+            "SELECT * FROM (VALUES (1)) nullif(x)",
+            "SELECT * FROM t nullif(x)",
+            "SELECT * FROM s.t nullif(x)",
+            "SELECT * FROM u, ONLY t nullif(x)",
+            "SELECT * FROM u JOIN \"T\" nullif(x) ON true",
+        ] {
+            accepts(sql);
+        }
+        stops_at("SELECT DISTINCT ON (a) nullif(x) FROM t", ")", 32);
+        stops_at("SELECT a FROM t ORDER BY nullif(x)", ")", 34);
+        stops_at("SELECT * FROM nullif(1)", ")", 23);
+        stops_at("WITH c AS (SELECT nullif(x)) SELECT 1", ")", 27);
     }
 
     #[test]
