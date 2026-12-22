@@ -1,7 +1,7 @@
 //! Deparse of the SQL/XML constructs (PG `get_rule_expr`, `T_XmlExpr`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::datum::TypeId;
-use pgarbor_types::xml::Standalone;
+use pgarbor_types::xml::{unmap_name, Standalone};
 
 use super::expr::expr;
 use super::DeparseCtx;
@@ -21,16 +21,21 @@ fn list(ctx: &DeparseCtx, args: &[BoundExpr], labels: &[String], out: &mut Strin
     Ok(())
 }
 
+/// The SQL labels of XML names the binder mapped, so that rebinding does not escape them twice.
+fn sql_names(names: &[String]) -> Vec<String> {
+    names.iter().map(|name| unmap_name(name)).collect()
+}
+
 pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut String) -> Result<()> {
     let mode = |document: bool| if document { "DOCUMENT " } else { "CONTENT " };
     match &x.op {
         XmlOp::Element { name, attributes } => {
             out.push_str("XMLELEMENT(NAME ");
-            out.push_str(&pgarbor_types::text::format::quote_identifier(name)?);
+            out.push_str(&pgarbor_types::text::format::quote_identifier(&unmap_name(name))?);
             let (values, content) = x.args.split_at(attributes.len().min(x.args.len()));
             if !values.is_empty() {
                 out.push_str(", XMLATTRIBUTES(");
-                list(ctx, values, attributes, out)?;
+                list(ctx, values, &sql_names(attributes), out)?;
                 out.push(')');
             }
             if !content.is_empty() {
@@ -40,7 +45,7 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
         }
         XmlOp::Forest { names } => {
             out.push_str("XMLFOREST(");
-            list(ctx, &x.args, names, out)?;
+            list(ctx, &x.args, &sql_names(names), out)?;
         }
         XmlOp::Concat => {
             out.push_str("XMLCONCAT(");
