@@ -962,6 +962,8 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     let fixed_length = match base {
         oids::POINT | oids::LINE => Some(oids::FLOAT8),
         oids::LSEG | oids::BOX => Some(oids::POINT),
+        // `name` is 64 bytes of "char".
+        oids::NAME => Some(oids::CHAR),
         _ => None,
     };
     let elem = match fixed_length.or_else(|| registry::element_type_of(env, base)) {
@@ -977,7 +979,8 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     // A slice anywhere makes every subscript a slice; a plain index then becomes [1:idx].
     let is_slice = chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. })));
     if is_slice && fixed_length.is_some() {
-        return Err(diag::unsupported_construct("slices of fixed-length arrays", pos));
+        let msg = "slices of fixed-length arrays not implemented";
+        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg), pos));
     }
     let mut items: Vec<SubscriptItem> = Vec::with_capacity(chain.len());
     for access in chain {
