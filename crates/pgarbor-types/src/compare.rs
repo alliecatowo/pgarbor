@@ -46,6 +46,7 @@ use crate::registry;
 use crate::text::collate::{indeterminate, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::Hasher;
 
 // ---------------------------------------------------------------------------------------------
@@ -850,31 +851,34 @@ pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
 /// cubes with different numbers of dimensions can form a cycle.
 pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     // Ranges and records name the types of their values themselves, so nothing is known of them here.
-    kind_has_keys(env, &kind_of(env, ty)?, false)
+    kind_has_keys(env, &kind_of(env, ty)?, false, &mut HashSet::new())
 }
 
 /// Whether equal values of `ty` have equal keys, so that they can be matched by hashing. Not so for cube,
 /// for which PostgreSQL has no hash operator class: a NaN coordinate equals every number.
 pub fn has_equality_key(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    kind_has_keys(env, &kind_of(env, ty)?, true)
+    kind_has_keys(env, &kind_of(env, ty)?, true, &mut HashSet::new())
 }
 
-/// `opaque` is the answer for a kind that does not tell what it holds.
-fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool) -> Result<bool> {
+/// `opaque` is the answer for a kind that does not tell what it holds. `seen` holds the composite types
+/// already walked: nested types can share their members along exponentially many paths.
+fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool, seen: &mut HashSet<Oid>) -> Result<bool> {
     Ok(match kind {
         Kind::Extension(order) => order.has_sort_key(),
-        Kind::Array(k) => kind_has_keys(env, k, opaque)?,
+        Kind::Array(k) => kind_has_keys(env, k, opaque, seen)?,
         Kind::Row(fields) => {
             for field in fields {
-                if !kind_has_keys(env, field, opaque)? {
+                if !kind_has_keys(env, field, opaque, seen)? {
                     return Ok(false);
                 }
             }
             true
         }
+        // The first type without a key ends the whole walk, so one seen before has keys.
+        Kind::Composite(oid) if !seen.insert(*oid) => true,
         Kind::Composite(oid) => {
             for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
-                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque)? {
+                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque, seen)? {
                     return Ok(false);
                 }
             }
