@@ -22,6 +22,8 @@ pub const GSSENC_REQUEST_CODE: u32 = 80_877_104;
 /// `invalid length of startup packet`).
 // CONTRACT
 pub const MAX_STARTUP_PACKET_LEN: usize = 10_000;
+/// PG `PQ_SMALL_MESSAGE_LIMIT`: largest length word of a message that carries no bulk data.
+pub const SMALL_MESSAGE_LIMIT: usize = 10_000;
 /// CancelRequest packet length bounds: `len(4) + code(4) + pid(4) + secret(4..=256)`.
 // CONTRACT
 pub const CANCEL_PACKET_MIN_LEN: usize = 16;

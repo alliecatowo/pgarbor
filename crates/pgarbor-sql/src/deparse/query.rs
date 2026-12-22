@@ -2033,6 +2033,7 @@ mod tests {
                 strict: false,
                 is_cast_call: false,
                 sql_extract: false,
+                sql_normalize: false,
                 input_collation: 0,
             })),
             TypeId::TEXT,

@@ -1,7 +1,7 @@
 //! `UPDATE .. SET col[i] = value` (PG `transformAssignmentSubscripts`). The parser hands the target and
 //! value over as one marker call (see [`crate::parser::SUBSCRIPT_ASSIGN_MARKER`]). Several element
 //! assignments to one column nest, so each reads the old row and keeps the others' results.
-//! Arrays (elements and slices) and `point`, `line`, `lseg` and `box` are executed; jsonb is 0A000.
+//! Arrays (elements and slices), jsonb and `point`, `line`, `lseg` and `box` are executed.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
@@ -52,7 +52,7 @@ pub(super) fn bind(
     let elem = match base {
         oids::POINT | oids::LINE => oids::FLOAT8,
         oids::LSEG | oids::BOX => oids::POINT,
-        oids::JSONB => return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in UPDATE")),
+        oids::JSONB => oids::JSONB,
         _ => match registry::element_type_of(env, base) {
             Some(elem) => elem,
             None => {
@@ -74,11 +74,16 @@ pub(super) fn bind(
     }
     // The subscripts bind as in a read: a slice anywhere makes every subscript a slice.
     let probe = BoundArg::new(BoundExpr::constant(Datum::Null, TypeId::of(base)), pos);
-    let bound = super::expr_misc::bind_subscripts(b, probe, chain, ExprCtx::update_set())?;
-    let ExprKind::Subscript(sub) = bound.expr.kind else {
-        return Err(PgError::internal("subscript binding did not produce a subscript expression"));
+    let (subscripts, is_slice) = if base == oids::JSONB {
+        (super::expr_misc::bind_jsonb_assign_subscripts(b, chain, ExprCtx::update_set())?, false)
+    } else {
+        let bound = super::expr_misc::bind_subscripts(b, probe, chain, ExprCtx::update_set())?;
+        let ExprKind::Subscript(sub) = bound.expr.kind else {
+            return Err(PgError::internal("subscript binding did not produce a subscript expression"));
+        };
+        let SubscriptExpr { subscripts, is_slice, .. } = *sub;
+        (subscripts, is_slice)
     };
-    let SubscriptExpr { subscripts, is_slice, .. } = *sub;
 
     if is_default_keyword(value) {
         let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot set an array element to DEFAULT");

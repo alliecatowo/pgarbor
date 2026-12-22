@@ -232,6 +232,13 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
 pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: bool, with_data: bool) -> Result<BoundStatement> {
     let qn = b.qual(name)?;
     check_catalog_qualifier(b, &qn)?;
+    // A utility command looks the schema up first (PG `LookupExplicitNamespace`), so a missing one is
+    // 3F000 rather than a missing relation.
+    if let Some(schema) = qn.schema_str() {
+        if schema != "pg_temp" && b.env.lookup_namespace(schema).is_none() {
+            return Err(pgarbor_catalog::errors::schema_does_not_exist(schema));
+        }
+    }
     let oid = match b.env.resolve_class(qn.schema_str(), &qn.name)? {
         ClassRef::Relation(oid) => oid,
         _ => {

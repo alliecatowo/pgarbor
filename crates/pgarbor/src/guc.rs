@@ -180,6 +180,8 @@ pub struct GucInner {
     pub(crate) superuser: bool,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
     placeholders: std::collections::BTreeMap<String, Placeholder>,
+    /// Value of the last `seed` assignment the session PRNG has not applied yet.
+    pending_seed: Option<f64>,
 }
 
 /// The table (module docs).
@@ -282,6 +284,11 @@ impl GucTable {
         Ok(value)
     }
 
+    /// The `seed` assignment still waiting to reach the session PRNG, if any.
+    pub(crate) fn take_seed(&self) -> Option<f64> {
+        self.inner.borrow_mut().pending_seed.take()
+    }
+
     /// `set_config()` and saved settings: `text` is the whole stored value (PG takes it verbatim), so
     /// a list such as `a, b` is not quoted as one element the way a `SET` value would be.
     fn set_text(&self, name: &str, text: &str, scope: GucScope) -> Result<String> {
@@ -295,7 +302,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let value = validate_value(def, &inner.slots[idx].value, text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
-        Ok(value)
+        Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
 
     /// Assignment of an `Internal` parameter by the session layer: no validation, but saved on the
@@ -495,6 +502,10 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn take_seed(&self) -> Option<f64> {
+        GucTable::take_seed(self)
+    }
+
     fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
         let scope = if is_local { GucScope::Local } else { GucScope::Session };
         self.set_text("role", name, scope)?;
@@ -1029,6 +1040,11 @@ fn savepoint_index(inner: &GucInner, name: &str) -> Result<usize> {
 /// Outside any transaction a session assignment is permanent; `SET LOCAL` has no lasting effect.
 fn assign(inner: &mut GucInner, idx: usize, value: String, source: GucSource, scope: GucScope) {
     let slot = &inner.slots[idx];
+    // `seed` only acts: nothing is stored, so there is nothing to roll back either.
+    if slot.def.name == "seed" {
+        inner.pending_seed = value.parse().ok();
+        return;
+    }
     let prior = (slot.value.clone(), slot.source);
     if record_assignment(&mut inner.saved, inner.levels.len(), slot.def.name.to_string(), prior, scope) {
         put(inner, idx, value, source);

@@ -52,7 +52,7 @@
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
-    Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, UnaryOperator, Value,
+    Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
 };
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -102,6 +102,7 @@ pub fn bind_order_by(
 pub fn bind_distinct(
     b: &mut Binder,
     distinct: Option<&Distinct>,
+    projection: &[SelectItem],
     target_list: &mut Vec<TargetEntry>,
     sort_keys: &[SortKey],
 ) -> Result<DistinctSpec> {
@@ -115,8 +116,17 @@ pub fn bind_distinct(
                 if target_list[i].junk {
                     continue;
                 }
-                let ty = sort_type_of(b, target_list, i, None)?;
-                check_equality_op(b, ty, None)?;
+                // Without a `*`, output columns map one to one onto the written expressions.
+                let exprs: Option<Vec<&Expr>> = projection
+                    .iter()
+                    .map(|item| match item {
+                        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                        _ => None,
+                    })
+                    .collect();
+                let pos = exprs.and_then(|es| es.get(i).and_then(|e| b.pos(*e)));
+                let ty = sort_type_of(b, target_list, i, pos)?;
+                check_equality_op(b, ty, pos)?;
             }
             Ok(DistinctSpec::All)
         }

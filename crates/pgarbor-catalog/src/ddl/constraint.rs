@@ -494,13 +494,9 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Constraint(con))?;
         self.con_record_index_created(index);
         self.record_created(ObjectAddress::constraint(coid));
-        // While CREATE TABLE runs, the partition key is stored (and checked) later.
-        if !creating {
-            if rel.kind == RelKind::PartitionedTable {
-                self.propagate_index(index)?;
-            } else {
-                self.follow_up(FollowUp::BuildIndex { index, table });
-            }
+        // An index of a partitioned table has no storage; `add_constraint` spreads it to the partitions.
+        if !creating && rel.kind != RelKind::PartitionedTable {
+            self.follow_up(FollowUp::BuildIndex { index, table });
         }
         created.push(coid);
         Ok(created)
@@ -1011,7 +1007,21 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
         self.con_check_target(table, "ADD CONSTRAINT")?;
-        self.con_add(table, spec, false)
+        let created = self.con_add(table, spec, false)?;
+        for index in self.con_backing_indexes(&created) {
+            self.propagate_index(index)?;
+        }
+        Ok(created)
+    }
+
+    /// The indexes that back the primary key and unique constraints among `constraints`.
+    fn con_backing_indexes(&self, constraints: &[Oid]) -> Vec<Oid> {
+        constraints
+            .iter()
+            .filter_map(|c| self.data.constraints.get(c))
+            .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique))
+            .map(|c| c.index)
+            .collect()
     }
 
     /// Add (or find) the NOT NULL constraint of column `attnum` and set `Column::not_null`.
@@ -1236,6 +1246,17 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// `Constraint "c" is derived from constraint "p" of relation "t".`, naming the topmost ancestor.
+    fn derived_from(&mut self, con: &Constraint) -> Result<String> {
+        let snap = self.snapshot()?;
+        let mut top = con;
+        while let Some(up) = snap.constraint(top.parent).filter(|_| top.parent != 0) {
+            top = up;
+        }
+        let table = snap.relation(top.table).map(|r| r.name.as_str()).unwrap_or_default();
+        Ok(format!("Constraint \"{}\" is derived from constraint \"{}\" of relation \"{table}\".", con.name, top.name))
+    }
+
     /// ALTER TABLE ALTER CONSTRAINT c [NOT] DEFERRABLE / INITIALLY ... / [NOT] ENFORCED: FK only for
     /// deferrability (`errors::constraint_not_foreign_key`, 42809); `initially_deferred` without
     /// `deferrable` -> 42601? (binder). Updates the flags.
@@ -1267,6 +1288,7 @@ impl<'a> CatalogTxn<'a> {
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 format!("cannot alter constraint \"{name}\" on relation \"{}\"", rel.name),
             )
+            .with_detail(self.derived_from(&con)?)
             .with_hint("You may alter the constraint it derives from instead."));
         }
 

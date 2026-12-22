@@ -34,7 +34,7 @@ use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
 use pgarbor_catalog::errors as catalog_errors;
 use pgarbor_catalog::ext::opclass_does_not_exist;
-use pgarbor_catalog::index_am::builtin_opclass_rows;
+use pgarbor_catalog::index_am::{builtin_opclass, builtin_opclass_rows, equivalent_btree_opclass};
 use pgarbor_catalog::model::index::IndexMethod;
 use pgarbor_catalog::{CatalogEnv, Column, RelKind, Relation, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -345,7 +345,31 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
 /// known) must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not
 /// accept data type y`).
 fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method: IndexMethod) -> Result<Oid> {
-    resolve_builtin_opclass(b, n, key_type, method).map(|(oid, _)| oid)
+    let qn: QualName = b.qual(n)?;
+    let env: &CatalogEnv = b.env;
+    let user = env
+        .lookup_opclass(method.am_oid(), qn.schema_str(), &qn.name)?
+        .filter(|oid| builtin_opclass(*oid).is_none());
+    let Some(oid) = user else {
+        return resolve_builtin_opclass(b, n, key_type, method).map(|(oid, _)| oid);
+    };
+    // A user class is usable only when the index would behave exactly as with a builtin one.
+    let builtin = equivalent_btree_opclass(env, oid).and_then(builtin_opclass).ok_or_else(|| {
+        PgError::unimplemented("CAT-13", "index on a user-defined operator class")
+    })?;
+    check_opclass_type(b, &qn, key_type, builtin.input_type)?;
+    Ok(oid)
+}
+
+fn check_opclass_type(b: &mut Binder, qn: &QualName, key_type: Option<Oid>, input_type: Oid) -> Result<()> {
+    if let Some(kt) = key_type {
+        let env: &dyn TypeEnv = b.env;
+        if !is_binary_coercible(env, kt, input_type)? {
+            let msg = format!("operator class \"{}\" does not accept data type {}", qn.display(), b.type_name(TypeId::of(kt)));
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
+        }
+    }
+    Ok(())
 }
 
 /// [`resolve_opclass`], also returning whether it is the default class of its input type.
@@ -363,13 +387,7 @@ pub(super) fn resolve_builtin_opclass(
         .find(|r| visible && r.method == am && r.name == qn.name)
         // PG raises these without parser_errposition: no POSITION field.
         .ok_or_else(|| opclass_does_not_exist(&qn.display(), method.name()))?;
-    if let Some(kt) = key_type {
-        let env: &dyn TypeEnv = b.env;
-        if !is_binary_coercible(env, kt, row.input_type)? {
-            let msg = format!("operator class \"{}\" does not accept data type {}", qn.display(), b.type_name(TypeId::of(kt)));
-            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-        }
-    }
+    check_opclass_type(b, &qn, key_type, row.input_type)?;
     Ok((row.oid, row.is_default))
 }
 

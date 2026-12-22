@@ -136,6 +136,9 @@ pub struct FuncCallExpr {
     /// PG `COERCE_SQL_SYNTAX` `EXTRACT(field FROM src)` (`date_part`/`extract` with a text field
     /// constant as first arg): deparsed as `EXTRACT(field FROM src)`, not as a function call.
     pub sql_extract: bool,
+    /// PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)` (the grammar's `unicode_normal_form` call, bound
+    /// as `normalize(src, 'NFC'::text)`): deparsed as `NORMALIZE(src, NFC)`, not as a function call.
+    pub sql_normalize: bool,
     /// The collation a case-mapping function runs under, resolved at binding (0 = none, the
     /// database default; `INDETERMINATE_COLLATION` = conflicting implicit collations).
     pub input_collation: Oid,

@@ -62,6 +62,8 @@ use pgarbor_sql::ir::{
     SubscriptExpr, SubscriptItem,
 };
 use pgarbor_sql::{parse_expr_text, SourceMap};
+use pgarbor_types::json::build::jsonb_set_element;
+use pgarbor_types::json::Jsonb;
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::array::Array;
 use pgarbor_types::cast::{apply_cast, plan_cast, record_field_casts, CastContext, CastPlan, CastStep};
@@ -367,6 +369,9 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
 /// subscript is an error.
 pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &s.container, row)?;
+    if registry::base_type(&ex.se().env, s.container.ty.oid) == oids::JSONB {
+        return assign_jsonb(ex, s, container, row);
+    }
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
     for item in &s.subscripts {
         subs.push(Some(eval_assign_subscript(ex, item, s.is_slice, row)?));
@@ -415,6 +420,40 @@ fn eval_assign_subscript(ex: &mut Executor, item: &SubscriptItem, is_slice: bool
     let lo = bound(&item.lower)?;
     let hi = bound(&item.upper)?;
     Ok(Subscript::Slice(lo, hi))
+}
+
+/// `jsonb[..] = value`: each subscript is an object key or array index; a SQL NULL value is stored as
+/// JSON null.
+fn assign_jsonb(ex: &mut Executor, s: &SubscriptAssignExpr, container: Datum, row: &[Datum]) -> Result<Datum> {
+    let mut path = Vec::with_capacity(s.subscripts.len());
+    for item in &s.subscripts {
+        let Some(e) = &item.lower else {
+            return Err(PgError::internal("jsonb subscript without an expression"));
+        };
+        path.push(match eval(ex, e, row)? {
+            Datum::Int4(i) => i.to_string(),
+            Datum::Null => {
+                let msg = "jsonb subscript in assignment must not be null";
+                return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, msg));
+            }
+            other => match other.as_str() {
+                Some(key) => key.to_string(),
+                None => return Err(type_mismatch("text", &other)),
+            },
+        });
+    }
+    let value = match eval(ex, &s.value, row)? {
+        Datum::Jsonb(j) => j,
+        Datum::Null => Jsonb::Null,
+        other => return Err(type_mismatch("jsonb", &other)),
+    };
+    let container = match &container {
+        Datum::Jsonb(j) => Some(j),
+        Datum::Null => None,
+        other => return Err(type_mismatch("jsonb", other)),
+    };
+    let first_is_integer = s.subscripts.first().and_then(|i| i.lower.as_ref()).is_some_and(|e| e.ty == TypeId::INT4);
+    Ok(Datum::Jsonb(jsonb_set_element(container, &path, first_is_integer, &value)?))
 }
 
 /// Component-wise update of a fixed-length geometric value (see [`eval_subscript_assign`]).
@@ -645,7 +684,7 @@ mod tests {
     fn run<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
         let (_kv, env) = testing::bootstrapped()?;
         let mut txn = MemTxn::new();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         let mut rt = Runtime::default();

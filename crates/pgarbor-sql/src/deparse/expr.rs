@@ -204,19 +204,15 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
     Ok(())
 }
 
-/// PG `simple_quote_literal` with the E-string rule of this module: `'` doubled; a value with a
-/// backslash gets the `E` prefix and doubled backslashes.
+/// PG `simple_quote_literal` under `standard_conforming_strings = on`: only `'` is doubled; a
+/// backslash is an ordinary character and there is no `E` prefix.
 pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
-    if s.contains('\\') {
-        out.push('E');
-    }
     out.push('\'');
     for ch in s.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+        if ch == '\'' {
+            out.push(ch);
         }
+        out.push(ch);
     }
     out.push('\'');
 }
@@ -563,6 +559,19 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
             }
         }
     }
+    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
+    if f.sql_normalize && f.args.len() == 2 {
+        if let ExprKind::Const(form) = &f.args[1].kind {
+            if let Some(form) = form.as_str() {
+                out.push_str("NORMALIZE(");
+                expr(ctx, &f.args[0], out)?;
+                out.push_str(", ");
+                out.push_str(form);
+                out.push(')');
+                return Ok(());
+            }
+        }
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -776,7 +785,7 @@ mod tests {
             assert_eq!(deparse_const(ctx, &Datum::Int4(-5), TypeId::INT4)?, "'-5'::integer");
             assert_eq!(deparse_const(ctx, &Datum::Text("abc".into()), TypeId::TEXT)?, "'abc'::text");
             assert_eq!(deparse_const(ctx, &Datum::Text("it's".into()), TypeId::TEXT)?, "'it''s'::text");
-            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "E'a\\\\b'::text");
+            assert_eq!(deparse_const(ctx, &Datum::Text("a\\b".into()), TypeId::TEXT)?, "'a\\b'::text");
             assert_eq!(deparse_const(ctx, &Datum::Null, TypeId::TEXT)?, "NULL::text");
             assert_eq!(deparse_const(ctx, &Datum::Bool(true), TypeId::BOOL)?, "true");
             Ok(())
@@ -934,6 +943,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract,
+                        sql_normalize: false,
                         input_collation: 0,
                     })),
                     TypeId::FLOAT8,
@@ -941,6 +951,37 @@ mod tests {
             };
             assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
             assert_eq!(deparse_expr(ctx, &extract(false))?, "\"extract\"('year'::text, logdate)");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn normalize_uses_sql_syntax() -> Result<()> {
+        with_ctx(&["raw"], |ctx| {
+            let normalize = |sql_normalize: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 4350,
+                        name: "normalize".into(),
+                        args: vec![
+                            BoundExpr::column(0, 1, 1, TypeId::TEXT),
+                            BoundExpr::constant(Datum::text("NFC"), TypeId::TEXT),
+                        ],
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Immutable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract: false,
+                        sql_normalize,
+                        input_collation: 0,
+                    })),
+                    TypeId::TEXT,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &normalize(true))?, "NORMALIZE(raw, NFC)");
+            // `normalize` is a column-name keyword, so a plain call of it is quoted.
+            assert_eq!(deparse_expr(ctx, &normalize(false))?, "\"normalize\"(raw, 'NFC'::text)");
             Ok(())
         })
     }
@@ -959,6 +1000,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::TEXT,
@@ -975,6 +1017,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::new(1184, -1),
