@@ -26,7 +26,7 @@
 //! ## Errors (all `08P01`, PG wording from `pqformat.c`, produced by [`crate::buf::MsgReader`])
 //! * `insufficient data left in message` - body shorter than the layout needs;
 //! * `invalid message format` - trailing bytes after a fully parsed fixed-layout message;
-//! * `invalid string in message` - missing NUL / invalid UTF-8;
+//! * `invalid string in message` - missing NUL (22021 for bytes that are not text in the client's encoding);
 //! * negative count (`Int16 n < 0`) for formats/params/oids: `invalid message format`;
 //! * Bind parameter length < -1 or larger than the remaining body: `invalid message format`;
 //! * Describe/Close kind byte not `S`/`P`: `invalid DESCRIBE message subtype N` / `invalid CLOSE
@@ -231,5 +231,14 @@ mod tests {
         let err = decode_frontend(b'Z', b"", TextCodec::default()).unwrap_err();
         assert_eq!(err.message, "invalid frontend message type 90");
         assert_eq!(err.sqlstate.code(), "08P01");
+    }
+
+    #[test]
+    fn strings_are_in_the_encoding_of_the_client() {
+        use pgarbor_types::text::encoding::{LATIN1, UTF8};
+        let latin1 = TextCodec { client: LATIN1, server: UTF8 };
+        assert_eq!(decode_frontend(b'Q', b"select '\xe9'\0", latin1).unwrap(), Frontend::Query("select '\u{e9}'".into()));
+        let err = decode_frontend(b'Q', b"select '\xe9'\0", TextCodec::default()).unwrap_err();
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("22021", "invalid byte sequence for encoding \"UTF8\": 0xe9 0x27"));
     }
 }

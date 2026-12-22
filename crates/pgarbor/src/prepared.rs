@@ -744,7 +744,7 @@ impl Session {
 
     /// Embedded convenience: execute a prepared statement with typed values.
     pub fn execute_prepared(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
-        let values = params.to_vec();
+        let values = self.database_values(params)?;
         self.run_in_implicit_txn(|s| s.run_prepared(name, ParamValues { types: Vec::new(), values }))
     }
 }

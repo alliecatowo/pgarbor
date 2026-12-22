@@ -192,7 +192,7 @@ impl Session {
     fn parameter_context(&self, error: PgError, portal: &str, index: usize, text: Option<&[u8]>) -> PgError {
         let subject = if portal.is_empty() { "unnamed portal".to_string() } else { format!("portal \"{portal}\"") };
         let number = index + 1;
-        let line = match text.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+        let line = match text.and_then(|bytes| self.text_codec().ok()?.decode(bytes).ok()).as_deref() {
             Some(value) => {
                 // SHOW prints the setting with a unit (`1kB`). If it cannot be read, show nothing
                 // of the value rather than all of it.

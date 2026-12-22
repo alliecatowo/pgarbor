@@ -307,6 +307,10 @@ impl<'a> IoCtx<'a> {
     pub fn new(env: &'a dyn TypeEnv, config: &'a IoConfig) -> IoCtx<'a> {
         IoCtx { env, config, now: None }
     }
+    /// How text goes between the client and the database.
+    pub fn codec(&self) -> crate::text::encoding::TextCodec {
+        crate::text::encoding::TextCodec { client: self.config.client_encoding, server: self.env.database_text().encoding }
+    }
     /// Same context with the transaction timestamp set.
     pub fn with_now(self, now: i64) -> IoCtx<'a> {
         IoCtx { now: Some(now), ..self }

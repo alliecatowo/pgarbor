@@ -437,9 +437,9 @@ fn token_types(args: &[Datum], _: &FuncCtx) -> TsResult<SetIter> {
     Ok(iterate(rows))
 }
 
-fn ts_parse(args: &[Datum], _: &FuncCtx) -> TsResult<SetIter> {
+fn ts_parse(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
     check_parser(&args[0])?;
-    let rows = parser::parse(text(&args[1])?)
+    let rows = parser::parse_in(ctx.env.database_text().encoding, text(&args[1])?)
         .into_iter()
         .map(|t| Datum::Record(vec![Datum::Int4(i32::from(t.kind)), Datum::text(t.text)]))
         .collect();
@@ -452,7 +452,7 @@ fn ts_debug(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
         Datum::array(Array::from_vec(oids::REGDICTIONARY, ids.iter().map(|d| Datum::Oid(*d)).collect()))
     };
     let mut rows = Vec::new();
-    for token in parser::parse(text(arg(rest, 0)?)?) {
+    for token in parser::parse_in(ctx.env.database_text().encoding, text(arg(rest, 0)?)?) {
         let (alias, description) = parser::TOKEN_TYPES[usize::from(token.kind) - 1];
         let chain = config.mappings.get(&i32::from(token.kind)).map_or(&[][..], Vec::as_slice);
         let (dictionary, lexemes) = match build::lexize_token(ctx, &config, token.kind, token.text)? {

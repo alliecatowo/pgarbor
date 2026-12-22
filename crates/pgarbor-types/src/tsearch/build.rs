@@ -87,7 +87,7 @@ pub fn words(
     out: &mut Vec<(tslex::Lexeme, u64)>,
 ) -> TsResult<()> {
     // Only tokens with a dictionary chain take part, so that a phrase spans the blanks.
-    let tokens: Vec<tslex::Token> = super::parser::parse(text)
+    let tokens: Vec<tslex::Token> = super::parser::parse_in(ctx.env.database_text().encoding, text)
         .into_iter()
         .filter(|t| !oversized(ctx, t.text))
         .filter(|t| analyzer.maps(t.kind))

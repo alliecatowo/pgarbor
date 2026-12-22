@@ -774,8 +774,8 @@ fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u
                 .ok_or_else(|| PgError::internal(format!("invalid enum label \"{s}\" for type {oid}")))?;
             hash_u32_s(label.oid, seed)
         }
-        (oids::TEXT | oids::VARCHAR | oids::NAME, Datum::Text(s)) => hash_bytes_s(s.as_bytes(), seed),
-        (oids::BPCHAR, Datum::Text(s)) => hash_bytes_s(s.trim_end_matches(' ').as_bytes(), seed),
+        (oids::TEXT | oids::VARCHAR | oids::NAME, Datum::Text(s)) => hash_bytes_s(&ctx.server_bytes(s), seed),
+        (oids::BPCHAR, Datum::Text(s)) => hash_bytes_s(&ctx.server_bytes(s.trim_end_matches(' ')), seed),
         (oids::BYTEA, Datum::Bytea(b)) => hash_bytes_s(b.as_slice(), seed),
         (oids::UUID, Datum::Uuid(u)) => hash_bytes_s(&u[..], seed),
         (_, _) if crate::array::funcs::lacks_hash_opclass(oid) => Err(PgError::new(

@@ -1,7 +1,7 @@
 //! Databases with a locale of their own. Expected values were taken from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session, SessionOptions};
-use pgarbor_types::Datum;
+use pgarbor::{Database, FormatCode, Session, SessionOptions};
+use pgarbor_types::{oids, Datum, TypeId};
 
 fn connect(db: &Database, name: &str) -> Session {
     let opts = SessionOptions { database: name.to_string(), ..SessionOptions::default() };
@@ -132,4 +132,72 @@ fn unsuitable_locales_are_refused() {
         let e = s.simple_query(&sql).expect_err(&sql);
         assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
     }
+}
+
+/// The error of `sql`, as SQLSTATE and message.
+fn error(s: &mut Session, sql: &str) -> (String, String) {
+    let e = s.simple_query(sql).expect_err(sql);
+    (e.sqlstate.code().to_string(), e.message)
+}
+
+#[test]
+fn a_database_stores_text_in_its_encoding() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let facts = "SELECT concat_ws('|', getdatabaseencoding(), length('\u{e9}'), octet_length('\u{e9}'), bit_length('\u{e9}'), \
+        ascii('\u{e9}'), md5('\u{e9}'), hashtext('\u{e9}'), '\u{e9}'::bytea, E'\\303\\251' = '\u{e9}')";
+    for (name, encoding, row) in [
+        ("l1", "LATIN1", r"LATIN1|1|1|8|233|3406877694691ddd1dfb0aca54681407|885250454|\xe9|f"),
+        ("sa", "SQL_ASCII", r"SQL_ASCII|2|2|16|195|66ddcd97cfdeabb2f6fb8a999b4bc76f|-983094517|\xc3a9|t"),
+    ] {
+        execute(&mut s, &format!("CREATE DATABASE {name} TEMPLATE template0 ENCODING '{encoding}' LOCALE 'C'"));
+        let mut own = connect(&db, name);
+        assert_eq!(text(&mut own, facts), row);
+        // The client reads its own encoding back.
+        let value = rows(&mut own, "SELECT '\u{e9}'::text").remove(0).remove(0);
+        let sent = own.encode_value(TypeId::of(oids::TEXT), &value, FormatCode::Text).unwrap();
+        assert_eq!(sent.as_deref(), Some("\u{e9}".as_bytes()), "{encoding}");
+    }
+    let mut own = connect(&db, "l1");
+    assert_eq!(text(&mut own, "SELECT E'\\xe9' || hash_array(ARRAY['\u{e9}'])"), "\u{e9}885250485");
+    assert_eq!(text(&mut own, "SELECT to_tsvector('simple', '\u{e9}t\u{e9} abc\u{e9}d')::text"), "'abc':2 'd':3 't':1");
+}
+
+#[test]
+fn a_character_the_encoding_lacks_is_refused() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE l1 TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'");
+    let mut own = connect(&db, "l1");
+    let euro = "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"";
+    for (sql, state, message) in [
+        ("SELECT '\u{20ac}'", "22P05", euro),
+        ("SELECT E'\\u20ac'", "22P05", euro),
+        ("SELECT U&'\\20ac'", "22P05", euro),
+        ("SELECT unistr('\\20ac')", "22P05", euro),
+        ("SELECT '\"\\u20ac\"'::jsonb", "22P05", "unsupported Unicode escape sequence"),
+        ("SELECT chr(256)", "54000", "requested character too large for encoding: 256"),
+        ("SELECT normalize('a')", "42601", "Unicode normalization can only be performed if server encoding is UTF8"),
+        ("SELECT 'a' COLLATE \"C.utf8\"", "42704", "collation \"C.utf8\" for encoding \"LATIN1\" does not exist"),
+        ("SET client_encoding = 'LATIN2'", "22023", "invalid value for parameter \"client_encoding\": \"LATIN2\""),
+    ] {
+        assert_eq!(error(&mut own, sql), (state.to_string(), message.to_string()), "{sql}");
+    }
+    let param = own.query("SELECT $1::text", &[Datum::Text("\u{20ac}".into())]).expect_err("euro parameter");
+    assert_eq!(param.message, euro);
+}
+
+#[test]
+fn text_is_in_the_order_of_the_bytes_of_the_encoding() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE l2 TEMPLATE template0 ENCODING 'LATIN2' LOCALE_PROVIDER libc LOCALE 'C'");
+    let mut own = connect(&db, "l2");
+    execute(&mut own, "CREATE TABLE t (a text PRIMARY KEY)");
+    execute(&mut own, "INSERT INTO t VALUES ('\u{105}'), ('\u{e1}'), ('\u{141}'), ('z')");
+    let all = "SELECT string_agg(a, ' ' ORDER BY a) || '|' || max(a) FROM t";
+    assert_eq!(text(&mut own, all), "z \u{141} \u{105} \u{e1}|\u{e1}");
+    execute(&mut own, "SET enable_seqscan = off");
+    let some = "SELECT string_agg(a, ' ') FROM (SELECT a FROM t WHERE a > '\u{141}' ORDER BY a) x";
+    assert_eq!(text(&mut own, some), "\u{105} \u{e1}");
 }
