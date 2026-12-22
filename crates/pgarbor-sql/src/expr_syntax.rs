@@ -146,7 +146,11 @@ fn names_relation(
     if starred {
         before -= 1;
     }
-    let is_name = |i: usize| matches!(&sig[i].token, Token::Word(w) if w.quote_style.is_some() || !is_reserved(&words[i]));
+    // After a period any word is a name (`ColLabel`), reserved or not: `s.where`.
+    let is_name = |i: usize| {
+        let qualified = i > 0 && matches!(sig[i - 1].token, Token::Period);
+        matches!(&sig[i].token, Token::Word(w) if qualified || w.quote_style.is_some() || !is_reserved(&words[i]))
+    };
     if !is_name(before) {
         return false;
     }
@@ -365,6 +369,10 @@ mod tests {
             "SELECT * FROM (VALUES (1)) nullif(x)",
             "SELECT * FROM t nullif(x)",
             "SELECT * FROM s.t nullif(x)",
+            "SELECT * FROM s.where nullif(x)",
+            "SELECT * FROM s . select nullif(x)",
+            "SELECT * FROM d.s.where nullif(x)",
+            "SELECT * FROM u, s.where * nullif(x)",
             "SELECT * FROM t * nullif(x)",
             "SELECT * FROM s.t * nullif(x)",
             "SELECT * FROM u *, t * nullif(x)",
