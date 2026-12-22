@@ -64,7 +64,7 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
         || maintenance_kind(tokens).is_some()
-        || ctas_execute(tokens))
+        || ctas_execute(tokens).is_some())
 }
 
 /// Parse the chunk (tokens end with EOF) into an [`ExtraStatement`].
@@ -95,8 +95,8 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             ext::parse(&mut cx).map(ExtraStatement::Ext)
         };
     }
-    if ctas_execute(&tokens) {
-        return Ok(unsupported("CREATE TABLE AS EXECUTE"));
+    if let Some(at) = ctas_execute(&tokens) {
+        return parse_ctas_execute(tokens, at, src);
     }
     let head = head_words(&tokens);
     let route = route(&head).or_else(|| route_alter_target(&tokens).map(Route::Known));
@@ -1104,21 +1104,22 @@ fn comment_routine_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
 /// `CREATE [persistence] TABLE [IF NOT EXISTS] name [(cols)] [options] AS EXECUTE name [(args)]`: sqlparser
 /// rejects the `EXECUTE` source, so it is recognized here by the top-level `AS EXECUTE` word pair and
 /// reported as unsupported rather than as a syntax error.
-fn ctas_execute(tokens: &[TokenWithSpan]) -> bool {
-    let sig: Vec<&Token> = tokens.iter().map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+fn ctas_execute(tokens: &[TokenWithSpan]) -> Option<usize> {
+    let at: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
+    let sig: Vec<&Token> = at.iter().map(|&i| &tokens[i].token).collect();
     let word = |i: usize, kw: &str| match sig.get(i) {
         Some(Token::Word(w)) => w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw),
         _ => false,
     };
     if !word(0, "CREATE") {
-        return false;
+        return None;
     }
     let mut i = 1;
     while ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|w| word(i, w)) {
         i += 1;
     }
     if !word(i, "TABLE") {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     for j in i + 1..sig.len() {
@@ -1128,10 +1129,46 @@ fn ctas_execute(tokens: &[TokenWithSpan]) -> bool {
             _ => {}
         }
         if depth == 0 && word(j, "AS") && word(j + 1, "EXECUTE") {
-            return true;
+            return Some(at[j + 1]);
         }
     }
-    false
+    None
+}
+
+/// Parse the two halves of `CREATE TABLE ... AS EXECUTE ...` (`at` is the `EXECUTE` token): the CREATE
+/// TABLE AS around a placeholder query, and the EXECUTE up to any trailing `WITH [NO] DATA`.
+fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) -> Result<ExtraStatement> {
+    let sig: Vec<usize> = (at..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
+        .collect();
+    let is = |i: usize, kw: &str| matches!(&tokens[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case(kw));
+    let end = match sig.as_slice() {
+        [.., with, no, data] if is(*with, "WITH") && is(*no, "NO") && is(*data, "DATA") => *with,
+        [.., with, data] if is(*with, "WITH") && is(*data, "DATA") => *with,
+        _ => tokens.len(),
+    };
+    let span = tokens[at].span;
+    let placeholder = |token: Token| TokenWithSpan { token, span };
+    let mut create = tokens[..at].to_vec();
+    create.push(placeholder(Token::make_keyword("SELECT")));
+    create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
+    create.push(placeholder(Token::make_word("NULL", None)));
+    create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
+    create.extend_from_slice(&tokens[end..]);
+    let execute = tokens[at..end].to_vec();
+    let one = |part: Vec<TokenWithSpan>| -> Result<sqlparser::ast::Statement> {
+        let dialect = PostgreSqlDialect {};
+        let mut cx = Cx {
+            p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(part.clone()),
+            tokens: part,
+            src,
+        };
+        let parsed = cx.p.parse_statement();
+        let statement = parsed.map_err(|_| cx.fail_here())?;
+        cx.finish()?;
+        Ok(statement)
+    };
+    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(one(create)?), execute: Box::new(one(execute)?) })
 }
 
 fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
@@ -2963,11 +3000,15 @@ mod tests {
     }
 
     #[test]
-    fn create_table_as_execute_is_unsupported_not_syntax_error() {
-        assert_eq!(
+    fn create_table_as_execute_parses_both_halves() {
+        assert!(matches!(
             ok("CREATE TEMP TABLE r ON COMMIT DROP AS EXECUTE p('2002-01-01')"),
-            ExtraStatement::Unsupported { feature: "CREATE TABLE AS EXECUTE".into() }
-        );
+            ExtraStatement::CreateTableAsExecute { .. }
+        ));
+        assert!(matches!(
+            ok("CREATE TABLE r (a) AS EXECUTE q WITH NO DATA;"),
+            ExtraStatement::CreateTableAsExecute { .. }
+        ));
         assert!(is_extra("CREATE TABLE IF NOT EXISTS r (a) AS EXECUTE q WITH NO DATA"));
         assert!(!is_extra("CREATE TABLE r AS SELECT 1"));
     }
