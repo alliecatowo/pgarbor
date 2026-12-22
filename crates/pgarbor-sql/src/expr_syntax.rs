@@ -40,15 +40,35 @@ fn opens_keyword_call(sig: &[&TokenWithSpan], i: usize) -> bool {
 }
 
 /// `COALESCE`, `GREATEST` and `LEAST` take a non-empty `expr_list`; `NULLIF` takes exactly two arguments.
+/// One pass over the statement, so that nested calls stay linear; the stop is the first one bison meets.
 fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
-    for open in 1..sig.len() {
-        let name = words[open - 1].as_str();
-        if !opens_keyword_call(sig, open) || !matches!(name, "coalesce" | "greatest" | "least" | "nullif") {
-            continue;
-        }
-        // Looked at only for a list that would be refused, so that nested calls stay linear.
-        if let Some(stop) = wrong_arity(sig, name, open) {
-            if !names_statement(sig, words, open) && !names_relation(sig, words, open) {
+    let partners = bracket_partners(sig);
+    // For each open bracket: the `NULLIF` call it opens and the commas of its argument list so far.
+    let mut levels: Vec<Option<(usize, usize)>> = Vec::new();
+    for (i, t) in sig.iter().enumerate() {
+        // The call whose argument list this token makes invalid.
+        let wrong = match t.token {
+            Token::LParen | Token::LBracket => {
+                let name = if i > 0 && opens_keyword_call(sig, i) { words[i - 1].as_str() } else { "" };
+                levels.push((name == "nullif").then_some((i, 0)));
+                let empty = matches!(sig.get(i + 1).map(|t| &t.token), Some(Token::RParen));
+                (empty && matches!(name, "coalesce" | "greatest" | "least" | "nullif")).then_some((i, i + 1))
+            }
+            Token::RParen | Token::RBracket => match levels.pop().flatten() {
+                Some((open, 0)) => Some((open, i)),
+                _ => None,
+            },
+            Token::Comma => match levels.last_mut() {
+                Some(Some((open, commas))) => {
+                    *commas += 1;
+                    (*commas == 2).then_some((*open, i))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((open, stop)) = wrong {
+            if !names_statement(sig, words, open) && !names_relation(sig, words, &partners, open) {
                 return Some(stop);
             }
         }
@@ -56,35 +76,23 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
     None
 }
 
-/// The token at which the argument list opened at `open` stops being valid for `name`.
-fn wrong_arity(sig: &[&TokenWithSpan], name: &str, open: usize) -> Option<usize> {
-    if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
-        return Some(open + 1);
-    }
-    if name != "nullif" {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut commas = 0usize;
-    for (i, t) in sig.iter().enumerate().skip(open) {
+/// For each bracket of `sig`, the index of the one that matches it.
+fn bracket_partners(sig: &[&TokenWithSpan]) -> Vec<Option<usize>> {
+    let mut partners = vec![None; sig.len()];
+    let mut open = Vec::new();
+    for (i, t) in sig.iter().enumerate() {
         match t.token {
-            Token::LParen | Token::LBracket => depth += 1,
+            Token::LParen | Token::LBracket => open.push(i),
             Token::RParen | Token::RBracket => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return (commas == 0).then_some(i);
-                }
-            }
-            Token::Comma if depth == 1 => {
-                commas += 1;
-                if commas == 2 {
-                    return Some(i);
+                if let Some(o) = open.pop() {
+                    partners[o] = Some(i);
+                    partners[i] = Some(o);
                 }
             }
             _ => {}
         }
     }
-    None
+    partners
 }
 
 /// Is the word before the `(` at `open` a prepared statement's name, in `PREPARE name (types) AS ..` or
@@ -98,9 +106,9 @@ fn names_statement(sig: &[&TokenWithSpan], words: &[String], open: usize) -> boo
 
 /// Is the word before the `(` at `open` the name of a CTE, table or alias that has a column list,
 /// rather than a keyword call? These names are `ColId`s, which these keywords are.
-fn names_relation(sig: &[&TokenWithSpan], words: &[String], open: usize) -> bool {
+fn names_relation(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>], open: usize) -> bool {
     // `WITH name (columns) AS [[NOT] MATERIALIZED] (`
-    if let Some(close) = closing(sig, open) {
+    if let Some(close) = partners[open] {
         let body = |i: usize| matches!(sig.get(i).map(|t| &t.token), Some(Token::LParen))
             || words.get(i).is_some_and(|w| w == "materialized" || w == "not");
         if words.get(close + 1).is_some_and(|w| w == "as") && body(close + 2) {
@@ -117,9 +125,7 @@ fn names_relation(sig: &[&TokenWithSpan], words: &[String], open: usize) -> bool
     }
     // An alias without `AS` follows a `)`; the only call that can is one after `DISTINCT ON (..)`.
     if matches!(sig[before].token, Token::RParen) {
-        return !(0..before).any(|i| {
-            words[i] == "distinct" && words.get(i + 1).is_some_and(|w| w == "on") && closing(sig, i + 2) == Some(before)
-        });
+        return !partners[before].is_some_and(|o| o >= 2 && words[o - 1] == "on" && words[o - 2] == "distinct");
     }
     // Or it follows a table name, itself after a word that introduces a table.
     let is_name = |i: usize| matches!(&sig[i].token, Token::Word(w) if w.quote_style.is_some() || !is_reserved(&words[i]));
@@ -307,6 +313,15 @@ mod tests {
         stops_at("SELECT NULLIF(f(1, 2), ARRAY[1, 2], 3)", ",", 35);
         accepts("SELECT NULLIF(f(1, 2), 3), coalesce(1), s.least()");
         accepts("INSERT INTO nullif(a) VALUES (1)");
+    }
+
+    #[test]
+    fn nested_keyword_calls_stop_at_the_first_offending_token() {
+        stops_at("SELECT NULLIF(NULLIF(1), 2, 3)", ")", 23);
+        stops_at("SELECT NULLIF(NULLIF(1, 2, 3))", ",", 26);
+        stops_at("SELECT NULLIF(1, NULLIF(1), 3)", ")", 26);
+        stops_at("SELECT coalesce(nullif(1, 2, 3), greatest())", ",", 28);
+        accepts("SELECT NULLIF(NULLIF(NULLIF(1, 2), (3, 4)), ARRAY[NULLIF(5, 6), 7])");
     }
 
     #[test]
