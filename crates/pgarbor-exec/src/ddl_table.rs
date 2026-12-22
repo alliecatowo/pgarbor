@@ -41,7 +41,7 @@ use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::inherit::{attribute_map, map_columns};
-use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, ExprKind};
+use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
@@ -189,7 +189,7 @@ fn alter_column_type_tree(
         }
         // The bound USING expression reads rows in the parent's column layout.
         let expr = match using {
-            Some(e) => Some(using_for_inheritor(e, &attribute_map(parent, rel))?),
+            Some(e) => Some(map_columns(e.clone(), 1, &attribute_map(parent, rel))?),
             None => None,
         };
         let default = inheritor_defaults.iter().find(|(oid, _)| *oid == child).map(|(_, d)| Some(d.clone()));
@@ -200,24 +200,6 @@ fn alter_column_type_tree(
         alter_column_type_one(ddl, child, cmd, expr, default, rewrites)?;
     }
     Ok(())
-}
-
-/// The USING expression of the parent over the rows of an inheritor. A whole-row reference has the
-/// parent's row type, which the inheritor's rows do not have.
-fn using_for_inheritor(using: &BoundExpr, map: &[Option<i16>]) -> Result<BoundExpr> {
-    let mut whole_row = false;
-    let mapped = map_columns(using.clone(), 1, map)?.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
-        whole_row |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0);
-        Ok(e)
-    })?;
-    if whole_row {
-        return Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "cannot convert whole-row table reference",
-        )
-        .with_detail("USING expression contains a whole-row table reference."));
-    }
-    Ok(mapped)
 }
 
 fn alter_column_type_one(

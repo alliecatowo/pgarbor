@@ -1030,9 +1030,14 @@ fn cmd_alter_column_type(
     let (using_bound, plain): (Option<BoundExpr>, bool) = match using {
         None => (None, true),
         Some(e) => {
+            if b.env.snapshot().inheritance_tree(ev.oid).len() > 1 {
+                b.scratch.insert(super::scope::INHERITED_USING, String::new());
+            }
             let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
                 bind_expr(b, e, transform_ctx())
-            })?;
+            });
+            b.scratch.remove(super::scope::INHERITED_USING);
+            let bound = bound?;
             let plain = matches!(&bound.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == attnum);
             (Some(bound), plain)
         }
