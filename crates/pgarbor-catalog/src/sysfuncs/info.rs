@@ -30,7 +30,7 @@ use crate::describe;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::class_oid;
-use crate::model::{ArgMode, DescriptionKey, ObjClass, ObjectAddress, RelKind, ReplicaIdentity};
+use crate::model::{ArgMode, DescriptionKey, ObjClass, ObjectAddress, Persistence, RelKind, ReplicaIdentity};
 use crate::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::array::Array;
@@ -59,6 +59,7 @@ pub const NAMES: &[&str] = &[
     "pg_get_partkeydef",
     "pg_get_partition_constraintdef",
     "pg_get_replica_identity_index",
+    "pg_relation_is_publishable",
     "pg_get_statisticsobjdef",
     "pg_get_statisticsobjdef_columns",
     "pg_get_statisticsobjdef_expressions",
@@ -140,6 +141,19 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_partition_constraintdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(crate::partition::constraint_def(env, oid)?))
+        }
+        "pg_relation_is_publishable" => {
+            // NULL for an OID with no pg_class row; otherwise true only for ordinary permanent
+            // tables and partitioned tables outside the system catalogs.
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(match env.snapshot().relation(oid) {
+                Some(r) => Datum::Bool(
+                    matches!(r.kind, RelKind::Table | RelKind::PartitionedTable)
+                        && r.persistence == Persistence::Permanent
+                        && oid >= pgarbor_common::FIRST_NORMAL_OID,
+                ),
+                None => Datum::Null,
+            })
         }
         "pg_get_replica_identity_index" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
