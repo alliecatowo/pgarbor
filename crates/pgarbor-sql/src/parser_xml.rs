@@ -201,7 +201,8 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
     };
     // `CREATE [UNIQUE] INDEX .. ON [ONLY] relation (..)`; later `ON`s belong to expressions.
     let indexed = || {
-        let on = index - if at(1).as_deref() == Some("ONLY") { 2 } else { 1 };
+        let back = if at(1).as_deref() == Some("ONLY") { 2 } else { 1 };
+        let Some(on) = index.checked_sub(back).filter(|_| at(back).as_deref() == Some("ON")) else { return false };
         toks.first().and_then(word).as_deref() == Some("CREATE")
             && toks[..on].iter().any(|t| word(t).as_deref() == Some("INDEX"))
             && !toks[..on].iter().any(|t| word(t).as_deref() == Some("ON"))
