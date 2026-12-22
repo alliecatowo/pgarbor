@@ -38,3 +38,23 @@ fn operator_family_holds_an_operator_in_one_slot_per_purpose() {
     let count = "SELECT count(*) FROM pg_amop o JOIN pg_opfamily f ON f.oid = o.amopfamily WHERE f.opfname = 'fam'";
     assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(1)]]);
 }
+
+#[test]
+fn alter_type_reaches_range_types_and_refuses_a_multirange_owner() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE bob");
+    execute(&mut s, "CREATE TYPE fr AS RANGE (subtype = float8)");
+    execute(&mut s, "ALTER TYPE fr OWNER TO bob");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM pg_type WHERE typname LIKE '%fr%' AND typowner = 'bob'::regrole"),
+        vec![vec![Datum::Int8(4)]]
+    );
+    let out = s.simple_query_raw("ALTER TYPE fr_multirange OWNER TO bob");
+    let error = out.error.expect("multirange owner");
+    assert_eq!(error.message, "cannot alter multirange type fr_multirange");
+    execute(&mut s, "CREATE SCHEMA s1");
+    execute(&mut s, "ALTER TYPE fr RENAME TO fr2");
+    execute(&mut s, "ALTER TYPE fr2 SET SCHEMA s1");
+    assert_eq!(rows(&mut s, "SELECT s1.fr2(1, 2)::text"), vec![vec![Datum::Text("[1,2)".into())]]);
+}
