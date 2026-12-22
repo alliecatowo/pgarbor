@@ -393,8 +393,12 @@ fn bit_send(value: &Datum) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// PG `VARBITMAXLEN`.
+const VARBIT_MAX_LEN: i32 = i32::MAX - 7;
+
 pub(crate) fn coerce_bits(ty: TypeId, value: Datum, explicit: bool) -> Result<Datum> {
-    if ty.typmod < 0 || value.is_null() {
+    // Like PostgreSQL, a length outside `1..=VARBITMAXLEN` leaves the value alone.
+    if ty.typmod <= 0 || ty.typmod > VARBIT_MAX_LEN || value.is_null() {
         return Ok(value);
     }
     let input = bits(&value)?;
@@ -404,7 +408,10 @@ pub(crate) fn coerce_bits(ty: TypeId, value: Datum, explicit: bool) -> Result<Da
         return Ok(value);
     }
     if explicit {
-        return bit_result(width, |i| i < input.len() && input.get(i));
+        // Whole bytes, not bit by bit: the width may be billions.
+        let mut result = BitString::zeroed(width)?;
+        result.fill_bytes(input.bytes(), 0);
+        return Ok(Datum::Bits(result));
     }
     if fixed {
         return Err(PgError::new(
@@ -543,8 +550,16 @@ fn bit_from_int(args: &[Datum]) -> Result<Datum> {
         Datum::Int8(value) => *value,
         _ => return Err(type_mismatch("integer", value)),
     };
-    let len = if *width > 0 { *width as u32 } else { 1 };
-    bit_result(len, |i| value >> (len - i - 1).min(63) & 1 != 0)
+    let len = if *width > 0 && *width <= VARBIT_MAX_LEN { *width as u32 } else { 1 };
+    let mut result = BitString::zeroed(len)?;
+    if value < 0 {
+        result.fill_bytes(&[], u8::MAX);
+    }
+    // Every bit above the low 64 repeats the sign.
+    for i in len.saturating_sub(64)..len {
+        result.set(i, value >> (len - i - 1).min(63) & 1 != 0);
+    }
+    Ok(Datum::Bits(result))
 }
 
 fn bit_to_int(value: &Datum, width: u32, name: &str) -> Result<u64> {
@@ -1305,5 +1320,25 @@ mod tests {
             let e = err_of(pg_io::output(ctx, ANYARRAY, &Datum::Int4(1)));
             assert!(e.sqlstate == SqlState::INTERNAL_ERROR);
         });
+    }
+}
+
+#[cfg(test)]
+mod huge_width_tests {
+    use super::*;
+
+    #[test]
+    fn widths_out_of_range_and_negative_integers() {
+        let make = |v: i32, w: i32| match bit_from_int(&[Datum::Int4(v), Datum::Int4(w)]) {
+            Ok(Datum::Bits(b)) => bit_output(&Datum::Bits(b)).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        // PostgreSQL 18.6: "bit"(1, 2147483647) is B'1'.
+        assert_eq!(make(1, i32::MAX), "1");
+        assert_eq!(make(-2, 70), format!("{}0", "1".repeat(69)));
+        assert_eq!(make(5, 12), "000000000101");
+        let one = Datum::Bits(BitString::from_packed(1, vec![0x80]));
+        let kept = coerce_bits(TypeId::new(oids::BIT, i32::MAX), one.clone(), true).unwrap();
+        assert_eq!(kept, one);
     }
 }
