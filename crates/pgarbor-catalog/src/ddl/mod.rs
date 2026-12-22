@@ -47,6 +47,7 @@ pub mod drop_stmt;
 pub mod event_trigger;
 pub mod ext;
 pub mod ext_aggregate;
+pub mod ext_am;
 pub mod ext_language;
 pub mod ext_misc;
 pub mod ext_opclass;

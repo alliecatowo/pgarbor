@@ -89,6 +89,7 @@ impl<'a> CatalogTxn<'a> {
                 Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP of member objects"))
             }
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
+            CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),

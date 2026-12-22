@@ -185,6 +185,8 @@ pub enum ExtStmt {
     AlterConversion { name: ObjectName, action: AlterAct },
     DropConversion { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
 
+    /// `CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler` (`index` for TYPE INDEX).
+    CreateAccessMethod { name: Ident, index: bool, handler: ObjectName },
     CreateCollation { if_not_exists: bool, name: ObjectName, from: Option<ObjectName>, defs: Vec<DefElem> },
     AlterCollation { name: ObjectName, action: Option<AlterAct> },
     DropCollation { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
