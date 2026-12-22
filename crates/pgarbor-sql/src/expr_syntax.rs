@@ -238,6 +238,8 @@ struct Level {
     assigning: bool,
     /// Inside a `SET` list.
     set_list: bool,
+    /// `CASE` expressions still open: their `WHEN` does not start a clause.
+    cases: u32,
 }
 
 /// `%nonassoc '<' '>' '=' LESS_EQUALS GREATER_EQUALS NOT_EQUALS`: `a < b < c` stops at the second one.
@@ -270,12 +272,27 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
                     }
                     // Any other reserved word ends the operand or binds looser than a comparison.
                     Token::Word(_) if is_reserved(&words[i]) || words[i] == "set" || words[i] == "is" => {
+                        let previous = i.checked_sub(1).map(|p| words[p].as_str());
+                        // `t.case` and `AS end` are names, not the ends of a `CASE`.
+                        let is_name = previous == Some("as") || i > 0 && sig[i - 1].token == Token::Period;
+                        let starts_clause = match words[i].as_str() {
+                            "where" | "returning" => true,
+                            // `IS [NOT] DISTINCT FROM` is an operator, not a FROM clause.
+                            "from" => previous != Some("distinct"),
+                            "when" => level.cases == 0,
+                            _ => false,
+                        };
                         if words[i] == "set" {
-                            *level = Level { compared: false, assigning: true, set_list: true };
-                        } else if matches!(words[i].as_str(), "where" | "from" | "returning" | "when") {
+                            *level = Level { assigning: true, set_list: true, ..Level::default() };
+                        } else if starts_clause {
                             *level = Level::default();
                         } else {
                             level.compared = false;
+                            match words[i].as_str() {
+                                "case" if !is_name => level.cases += 1,
+                                "end" if !is_name => level.cases = level.cases.saturating_sub(1),
+                                _ => {}
+                            }
                         }
                     }
                     Token::SemiColon => *level = Level::default(),
@@ -424,6 +441,11 @@ mod tests {
         accepts("UPDATE t SET a = b AND c, d = e = f");
         accepts("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a = 1 DO UPDATE SET a = 1 = 1, b = 2 WHERE t.a = 3");
         accepts("SELECT CASE WHEN a = b THEN c = d ELSE e = f END FROM t JOIN u ON a = b JOIN v ON c = d");
+        accepts("UPDATE t SET a = CASE WHEN true THEN 1 ELSE 0 END, b = 1 = 1");
+        accepts("UPDATE t SET a = CASE x WHEN 1 THEN CASE WHEN y THEN 2 END WHEN t.end THEN 3 END, b = 1 = 1");
+        accepts("UPDATE t SET a = x IS DISTINCT FROM y, b = 1 = 1, c = x IS NOT DISTINCT FROM y, d = 1 = 1");
+        accepts("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 1, b = 2 WHEN NOT MATCHED AND s.a = 1 THEN DO NOTHING");
+        stops_at("UPDATE t SET a = CASE WHEN true THEN 1 END, b = c = d = e", "=", 55);
     }
 
     #[test]
