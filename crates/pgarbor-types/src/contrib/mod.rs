@@ -1,12 +1,23 @@
 //! The C functions of the bundled extensions (PostgreSQL's `contrib` modules), looked up by the
 //! symbol their `pg_proc.prosrc` names. A symbol not listed here is not implemented.
+//!
+//! The values of an extension's base type are held as text ([`Datum::Text`]) in the canonical form
+//! its output function prints, so equal texts are equal values.
 
+pub mod btree_gist;
 pub mod citext;
+pub mod cube;
+pub mod earthdistance;
 pub mod hstore;
+pub mod ltree;
+pub mod pg_trgm;
+pub mod xml2;
 
-use crate::context::TypeEnv;
+use crate::array::Array;
+use crate::context::{IoConfig, TypeEnv};
 use crate::datum::Datum;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use std::cmp::Ordering;
 
 const LEASE: &str = "CAT-EXT-05";
 
@@ -16,17 +27,199 @@ pub enum Output {
     Set(Vec<Datum>),
 }
 
+/// What an extension function can see of the session.
+pub struct Session<'a> {
+    pub env: &'a dyn TypeEnv,
+    pub io: &'a IoConfig,
+    /// The value of a setting, if it is set.
+    pub setting: &'a dyn Fn(&str) -> Option<String>,
+    /// Changes a setting for the session.
+    pub set_setting: &'a dyn Fn(&str, &str) -> Result<()>,
+    pub notice: &'a dyn Fn(PgError),
+}
+
+/// The I/O functions of the extension types whose values are canonical text.
+const IO_SYMBOLS: &[&str] = &[
+    "cube_in", "cube_out", "cube_recv", "cube_send",
+    "gbtreekey_in", "gbtreekey_out",
+    "ghstore_in", "ghstore_out",
+    "gtrgm_in", "gtrgm_out",
+    "hstore_in", "hstore_out", "hstore_recv", "hstore_send",
+    "lquery_in", "lquery_out", "lquery_recv", "lquery_send",
+    "ltree_gist_in", "ltree_gist_out",
+    "ltree_in", "ltree_out", "ltree_recv", "ltree_send",
+    "ltxtq_in", "ltxtq_out", "ltxtq_recv", "ltxtq_send",
+];
+
 /// The `TypeInfo` I/O name of an extension type's I/O symbol.
 pub fn io_name(symbol: &str) -> Option<&'static str> {
-    ["hstore_in", "hstore_out", "hstore_recv", "hstore_send"].into_iter().find(|n| *n == symbol)
+    IO_SYMBOLS.iter().copied().find(|n| *n == symbol)
+}
+
+/// The value written as `s` for the type named `type_name` whose input function is `symbol`.
+pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
+    Ok(Datum::Text(match symbol {
+        "cube_in" => cube::Cube::parse(s)?.to_text(1)?,
+        "hstore_in" => hstore::Hstore::parse(s)?.to_text(),
+        "ltree_in" => ltree::parse_ltree(s)?,
+        "lquery_in" => ltree::Lquery::parse(s)?.to_text(),
+        "ltxtq_in" => ltree::Ltxtquery::parse(s)?.to_text(),
+        // Index key types: no values outside an index.
+        _ => {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("cannot accept a value of type {type_name}"),
+            ))
+        }
+    }))
+}
+
+/// The text form of the canonical text `value`.
+pub fn output(symbol: &str, value: &str, io: &IoConfig) -> Result<String> {
+    if symbol == "cube_in" && io.extra_float_digits < 1 {
+        return cube::Cube::parse(value)?.to_text(io.extra_float_digits);
+    }
+    Ok(value.to_string())
+}
+
+/// The value in `buf`, the binary format of the type whose input function is `symbol`.
+pub fn recv(symbol: &str, type_name: &str, buf: &[u8]) -> Result<Datum> {
+    match symbol {
+        "cube_in" => Ok(Datum::Text(cube::Cube::receive(buf)?.to_text(1)?)),
+        "hstore_in" => Ok(Datum::Text(hstore::Hstore::receive(buf)?.to_text())),
+        "ltree_in" | "lquery_in" | "ltxtq_in" => {
+            let kind = match symbol {
+                "ltree_in" => "ltree",
+                "lquery_in" => "lquery",
+                _ => "ltxtquery",
+            };
+            let (version, text) = buf.split_first().ok_or_else(|| {
+                PgError::new(SqlState(*b"08P01"), "no data left in message")
+            })?;
+            if *version != 1 {
+                return Err(PgError::internal(format!("unsupported {kind} version number {version}")));
+            }
+            input(symbol, type_name, &crate::text::io::text_from_wire(text)?)
+        }
+        _ => Err(PgError::unimplemented(LEASE, format!("binary format of type {type_name}"))),
+    }
+}
+
+/// The binary format of the canonical text `value`.
+pub fn send(symbol: &str, type_name: &str, value: &str) -> Result<Vec<u8>> {
+    match symbol {
+        "cube_in" => Ok(cube::Cube::parse(value)?.send()),
+        "hstore_in" => Ok(hstore::Hstore::parse(value)?.send()),
+        "ltree_in" | "lquery_in" | "ltxtq_in" => Ok([&[1u8], value.as_bytes()].concat()),
+        _ => Err(PgError::unimplemented(LEASE, format!("binary format of type {type_name}"))),
+    }
+}
+
+/// How the values of an extension type compare: the comparison function of its default btree
+/// operator class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Citext,
+    Cube,
+    Hstore,
+    Ltree,
+}
+
+impl Order {
+    /// The order that the C comparison function `symbol` defines.
+    pub fn from_symbol(symbol: &str) -> Option<Order> {
+        Some(match symbol {
+            "citext_cmp" => Order::Citext,
+            "cube_cmp" => Order::Cube,
+            "hstore_cmp" => Order::Hstore,
+            "ltree_cmp" => Order::Ltree,
+            _ => return None,
+        })
+    }
+
+    /// The C function behind the `=` operator of the type.
+    pub fn equality_symbol(self) -> &'static str {
+        match self {
+            Order::Citext => "citext_eq",
+            Order::Cube => "cube_eq",
+            Order::Hstore => "hstore_eq",
+            Order::Ltree => "ltree_eq",
+        }
+    }
+
+    /// citext orders by the collation `env` carries.
+    pub fn compare(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
+        Ok(match self {
+            Order::Citext => citext::compare(env, &citext::fold(a), &citext::fold(b))?,
+            Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
+            Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
+            Order::Ltree => ltree::compare(a, b),
+        })
+    }
+
+    /// [`Self::compare`] where only equality matters. The `=` of citext looks at the folded bytes alone,
+    /// while its order can call different ones equal under a nondeterministic collation.
+    pub fn compare_equality(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
+        match self {
+            Order::Citext => Ok(citext::fold(a).cmp(&citext::fold(b))),
+            _ => self.compare(env, a, b),
+        }
+    }
+
+    /// Whether [`Self::key`] sorts as [`Self::compare`] does. The order of cubes with different numbers of
+    /// dimensions is not transitive, so no key can express it.
+    pub fn has_sort_key(self) -> bool {
+        !matches!(self, Order::Cube)
+    }
+
+    /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
+    /// not depend on the collation, so `keycodec` puts its sort key in front of them.
+    pub fn key(self, value: &str) -> Result<Vec<u8>> {
+        Ok(match self {
+            Order::Citext => citext::fold(value).into_bytes(),
+            Order::Cube => cube::Cube::parse(value)?.equality_key(),
+            Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
+            Order::Ltree => ltree::sort_key(value),
+        })
+    }
+}
+
+/// An I/O function called by name.
+fn call_io(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
+    let Some((base, which)) = symbol.rsplit_once('_').filter(|_| io_name(symbol).is_some()) else { return Ok(None) };
+    let of_input = format!("{base}_in");
+    match which {
+        "in" => scalar(input(symbol, base, text(args, 0)?)?),
+        "out" => scalar(Datum::Text(output(&of_input, text(args, 0)?, session.io)?)),
+        "send" => scalar(Datum::Bytea(send(&of_input, base, text(args, 0)?)?)),
+        _ => Ok(None),
+    }
 }
 
 /// Run the extension function `symbol`; strictness is the caller's.
-pub fn call(env: &dyn TypeEnv, symbol: &str, args: &[Datum]) -> Result<Output> {
+pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
+    if let Some(out) = call_io(session, symbol, args)? {
+        return Ok(out);
+    }
     let found = match symbol.split_once('_') {
         Some(("hstore", _)) => hstore::call(symbol, args)?,
-        Some(("citext", _)) => citext::call(env, symbol, args)?,
+        Some(("citext", _)) => citext::call(session.env, symbol, args)?,
+        Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
+        _ if symbol == "geo_distance" => earthdistance::call(args)?,
         _ => None,
+    };
+    let found = match found {
+        Some(out) => Some(out),
+        None => match ltree::call(symbol, args)? {
+            Some(out) => Some(out),
+            None => match pg_trgm::call(session, symbol, args)? {
+                Some(out) => Some(out),
+                None => match btree_gist::call(session.env, symbol, args)? {
+                    Some(out) => Some(out),
+                    None => xml2::call(session, symbol, args)?,
+                },
+            },
+        },
     };
     found.ok_or_else(|| PgError::unimplemented(LEASE, format!("extension function \"{symbol}\"")))
 }
@@ -37,4 +230,48 @@ fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
 
 fn text(args: &[Datum], i: usize) -> Result<&str> {
     arg(args, i)?.as_str().ok_or_else(|| PgError::internal("extension function argument is not text"))
+}
+
+fn int4(args: &[Datum], i: usize) -> Result<i32> {
+    match arg(args, i)? {
+        Datum::Int4(n) => Ok(*n),
+        _ => Err(PgError::internal("extension function argument is not an integer")),
+    }
+}
+
+fn float8(args: &[Datum], i: usize) -> Result<f64> {
+    match arg(args, i)? {
+        Datum::Float8(n) => Ok(*n),
+        _ => Err(PgError::internal("extension function argument is not a double precision number")),
+    }
+}
+
+fn array(args: &[Datum], i: usize) -> Result<&Array> {
+    arg(args, i)?.as_array().ok_or_else(|| PgError::internal("extension function argument is not an array"))
+}
+
+fn array_of(elem: Oid, items: Vec<Datum>) -> Datum {
+    Datum::Array(Box::new(Array::from_vec(elem, items)))
+}
+
+fn scalar(value: Datum) -> Result<Option<Output>> {
+    Ok(Some(Output::Scalar(value)))
+}
+
+fn boolean(value: bool) -> Result<Option<Output>> {
+    scalar(Datum::Bool(value))
+}
+
+/// The result of comparison function `suffix` (`eq`, `ne`, `lt`, `le`, `gt`, `ge` or `cmp`).
+fn comparison(suffix: &str, o: Ordering) -> Option<Output> {
+    Some(Output::Scalar(match suffix {
+        "eq" => Datum::Bool(o.is_eq()),
+        "ne" => Datum::Bool(o.is_ne()),
+        "lt" => Datum::Bool(o.is_lt()),
+        "le" => Datum::Bool(o.is_le()),
+        "gt" => Datum::Bool(o.is_gt()),
+        "ge" => Datum::Bool(o.is_ge()),
+        "cmp" => Datum::Int4(o as i32),
+        _ => return None,
+    }))
 }

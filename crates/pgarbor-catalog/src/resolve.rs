@@ -46,6 +46,7 @@
 //!   regclassout style). Quoting via `pgarbor_types::text::format::quote_identifier`.
 //!
 //! Errors are built with `crate::errors`.
+use crate::acl::RoleGraph;
 use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
@@ -157,6 +158,21 @@ impl CatalogEnv {
             return Err(crate::errors::system_catalog_create_denied(ns_name, name));
         }
         Ok(ns)
+    }
+
+    /// [`creation_namespace_for`](Self::creation_namespace_for) for a function, operator or domain,
+    /// which a superuser may also create in `pg_catalog`: only its relations are closed to them.
+    pub fn object_creation_namespace_for(&self, schema: Option<&str>, name: &str) -> Result<Oid> {
+        let ns = match schema {
+            Some(s) => self.explicit_namespace(s),
+            None => self.path().creation_namespace,
+        };
+        if ns == Some(builtin::PG_CATALOG_NAMESPACE)
+            && RoleGraph::build(self.snapshot(), self.database())?.is_superuser(self.current_user())
+        {
+            return Ok(builtin::PG_CATALOG_NAMESPACE);
+        }
+        self.creation_namespace_for(schema, name)
     }
 
     /// Target schema and persistence of a new relation (PG `RangeVarAdjustRelationPersistence`):
@@ -308,6 +324,9 @@ impl CatalogEnv {
 
         let mut raw: Vec<FuncCandidate> = Vec::new();
         for p in catalog_data::procs_named(name) {
+            if self.snapshot().builtin_dropped(p.oid) {
+                continue;
+            }
             if let Some(path_pos) = pos_of(p.namespace) {
                 raw.push(FuncCandidate {
                     oid: p.oid,
@@ -568,7 +587,8 @@ impl CatalogEnv {
     /// pg_type lookup in one schema (builtin types for pg_catalog / information_schema).
     fn type_in_ns(&self, ns: Oid, typname: &str) -> Option<Oid> {
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            return registry::type_by_name(typname).map(|t| t.oid);
+            let builtin = registry::type_by_name(typname).map(|t| t.oid);
+            return builtin.or_else(|| self.snapshot().user_type_in_namespace(ns, typname));
         }
         if ns == builtin::INFORMATION_SCHEMA_NAMESPACE {
             return catalog_data::TYPES.iter().find(|t| t.namespace == ns && t.name == typname).map(|t| t.oid);

@@ -26,6 +26,7 @@
 //!
 //! The "must not end with escape character" error is raised only when matching actually reaches the
 //! trailing escape: `'x' LIKE 'a\'` is simply false, `'ab\' LIKE 'ab\'` errors (oracle-verified).
+use super::collate::{refuse_nondeterministic, TextOrder};
 use super::funcs::simple_lower;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
@@ -375,24 +376,46 @@ fn bytes_pair(args: &[Datum]) -> Result<(&[u8], &[u8])> {
     Ok((bytes_arg(arg(args, 0)?)?, bytes_arg(arg(args, 1)?)?))
 }
 
-fn like_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// `s LIKE p` under the input collation.
+fn collated_like(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     let (s, p) = text_pair(args)?;
-    Ok(Datum::Bool(like(s, p)?))
+    match ctx.env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => c.like(s, p),
+        TextOrder::Indeterminate => Err(indeterminate_for("LIKE")),
+        _ => like(s, p),
+    }
 }
 
-fn not_like_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// `s ILIKE p` under the input collation.
+fn collated_ilike(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     let (s, p) = text_pair(args)?;
-    Ok(Datum::Bool(!like(s, p)?))
+    refuse_nondeterministic(ctx.env, "ILIKE")?;
+    match ctx.env.text_order() {
+        TextOrder::Icu(c) => like(&c.lower(s)?, &c.lower(p)?),
+        TextOrder::Indeterminate => Err(indeterminate_for("ILIKE")),
+        TextOrder::CodePoint => ilike(s, p),
+    }
 }
 
-fn ilike_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let (s, p) = text_pair(args)?;
-    Ok(Datum::Bool(ilike(s, p)?))
+fn indeterminate_for(operator: &str) -> PgError {
+    let msg = format!("could not determine which collation to use for {operator}");
+    PgError::new(SqlState::INDETERMINATE_COLLATION, msg).with_hint("Use the COLLATE clause to set the collation explicitly.")
 }
 
-fn not_ilike_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let (s, p) = text_pair(args)?;
-    Ok(Datum::Bool(!ilike(s, p)?))
+fn like_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Bool(collated_like(args, ctx)?))
+}
+
+fn not_like_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Bool(!collated_like(args, ctx)?))
+}
+
+fn ilike_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Bool(collated_ilike(args, ctx)?))
+}
+
+fn not_ilike_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Bool(!collated_ilike(args, ctx)?))
 }
 
 fn bytea_like_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

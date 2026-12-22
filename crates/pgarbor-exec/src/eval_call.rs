@@ -42,9 +42,10 @@
 //! yields NULL.
 use pgarbor_types::tsearch::funcs;
 use pgarbor_catalog::sysfuncs;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
 use pgarbor_types::context::FuncCtx;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::{Datum, TypeId};
 
@@ -87,6 +88,19 @@ pub(crate) fn resolve_support_handle(ex: &mut Executor, proc_oid: u32) -> Result
     let h = func::implementation(proc_oid)?;
     ex.rt.support_funcs.insert(proc_oid, h);
     Ok(h)
+}
+
+/// [`with_func_ctx`] for a call with the input collation `collation` (`BoundExpr::collation` of its arguments).
+pub fn with_collated_ctx<T>(
+    cx: &ExecContext,
+    collation: Oid,
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    f: impl FnOnce(&FuncCtx) -> Result<T>,
+) -> Result<T> {
+    with_func_ctx(cx, arg_types, result_type, |ctx| {
+        with_collation(ctx.env, collation, |env| f(&FuncCtx { collation, env, ..*ctx }))
+    })
 }
 
 /// Run `f` with a `FuncCtx` for a call whose argument expression types are `arg_types` and whose
@@ -179,7 +193,7 @@ fn invoke_collated(
             ));
         }
     }
-    let out = with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, &FuncCtx { collation, ..*ctx }))?;
+    let out = with_collated_ctx(&*ex.cx, collation, arg_types, result_type, |ctx| handle.call(args, ctx))?;
     match proc.name {
         "pg_input_is_valid" if out == Datum::Bool(true) => {
             Ok(Datum::Bool(input_constraint_error(ex, args)?.is_none()))
@@ -243,6 +257,18 @@ pub fn call_function(
     result_type: TypeId,
 ) -> Result<Datum> {
     invoke(ex, handle, false, args, arg_types, result_type)
+}
+
+/// [`call_function`] with an input collation.
+pub fn call_collated(
+    ex: &mut Executor,
+    handle: &FuncHandle,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    collation: Oid,
+) -> Result<Datum> {
+    invoke_collated(ex, handle, false, args, arg_types, result_type, collation)
 }
 
 /// An argument PG would have folded to a constant at plan time: a literal, possibly cast, or an
@@ -316,13 +342,7 @@ pub fn eval_op(ex: &mut Executor, o: &OpExpr, result_type: TypeId, row: &[Datum]
     }
     let handle = resolve_handle(ex, o.op.proc, &o.op.name)?;
     let (args, arg_types) = eval_args(ex, &o.args, row)?;
-    // The builtin collations are deterministic.
-    if let Some(collation) = o.explicit_collation().filter(|c| *c >= FIRST_USER_OID) {
-        if let Some(result) = crate::collated_match::call_match(&*ex.cx, collation, handle.proc, &args)? {
-            return Ok(result);
-        }
-    }
-    invoke(ex, &handle, o.op.strict, &args, &arg_types, result_type)
+    invoke_collated(ex, &handle, o.op.strict, &args, &arg_types, result_type, o.op.collation)
 }
 
 /// Apply operator `op` to evaluated arguments (`arg_types` parallel to `args`); strict operators
@@ -336,7 +356,7 @@ pub fn call_operator(ex: &mut Executor, op: &OpRef, args: &[Datum], arg_types: &
             .map(|o| o.into_scalar());
     }
     let handle = resolve_handle(ex, op.proc, &op.name)?;
-    invoke(ex, &handle, op.strict, args, arg_types, result_type)
+    invoke_collated(ex, &handle, op.strict, args, arg_types, result_type, op.collation)
 }
 
 /// `left op ANY|ALL (right)` over already evaluated operands (module docs, ScalarArrayOp).
@@ -475,11 +495,11 @@ mod tests {
     const INT4GE_PROC: u32 = 150;
 
     fn op(oper: u32, proc: u32, name: &str, strict: bool) -> OpRef {
-        OpRef { op: oper, proc, name: name.to_string(), volatility: Volatility::Immutable, strict }
+        OpRef { op: oper, proc, name: name.to_string(), volatility: Volatility::Immutable, strict, collation: 0 }
     }
 
     fn dummy_expr() -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Null), ty: TypeId::INT4 }
+        BoundExpr { kind: ExprKind::Const(Datum::Null), ty: TypeId::INT4, collation: 0 }
     }
 
     fn int_array(vals: Vec<Datum>) -> Datum {
@@ -594,7 +614,7 @@ mod tests {
     #[test]
     fn op_expr_evaluates_constants() {
         let plus = op(INT4PL_OPER, INT4PL_PROC, "+", true);
-        let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
+        let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4, collation: 0 };
         let o = OpExpr { op: plus, args: vec![c(Datum::Int4(1)), c(Datum::Int4(2))] };
         let v = with_exec(|ex| eval_op(ex, &o, TypeId::INT4, &[])).expect("1 + 2");
         assert_eq!(v, Datum::Int4(3));
@@ -604,7 +624,7 @@ mod tests {
 
     #[test]
     fn row_compare_expression_with_nulls() {
-        let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
+        let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4, collation: 0 };
         let mut rc = row_cmp(RowCompareKind::Lt, 2);
         rc.left = vec![c(Datum::Int4(1)), c(Datum::Null)];
         rc.right = vec![c(Datum::Int4(2)), c(Datum::Int4(3))];

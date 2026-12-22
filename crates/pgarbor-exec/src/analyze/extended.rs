@@ -7,9 +7,10 @@ use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::Result;
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::physical::value_size;
+use pgarbor_types::compare::try_sort_by;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
-use super::column::{try_sort_by, WIDTH_THRESHOLD};
+use super::column::WIDTH_THRESHOLD;
 
 /// One dimension: a column, or an expression (numbered -1, -2, ...), with its value in every sampled row.
 pub struct Dimension {

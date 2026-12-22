@@ -59,9 +59,25 @@ use crate::parser::parse_expr_text;
 /// text with `ec`, pops the scope. The caller applies the final coercion to the column type
 /// (`coerce::coerce_assignment`).
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
+    bind_stored_expr_collation(b, stored, rel_oid, ec).map(|(bound, _)| bound)
+}
+
+/// [`bind_stored_expr`], with the collation the expression derives (PG `exprCollation`).
+pub fn bind_stored_expr_collation(
+    b: &mut Binder,
+    stored: &StoredExpr,
+    rel_oid: Oid,
+    ec: ExprCtx,
+) -> Result<(BoundExpr, Oid)> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
-    b.in_stored_text(|b| with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec)))
+    b.in_stored_text(|b| {
+        with_relation_scope(b, rel_oid, |b| {
+            let mut bound = bind_text_in_scope(b, &stored.sql, ec)?;
+            let collation = super::collation::assign_in_scope(b, &mut bound)?;
+            Ok((bound, collation))
+        })
+    })
 }
 
 /// [`bind_stored_expr`] for a DEFAULT or generation expression, then the assignment coercion to the column type
@@ -674,6 +690,7 @@ mod tests {
                     name: "===".to_string(),
                     volatility: Volatility::Immutable,
                     strict: true,
+                    collation: 0,
                 },
                 args: vec![func(16390, "f", vec![col.clone()]), func(16390, "f", vec![col])],
             })),

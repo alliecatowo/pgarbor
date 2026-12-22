@@ -189,6 +189,7 @@ fn exclusion_parts(
             expr_type: None,
             opclass,
             collation: None,
+            expr_collation: 0,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
             nulls_first: options.nulls_first,
         });

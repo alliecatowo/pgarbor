@@ -50,7 +50,7 @@
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_catalog::persist::CatalogVersion;
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, OpRef, SubLinkKind, TableSample, TargetTable, TransitionTable};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef, SubLinkKind, TableSample, TargetTable, TransitionTable};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::TypeId;
 
@@ -443,6 +443,8 @@ pub struct IndexKeyRef {
     pub ty: TypeId,
     pub descending: bool,
     pub nulls_first: bool,
+    /// Collation of the entries (`pgarbor_catalog::model::IndexKey::entry_collation`).
+    pub collation: Oid,
 }
 
 /// Equality (or IN-list) condition on one leading key column.
@@ -858,6 +860,20 @@ pub struct SortKeySpec {
     pub using_op: Option<OpRef>,
 }
 
+impl SortKeySpec {
+    /// Whether sorting by this key orders the values of `e` as well: the same expression under the same
+    /// collation, which an ICU `COLLATE` clause may write around one of the two.
+    pub fn orders(&self, e: &BoundExpr) -> bool {
+        fn plain(e: &BoundExpr) -> &BoundExpr {
+            match &e.kind {
+                ExprKind::Collate(c) if e.collation != 0 => plain(&c.arg),
+                _ => e,
+            }
+        }
+        self.expr.collation == e.collation && plain(&self.expr) == plain(e)
+    }
+}
+
 /// Sort. Output = input rows ordered by `keys` (stable not required). `limit`: if Some(n) only the
 /// first n rows after sorting (offset already added) are needed (top-N heap sort allowed).
 // CONTRACT
@@ -902,6 +918,8 @@ pub struct DistinctNode {
     pub strategy: DistinctStrategy,
     pub input: PlanNode,
     pub key_slots: Vec<u32>,
+    /// `BoundExpr::collation` of each key slot.
+    pub collations: Vec<Oid>,
 }
 
 /// INTERSECT / EXCEPT variant.
@@ -924,6 +942,8 @@ pub struct SetOpNode {
     pub cmd: SetOpCmd,
     pub left: PlanNode,
     pub right: PlanNode,
+    /// `BoundExpr::collation` of each column.
+    pub collations: Vec<Oid>,
 }
 
 /// Append (UNION ALL): all children produce the same slot types; rows are emitted child by child.
@@ -1155,7 +1175,13 @@ pub enum CteBodyPlan {
     /// `WITH RECURSIVE`: iterate `recursive` (which reads `WorkTableScan{cte_id}`) until it yields no
     /// rows; `union_all == false` de-duplicates (against everything produced so far). Result = all rows
     /// produced (non-recursive term first).
-    Recursive { non_recursive: PlanNode, recursive: PlanNode, union_all: bool },
+    Recursive {
+        non_recursive: PlanNode,
+        recursive: PlanNode,
+        union_all: bool,
+        /// `BoundExpr::collation` of each column.
+        collations: Vec<Oid>,
+    },
     /// Data-modifying CTE (`INSERT/UPDATE/DELETE ... RETURNING`): executed exactly once, EAGERLY at
     /// statement start (even if unreferenced); its RETURNING rows are buffered for `CteScan`s.
     Modify(PlanNode),

@@ -771,7 +771,7 @@ mod tests {
         arbiter.name = "arb".into();
         arbiter.unique = false;
         // int4eq; with no row in the heap it is never called.
-        arbiter.exclusion = vec![pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true }];
+        arbiter.exclusion = vec![pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 0 }];
         td.indexes.push(arbiter);
         let mut txn = MemTxn::new();
         run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {

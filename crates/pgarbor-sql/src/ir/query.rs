@@ -433,6 +433,9 @@ pub struct SetOpBody {
     pub right: Box<BoundQuery>,
     /// Result column types (common types) and names (the left child's names).
     pub types: Vec<TypeId>,
+    /// Collation of each output column, with the values of `BoundExpr::collation`; empty until
+    /// `binder::collation` sets it.
+    pub collations: Vec<Oid>,
 }
 
 /// Query body variants.

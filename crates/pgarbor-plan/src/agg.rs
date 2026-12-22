@@ -222,10 +222,12 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
         (AggStrategy::Plain, child, Vec::new())
     } else {
         let env: &dyn TypeEnv = st.ctx.env;
+        let mut hashable = true;
         for g in &a.group_exprs {
             if !compare::is_orderable(env, g.ty)? {
                 return Err(no_equality_error(env, g.ty));
             }
+            hashable &= compare::has_equality_key(env, g.ty)?;
         }
         // Streaming grouping delimits groups with the comparison operators, which ignore a record's
         // declared column types; hashing keys such a record by them.
@@ -237,7 +239,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Input already grouped: consecutive groups, no Sort node.
             let ord: Vec<SortKeySpec> = child.ordering.iter().take(n).cloned().collect();
             (AggStrategy::Sorted, child, ord)
-        } else if st.ctx.options.enable_hashagg {
+        } else if st.ctx.options.enable_hashagg && hashable {
             (AggStrategy::Hashed, child, Vec::new())
         } else {
             let keys = group_sort_keys(&a.group_exprs);
@@ -396,7 +398,7 @@ fn ordering_covers(ordering: &[SortKeySpec], groups: &[BoundExpr]) -> bool {
         let found = groups
             .iter()
             .enumerate()
-            .position(|(j, g)| !used[j] && *g == key.expr);
+            .position(|(j, g)| !used[j] && key.orders(g));
         match found {
             Some(j) => used[j] = true,
             None => return false,

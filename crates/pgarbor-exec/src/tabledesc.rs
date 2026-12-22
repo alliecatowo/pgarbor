@@ -524,12 +524,12 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         rules.push(match i.method {
             IndexMethod::Btree => KeyRule::Ordered,
             // CREATE INDEX accepts only operator classes that have a rule.
-            _ => key_rule(k.opclass).ok_or_else(|| {
+            _ => key_rule(&se.env, k.opclass).ok_or_else(|| {
                 PgError::internal(format!("index \"{}\" has unsupported operator class {}", i.name, k.opclass))
             })?,
         });
         keys.push(index_key_desc(se, table, k)?);
-        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first });
+        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
     }
     let mut include = Vec::with_capacity(i.include_columns().len());
     for k in i.include_columns() {
@@ -538,14 +538,16 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
     let mut exclusion = Vec::new();
-    for oid in i.constraint.and_then(|co| snap.constraint(co)).map(|c| c.exclusion_ops.as_slice()).unwrap_or_default() {
-        let op = builtin_operator(*oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for operator {oid}")))?;
+    let ops = i.constraint.and_then(|co| snap.constraint(co)).map(|c| c.exclusion_ops.as_slice()).unwrap_or_default();
+    for (oid, key) in ops.iter().zip(i.key_columns()) {
+        let op = se.env.operator_info(*oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for operator {oid}")))?;
         exclusion.push(OpRef {
             op: op.oid,
             proc: op.proc,
-            name: op.name.to_string(),
+            name: op.name,
             volatility: Volatility::Immutable,
             strict: true,
+            collation: key.entry_collation,
         });
     }
     Ok(IndexDesc {
@@ -728,7 +730,7 @@ fn bind_stored_text_as(
 /// stored table expressions). Sub-links are not allowed in stored expressions either.
 pub fn columns_to_input_refs(expr: BoundExpr) -> Result<BoundExpr> {
     expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        let BoundExpr { kind, ty } = node;
+        let BoundExpr { kind, ty, collation } = node;
         match kind {
             ExprKind::Column(c) => {
                 if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 {
@@ -740,7 +742,7 @@ pub fn columns_to_input_refs(expr: BoundExpr) -> Result<BoundExpr> {
             ExprKind::OuterRef(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => {
                 Err(PgError::internal("could not bind stored expression: unexpected sub-query or outer reference"))
             }
-            other => Ok(BoundExpr { kind: other, ty }),
+            other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })
 }

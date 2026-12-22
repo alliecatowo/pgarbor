@@ -37,6 +37,8 @@ pub struct CompositeField {
     pub name: String,
     pub type_id: TypeId,
     pub dropped: bool,
+    /// The collation the attribute was declared with (`attcollation`), 0 for none.
+    pub collation: Oid,
 }
 
 /// Which reg* namespace a name lookup targets.
@@ -66,6 +68,15 @@ pub enum RegKind {
 /// pgarbor-catalog's snapshot (builtins + user types). All methods must be cheap and pure.
 // CONTRACT
 pub trait TypeEnv {
+    /// How text values compare. A new method of this trait must also be forwarded by
+    /// `text::collate::CollatedEnv`, the implementation that answers otherwise.
+    fn text_order(&self) -> crate::text::collate::TextOrder<'_> {
+        crate::text::collate::TextOrder::CodePoint
+    }
+    /// The collation `oid`, or None when it orders text by code point.
+    fn open_collation(&self, _oid: Oid) -> Result<Option<Arc<crate::text::collate::TextCollation>>> {
+        Ok(None)
+    }
     /// Registry that names the column types of anonymous records (`anon_record`). A session's
     /// environments share their own.
     fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
@@ -73,6 +84,11 @@ pub trait TypeEnv {
     }
     /// Metadata for a type OID (base, array, enum, domain, composite, pseudo), or None if unknown.
     fn type_info(&self, oid: Oid) -> Option<TypeInfo>;
+    /// How values of an extension's base type compare (the comparison function of its default btree
+    /// operator class), or None when it has none or the type is not an extension's.
+    fn type_order(&self, _oid: Oid) -> Option<crate::contrib::Order> {
+        None
+    }
     /// Resolve a type by its catalog `typname` (NOT SQL aliases; see `crate::names` for those),
     /// optionally schema-qualified. Unqualified names follow the session search_path
     /// (pg_catalog implicitly first). Returns None if not found.

@@ -399,6 +399,8 @@ pub struct IndexKeySpec {
     pub opclass: Option<Oid>,
     /// Explicit `COLLATE`; None = column's / expression's collation.
     pub collation: Option<Oid>,
+    /// The collation an expression key derives (PG `exprCollation`), 0 for that of its type.
+    pub expr_collation: Oid,
     pub descending: bool,
     /// `NULLS FIRST`/`LAST` explicitly given; None = PG default (NULLS LAST for ASC, FIRST for DESC).
     pub nulls_first: Option<bool>,

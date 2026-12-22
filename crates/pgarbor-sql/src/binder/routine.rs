@@ -577,7 +577,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         }
     }
     let qn = b.qual(&cr.name)?;
-    let namespace = env.creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
+    let namespace = env.object_creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
 
     let attrs = Attributes::collect(&cr.options, cr.is_procedure)?;
     let config = attrs.config()?;

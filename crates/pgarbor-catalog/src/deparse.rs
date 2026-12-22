@@ -469,7 +469,10 @@ fn build_indexdef(
                     buf.push_str(&index_expr_key_text(&e.sql));
                 }
                 keycoltype = key.type_id.oid;
-                keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
+                keycolcollation = match key.expr_collation {
+                    0 => env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0),
+                    derived => derived,
+                };
             }
         }
 
@@ -1119,6 +1122,11 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
         _ => {
             buf.push_str("AS ");
+            if f.language == builtin::LANG_C {
+                if let Some(module) = crate::ddl::contrib::module_of(&f.body) {
+                    buf.push_str(&format!("'{module}', "));
+                }
+            }
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
             while f.body.contains(dq.as_str()) {
                 dq.push('x');

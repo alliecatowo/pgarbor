@@ -42,7 +42,7 @@
 //!   BODY ascending), then end marker `0x01`, then ndims (u8), then per dim length and lower bound as
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
-//!   `env.composite_fields` types.
+//!   `env.composite_fields` types, each under the collation its field declares.
 //! - range: empty `0x00`; otherwise `0x01`, then the lower bound (unbounded `0x00`, else `0x01` + subtype
 //!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
 //!   exclusive / `0x01` inclusive, else unbounded `0x02`).
@@ -61,6 +61,8 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
+use crate::contrib::Order;
+use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::HashSet;
 
@@ -71,16 +73,22 @@ pub struct KeyColumn {
     pub ty: TypeId,
     pub desc: bool,
     pub nulls_first: bool,
+    /// The collation that orders the text in this column, 0 for code point order.
+    pub collation: Oid,
 }
 
 impl KeyColumn {
     /// `ASC NULLS LAST` (PG default for ASC).
     pub fn asc(ty: TypeId) -> KeyColumn {
-        KeyColumn { ty, desc: false, nulls_first: false }
+        KeyColumn { ty, desc: false, nulls_first: false, collation: 0 }
     }
     /// `DESC NULLS FIRST` (PG default for DESC).
     pub fn desc(ty: TypeId) -> KeyColumn {
-        KeyColumn { ty, desc: true, nulls_first: true }
+        KeyColumn { ty, desc: true, nulls_first: true, collation: 0 }
+    }
+    /// This column with its text ordered by `collation`.
+    pub fn collated(self, collation: Oid) -> KeyColumn {
+        KeyColumn { collation, ..self }
     }
 }
 
@@ -111,7 +119,10 @@ pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -
 /// Append the encoding of one column value (tag + body) to `out`.
 // CONTRACT
 pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut Vec<u8>) -> Result<()> {
-    encode_typed_value(env, col, value, false, out)
+    if col.collation == 0 || value.is_null() {
+        return encode_typed_value(env, col, value, false, out);
+    }
+    with_collation(env, col.collation, |env| encode_typed_value(env, col, value, false, out))
 }
 
 fn encode_typed_value(
@@ -245,6 +256,22 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&[0x00, 0x01]);
 }
 
+/// A string in the text order of `env`. Under an ICU collation that is its sort key, followed by the string
+/// itself when the collation is deterministic and so tells apart strings with the same sort key.
+fn put_text(env: &dyn TypeEnv, out: &mut Vec<u8>, s: &str) -> Result<()> {
+    match env.text_order() {
+        TextOrder::CodePoint => put_bytes(out, s.as_bytes()),
+        TextOrder::Icu(c) => {
+            put_bytes(out, &c.sort_key(s));
+            if c.deterministic {
+                put_bytes(out, s.as_bytes());
+            }
+        }
+        TextOrder::Indeterminate => return Err(indeterminate("comparison")),
+    }
+    Ok(())
+}
+
 fn put_numeric(out: &mut Vec<u8>, n: &Numeric) {
     let d = match n {
         Numeric::NegInf => {
@@ -319,9 +346,41 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
             Some(info) if info.is_composite() => env
                 .composite_fields(base)
                 .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
+            Some(_) => env.type_order(base).is_some(),
             _ => false,
         },
     }
+}
+
+/// Whether the keys of type `oid` sort as its values do, so an index can be searched by key range. Keys of
+/// a type that can be encoded but has no such order (a cube, or an array, composite or range holding one)
+/// only tell equal values apart.
+pub fn keys_sort(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order.has_sort_key();
+    }
+    match env.type_info(base) {
+        Some(info) if info.is_array() => keys_sort(env, info.elem),
+        Some(info) if info.is_composite() => env
+            .composite_fields(base)
+            .is_none_or(|fields| fields.iter().filter(|f| !f.dropped).all(|f| keys_sort(env, f.type_id.oid))),
+        Some(info) if info.is_range() || info.is_multirange() => {
+            crate::range::range_subtype_of(env, base).is_none_or(|subtype| keys_sort(env, subtype))
+        }
+        _ => true,
+    }
+}
+
+/// Whether the collation of a column of type `oid` can call values equal that their keys tell apart. The keys
+/// of citext end in its folded bytes, which its `=` compares, but its order under a nondeterministic collation
+/// ignores them; so for citext and arrays of it.
+pub fn keys_split_ties(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order == Order::Citext;
+    }
+    env.type_info(base).is_some_and(|info| info.is_array() && keys_split_ties(env, info.elem))
 }
 
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
@@ -372,11 +431,11 @@ fn encode_body(
         },
         oids::TEXT | oids::VARCHAR | oids::NAME | oids::UNKNOWN | oids::CSTRING | oids::PG_NODE_TREE
         | oids::ACLITEM => match d {
-            Datum::Text(s) => put_bytes(out, s.as_bytes()),
+            Datum::Text(s) => put_text(env, out, s)?,
             _ => return Err(type_mismatch("text", d)),
         },
         oids::BPCHAR => match d {
-            Datum::Text(s) => put_bytes(out, s.trim_end_matches(' ').as_bytes()),
+            Datum::Text(s) => put_text(env, out, s.trim_end_matches(' '))?,
             _ => return Err(type_mismatch("bpchar", d)),
         },
         oids::BYTEA => match d {
@@ -498,6 +557,20 @@ fn encode_body(
                     }
                     _ => return Err(type_mismatch("range", d)),
                 }
+            } else if let Some(order) = env.type_order(base) {
+                match d {
+                    Datum::Text(value) => {
+                        let key = order.key(value)?;
+                        // citext sorts by the collation; its own bytes then tell unequal values apart.
+                        if order == Order::Citext {
+                            if let TextOrder::Icu(c) = env.text_order() {
+                                put_bytes(out, &c.sort_key(&String::from_utf8_lossy(&key)));
+                            }
+                        }
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(key), declared_elems, out)?;
+                    }
+                    _ => return Err(type_mismatch("text", d)),
+                }
             } else {
                 return Err(PgError::unimplemented(
                     "TYP-50",
@@ -587,7 +660,9 @@ fn put_record(
             continue;
         }
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
-        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)?;
+        with_collation(env, def.collation, |env| {
+            encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
+        })?;
     }
     Ok(())
 }
@@ -703,7 +778,7 @@ mod tests {
     }
 
     fn enc(ty: TypeId, d: &Datum, desc: bool, nf: bool) -> Vec<u8> {
-        let col = KeyColumn { ty, desc, nulls_first: nf };
+        let col = KeyColumn { ty, desc, nulls_first: nf, collation: 0 };
         encode_key_vec(env(), &[col], std::slice::from_ref(d)).unwrap()
     }
 

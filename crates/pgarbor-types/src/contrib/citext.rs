@@ -9,12 +9,17 @@ use crate::{oids, TypeId};
 use pgarbor_common::{PgError, Result};
 use std::cmp::Ordering;
 
-fn folded(args: &[Datum], i: usize) -> Result<String> {
-    Ok(text(args, i)?.chars().map(simple_lower).collect())
+/// What decides equality and order.
+pub(super) fn fold(s: &str) -> String {
+    s.chars().map(simple_lower).collect()
 }
 
-/// `citext_cmp`: the folded strings under the default collation.
-fn compare(env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
+fn folded(args: &[Datum], i: usize) -> Result<String> {
+    Ok(fold(text(args, i)?))
+}
+
+/// `citext_cmp`: the folded strings under the input collation, which `env` carries.
+pub(super) fn compare(env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
     cmp_datums(env, TypeId::of(oids::TEXT), &Datum::text(a), &Datum::text(b))
 }
 

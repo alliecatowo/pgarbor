@@ -2156,7 +2156,9 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         };
         AlterDatabaseAction::Set { name: guc, value: None, reset: true }
     } else if cx.word("REFRESH") {
-        return Ok(unsupported("ALTER DATABASE REFRESH COLLATION VERSION"));
+        cx.expect_word("COLLATION")?;
+        cx.expect_word("VERSION")?;
+        AlterDatabaseAction::RefreshCollationVersion
     } else {
         match alterdb_options(cx)? {
             Parsed::Value(a) => a,
@@ -3192,6 +3194,21 @@ mod tests {
         let parsed = crate::parser::parse("ALTER INDEX i NO DEPENDS ON EXTENSION plpgsql").expect("parses");
         assert!(format!("{parsed:?}").contains("DependsOnExtension"), "{parsed:?}");
         assert!(is_extra("ALTER PROCEDURAL LANGUAGE plpgsql RENAME TO x"));
+    }
+
+    /// `IF EXISTS` belongs to the other forms of these ALTERs, so PostgreSQL fails at DEPENDS.
+    #[test]
+    fn depends_on_extension_takes_no_if_exists() {
+        for (sql, at) in [
+            ("ALTER INDEX IF EXISTS i DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER INDEX IF EXISTS s.i NO DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER MATERIALIZED VIEW IF EXISTS m DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
+            ("ALTER FUNCTION IF EXISTS f() DEPENDS ON EXTENSION plpgsql", "EXISTS"),
+        ] {
+            let error = crate::parser::parse(sql).expect_err(sql);
+            let position = sql.find(at).map(|i| i as u32 + 1);
+            assert_eq!((error.message, error.position), (format!("syntax error at or near \"{at}\""), position), "{sql}");
+        }
     }
 
     #[test]

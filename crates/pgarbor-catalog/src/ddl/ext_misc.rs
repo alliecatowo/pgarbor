@@ -17,7 +17,8 @@ use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
-use super::icu_rules::{self, RuleCheck};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::icu_rules::{self, RuleCheck};
 use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
@@ -32,7 +33,7 @@ fn typtype(env: &CatalogEnv, t: Oid) -> u8 {
 }
 
 /// Contrib extensions shipped in the reference container that PGArbor cannot provide.
-const CONTRIB_EXTENSIONS: &[&str] = &[
+pub(super) const CONTRIB_EXTENSIONS: &[&str] = &[
     "adminpack", "amcheck", "autoinc", "bloom", "btree_gin", "btree_gist", "citext", "cube", "dblink", "dict_int",
     "dict_xsyn", "earthdistance", "file_fdw", "fuzzystrmatch", "hstore", "insert_username", "intagg", "intarray",
     "isn", "lo", "ltree", "moddatetime", "old_snapshot", "pageinspect", "pg_buffercache", "pg_freespacemap",
@@ -630,7 +631,8 @@ impl<'a> CatalogTxn<'a> {
                         format!("could not open collator for locale \"{locale}\" with rules \"{text}\": U_INVALID_FORMAT_ERROR"),
                     ));
                 }
-                RuleCheck::Tailoring => return Err(PgError::unimplemented("CAT-EXT-04", "sorting by custom ICU collation rules")),
+                // Refuses the rules that comparisons could not follow.
+                RuleCheck::Tailoring => drop(TextCollation::open(locale, Some(text), deterministic)?),
             }
         }
         let oid = self.new_oid()?;
@@ -667,86 +669,31 @@ impl<'a> CatalogTxn<'a> {
                 if self.require_owner(&addr).is_err() {
                     return Err(errors::must_be_owner("collation", &name.display()));
                 }
-                self.notice(PgError::notice("version has not changed"));
-                Ok(())
+                // The version of a builtin collation is the actual one.
+                let Some(ExtObject::Collation(mut c)) = self.ext_object(oid) else {
+                    self.notice(PgError::notice("version has not changed"));
+                    return Ok(());
+                };
+                let actual = actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+                match (&c.version, &actual) {
+                    (Some(old), Some(new)) if old != new => {
+                        self.notice(PgError::notice(format!("changing version from {old} to {new}")));
+                        c.version = actual;
+                        self.put_ext(ExtObject::Collation(c))
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        Err(PgError::new(SqlState::INTERNAL_ERROR, "invalid collation version change"))
+                    }
+                    _ => {
+                        self.notice(PgError::notice("version has not changed"));
+                        Ok(())
+                    }
+                }
             }
         }
     }
 
     // ---------------------------------------------------------------- extensions
-
-    /// CREATE EXTENSION: `plpgsql` is installed, the bundled modules in [`contrib`] install
-    /// their objects, other names are unavailable (or contrib modules PGArbor does not have).
-    pub fn create_extension(
-        &mut self,
-        if_not_exists: bool,
-        name: &str,
-        schema: Option<&str>,
-        version: Option<&str>,
-        cascade: bool,
-    ) -> Result<()> {
-        let env = self.env()?;
-        if env.extension_oid(name).is_some() {
-            if if_not_exists {
-                let msg = format!("extension \"{name}\" already exists, skipping");
-                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, msg).with_severity(Severity::Notice));
-                return Ok(());
-            }
-            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
-        }
-        let Some(control) = contrib::control(name) else {
-            if let Some(s) = schema {
-                env.namespace_oid(s)?;
-            }
-            if CONTRIB_EXTENSIONS.contains(&name) {
-                return Err(PgError::unimplemented("CAT-EXT-05", format!("CREATE EXTENSION {name}")));
-            }
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
-                .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
-        };
-        if let Some(v) = version.filter(|v| *v != control.version) {
-            if control.other_versions.contains(&v) {
-                return Err(PgError::unimplemented("CAT-EXT-05", format!("version \"{v}\" of extension \"{name}\"")));
-            }
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("extension \"{name}\" has no installation script nor update path for version \"{v}\""),
-            ));
-        }
-        self.require_extension_install(control)?;
-        let namespace = match schema {
-            Some(s) => env.namespace_oid(s)?,
-            None => env.creation_namespace_for(None, name)?,
-        };
-        let mut requires = Vec::new();
-        for dep in control.requires {
-            if self.env()?.extension_oid(dep).is_none() {
-                if !cascade {
-                    return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("required extension \"{dep}\" is not installed"))
-                        .with_hint("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
-                }
-                self.notice(PgError::notice(format!("installing required extension \"{dep}\"")));
-                // The VERSION clause is the requesting extension's alone; SCHEMA is shared.
-                self.create_extension(false, dep, schema, None, true)?;
-            }
-            if let Some(oid) = self.env()?.extension_oid(dep) {
-                requires.push(oid);
-            }
-        }
-        let members = self.install_objects(control, namespace)?;
-        let oid = self.new_oid()?;
-        self.put_ext(ExtObject::Extension(Extension {
-            oid,
-            name: name.to_string(),
-            owner: self.current_user(),
-            namespace,
-            relocatable: control.relocatable,
-            version: control.version.to_string(),
-            members,
-            auto_dependents: Vec::new(),
-            requires,
-        }))
-    }
 
     /// ALTER EXTENSION ... SET SCHEMA: move every member that lives in a schema. All members
     /// must still be in the extension's schema.
@@ -879,9 +826,6 @@ impl<'a> CatalogTxn<'a> {
         if targets.is_empty() {
             return Ok(());
         }
-        if targets.iter().any(|t| t.is_pinned()) {
-            return Err(PgError::unimplemented("CAT-EXT-06", "DROP EXTENSION of the built-in plpgsql extension"));
-        }
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
     }
 
@@ -961,7 +905,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let (cur_version, ns, relocatable) = match env.snapshot().user_extension(oid) {
             Some(e) => (e.version.clone(), e.namespace, e.relocatable),
-            None => match builtin::EXTENSIONS.iter().find(|e| e.oid == oid) {
+            None => match env.snapshot().builtin_extensions().find(|e| e.oid == oid) {
                 Some(e) => (e.version.to_string(), e.namespace, e.relocatable),
                 None => return Err(errors::cache_lookup_failed("extension", oid)),
             },
@@ -983,6 +927,17 @@ impl<'a> CatalogTxn<'a> {
         if target == cur_version {
             self.notice(PgError::notice(format!("version \"{cur_version}\" of extension \"{name}\" is already installed")));
             return Ok(());
+        }
+        // The bundled update scripts only lead forward, through `versions` in order.
+        let upgrade = contrib::control(name).is_some_and(|c| {
+            let position = |v: &str| c.versions.iter().position(|known| *known == v);
+            matches!((position(&cur_version), position(&target)), (Some(from), Some(to)) if from < to)
+        });
+        if upgrade {
+            return Err(PgError::unimplemented(
+                "CAT-EXT-05",
+                format!("updating extension \"{name}\" from version \"{cur_version}\" to version \"{target}\""),
+            ));
         }
         Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,

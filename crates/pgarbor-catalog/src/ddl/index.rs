@@ -85,6 +85,7 @@ struct PreKey {
     expr: Option<StoredExpr>,
     type_id: TypeId,
     collation: Oid,
+    expr_collation: Oid,
     opclass: Oid,
     descending: bool,
     nulls_first: bool,
@@ -161,6 +162,25 @@ impl<'a> CatalogTxn<'a> {
             i.valid = valid;
             Ok(())
         })
+    }
+
+    /// REINDEX writes every entry again, so the index takes the order its collations ask for now: entries
+    /// from before ICU ordering are in code point order. Returns whether the order changes.
+    // CONTRACT
+    pub fn refresh_entry_order(&mut self, index: Oid) -> Result<bool> {
+        let env = self.env()?;
+        let keys = &self.data.indexes.get(&index).ok_or_else(|| errors::cache_lookup_failed("index", index))?.keys;
+        let fresh: Vec<Oid> = keys.iter().map(|k| entry_collation(&env, k.collation, k.opclass)).collect();
+        let changed = keys.iter().zip(&fresh).any(|(k, c)| k.entry_collation != *c);
+        if changed {
+            self.update_index(index, |ix| {
+                for (k, c) in ix.keys.iter_mut().zip(&fresh) {
+                    k.entry_collation = *c;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(changed)
     }
 
     /// Lower-level index creation shared with constraints: `spec` is a fully validated
@@ -442,6 +462,29 @@ fn opclass_for(env: &CatalogEnv, ty: TypeId, method: IndexMethod) -> Result<Oid>
     }
 }
 
+/// The collation whose order the entries of a key column are in, 0 for code point order: that of the ICU
+/// collations, except under the `*_pattern_ops` classes, which compare bytes.
+pub(super) fn entry_collation(env: &CatalogEnv, collation: Oid, opclass: Oid) -> Oid {
+    const PATTERN_OPCLASSES: [Oid; 3] = [4217, 4218, 4219];
+    let icu = collation != 0 && env.collation_info(collation).is_some_and(|c| c.provider == b'i');
+    if icu && !PATTERN_OPCLASSES.contains(&opclass) { collation } else { 0 }
+}
+
+/// The `*_pattern_ops` classes compare bytes, which a nondeterministic collation does not order (PG `index_create`).
+pub(super) fn require_deterministic_pattern(env: &CatalogEnv, collation: Oid, opclass: Oid) -> Result<()> {
+    let name = match opclass {
+        4217 => "text_pattern_ops",
+        4218 => "varchar_pattern_ops",
+        4219 => "bpchar_pattern_ops",
+        _ => return Ok(()),
+    };
+    if env.collation_info(collation).is_some_and(|c| !c.deterministic) {
+        let msg = format!("nondeterministic collations are not supported for operator class \"{name}\"");
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+    }
+    Ok(())
+}
+
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
 fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: IndexMethod) -> Result<PreKey> {
     let descending = ks.descending;
@@ -464,6 +507,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
             expr: None,
             type_id: c.type_id,
             collation,
+            expr_collation: 0,
             opclass,
             descending,
             nulls_first,
@@ -496,6 +540,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
             expr: Some(expr.clone()),
             type_id: ty,
             collation,
+            expr_collation: ks.expr_collation,
             opclass,
             descending,
             nulls_first,
@@ -516,6 +561,10 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
         let key = resolve_key(env, rel, ks, spec.method)?;
         let behaves_as = index_am::equivalent_btree_opclass(env, key.opclass).unwrap_or(key.opclass);
         index_am::require_key_rule(env, behaves_as, key.type_id)?;
+        if spec.method == IndexMethod::Btree {
+            index_am::require_key_order(env, entry_collation(env, key.collation, key.opclass), key.type_id)?;
+            require_deterministic_pattern(env, key.collation, key.opclass)?;
+        }
         pre.push(key);
     }
     for name in &spec.include {
@@ -525,6 +574,7 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             expr: None,
             type_id: c.type_id,
             collation: c.collation,
+            expr_collation: 0,
             opclass: 0,
             descending: false,
             nulls_first: false,
@@ -546,10 +596,12 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             name,
             type_id: p.type_id,
             collation: p.collation,
+            expr_collation: p.expr_collation,
             opclass: p.opclass,
             descending: p.descending,
             nulls_first: p.nulls_first,
             stat_target: None,
+            entry_collation: entry_collation(env, p.collation, p.opclass),
         })
         .collect();
     Ok((keys, n_key))
@@ -576,6 +628,7 @@ mod tests {
             expr_type: None,
             opclass: None,
             collation: None,
+            expr_collation: 0,
             descending: false,
             nulls_first: None,
         }

@@ -44,7 +44,7 @@
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::compare::is_orderable;
+use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
@@ -57,10 +57,10 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
     // `transform` is bottom-up: the `test` expression of a sub-link is already processed when the
     // sub-link itself is turned into a sub-plan (`map_children` visits `SubLink::test`).
     e.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        let BoundExpr { kind, ty } = node;
+        let BoundExpr { kind, ty, collation } = node;
         match kind {
-            ExprKind::SubLink(sl) => make_subplan(&mut *st, *sl, ty),
-            other => Ok(BoundExpr { kind: other, ty }),
+            ExprKind::SubLink(sl) => Ok(make_subplan(&mut *st, *sl, ty)?.collated(collation)),
+            other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })
 }
@@ -137,7 +137,7 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
             return Ok(false);
         }
-        if !is_orderable(st.ctx.env, left.ty)? {
+        if !is_orderable(st.ctx.env, left.ty)? || !has_equality_key(st.ctx.env, left.ty)? {
             return Ok(false);
         }
     }
@@ -591,6 +591,20 @@ mod tests {
         assert_eq!(st.subplans.len(), 1);
         assert!(st.subplans[0].is_initplan);
         assert!(sp.args.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sub_plan_keeps_the_collation_of_the_sub_link() -> PgResult<()> {
+        let env = two_tables()?;
+        let q = bind_query(&env, "select (select max(d) from u)")?;
+        let link = q.as_select().and_then(|s| s.target_list.first().map(|t| t.expr.clone()));
+        let Some(link) = link else { return Err(PgError::internal("test query has no target")) };
+        let ctx = plan_ctx(&env);
+        let mut st = PlannerState::new(&ctx);
+        let out = process_sublinks(&mut st, link.collated(950))?;
+        assert!(matches!(out.kind, ExprKind::SubPlan(_)));
+        assert_eq!(out.collation, 950);
         Ok(())
     }
 

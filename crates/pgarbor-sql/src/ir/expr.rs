@@ -34,12 +34,23 @@ use pgarbor_types::{Datum, TypeId};
 use super::query::BoundQuery;
 
 /// A typed expression node.
+///
+/// `PartialEq` IGNORES `collation`, which follows from the rest of the tree.
 // CONTRACT
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BoundExpr {
     pub kind: ExprKind,
     /// Result type (typmod included when known, else -1).
     pub ty: TypeId,
+    /// Collation of the result (PG `exprCollation`) when it is not code point order: an ICU collation, or
+    /// `INDETERMINATE_COLLATION`. 0 for all others. Set by `binder::collation` on complete statements.
+    pub collation: Oid,
+}
+
+impl PartialEq for BoundExpr {
+    fn eq(&self, other: &BoundExpr) -> bool {
+        self.kind == other.kind && self.ty == other.ty
+    }
 }
 
 /// Reference to a column of a range-table entry (bind time). PG `Var`.
@@ -101,8 +112,10 @@ pub enum CoercionForm {
 }
 
 /// Reference to a resolved operator.
+///
+/// `PartialEq` IGNORES `collation`, which follows from the operands.
 // CONTRACT
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct OpRef {
     /// `pg_operator` OID (builtin < 16384; user operators later).
     pub op: Oid,
@@ -113,6 +126,18 @@ pub struct OpRef {
     pub volatility: Volatility,
     /// The implementing proc is STRICT (NULL in -> NULL out without calling).
     pub strict: bool,
+    /// Input collation of this use of the operator, with the values of [`BoundExpr::collation`].
+    pub collation: Oid,
+}
+
+impl PartialEq for OpRef {
+    fn eq(&self, other: &OpRef) -> bool {
+        self.op == other.op
+            && self.proc == other.proc
+            && self.name == other.name
+            && self.volatility == other.volatility
+            && self.strict == other.strict
+    }
 }
 
 /// Function call. PG `FuncExpr`.
@@ -141,8 +166,9 @@ pub struct FuncCallExpr {
     /// PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)` (the grammar's `unicode_normal_form` call, bound
     /// as `normalize(src, 'NFC'::text)`): deparsed as `NORMALIZE(src, NFC)`, not as a function call.
     pub sql_normalize: bool,
-    /// The collation a case-mapping function runs under, resolved at binding (0 = none, the
-    /// database default; `INDETERMINATE_COLLATION` = conflicting implicit collations).
+    /// The input collation: for a case-mapping function resolved at binding (0 = none, the database
+    /// default; `INDETERMINATE_COLLATION` = conflicting implicit collations), for others as in
+    /// [`BoundExpr::collation`].
     pub input_collation: Oid,
     /// For pg_column_size, the argument originates from a physically stored table column.
     pub packed_arg: bool,
@@ -154,23 +180,6 @@ pub struct FuncCallExpr {
 pub struct OpExpr {
     pub op: OpRef,
     pub args: Vec<BoundExpr>,
-}
-
-impl OpExpr {
-    /// Collation of the `COLLATE` clause written on an operand, or on an argument of the escape function
-    /// around the pattern of `LIKE ... ESCAPE` and `SIMILAR TO`.
-    pub fn explicit_collation(&self) -> Option<Oid> {
-        // `like_escape`, `similar_to_escape` with and without an escape character.
-        const ESCAPE_FUNCTIONS: [Oid; 3] = [1637, 1986, 1987];
-        let clause = |e: &BoundExpr| match &e.kind {
-            ExprKind::Collate(c) => Some(c.collation),
-            _ => None,
-        };
-        self.args.iter().find_map(|a| match &a.kind {
-            ExprKind::FuncCall(f) if ESCAPE_FUNCTIONS.contains(&f.func) => f.args.iter().find_map(clause),
-            _ => clause(a),
-        })
-    }
 }
 
 /// AND / OR / NOT. PG `BoolExpr`. `And`/`Or` have >= 2 args (LEFT-nested same-op chains are flattened by
@@ -308,8 +317,7 @@ impl PartialEq for CoerceToDomain {
     }
 }
 
-/// `expr COLLATE name`. v1 treats every collation as code-point order; the node is kept for
-/// deparse and for the 42P21/42P22 collation-conflict rules.
+/// `expr COLLATE name`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollateExpr {
@@ -803,34 +811,38 @@ pub enum ExprKind {
 
 impl BoundExpr {
     pub fn new(kind: ExprKind, ty: TypeId) -> BoundExpr {
-        BoundExpr { kind, ty }
+        BoundExpr { kind, ty, collation: 0 }
+    }
+    /// This expression with `collation` as the collation of its result.
+    pub fn collated(self, collation: Oid) -> BoundExpr {
+        BoundExpr { collation, ..self }
     }
     /// Typed constant.
     pub fn constant(value: Datum, ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(value), ty }
+        BoundExpr { kind: ExprKind::Const(value), ty, collation: 0 }
     }
     /// Typed NULL constant.
     pub fn null(ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Null), ty }
+        BoundExpr { kind: ExprKind::Const(Datum::Null), ty, collation: 0 }
     }
     pub fn bool_const(v: bool) -> BoundExpr {
         BoundExpr::constant(Datum::Bool(v), TypeId::BOOL)
     }
     pub fn param(index: u32, ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Param(index), ty }
+        BoundExpr { kind: ExprKind::Param(index), ty, collation: 0 }
     }
     pub fn column(levels_up: u32, rt_index: u32, attnum: i16, ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up, rt_index, attnum, pos: 0 }), ty }
+        BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up, rt_index, attnum, pos: 0 }), ty, collation: 0 }
     }
     /// Bind-time column variable with its source position.
     pub fn column_at(levels_up: u32, rt_index: u32, attnum: i16, ty: TypeId, pos: Option<u32>) -> BoundExpr {
         BoundExpr {
             kind: ExprKind::Column(ColumnRef { levels_up, rt_index, attnum, pos: pos.unwrap_or(0) }),
-            ty,
+            ty, collation: 0,
         }
     }
     pub fn input_ref(index: u32, ty: TypeId) -> BoundExpr {
-        BoundExpr { kind: ExprKind::InputRef(index), ty }
+        BoundExpr { kind: ExprKind::InputRef(index), ty, collation: 0 }
     }
     /// `a AND b AND ...`; one arg returns it unchanged; empty returns constant TRUE.
     pub fn and_all(mut args: Vec<BoundExpr>) -> BoundExpr {
@@ -840,6 +852,7 @@ impl BoundExpr {
             _ => BoundExpr {
                 kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args })),
                 ty: TypeId::BOOL,
+                collation: 0,
             },
         }
     }
@@ -851,6 +864,7 @@ impl BoundExpr {
             _ => BoundExpr {
                 kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Or, args })),
                 ty: TypeId::BOOL,
+                collation: 0,
             },
         }
     }
@@ -859,6 +873,7 @@ impl BoundExpr {
         BoundExpr {
             kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Not, args: vec![arg] })),
             ty: TypeId::BOOL,
+            collation: 0,
         }
     }
     pub fn as_const(&self) -> Option<&Datum> {

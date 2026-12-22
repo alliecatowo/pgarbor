@@ -251,7 +251,7 @@ fn varlena_payload_len(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> usize {
         Datum::Bits(bits) => 4 + bits.len().div_ceil(8) as usize,
         _ => {
             let mut buf = Vec::new();
-            let col = KeyColumn { ty, desc: false, nulls_first: false };
+            let col = KeyColumn::asc(ty);
             match keycodec::encode_key(env, std::slice::from_ref(&col), std::slice::from_ref(v), &mut buf) {
                 Ok(()) => buf.len(),
                 Err(_) => 0,
@@ -491,7 +491,7 @@ mod tests {
         lower: Option<(i32, bool)>,
         upper: Option<(i32, bool)>,
     ) -> Result<Option<KeyInterval>> {
-        let col = KeyColumn { ty: TypeId::INT4, desc, nulls_first };
+        let col = KeyColumn { ty: TypeId::INT4, desc, nulls_first, collation: 0 };
         let lo_d = lower.map(|(v, inc)| (Datum::Int4(v), inc));
         let up_d = upper.map(|(v, inc)| (Datum::Int4(v), inc));
         let lo = lo_d.as_ref().map(|(d, inc)| (d, *inc));

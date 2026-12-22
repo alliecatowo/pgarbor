@@ -59,6 +59,7 @@ use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, Rang
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::{tid, Datum, TypeId};
@@ -138,7 +139,7 @@ pub(crate) fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId)
 /// result is in index (byte) order. Values must be non-NULL.
 fn sort_dedup(env: &dyn TypeEnv, col: &KeyColumn, mut vals: Vec<Datum>) -> Result<Vec<Datum>> {
     let mut err: Option<PgError> = None;
-    vals.sort_by(|a, b| match cmp_datums(env, col.ty, a, b) {
+    vals.sort_by(|a, b| match with_collation(env, col.collation, |env| cmp_datums(env, col.ty, a, b)) {
         Ok(ord) => ord,
         Err(e) => {
             if err.is_none() {
@@ -153,7 +154,7 @@ fn sort_dedup(env: &dyn TypeEnv, col: &KeyColumn, mut vals: Vec<Datum>) -> Resul
     let mut out: Vec<Datum> = Vec::with_capacity(vals.len());
     for v in vals {
         let duplicate = match out.last() {
-            Some(last) => cmp_datums(env, col.ty, last, &v)? == Ordering::Equal,
+            Some(last) => with_collation(env, col.collation, |env| cmp_datums(env, col.ty, last, &v))? == Ordering::Equal,
             None => false,
         };
         if !duplicate {
@@ -743,7 +744,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .index
         .keys
         .iter()
-        .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first })
+        .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first, collation: k.collation })
         .collect();
     Ok(IndexScanSource {
         last: None,
@@ -957,11 +958,11 @@ mod tests {
     use std::cell::Cell;
 
     fn int4_key(desc: bool) -> KeyColumn {
-        KeyColumn { ty: TypeId::INT4, desc, nulls_first: false }
+        KeyColumn { ty: TypeId::INT4, desc, nulls_first: false, collation: 0 }
     }
 
     fn int4_const(v: i32) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4 }
+        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4, collation: 0 }
     }
 
     #[test]
@@ -1037,7 +1038,7 @@ mod tests {
         with_exec(|ex| {
             let mut op = ResultSource {
                 exprs: vec![int4_const(9)],
-                one_time_filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(false)), ty: TypeId::BOOL }),
+                one_time_filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(false)), ty: TypeId::BOOL, collation: 0 }),
                 done: false,
             };
             assert_eq!(op.next(ex)?, None);

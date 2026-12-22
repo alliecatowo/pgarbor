@@ -40,11 +40,14 @@ use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress, StoredExpr};
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::oids;
 use pgarbor_catalog::model::stats::StatisticExt;
 use pgarbor_plan::inherit::{attribute_map, map_columns};
 use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
-use pgarbor_sql::binder::{BindContext, BindSession, Binder};
+use pgarbor_sql::binder::stored::bind_stored_expr_collation;
+use pgarbor_sql::binder::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
 
@@ -147,10 +150,85 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     for &table in &tables {
         redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
     }
+    recollate_index_expressions(cx, &commands)?;
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
     }
     Ok(ExecResult::command(alter_tag(alter.keyword)))
+}
+
+/// Bind the index expressions and predicates reading a column that `commands` altered, and give each
+/// expression key the collation its expression now derives (PG builds such an index again from
+/// `pg_get_indexdef`, which writes only a collation that differs from the derived one).
+fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTableCmd)]) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let mut altered: Vec<ObjectAddress> = Vec::new();
+    for (table, cmd) in commands {
+        let AlterTableCmd::AlterColumnType { column, .. } = cmd else { continue };
+        for relation in snap.inheritance_tree(*table) {
+            if let Some(c) = snap.relation(relation).and_then(|r| r.column_by_name(column)) {
+                altered.push(ObjectAddress::column(relation, c.attnum));
+            }
+        }
+    }
+    let reads = |e: &StoredExpr| e.depends_on.iter().any(|d| altered.contains(d));
+    let mut tables: Vec<Oid> = altered.iter().map(|a| a.oid).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut keys: Vec<(Oid, usize, Oid, Oid)> = Vec::new();
+    for table in tables {
+        for index in snap.indexes_of(table) {
+            if let Some(predicate) = index.predicate.as_ref().filter(|e| reads(e)) {
+                bind_altered(cx, table, predicate)?;
+            }
+            for (pos, key) in index.keys.iter().enumerate() {
+                let Some(expr) = key.expr.as_ref().filter(|e| reads(e)) else { continue };
+                let derived = bind_altered(cx, table, expr)?.1;
+                let type_collation = cx.se.env.type_info(key.type_id.oid).map_or(0, |t| t.collation);
+                let old = if key.expr_collation == 0 { type_collation } else { key.expr_collation };
+                // A key written with its own COLLATE keeps it.
+                let follows = key.collation == old;
+                if follows && derived == oids::INDETERMINATE_COLLATION {
+                    let message = "could not determine which collation to use for index expression";
+                    return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
+                        .with_hint("Use the COLLATE clause to set the collation explicitly."));
+                }
+                let collation = match derived {
+                    _ if !follows => key.collation,
+                    0 => type_collation,
+                    c => c,
+                };
+                if (collation, derived) != (key.collation, key.expr_collation) {
+                    keys.push((index.oid, pos, collation, derived));
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    run_ddl(cx, |ddl| {
+        for &(index, pos, collation, derived) in &keys {
+            ddl.set_index_key_collation(index, pos, collation, derived)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// `stored`, an expression over `table`, bound to the table as it is now, and the collation it derives.
+fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
+    let env = cx.se.stored_text_env();
+    let bctx = BindContext {
+        env: &env,
+        session: BindSession { database: cx.se.services.database_name() },
+        io_config: cx.se.io.clone(),
+        statement_timestamp: cx.se.statement_ts,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let src = SourceMap::new(&stored.sql);
+    bind_stored_expr_collation(&mut Binder::new(&bctx, &src), stored, table, ExprCtx::check())
 }
 
 /// Rebind the extended statistics over the columns whose type `commands` changed. A definition that
