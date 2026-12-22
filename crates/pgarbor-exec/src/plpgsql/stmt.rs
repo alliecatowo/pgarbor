@@ -719,13 +719,20 @@ impl Interp {
     }
 
     /// Set INTO targets to NULLs (no row).
-    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget]) -> Result<()> {
+    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
         if targets.len() == 1 {
             if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
-                let is_comp = {
-                    let vars = self.vars.borrow();
-                    vars[i].is_record() || vars[i].rec_fields.is_some()
-                };
+                let is_rec = self.vars.borrow()[i].is_record();
+                if is_rec {
+                    // A record takes the result's column structure even when no row came back,
+                    // and every field reads as NULL.
+                    let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
+                    let mut vars = self.vars.borrow_mut();
+                    vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
+                    vars[i].rec_fields = Some(rec_fields);
+                    return Ok(());
+                }
+                let is_comp = self.vars.borrow()[i].rec_fields.is_some();
                 if is_comp {
                     self.vars.borrow_mut()[i].value = Datum::Null;
                     return Ok(());
@@ -747,7 +754,7 @@ impl Interp {
             if strict {
                 return Err(PgError::new(sqlstate("P0002"), "query returned no rows"));
             }
-            return self.assign_nulls(cx, targets);
+            return self.assign_nulls(cx, targets, &types, &names);
         }
         if n > 1 && (strict || is_dml) {
             let e = PgError::new(sqlstate("P0003"), "query returned more than one row");
