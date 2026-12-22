@@ -405,6 +405,7 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
     }
     let mut after = k;
     let mut opts = CopyOptSeen::default();
+    let mut seen: Vec<String> = Vec::new();
     if is(k, |t| matches!(t, Token::LParen)) {
         let Some(close) = close_of(k) else { return Ok(()) };
         after = close + 1;
@@ -422,6 +423,12 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
                         src.char_pos(sig[p].span.start),
                     ));
                 }
+                // copy.c `errorConflictingDefElem`: every COPY option may be given once, at the second's position.
+                let key = w.value.to_ascii_lowercase();
+                if seen.contains(&key) {
+                    return Err(diag::syntax("conflicting or redundant options", src.char_pos(sig[p].span.start)));
+                }
+                seen.push(key);
                 let value = if p + 1 < close { Some(&sig[p + 1].token) } else { None };
                 copy_option_value(&mut opts, &w.value, value, src.char_pos(sig[p].span.start))?;
             }
@@ -555,6 +562,8 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "42601");
         let e = parse("COPY t FROM STDIN WHERE id IN (SELECT 1)").expect_err("subquery");
         assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(29)));
+        let e = parse("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE *, FORCE_QUOTE *)").expect_err("dup");
+        assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("42601", "conflicting or redundant options", Some(46)));
         let e = parse("COPY t FROM STDIN (ON_ERROR ignore)").expect_err("supported-later");
         assert_eq!(e.sqlstate.code(), "0A000");
     }
