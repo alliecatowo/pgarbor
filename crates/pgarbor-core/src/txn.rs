@@ -244,7 +244,7 @@ impl Txn {
     ///   (branch deleted → `pgarbor_branches::error::branch_deleted`), keep `generation` and name;
     ///   do NOT keep the head's snapshot (snapshots are taken by `begin_statement`).
     /// - read-only engine forces `read_only = true`.
-    /// - session activity: `xact_start_ms = now`, `txn = Some(id)`, `backend_xid = None`.
+    /// - session activity: `xact_start_us = now`, `txn = Some(id)`, `backend_xid = None`.
     /// - register `session_txn` for deadlock reports happens lazily in the lock manager.
     pub fn begin(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
         let head = engine.branch_head(&session.branch, session.database_oid)?;
@@ -255,7 +255,7 @@ impl Txn {
         let now = now_unix_ms();
         let read_only = opts.read_only || engine.is_read_only();
         session.update_activity(|a| {
-            a.xact_start_ms = Some(now);
+            a.xact_start_us = Some(now_unix_us());
             a.txn = Some(id);
             a.backend_xid = None;
             a.wait = None;
@@ -792,13 +792,13 @@ impl Txn {
     }
 
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):
-    /// `release_all()`, mark finished, session activity `xact_start_ms = None`, `txn = None`,
+    /// `release_all()`, mark finished, session activity `xact_start_us = None`, `txn = None`,
     /// `backend_xid = None`. Sequence state is not touched (non-transactional).
     pub fn rollback(mut self) -> Result<()> {
         crate::ssi::finish_txn(&self, false);
         let res = self.release_all();
         self.session.update_activity(|a| {
-            a.xact_start_ms = None;
+            a.xact_start_us = None;
             a.txn = None;
             a.backend_xid = None;
             a.wait = None;
@@ -841,6 +841,13 @@ pub(crate) fn strength(mode: LockMode) -> u8 {
         LockMode::ForUpdate => 4,
         _ => 0,
     }
+}
+
+fn now_unix_us() -> u64 {
+    pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 fn now_unix_ms() -> u64 {

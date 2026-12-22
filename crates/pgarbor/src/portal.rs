@@ -738,7 +738,7 @@ struct SqlCursor {
     depth: Option<usize>,
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
     statement: String,
-    creation_ms: u64,
+    creation_us: u64,
     /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
     place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
     /// What the cursor has still to read, when its query locks rows.
@@ -758,7 +758,7 @@ impl PortalStore {
             is_holdable: c.hold,
             is_binary: c.binary,
             is_scrollable: c.scroll,
-            creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
+            creation_time: crate::engine_info::unix_us_to_timestamptz(c.creation_us),
         }).collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         rows
@@ -980,7 +980,7 @@ impl Session {
                     columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
-                    creation_ms: shared.query_start_ms.unwrap_or(0),
+                    creation_us: shared.query_start_us.unwrap_or(0),
                 });
                 output.result = StatementResult::Command { tag: "DECLARE CURSOR".into() };
                 return Ok(output);
@@ -1040,7 +1040,7 @@ mod sql_cursor_rows_tests {
                 binary: false,
                 depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
-                creation_ms: 946_684_800_000,
+                creation_us: 946_684_800_000_000,
             });
         }
         let rows = store.cursor_rows();
