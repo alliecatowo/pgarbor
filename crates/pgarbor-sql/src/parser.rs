@@ -4761,6 +4761,70 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Name of the placeholder CTE that [`mark_parenthesized_set_operand`] adds; the binder ignores it.
+pub(crate) const PARENTHESIZED_QUERY_MARKER: &str = "\0pgarbor parenthesized query";
+
+/// `((SELECT ..) UNION ..)` in expression position is a sub-query (gram.y `select_with_parens`), but
+/// sqlparser 0.63 sees no `SELECT` or `WITH` after the first `(` and reads an expression. A placeholder
+/// WITH list after that `(` sends it to the query parser without changing the query's shape.
+fn mark_parenthesized_set_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut prev_opens_expression = false;
+    for (i, t) in toks.iter().enumerate() {
+        out.push(t.clone());
+        if t.token == Token::LParen && prev_opens_expression && is_compound_query_operand(toks, i) {
+            out.push(TokenWithSpan::new(Token::make_keyword("WITH"), t.span));
+            out.push(marker_word(PARENTHESIZED_QUERY_MARKER, t.span));
+            out.push(TokenWithSpan::new(Token::make_keyword("AS"), t.span));
+            out.push(TokenWithSpan::new(Token::LParen, t.span));
+            out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
+            out.push(TokenWithSpan::new(Token::Number("1".into(), false), t.span));
+            out.push(TokenWithSpan::new(Token::RParen, t.span));
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            prev_opens_expression = opens_expression(&t.token);
+        }
+    }
+    out
+}
+
+/// Whether the parenthesis at `open` holds a query whose first operand is itself parenthesized and is
+/// followed by a set operator or a query tail.
+fn is_compound_query_operand(toks: &[TokenWithSpan], open: usize) -> bool {
+    let mut first = next_significant(toks, open + 1);
+    if !first.is_some_and(|j| toks[j].token == Token::LParen) {
+        return false;
+    }
+    while let Some(j) = first.filter(|&j| toks[j].token == Token::LParen) {
+        first = next_significant(toks, j + 1);
+    }
+    if !first.is_some_and(|j| matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "VALUES"))) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for t in &toks[open + 1..] {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0
+                && matches!(
+                    bare_word(&t.token).as_deref(),
+                    Some("UNION" | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH")
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a `(` after `tok` starts an expression operand: after an operator, or after
 /// one of the keywords that introduce an expression. Identifiers and other words (`FROM`, `JOIN`, `AS`,
 /// table names) do not: sqlparser parses those query slots itself.
@@ -4811,15 +4875,18 @@ fn mark_quantified_operator(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     .and_then(|j| next_significant(toks, j + 1))
                     .filter(|&j| matches!(toks[j].token, Token::LParen))
                 {
-                    // Leave quantified subqueries on the existing parser path.
                     let mut rhs = next_significant(toks, paren + 1);
                     while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
                         rhs = next_significant(toks, j + 1);
                     }
+                    // A quantified sub-query keeps its shape: the binder reads the operator back from the source.
                     if rhs.is_some_and(|j| {
-                        !matches!(toks[j].token, Token::RParen | Token::EOF)
-                            && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+                        matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
                     }) {
+                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                        continue;
+                    }
+                    if rhs.is_some_and(|j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
                         marked_paren = Some((paren, t.span, op.to_string()));
                         out.push(TokenWithSpan::new(Token::Tilde, t.span));
                         continue;
@@ -6386,6 +6453,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_alter_constraint(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
+    let toks = mark_parenthesized_set_operand(&toks);
     let toks = mark_quantified_operator(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
@@ -6873,6 +6941,17 @@ mod tests {
             assert!(parse_expr_text(s).is_ok(), "failed: {s}");
         }
         assert!(parse_expr_text("a > 0 extra junk )").is_err());
+    }
+
+    #[test]
+    fn parenthesized_set_operand_and_quantified_arithmetic_subquery_parse() {
+        for sql in [
+            "SELECT ((SELECT 2) UNION SELECT 2)",
+            "SELECT 1 IN ((SELECT 1) EXCEPT SELECT 2)",
+            "SELECT 1 + ANY (SELECT 1)",
+        ] {
+            assert_eq!(parse(sql).expect(sql).len(), 1);
+        }
     }
 
     #[test]
