@@ -88,17 +88,20 @@ fn a_wait_for_a_safe_snapshot_names_its_blockers() {
         ref other => panic!("not a pid: {other:?}"),
     };
     let by = pid(&mut writer);
-    let mut reader = session(&db, "main");
-    let waiting = pid(&mut reader);
-    let blocked = format!(
-        "SELECT pg_safe_snapshot_blocking_pids({waiting}) = ARRAY[{by}], \
-         pg_isolation_test_session_is_blocked({waiting}, '{{}}')"
-    );
+    let (tell, told) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
+        let db = &db;
         let reader = scope.spawn(move || {
+            let mut reader = session(db, "main");
+            tell.send(pid(&mut reader)).expect("main thread");
             execute(&mut reader, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE");
             rows(&mut reader, "SELECT count(*) FROM t")
         });
+        let waiting = told.recv().expect("reader");
+        let blocked = format!(
+            "SELECT pg_safe_snapshot_blocking_pids({waiting}) = ARRAY[{by}], \
+             pg_isolation_test_session_is_blocked({waiting}, '{{}}')"
+        );
         let start = Instant::now();
         while rows(&mut watcher, &blocked) != [[Datum::Bool(true), Datum::Bool(true)]] {
             assert!(start.elapsed() < Duration::from_secs(20), "the reader never waited");
@@ -106,6 +109,6 @@ fn a_wait_for_a_safe_snapshot_names_its_blockers() {
         }
         execute(&mut writer, "COMMIT");
         reader.join().expect("reader");
+        assert_eq!(rows(&mut watcher, &blocked), [[Datum::Bool(false), Datum::Bool(false)]]);
     });
-    assert_eq!(rows(&mut watcher, &blocked), [[Datum::Bool(false), Datum::Bool(false)]]);
 }
