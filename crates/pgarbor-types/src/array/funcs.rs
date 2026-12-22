@@ -303,6 +303,7 @@ fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
+    compare::require_comparable(env, x.elem, true)?;
     if x.dims != y.dims {
         return Ok(false);
     }
@@ -329,7 +330,7 @@ fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
             elem = TypeId::new(x.elem, shape);
         }
     }
-    if !compare::is_orderable(env, elem)? {
+    if !compare::is_orderable(env, elem)? || !compare::has_equality(env, x.elem) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify a comparison function for type {}", display_name(env, x.elem)),
@@ -434,6 +435,7 @@ fn contain_compare(env: &dyn TypeEnv, a1: &Array, a2: &Array, matchall: bool) ->
     if a1.elem != a2.elem {
         return Err(different_elem_types());
     }
+    compare::require_comparable(env, a1.elem, true)?;
     let elem = TypeId::of(a1.elem);
     for e1 in &a1.items {
         if e1.is_null() {
@@ -909,6 +911,7 @@ fn array_cardinality_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// Shared logic of `array_position(_start)` and `array_positions`: returns the matching positions
 /// (1-based subscripts, starting at `min`). `search` NULL matches NULL elements only.
 fn matching_positions(ctx: &FuncCtx, a: &Array, search: &Datum, min: i64, stop_at_first: bool) -> Result<Vec<i32>> {
+    compare::require_comparable(ctx.env, a.elem, true)?;
     let elem = TypeId::of(a.elem);
     let search_null = search.is_null();
     let mut position = a.dims[0].1 as i64 - 1;
@@ -1020,6 +1023,7 @@ fn replace_internal(env: &dyn TypeEnv, a: &Array, search: &Datum, replace: &Datu
             "removing elements from multidimensional arrays is not supported",
         ));
     }
+    compare::require_comparable(env, a.elem, true)?;
     let elem = TypeId::of(a.elem);
     let search_null = search.is_null();
     let mut out: Vec<Datum> = Vec::with_capacity(a.items.len());
