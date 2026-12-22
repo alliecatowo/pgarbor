@@ -57,6 +57,11 @@ pbkdf2 = "0.12"
 libc = "0.2"
 tempfile = "3"
 
+# Small dev and test builds: every worktree has its own target/, so keep each one cheap.
+[profile.dev]
+debug = 0
+incremental = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
