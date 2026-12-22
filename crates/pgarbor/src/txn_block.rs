@@ -62,7 +62,7 @@
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
-use pgarbor_exec::large_object;
+use pgarbor_exec::{cursors, large_object};
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
@@ -303,6 +303,7 @@ impl Session {
         self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         large_object::end_transaction(pid);
+        cursors::end_transaction(pid);
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
@@ -470,6 +471,7 @@ impl Session {
         self.deferred.savepoint(name);
         self.portals.cursor_savepoints.push(name.to_owned());
         large_object::savepoint(self.pid(), name);
+        cursors::begin_level(self.pid(), Some(name));
         Ok(command("SAVEPOINT"))
     }
 
@@ -480,6 +482,7 @@ impl Session {
         self.portals.unwind_cursors(name, false);
         self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
+        cursors::end_savepoint(self.pid(), name, false);
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
     }
@@ -492,6 +495,7 @@ impl Session {
         self.portals.unwind_cursors(name, true);
         self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
+        cursors::end_savepoint(self.pid(), name, true);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))

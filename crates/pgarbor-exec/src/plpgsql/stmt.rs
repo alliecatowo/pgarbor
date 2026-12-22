@@ -101,10 +101,12 @@ impl Interp {
         let level = cx.stmt.deferred.begin_level();
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
+        crate::cursors::begin_level(pid, None);
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
+        crate::cursors::end_block(pid, body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
@@ -321,9 +323,14 @@ impl Interp {
                 // The loop's portal cannot be carried across a commit unless it is a SELECT that
                 // changes nothing (PG `PORTAL_ONE_SELECT`).
                 let writes = Cell::new(false);
-                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
-                self.flush_notices(cx);
-                self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
+                let (text, args) = self.query_text(cx, query)?;
+                let portal = self.open_loop_portal(cx, text.clone())?;
+                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt))).and_then(|rows| {
+                    self.flush_notices(cx);
+                    self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
+                });
+                super::cursor::close_portal(cx, &portal);
+                flow
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -343,7 +350,7 @@ impl Interp {
                 if !self.retset {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use RETURN QUERY in a non-SETOF function"));
                 }
-                let rows = self.open_query(cx, query)?;
+                let (rows, _) = self.open_query(cx, query)?;
                 self.append_query_rows(cx, rows)?;
                 Ok(Flow::Normal)
             }
@@ -685,15 +692,30 @@ impl Interp {
     }
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
-    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
-        self.open_query_observed(cx, q, &|_| {})
+    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(SpiResult, String)> {
+        // The query string and the arguments are not the cursor's query.
+        let opening = std::mem::take(&mut self.opening_cursor);
+        let (text, args) = self.query_text(cx, q)?;
+        self.opening_cursor = opening;
+        Ok((self.run_query(cx, q, &text, &args, &|_| {})?, text))
     }
 
-    /// [`Self::open_query`], showing the bound statement to `observe` before it runs.
-    fn open_query_observed(
+    /// The text of the query, and the arguments of EXECUTE.
+    #[allow(clippy::type_complexity)]
+    fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
+        Ok(match q {
+            PlQuery::Static(sql) => (sql.text.clone(), Vec::new()),
+            PlQuery::Execute { query, using } => (self.eval_query_string(cx, query)?, self.eval_using(cx, using)?),
+        })
+    }
+
+    /// Run a query with what [`Self::query_text`] gave, showing the bound statement to `observe` before it runs.
+    fn run_query(
         &mut self,
         cx: &mut ExecContext,
         q: &PlQuery,
+        text: &str,
+        args: &[(Datum, TypeId)],
         observe: &dyn Fn(&BoundStatement),
     ) -> Result<SpiResult> {
         match q {
@@ -704,17 +726,10 @@ impl Interp {
                 }
                 Ok(())
             }),
-            PlQuery::Execute { query, using } => {
-                // The query string and the arguments are not the cursor's query.
-                let opening = std::mem::take(&mut self.opening_cursor);
-                let text = self.eval_query_string(cx, query)?;
-                let args = self.eval_using(cx, using)?;
-                self.opening_cursor = opening;
-                self.run_dynamic(cx, &text, &args, &|stmt| {
-                    observe(stmt);
-                    Ok(())
-                })
-            }
+            PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
+                observe(stmt);
+                Ok(())
+            }),
         }
     }
 

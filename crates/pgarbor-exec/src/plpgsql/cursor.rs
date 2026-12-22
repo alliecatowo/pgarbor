@@ -138,38 +138,49 @@ impl Interp {
     fn open_portal(&mut self, cx: &mut ExecContext, name: &str, rows: SpiResult, scroll: Option<bool>, text: String) -> Result<()> {
         let txn = cx.txn.txn_id();
         let mut portal = Portal::new(name, rows.columns, rows.rows, txn);
-        portal.no_scroll = !matches!(scroll, Some(true)) && (matches!(scroll, Some(false)) || !scrollable_text(&text));
-        portal.scroll = matches!(scroll, Some(true));
+        // Without SCROLL or NO SCROLL the plan decides (PG `SPI_cursor_open_internal`).
+        portal.scroll = scroll.unwrap_or(cx.stmt.cursor_backward);
+        portal.no_scroll = !portal.scroll;
         portal.statement = text;
+        portal.creation_ts = cx.se.statement_ts;
         portal.positions = Rc::new(cursors::CursorPositions(std::mem::take(&mut cx.stmt.positions)));
         portal.rest = Rc::new(RefCell::new(cursors::Rest::new(cx.stmt.unfetched.take())));
         cursors::open(pid(cx), txn, portal, true)
+    }
+
+    /// The portal of a FOR loop over a query: it takes a name and is listed, but the loop reads its rows.
+    pub(super) fn open_loop_portal(&mut self, cx: &mut ExecContext, text: String) -> Result<String> {
+        let name = cursors::unnamed_name(pid(cx), cx.txn.txn_id());
+        let txn = cx.txn.txn_id();
+        self.open_portal(cx, &name, SpiResult::default(), Some(false), text)?;
+        cursors::with_portal(pid(cx), txn, &name, |p| {
+            p.pinned = true;
+            Ok(())
+        })?;
+        Ok(name)
     }
 
     pub fn exec_open(&mut self, cx: &mut ExecContext, cursor: &str, scroll: Option<bool>, query: Option<&PlQuery>, args: Option<&PlSql>) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
         let txn = cx.txn.txn_id();
         // Portal name: the variable's value, else a generated one.
-        let name = match self.var_value(idx) {
-            Datum::Text(s) => s,
-            _ => cursors::unnamed_name(pid(cx), txn),
+        let named = match self.var_value(idx) {
+            Datum::Text(s) => Some(s),
+            _ => None,
         };
-        if cursors::exists(pid(cx), txn, &name) {
+        if let Some(name) = named.as_ref().filter(|n| cursors::exists(pid(cx), txn, n)) {
             return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), format!("cursor \"{name}\" already in use")));
         }
         let (rows, scroll, text) = match query {
             Some(q) => {
-                let text = match q {
-                    PlQuery::Static(s) => s.text.clone(),
-                    PlQuery::Execute { .. } => String::new(),
-                };
                 if let PlQuery::Static(s) = q {
                     check_scroll_for_update(scroll, &s.text)?;
                 }
                 self.opening_cursor = true;
                 let rows = self.open_query(cx, q);
                 self.opening_cursor = false;
-                (rows?, scroll, text)
+                let (rows, text) = rows?;
+                (rows, scroll, text)
             }
             None => {
                 let (r, s, t) = self.bound_cursor_rows(cx, idx, args, &|_| {})?;
@@ -177,6 +188,7 @@ impl Interp {
                 (r, s, t)
             }
         };
+        let name = named.unwrap_or_else(|| cursors::unnamed_name(pid(cx), txn));
         self.open_portal(cx, &name, rows, scroll, text)?;
         self.vars.borrow_mut()[idx].value = Datum::Text(name);
         Ok(Flow::Normal)
@@ -261,6 +273,10 @@ impl Interp {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
         self.open_portal(cx, &name, rows, scroll, text)?;
+        cursors::with_portal(pid(cx), txn, &name, |p| {
+            p.pinned = true;
+            Ok(())
+        })?;
         // The cursor variable names the portal while the loop runs.
         let unnamed = self.var_value(idx).is_null();
         if unnamed {
@@ -305,25 +321,9 @@ fn check_scroll_for_update(scroll: Option<bool>, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Without SCROLL / NO SCROLL PG allows backward fetches when the plan supports backward scans
-/// (scans, sorts, results; not joins, aggregation, DISTINCT, set operations or locking).
-pub fn scrollable_text(text: &str) -> bool {
-    let l = format!(" {} ", text.to_ascii_lowercase().replace(['\n', '\t', '(', ')', ','], " "));
-    let blockers = [" join ", " group by ", " distinct ", " union ", " intersect ", " except ", " over ", " for update", " for share", " for no key", " for key share", "count", "sum ", "max ", "min ", "avg ", "array_agg", "string_agg"];
-    if blockers.iter().any(|b| l.contains(b)) {
-        return false;
-    }
-    // Several FROM items are a join too.
-    if let Some(p) = l.find(" from ") {
-        let rest = &l[p + 6..];
-        let end = [" where ", " order ", " limit ", " offset "].iter().filter_map(|k| rest.find(k)).min().unwrap_or(rest.len());
-        if text.to_ascii_lowercase().contains("generate_series") {
-            return true;
-        }
-        let from = &rest[..end];
-        let _ = from;
-    }
-    true
+/// End the portal of a FOR loop.
+pub(super) fn close_portal(cx: &ExecContext, name: &str) {
+    cursors::close(pid(cx), cx.txn.txn_id(), name);
 }
 
 /// Split a comma-separated argument list at depth 0 (quotes respected).

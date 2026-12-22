@@ -269,9 +269,11 @@ impl Interp {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
-    /// Ask the execution that follows for its row positions when it is a cursor's query.
-    fn note_positions(&mut self, cx: &mut ExecContext) {
+    /// Ask the execution that follows for its row positions when it is a cursor's query, and note whether
+    /// its plan can be read backwards.
+    fn note_positions(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
         if std::mem::take(&mut self.opening_cursor) {
+            cx.stmt.cursor_backward = plan.is_some_and(|p| p.root.supports_backward_scan());
             cx.stmt.positions.clear();
             cx.stmt.unfetched = None;
             cx.stmt.for_cursor = true;
@@ -423,7 +425,7 @@ impl Interp {
             values.push(v.clone());
         }
         let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
-        self.note_positions(cx);
+        self.note_positions(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
         let r = r.map_err(|e| decorate(e, false || !simple))?;
@@ -630,7 +632,7 @@ impl Interp {
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            self.note_positions(cx);
+            self.note_positions(cx, plan.as_ref());
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
         })();
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));

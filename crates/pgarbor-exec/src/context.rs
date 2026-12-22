@@ -506,6 +506,8 @@ pub struct StmtState {
     pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
+    pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
