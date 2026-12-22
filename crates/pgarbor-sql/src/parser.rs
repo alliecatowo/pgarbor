@@ -4424,12 +4424,31 @@ fn conflict_element(
     let dialect = PostgreSqlDialect {};
     let mut elem_toks: Vec<TokenWithSpan> = toks[first..=last].to_vec();
     elem_toks.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
+    let elem_toks_len = elem_toks.len() - 1;
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(elem_toks);
     if parser.parse_expr().is_err() {
         return Ok(());
     }
+    // gram.y `index_elem_options` after the expression (which took any COLLATE): an operator class and an
+    // ordering, which analysis checks.
+    let expr_end = first + parser.index().min(elem_toks_len);
+    let mut opclass = String::new();
+    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC" | "NULLS")) {
+        if let Ok(name) = parser.parse_object_name(false) {
+            opclass = name.to_string();
+        }
+    }
+    let mut order = "";
+    if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
+        order = "ASC/DESC";
+    }
+    if parser.parse_keyword(Keyword::NULLS) && parser.parse_one_of_keywords(&[Keyword::FIRST, Keyword::LAST]).is_some()
+        && order.is_empty()
+    {
+        order = "NULLS FIRST/LAST";
+    }
     if !matches!(parser.peek_token().token, Token::EOF) {
-        let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with an operator class or ordering");
+        let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with operator class parameters");
         return Err(match src.char_pos(toks[first].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -4437,7 +4456,13 @@ fn conflict_element(
     }
     let (start, _) = token_bytes(src, &toks[first].span)?;
     let (_, end) = token_bytes(src, &toks[last].span)?;
-    let marker = format!("{CONFLICT_EXPR_MARKER}{}", src.slice(start, end));
+    let marker = if opclass.is_empty() && order.is_empty() {
+        format!("{CONFLICT_EXPR_MARKER}{}", src.slice(start, end))
+    } else {
+        let expr_last = toks[..expr_end].iter().rposition(|t| !matches!(t.token, Token::Whitespace(_))).unwrap_or(first);
+        let (_, expr_stop) = token_bytes(src, &toks[expr_last].span)?;
+        format!("{CONFLICT_EXPR_MARKER}{}\0{opclass}\0{order}", src.slice(start, expr_stop))
+    };
     let span = Span::new(toks[first].span.start, toks[last].span.end);
     found.push((first, last, TokenWithSpan::new(Token::make_word(&marker, Some('"')), span)));
     Ok(())

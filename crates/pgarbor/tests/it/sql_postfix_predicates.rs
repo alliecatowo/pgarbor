@@ -77,3 +77,20 @@ fn common_subexpressions_are_rows_from_members() {
         vec![vec![Datum::Int4(1), t("a"), Datum::Int4(2)]]
     );
 }
+
+#[test]
+fn conflict_targets_take_operator_classes_and_collations() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a text, b int)");
+    execute(&mut s, "CREATE UNIQUE INDEX ON t(a text_pattern_ops)");
+    execute(&mut s, "INSERT INTO t VALUES ('x', 1)");
+    for target in ["a text_pattern_ops", "a varchar_pattern_ops", "a"] {
+        execute(&mut s, &format!("INSERT INTO t VALUES ('x', 2) ON CONFLICT ({target}) DO NOTHING"));
+    }
+    assert_eq!(rows(&mut s, "SELECT b FROM t"), vec![vec![Datum::Int4(1)]]);
+    for (target, code) in [("a text_ops", "42P10"), ("a COLLATE \"C\"", "42P10"), ("a nosuch_ops", "42704"), ("a DESC", "42P10")] {
+        let sql = format!("INSERT INTO t VALUES ('x', 2) ON CONFLICT ({target}) DO NOTHING");
+        let err = s.query(&sql, &[]).expect_err(target);
+        assert_eq!(err.sqlstate.code(), code, "{target}");
+    }
+}
