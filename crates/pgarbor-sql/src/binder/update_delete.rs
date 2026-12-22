@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -77,8 +77,8 @@ pub fn bind_update(b: &mut Binder, u: &Update) -> Result<BoundStatement> {
     if !u.order_by.is_empty() {
         return Err(syntax_at("ORDER"));
     }
-    if u.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+    if let Some(limit) = &u.limit {
+        return Err(limit_syntax_error(b, limit));
     }
     if u.output.is_some() {
         return Err(syntax_at("OUTPUT"));
@@ -116,8 +116,8 @@ pub fn bind_delete(b: &mut Binder, d: &Delete) -> Result<BoundStatement> {
     if !d.order_by.is_empty() {
         return Err(syntax_at("ORDER"));
     }
-    if d.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+    if let Some(limit) = &d.limit {
+        return Err(limit_syntax_error(b, limit));
     }
     if d.output.is_some() {
         return Err(syntax_at("OUTPUT"));
@@ -535,6 +535,24 @@ fn target_alias(b: &Binder, target_rt: u32) -> Result<String> {
 /// 42601 `syntax error at or near "tok"` for constructs PGArbor rejects (MySQL/SQLite/MSSQL extras).
 fn syntax_at(token: &str) -> PgError {
     diag::syntax_error_near(token, None)
+}
+
+/// `LIMIT` after UPDATE / DELETE is a syntax error at the keyword, which sits just before the limit
+/// expression (the parser keeps no span for the keyword itself).
+fn limit_syntax_error(b: &Binder, limit: &Expr) -> PgError {
+    let src = b.src;
+    let bytes = src.text().as_bytes();
+    let pos = src.byte_offset(limit.span().start).map(|i| i.min(bytes.len())).and_then(|mut i| {
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        let end = i;
+        while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i -= 1;
+        }
+        (i < end).then(|| src.pos_of_byte(i))
+    });
+    diag::syntax_error_near("LIMIT", pos)
 }
 
 /// The plain `name [AS alias]` target of UPDATE / DELETE; table functions, derived tables and
