@@ -33,6 +33,7 @@ use pgarbor_catalog::ddl::spec::IndexColumnSpec;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
     ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
+    ParameterGrant,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -64,6 +65,7 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || txn_deferrable_form(tokens).is_some()
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
+        || is_parameter_grant(tokens)
         || maintenance_kind(tokens).is_some()
         || ctas_execute(tokens).is_some())
 }
@@ -116,6 +118,9 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     }
     if let Some(grant) = role_grant_form(&cx.tokens) {
         return parse_grant_role(&mut cx, grant);
+    }
+    if is_parameter_grant(&cx.tokens) {
+        return parse_parameter_grant(&mut cx);
     }
     match route {
         None => Err(cx.fail_here()),
@@ -1526,25 +1531,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     } else {
         return Err(cx.fail_here());
     };
-    let mut has_column_list = false;
-    let privileges = if cx.word("ALL") {
-        cx.word("PRIVILEGES");
-        None
-    } else {
-        let mut names = Vec::new();
-        loop {
-            names.push(cx.ident()?);
-            if cx.token(&Token::LParen) {
-                has_column_list = true;
-                cx.comma_list(|c| c.ident())?;
-                cx.expect_token(&Token::RParen)?;
-            }
-            if !cx.token(&Token::Comma) {
-                break;
-            }
-        }
-        Some(names)
-    };
+    let (privileges, has_column_list) = privilege_list(cx)?;
     cx.expect_word("ON")?;
     let object = if cx.word("TABLES") {
         DefaultAclObject::Tables
@@ -1589,6 +1576,91 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         object,
         grantees,
         with_grant_option,
+        cascade,
+    }))
+}
+
+/// gram.y `privileges`: `ALL [PRIVILEGES]` (`None`) or privilege names, and whether one has a column list.
+/// `ALTER SYSTEM` is one name of two words.
+fn privilege_list(cx: &mut Cx<'_>) -> Result<(Option<Vec<Ident>>, bool)> {
+    let mut has_column_list = false;
+    if cx.word("ALL") {
+        cx.word("PRIVILEGES");
+        if cx.token(&Token::LParen) {
+            has_column_list = true;
+            cx.comma_list(|c| c.ident())?;
+            cx.expect_token(&Token::RParen)?;
+        }
+        return Ok((None, has_column_list));
+    }
+    let names = cx.comma_list(|c| {
+        let start = c.peek().span;
+        if c.word("ALTER") {
+            c.expect_word("SYSTEM")?;
+            return Ok(Ident::with_span(start, "ALTER SYSTEM"));
+        }
+        let name = c.ident()?;
+        if c.token(&Token::LParen) {
+            has_column_list = true;
+            c.comma_list(|c| c.ident())?;
+            c.expect_token(&Token::RParen)?;
+        }
+        Ok(name)
+    })?;
+    Ok((Some(names), has_column_list))
+}
+
+/// Is the chunk a `GRANT` or `REVOKE` of privileges `ON PARAMETER name`? A table named `parameter`
+/// (`ON parameter TO role`) is not: no name follows the word there.
+fn is_parameter_grant(tokens: &[TokenWithSpan]) -> bool {
+    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let Some(first) = sig.first() else { return false };
+    if !is_word(first, "GRANT") && !is_word(first, "REVOKE") {
+        return false;
+    }
+    let Some(on) = sig.iter().position(|t| is_word(t, "ON")) else { return false };
+    sig.get(on + 1).is_some_and(|t| is_word(t, "PARAMETER"))
+        && sig.get(on + 2).is_some_and(|t| {
+            matches!(t.token, Token::Word(_)) && !is_word(t, "TO") && !is_word(t, "FROM")
+        })
+}
+
+/// `GRANT privileges ON PARAMETER name, ... TO role, ... [WITH GRANT OPTION] [GRANTED BY role]` and
+/// `REVOKE [GRANT OPTION FOR] privileges ON PARAMETER name, ... FROM role, ... [GRANTED BY role]
+/// [CASCADE | RESTRICT]`.
+fn parse_parameter_grant(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let is_grant = cx.word("GRANT");
+    let mut grant_option = false;
+    if !is_grant {
+        cx.expect_word("REVOKE")?;
+        if cx.word("GRANT") {
+            cx.expect_word("OPTION")?;
+            cx.expect_word("FOR")?;
+            grant_option = true;
+        }
+    }
+    let (privileges, has_column_list) = privilege_list(cx)?;
+    cx.expect_word("ON")?;
+    cx.expect_word("PARAMETER")?;
+    let parameters = cx.comma_list(dotted_name)?;
+    cx.expect_word(if is_grant { "TO" } else { "FROM" })?;
+    let grantees = role_list(cx)?;
+    if is_grant && cx.word("WITH") {
+        cx.expect_word("GRANT")?;
+        cx.expect_word("OPTION")?;
+        grant_option = true;
+    }
+    let granted_by = parse_granted_by(cx)?;
+    let cascade = !is_grant && parse_drop_behavior(cx);
+    cx.finish()?;
+    Ok(ExtraStatement::ParameterGrant(ParameterGrant {
+        is_grant,
+        grant_option,
+        privileges,
+        has_column_list,
+        parameters,
+        grantees,
+        granted_by,
         cascade,
     }))
 }

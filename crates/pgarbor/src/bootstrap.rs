@@ -40,6 +40,7 @@ use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
+use pgarbor_exec::context::{GucAccess, ParameterRights};
 
 use crate::database::Database;
 use crate::guc::{GucScope, GucSource, GucTable};
@@ -179,6 +180,7 @@ fn build_session(
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
+    guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
     let notices = apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;

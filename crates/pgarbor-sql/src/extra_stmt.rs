@@ -54,6 +54,23 @@ pub struct AlterDefaultPrivileges {
     pub cascade: bool,
 }
 
+/// `GRANT` or `REVOKE` of privileges `ON PARAMETER` (gram.y `GrantStmt` / `RevokeStmt` with
+/// `PARAMETER parameter_name_list`). `privileges` and `has_column_list` are as in
+/// [`AlterDefaultPrivileges`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterGrant {
+    pub is_grant: bool,
+    /// `WITH GRANT OPTION`, or `GRANT OPTION FOR` of a REVOKE.
+    pub grant_option: bool,
+    pub privileges: Option<Vec<Ident>>,
+    pub has_column_list: bool,
+    /// Parameter names, unquoted parts in lower case.
+    pub parameters: Vec<String>,
+    pub grantees: Vec<Ident>,
+    pub granted_by: Option<Ident>,
+    pub cascade: bool,
+}
+
 /// Which command an [`ExtraStatement::TransactionModes`] was written as.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +425,8 @@ pub enum ExtraStatement {
     /// OPTION FOR] ...}` (gram.y `AlterDefaultPrivilegesStmt`). Bound by `binder::ddl_grant`, which
     /// validates it like PG and then reports 0A000 (default ACL storage is not implemented).
     AlterDefaultPrivileges(AlterDefaultPrivileges),
+    /// `GRANT .. ON PARAMETER ..` and `REVOKE .. ON PARAMETER ..`.
+    ParameterGrant(ParameterGrant),
     /// `ALTER TABLE [IF EXISTS] [ONLY] name RESET (..) [, SET (..) | RESET (..) ...]` (sqlparser has no
     /// `RESET` ALTER TABLE action).
     AlterTableOptions { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },

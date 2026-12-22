@@ -559,6 +559,11 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
             names.insert(format!("membership of role {} in role {}", role(m.member), role(m.role)));
         }
     }
+    for oid in differing(&a.parameter_acls, &b.parameter_acls) {
+        if let Some(p) = b.parameter_acls.get(&oid).or_else(|| a.parameter_acls.get(&oid)) {
+            names.insert(format!("privileges for parameter {}", p.name));
+        }
+    }
     Ok(names)
 }
 

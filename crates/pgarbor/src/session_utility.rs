@@ -39,12 +39,13 @@ use pgarbor_catalog::{CatalogEnv, SearchPath};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::sequence::SessionSequences;
 use pgarbor_core::types::IsolationLevel;
+use pgarbor_exec::context::{GucAccess, ParameterRights};
 use pgarbor_exec::ExecTxn;
 use pgarbor_sql::ir::{BoundStatement, DiscardKind, SetScope, SetStmt, SetValue};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::guc::GucScope;
-use crate::guc_def;
+use crate::guc_def::{self, GucContext};
 use crate::notify::ListenOp;
 use crate::session::Session;
 use crate::txn_block::BlockState;
@@ -464,16 +465,24 @@ impl Session {
             }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
-            _ => match values {
-                None => {
-                    self.guc.reset(name, scope)?;
-                }
-                Some(v) => {
-                    self.guc.set(name, &v, scope)?;
-                }
-            },
+            _ => {
+                self.sync_parameter_rights(name)?;
+                match values {
+                    None => self.guc.reset(name, scope)?,
+                    Some(v) => self.guc.set(name, &v, scope)?,
+                };
+            }
         }
         self.warn_local_outside_block(scope);
+        Ok(())
+    }
+
+    /// Tell the parameter table what the current user may set, when setting `name` depends on it.
+    fn sync_parameter_rights(&mut self, name: &str) -> Result<()> {
+        if crate::guc_def::find_def(name).is_some_and(|d| d.context == GucContext::Superuser) {
+            let rights = ParameterRights::of(&self.refresh_env()?)?;
+            GucAccess::set_parameter_rights(&self.guc, rights);
+        }
         Ok(())
     }
 

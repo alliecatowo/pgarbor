@@ -183,6 +183,8 @@ pub enum ObjKind {
     Trigger,
     /// Planner statistics; the key OID is the relation's (amendment pgarbor-catalog-statistics).
     Stats,
+    /// pg_parameter_acl row (amendment pgarbor-catalog-parameter-acl).
+    ParameterAcl,
 }
 
 impl ObjKind {
@@ -203,6 +205,7 @@ impl ObjKind {
             ObjKind::Ext => b'x',
             ObjKind::Trigger => b'g',
             ObjKind::Stats => b's',
+            ObjKind::ParameterAcl => b'p',
         }
     }
     pub fn from_byte(b: u8) -> Option<ObjKind> {
@@ -221,11 +224,12 @@ impl ObjKind {
             b'x' => ObjKind::Ext,
             b'g' => ObjKind::Trigger,
             b's' => ObjKind::Stats,
+            b'p' => ObjKind::ParameterAcl,
             _ => return None,
         })
     }
     /// All OID-keyed kinds (everything but Description).
-    pub const OID_KINDS: [ObjKind; 13] = [
+    pub const OID_KINDS: [ObjKind; 14] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -239,7 +243,19 @@ impl ObjKind {
         ObjKind::Ext,
         ObjKind::Trigger,
         ObjKind::Stats,
+        ObjKind::ParameterAcl,
     ];
+}
+
+/// The privileges on one configuration parameter that differ from the default (`pg_parameter_acl`, shared by
+/// all databases). Every parameter is owned by the bootstrap superuser, and a parameter without a row has the
+/// default ACL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterAcl {
+    pub oid: Oid,
+    /// `parname`: the parameter name in lower case.
+    pub name: String,
+    pub acl: Acl,
 }
 
 /// One OID-keyed catalog object.
@@ -260,6 +276,7 @@ pub enum CatalogObject {
     Trigger(Trigger),
     /// Shared: a DDL statement copies the catalog data, and collected statistics can be large.
     Stats(std::sync::Arc<RelationStats>),
+    ParameterAcl(ParameterAcl),
 }
 
 impl CatalogObject {
@@ -278,6 +295,7 @@ impl CatalogObject {
             CatalogObject::Trigger(_) => ObjKind::Trigger,
             CatalogObject::Stats(_) => ObjKind::Stats,
             CatalogObject::Ext(_) => ObjKind::Ext,
+            CatalogObject::ParameterAcl(_) => ObjKind::ParameterAcl,
         }
     }
     pub fn oid(&self) -> Oid {
@@ -295,6 +313,7 @@ impl CatalogObject {
             CatalogObject::Trigger(o) => o.oid,
             CatalogObject::Stats(o) => o.relation,
             CatalogObject::Ext(o) => o.oid(),
+            CatalogObject::ParameterAcl(o) => o.oid,
         }
     }
 }

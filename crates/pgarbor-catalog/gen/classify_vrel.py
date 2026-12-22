@@ -64,7 +64,6 @@ EMPTY = {
     ("pg_catalog", "pg_user_mapping"): "user mappings are unsupported",
     ("pg_catalog", "pg_largeobject"): "large objects are unsupported",
     ("pg_catalog", "pg_largeobject_metadata"): "large objects are unsupported",
-    ("pg_catalog", "pg_parameter_acl"): "GRANT ON PARAMETER is unsupported",
     ("pg_catalog", "pg_publication"): "logical replication is unsupported",
     ("pg_catalog", "pg_publication_namespace"): "logical replication is unsupported",
     ("pg_catalog", "pg_publication_rel"): "logical replication is unsupported",

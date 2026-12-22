@@ -35,7 +35,7 @@
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
 //! - Foreign data/server/large object/parameter variants: `has_foreign_data_wrapper_privilege`,
 //!   `has_server_privilege` -> NULL for any object (none exist);
-//!   `has_parameter_privilege(name, priv)` true for superusers only.
+//!   `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
 use super::CatalogCallCtx;
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin;
@@ -759,16 +759,21 @@ fn null_privilege(args: &[Datum], words: &[(&str, u32)]) -> Result<Datum> {
     Ok(Datum::Null)
 }
 
-/// has_parameter_privilege(name, priv) / (role, name, priv): true for superusers only (no
-/// `pg_parameter_acl` grants exist in v1).
+/// has_parameter_privilege(name, priv) / (role, name, priv). An unknown parameter is not an error: it has no
+/// `pg_parameter_acl` row, so only superusers hold privileges on it.
 fn has_parameter(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
     let p = split_args(args, 1)?;
     let user = user_of(env, p.user, true)?;
-    let _parameter = text_arg(&p.objs[0])?;
-    parse_privs(text_arg(p.priv_arg)?, PARAMETER_WORDS, false)?;
-    let superuser = env.snapshot().role(user).is_some_and(|r| r.superuser);
-    Ok(Datum::Bool(superuser))
+    let parameter = text_arg(&p.objs[0])?;
+    let mask = parse_privs(text_arg(p.priv_arg)?, PARAMETER_WORDS, false)?;
+    let snap = env.snapshot();
+    let graph = RoleGraph::build(snap, env.database())?;
+    if graph.is_superuser(user) {
+        return Ok(Datum::Bool(true));
+    }
+    let Some(row) = snap.parameter_acl(&acl::parameter_acl_name(parameter)) else { return Ok(Datum::Bool(false)) };
+    Ok(Datum::Bool(mask_any(&graph, user, builtin::BOOTSTRAP_SUPERUSER, &row.acl, mask)?))
 }
 
 // ------------------------------------------------------------------------------------------------

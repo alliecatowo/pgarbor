@@ -506,6 +506,11 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// The `pg_parameter_acl` row of a configuration parameter, by its [`crate::acl::parameter_acl_name`].
+    pub fn parameter_acl(&self, name: &str) -> Option<&crate::model::ParameterAcl> {
+        self.data().parameter_acls.values().find(|p| p.name == name)
+    }
+
     /// `ALTER DEFAULT PRIVILEGES` entries.
     pub fn default_acls(&self) -> impl Iterator<Item = &crate::model::ext::DefaultAcl> {
         self.ext_objects().filter_map(|e| match e {

@@ -28,7 +28,7 @@ use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{
     Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
 };
-use pgarbor_common::{Oid, PgError};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::TypeId;
 
 // ---------------------------------------------------------------------------------------------
@@ -1102,6 +1102,17 @@ pub enum LargeObjectChange {
     Owner(Oid),
 }
 
+/// `GRANT` / `REVOKE` of privileges on configuration parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundParameterGrant {
+    /// Parameter names as written, unquoted parts in lower case.
+    pub parameters: Vec<String>,
+    pub revoke: bool,
+    /// The grant to make on each parameter (its target is replaced), or what is wrong with the roles or
+    /// privileges. PostgreSQL reports an unknown parameter first.
+    pub spec: Result<GrantSpec>,
+}
+
 /// The statement variants.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -1160,6 +1171,8 @@ pub enum BoundStatement {
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
+    /// `GRANT` / `REVOKE .. ON PARAMETER ..` (amendment pgarbor-catalog-parameter-acl).
+    ParameterGrant(Box<BoundParameterGrant>),
     /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
     RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
@@ -1263,6 +1276,7 @@ impl BoundStatement {
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
             BoundStatement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
+            BoundStatement::ParameterGrant(g) => if g.revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::RevokeRole { .. } => "REVOKE ROLE".into(),
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),

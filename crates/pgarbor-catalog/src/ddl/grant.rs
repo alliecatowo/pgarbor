@@ -134,6 +134,8 @@ enum Found {
     Database(Database),
     Language(Language),
     LargeObject(Oid, Oid),
+    /// A configuration parameter and its `pg_parameter_acl` row, if it has one.
+    Parameter(String, Option<ParameterAcl>),
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -141,6 +143,14 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn grant_object_privileges(&mut self, spec: &GrantSpec, revoke: bool) -> Result<()> {
         let snap = self.snapshot()?;
+        if let GrantTarget::Parameter(name) = &spec.target {
+            let row = snap.parameter_acl(name).cloned();
+            // PostgreSQL finds nothing to revoke from a parameter that has no pg_parameter_acl row.
+            if revoke && row.is_none() {
+                return Ok(());
+            }
+            return self.grant_one(&snap, Found::Parameter(name.clone(), row), spec, revoke);
+        }
         let targets = self.grant_targets(&snap, &spec.target)?;
         for found in targets {
             self.grant_one(&snap, found, spec, revoke)?;
@@ -152,6 +162,9 @@ impl<'a> CatalogTxn<'a> {
     fn grant_targets(&self, snap: &CatalogSnapshot, target: &GrantTarget) -> Result<Vec<Found>> {
         let data = self.data();
         match target {
+            GrantTarget::Parameter(name) => {
+                Ok(vec![Found::Parameter(name.clone(), snap.parameter_acl(name).cloned())])
+            }
             GrantTarget::Object(addr) => Ok(vec![self.grant_resolve(snap, addr)?]),
             GrantTarget::LargeObject(oid) => {
                 let meta = large_object::get(&*self.store, *oid)?.ok_or_else(|| large_object::does_not_exist(*oid))?;
@@ -324,6 +337,14 @@ impl<'a> CatalogTxn<'a> {
                 let acl = self.grant_plain(snap, kind, &name, owner, current.as_ref(), bits, spec, revoke)?;
                 large_object::put_acl(&mut *self.store, oid, acl.as_ref())
             }
+            Found::Parameter(name, row) => {
+                let kind = AclObject::Parameter;
+                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "parameter")?;
+                let owner = builtin::BOOTSTRAP_SUPERUSER;
+                let current = row.as_ref().map(|r| &r.acl);
+                let acl = self.grant_plain(snap, kind, &name, owner, current, bits, spec, revoke)?;
+                self.store_parameter_acl(row.map(|r| r.oid), name, acl)
+            }
             Found::Relation(rel) => self.grant_relation(snap, rel, spec, revoke),
             Found::Sequence(seq) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SEQUENCE, acl_mode::ALL_SEQUENCE, "sequence")?;
@@ -445,6 +466,21 @@ impl<'a> CatalogTxn<'a> {
                     x.acl = acl;
                     Ok(())
                 })
+            }
+        }
+    }
+
+    /// Store the ACL of a configuration parameter: the row at `oid` or a new one. A default ACL has no row.
+    pub(crate) fn store_parameter_acl(&mut self, oid: Option<Oid>, name: String, acl: Option<Acl>) -> Result<()> {
+        match (oid, acl) {
+            (Some(oid), None) => self.remove(ObjKind::ParameterAcl, oid),
+            (None, None) => Ok(()),
+            (oid, Some(acl)) => {
+                let oid = match oid {
+                    Some(oid) => oid,
+                    None => self.new_oid()?,
+                };
+                self.put(CatalogObject::ParameterAcl(ParameterAcl { oid, name, acl }))
             }
         }
     }

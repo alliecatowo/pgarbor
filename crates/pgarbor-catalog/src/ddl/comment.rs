@@ -566,6 +566,10 @@ impl<'a> CatalogTxn<'a> {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
             }
+            ObjClass::ParameterAcl => {
+                let p = d.parameter_acls.get(&addr.oid)?;
+                (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
+            }
             _ => return None,
         };
         Some(AclSlot { addr: whole, owner, kind, name, acl })
@@ -606,6 +610,11 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::ParameterAcl => {
+                let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
+                let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;
+                self.store_parameter_acl(Some(addr.oid), name, acl)
+            }
             _ => Ok(()),
         }
     }

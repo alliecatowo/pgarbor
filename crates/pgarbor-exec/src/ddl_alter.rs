@@ -39,7 +39,7 @@ use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
-use crate::context::{ExecContext};
+use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::eval;
@@ -227,6 +227,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::RoleConfig { role, database, guc, value, from_current } => {
             let role = *role;
             let mut value = value.clone();
+            cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
             if let Some(guc) = guc {
                 if *from_current {
                     value = Some(cx.se.guc.get(guc).ok_or_else(|| {
@@ -254,6 +255,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_plain(cx, |d| d.alter_database_owner(name, new_owner))?;
         }
         AlterAction::DatabaseConfig { name, guc, value } => {
+            cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
                 cx.se.guc.define_placeholder(guc)?;
@@ -267,6 +269,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let value = cx.se.guc.get(guc).ok_or_else(|| {
                 PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
             })?;
+            cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
             cx.se.guc.check_setting(guc, &value)?;
             run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
         }

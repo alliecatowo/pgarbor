@@ -252,6 +252,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
     }
+    for p in data.parameter_acls.values() {
+        note(ObjectAddress::new(ObjClass::ParameterAcl, p.oid), None, Some(&p.acl));
+    }
 
     out.sort_by_key(|d| (d.kind != SharedDepKind::Owner, d.object));
     out.dedup();

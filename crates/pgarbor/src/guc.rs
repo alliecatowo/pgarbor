@@ -59,9 +59,11 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 
+use pgarbor_catalog::acl::parameter_acl_name;
 use pgarbor_catalog::session::SettingRow;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::IsolationLevel;
+use pgarbor_exec::context::ParameterRights;
 use pgarbor_types::datetime::tz::{parse_timezone_setting, setting_display};
 
 use crate::guc_def::{find_def, GucContext, GucDef, GucType, HIDDEN_DEFS, STARTUP_REPORT_ORDER};
@@ -177,7 +179,8 @@ pub struct GucInner {
     /// Open stack levels with the savepoint name that opened them (`None` for the transaction level).
     pub(crate) levels: Vec<Option<String>>,
     pub(crate) reported: Vec<(String, String)>,
-    pub(crate) superuser: bool,
+    /// What the current user may set in the superuser context.
+    rights: ParameterRights,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
     placeholders: std::collections::BTreeMap<String, Placeholder>,
     /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
@@ -215,7 +218,11 @@ impl GucTable {
                 }
             })
             .collect();
-        let mut inner = GucInner { slots, superuser, ..GucInner::default() };
+        let mut inner = GucInner {
+            slots,
+            rights: ParameterRights { superuser, granted: Vec::new() },
+            ..GucInner::default()
+        };
         // `is_superuser` reflects the session user (read-only, reported at startup).
         let su = if superuser { "on" } else { "off" };
         if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "is_superuser") {
@@ -240,8 +247,8 @@ impl GucTable {
     pub fn apply_startup(&self, name: &str, value: &str, source: GucSource) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
-        let superuser = inner.superuser;
-        apply_startup_as(inner, name, value, source, superuser)
+        let rights = inner.rights.clone();
+        apply_startup_as(inner, name, value, source, &rights)
     }
 
     /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
@@ -251,7 +258,8 @@ impl GucTable {
     pub fn apply_stored(&self, name: &str, value: &str, source: GucSource) -> Option<PgError> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
-        apply_startup_as(inner, name, value, source, true).err().map(|e| e.with_severity(Severity::Warning))
+        let superuser = ParameterRights { superuser: true, granted: Vec::new() };
+        apply_startup_as(inner, name, value, source, &superuser).err().map(|e| e.with_severity(Severity::Warning))
     }
 
     /// Current value in SHOW form; unknown -> 42704.
@@ -485,7 +493,7 @@ impl GucTable {
         put(inner, idx, value.to_string(), GucSource::Session);
         if name == "is_superuser" {
             // PG `superuser()` follows the current role (SET ROLE / SET SESSION AUTHORIZATION).
-            inner.superuser = value == "on";
+            inner.rights = ParameterRights { superuser: value == "on", granted: Vec::new() };
         }
         Ok(())
     }
@@ -577,7 +585,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
-            check_custom_name(name)?;
+            check_stored_custom_name(inner, name)?;
             return Ok(format!("{name}={}", values.join(", ")));
         }
         let idx = lookup(inner, name)?;
@@ -592,10 +600,21 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
-            return check_custom_name(name);
+            return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
         check_settable(inner, inner.slots[idx].def, false)
+    }
+
+    fn check_parameter_name(&self, name: &str) -> Result<()> {
+        if find_def(name).is_some() || is_old_name(name) {
+            return Ok(());
+        }
+        if name.contains('.') { check_custom_name(name) } else { Err(unrecognized(name)) }
+    }
+
+    fn set_parameter_rights(&self, rights: ParameterRights) {
+        self.inner.borrow_mut().rights = rights;
     }
 
     fn define_placeholder(&self, name: &str) -> Result<()> {
@@ -612,7 +631,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
-            return check_custom_name(name);
+            return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
@@ -660,6 +679,18 @@ fn check_custom_name(name: &str) -> Result<()> {
         .with_detail("Custom parameter names must be two or more simple identifiers separated by dots."))
 }
 
+/// A custom parameter named in a stored setting (`ALTER ROLE` / `DATABASE` / `FUNCTION .. SET`). Its context is not
+/// known, so PostgreSQL asks for the rights that a superuser-context parameter needs.
+fn check_stored_custom_name(inner: &GucInner, name: &str) -> Result<()> {
+    check_custom_name(name)?;
+    check_superuser_context(name, &inner.rights)
+}
+
+/// A former parameter name that stands for its current one.
+fn is_old_name(name: &str) -> bool {
+    parameter_acl_name(name) != name.to_ascii_lowercase()
+}
+
 fn assign_placeholder(inner: &mut GucInner, name: &str, value: String, scope: GucScope) {
     let key = name.to_ascii_lowercase();
     let slot = inner.placeholders.entry(key.clone()).or_default();
@@ -694,11 +725,11 @@ fn name_cmp(a: &str, b: &str) -> Ordering {
 /// Context check of a write (PG `set_config_option` permission checks). `startup` allows the
 /// connection-start-only contexts.
 fn check_settable(inner: &GucInner, def: &GucDef, startup: bool) -> Result<()> {
-    check_settable_as(def, startup, inner.superuser)
+    check_settable_as(def, startup, &inner.rights)
 }
 
-/// [`check_settable`] for a writer whose superuser status is given (stored entries are checked as superuser).
-fn check_settable_as(def: &GucDef, startup: bool, superuser: bool) -> Result<()> {
+/// [`check_settable`] for a writer whose rights are given (stored entries are checked as superuser).
+fn check_settable_as(def: &GucDef, startup: bool, rights: &ParameterRights) -> Result<()> {
     let name = def.name;
     match def.context {
         GucContext::Internal => {
@@ -710,32 +741,34 @@ fn check_settable_as(def: &GucDef, startup: bool, superuser: bool) -> Result<()>
         )),
         GucContext::Sighup => Err(PgError::new(CANT_CHANGE_PARAM, format!("parameter \"{name}\" cannot be changed now"))),
         GucContext::SuperuserBackend | GucContext::Backend => {
-            if startup {
+            if startup && def.context == GucContext::SuperuserBackend {
+                check_superuser_context(name, rights)
+            } else if startup {
                 Ok(())
             } else {
                 Err(PgError::new(CANT_CHANGE_PARAM, format!("parameter \"{name}\" cannot be set after connection start")))
             }
         }
-        GucContext::Superuser => check_superuser_context(def, superuser),
+        GucContext::Superuser => check_superuser_context(name, rights),
         GucContext::User => Ok(()),
     }
 }
 
-/// The `PGC_SUSET` permission check: only a superuser may set a superuser-context parameter.
-fn check_superuser_context(def: &GucDef, superuser: bool) -> Result<()> {
-    if superuser {
+/// The `PGC_SUSET` permission check: a superuser-context parameter takes a superuser or the `SET` privilege.
+fn check_superuser_context(name: &str, rights: &ParameterRights) -> Result<()> {
+    if rights.may_set(name) {
         Ok(())
     } else {
         Err(PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
-            format!("permission denied to set parameter \"{}\"", def.name),
+            format!("permission denied to set parameter \"{name}\""),
         ))
     }
 }
 
 /// Startup assignment shared by [`GucTable::apply_startup`] and [`GucTable::apply_stored`]: the context
-/// check runs as `superuser`, then the value is validated and stored as the session's reset value.
-fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, superuser: bool) -> Result<()> {
+/// check runs with `rights`, then the value is validated and stored as the session's reset value.
+fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, rights: &ParameterRights) -> Result<()> {
     if is_placeholder_name(name) {
         check_custom_name(name)?;
         inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
@@ -746,7 +779,7 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
     }
     let idx = lookup(inner, name)?;
     let def = inner.slots[idx].def;
-    check_settable_as(def, true, superuser)?;
+    check_settable_as(def, true, rights)?;
     let text = validate_value(def, &inner.slots[idx].value, value)?;
     let slot = &mut inner.slots[idx];
     slot.value = text.clone();

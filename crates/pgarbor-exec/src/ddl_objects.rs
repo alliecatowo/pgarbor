@@ -28,9 +28,10 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
-    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, IndexSpec,
+    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
     MembershipSpec,
 };
+use pgarbor_catalog::acl::parameter_acl_name;
 use pgarbor_catalog::model::{FuncKind, Persistence};
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -41,10 +42,10 @@ use pgarbor_common::{KvRead, MemKv};
 use pgarbor_core::txn::WriteBatch;
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Bound;
-use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
+use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView, BoundParameterGrant};
 use pgarbor_sql::RawStatement;
 
-use crate::context::ExecContext;
+use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
 use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
@@ -251,6 +252,7 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
             None => config.push(entry),
         }
     }
+    cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
     for change in changes {
         match change {
             ConfigChange::Set { name, values } => put(&mut config, cx.se.guc.routine_setting(name, values)?),
@@ -335,6 +337,27 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
     ddl_command(cx, tag, |ddl| {
         for spec in specs {
             ddl.grant_object_privileges(spec, revoke)?;
+        }
+        Ok(())
+    })
+}
+
+/// `GRANT` / `REVOKE .. ON PARAMETER ..`. Every name of a GRANT is checked before the roles and privileges;
+/// a REVOKE ignores parameters without privileges, known or not.
+pub fn exec_parameter_grant(cx: &mut ExecContext, grant: &BoundParameterGrant) -> Result<ExecResult> {
+    let mut names = Vec::with_capacity(grant.parameters.len());
+    for parameter in &grant.parameters {
+        let name = parameter_acl_name(parameter);
+        if !grant.revoke && cx.se.env.snapshot().parameter_acl(&name).is_none() {
+            cx.se.guc.check_parameter_name(parameter)?;
+        }
+        names.push(name);
+    }
+    let spec = grant.spec.clone()?;
+    ddl_command(cx, if grant.revoke { "REVOKE" } else { "GRANT" }, |ddl| {
+        for name in names {
+            let target = GrantTarget::Parameter(name);
+            ddl.grant_object_privileges(&GrantSpec { target, ..spec.clone() }, grant.revoke)?;
         }
         Ok(())
     })
