@@ -280,10 +280,11 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     if scan.agg_levels.contains(&level) {
         return Err(diag::nested_aggregate(pos));
     }
+    let window_pos = b.agg_window_pos.take();
     if agg_out.iter().chain(order_by.iter().map(|s| &s.expr)).any(|e| e.contains_window()) {
         return Err(at(
             PgError::new(SqlState::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"),
-            pos,
+            window_pos.or(pos),
         ));
     }
     if agg_out.iter().chain(order_by.iter().map(|s| &s.expr)).any(|e| e.contains_srf()) {
@@ -409,6 +410,11 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     let ignores = matches!(clauses.ignore_nulls, Some(true));
     if ignores && !matches!(bare_name(&f.name).as_str(), "lead" | "lag" | "first_value" | "last_value" | "nth_value") {
         return Err(diag::unsupported_construct(&format!("IGNORE NULLS for window function {call_name}"), pos));
+    }
+
+    // Where an enclosing aggregate reports the window call it contains (PG `locate_windowfunc`).
+    if b.agg_depth > 0 {
+        b.agg_window_pos = b.agg_window_pos.or(pos);
     }
 
     // Placement (PG `transformWindowFuncCall` / `check_agglevels_and_constraints`).
