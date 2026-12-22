@@ -436,6 +436,7 @@ fn agg_column(ex: &Executor, call: &WindowCall, vals: &[Option<Vec<Datum>>], fra
         arg_types: call.arg_types.clone(),
         result_type: call.result_type,
         direct_args: Vec::new(),
+        sort_orders: Vec::new(),
     };
     with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| agg_inner(ctx, &spec, vals, frames))
 }
@@ -780,6 +781,7 @@ mod tests {
             arg_types: vec![TypeId::INT4],
             result_type: TypeId::INT8,
             direct_args: Vec::new(),
+            sort_orders: Vec::new(),
         };
         let v: Vec<Option<Vec<Datum>>> = vals.iter().map(|x| Some(vec![Datum::Int4(*x)])).collect();
         let out = agg_inner(&ctx, &spec, &v, frames).expect("sum over frames");
@@ -828,7 +830,7 @@ mod tests {
         let io = IoConfig::default();
         let arg_types: [TypeId; 0] = [];
         let ctx = test_ctx(&session, &io, &arg_types);
-        let spec = AggSpec { agg_oid: 2803, arg_types: Vec::new(), result_type: TypeId::INT8, direct_args: Vec::new() };
+        let spec = AggSpec { agg_oid: 2803, arg_types: Vec::new(), result_type: TypeId::INT8, direct_args: Vec::new(), sort_orders: Vec::new() };
         let vals: Vec<Option<Vec<Datum>>> = vec![Some(Vec::new()); 3];
         let frames: Vec<WinFrame> = (0..3).map(|_| WinFrame { start: 0, end: 3, excluded: Vec::new() }).collect();
         let out = agg_inner(&ctx, &spec, &vals, &frames).expect("count");

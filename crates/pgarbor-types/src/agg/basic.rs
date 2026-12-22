@@ -797,6 +797,7 @@ mod tests {
             arg_types: arg_types.to_vec(),
             result_type: result,
             direct_args: Vec::new(),
+            sort_orders: Vec::new(),
         };
         let mut st = make_aggregate(&spec, &ctx)?;
         for r in rows {
