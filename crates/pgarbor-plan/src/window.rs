@@ -321,6 +321,15 @@ fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
 pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
     let child = planner::plan_logical(st, &w.input)?;
 
+    // The calls first: PG numbers the sub-plans of their arguments before those of the clauses.
+    let mut calls = Vec::with_capacity(w.funcs.len());
+    for f in &w.funcs {
+        let mut call = window_call(f)?;
+        for e in call.args.iter_mut().chain(&mut call.filter) {
+            crate::subplan::process_sublinks_at(st, e)?;
+        }
+        calls.push(call);
+    }
     // The window's own clauses may hold sub-queries; the node and its sort evaluate their sub-plans.
     let mut partition_by = w.partition_by.clone();
     let mut order_by = w.order_by.clone();
@@ -351,14 +360,6 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
         sort
     };
 
-    let mut calls = Vec::with_capacity(w.funcs.len());
-    for f in &w.funcs {
-        let mut call = window_call(f)?;
-        for e in call.args.iter_mut().chain(&mut call.filter) {
-            crate::subplan::process_sublinks_at(st, e)?;
-        }
-        calls.push(call);
-    }
     let mut out = input.out.clone();
     for f in &w.funcs {
         let wf = as_window_func(f)?;
