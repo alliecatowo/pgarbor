@@ -3340,6 +3340,56 @@ pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
 
+/// Whether the `ON <word>` whose word is at `conflict` opens INSERT's `ON CONFLICT` clause, not a join
+/// condition that starts with a function or column named `conflict`: the clause reads `DO`,
+/// `(..) DO` or `(..) WHERE predicate DO`.
+fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
+    let word = |i: usize| bare_word(&toks[i].token);
+    if word(conflict).as_deref() != Some("CONFLICT") {
+        return false;
+    }
+    let Some(open) = next_significant(toks, conflict + 1) else { return false };
+    if !matches!(toks[open].token, Token::LParen) {
+        // `ON CONFLICT DO ..` or `ON CONFLICT ON CONSTRAINT name DO ..`.
+        return matches!(word(open).as_deref(), Some("DO" | "ON"));
+    }
+    let mut depth = 0usize;
+    let close = (open..toks.len()).find(|&i| {
+        match toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    let Some(after) = close.and_then(|c| next_significant(toks, c + 1)) else { return false };
+    match word(after).as_deref() {
+        Some("DO") => true,
+        // A join condition may be followed by WHERE too: the clause's own predicate ends in DO.
+        Some("WHERE") => {
+            let mut depth = 0usize;
+            for i in after + 1..toks.len() {
+                match toks[i].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => return false,
+                    Token::RParen => depth -= 1,
+                    Token::SemiColon => return false,
+                    _ if depth > 0 => {}
+                    _ => match word(i).as_deref() {
+                        Some("DO") => return true,
+                        Some("ON") if next_significant(toks, i + 1).is_some_and(|n| word(n).as_deref() == Some("CONFLICT")) => {
+                            return false
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
 /// (elem, ..)` inference list (PG `index_elem` with an expression, `gram.y`). sqlparser 0.63's
 /// `ConflictTarget::Columns` takes identifiers only, so [`mark_conflict_expressions`] replaces such an
@@ -3363,7 +3413,7 @@ fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
@@ -3513,7 +3563,7 @@ fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<To
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
