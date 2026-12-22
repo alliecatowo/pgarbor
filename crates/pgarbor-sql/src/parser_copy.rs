@@ -179,7 +179,11 @@ impl CopyParser<'_> {
         self.at = close + 1;
         self.expect("TO")?;
         match staged.parsed {
-            Parsed::Ast(statement) => Ok(CopySourceAst::Query { statement, overriding: staged.overriding }),
+            Parsed::Ast(statement) => Ok(CopySourceAst::Query {
+                statement,
+                overriding: staged.overriding,
+                cte_overriding: staged.cte_overriding,
+            }),
             Parsed::Extra(ExtraStatement::Unsupported { feature }) => Err(diag::unsupported_construct(&feature, None)),
             Parsed::Extra(_) => Err(PgError::internal("COPY query parsed as a utility statement")),
         }

@@ -87,7 +87,8 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
             b.scopes.pop();
             result?
         }
-        CopySourceAst::Query { statement, overriding } => {
+        CopySourceAst::Query { statement, overriding, cte_overriding } => {
+            b.cte_overriding = cte_overriding.clone();
             // `DoCopy` reads the options only after the relation checks; a query has none, and
             // `BeginCopyTo` reads them before it analyzes the query.
             let resolved = resolve_options(&stmt.options, false)?;
