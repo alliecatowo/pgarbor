@@ -80,7 +80,6 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
             warning(cx, SqlState::WARNING, format!("skipping \"{}\" --- cannot {verb} non-tables or special system tables", rel.name));
             continue;
         }
-        check_columns(&rel.name, rel, &target.columns)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
         if target.only && explicit && partitioned && v.vacuum && !v.analyze {
             warning(cx, SqlState::WARNING, format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name));
@@ -99,6 +98,8 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
                 }
                 Err(e) => return Err(e),
             }
+            // PG `do_analyze_rel`: names are resolved only for a relation the role may process.
+            check_columns(&member.name, member, &target.columns)?;
             let inherited = snap.inheritance_tree(oid).len() > 1;
             out.push(Work { relation: oid, columns: target.columns.clone(), inherited });
         }
