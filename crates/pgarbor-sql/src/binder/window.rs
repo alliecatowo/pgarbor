@@ -5,7 +5,7 @@
 //! * `bind_window_clause(b, named)` binds `WINDOW w AS (...), v AS (w ORDER BY ...)` into
 //!   `QueryScope::windows` (named entries, in definition order). Duplicate names: 42P20 `window
 //!   "w" is already defined`. References to later-defined names: 42704 `window "x" does not exist`.
-//! * `bind_window_spec(b, over, call_pos)` is called for each `OVER` (`WindowType::WindowSpec(spec)` or
+//! * `bind_window_spec(b, over, call)` is called for each `OVER` (`WindowType::WindowSpec(spec)` or
 //!   `NamedWindow(ident)`) and returns an index into `QueryScope::windows`, de-duplicating
 //!   structurally equal definitions (PG shares one `WindowClause` between identical OVER clauses).
 //!   `OVER w` with no changes reuses window `w`. `OVER (w ORDER BY ...)` copies `w` and adds ordering:
@@ -38,6 +38,8 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::{compare, oids, registry, Datum, TypeEnv, TypeId};
+use crate::source::SourceMap;
+use sqlparser::tokenizer::Span;
 use sqlparser::ast::{
     Expr, NamedWindowDefinition, NamedWindowExpr, OrderByExpr, OrderBySort, WindowFrame, WindowFrameBound,
     WindowFrameUnits, WindowSpec, WindowType,
@@ -62,9 +64,9 @@ fn werr(state: SqlState, msg: impl Into<String>, pos: Option<u32>) -> PgError {
 #[derive(Clone, Copy)]
 enum SpecSite {
     /// Inline `OVER (...)` of the window call whose name starts at this position.
-    Over(Option<u32>),
-    /// `WINDOW name AS (...)`, with the position of `name`.
-    Def(Option<u32>),
+    Over(Span),
+    /// `WINDOW name AS (...)`, with the span of `name`.
+    Def(Span),
 }
 
 /// Source positions of one specification's parts.
@@ -83,10 +85,10 @@ fn is_word(tok: Option<&Token>, kw: &str) -> bool {
 }
 
 /// Index of the `(` that opens the specification of `site`.
-fn spec_open_index(toks: &[(&Token, Option<u32>)], site: SpecSite) -> Option<usize> {
+fn spec_open_index(toks: &[(&Token, Option<u32>)], src: &SourceMap, site: SpecSite) -> Option<usize> {
     match site {
         SpecSite::Over(call) => {
-            let call = call?;
+            let call = src.pos_of_span(call)?;
             let from = toks.iter().position(|(_, p)| *p == Some(call))?;
             // The call's own parentheses and FILTER come first; the first OVER outside them owns the spec.
             let mut depth = 0i32;
@@ -103,7 +105,7 @@ fn spec_open_index(toks: &[(&Token, Option<u32>)], site: SpecSite) -> Option<usi
             None
         }
         SpecSite::Def(name) => {
-            let name = name?;
+            let name = src.pos_of_span(name)?;
             let name_idx = toks.iter().position(|(_, p)| *p == Some(name))?;
             (name_idx + 1..toks.len()).find(|&i| matches!(toks[i].0, Token::LParen))
         }
@@ -122,7 +124,7 @@ fn spec_pos(b: &Binder, site: SpecSite) -> SpecPos {
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
         .map(|t| (&t.token, b.src.pos_of_span(t.span)))
         .collect();
-    let Some(open) = spec_open_index(&toks, site) else {
+    let Some(open) = spec_open_index(&toks, b.src, site) else {
         return SpecPos::default();
     };
     let mut out = SpecPos { spec: toks[open].1, ..SpecPos::default() };
@@ -168,19 +170,21 @@ fn spec_pos(b: &Binder, site: SpecSite) -> SpecPos {
 /// The `EXCLUDE` clause of the specification at `site` (removed from the token stream before
 /// sqlparser runs, see `parser::strip_frame_exclusion`; read back from the query text here).
 fn frame_exclusion(b: &Binder, site: SpecSite) -> FrameExclusion {
-    if !b.src.text().to_ascii_lowercase().contains("exclude") {
+    // A view's definition is parsed from its stored text, which is what its spans point into.
+    let src = b.stored_src.as_deref().unwrap_or(b.src);
+    if !src.text().to_ascii_lowercase().contains("exclude") {
         return FrameExclusion::NoOthers;
     }
     let dialect = PostgreSqlDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, b.src.text()).tokenize_with_location() else {
+    let Ok(tokens) = Tokenizer::new(&dialect, src.text()).tokenize_with_location() else {
         return FrameExclusion::NoOthers;
     };
     let toks: Vec<(&Token, Option<u32>)> = tokens
         .iter()
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| (&t.token, b.src.pos_of_span(t.span)))
+        .map(|t| (&t.token, src.pos_of_span(t.span)))
         .collect();
-    let Some(open) = spec_open_index(&toks, site) else {
+    let Some(open) = spec_open_index(&toks, src, site) else {
         return FrameExclusion::NoOthers;
     };
     let sig: Vec<&Token> = toks[open..].iter().map(|(t, _)| *t).filter(|t| !matches!(t, Token::Whitespace(_))).collect();
@@ -236,10 +240,11 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
     for def in named {
         let NamedWindowDefinition(name_ident, expr) = def;
         let name_pos = b.pos_span(name_ident.span);
+        let name_span = name_ident.span;
         let name = b.ident(name_ident);
         if find_named_index(b, &name)?.is_some() {
             let msg = format!("window \"{name}\" is already defined");
-            return Err(spec_err(b, SpecSite::Def(name_pos), SqlState::WINDOWING_ERROR, msg));
+            return Err(spec_err(b, SpecSite::Def(name_span), SqlState::WINDOWING_ERROR, msg));
         }
         let spec = match expr {
             NamedWindowExpr::WindowSpec(spec) => spec,
@@ -248,7 +253,7 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
                 return Err(diag::syntax_error_near(&ref_ident.value, b.pos_span(ref_ident.span)));
             }
         };
-        let wd = resolve_spec(b, spec, Some(name), SpecSite::Def(name_pos))?;
+        let wd = resolve_spec(b, spec, Some(name), SpecSite::Def(name_span))?;
         b.scope_mut()?.windows.push(wd);
     }
     Ok(())
@@ -258,9 +263,9 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
 ///
 /// `OVER w` returns the index of the named definition. An inline `OVER (...)` is merged and
 /// de-duplicated against existing definitions (structural equality, name ignored).
-/// `call_pos` is the position of the window call (its function name), which locates the `OVER (`
+/// `call` is the span of the window call (starting at its function name), which locates the `OVER (`
 /// for error positions.
-pub fn bind_window_spec(b: &mut Binder, over: &WindowType, call_pos: Option<u32>) -> Result<usize> {
+pub fn bind_window_spec(b: &mut Binder, over: &WindowType, call: Span) -> Result<usize> {
     match over {
         WindowType::NamedWindow(ident) => {
             let name = b.ident(ident);
@@ -271,7 +276,7 @@ pub fn bind_window_spec(b: &mut Binder, over: &WindowType, call_pos: Option<u32>
             }
         }
         WindowType::WindowSpec(spec) => {
-            let wd = resolve_spec(b, spec, None, SpecSite::Over(call_pos))?;
+            let wd = resolve_spec(b, spec, None, SpecSite::Over(call))?;
             let scope = b.scope_mut()?;
             if let Some(idx) = scope.windows.iter().position(|w| same_window(w, &wd)) {
                 return Ok(idx);

@@ -306,6 +306,13 @@ pub(super) fn bind_qualified_star(
                     if scope::find_relation_alias(b, &q.name)?.is_some() {
                         return scope::expand_star(b, Some(&q), pos);
                     }
+                    // A relation that is in FROM but not visible here (hidden by a join alias) is an
+                    // error, never a column of the same name.
+                    let hidden_relation = !super::plhook::hook_active(b.src)
+                        && b.scopes.iter().any(|s| s.range_table.iter().any(|e| e.alias == q.name));
+                    if hidden_relation {
+                        return scope::expand_star(b, Some(&q), pos);
+                    }
                     // A PL/pgSQL record variable (`NEW.*` in a trigger body) is a name the hook
                     // resolves, so it expands like a composite column.
                     match resolve_star_root(b, &[], &q.name, pos)? {
