@@ -270,12 +270,13 @@ pub fn reject_regrole_constants(e: &BoundExpr) -> Result<()> {
         !found
     });
     if found {
-        return Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "constant of the type regrole cannot be used here",
-        ));
+        return Err(regrole_constant_error());
     }
     Ok(())
+}
+
+pub(crate) fn regrole_constant_error() -> PgError {
+    PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constant of the type regrole cannot be used here")
 }
 
 /// Dependency list of a bound expression (module docs).
@@ -519,6 +520,9 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
                     }
                 }
             }
+        }
+        ExprKind::Const(Datum::Oid(_)) if e.ty.oid == pgarbor_types::oids::REGROLE => {
+            return Err(regrole_constant_error())
         }
         ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o).map(|mut dep| {
             // The table being created names itself: the catalog fills in its OID.

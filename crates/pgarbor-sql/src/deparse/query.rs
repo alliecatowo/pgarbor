@@ -1745,9 +1745,11 @@ pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAd
         oids::REGCOLLATION => ObjClass::Collation,
         oids::REGCONFIG => ObjClass::TsConfig,
         oids::REGDICTIONARY => ObjClass::TsDictionary,
+        oids::REGNAMESPACE => ObjClass::Namespace,
         _ => return None,
     };
-    (value >= FIRST_NORMAL_OBJECT_ID).then(|| ObjAddr::new(class, value))
+    // `public` has a built-in OID but is not pinned: it can be dropped, so it is depended on.
+    (value >= FIRST_NORMAL_OBJECT_ID || (class == ObjClass::Namespace && value == pgarbor_types::oids::PUBLIC_NAMESPACE)).then(|| ObjAddr::new(class, value))
 }
 
 /// Dependencies of a sub-select inside an expression over the columns of `table` (a policy): the
@@ -2009,6 +2011,10 @@ fn collect_expr<'q>(
             // `nextval('s')` and other `regclass` literals reference the relation (PG
             // `find_expr_references_walker`: a REGCLASS Const records its relation).
             ExprKind::Const(pgarbor_types::Datum::Oid(o)) => {
+                if node.ty.oid == pgarbor_types::oids::REGROLE {
+                    failure = Some(crate::binder::stored::regrole_constant_error());
+                    return false;
+                }
                 if let Some(dep) = reg_constant_dependency(node.ty.oid, *o) {
                     d.add(dep);
                 }
