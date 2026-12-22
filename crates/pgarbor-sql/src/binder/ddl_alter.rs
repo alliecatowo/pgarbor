@@ -289,12 +289,11 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
     })
 }
 
-/// 42P01 `relation "x" does not exist` with the statement position.
+/// 42P01 `relation "x" does not exist` for the ALTER / RENAME family. PG raises this from
+/// `RangeVarGetRelidExtended` (`AlterTableLookupRelation`), which sets no error position, unlike
+/// the parser's own relation lookup for DML and DDL targets.
 fn missing_relation(qn: &QualName) -> PgError {
-    diag::with_position(
-        errors::relation_does_not_exist(qn.schema_str(), &qn.name),
-        qn.pos,
-    )
+    errors::relation_does_not_exist(qn.schema_str(), &qn.name)
 }
 
 /// Syntax error at a token (generic message when the token is not known).
@@ -1328,6 +1327,18 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Statistics(target) });
             Ok(())
         }
+        (crate::parser::SET_STORAGE_MARKER, Some(value)) => {
+            // `SET STORAGE mode`; the catalog rejects a non-PLAIN mode for a non-toastable type (0A000).
+            let code = match option_value_text(value)?.as_str() {
+                "plain" => b'p',
+                "external" => b'e',
+                "extended" => b'x',
+                "main" => b'm',
+                _ => return Err(syntax_at("")),
+            };
+            out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
+            Ok(())
+        }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
@@ -1677,9 +1688,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
                 return Ok(BoundStatement::Noop {
                     tag: "ALTER TABLE".to_string(),
                     notices: vec![errors::kind_does_not_exist_skipping(
-                        "relation",
-                        qn.schema_str(),
-                        &qn.name,
+                        "relation", None, &qn.name,
                     )],
                 });
             }
@@ -1845,7 +1854,7 @@ pub fn bind_alter_index_rename(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1894,7 +1903,7 @@ pub fn bind_alter_index_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1938,7 +1947,7 @@ pub fn bind_alter_table_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -1981,7 +1990,7 @@ pub fn bind_alter_table_cluster(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -2039,7 +2048,7 @@ pub fn bind_alter_view_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -2083,7 +2092,7 @@ pub fn bind_alter_view_column_default(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),

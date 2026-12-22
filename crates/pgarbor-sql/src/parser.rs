@@ -4530,6 +4530,9 @@ pub const DROP_IDENTITY_IF_EXISTS_MARKER: &str = "\0pgarbor drop identity if exi
 /// sqlparser 0.63 has no statistics subcommand; [`expression_alter_at`] rewrites it like the
 /// expression subcommands, and the binder (`ddl_alter`) reads the integer argument.
 pub const SET_STATISTICS_MARKER: &str = "\0pgarbor set statistics";
+/// Marker of the call that stands for `ALTER COLUMN c SET STORAGE {PLAIN|EXTERNAL|EXTENDED|MAIN}`; the
+/// one argument is the storage mode as a string literal (sqlparser 0.63 has no storage subcommand).
+pub const SET_STORAGE_MARKER: &str = "\0pgarbor set storage";
 /// Marker of the call that stands for the identity items of `ALTER COLUMN c SET GENERATED ...`,
 /// `SET <sequence option>` and `RESTART [WITH n]` (PG `alter_identity_column_option_list`). Its
 /// arguments are one call per item, named [`IDENTITY_OPTION_PREFIX`] plus the item key (see
@@ -4604,6 +4607,26 @@ fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<T
         replacement.extend(toks[first..=last].iter().cloned());
         replacement.push(TokenWithSpan::new(Token::RParen, span));
         return Some((last, prefixed(replacement)));
+    }
+    if word(verb, "SET") && word(object, "STORAGE") {
+        // `SET STORAGE mode`: only the four storage words are rewritten; anything else stays a syntax error.
+        let mode = next_significant(toks, object + 1)?;
+        let name = match &toks[mode].token {
+            Token::Word(w) => w.value.to_ascii_lowercase(),
+            _ => return None,
+        };
+        if !matches!(name.as_str(), "plain" | "external" | "extended" | "main") {
+            return None;
+        }
+        let replacement = vec![
+            TokenWithSpan::new(Token::make_keyword("SET"), span),
+            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
+            marker(SET_STORAGE_MARKER),
+            TokenWithSpan::new(Token::LParen, span),
+            TokenWithSpan::new(Token::SingleQuotedString(name), span),
+            TokenWithSpan::new(Token::RParen, span),
+        ];
+        return Some((mode, prefixed(replacement)));
     }
     if word(verb, "SET") && word(object, "EXPRESSION") {
         let as_kw = next_significant(toks, object + 1)?;
@@ -6398,6 +6421,14 @@ mod tests {
         let zero = parse("ALTER TABLE an_st ALTER b SET STATISTICS 0").expect("parse");
         assert!(matches!(zero[0].as_ast(), Some(Statement::AlterTable(_))));
         assert!(parse("ALTER TABLE an_st ALTER b SET STATISTICS").is_err());
+    }
+
+    #[test]
+    fn alter_column_set_storage_parses_as_marker_call() {
+        let stmt = parse("ALTER TABLE an_st ALTER COLUMN b SET STORAGE external").expect("parse");
+        assert!(matches!(stmt[0].as_ast(), Some(Statement::AlterTable(_))));
+        // Only the four storage modes are rewritten; another word is still a syntax error.
+        assert!(parse("ALTER TABLE an_st ALTER b SET STORAGE bogus").is_err());
     }
 
     #[test]
