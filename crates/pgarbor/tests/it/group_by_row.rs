@@ -147,6 +147,12 @@ fn record_joins_and_sublinks_use_the_comparison_operator() {
             ),
             format!("SELECT count(*) FROM (VALUES (1),(2)) t(x) WHERE {left} IN (SELECT row(1,2))"),
         ] {
+            // PostgreSQL splits a written row constructor into one operand per field.
+            if sql.contains("WHERE row(") {
+                let error = s.simple_query(&sql).expect_err(&sql);
+                assert_eq!(error.message, "subquery has too few columns", "{sql}");
+                continue;
+            }
             assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{sql}");
         }
     }
